@@ -1071,6 +1071,7 @@ mod tests {
     // LintExitCode Tests
     // =========================================================================
 
+    /// Verifies LintExitCode constants have expected values.
     #[test]
     fn test_exit_code_constants() {
         assert_eq!(LintExitCode::SUCCESS, 0);
@@ -1078,6 +1079,7 @@ mod tests {
         assert_eq!(LintExitCode::TOOL_ERROR, 2);
     }
 
+    /// Verifies LintExitCode::new creates code with correct state.
     #[test]
     fn test_exit_code_new() {
         let code = LintExitCode::new(0);
@@ -1087,12 +1089,14 @@ mod tests {
         assert!(!code.is_tool_error());
     }
 
+    /// Verifies LintExitCode::default returns SUCCESS.
     #[test]
     fn test_exit_code_default() {
         let code = LintExitCode::default();
         assert_eq!(code.code(), LintExitCode::SUCCESS);
     }
 
+    /// Verifies exit code from empty result is SUCCESS.
     #[test]
     fn test_exit_code_from_result_success() {
         let result = LintResult::new();
@@ -1100,6 +1104,7 @@ mod tests {
         assert_eq!(code.code(), LintExitCode::SUCCESS);
     }
 
+    /// Verifies exit code from result with errors is VIOLATIONS.
     #[test]
     fn test_exit_code_from_result_with_errors() {
         let mut result = LintResult::new();
@@ -1115,6 +1120,7 @@ mod tests {
         assert_eq!(code.code(), LintExitCode::VIOLATIONS);
     }
 
+    /// Verifies exit code from result with warnings is VIOLATIONS.
     #[test]
     fn test_exit_code_from_result_with_warnings() {
         let mut result = LintResult::new();
@@ -1130,6 +1136,7 @@ mod tests {
         assert_eq!(code.code(), LintExitCode::VIOLATIONS);
     }
 
+    /// Verifies LintExitCode Display shows numeric value.
     #[test]
     fn test_exit_code_display() {
         let code = LintExitCode::new(1);
@@ -1140,6 +1147,7 @@ mod tests {
     // LintSeverity Tests
     // =========================================================================
 
+    /// Verifies LintSeverity::Error has correct properties.
     #[test]
     fn test_severity_error() {
         let severity = LintSeverity::Error;
@@ -1148,6 +1156,7 @@ mod tests {
         assert_eq!(format!("{}", severity), "ERROR");
     }
 
+    /// Verifies LintSeverity::Warning has correct properties.
     #[test]
     fn test_severity_warning() {
         let severity = LintSeverity::Warning;
@@ -1156,6 +1165,7 @@ mod tests {
         assert_eq!(format!("{}", severity), "WARNING");
     }
 
+    /// Verifies LintSeverity serializes to lowercase strings.
     #[test]
     fn test_severity_serialization() {
         let error = LintSeverity::Error;
@@ -1168,6 +1178,7 @@ mod tests {
         assert_eq!(warning_json, "\"warning\"");
     }
 
+    /// Verifies LintSeverity deserializes from lowercase strings.
     #[test]
     fn test_severity_deserialization() {
         let error: LintSeverity = serde_json::from_str("\"error\"").unwrap();
@@ -1226,6 +1237,7 @@ mod tests {
         }
     }
 
+    /// Verifies diagnostic created from entry with source has location.
     #[test]
     fn test_diagnostic_new_with_source() {
         let entry = create_test_entry_with_source();
@@ -1239,6 +1251,7 @@ mod tests {
         assert_eq!(diag.test_id, "my_crate/lib:my_crate::test_foo");
     }
 
+    /// Verifies diagnostic created from entry without source has no location.
     #[test]
     fn test_diagnostic_new_without_source() {
         let entry = create_test_entry_no_source();
@@ -1249,6 +1262,7 @@ mod tests {
         assert_eq!(diag.test_id, "my_crate/lib:my_crate::test_no_source");
     }
 
+    /// Verifies with_location creates diagnostic with explicit location.
     #[test]
     fn test_diagnostic_with_location() {
         let diag = LintDiagnostic::with_location(
@@ -1266,6 +1280,7 @@ mod tests {
         assert_eq!(diag.test_id, "custom_test_id");
     }
 
+    /// Verifies is_error returns true for Error severity.
     #[test]
     fn test_diagnostic_is_error() {
         let diag =
@@ -1274,6 +1289,7 @@ mod tests {
         assert!(!diag.is_warning());
     }
 
+    /// Verifies is_warning returns true for Warning severity.
     #[test]
     fn test_diagnostic_is_warning() {
         let diag =
@@ -1282,6 +1298,7 @@ mod tests {
         assert!(diag.is_warning());
     }
 
+    /// Verifies location_string formats file:line correctly.
     #[test]
     fn test_diagnostic_location_string() {
         // With file and line
@@ -1323,6 +1340,7 @@ mod tests {
         assert_eq!(diag4.location_string(), "<unknown>");
     }
 
+    /// Verifies Display formats diagnostic with location and message.
     #[test]
     fn test_diagnostic_display() {
         let diag = LintDiagnostic::with_location(
@@ -1341,6 +1359,7 @@ mod tests {
         );
     }
 
+    /// Verifies Display uses unknown for missing location.
     #[test]
     fn test_diagnostic_display_no_location() {
         let diag = LintDiagnostic::with_location(
@@ -1357,6 +1376,7 @@ mod tests {
         assert!(display.contains("[ERROR]"));
     }
 
+    /// Verifies diagnostic serializes all fields to JSON.
     #[test]
     fn test_diagnostic_serialization() {
         let diag = LintDiagnostic::with_location(
@@ -1378,6 +1398,7 @@ mod tests {
         assert_eq!(json["test_id"], "my_crate/lib:my_crate::test");
     }
 
+    /// Verifies serialization omits optional null fields.
     #[test]
     fn test_diagnostic_serialization_without_location() {
         let diag = LintDiagnostic::with_location(
@@ -1400,6 +1421,7 @@ mod tests {
     // LintResult Tests
     // =========================================================================
 
+    /// Verifies LintResult::new creates empty clean result.
     #[test]
     fn test_result_new() {
         let result = LintResult::new();
@@ -1409,6 +1431,7 @@ mod tests {
         assert!(result.is_clean());
     }
 
+    /// Verifies adding error diagnostic sets has_errors flag.
     #[test]
     fn test_result_add_diagnostic_error() {
         let mut result = LintResult::new();
@@ -1427,6 +1450,7 @@ mod tests {
         assert!(!result.is_clean());
     }
 
+    /// Verifies adding warning diagnostic sets has_warnings flag.
     #[test]
     fn test_result_add_diagnostic_warning() {
         let mut result = LintResult::new();
@@ -1444,6 +1468,7 @@ mod tests {
         assert_eq!(result.diagnostics.len(), 1);
     }
 
+    /// Verifies add_diagnostics adds multiple and updates flags.
     #[test]
     fn test_result_add_diagnostics() {
         let mut result = LintResult::new();
@@ -1458,6 +1483,7 @@ mod tests {
         assert_eq!(result.diagnostics.len(), 2);
     }
 
+    /// Verifies merge combines results and updates flags.
     #[test]
     fn test_result_merge() {
         let mut result1 = LintResult::new();
@@ -1487,6 +1513,7 @@ mod tests {
         assert_eq!(result1.diagnostics.len(), 2);
     }
 
+    /// Verifies error_count, warning_count, total_count are correct.
     #[test]
     fn test_result_counts() {
         let mut result = LintResult::new();
@@ -1520,6 +1547,7 @@ mod tests {
         assert_eq!(result.total_count(), 3);
     }
 
+    /// Verifies exit_code returns correct code based on diagnostics.
     #[test]
     fn test_result_exit_code() {
         let clean = LintResult::new();
@@ -1537,6 +1565,7 @@ mod tests {
         assert_eq!(with_errors.exit_code().code(), LintExitCode::VIOLATIONS);
     }
 
+    /// Verifies errors() and warnings() iterators filter correctly.
     #[test]
     fn test_result_iterators() {
         let mut result = LintResult::new();
@@ -1572,6 +1601,7 @@ mod tests {
         assert_eq!(warnings.len(), 2);
     }
 
+    /// Verifies summary formats counts with correct pluralization.
     #[test]
     fn test_result_summary() {
         // No issues
@@ -1780,6 +1810,7 @@ mod tests {
         }
     }
 
+    /// Verifies Linter::new creates linter with no rules.
     #[test]
     fn test_linter_new() {
         let linter = Linter::new();
@@ -1787,6 +1818,7 @@ mod tests {
         assert!(!linter.has_rules());
     }
 
+    /// Verifies add_rule increments rule count.
     #[test]
     fn test_linter_add_rule() {
         let mut linter = Linter::new();
@@ -1796,6 +1828,7 @@ mod tests {
         assert!(linter.has_rules());
     }
 
+    /// Verifies add_rules adds multiple rules at once.
     #[test]
     fn test_linter_add_rules() {
         let mut linter = Linter::new();
@@ -1807,6 +1840,7 @@ mod tests {
         assert_eq!(linter.rule_count(), 2);
     }
 
+    /// Verifies rule_ids returns IDs of all added rules.
     #[test]
     fn test_linter_rule_ids() {
         let mut linter = Linter::new();
@@ -1819,6 +1853,7 @@ mod tests {
         assert!(ids.contains(&"mock-require-tags"));
     }
 
+    /// Verifies run with no rules produces clean result.
     #[test]
     fn test_linter_run_no_rules() {
         let linter = Linter::new();
@@ -1830,6 +1865,7 @@ mod tests {
         assert_eq!(result.total_count(), 0);
     }
 
+    /// Verifies run with passing entry produces clean result.
     #[test]
     fn test_linter_run_no_violations() {
         let mut linter = Linter::new();
@@ -1843,6 +1879,7 @@ mod tests {
         assert!(!result.has_errors);
     }
 
+    /// Verifies run detects violations and creates diagnostics.
     #[test]
     fn test_linter_run_with_violations() {
         let mut linter = Linter::new();
@@ -1858,6 +1895,7 @@ mod tests {
         assert_eq!(result.diagnostics[0].rule_id, "mock-require-owner");
     }
 
+    /// Verifies run applies all rules to each entry.
     #[test]
     fn test_linter_run_multiple_rules() {
         let mut linter = Linter::new();
@@ -1873,6 +1911,7 @@ mod tests {
         assert!(!result.has_errors);
     }
 
+    /// Verifies run checks each entry independently.
     #[test]
     fn test_linter_run_multiple_entries() {
         let mut linter = Linter::new();
@@ -1889,6 +1928,7 @@ mod tests {
         assert_eq!(result.total_count(), 1);
     }
 
+    /// Verifies run with error rule produces VIOLATIONS exit code.
     #[test]
     fn test_linter_run_with_error_rule() {
         let mut linter = Linter::new();
@@ -1902,6 +1942,7 @@ mod tests {
         assert_eq!(result.exit_code().code(), LintExitCode::VIOLATIONS);
     }
 
+    /// Verifies run_single checks single entry against all rules.
     #[test]
     fn test_linter_run_single() {
         let mut linter = Linter::new();
@@ -1914,6 +1955,7 @@ mod tests {
         assert_eq!(result.total_count(), 2);
     }
 
+    /// Verifies Debug shows rule count and IDs.
     #[test]
     fn test_linter_debug() {
         let mut linter = Linter::new();
@@ -1929,6 +1971,7 @@ mod tests {
     // rules_from_config Tests
     // =========================================================================
 
+    /// Verifies default config returns only base rules R001-R004.
     #[test]
     fn test_rules_from_config_default() {
         use crate::config::TestCatalogConfig;
@@ -1947,6 +1990,7 @@ mod tests {
         assert!(!ids.contains(&"R006"));
     }
 
+    /// Verifies taxonomy with require_known_tags adds R005.
     #[test]
     fn test_rules_from_config_with_taxonomy_and_require_known_tags() {
         use crate::config::TestCatalogConfig;
@@ -1968,6 +2012,7 @@ require_known_tags = true
         assert!(!ids.contains(&"R006"));
     }
 
+    /// Verifies require_tags adds R006.
     #[test]
     fn test_rules_from_config_with_require_tags() {
         use crate::config::TestCatalogConfig;
@@ -1986,6 +2031,7 @@ require_tags = true
         assert!(ids.contains(&"R006"));
     }
 
+    /// Verifies full config enables all six rules.
     #[test]
     fn test_rules_from_config_full() {
         use crate::config::TestCatalogConfig;
@@ -2012,6 +2058,7 @@ require_tags = true
         assert!(ids.contains(&"R006"));
     }
 
+    /// Verifies taxonomy without require_known_tags skips R005.
     #[test]
     fn test_rules_from_config_taxonomy_without_require_known_tags() {
         use crate::config::TestCatalogConfig;
@@ -2030,6 +2077,7 @@ tags = ["unit", "integration"]
         assert!(!ids.contains(&"R005"));
     }
 
+    /// Verifies require_known_tags without taxonomy skips R005.
     #[test]
     fn test_rules_from_config_require_known_tags_without_taxonomy() {
         use crate::config::TestCatalogConfig;

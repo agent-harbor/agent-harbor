@@ -1127,6 +1127,7 @@ async fn e2e_translation_streaming_fidelity() -> Result<()> {
 mod unit_tests {
     use super::*;
 
+    /// Verifies all translation scenario YAML files exist on disk.
     #[tokio::test]
     async fn test_translation_scenarios_exist() {
         let openai_to_anthropic =
@@ -1169,6 +1170,7 @@ mod unit_tests {
         );
     }
 
+    /// Tests all translation scenarios load with correct name and tags.
     #[tokio::test]
     async fn test_translation_scenarios_load() -> Result<()> {
         // Test translation_openai_to_anthropic.yaml

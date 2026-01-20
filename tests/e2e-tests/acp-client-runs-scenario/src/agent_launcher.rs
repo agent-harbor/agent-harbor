@@ -346,6 +346,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Verifies AgentLauncher stores working directory correctly.
     #[test]
     fn test_agent_launcher_creation() {
         let temp_dir = TempDir::new().unwrap();
@@ -353,6 +354,7 @@ mod tests {
         assert_eq!(launcher.working_dir, temp_dir.path());
     }
 
+    /// Tests detect_available_agents returns valid list without panicking.
     #[test]
     fn test_detect_available_agents() {
         let temp_dir = TempDir::new().unwrap();
@@ -368,6 +370,7 @@ mod tests {
         let _available = available; // Suppress unused variable warning
     }
 
+    /// Verifies is_agent_available works for all agent types without panicking.
     #[test]
     fn test_is_agent_available() {
         let temp_dir = TempDir::new().unwrap();

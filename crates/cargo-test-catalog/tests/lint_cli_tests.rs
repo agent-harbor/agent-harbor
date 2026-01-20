@@ -111,9 +111,9 @@ fn test_lint_human_format_has_summary() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Test human format with empty workspace (no JSON files).
+/// Test human format with empty workspace (no test functions).
 ///
-/// Verifies graceful handling when no rustdoc JSON files exist.
+/// Verifies graceful handling when no test functions are found.
 #[test]
 fn test_lint_human_format_empty_workspace() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
@@ -150,11 +150,12 @@ fn test_lint_human_format_empty_workspace() -> anyhow::Result<()> {
         );
     }
 
-    // Should have warning about no JSON files in stderr
+    // Should have a note about no test functions found
+    // With source-based discovery (default), this appears in stderr as a Note
     let stderr = String::from_utf8(output.stderr.clone())?;
-    if !stderr.contains("No rustdoc JSON files found") {
+    if !stderr.contains("No test functions found") {
         panic_with_logs(
-            "Empty workspace should warn about missing JSON files",
+            "Empty workspace should note that no test functions were found",
             &log,
             &output,
         );

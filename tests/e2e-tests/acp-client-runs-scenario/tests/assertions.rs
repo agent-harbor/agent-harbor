@@ -41,6 +41,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/assertions")
 }
 
+/// Verifies assert.fs.exists correctly validates file creation.
 #[tokio::test]
 async fn e2e_assert_fs_exists() -> Result<()> {
     init();
@@ -83,6 +84,7 @@ async fn e2e_assert_fs_exists() -> Result<()> {
     Ok(())
 }
 
+/// Verifies assert.fs.not_exists correctly validates file absence.
 #[tokio::test]
 async fn e2e_assert_fs_not_exists() -> Result<()> {
     init();
@@ -119,6 +121,7 @@ async fn e2e_assert_fs_not_exists() -> Result<()> {
     Ok(())
 }
 
+/// Verifies assert.text.contains checks for text content in files.
 #[tokio::test]
 async fn e2e_assert_text_contains() -> Result<()> {
     init();
@@ -151,6 +154,7 @@ async fn e2e_assert_text_contains() -> Result<()> {
     Ok(())
 }
 
+/// Verifies assert.json.file with JSON pointer validates specific fields.
 #[tokio::test]
 async fn e2e_assert_json_pointer() -> Result<()> {
     init();
@@ -212,6 +216,7 @@ timeline:
     Ok(())
 }
 
+/// Verifies assert.git.commit checks commit message content.
 #[tokio::test]
 async fn e2e_assert_git_commit() -> Result<()> {
     init();
@@ -325,6 +330,7 @@ timeline:
     Ok(())
 }
 
+/// Verifies assert.acp.session validates stop_reason correctly.
 #[tokio::test]
 async fn e2e_assert_acp_stop_reason() -> Result<()> {
     init();
@@ -369,6 +375,7 @@ async fn e2e_assert_acp_stop_reason() -> Result<()> {
     Ok(())
 }
 
+/// Verifies assert.acp.session validates token usage correctly.
 #[tokio::test]
 async fn e2e_assert_acp_usage() -> Result<()> {
     init();
@@ -422,6 +429,7 @@ timeline:
 
 // Unit tests for assertion logic
 
+/// Tests that AssertionRunner can be instantiated with a path.
 #[test]
 fn test_assertion_runner_creation() {
     let temp_dir = TempDir::new().unwrap();
@@ -431,6 +439,7 @@ fn test_assertion_runner_creation() {
     assert!(std::ptr::addr_of!(runner) as usize > 0);
 }
 
+/// Tests that session results can be registered with the runner.
 #[test]
 fn test_session_result_registration() {
     let temp_dir = TempDir::new().unwrap();
@@ -445,6 +454,7 @@ fn test_session_result_registration() {
     // Session should be registered (verified by running assertions)
 }
 
+/// Tests fs.exists assertion passes when file exists.
 #[test]
 fn test_filesystem_exists_assertion_pass() {
     let temp_dir = TempDir::new().unwrap();
@@ -468,6 +478,7 @@ fn test_filesystem_exists_assertion_pass() {
     assert!(results.all_passed());
 }
 
+/// Tests fs.exists assertion fails when file is missing.
 #[test]
 fn test_filesystem_exists_assertion_fail() {
     let temp_dir = TempDir::new().unwrap();
@@ -490,6 +501,7 @@ fn test_filesystem_exists_assertion_fail() {
     assert_eq!(results.failed_count(), 1);
 }
 
+/// Tests fs.not_exists assertion passes when file is absent.
 #[test]
 fn test_filesystem_not_exists_assertion() {
     let temp_dir = TempDir::new().unwrap();

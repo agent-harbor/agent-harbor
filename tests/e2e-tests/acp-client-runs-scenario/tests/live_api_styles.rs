@@ -831,6 +831,7 @@ async fn e2e_live_anthropic_thinking_blocks() -> Result<()> {
 mod unit_tests {
     use super::*;
 
+    /// Verifies all API style scenario YAML files exist on disk.
     #[tokio::test]
     async fn test_api_style_scenarios_exist() {
         let openai = scenarios_dir().join("e2e").join("api_style_openai.yaml");
@@ -855,6 +856,7 @@ mod unit_tests {
         );
     }
 
+    /// Tests all API style scenarios load with correct name and tags.
     #[tokio::test]
     async fn test_api_style_scenarios_load() -> Result<()> {
         // Test api_style_openai.yaml
@@ -880,6 +882,7 @@ mod unit_tests {
         Ok(())
     }
 
+    /// Verifies API style scenarios have expected structure and events.
     #[test]
     fn test_api_style_scenario_structure() {
         // Verify anthropic scenario has thinking blocks

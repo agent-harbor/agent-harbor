@@ -544,6 +544,7 @@ pub fn init_test_tracing() {
 mod tests {
     use super::*;
 
+    /// Tests TestConfig builder sets command, args, timeout, and verbose.
     #[test]
     fn test_config_builder() {
         let config = TestConfig::new("test.yaml")
@@ -558,6 +559,7 @@ mod tests {
         assert!(config.verbose);
     }
 
+    /// Tests TestContext tracks available commands updates across sessions.
     #[test]
     fn test_available_commands_tracking() {
         // Create a minimal test context

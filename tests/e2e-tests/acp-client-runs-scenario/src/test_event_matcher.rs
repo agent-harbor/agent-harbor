@@ -730,6 +730,7 @@ mod tests {
         }
     }
 
+    /// Tests TestEventMatcher initializes at position 0 with empty text.
     #[test]
     fn test_matcher_creation() {
         let scenario = create_test_scenario();
@@ -740,6 +741,7 @@ mod tests {
         assert_eq!(matcher.accumulated_text(), "");
     }
 
+    /// Tests matching Text events accumulates content correctly.
     #[test]
     fn test_text_accumulation() {
         let scenario = create_test_scenario();
@@ -761,6 +763,7 @@ mod tests {
         assert_eq!(matcher.accumulated_text(), "Hello World!");
     }
 
+    /// Tests matching Thinking events accumulates content separately.
     #[test]
     fn test_thinking_accumulation() {
         let scenario = create_test_scenario();
@@ -776,6 +779,7 @@ mod tests {
         assert_eq!(matcher.accumulated_thinking(), "Let me think about this...");
     }
 
+    /// Tests tool use/result events track active calls and completion.
     #[test]
     fn test_tool_call_tracking() {
         let scenario = create_test_scenario();
@@ -807,6 +811,7 @@ mod tests {
         assert!(tracker.has_result);
     }
 
+    /// Tests Status events update last_state and completion flag.
     #[test]
     fn test_status_tracking() {
         let scenario = create_test_scenario();
@@ -831,6 +836,7 @@ mod tests {
         assert!(matcher.is_completion_received());
     }
 
+    /// Tests diagnostic_report includes position and accumulated text info.
     #[test]
     fn test_diagnostic_report() {
         let scenario = create_test_scenario();

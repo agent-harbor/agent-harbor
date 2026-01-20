@@ -244,6 +244,7 @@ where
 mod tests {
     use super::*;
 
+    /// Verifies new MatrixTestResults initializes with empty collections.
     #[test]
     fn test_matrix_test_results_new() {
         let results = MatrixTestResults::new();
@@ -253,6 +254,7 @@ mod tests {
         assert_eq!(results.total_count(), 0);
     }
 
+    /// Tests record_pass increments passed count and has_passes flag.
     #[test]
     fn test_matrix_test_results_record_pass() {
         let mut results = MatrixTestResults::new();
@@ -265,6 +267,7 @@ mod tests {
         assert_eq!(results.total_count(), 2);
     }
 
+    /// Tests record_failure stores agent type and error message.
     #[test]
     fn test_matrix_test_results_record_failure() {
         let mut results = MatrixTestResults::new();
@@ -277,6 +280,7 @@ mod tests {
         assert_eq!(results.failed[0].1, "Connection timeout");
     }
 
+    /// Tests record_skip stores agent type and skip reason variants.
     #[test]
     fn test_matrix_test_results_record_skip() {
         let mut results = MatrixTestResults::new();
@@ -291,6 +295,7 @@ mod tests {
         assert_eq!(results.skipped[0].1, SkipReason::AgentNotAvailable);
     }
 
+    /// Tests summary() includes passed, failed, and skipped counts.
     #[test]
     fn test_matrix_test_results_summary() {
         let mut results = MatrixTestResults::new();
@@ -304,6 +309,7 @@ mod tests {
         assert!(summary.contains("Skipped: 1"));
     }
 
+    /// Verifies SkipReason Display outputs human-readable messages.
     #[test]
     fn test_skip_reason_display() {
         let reason1 = SkipReason::AgentNotAvailable;
@@ -313,6 +319,7 @@ mod tests {
         assert_eq!(reason2.to_string(), "Scenario incompatible: Needs thinking");
     }
 
+    /// Tests matrix runner produces results for all agents in list.
     #[tokio::test]
     async fn test_matrix_runner_skip_unavailable() {
         // This test verifies that the matrix runner skips agents that aren't available
@@ -334,6 +341,7 @@ mod tests {
         // We're just verifying the runner handles them properly
     }
 
+    /// Tests matrix runner collects pass/skip results from test functions.
     #[tokio::test]
     async fn test_matrix_runner_collect_results() {
         // Test that the matrix runner properly collects results from test functions

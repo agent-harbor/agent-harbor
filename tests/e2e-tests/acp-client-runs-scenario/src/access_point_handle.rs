@@ -385,6 +385,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Verifies builder fails without agent commands or standard agents.
     #[tokio::test]
     async fn test_builder_validation() {
         let tmpdir = TempDir::new().unwrap();
@@ -402,6 +403,7 @@ mod tests {
         assert_eq!(builder.agent_cmds.len(), 1);
     }
 
+    /// Tests fluent API for chaining builder methods.
     #[test]
     fn test_builder_fluent_api() {
         let socket_path = PathBuf::from("/tmp/test.sock");

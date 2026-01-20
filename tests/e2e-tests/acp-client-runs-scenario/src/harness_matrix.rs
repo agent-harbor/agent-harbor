@@ -645,6 +645,7 @@ async fn run_scenario_with_harness(
 mod tests {
     use super::*;
 
+    /// Tests name() returns correct string for all harness type variants.
     #[test]
     fn test_harness_type_name() {
         assert_eq!(HarnessType::AcpClient.name(), "AcpClient");
@@ -652,6 +653,7 @@ mod tests {
         assert_eq!(HarnessType::RestTask.name(), "RestTask");
     }
 
+    /// Verifies HarnessType::all() returns all three harness variants.
     #[test]
     fn test_harness_type_all() {
         let all = HarnessType::all();
@@ -661,6 +663,7 @@ mod tests {
         assert!(all.contains(&HarnessType::RestTask));
     }
 
+    /// Tests Display implementation outputs harness type names correctly.
     #[test]
     fn test_harness_type_display() {
         assert_eq!(format!("{}", HarnessType::AcpClient), "AcpClient");
@@ -668,6 +671,7 @@ mod tests {
         assert_eq!(format!("{}", HarnessType::RestTask), "RestTask");
     }
 
+    /// Tests is_available() returns correct platform-dependent availability.
     #[test]
     fn test_harness_type_availability() {
         // AcpClient should always be available
@@ -684,6 +688,7 @@ mod tests {
         assert!(HarnessType::RestTask.is_available());
     }
 
+    /// Verifies new HarnessMatrixResults initializes with zero counts.
     #[test]
     fn test_harness_matrix_results_new() {
         let results = HarnessMatrixResults::new(
@@ -698,6 +703,7 @@ mod tests {
         assert!(!results.has_failures());
     }
 
+    /// Tests recording success, skip, and failure updates counts correctly.
     #[test]
     fn test_harness_matrix_results_record() {
         use chrono::Utc;
@@ -725,6 +731,7 @@ mod tests {
         assert!(!results.all_passed());
     }
 
+    /// Tests empty results pass parity check (nothing to compare).
     #[test]
     fn test_parity_check_empty() {
         let results = HarnessMatrixResults::new(AgentType::OpenCode, vec![]);
@@ -732,6 +739,7 @@ mod tests {
         assert!(results.has_parity());
     }
 
+    /// Tests single harness passes parity check (nothing to compare against).
     #[test]
     fn test_parity_check_single_harness() {
         use chrono::Utc;
@@ -750,6 +758,7 @@ mod tests {
         assert!(results.has_parity());
     }
 
+    /// Tests parity passes when harnesses produce same event count/types.
     #[test]
     fn test_parity_check_similar_events() {
         use chrono::Utc;
@@ -791,6 +800,7 @@ mod tests {
         assert!(results.has_parity());
     }
 
+    /// Tests parity_report includes agent name, harnesses, and skip reasons.
     #[test]
     fn test_parity_report() {
         use chrono::Utc;
@@ -813,6 +823,7 @@ mod tests {
         assert!(report.contains("Not available"));
     }
 
+    /// Tests summary() includes agent name and passed count.
     #[test]
     fn test_summary() {
         use chrono::Utc;

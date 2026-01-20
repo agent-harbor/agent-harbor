@@ -356,6 +356,7 @@ impl Default for TerminalManager {
 mod tests {
     use super::*;
 
+    /// Tests truncate_output handles max size and UTF-8 boundaries.
     #[test]
     fn test_truncate_output() {
         // Test basic truncation
@@ -369,6 +370,7 @@ mod tests {
         assert!(truncated.is_ascii() || truncated.chars().all(|c| !c.is_ascii()));
     }
 
+    /// Tests terminal create, get_output, and release lifecycle.
     #[tokio::test]
     async fn test_terminal_lifecycle() {
         let mut manager = TerminalManager::new();
@@ -398,6 +400,7 @@ mod tests {
         assert!(manager.get_output(&id).await.is_err());
     }
 
+    /// Tests terminal processes registered execution data events correctly.
     #[tokio::test]
     async fn test_terminal_with_execution_data() {
         let mut manager = TerminalManager::new();
@@ -446,6 +449,7 @@ mod tests {
         manager.release_terminal(&id).await.unwrap();
     }
 
+    /// Tests get_output truncates large output and sets truncated flag.
     #[tokio::test]
     async fn test_output_truncation() {
         let mut manager = TerminalManager::new();

@@ -569,6 +569,7 @@ mod tests {
     // is_directive_line tests
     // =========================================================================
 
+    /// Verifies is_directive_line detects @tag directives.
     #[test]
     fn test_is_directive_line_tag() {
         assert!(is_directive_line("@tag smoke"));
@@ -577,24 +578,28 @@ mod tests {
         assert!(is_directive_line("@tag <smoke>")); // bracketed value
     }
 
+    /// Verifies is_directive_line detects @owner directives.
     #[test]
     fn test_is_directive_line_owner() {
         assert!(is_directive_line("@owner team-a"));
         assert!(is_directive_line("@owner <platform-team>"));
     }
 
+    /// Verifies is_directive_line detects @ticket directives.
     #[test]
     fn test_is_directive_line_ticket() {
         assert!(is_directive_line("@ticket JIRA-1234"));
         assert!(is_directive_line("@ticket <GH-123>"));
     }
 
+    /// Verifies is_directive_line detects @timeout directives.
     #[test]
     fn test_is_directive_line_timeout() {
         assert!(is_directive_line("@timeout 30s"));
         assert!(is_directive_line("@timeout <5m>"));
     }
 
+    /// Verifies is_directive_line returns false for non-directives.
     #[test]
     fn test_is_directive_line_not_directive() {
         assert!(!is_directive_line("This is not a directive"));
@@ -608,6 +613,7 @@ mod tests {
     // parse_directive_line tests
     // =========================================================================
 
+    /// Verifies parse_directive_line extracts @tag name and value.
     #[test]
     fn test_parse_directive_line_tag() {
         assert_eq!(
@@ -620,6 +626,7 @@ mod tests {
         );
     }
 
+    /// Verifies parse_directive_line extracts @owner name and value.
     #[test]
     fn test_parse_directive_line_owner() {
         assert_eq!(
@@ -628,6 +635,7 @@ mod tests {
         );
     }
 
+    /// Verifies parse_directive_line extracts @ticket name and value.
     #[test]
     fn test_parse_directive_line_ticket() {
         assert_eq!(
@@ -636,6 +644,7 @@ mod tests {
         );
     }
 
+    /// Verifies parse_directive_line extracts @timeout name and value.
     #[test]
     fn test_parse_directive_line_timeout() {
         assert_eq!(
@@ -648,12 +657,14 @@ mod tests {
         );
     }
 
+    /// Verifies parse_directive_line returns None for directives without value.
     #[test]
     fn test_parse_directive_line_no_value() {
         assert_eq!(parse_directive_line("@tag"), None);
         assert_eq!(parse_directive_line("@tag "), None);
     }
 
+    /// Verifies parse_directive_line returns None for non-directives.
     #[test]
     fn test_parse_directive_line_not_directive() {
         assert_eq!(parse_directive_line("not a directive"), None);
@@ -664,6 +675,7 @@ mod tests {
     // validate_tag_slug tests
     // =========================================================================
 
+    /// Verifies validate_tag_slug accepts valid lowercase-alphanumeric slugs.
     #[test]
     fn test_validate_tag_slug_valid() {
         assert!(validate_tag_slug("smoke").is_ok());
@@ -676,6 +688,7 @@ mod tests {
         assert!(validate_tag_slug("a".repeat(32).as_str()).is_ok()); // max length
     }
 
+    /// Verifies validate_tag_slug rejects slugs starting with invalid chars.
     #[test]
     fn test_validate_tag_slug_invalid_start() {
         let result = validate_tag_slug("-invalid");
@@ -691,6 +704,7 @@ mod tests {
         assert!(result.unwrap_err().contains("must start with"));
     }
 
+    /// Verifies validate_tag_slug rejects slugs with invalid characters.
     #[test]
     fn test_validate_tag_slug_invalid_chars() {
         let result = validate_tag_slug("has space");
@@ -706,6 +720,7 @@ mod tests {
         assert!(result.unwrap_err().contains("invalid character"));
     }
 
+    /// Verifies validate_tag_slug rejects slugs exceeding 32 characters.
     #[test]
     fn test_validate_tag_slug_too_long() {
         let long_slug = "a".repeat(33);
@@ -714,6 +729,7 @@ mod tests {
         assert!(result.unwrap_err().contains("exceeds maximum length"));
     }
 
+    /// Verifies validate_tag_slug rejects empty slugs.
     #[test]
     fn test_validate_tag_slug_empty() {
         let result = validate_tag_slug("");
@@ -725,6 +741,7 @@ mod tests {
     // parse_directives tests
     // =========================================================================
 
+    /// Verifies parse_directives extracts single @tag directive.
     #[test]
     fn test_parse_directives_single_tag() {
         let docs = "Test summary.\n@tag smoke\n\nDetails here.";
@@ -737,6 +754,7 @@ mod tests {
         assert!(result.errors.is_empty());
     }
 
+    /// Verifies parse_directives collects multiple @tag directives.
     #[test]
     fn test_parse_directives_multiple_tags() {
         let docs = "@tag smoke\n@tag regression\n@tag slow";
@@ -746,6 +764,7 @@ mod tests {
         assert!(result.errors.is_empty());
     }
 
+    /// Verifies parse_directives extracts all directive types.
     #[test]
     fn test_parse_directives_all_types() {
         let docs = "Test summary.\n\
@@ -765,6 +784,7 @@ mod tests {
         assert!(result.errors.is_empty());
     }
 
+    /// Verifies parse_directives removes directive lines from cleaned docs.
     #[test]
     fn test_parse_directives_cleaned_docs() {
         let docs = "Test summary.\n@tag smoke\n\nDetails here.";
@@ -777,6 +797,7 @@ mod tests {
         assert!(!cleaned.contains("smoke"));
     }
 
+    /// Verifies parse_directives reports errors for invalid tag slugs.
     #[test]
     fn test_parse_directives_invalid_slug() {
         let docs = "@tag InvalidSlug\n@tag valid-slug";
@@ -791,6 +812,7 @@ mod tests {
         assert!(result.errors[0].message.contains("must start with"));
     }
 
+    /// Verifies last @owner value wins when multiple present.
     #[test]
     fn test_parse_directives_owner_overwrite() {
         let docs = "@owner team-a\n@owner team-b";
@@ -800,6 +822,7 @@ mod tests {
         assert_eq!(result.directives.owner, Some("team-b".to_string()));
     }
 
+    /// Verifies cleaned_docs is None when all lines are directives.
     #[test]
     fn test_parse_directives_empty_after_cleanup() {
         let docs = "@tag smoke\n@owner team";
@@ -809,6 +832,7 @@ mod tests {
         assert!(result.cleaned_docs.is_none());
     }
 
+    /// Verifies unknown directives are kept in cleaned docs.
     #[test]
     fn test_parse_directives_unknown_ignored() {
         let docs = "Summary.\n@unknown foo\n@tag smoke";
@@ -826,6 +850,7 @@ mod tests {
         assert!(cleaned.contains("@unknown foo"));
     }
 
+    /// Verifies parse_directives handles spec example correctly.
     #[test]
     fn test_parse_directives_example_from_spec() {
         let docs = "Test that validates user authentication.\n\
@@ -851,6 +876,7 @@ mod tests {
         assert!(!cleaned.contains("@timeout"));
     }
 
+    /// Verifies parse_directives preserves paragraph structure in docs.
     #[test]
     fn test_parse_directives_preserves_paragraph_structure() {
         let docs = "Summary line.\n\nFirst paragraph.\n\n@tag smoke\n\nSecond paragraph.";

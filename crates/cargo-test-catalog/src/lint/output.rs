@@ -426,6 +426,7 @@ mod tests {
     // OutputFormat Tests
     // =========================================================================
 
+    /// Verifies OutputFormat parses human case-insensitively.
     #[test]
     fn test_output_format_from_str_human() {
         assert_eq!(
@@ -442,6 +443,7 @@ mod tests {
         );
     }
 
+    /// Verifies OutputFormat parses json case-insensitively.
     #[test]
     fn test_output_format_from_str_json() {
         assert_eq!("json".parse::<OutputFormat>().unwrap(), OutputFormat::Json);
@@ -449,6 +451,7 @@ mod tests {
         assert_eq!("Json".parse::<OutputFormat>().unwrap(), OutputFormat::Json);
     }
 
+    /// Verifies OutputFormat rejects invalid format names.
     #[test]
     fn test_output_format_from_str_invalid() {
         let result = "xml".parse::<OutputFormat>();
@@ -456,12 +459,14 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("Unsupported output format"));
     }
 
+    /// Verifies OutputFormat Display produces lowercase names.
     #[test]
     fn test_output_format_display() {
         assert_eq!(format!("{}", OutputFormat::Human), "human");
         assert_eq!(format!("{}", OutputFormat::Json), "json");
     }
 
+    /// Verifies OutputFormat::default is Human.
     #[test]
     fn test_output_format_default() {
         assert_eq!(OutputFormat::default(), OutputFormat::Human);
@@ -471,6 +476,7 @@ mod tests {
     // Human Format Tests
     // =========================================================================
 
+    /// Verifies human format shows zero counts for empty result.
     #[test]
     fn test_format_human_empty() {
         let result = LintResult::new();
@@ -479,6 +485,7 @@ mod tests {
         assert!(output.contains("0 errors, 0 warnings"));
     }
 
+    /// Verifies human format displays error with file, line, rule, message.
     #[test]
     fn test_format_human_single_error() {
         let mut result = LintResult::new();
@@ -501,6 +508,7 @@ mod tests {
         assert!(output.contains("1 error, 0 warnings"));
     }
 
+    /// Verifies human format displays warning with correct tag.
     #[test]
     fn test_format_human_single_warning() {
         let mut result = LintResult::new();
@@ -520,6 +528,7 @@ mod tests {
         assert!(output.contains("0 errors, 1 warning"));
     }
 
+    /// Verifies human format handles mixed errors and warnings.
     #[test]
     fn test_format_human_mixed() {
         let mut result = LintResult::new();
@@ -547,6 +556,7 @@ mod tests {
         assert!(output.contains("1 error, 1 warning"));
     }
 
+    /// Verifies human format shows unknown for missing location.
     #[test]
     fn test_format_human_no_location() {
         let mut result = LintResult::new();
@@ -564,6 +574,7 @@ mod tests {
         assert!(output.contains("<unknown>:"));
     }
 
+    /// Verifies human format counts multiple errors correctly.
     #[test]
     fn test_format_human_multiple_errors() {
         let mut result = LintResult::new();
@@ -583,6 +594,7 @@ mod tests {
         assert!(output.contains("3 errors, 0 warnings"));
     }
 
+    /// Verifies human format counts multiple warnings correctly.
     #[test]
     fn test_format_human_multiple_warnings() {
         let mut result = LintResult::new();
@@ -606,26 +618,31 @@ mod tests {
     // Summary Format Tests
     // =========================================================================
 
+    /// Verifies summary shows zero counts correctly.
     #[test]
     fn test_format_summary_human_zero() {
         assert_eq!(format_summary_human(0, 0), "0 errors, 0 warnings");
     }
 
+    /// Verifies summary uses singular error for count of 1.
     #[test]
     fn test_format_summary_human_singular_error() {
         assert_eq!(format_summary_human(1, 0), "1 error, 0 warnings");
     }
 
+    /// Verifies summary uses singular warning for count of 1.
     #[test]
     fn test_format_summary_human_singular_warning() {
         assert_eq!(format_summary_human(0, 1), "0 errors, 1 warning");
     }
 
+    /// Verifies summary uses singular for both when counts are 1.
     #[test]
     fn test_format_summary_human_both_singular() {
         assert_eq!(format_summary_human(1, 1), "1 error, 1 warning");
     }
 
+    /// Verifies summary uses plural when counts are greater than 1.
     #[test]
     fn test_format_summary_human_plural() {
         assert_eq!(format_summary_human(2, 3), "2 errors, 3 warnings");
@@ -635,6 +652,7 @@ mod tests {
     // JSON Format Tests
     // =========================================================================
 
+    /// Verifies JSON format produces valid output for empty result.
     #[test]
     fn test_format_json_empty() {
         let result = LintResult::new();
@@ -652,6 +670,7 @@ mod tests {
         assert_eq!(parsed["summary"]["warnings"], 0);
     }
 
+    /// Verifies JSON format includes all diagnostic fields.
     #[test]
     fn test_format_json_with_diagnostics() {
         let mut result = LintResult::new();
@@ -684,6 +703,7 @@ mod tests {
         assert_eq!(parsed["summary"]["warnings"], 0);
     }
 
+    /// Verifies JSON format counts errors and warnings separately.
     #[test]
     fn test_format_json_mixed_severities() {
         let mut result = LintResult::new();
@@ -712,6 +732,7 @@ mod tests {
         assert_eq!(parsed["summary"]["warnings"], 1);
     }
 
+    /// Verifies JSON format omits file and line when not present.
     #[test]
     fn test_format_json_no_location() {
         let mut result = LintResult::new();
@@ -739,6 +760,7 @@ mod tests {
     // format_diagnostics Dispatch Tests
     // =========================================================================
 
+    /// Verifies format_diagnostics dispatches to human formatter.
     #[test]
     fn test_format_diagnostics_human() {
         let result = LintResult::new();
@@ -747,6 +769,7 @@ mod tests {
         assert!(output.contains("0 errors, 0 warnings"));
     }
 
+    /// Verifies format_diagnostics dispatches to JSON formatter.
     #[test]
     fn test_format_diagnostics_json() {
         let result = LintResult::new();
@@ -761,6 +784,7 @@ mod tests {
     // JsonOutput Tests
     // =========================================================================
 
+    /// Verifies JsonOutput::from_result converts LintResult correctly.
     #[test]
     fn test_json_output_from_result() {
         let mut result = LintResult::new();

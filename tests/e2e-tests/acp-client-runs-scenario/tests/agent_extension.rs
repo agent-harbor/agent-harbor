@@ -241,6 +241,7 @@ impl Default for AgentCatalog {
     }
 }
 
+/// Verifies agent catalog contains expected entries and configuration fields.
 #[tokio::test]
 async fn test_agent_catalog_structure() -> Result<()> {
     init();
@@ -266,6 +267,7 @@ async fn test_agent_catalog_structure() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that agent quirks are properly documented and queryable.
 #[tokio::test]
 async fn test_agent_quirk_handling() -> Result<()> {
     init();
@@ -298,6 +300,7 @@ async fn test_agent_quirk_handling() -> Result<()> {
     Ok(())
 }
 
+/// Verifies scenarios can specify agent requirements via tags.
 #[tokio::test]
 async fn test_scenario_agent_compatibility() -> Result<()> {
     init();
@@ -361,6 +364,7 @@ timeline:
     Ok(())
 }
 
+/// Verifies agents can specify API style preferences (OpenAI/Anthropic).
 #[tokio::test]
 async fn test_agent_api_style_preference() -> Result<()> {
     init();
@@ -396,6 +400,7 @@ async fn test_agent_api_style_preference() -> Result<()> {
     Ok(())
 }
 
+/// Verifies agent configurations can specify required environment variables.
 #[tokio::test]
 async fn test_agent_environment_variables() -> Result<()> {
     init();
@@ -427,6 +432,7 @@ async fn test_agent_environment_variables() -> Result<()> {
     Ok(())
 }
 
+/// Verifies all agents can be listed from the catalog.
 #[tokio::test]
 async fn test_agent_list_all() -> Result<()> {
     init();
@@ -448,6 +454,7 @@ async fn test_agent_list_all() -> Result<()> {
 
 // Unit tests for agent configuration
 
+/// Tests that agent configurations can be serialized and deserialized.
 #[test]
 fn test_agent_config_serialization() {
     // Test that agent configurations can be serialized/deserialized
@@ -481,6 +488,7 @@ fn test_agent_config_serialization() {
     assert_eq!(deserialized.quirks.len(), 1);
 }
 
+/// Tests that quirks can be identified by their unique ID.
 #[test]
 fn test_quirk_identification() {
     // Test that quirks can be identified by ID
@@ -516,6 +524,7 @@ fn test_quirk_identification() {
     assert!(!has_quirk3);
 }
 
+/// Tests that API style enum variants compare correctly.
 #[test]
 fn test_api_style_matching() {
     // Test that API styles can be matched correctly

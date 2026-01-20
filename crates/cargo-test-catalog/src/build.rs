@@ -391,6 +391,7 @@ pub fn execute_build(config: &BuildConfig) -> Result<BuildResult> {
 mod tests {
     use super::*;
 
+    /// Verifies BuildConfig defaults to None workspace and no force.
     #[test]
     fn test_build_config_default() {
         let config = BuildConfig::default();
@@ -398,6 +399,7 @@ mod tests {
         assert!(!config.force);
     }
 
+    /// Verifies BuildConfig::new properly sets workspace_path and force flag.
     #[test]
     fn test_build_config_new() {
         let config = BuildConfig::new(Some(PathBuf::from("/tmp/test")), true);
@@ -405,6 +407,7 @@ mod tests {
         assert!(config.force);
     }
 
+    /// Verifies effective_workspace_path uses current directory when None.
     #[test]
     fn test_effective_workspace_path_uses_current_dir_when_none() {
         let config = BuildConfig::default();
@@ -415,6 +418,7 @@ mod tests {
         assert!(path.is_absolute());
     }
 
+    /// Verifies effective_workspace_path returns error for invalid path.
     #[test]
     fn test_effective_workspace_path_with_invalid_path() {
         let config = BuildConfig::new(Some(PathBuf::from("/nonexistent/path/12345")), false);

@@ -74,6 +74,7 @@ fn source_for(id: &str, file: &str) -> HashMap<String, PathBuf> {
 // Y001: Missing Description Tests
 // =============================================================================
 
+/// Verifies Y001 fires when test description is empty.
 #[test]
 fn test_y001_missing_description() {
     // Test that Y001 fires when description is empty
@@ -94,6 +95,7 @@ fn test_y001_missing_description() {
     assert_eq!(diag.test_id, "ext/test_no_desc");
 }
 
+/// Verifies Y001 fires when description contains only whitespace.
 #[test]
 fn test_y001_whitespace_only_description() {
     // Test that Y001 fires when description is whitespace-only
@@ -108,6 +110,7 @@ fn test_y001_whitespace_only_description() {
     );
 }
 
+/// Verifies Y001 passes when description is valid.
 #[test]
 fn test_y001_valid_description() {
     // Test that Y001 passes for valid description
@@ -126,6 +129,7 @@ fn test_y001_valid_description() {
 // Y002: Invalid Slug Tests
 // =============================================================================
 
+/// Verifies Y002 fires for tags with invalid slug format.
 #[test]
 fn test_y002_invalid_slug() {
     // Test that Y002 fires for tags with invalid slug format
@@ -142,6 +146,7 @@ fn test_y002_invalid_slug() {
     assert_eq!(diagnostics[0].file, Some("tests.yml".to_string()));
 }
 
+/// Verifies Y002 fires for each invalid tag slug.
 #[test]
 fn test_y002_multiple_invalid_slugs() {
     // Test that Y002 fires for multiple invalid tags
@@ -161,6 +166,7 @@ fn test_y002_multiple_invalid_slugs() {
     }
 }
 
+/// Verifies Y002 passes for valid tag slugs.
 #[test]
 fn test_y002_valid_slugs() {
     // Test that Y002 passes for valid tags
@@ -182,6 +188,7 @@ fn test_y002_valid_slugs() {
     assert!(diagnostics.is_empty(), "Y002 should pass for valid slugs");
 }
 
+/// Verifies Y002 fires for empty tag slug.
 #[test]
 fn test_y002_empty_slug() {
     // Test that Y002 fires for empty tag
@@ -193,6 +200,7 @@ fn test_y002_empty_slug() {
     assert_eq!(diagnostics.len(), 1, "Y002 should fire for empty slug");
 }
 
+/// Verifies Y002 fires for slug exceeding 32 characters.
 #[test]
 fn test_y002_slug_too_long() {
     // Test that Y002 fires for slug exceeding 32 characters
@@ -209,6 +217,7 @@ fn test_y002_slug_too_long() {
 // Y003: Duplicate Tags Tests
 // =============================================================================
 
+/// Verifies Y003 fires when duplicate tags are present.
 #[test]
 fn test_y003_duplicate_tags() {
     // Test that Y003 fires when same tag appears multiple times
@@ -230,6 +239,7 @@ fn test_y003_duplicate_tags() {
     assert_eq!(diagnostics[0].file, Some("tests.yml".to_string()));
 }
 
+/// Verifies Y003 fires separately for each duplicate tag.
 #[test]
 fn test_y003_multiple_duplicate_tags() {
     // Test that Y003 fires for multiple different duplicate tags
@@ -260,6 +270,7 @@ fn test_y003_multiple_duplicate_tags() {
     );
 }
 
+/// Verifies Y003 passes when all tags are unique.
 #[test]
 fn test_y003_unique_tags() {
     // Test that Y003 passes for unique tags
@@ -276,6 +287,7 @@ fn test_y003_unique_tags() {
     assert!(diagnostics.is_empty(), "Y003 should pass for unique tags");
 }
 
+/// Verifies Y003 reports once even if tag appears three or more times.
 #[test]
 fn test_y003_triple_duplicate() {
     // Test that Y003 reports duplicate only once even if tag appears 3+ times
@@ -300,6 +312,7 @@ fn test_y003_triple_duplicate() {
 // Y004: Command Not Found Tests
 // =============================================================================
 
+/// Verifies Y004 fires for nonexistent command.
 #[test]
 fn test_y004_command_not_found() {
     // Test that Y004 fires for nonexistent command
@@ -319,6 +332,7 @@ fn test_y004_command_not_found() {
     assert!(diag.message.contains("not found"));
 }
 
+/// Verifies Y004 passes for existing commands like echo.
 #[test]
 fn test_y004_command_exists() {
     // Test that Y004 passes for common commands that should exist
@@ -337,6 +351,7 @@ fn test_y004_command_exists() {
     );
 }
 
+/// Verifies Y004 fires for nonexistent file path command.
 #[test]
 fn test_y004_path_command_not_found() {
     // Test that Y004 fires for nonexistent file path command
@@ -355,6 +370,7 @@ fn test_y004_path_command_not_found() {
 // Y005: Invalid Timeout Tests
 // =============================================================================
 
+/// Verifies Y005 fires for invalid timeout format.
 #[test]
 fn test_y005_invalid_timeout() {
     // Test that Y005 fires for invalid timeout format
@@ -372,6 +388,7 @@ fn test_y005_invalid_timeout() {
     assert_eq!(diag.file, Some("tests.yml".to_string()));
 }
 
+/// Verifies Y005 fires for timeout without time unit.
 #[test]
 fn test_y005_missing_unit() {
     // Test that Y005 fires for timeout without unit
@@ -387,6 +404,7 @@ fn test_y005_missing_unit() {
     assert!(diagnostic.unwrap().message.contains("missing time unit"));
 }
 
+/// Verifies Y005 fires for zero timeout value.
 #[test]
 fn test_y005_zero_timeout() {
     // Test that Y005 fires for zero timeout
@@ -398,6 +416,7 @@ fn test_y005_zero_timeout() {
     assert!(diagnostic.is_some(), "Y005 should fire for zero timeout");
 }
 
+/// Verifies Y005 passes for valid timeout formats like 30s, 5m, 1h.
 #[test]
 fn test_y005_valid_timeouts() {
     // Test that Y005 passes for valid timeout formats
@@ -416,6 +435,7 @@ fn test_y005_valid_timeouts() {
     }
 }
 
+/// Verifies Y005 passes when timeout is not specified.
 #[test]
 fn test_y005_no_timeout() {
     // Test that Y005 passes when no timeout is set
@@ -434,6 +454,7 @@ fn test_y005_no_timeout() {
 // Y006: Duplicate ID Tests
 // =============================================================================
 
+/// Verifies Y006 fires when same test ID appears in multiple files.
 #[test]
 fn test_y006_duplicate_id() {
     // Test that Y006 fires when same ID appears in multiple files
@@ -455,6 +476,7 @@ fn test_y006_duplicate_id() {
     assert!(diagnostics[0].message.contains("file2.yml"));
 }
 
+/// Verifies Y006 passes when all test IDs are unique.
 #[test]
 fn test_y006_unique_ids() {
     // Test that Y006 passes for unique IDs across files
@@ -470,6 +492,7 @@ fn test_y006_unique_ids() {
     assert!(diagnostics.is_empty(), "Y006 should pass for unique IDs");
 }
 
+/// Verifies Y006 fires separately for each duplicate ID.
 #[test]
 fn test_y006_multiple_duplicates() {
     // Test that Y006 fires for multiple different duplicate IDs
@@ -495,6 +518,7 @@ fn test_y006_multiple_duplicates() {
 // Integration Tests: lint_yaml_tests
 // =============================================================================
 
+/// Verifies lint_yaml_tests returns clean result for valid tests.
 #[test]
 fn test_lint_yaml_tests_no_issues() {
     // Test that lint_yaml_tests returns clean result for valid tests
@@ -516,6 +540,7 @@ fn test_lint_yaml_tests_no_issues() {
     );
 }
 
+/// Verifies lint_yaml_tests detects multiple violations at once.
 #[test]
 fn test_lint_yaml_tests_multiple_issues() {
     // Test that lint_yaml_tests catches multiple issues
@@ -559,6 +584,7 @@ fn test_lint_yaml_tests_multiple_issues() {
     assert_eq!(y005_count, 1, "Should have 1 Y005 error");
 }
 
+/// Verifies lint summary accurately reflects error and warning counts.
 #[test]
 fn test_lint_yaml_tests_summary() {
     // Test that summary accurately reflects the results
@@ -586,6 +612,7 @@ fn test_lint_yaml_tests_summary() {
     );
 }
 
+/// Verifies command existence check produces Y004 for missing commands.
 #[test]
 fn test_lint_yaml_tests_with_command_check() {
     // Test that command check is applied when not skipped
@@ -605,6 +632,7 @@ fn test_lint_yaml_tests_with_command_check() {
     assert_eq!(y004_count, 1, "Should have Y004 warning for bad command");
 }
 
+/// Verifies fully compliant test definition passes all lint rules.
 #[test]
 fn test_lint_yaml_tests_all_rules_pass() {
     // Test a fully compliant test definition

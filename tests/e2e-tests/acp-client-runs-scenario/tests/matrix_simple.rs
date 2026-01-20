@@ -266,6 +266,7 @@ async fn matrix_simple_text() -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Tests scenarios_dir() returns a valid existing path.
     #[test]
     fn test_scenarios_dir_exists() {
         // Verify scenarios_dir() helper returns a valid path
@@ -278,6 +279,7 @@ mod tests {
         assert!(dir.is_dir(), "Scenarios path should be a directory");
     }
 
+    /// Verifies simple_text.yaml scenario file exists on disk.
     #[test]
     fn test_simple_text_scenario_exists() {
         // Verify the simple_text.yaml scenario file exists
@@ -290,6 +292,7 @@ mod tests {
         assert!(scenario_file.is_file(), "simple_text.yaml should be a file");
     }
 
+    /// Verifies agent matrix includes all 5 agent types with correct properties.
     #[test]
     fn test_agent_matrix_complete() {
         // Document the agent matrix - includes all 4 production agent types + MockAgent
@@ -326,6 +329,7 @@ mod tests {
         );
     }
 
+    /// Documents coverage mapping: old individual tests to new matrix tests.
     #[test]
     fn test_matrix_coverage_documented() {
         // This test documents the equivalence mapping:

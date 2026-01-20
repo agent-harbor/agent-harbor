@@ -744,6 +744,7 @@ async fn e2e_live_tool_call_failure() -> Result<()> {
 mod unit_tests {
     use super::*;
 
+    /// Verifies all tool scenario YAML files exist on disk.
     #[tokio::test]
     async fn test_tool_scenarios_exist() {
         let tool_read = scenarios_dir().join("e2e").join("tool_read_file.yaml");
@@ -775,6 +776,7 @@ mod unit_tests {
         );
     }
 
+    /// Tests all tool scenarios load with correct name and tags.
     #[tokio::test]
     async fn test_tool_scenarios_load() -> Result<()> {
         // Test tool_read_file.yaml
@@ -805,6 +807,7 @@ mod unit_tests {
         Ok(())
     }
 
+    /// Verifies tool scenarios have expected structure and events.
     #[test]
     fn test_tool_scenario_structure() {
         // This test verifies that the scenario structure matches expectations

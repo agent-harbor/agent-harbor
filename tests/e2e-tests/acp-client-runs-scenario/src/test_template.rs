@@ -307,6 +307,7 @@ async fn authenticate_agent(agent_type: AgentType, connection: &impl acp::Agent)
 mod tests {
     use super::*;
 
+    /// Verifies Codex agent capabilities report requires_auth as true.
     #[test]
     fn test_authenticate_agent_codex_requires_auth() {
         // Verify that Codex is marked as requiring auth
@@ -316,6 +317,7 @@ mod tests {
         );
     }
 
+    /// Verifies OpenCode agent capabilities report requires_auth as false.
     #[test]
     fn test_authenticate_agent_opencode_no_auth() {
         // Verify that OpenCode doesn't require auth
@@ -325,6 +327,7 @@ mod tests {
         );
     }
 
+    /// Documents the expected 10-step test template flow.
     #[test]
     fn test_test_template_flow_documented() {
         // This test documents the expected flow of the test template
@@ -346,6 +349,7 @@ mod tests {
         assert_eq!(expected_steps.len(), 10, "Should have 10 steps in flow");
     }
 
+    /// Tests effective_initial_prompt extracts prompt from scenario files.
     #[test]
     fn test_scenario_prompt_extraction() {
         // Verify that we can extract prompts from scenario files

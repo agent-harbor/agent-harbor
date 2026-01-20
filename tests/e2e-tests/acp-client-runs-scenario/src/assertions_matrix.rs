@@ -271,6 +271,7 @@ fn scenario_requires_multimodal(scenario: &Scenario) -> bool {
 mod tests {
     use super::*;
 
+    /// Verifies exact stop reason match passes for non-cancellation reasons.
     #[test]
     fn test_assert_stop_reason_exact_match() {
         // For non-cancellation, expect exact match
@@ -293,6 +294,7 @@ mod tests {
         );
     }
 
+    /// Tests OpenCode's quirk: EndTurn accepted when Cancelled expected.
     #[test]
     fn test_assert_stop_reason_cancellation_opencode() {
         // OpenCode returns EndTurn for cancellation (known quirk)
@@ -306,6 +308,7 @@ mod tests {
         );
     }
 
+    /// Tests spec-compliant agents return Cancelled for cancellation.
     #[test]
     fn test_assert_stop_reason_cancellation_spec_compliant() {
         // Spec-compliant agents should return Cancelled
@@ -319,6 +322,7 @@ mod tests {
         );
     }
 
+    /// Verifies mismatched stop reason fails assertion.
     #[test]
     fn test_assert_stop_reason_mismatch() {
         // Wrong stop reason should fail
@@ -332,6 +336,7 @@ mod tests {
         );
     }
 
+    /// Tests scenarios with "thinking" in name require thinking support.
     #[test]
     fn test_scenario_requires_thinking_by_name() {
         let scenario = Scenario {
@@ -351,6 +356,7 @@ mod tests {
         assert!(scenario_requires_thinking(&scenario));
     }
 
+    /// Tests scenarios tagged with "thinking" require thinking support.
     #[test]
     fn test_scenario_requires_thinking_by_tag() {
         let scenario = Scenario {
@@ -370,6 +376,7 @@ mod tests {
         assert!(scenario_requires_thinking(&scenario));
     }
 
+    /// Tests basic scenarios without thinking keywords return false.
     #[test]
     fn test_scenario_requires_thinking_none() {
         let scenario = Scenario {
@@ -389,6 +396,7 @@ mod tests {
         assert!(!scenario_requires_thinking(&scenario));
     }
 
+    /// Tests scenarios with "image" in name require multimodal support.
     #[test]
     fn test_scenario_requires_multimodal_by_name() {
         let scenario = Scenario {
@@ -408,6 +416,7 @@ mod tests {
         assert!(scenario_requires_multimodal(&scenario));
     }
 
+    /// Tests scenarios tagged with "multimodal" require multimodal support.
     #[test]
     fn test_scenario_requires_multimodal_by_tag() {
         let scenario = Scenario {
@@ -427,6 +436,7 @@ mod tests {
         assert!(scenario_requires_multimodal(&scenario));
     }
 
+    /// Verifies thinking scenarios compatible with ClaudeCode, not OpenCode.
     #[test]
     fn test_scenario_compatibility_thinking() {
         let thinking_scenario = Scenario {
@@ -456,6 +466,7 @@ mod tests {
         ));
     }
 
+    /// Verifies multimodal scenarios compatible with ClaudeCode, not OpenCode.
     #[test]
     fn test_scenario_compatibility_multimodal() {
         let multimodal_scenario = Scenario {
@@ -485,6 +496,7 @@ mod tests {
         ));
     }
 
+    /// Tests basic scenarios are compatible with all agent types.
     #[test]
     fn test_scenario_compatibility_basic() {
         let basic_scenario = Scenario {

@@ -38,6 +38,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/basic")
 }
 
+/// Verifies single thinking block is delivered via AgentThoughtChunk.
 #[tokio::test]
 async fn e2e_thinking_block_simple() -> Result<()> {
     init();
@@ -91,6 +92,7 @@ async fn e2e_thinking_block_simple() -> Result<()> {
     Ok(())
 }
 
+/// Verifies thinking followed by response is delivered in correct order.
 #[tokio::test]
 async fn e2e_thinking_then_response() -> Result<()> {
     init();
@@ -146,6 +148,7 @@ async fn e2e_thinking_then_response() -> Result<()> {
     Ok(())
 }
 
+/// Verifies multiple thinking steps are delivered with correct timing.
 #[tokio::test]
 async fn e2e_thinking_multiple_steps() -> Result<()> {
     init();
@@ -214,6 +217,7 @@ async fn e2e_thinking_multiple_steps() -> Result<()> {
     Ok(())
 }
 
+/// Verifies interleaved thinking and response blocks are correctly ordered.
 #[tokio::test]
 async fn e2e_thinking_interleaved() -> Result<()> {
     init();
@@ -264,6 +268,7 @@ async fn e2e_thinking_interleaved() -> Result<()> {
     Ok(())
 }
 
+/// Tests all thinking scenarios load without errors.
 #[test]
 fn test_thinking_scenario_loader() {
     init();
@@ -297,6 +302,7 @@ fn test_thinking_scenario_loader() {
     }
 }
 
+/// Tests matcher creation initializes with empty accumulated thoughts.
 #[test]
 fn test_thinking_matcher_creation() {
     init();
@@ -311,6 +317,7 @@ fn test_thinking_matcher_creation() {
     assert_eq!(matcher.accumulated_thoughts(), "");
 }
 
+/// Tests matcher accumulates expected thoughts correctly.
 #[test]
 fn test_thinking_accumulation() {
     init();
@@ -333,6 +340,7 @@ fn test_thinking_accumulation() {
     assert!(diagnostic.contains("Expected thoughts length"));
 }
 
+/// Tests thoughts and response are tracked separately in matcher.
 #[test]
 fn test_thinking_and_response_separation() {
     init();
@@ -356,6 +364,7 @@ fn test_thinking_and_response_separation() {
     assert!(diagnostic.contains("Accumulated response length"));
 }
 
+/// Tests reset_accumulated_thoughts clears the thought buffer.
 #[test]
 fn test_thinking_reset() {
     init();

@@ -199,6 +199,7 @@ where
 /// 2. At least one agent passed OR all were skipped (graceful degradation)
 /// 3. Non-thinking agents are skipped with ScenarioIncompatible reason
 /// 4. Individual agent failures are reported clearly
+/// Tests thinking blocks on agents that support them (ClaudeCode, MockAgent).
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_thinking() -> Result<()> {
     init_logging();
@@ -372,6 +373,7 @@ async fn matrix_thinking() -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Tests scenarios_dir() returns a valid existing path.
     #[test]
     fn test_scenarios_dir_exists() {
         // Verify scenarios_dir() helper returns a valid path
@@ -384,6 +386,7 @@ mod tests {
         assert!(dir.is_dir(), "Scenarios path should be a directory");
     }
 
+    /// Verifies thinking.yaml scenario file exists on disk.
     #[test]
     fn test_thinking_scenario_exists() {
         // Verify the thinking.yaml scenario file exists
@@ -396,6 +399,7 @@ mod tests {
         assert!(scenario_file.is_file(), "thinking.yaml should be a file");
     }
 
+    /// Documents which agents support thinking blocks.
     #[test]
     fn test_agent_thinking_capabilities() {
         // Document which agents support thinking blocks
@@ -422,6 +426,7 @@ mod tests {
         }
     }
 
+    /// Verifies thinking-capable agents use Anthropic API.
     #[test]
     fn test_thinking_agent_uses_anthropic_api() {
         // Verify that thinking-capable agents use Anthropic API
@@ -441,6 +446,7 @@ mod tests {
         }
     }
 
+    /// Verifies agent matrix includes all supported types.
     #[test]
     fn test_agent_matrix_complete() {
         // Document that our agent matrix includes all supported types
@@ -472,6 +478,7 @@ mod tests {
         );
     }
 
+    /// Verifies exactly 2 agents support thinking (ClaudeCode, MockAgent).
     #[test]
     fn test_capability_filtering_counts() {
         // Verify that we expect exactly 2 agents to support thinking (ClaudeCode, MockAgent)
@@ -503,6 +510,7 @@ mod tests {
         );
     }
 
+    /// Documents coverage mapping: which agents run vs skip for thinking.
     #[test]
     fn test_matrix_coverage_documented() {
         // This test documents the coverage mapping:

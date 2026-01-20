@@ -252,6 +252,7 @@ impl Drop for AgentHandleInner {
 mod tests {
     use super::*;
 
+    /// Verifies agent handle types compile correctly with PathBuf config.
     #[test]
     fn test_agent_handle_construction() {
         // We can't easily test actual process spawning in unit tests,
@@ -262,6 +263,7 @@ mod tests {
         let _path_ref: &PathBuf = &config_path;
     }
 
+    /// Tests AgentHandleInner fields for pid and stdin/stdout tracking.
     #[tokio::test]
     async fn test_agent_handle_inner_state() {
         // Test the inner state structure

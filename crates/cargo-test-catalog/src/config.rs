@@ -456,6 +456,7 @@ pub fn load_config_with_source(
 mod tests {
     use super::*;
 
+    /// Verifies TestCatalogConfig::default has all fields empty or None.
     #[test]
     fn test_default_config_is_empty() {
         let config = TestCatalogConfig::default();
@@ -469,12 +470,14 @@ mod tests {
         assert!(config.taxonomy.tags.is_empty());
     }
 
+    /// Verifies parsing empty TOML returns default config.
     #[test]
     fn test_parse_empty_toml() {
         let config = TestCatalogConfig::from_toml("").unwrap();
         assert_eq!(config, TestCatalogConfig::default());
     }
 
+    /// Verifies parsing minimal config with only toolchain.channel.
     #[test]
     fn test_parse_minimal_config() {
         let toml = r#"
@@ -486,6 +489,7 @@ channel = "nightly"
         assert!(config.paths.yaml_tests.is_none());
     }
 
+    /// Verifies parsing full config with all sections.
     #[test]
     fn test_parse_full_config() {
         let toml = r#"
@@ -514,6 +518,7 @@ output_format = "table"
         assert_eq!(config.defaults.output_format, Some("table".to_string()));
     }
 
+    /// Verifies unknown fields in config are rejected.
     #[test]
     fn test_unknown_field_rejected() {
         let toml = r#"
@@ -534,6 +539,7 @@ unknown_field = "value"
         );
     }
 
+    /// Verifies unknown sections in config are rejected.
     #[test]
     fn test_unknown_section_rejected() {
         let toml = r#"
@@ -544,12 +550,14 @@ key = "value"
         assert!(result.is_err());
     }
 
+    /// Verifies yaml_tests_dir defaults to tests/catalog.
     #[test]
     fn test_yaml_tests_dir_default() {
         let config = TestCatalogConfig::default();
         assert_eq!(config.yaml_tests_dir(), "tests/catalog");
     }
 
+    /// Verifies yaml_tests_dir uses configured path.
     #[test]
     fn test_yaml_tests_dir_configured() {
         let mut config = TestCatalogConfig::default();
@@ -557,6 +565,7 @@ key = "value"
         assert_eq!(config.yaml_tests_dir(), "custom/path");
     }
 
+    /// Verifies yaml_patterns defaults to yml and yaml extensions.
     #[test]
     fn test_yaml_patterns_default() {
         let config = TestCatalogConfig::default();
@@ -564,6 +573,7 @@ key = "value"
         assert_eq!(patterns, vec!["**/*.yml", "**/*.yaml"]);
     }
 
+    /// Verifies yaml_patterns uses configured patterns.
     #[test]
     fn test_yaml_patterns_configured() {
         let mut config = TestCatalogConfig::default();
@@ -572,12 +582,14 @@ key = "value"
         assert_eq!(patterns, vec!["*.yml"]);
     }
 
+    /// Verifies warnings_as_errors defaults to false.
     #[test]
     fn test_warnings_as_errors_default() {
         let config = TestCatalogConfig::default();
         assert!(!config.warnings_as_errors());
     }
 
+    /// Verifies warnings_as_errors uses configured value.
     #[test]
     fn test_warnings_as_errors_configured() {
         let mut config = TestCatalogConfig::default();
@@ -585,12 +597,14 @@ key = "value"
         assert!(config.warnings_as_errors());
     }
 
+    /// Verifies toolchain_channel defaults to None.
     #[test]
     fn test_toolchain_channel_none_by_default() {
         let config = TestCatalogConfig::default();
         assert!(config.toolchain_channel().is_none());
     }
 
+    /// Verifies toolchain_channel uses configured channel.
     #[test]
     fn test_toolchain_channel_configured() {
         let mut config = TestCatalogConfig::default();
@@ -598,6 +612,7 @@ key = "value"
         assert_eq!(config.toolchain_channel(), Some("nightly-2024-06-01"));
     }
 
+    /// Verifies config serializes and deserializes correctly.
     #[test]
     fn test_to_toml_roundtrip() {
         let toml = r#"
@@ -622,6 +637,7 @@ output_format = "json"
     // Taxonomy Configuration Tests
     // =========================================================================
 
+    /// Verifies taxonomy tags are parsed from config.
     #[test]
     fn test_parse_taxonomy_config() {
         let toml = r#"
@@ -635,6 +651,7 @@ tags = ["unit", "integration", "smoke", "slow", "database"]
         );
     }
 
+    /// Verifies empty taxonomy tags array is allowed.
     #[test]
     fn test_parse_taxonomy_empty_tags() {
         let toml = r#"
@@ -645,6 +662,7 @@ tags = []
         assert!(config.taxonomy.tags.is_empty());
     }
 
+    /// Verifies has_taxonomy returns true when tags defined.
     #[test]
     fn test_has_taxonomy_with_tags() {
         let mut config = TestCatalogConfig::default();
@@ -652,12 +670,14 @@ tags = []
         assert!(config.has_taxonomy());
     }
 
+    /// Verifies has_taxonomy returns false when no tags defined.
     #[test]
     fn test_has_taxonomy_without_tags() {
         let config = TestCatalogConfig::default();
         assert!(!config.has_taxonomy());
     }
 
+    /// Verifies taxonomy_tags returns configured tags.
     #[test]
     fn test_taxonomy_tags_accessor() {
         let mut config = TestCatalogConfig::default();
@@ -665,12 +685,14 @@ tags = []
         assert_eq!(config.taxonomy_tags(), &["unit", "smoke"]);
     }
 
+    /// Verifies require_known_tags defaults to false.
     #[test]
     fn test_require_known_tags_default() {
         let config = TestCatalogConfig::default();
         assert!(!config.require_known_tags());
     }
 
+    /// Verifies require_known_tags uses configured value.
     #[test]
     fn test_require_known_tags_configured() {
         let mut config = TestCatalogConfig::default();
@@ -678,12 +700,14 @@ tags = []
         assert!(config.require_known_tags());
     }
 
+    /// Verifies require_tags defaults to false.
     #[test]
     fn test_require_tags_default() {
         let config = TestCatalogConfig::default();
         assert!(!config.require_tags());
     }
 
+    /// Verifies require_tags uses configured value.
     #[test]
     fn test_require_tags_configured() {
         let mut config = TestCatalogConfig::default();
@@ -691,6 +715,7 @@ tags = []
         assert!(config.require_tags());
     }
 
+    /// Verifies parsing full config with taxonomy section.
     #[test]
     fn test_parse_full_config_with_taxonomy() {
         let toml = r#"
@@ -724,6 +749,7 @@ tags = ["unit", "integration", "smoke"]
         assert!(config.has_taxonomy());
     }
 
+    /// Verifies unknown fields in taxonomy section are rejected.
     #[test]
     fn test_taxonomy_unknown_field_rejected() {
         let toml = r#"
@@ -735,6 +761,7 @@ unknown_field = "value"
         assert!(result.is_err());
     }
 
+    /// Verifies config with taxonomy roundtrips through TOML serialization.
     #[test]
     fn test_to_toml_roundtrip_with_taxonomy() {
         let toml = r#"

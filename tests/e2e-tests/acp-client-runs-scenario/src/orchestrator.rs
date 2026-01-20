@@ -556,6 +556,7 @@ impl AcpConnection {
 mod tests {
     use super::*;
 
+    /// Verifies new TestOrchestrator starts with zero active processes.
     #[test]
     fn test_orchestrator_creation() {
         let orchestrator = TestOrchestrator::new();
@@ -563,6 +564,7 @@ mod tests {
         assert_eq!(orchestrator.active_agent_count(), 0);
     }
 
+    /// Tests builder pattern for spawn/health timeouts and working dir.
     #[test]
     fn test_orchestrator_builder() {
         let orchestrator = TestOrchestrator::new()

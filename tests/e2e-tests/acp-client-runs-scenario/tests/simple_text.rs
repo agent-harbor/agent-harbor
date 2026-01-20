@@ -38,6 +38,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/basic")
 }
 
+/// Verifies short assistant response (~50 chars) is streamed correctly.
 #[tokio::test]
 async fn e2e_simple_text_response_short() -> Result<()> {
     init();
@@ -84,6 +85,7 @@ async fn e2e_simple_text_response_short() -> Result<()> {
     Ok(())
 }
 
+/// Verifies long response (~2000 chars) is streamed in multiple chunks.
 #[tokio::test]
 async fn e2e_simple_text_response_long() -> Result<()> {
     init();
@@ -125,6 +127,7 @@ async fn e2e_simple_text_response_long() -> Result<()> {
     Ok(())
 }
 
+/// Verifies unicode characters (emoji, CJK) are handled correctly.
 #[tokio::test]
 async fn e2e_simple_text_response_unicode() -> Result<()> {
     init();
@@ -166,6 +169,7 @@ async fn e2e_simple_text_response_unicode() -> Result<()> {
     Ok(())
 }
 
+/// Verifies PromptResponse contains StopReason::EndTurn after completion.
 #[tokio::test]
 async fn e2e_prompt_response_stop_reason_end_turn() -> Result<()> {
     init();
@@ -215,6 +219,7 @@ async fn e2e_prompt_response_stop_reason_end_turn() -> Result<()> {
     Ok(())
 }
 
+/// Tests all simple text scenarios load without errors.
 #[test]
 fn test_scenario_loader() {
     init();
@@ -247,6 +252,7 @@ fn test_scenario_loader() {
     }
 }
 
+/// Tests matcher creation initializes with expected default values.
 #[test]
 fn test_matcher_creation() {
     init();
@@ -261,6 +267,7 @@ fn test_matcher_creation() {
     assert_eq!(matcher.accumulated_response(), "");
 }
 
+/// Tests matcher accumulates expected response text correctly.
 #[test]
 fn test_matcher_text_accumulation() {
     init();

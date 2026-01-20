@@ -446,6 +446,7 @@ mod tests {
     // TargetFilter Parsing Tests
     // =========================================================================
 
+    /// Verifies TargetFilter::parse handles kind-only input.
     #[test]
     fn test_target_filter_parse_kind_only() {
         let tf = TargetFilter::parse("lib").unwrap();
@@ -453,6 +454,7 @@ mod tests {
         assert_eq!(tf.name, None);
     }
 
+    /// Verifies TargetFilter::parse handles kind:name format.
     #[test]
     fn test_target_filter_parse_kind_and_name() {
         let tf = TargetFilter::parse("test:integration_tests").unwrap();
@@ -460,6 +462,7 @@ mod tests {
         assert_eq!(tf.name, Some("integration_tests".to_string()));
     }
 
+    /// Verifies TargetFilter::parse trims whitespace.
     #[test]
     fn test_target_filter_parse_with_whitespace() {
         let tf = TargetFilter::parse("  test:crypto_vectors  ").unwrap();
@@ -467,6 +470,7 @@ mod tests {
         assert_eq!(tf.name, Some("crypto_vectors".to_string()));
     }
 
+    /// Verifies TargetFilter::parse rejects empty input.
     #[test]
     fn test_target_filter_parse_empty_fails() {
         let result = TargetFilter::parse("");
@@ -474,6 +478,7 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("cannot be empty"));
     }
 
+    /// Verifies TargetFilter::parse rejects empty kind.
     #[test]
     fn test_target_filter_parse_empty_kind_fails() {
         let result = TargetFilter::parse(":name");
@@ -481,6 +486,7 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("kind cannot be empty"));
     }
 
+    /// Verifies TargetFilter::parse rejects empty name after colon.
     #[test]
     fn test_target_filter_parse_empty_name_fails() {
         let result = TargetFilter::parse("test:");
@@ -492,6 +498,7 @@ mod tests {
     // Origin Parsing Tests
     // =========================================================================
 
+    /// Verifies parse_origin handles rustdoc case-insensitively.
     #[test]
     fn test_parse_origin_rustdoc() {
         assert_eq!(parse_origin("rustdoc").unwrap(), Origin::Rustdoc);
@@ -499,12 +506,14 @@ mod tests {
         assert_eq!(parse_origin("Rustdoc").unwrap(), Origin::Rustdoc);
     }
 
+    /// Verifies parse_origin handles external_yaml case-insensitively.
     #[test]
     fn test_parse_origin_external_yaml() {
         assert_eq!(parse_origin("external_yaml").unwrap(), Origin::ExternalYaml);
         assert_eq!(parse_origin("EXTERNAL_YAML").unwrap(), Origin::ExternalYaml);
     }
 
+    /// Verifies parse_origin rejects unknown origin values.
     #[test]
     fn test_parse_origin_invalid() {
         let result = parse_origin("invalid");
@@ -518,12 +527,14 @@ mod tests {
     // FilterConfig Tests
     // =========================================================================
 
+    /// Verifies FilterConfig::default has no filters.
     #[test]
     fn test_filter_config_default_has_no_filters() {
         let config = FilterConfig::default();
         assert!(!config.has_filters());
     }
 
+    /// Verifies has_filters returns true when tags set.
     #[test]
     fn test_filter_config_with_tags_has_filters() {
         let config = FilterConfig {
@@ -533,6 +544,7 @@ mod tests {
         assert!(config.has_filters());
     }
 
+    /// Verifies has_filters returns true when package set.
     #[test]
     fn test_filter_config_with_package_has_filters() {
         let config = FilterConfig {
@@ -542,6 +554,7 @@ mod tests {
         assert!(config.has_filters());
     }
 
+    /// Verifies from_cli_args parses all filter types correctly.
     #[test]
     fn test_filter_config_from_cli_args() {
         let config = FilterConfig::from_cli_args(
@@ -564,6 +577,7 @@ mod tests {
         assert_eq!(config.origin, Some(Origin::Rustdoc));
     }
 
+    /// Verifies from_cli_args rejects invalid target filter.
     #[test]
     fn test_filter_config_from_cli_args_invalid_target() {
         let result = FilterConfig::from_cli_args(
@@ -575,6 +589,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Verifies from_cli_args rejects invalid origin.
     #[test]
     fn test_filter_config_from_cli_args_invalid_origin() {
         let result = FilterConfig::from_cli_args(vec![], None, None, Some("invalid".to_string()));
@@ -613,6 +628,7 @@ mod tests {
         }
     }
 
+    /// Verifies apply_filters returns all entries when no filters set.
     #[test]
     fn test_apply_filters_no_filters_returns_all() {
         let entries = vec![
@@ -633,6 +649,7 @@ mod tests {
         assert_eq!(filtered.len(), 2);
     }
 
+    /// Verifies apply_filters selects entries with matching tag.
     #[test]
     fn test_apply_filters_by_single_tag() {
         let entries = vec![
@@ -665,6 +682,7 @@ mod tests {
         assert!(filtered.iter().all(|e| e.tags.contains(&"smoke".to_string())));
     }
 
+    /// Verifies multiple tags use AND semantics requiring all tags.
     #[test]
     fn test_apply_filters_by_multiple_tags_and_semantics() {
         let entries = vec![
@@ -700,6 +718,7 @@ mod tests {
         assert_eq!(filtered[1].id, "3");
     }
 
+    /// Verifies apply_filters by package matches exactly.
     #[test]
     fn test_apply_filters_by_package() {
         let entries = vec![
@@ -718,6 +737,7 @@ mod tests {
         assert!(filtered.iter().all(|e| e.package == "pkg_a"));
     }
 
+    /// Verifies apply_filters by target kind matches all with that kind.
     #[test]
     fn test_apply_filters_by_target_kind_only() {
         let entries = vec![
@@ -739,6 +759,7 @@ mod tests {
         assert!(filtered.iter().all(|e| e.target_kind == "test"));
     }
 
+    /// Verifies apply_filters by target kind and name.
     #[test]
     fn test_apply_filters_by_target_kind_and_name() {
         let entries = vec![
@@ -760,6 +781,7 @@ mod tests {
         assert_eq!(filtered[0].id, "3");
     }
 
+    /// Verifies apply_filters by origin matches exactly.
     #[test]
     fn test_apply_filters_by_origin() {
         let entries = vec![
@@ -778,6 +800,7 @@ mod tests {
         assert!(filtered.iter().all(|e| e.origin == Origin::Rustdoc));
     }
 
+    /// Verifies combined filters use AND semantics.
     #[test]
     fn test_apply_filters_combined_and_semantics() {
         let entries = vec![
@@ -815,6 +838,7 @@ mod tests {
         assert!(filtered.iter().all(|e| e.tags.contains(&"smoke".to_string())));
     }
 
+    /// Verifies apply_filters with all criteria specified.
     #[test]
     fn test_apply_filters_all_criteria() {
         let entries = vec![
@@ -856,6 +880,7 @@ mod tests {
         assert_eq!(filtered[0].id, "1");
     }
 
+    /// Verifies apply_filters returns empty when no matches.
     #[test]
     fn test_apply_filters_no_matches_returns_empty() {
         let entries = vec![
@@ -883,6 +908,7 @@ mod tests {
     // TargetFilter.matches Tests
     // =========================================================================
 
+    /// Verifies TargetFilter.matches checks kind only when no name.
     #[test]
     fn test_target_filter_matches_kind_only() {
         let filter = TargetFilter {
@@ -899,6 +925,7 @@ mod tests {
         assert!(!filter.matches(&entry3));
     }
 
+    /// Verifies TargetFilter.matches checks both kind and name.
     #[test]
     fn test_target_filter_matches_kind_and_name() {
         let filter = TargetFilter {

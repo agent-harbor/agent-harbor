@@ -15,6 +15,7 @@ mod platform;
 #[cfg(target_os = "macos")]
 use crate::platform::CommandExt;
 
+/// Verifies test program executes successfully without hook libraries loaded.
 #[test]
 fn test_program_runs_without_hooks() {
     let test_program = get_test_program_path();
@@ -33,6 +34,7 @@ fn test_program_runs_without_hooks() {
     assert!(stdout.contains("Test program completed"));
 }
 
+/// Tests shim library A loads and intercepts read/close calls on macOS.
 #[test]
 #[cfg(target_os = "macos")]
 fn test_shim_library_a_loading() {

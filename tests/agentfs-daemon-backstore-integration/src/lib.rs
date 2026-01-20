@@ -344,6 +344,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies daemon starts and runs with InMemory backstore configuration.
     #[tokio::test]
     async fn test_daemon_startup_with_inmemory_backstore() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -371,6 +372,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies daemon starts and runs with HostFs backstore configuration.
     #[tokio::test]
     async fn test_daemon_startup_with_hostfs_backstore() -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempdir()?;
@@ -403,6 +405,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies daemon starts with RamDisk backstore on macOS.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn test_daemon_startup_with_ramdisk_backstore() -> Result<(), Box<dyn std::error::Error>>
@@ -478,6 +481,7 @@ mod tests {
         Ok(())
     }
 
+    /// Tests RamDisk graceful handling of invalid size configurations.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn test_ramdisk_error_handling() -> Result<(), Box<dyn std::error::Error>> {

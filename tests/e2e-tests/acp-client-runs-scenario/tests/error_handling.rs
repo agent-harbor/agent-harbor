@@ -45,6 +45,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/errors")
 }
 
+/// Verifies malformed LLM responses are handled without crashing.
 #[tokio::test]
 async fn error_malformed_response() -> Result<()> {
     init();
@@ -164,6 +165,7 @@ async fn error_malformed_response() -> Result<()> {
     Ok(())
 }
 
+/// Verifies slow responses are handled gracefully with proper timeouts.
 #[tokio::test]
 async fn error_timeout_handling() -> Result<()> {
     init();
@@ -295,6 +297,7 @@ async fn error_timeout_handling() -> Result<()> {
     Ok(())
 }
 
+/// Verifies invalid tool calls generate proper errors and allow recovery.
 #[tokio::test]
 async fn error_invalid_tool_call() -> Result<()> {
     init();
@@ -414,6 +417,7 @@ async fn error_invalid_tool_call() -> Result<()> {
     Ok(())
 }
 
+/// Verifies file not found errors are handled with appropriate messages.
 #[tokio::test]
 async fn error_missing_file() -> Result<()> {
     init();
@@ -486,6 +490,7 @@ async fn error_missing_file() -> Result<()> {
     Ok(())
 }
 
+/// Verifies permission denied errors are handled with appropriate messages.
 #[tokio::test]
 async fn error_permission_denied() -> Result<()> {
     init();
@@ -558,6 +563,7 @@ async fn error_permission_denied() -> Result<()> {
     Ok(())
 }
 
+/// Tests all error handling scenarios load without parsing errors.
 #[test]
 fn test_error_scenario_loader() {
     init();
@@ -592,6 +598,7 @@ fn test_error_scenario_loader() {
     }
 }
 
+/// Tests matcher creation from error scenarios initializes correctly.
 #[test]
 fn test_error_matcher_creation() {
     init();
@@ -605,6 +612,7 @@ fn test_error_matcher_creation() {
     assert!(!matcher.is_complete());
 }
 
+/// Verifies error scenarios have expected tags and timeline structure.
 #[test]
 fn test_error_scenario_structure() {
     init();

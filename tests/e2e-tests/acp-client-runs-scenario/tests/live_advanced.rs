@@ -1464,6 +1464,7 @@ async fn e2e_live_thinking_blocks() -> Result<()> {
 mod unit_tests {
     use super::*;
 
+    /// Verifies all advanced scenario YAML files exist on disk.
     #[tokio::test]
     async fn test_advanced_scenarios_exist() {
         let session_load = scenarios_dir().join("e2e").join("session_load.yaml");
@@ -1509,6 +1510,7 @@ mod unit_tests {
         );
     }
 
+    /// Tests all advanced scenarios load with correct name and tags.
     #[tokio::test]
     async fn test_advanced_scenarios_load() -> Result<()> {
         // Test session_load.yaml

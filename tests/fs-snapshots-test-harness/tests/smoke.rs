@@ -73,6 +73,7 @@ fn configure_agentfs_env(
         .expect("failed to create temporary directory")
 }
 
+/// Verifies macOS interpose shim is located and DYLD_INSERT_LIBRARIES is set.
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
 async fn harness_driver_sets_dyld_insert_libraries() -> anyhow::Result<()> {
@@ -129,6 +130,7 @@ async fn harness_driver_sets_dyld_insert_libraries() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies driver gracefully reports unsupported shim-smoke on non-macOS platforms.
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn harness_driver_reports_unsupported() -> anyhow::Result<()> {
@@ -147,6 +149,7 @@ fn harness_driver_reports_unsupported() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies Git snapshot creation and readonly mount work correctly.
 #[test]
 fn git_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
     // Skip this test in CI environments where git snapshots may not work properly
@@ -192,6 +195,7 @@ fn git_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Tests Git provider against the full provider-matrix test suite.
 #[test]
 fn git_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     // Skip this test in CI environments where git provider matrix may not work properly
@@ -229,6 +233,7 @@ fn git_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies Git snapshot scenario passes legacy snapshot validation checks.
 #[test]
 fn git_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
     // Skip this test in CI environments where git snapshot scenario matching may not work properly
@@ -250,6 +255,7 @@ fn git_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
     scenarios::git_snapshot_scenario()
 }
 
+/// Verifies AgentFS FUSE daemon is running and control file exists.
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
 #[test]
 fn agentfs_fuse_daemon_readiness_check() -> anyhow::Result<()> {
@@ -296,6 +302,7 @@ fn agentfs_fuse_daemon_readiness_check() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies ZFS snapshot creation and cleanup work correctly.
 #[cfg(feature = "zfs")]
 #[test]
 fn zfs_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
@@ -331,6 +338,7 @@ fn zfs_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Tests ZFS provider against the full provider-matrix test suite.
 #[cfg(feature = "zfs")]
 #[test]
 fn zfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
@@ -364,6 +372,7 @@ fn zfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies ZFS snapshot scenario passes legacy snapshot validation checks.
 #[cfg(feature = "zfs")]
 #[test]
 fn zfs_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
@@ -380,6 +389,7 @@ fn zfs_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
     scenarios::zfs_snapshot_scenario()
 }
 
+/// Verifies Btrfs snapshot creation and cleanup work correctly.
 #[cfg(feature = "btrfs")]
 #[test]
 fn btrfs_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
@@ -415,6 +425,7 @@ fn btrfs_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Tests Btrfs provider against the full provider-matrix test suite.
 #[cfg(feature = "btrfs")]
 #[test]
 fn btrfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
@@ -448,6 +459,7 @@ fn btrfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies Btrfs snapshot scenario passes legacy snapshot validation checks.
 #[cfg(feature = "btrfs")]
 #[test]
 fn btrfs_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
@@ -464,6 +476,7 @@ fn btrfs_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
     scenarios::btrfs_snapshot_scenario()
 }
 
+/// Tests AgentFS interpose provider against the full provider-matrix suite on macOS.
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 #[test]
 fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
@@ -535,6 +548,7 @@ fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies AgentFS provider gracefully reports unsupported on non-macOS platforms.
 #[cfg(all(feature = "agentfs", not(target_os = "macos")))]
 #[test]
 fn agentfs_provider_matrix_reports_unsupported() -> anyhow::Result<()> {

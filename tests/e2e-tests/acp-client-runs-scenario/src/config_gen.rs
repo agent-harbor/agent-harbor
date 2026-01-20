@@ -308,6 +308,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Tests generating basic opencode config with port and session ID.
     #[test]
     fn test_generate_opencode_config() -> Result<()> {
         let temp_dir = TempDir::new()?;
@@ -342,6 +343,7 @@ mod tests {
         Ok(())
     }
 
+    /// Tests config generation with custom model, limits, and tool settings.
     #[test]
     fn test_generate_opencode_config_with_options() -> Result<()> {
         let temp_dir = TempDir::new()?;
@@ -386,6 +388,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies ConfigOptions builder pattern sets all fields correctly.
     #[test]
     fn test_config_options_builder() {
         let options = ConfigOptions::new()
@@ -405,6 +408,7 @@ mod tests {
         assert_eq!(options.api_style, ApiStyle::OpenAi); // Default
     }
 
+    /// Tests OpenAI API style uses correct npm package and /v1 suffix.
     #[test]
     fn test_api_style_openai() -> Result<()> {
         let temp_dir = TempDir::new()?;
@@ -434,6 +438,7 @@ mod tests {
         Ok(())
     }
 
+    /// Tests Anthropic API style uses correct npm package without /v1 suffix.
     #[test]
     fn test_api_style_anthropic() -> Result<()> {
         let temp_dir = TempDir::new()?;

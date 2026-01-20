@@ -488,6 +488,7 @@ async fn matrix_tool_call_terminal() -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Tests scenarios_dir() returns a valid existing path.
     #[test]
     fn test_scenarios_dir_exists() {
         // Verify scenarios_dir() helper returns a valid path
@@ -500,6 +501,7 @@ mod tests {
         assert!(dir.is_dir(), "Scenarios path should be a directory");
     }
 
+    /// Verifies all tool scenario YAML files exist on disk.
     #[test]
     fn test_tool_scenarios_exist() {
         // Verify all tool scenario files exist
@@ -534,6 +536,7 @@ mod tests {
         );
     }
 
+    /// Verifies agent matrix includes 3 tool-call-compatible agent types.
     #[test]
     fn test_agent_matrix_complete() {
         // Document that our agent matrix includes supported types for tool call tests
@@ -553,6 +556,7 @@ mod tests {
         assert_eq!(agents.len(), 3, "Should test 3 agent types for tool calls");
     }
 
+    /// Documents coverage mapping: old individual tests to new matrix tests.
     #[test]
     fn test_matrix_coverage_documented() {
         // This test documents the equivalence mapping:
@@ -582,6 +586,7 @@ mod tests {
         // Goose tool calls is incomplete and causes hangs.
     }
 
+    /// Verifies we have 3 tool scenario matrix tests.
     #[test]
     fn test_tool_scenarios_count() {
         // Verify we have 3 tool scenario matrix tests

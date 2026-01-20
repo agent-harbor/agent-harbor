@@ -102,6 +102,7 @@ pub async fn is_port_available(port: u16) -> bool {
 mod tests {
     use super::*;
 
+    /// Tests allocate_port returns unprivileged port number.
     #[tokio::test]
     async fn test_allocate_port() {
         let port = allocate_port().await.expect("Should allocate port");
@@ -110,6 +111,7 @@ mod tests {
         assert!(port > 1024, "Port should be unprivileged");
     }
 
+    /// Tests allocate_ports returns requested number of unique ports.
     #[tokio::test]
     async fn test_allocate_multiple_ports() {
         let ports = allocate_ports(5).await.expect("Should allocate 5 ports");
@@ -122,6 +124,7 @@ mod tests {
         assert_eq!(sorted.len(), 5, "All ports should be unique");
     }
 
+    /// Tests is_port_available returns correct state before/after binding.
     #[tokio::test]
     async fn test_is_port_available() {
         // Allocate a port

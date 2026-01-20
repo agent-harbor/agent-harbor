@@ -250,6 +250,7 @@ impl Multiplexer for MockMultiplexer {
 mod tests {
     use super::*;
 
+    /// Tests MockMultiplexer window and pane operations record commands.
     #[test]
     fn test_mock_multiplexer_basic_operations() {
         let mux = MockMultiplexer::new();
@@ -284,6 +285,7 @@ mod tests {
         assert!(commands[1].contains("split_pane"));
     }
 
+    /// Tests split_pane with command spawns real process and tracks count.
     #[test]
     fn test_mock_multiplexer_spawns_processes() {
         let mux = MockMultiplexer::new();
@@ -313,6 +315,7 @@ mod tests {
         assert_eq!(mux.process_count(), 0, "Processes should be cleaned up");
     }
 
+    /// Verifies split_pane without command does not spawn process.
     #[test]
     fn test_mock_multiplexer_no_spawn_without_cmd() {
         let mux = MockMultiplexer::new();

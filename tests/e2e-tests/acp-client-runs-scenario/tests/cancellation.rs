@@ -43,6 +43,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/session")
 }
 
+/// Verifies session cancellation during streaming returns StopReason::Cancelled.
 #[tokio::test]
 async fn e2e_cancel_during_response() -> Result<()> {
     init();
@@ -123,6 +124,7 @@ async fn e2e_cancel_during_response() -> Result<()> {
     Ok(())
 }
 
+/// Verifies session cancellation during tool execution aborts cleanly.
 #[tokio::test]
 async fn e2e_cancel_during_tool() -> Result<()> {
     init();
@@ -211,6 +213,7 @@ async fn e2e_cancel_during_tool() -> Result<()> {
     Ok(())
 }
 
+/// Verifies pending permission requests return Cancelled when session cancelled.
 #[tokio::test]
 async fn e2e_cancel_permission_request() -> Result<()> {
     init();
@@ -320,6 +323,7 @@ async fn e2e_cancel_permission_request() -> Result<()> {
     Ok(())
 }
 
+/// Verifies all cancellation scenario YAML files load successfully.
 #[tokio::test]
 async fn test_cancellation_scenario_loading() -> Result<()> {
     init();
@@ -344,6 +348,7 @@ async fn test_cancellation_scenario_loading() -> Result<()> {
     Ok(())
 }
 
+/// Tests that the matcher correctly tracks cancellation state and session IDs.
 #[tokio::test]
 async fn test_cancellation_matcher_integration() -> Result<()> {
     init();
