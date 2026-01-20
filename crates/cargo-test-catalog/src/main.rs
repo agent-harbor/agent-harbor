@@ -26,6 +26,7 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 use cargo_test_catalog::build;
+use cargo_test_catalog::catalog;
 use cargo_test_catalog::config::{self, TestCatalogConfig};
 use cargo_test_catalog::export;
 use cargo_test_catalog::filter::FilterConfig;
@@ -35,6 +36,7 @@ use cargo_test_catalog::nextest_filter;
 use cargo_test_catalog::results::{
     ResultsFormat, TestResult, TestResultEntry, TestResults, TestStatus,
 };
+use cargo_test_catalog::rust_discovery;
 use clap::{Parser, Subcommand};
 
 /// A cargo subcommand for building and managing a test catalog from Rust test metadata.
@@ -240,6 +242,14 @@ struct LintArgs {
     /// Only check for test existence (stub for future validation).
     #[arg(long)]
     check_tests: bool,
+
+    /// Test discovery method: source (default), rustdoc, auto.
+    ///
+    /// - `source`: Parse Rust source files directly (fast, no nightly required)
+    /// - `rustdoc`: Use pre-built rustdoc JSON files (requires `cargo test-catalog build`)
+    /// - `auto`: Try source first, fall back to rustdoc if no tests found
+    #[arg(long, short = 'd', default_value = "source")]
+    discovery: String,
 }
 
 /// Arguments for the `results` subcommand.
@@ -540,6 +550,55 @@ fn run_export(args: ExportArgs, config_path: Option<String>) -> anyhow::Result<(
     Ok(())
 }
 
+/// Discover tests from source files and convert to catalog entries.
+///
+/// This parses Rust source files directly using `syn`, which works without
+/// nightly Rust and can access tests in `#[cfg(test)]` modules.
+fn discover_tests_from_source_for_lint(
+    workspace_path: &std::path::Path,
+) -> anyhow::Result<Vec<catalog::CatalogEntry>> {
+    use rust_discovery::{SourceDiscoveryConfig, discover_tests_from_source};
+
+    let config = SourceDiscoveryConfig::default();
+    let tests = discover_tests_from_source(workspace_path, &config)?;
+
+    // Convert SourceTestInfo to CatalogEntry
+    let entries: Vec<catalog::CatalogEntry> = tests
+        .into_iter()
+        .map(|test: rust_discovery::SourceTestInfo| {
+            let test_fn = test.to_test_function();
+            catalog::CatalogEntry::from_test_function(
+                test_fn, "unknown", // Package name not available from source parsing
+                "lib",     // Assume lib target
+                "unknown", // Target name not available
+            )
+        })
+        .collect();
+
+    Ok(entries)
+}
+
+/// Discover tests from rustdoc JSON files and convert to catalog entries.
+///
+/// This uses pre-generated rustdoc JSON files, which require running
+/// `cargo test-catalog build` first (with nightly Rust).
+fn discover_tests_from_rustdoc_for_lint(
+    workspace_path: &std::path::Path,
+) -> anyhow::Result<Vec<catalog::CatalogEntry>> {
+    let parsed_crates = cargo_test_catalog::parse::parse_all_workspace_json(workspace_path)?;
+
+    if parsed_crates.is_empty() {
+        eprintln!(
+            "Warning: No rustdoc JSON files found in {}/target/doc/",
+            workspace_path.display()
+        );
+        eprintln!("Make sure to run 'cargo test-catalog build' first to generate JSON files.");
+        return Ok(Vec::new());
+    }
+
+    cargo_test_catalog::export::extract_catalog_entries(&parsed_crates)
+}
+
 /// Lint tests for best practices.
 ///
 /// This command runs lint rules against the test catalog and reports
@@ -584,27 +643,26 @@ fn run_lint(args: LintArgs, config_path: Option<String>) -> anyhow::Result<()> {
     // CLI flag is explicit (true means treat warnings as errors)
     let warnings_as_errors = args.warnings_as_errors || catalog_config.warnings_as_errors();
 
-    // Discover and parse all rustdoc JSON files
-    let parsed_crates = cargo_test_catalog::parse::parse_all_workspace_json(&workspace_path)?;
-
-    if parsed_crates.is_empty() {
-        eprintln!(
-            "Warning: No rustdoc JSON files found in {}/target/doc/",
-            workspace_path.display()
-        );
-        eprintln!("Make sure to run 'cargo test-catalog build' first to generate JSON files.");
-
-        // Output empty result in the requested format
-        let result = lint::LintResult::new();
-        let output = format_diagnostics(&result, format);
-        print!("{}", output);
-
-        // Exit with success since there are no violations (just no tests to lint)
-        return Ok(());
-    }
-
-    // Extract catalog entries from parsed crates
-    let entries = cargo_test_catalog::export::extract_catalog_entries(&parsed_crates)?;
+    // Discover tests based on the selected method
+    let entries = match args.discovery.as_str() {
+        "source" => discover_tests_from_source_for_lint(&workspace_path)?,
+        "rustdoc" => discover_tests_from_rustdoc_for_lint(&workspace_path)?,
+        "auto" => {
+            // Try source first, fall back to rustdoc
+            let source_entries = discover_tests_from_source_for_lint(&workspace_path)?;
+            if source_entries.is_empty() {
+                discover_tests_from_rustdoc_for_lint(&workspace_path)?
+            } else {
+                source_entries
+            }
+        }
+        other => {
+            anyhow::bail!(
+                "Unknown discovery method '{}'. Valid options: source, rustdoc, auto",
+                other
+            );
+        }
+    };
 
     if entries.is_empty() {
         // No tests found - report this gracefully

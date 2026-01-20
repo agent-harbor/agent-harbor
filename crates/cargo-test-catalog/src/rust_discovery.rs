@@ -1,0 +1,650 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Source-based test discovery using syn.
+//!
+//! This module provides test discovery by parsing Rust source files directly
+//! with the `syn` crate. This approach has several advantages over rustdoc JSON:
+//!
+//! - No dev-dependency linking issues (works with `#[cfg(test)]` modules)
+//! - Faster (no rustdoc compilation needed)
+//! - Works offline without nightly Rust
+//!
+//! # Usage
+//!
+//! ```no_run
+//! use cargo_test_catalog::rust_discovery::{discover_tests_from_source, SourceDiscoveryConfig};
+//! use std::path::Path;
+//!
+//! let config = SourceDiscoveryConfig::default();
+//! let tests = discover_tests_from_source(Path::new("src"), &config)?;
+//!
+//! for test in &tests {
+//!     println!("Found test: {} in {}", test.name, test.path);
+//! }
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use syn::{Attribute, Item, ItemFn};
+
+use crate::directives::parse_directives;
+use crate::test_discovery::{DocComment, SourceLocation, TestAttrs, TestFunction, TestMacroConfig};
+
+/// Configuration for source-based test discovery.
+#[derive(Debug, Clone)]
+pub struct SourceDiscoveryConfig {
+    /// Glob patterns for finding Rust source files.
+    pub patterns: Vec<String>,
+
+    /// Test macro configuration.
+    pub macro_config: TestMacroConfig,
+
+    /// Whether to include `#[cfg(test)]` modules.
+    pub include_cfg_test: bool,
+}
+
+impl Default for SourceDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            patterns: vec!["src/**/*.rs".to_string(), "tests/**/*.rs".to_string()],
+            macro_config: TestMacroConfig::default(),
+            include_cfg_test: true,
+        }
+    }
+}
+
+/// A test function discovered from source code.
+#[derive(Debug, Clone)]
+pub struct SourceTestInfo {
+    /// Function name.
+    pub name: String,
+
+    /// Full module path (e.g., "crate::module::tests::test_foo").
+    pub path: String,
+
+    /// Source file containing the test.
+    pub file: PathBuf,
+
+    /// Line number where the test is defined (1-indexed).
+    pub line: u32,
+
+    /// Test attributes.
+    pub attrs: TestAttrs,
+
+    /// Parsed documentation.
+    pub docs: DocComment,
+}
+
+impl SourceTestInfo {
+    /// Convert to TestFunction for compatibility with existing catalog infrastructure.
+    ///
+    /// Note: The `id` field uses a hash of the path since we don't have rustdoc IDs.
+    pub fn to_test_function(&self) -> TestFunction {
+        // Use a hash of the path as a pseudo-ID for source-discovered tests
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.path.hash(&mut hasher);
+        let id_hash = (hasher.finish() & 0xFFFFFFFF) as u32;
+
+        TestFunction {
+            id: rustdoc_types::Id(id_hash),
+            name: self.name.clone(),
+            path: self.path.clone(),
+            source: Some(SourceLocation {
+                file: self.file.clone(),
+                line: self.line,
+            }),
+            attrs: self.attrs.clone(),
+            docs: self.docs.clone(),
+        }
+    }
+}
+
+/// Discover tests from Rust source files in a directory.
+///
+/// This function walks through source files matching the configured patterns,
+/// parses them with `syn`, and extracts test functions with their documentation.
+pub fn discover_tests_from_source(
+    root: &Path,
+    config: &SourceDiscoveryConfig,
+) -> Result<Vec<SourceTestInfo>> {
+    let mut tests = Vec::new();
+
+    for pattern in &config.patterns {
+        let full_pattern = root.join(pattern);
+        let pattern_str = full_pattern.to_str().context("Invalid pattern path encoding")?;
+
+        for entry in glob::glob(pattern_str).context("Invalid glob pattern")? {
+            let path = entry.context("Error reading glob entry")?;
+            if path.is_file() {
+                match discover_tests_in_file(&path, root, config) {
+                    Ok(file_tests) => tests.extend(file_tests),
+                    Err(e) => {
+                        // Log but don't fail on individual file errors
+                        eprintln!("Warning: Failed to parse {}: {}", path.display(), e);
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort by path for deterministic output
+    tests.sort_by(|a, b| a.path.cmp(&b.path));
+
+    Ok(tests)
+}
+
+/// Discover tests in a single Rust source file.
+fn discover_tests_in_file(
+    file_path: &Path,
+    root: &Path,
+    config: &SourceDiscoveryConfig,
+) -> Result<Vec<SourceTestInfo>> {
+    let content = fs::read_to_string(file_path)
+        .with_context(|| format!("Failed to read {}", file_path.display()))?;
+
+    let syntax = syn::parse_file(&content)
+        .with_context(|| format!("Failed to parse {}", file_path.display()))?;
+
+    // Determine the base module path from the file path
+    let base_module = file_path_to_module(file_path, root)?;
+
+    let mut tests = Vec::new();
+    collect_tests_from_items(
+        &syntax.items,
+        &base_module,
+        file_path,
+        config,
+        &mut tests,
+        &content,
+    );
+
+    Ok(tests)
+}
+
+/// Convert a file path to a module path.
+///
+/// Examples:
+/// - `src/lib.rs` -> `crate`
+/// - `src/foo.rs` -> `crate::foo`
+/// - `src/foo/mod.rs` -> `crate::foo`
+/// - `src/foo/bar.rs` -> `crate::foo::bar`
+/// - `tests/integration.rs` -> `integration`
+fn file_path_to_module(file_path: &Path, root: &Path) -> Result<String> {
+    let relative = file_path.strip_prefix(root).unwrap_or(file_path);
+
+    let mut components: Vec<String> = relative
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_string()))
+        .collect();
+
+    // Handle the file name - remove or convert to module name
+    if let Some(last) = components.last() {
+        if last == "mod.rs" || last == "lib.rs" || last == "main.rs" {
+            components.pop();
+        } else if let Some(stem) = Path::new(last).file_stem() {
+            if let Some(stem_str) = stem.to_str() {
+                let len = components.len();
+                components[len - 1] = stem_str.to_string();
+            }
+        }
+    }
+
+    // Handle src/ prefix
+    if components.first().map(|s| s.as_str()) == Some("src") {
+        components.remove(0);
+        if components.is_empty() {
+            return Ok("crate".to_string());
+        }
+        return Ok(format!("crate::{}", components.join("::")));
+    }
+
+    // Handle tests/ prefix - integration tests are their own crate
+    if components.first().map(|s| s.as_str()) == Some("tests") {
+        components.remove(0);
+    }
+
+    if components.is_empty() {
+        Ok("crate".to_string())
+    } else {
+        Ok(components.join("::"))
+    }
+}
+
+/// Recursively collect tests from items.
+fn collect_tests_from_items(
+    items: &[Item],
+    module_path: &str,
+    file_path: &Path,
+    config: &SourceDiscoveryConfig,
+    tests: &mut Vec<SourceTestInfo>,
+    source: &str,
+) {
+    for item in items {
+        match item {
+            Item::Fn(func) => {
+                if let Some(test_info) =
+                    extract_test_from_function(func, module_path, file_path, config, source)
+                {
+                    tests.push(test_info);
+                }
+            }
+            Item::Mod(module) => {
+                // Check if this is a #[cfg(test)] module
+                let is_cfg_test = has_cfg_test_attr(&module.attrs);
+
+                // Skip cfg(test) modules if not configured to include them
+                if is_cfg_test && !config.include_cfg_test {
+                    continue;
+                }
+
+                // Only process inline modules (with content)
+                if let Some((_, items)) = &module.content {
+                    let mod_name = module.ident.to_string();
+                    let new_path = if module_path.is_empty() {
+                        mod_name
+                    } else {
+                        format!("{}::{}", module_path, mod_name)
+                    };
+                    collect_tests_from_items(items, &new_path, file_path, config, tests, source);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Extract test information from a function if it's a test.
+fn extract_test_from_function(
+    func: &ItemFn,
+    module_path: &str,
+    file_path: &Path,
+    config: &SourceDiscoveryConfig,
+    source: &str,
+) -> Option<SourceTestInfo> {
+    let attrs = extract_test_attrs(&func.attrs, &config.macro_config)?;
+
+    let name = func.sig.ident.to_string();
+    let path = if module_path.is_empty() {
+        name.clone()
+    } else {
+        format!("{}::{}", module_path, name)
+    };
+
+    // Find line number by searching for "fn {name}" in source
+    // This is approximate but good enough for source location
+    let line = find_function_line(source, &name);
+
+    // Extract doc comments
+    let docs = extract_doc_comment(&func.attrs, source);
+
+    Some(SourceTestInfo {
+        name,
+        path,
+        file: file_path.to_path_buf(),
+        line,
+        attrs,
+        docs,
+    })
+}
+
+/// Find the line number where a function is defined.
+///
+/// Searches for `fn {name}` pattern and returns the 1-indexed line number.
+fn find_function_line(source: &str, fn_name: &str) -> u32 {
+    let pattern = format!("fn {}", fn_name);
+    for (i, line) in source.lines().enumerate() {
+        if line.contains(&pattern) {
+            return (i + 1) as u32;
+        }
+    }
+    1 // Default to line 1 if not found
+}
+
+/// Extract test attributes from a function's attributes.
+///
+/// Returns `Some(TestAttrs)` if this is a test function, `None` otherwise.
+fn extract_test_attrs(attrs: &[Attribute], macro_config: &TestMacroConfig) -> Option<TestAttrs> {
+    let mut is_test = false;
+    let mut is_ignored = false;
+    let mut should_panic = false;
+    let mut test_macro = String::new();
+
+    for attr in attrs {
+        let path = attr_path_to_string(&attr.meta);
+
+        // Check for test macros
+        if let Some(matched_macro) = macro_config.find_matching_macro(&path) {
+            is_test = true;
+            test_macro = matched_macro.to_string();
+        }
+
+        // Check for modifiers
+        if path == "ignore" {
+            is_ignored = true;
+        }
+        if path == "should_panic" {
+            should_panic = true;
+        }
+    }
+
+    if is_test {
+        Some(TestAttrs {
+            is_test,
+            is_ignored,
+            should_panic,
+            test_macro,
+        })
+    } else {
+        None
+    }
+}
+
+/// Convert an attribute meta path to a string.
+fn attr_path_to_string(meta: &syn::Meta) -> String {
+    match meta {
+        syn::Meta::Path(path) => path_to_string(path),
+        syn::Meta::List(list) => path_to_string(&list.path),
+        syn::Meta::NameValue(nv) => path_to_string(&nv.path),
+    }
+}
+
+/// Convert a syn::Path to a string.
+fn path_to_string(path: &syn::Path) -> String {
+    path.segments
+        .iter()
+        .map(|seg| seg.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+/// Check if an attribute list contains `#[cfg(test)]`.
+fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
+    for attr in attrs {
+        if let syn::Meta::List(list) = &attr.meta {
+            if path_to_string(&list.path) == "cfg" {
+                let tokens = list.tokens.to_string();
+                if tokens.contains("test") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Extract doc comment from function attributes.
+fn extract_doc_comment(attrs: &[Attribute], _source: &str) -> DocComment {
+    let mut doc_lines = Vec::new();
+
+    for attr in attrs {
+        if let syn::Meta::NameValue(nv) = &attr.meta {
+            if path_to_string(&nv.path) == "doc" {
+                // Extract the string literal from the doc attribute
+                if let syn::Expr::Lit(lit) = &nv.value {
+                    if let syn::Lit::Str(s) = &lit.lit {
+                        doc_lines.push(s.value());
+                    }
+                }
+            }
+        }
+    }
+
+    if doc_lines.is_empty() {
+        return DocComment::default();
+    }
+
+    // Join doc lines and process with existing directive parser
+    let raw_docs = doc_lines.join("\n");
+    let parse_result = parse_directives(&raw_docs);
+
+    // Extract summary (first non-empty, non-directive line)
+    let summary = parse_result.cleaned_docs.as_ref().and_then(|docs| {
+        docs.lines().map(|l| l.trim()).find(|l| !l.is_empty()).map(|s| s.to_string())
+    });
+
+    DocComment {
+        summary,
+        details_markdown: parse_result.cleaned_docs,
+        raw: Some(raw_docs),
+        directives: parse_result.directives,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::File;
+
+    #[test]
+    fn test_file_path_to_module_lib() {
+        let root = Path::new("/project");
+        assert_eq!(
+            file_path_to_module(Path::new("/project/src/lib.rs"), root).unwrap(),
+            "crate"
+        );
+    }
+
+    #[test]
+    fn test_file_path_to_module_nested() {
+        let root = Path::new("/project");
+        assert_eq!(
+            file_path_to_module(Path::new("/project/src/foo/bar.rs"), root).unwrap(),
+            "crate::foo::bar"
+        );
+    }
+
+    #[test]
+    fn test_file_path_to_module_mod_rs() {
+        let root = Path::new("/project");
+        assert_eq!(
+            file_path_to_module(Path::new("/project/src/foo/mod.rs"), root).unwrap(),
+            "crate::foo"
+        );
+    }
+
+    #[test]
+    fn test_file_path_to_module_tests() {
+        let root = Path::new("/project");
+        assert_eq!(
+            file_path_to_module(Path::new("/project/tests/integration.rs"), root).unwrap(),
+            "integration"
+        );
+    }
+
+    #[test]
+    fn test_extract_test_attrs_basic() {
+        let code = r#"
+            #[test]
+            fn my_test() {}
+        "#;
+        let file: File = syn::parse_str(code).unwrap();
+        let func = match &file.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("Expected function"),
+        };
+
+        let config = TestMacroConfig::default();
+        let attrs = extract_test_attrs(&func.attrs, &config).unwrap();
+        assert!(attrs.is_test);
+        assert!(!attrs.is_ignored);
+        assert!(!attrs.should_panic);
+        assert_eq!(attrs.test_macro, "test");
+    }
+
+    #[test]
+    fn test_extract_test_attrs_ignored() {
+        let code = r#"
+            #[test]
+            #[ignore]
+            fn my_test() {}
+        "#;
+        let file: File = syn::parse_str(code).unwrap();
+        let func = match &file.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("Expected function"),
+        };
+
+        let config = TestMacroConfig::default();
+        let attrs = extract_test_attrs(&func.attrs, &config).unwrap();
+        assert!(attrs.is_test);
+        assert!(attrs.is_ignored);
+    }
+
+    #[test]
+    fn test_extract_test_attrs_tokio() {
+        let code = r#"
+            #[tokio::test]
+            async fn my_test() {}
+        "#;
+        let file: File = syn::parse_str(code).unwrap();
+        let func = match &file.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("Expected function"),
+        };
+
+        let config = TestMacroConfig::default();
+        let attrs = extract_test_attrs(&func.attrs, &config).unwrap();
+        assert!(attrs.is_test);
+        assert_eq!(attrs.test_macro, "tokio::test");
+    }
+
+    #[test]
+    fn test_extract_doc_comment() {
+        let code = r#"
+            /// This is a test summary.
+            /// @tag smoke
+            /// @owner team-a
+            ///
+            /// More details here.
+            #[test]
+            fn my_test() {}
+        "#;
+        let file: File = syn::parse_str(code).unwrap();
+        let func = match &file.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("Expected function"),
+        };
+
+        let docs = extract_doc_comment(&func.attrs, code);
+        assert_eq!(docs.summary, Some("This is a test summary.".to_string()));
+        assert_eq!(docs.directives.tags, vec!["smoke"]);
+        assert_eq!(docs.directives.owner, Some("team-a".to_string()));
+    }
+
+    #[test]
+    fn test_has_cfg_test_attr() {
+        let code = r#"
+            #[cfg(test)]
+            mod tests {}
+        "#;
+        let file: File = syn::parse_str(code).unwrap();
+        let module = match &file.items[0] {
+            Item::Mod(m) => m,
+            _ => panic!("Expected module"),
+        };
+
+        assert!(has_cfg_test_attr(&module.attrs));
+    }
+
+    #[test]
+    fn test_not_a_test_function() {
+        let code = r#"
+            fn regular_function() {}
+        "#;
+        let file: File = syn::parse_str(code).unwrap();
+        let func = match &file.items[0] {
+            Item::Fn(f) => f,
+            _ => panic!("Expected function"),
+        };
+
+        let config = TestMacroConfig::default();
+        assert!(extract_test_attrs(&func.attrs, &config).is_none());
+    }
+
+    #[test]
+    fn test_discover_tests_in_cfg_test_module() {
+        // Test that we can find tests inside #[cfg(test)] modules
+        let code = r#"
+pub fn production_code() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Test that production code works.
+    /// @tag unit
+    #[test]
+    fn test_production() {
+        assert!(true);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_ignored() {}
+}
+"#;
+        // Parse directly
+        let file: File = syn::parse_str(code).unwrap();
+
+        // Collect tests manually
+        let config = SourceDiscoveryConfig::default();
+        let mut tests = Vec::new();
+        collect_tests_from_items(
+            &file.items,
+            "crate",
+            Path::new("test.rs"),
+            &config,
+            &mut tests,
+            code,
+        );
+
+        assert_eq!(tests.len(), 2, "Should find 2 tests in cfg(test) module");
+
+        // Check first test
+        let test1 = tests.iter().find(|t| t.name == "test_production").unwrap();
+        assert_eq!(test1.path, "crate::tests::test_production");
+        assert!(test1.attrs.is_test);
+        assert!(!test1.attrs.is_ignored);
+        assert_eq!(
+            test1.docs.summary,
+            Some("Test that production code works.".to_string())
+        );
+        assert_eq!(test1.docs.directives.tags, vec!["unit"]);
+
+        // Check second test
+        let test2 = tests.iter().find(|t| t.name == "test_ignored").unwrap();
+        assert!(test2.attrs.is_ignored);
+    }
+
+    #[test]
+    fn test_nested_modules() {
+        let code = r#"
+mod outer {
+    mod inner {
+        #[test]
+        fn deeply_nested_test() {}
+    }
+}
+"#;
+        let file: File = syn::parse_str(code).unwrap();
+        let config = SourceDiscoveryConfig::default();
+        let mut tests = Vec::new();
+        collect_tests_from_items(
+            &file.items,
+            "crate",
+            Path::new("test.rs"),
+            &config,
+            &mut tests,
+            code,
+        );
+
+        assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].path, "crate::outer::inner::deeply_nested_test");
+    }
+}
