@@ -51,6 +51,53 @@ fn test_auth_valid_credentials() {
 - Keep it concise (one line, under 80 characters if possible)
 - Avoid redundant phrases like "This test tests..."
 
+### Detailed Descriptions for Complex Tests
+
+For non-trivial tests, add a detailed description after the summary line. This description should explain:
+
+- **What** the test verifies in more detail
+- **Why** this behavior matters (edge cases, security implications, etc.)
+- **How** the test validates the behavior (key assertions, setup conditions)
+- **References** to specification requirements being verified
+
+Reference specs directly in the description to keep things DRY - don't duplicate specification text when a reference suffices.
+
+**Example with detailed description:**
+
+```rust
+/// Verifies branch binding prevents concurrent modifications.
+///
+/// This test validates the mutual exclusion guarantees specified in
+/// specs/AgentFS/Control-Plane.md#R4.1 (Branch Binding Semantics).
+///
+/// The test:
+/// 1. Creates a snapshot and branch
+/// 2. Binds the branch to process A
+/// 3. Attempts to bind the same branch to process B
+/// 4. Verifies the second bind fails with ConflictError
+///
+/// This prevents data corruption from concurrent writes to the same
+/// branch, which is critical for AgentFS integrity.
+///
+/// @tag agentfs
+/// @tag integration
+/// @spec specs/AgentFS/Control-Plane.md#R4.1
+#[test]
+fn test_branch_binding_mutual_exclusion() {
+    // ...
+}
+```
+
+**When to add detailed descriptions:**
+
+- Tests for complex business logic or multi-step workflows
+- Tests that verify security-critical behavior
+- Tests for edge cases that aren't obvious from the function name
+- Tests that implement specific specification requirements
+- Tests with non-trivial setup or assertions
+
+Simple unit tests (e.g., `test_add_returns_sum`) typically don't need detailed descriptions - the summary line is sufficient.
+
 ### Tags (`@tag`)
 
 Tags classify tests for filtering and organization. Use the `@tag` directive to add one or more tags to a test.
