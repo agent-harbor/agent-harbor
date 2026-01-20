@@ -149,5 +149,6 @@ async fn main() -> Result<()> {
         }
         Commands::Health(args) => args.run().await,
         Commands::Credentials(args) => args.run(&config_result).await,
+        Commands::Repo(args) => args.run(cli.config.as_deref()).await,
     }
 }

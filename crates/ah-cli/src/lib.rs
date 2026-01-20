@@ -12,6 +12,7 @@ pub mod config;
 pub mod config_commands;
 pub mod credentials;
 pub mod health;
+pub mod repo;
 pub mod sandbox;
 pub mod show_execution;
 pub mod task;
@@ -84,6 +85,8 @@ pub enum Commands {
     Health(health::HealthArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
+    /// Repository management commands
+    Repo(repo::RepoArgs),
 }
 
 #[derive(Subcommand)]
@@ -139,6 +142,7 @@ impl Cli {
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}
             Commands::Credentials(_) => {}
+            Commands::Repo(_) => {}
         }
     }
 

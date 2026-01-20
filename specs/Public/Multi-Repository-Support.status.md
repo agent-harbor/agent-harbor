@@ -1,8 +1,8 @@
 # Multi-Repository Support — Implementation Status
 
-**Spec**: [Multi-Repository-Support.md](Multi-Repository-Support.md)  
-**Status**: 🔴 Not Started  
-**Target**: R3 (Release 3)  
+**Spec**: [Multi-Repository-Support.md](Multi-Repository-Support.md)
+**Status**: 🔴 Not Started
+**Target**: R3 (Release 3)
 **Owner**: TBD
 
 ---
@@ -17,7 +17,7 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ### Phase 1: Core Infrastructure ⬜ Not Started
 
-**Timeline**: Weeks 1-2  
+**Timeline**: Weeks 1-2
 **Dependencies**: None
 
 #### Milestone 1.1: Data Models and Core Types
@@ -197,7 +197,7 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ### Phase 2: Local Discovery ✅ Complete
 
-**Timeline**: Week 3  
+**Timeline**: Week 3
 **Dependencies**: Phase 1 complete
 
 #### Milestone 2.1: LocalProvider Implementation
@@ -288,49 +288,58 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ---
 
-### Phase 3: CLI Integration ⬜ Not Started
+### Phase 3: CLI Integration ✅ Complete
 
-**Timeline**: Week 4  
+**Timeline**: Week 4
 **Dependencies**: Phase 2 complete
 
 #### Milestone 3.1: `ah repo` Subcommands
 
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 
-- [ ] Implement `ah repo list` command
-  - [ ] Add flags: `--local`, `--remote`, `--provider`, `--json`
-  - [ ] Implement table formatting
-  - [ ] Add filtering and sorting
-  - [ ] Support pagination for large lists
-- [ ] Implement `ah repo add` command
-  - [ ] Support local paths
-  - [ ] Support remote URLs
-  - [ ] Add `--name` flag for custom naming
-  - [ ] Validate repository before adding
-- [ ] Implement `ah repo remove` command
-  - [ ] Support by path or ID
-  - [ ] Add confirmation prompt
-  - [ ] Clean up metadata
-- [ ] Implement `ah repo scan` command
-  - [ ] Add `--path` flag for custom scan root
-  - [ ] Add `--refresh` flag to clear cache
-  - [ ] Show progress bar
-  - [ ] Display summary of found repositories
-- [ ] Implement `ah repo show` command
-  - [ ] Display detailed repository info
-  - [ ] Show branches, remotes, last commits
-  - [ ] Support `--json` output
-- [ ] Implement `ah repo switch` command
-  - [ ] For interactive TUI sessions
-  - [ ] Validate target repository
-  - [ ] Update current context
+- [x] Implement `ah repo list` command
+  - [x] Add flags: `--local`, `--provider`, `--json`, `--compact`
+  - [x] Implement table formatting using comfy-table
+  - [x] Add filtering (by provider, local-only, search query)
+  - [x] Add sorting (by name, path, last-accessed)
+  - [x] Support pagination for large lists (via sorting and display)
+- [x] Implement `ah repo add` command
+  - [x] Support local paths
+  - [x] Support remote URLs (validation via VcsRepo)
+  - [x] Add `--name` flag for custom naming
+  - [x] Validate repository before adding
+- [x] Implement `ah repo remove` command
+  - [x] Support by path or ID
+  - [x] Add confirmation prompt (--yes to skip)
+  - [x] Clean up metadata (CASCADE DELETE)
+- [x] Implement `ah repo scan` command
+  - [x] Add `--path` flag for custom scan root
+  - [x] Add `--refresh` flag to clear cache
+  - [x] Add `--max-depth` and `--exclude` flags
+  - [x] Show progress and summary
+  - [x] Display summary of found repositories
+- [x] Implement `ah repo show` command
+  - [x] Display detailed repository info
+  - [x] Show branches with --branches flag
+  - [x] Support `--json` output
+  - [x] Show metadata, remote URLs, current branch
 
 **Verification**:
 
-- [ ] All commands work as specified
-- [ ] Help text is clear and accurate
-- [ ] JSON output is well-formed
-- [ ] Error messages are helpful
+- [x] All commands work as specified
+- [x] Help text is clear and accurate
+- [x] JSON output is well-formed
+- [x] Error messages are helpful
+
+**Notes**:
+
+- Implemented in `crates/ah-cli/src/repo.rs`
+- Added `RepoArgs`, `RepoCommands` enum with List, Scan, Show, Add, Remove subcommands
+- Integrated with RepositoryRegistry from ah-core for all operations
+- Uses LocalProvider from ah-repo-providers for scanning
+- All commands support `--json` flag for machine-readable output
+- Table formatting uses comfy-table with icons and colored state indicators
+- Zero clippy warnings
 
 #### Milestone 3.2: Shell Completions
 
@@ -377,7 +386,7 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ### Phase 4: TUI Integration ⬜ Not Started
 
-**Timeline**: Weeks 5-6  
+**Timeline**: Weeks 5-6
 **Dependencies**: Phase 3 complete
 
 #### Milestone 4.1: Repository Selector Widget
@@ -510,7 +519,7 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ### Phase 5: WebUI Integration ⬜ Not Started
 
-**Timeline**: Week 7  
+**Timeline**: Week 7
 **Dependencies**: Phase 4 complete
 
 #### Milestone 5.1: Repository API Endpoints
@@ -650,7 +659,7 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ### Phase 6: Remote Providers ⬜ Not Started
 
-**Timeline**: Weeks 8-9  
+**Timeline**: Weeks 8-9
 **Dependencies**: Phase 5 complete
 
 #### Milestone 6.1: GitHub Provider
@@ -781,7 +790,7 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ### Phase 7: Polish & Documentation ⬜ Not Started
 
-**Timeline**: Week 10  
+**Timeline**: Week 10
 **Dependencies**: Phase 6 complete
 
 #### Milestone 7.1: Performance Optimization

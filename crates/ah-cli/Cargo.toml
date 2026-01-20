@@ -45,6 +45,7 @@ ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
+ah-repo-providers = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-snapshot-service = { workspace = true }
 async-trait = "0.1"
@@ -75,6 +76,9 @@ chrono = { workspace = true }
 
 # UUID generation
 uuid = { workspace = true }
+
+# Table formatting
+comfy-table = "7.1"
 
 # AgentFS dependencies
 agentfs-proto = { workspace = true }

@@ -532,7 +532,11 @@ where
     W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
 {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(format!("{},{}={}", default_level, component, default_level))
+        // Suppress noisy debug logs from third-party crates
+        EnvFilter::new(format!(
+            "{},{}={},globset=info",
+            default_level, component, default_level
+        ))
     });
 
     match format {

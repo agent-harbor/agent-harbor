@@ -193,6 +193,7 @@ ah-mux = { path = "./crates/ah-mux" }
 ah-mux-core = { path = "./crates/ah-mux-core" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-repo = { path = "./crates/ah-repo" }
+ah-repo-providers = { path = "./crates/ah-repo-providers" }
 ah-rest-api-contract = { path = "./crates/ah-rest-api-contract" }
 ah-rest-client = { path = "./crates/ah-rest-client" }
 ah-rest-client-mock = { path = "./crates/ah-rest-client-mock" }
