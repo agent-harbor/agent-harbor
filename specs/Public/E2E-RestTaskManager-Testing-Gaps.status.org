@@ -1,7 +1,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-#+TITLE: E2E RestTaskManager Testing Gaps
+#+TITLE: E2E RestTaskManager Testing Gaps Status
 
 * Document
   :PROPERTIES:
@@ -254,6 +254,11 @@
     - tests/e2e-tests/acp-client-runs-scenario/DESIGN.md - "Understanding ACP Protocol Roles"
     - specs/Public/Scenario-Format.md - Test architecture philosophy
 
+*** Verification
+    - test_name: m0_analysis_complete
+      description: Analysis documented in status file with findings and implementation plan
+      status: pending
+
 ** M1: Implement/Complete REST Server ACP Client
    :PROPERTIES:
    :status: planned
@@ -327,15 +332,15 @@
 *** Verification
     - test_name: test_rest_server_acp_client_terminal_create
       description: REST Server executes terminal command and returns output
-      status: planned
+      status: pending
 
     - test_name: test_rest_server_acp_client_read_file
       description: REST Server reads file content via ACP readTextFile
-      status: planned
+      status: pending
 
     - test_name: test_rest_server_acp_client_write_file
       description: REST Server writes file via ACP writeTextFile
-      status: planned
+      status: pending
 
 *** Key Source Files
 
@@ -432,11 +437,11 @@
 *** Verification
     - test_name: test_rest_server_spawns_mock_agent
       description: REST Server spawns mock-agent process from acp_stdio_launch_command
-      status: planned
+      status: pending
 
     - test_name: test_rest_server_acp_communication
       description: REST Server exchanges ACP messages with spawned mock-agent
-      status: planned
+      status: pending
 
 *** Key Source Files
 
@@ -512,7 +517,7 @@
 *** Verification
     - test_name: test_rest_task_harness_real_agent
       description: RestTaskHarness spawns real mock-agent and receives events
-      status: planned
+      status: pending
 
 *** Key Source Files
 
@@ -624,15 +629,15 @@
 *** Verification
     - test_name: test_rest_harness_file_read_execution
       description: Verify readTextFile actually reads from filesystem
-      status: planned
+      status: pending
 
     - test_name: test_rest_harness_file_write_execution
       description: Verify writeTextFile creates real files
-      status: planned
+      status: pending
 
     - test_name: test_rest_harness_terminal_execution
       description: Verify terminal/create executes real commands
-      status: planned
+      status: pending
 
 *** Key Source Files
 
@@ -686,7 +691,7 @@
 *** Verification
     - test_name: matrix_harness_parity_with_tool_execution
       description: All harnesses produce identical events AND side-effects
-      status: planned
+      status: pending
 
 *** Key Source Files
 
