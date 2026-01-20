@@ -431,31 +431,43 @@ impl YamlCommandNotFoundRule {
         }
     }
 
-    /// Check if a command exists in PATH using which/where.
+    /// Check if a command exists in PATH by searching PATH directories directly.
+    ///
+    /// This implementation doesn't rely on external commands like `which` or `where`,
+    /// which may not be available in all environments (e.g., minimal Nix shells).
     fn which_command(command: &str) -> bool {
-        #[cfg(unix)]
-        {
-            std::process::Command::new("which")
-                .arg(command)
-                .output()
-                .map(|output| output.status.success())
-                .unwrap_or(false)
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(command);
+                if candidate.is_file() {
+                    // On Unix, also check if it's executable
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Ok(metadata) = candidate.metadata() {
+                            if metadata.permissions().mode() & 0o111 != 0 {
+                                return true;
+                            }
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        return true;
+                    }
+                }
+                // On Windows, also check with common extensions
+                #[cfg(windows)]
+                {
+                    for ext in &[".exe", ".cmd", ".bat", ".com"] {
+                        let with_ext = dir.join(format!("{}{}", command, ext));
+                        if with_ext.is_file() {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
-
-        #[cfg(windows)]
-        {
-            std::process::Command::new("where")
-                .arg(command)
-                .output()
-                .map(|output| output.status.success())
-                .unwrap_or(false)
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            // For other platforms, assume the command exists
-            true
-        }
+        false
     }
 
     /// Check a single YAML test for command availability.
@@ -1093,14 +1105,13 @@ mod tests {
     fn test_y004_passes_for_common_commands() {
         let rule = YamlCommandNotFoundRule::new();
 
-        // Test with echo which should exist on most systems
-        let test = create_test("test_id", "Desc", "echo");
+        // Test with cat which is a coreutils binary (not just a shell builtin)
+        // and should exist in all Unix-like environments including Nix
+        let test = create_test("test_id", "Desc", "cat");
         let diagnostic = rule.check(&test, None);
 
-        // Note: This test may be platform-dependent
-        // On most Unix systems, echo should be found
         #[cfg(unix)]
-        assert!(diagnostic.is_none(), "echo should be found on Unix");
+        assert!(diagnostic.is_none(), "cat should be found on Unix");
     }
 
     /// Verifies Y004 fires for nonexistent command.
