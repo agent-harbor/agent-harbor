@@ -172,17 +172,8 @@ pub fn render_autocomplete_ghost(
     }
 
     let (shared_text, extra_text) = match ghost.source {
-        crate::view_model::autocomplete::GhostSource::Terms => {
-            // Workspace-terms ghost should show only the remainder of the selected completion
-            // after the already-typed prefix, keeping the user's typed text as the visible base.
-            let remainder: String =
-                ghost.completion_extension().chars().skip(ghost.typed_len()).collect();
-            if remainder.is_empty() {
-                return;
-            }
-            (remainder, String::new())
-        }
-        crate::view_model::autocomplete::GhostSource::Menu => (
+        crate::view_model::autocomplete::GhostSource::Terms
+        | crate::view_model::autocomplete::GhostSource::Menu => (
             ghost.shared_extension().to_string(),
             ghost.extra_completion().to_string(),
         ),

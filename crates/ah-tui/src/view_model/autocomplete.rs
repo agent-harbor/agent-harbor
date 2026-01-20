@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::cmp::{Ordering, min};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use futures::StreamExt;
 use nucleo_matcher::pattern::Pattern;
 use tui_textarea::TextArea;
 
@@ -22,7 +23,16 @@ pub const MAX_RESULTS: usize = 50_000; // High ceiling to allow full navigation 
 pub const MENU_WIDTH: u16 = 48;
 pub const MAX_MENU_HEIGHT: u16 = 10;
 #[allow(dead_code)] // Placeholder for future async debounce of indexing queries.
-const QUERY_DEBOUNCE: Duration = Duration::from_millis(80);
+const DEFAULT_QUERY_DEBOUNCE: Duration = Duration::from_millis(80);
+const FILE_LOOKUP_QUERY_DEBOUNCE: Duration = Duration::from_millis(30);
+/// While the `@` menu is open, rebuild the workspace file index at most this often.
+const FILE_LOOKUP_REFRESH_INTERVAL: Duration = Duration::from_millis(5_000);
+
+const FILE_LOOKUP_SHORT_QUERY_LEN: usize = 2;
+const FILE_LOOKUP_MAX_TRIGRAMS: usize = 6;
+const FILE_LOOKUP_CANDIDATE_CAP: usize = 1_500;
+const FILE_LOOKUP_RESULTS: usize = 25;
+const FILE_LOOKUP_BASENAME_BONUS: u32 = 32;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Trigger {
@@ -128,6 +138,7 @@ struct InlineMenuViewModel {
     last_applied_id: u64,
     last_query_time: Option<Instant>,
     pending_search: bool,
+    reset_selection_on_update: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,10 +174,12 @@ pub struct InlineAutocomplete {
 
 #[derive(Clone, Debug)]
 pub struct CacheState {
-    pub files: Option<Vec<String>>,
+    pub files_index: Option<Arc<WorkspaceIndex>>,
     pub workflows: Option<Vec<String>>,
-    pub refresh_in_progress: bool,
-    pub last_update: Option<Instant>,
+    pub files_refresh_in_progress: bool,
+    pub workflows_refresh_in_progress: bool,
+    pub files_last_update: Option<Instant>,
+    pub workflows_last_update: Option<Instant>,
 }
 
 impl Clone for InlineAutocomplete {
@@ -269,10 +282,12 @@ impl InlineAutocomplete {
             terms_menu_enabled,
             suspended: false,
             cache_state: Arc::new(std::sync::Mutex::new(CacheState {
-                files: None,
+                files_index: None,
                 workflows: None,
-                refresh_in_progress: false,
-                last_update: None,
+                files_refresh_in_progress: false,
+                workflows_refresh_in_progress: false,
+                files_last_update: None,
+                workflows_last_update: None,
             })),
             ghost: None,
             matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
@@ -301,10 +316,12 @@ impl InlineAutocomplete {
             terms_menu_enabled: false,
             suspended: true, // Suspended so it won't try to use dependencies
             cache_state: Arc::new(std::sync::Mutex::new(CacheState {
-                files: None,
+                files_index: None,
                 workflows: None,
-                refresh_in_progress: false,
-                last_update: None,
+                files_refresh_in_progress: false,
+                workflows_refresh_in_progress: false,
+                files_last_update: None,
+                workflows_last_update: None,
             })),
             ghost: None,
             matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
@@ -327,60 +344,101 @@ impl InlineAutocomplete {
         self.suspended = true;
     }
 
-    /// Start asynchronous cache refresh
-    fn start_cache_refresh(&mut self) {
-        if self.cache_state.lock().unwrap().refresh_in_progress {
-            return; // Already refreshing
-        }
+    fn start_cache_refresh_for(&mut self, trigger: Trigger) {
+        let should_refresh = {
+            let state = self.cache_state.lock().unwrap();
+            match trigger {
+                Trigger::At => {
+                    if state.files_refresh_in_progress {
+                        return;
+                    }
+                    match (state.files_index.as_ref(), state.files_last_update) {
+                        (None, _) => true,
+                        (Some(_), None) => true,
+                        (Some(_), Some(last)) => last.elapsed() >= FILE_LOOKUP_REFRESH_INTERVAL,
+                    }
+                }
+                Trigger::Slash => {
+                    if state.workflows_refresh_in_progress {
+                        return;
+                    }
+                    state.workflows.is_none()
+                }
+            }
+        };
 
-        // Mark refresh as in progress
-        self.cache_state.lock().unwrap().refresh_in_progress = true;
+        if !should_refresh {
+            return;
+        }
 
         let dependencies = Arc::clone(&self.dependencies);
         let cache_state = Arc::clone(&self.cache_state);
 
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                // Refresh files cache
-                let files_result =
-                    match dependencies.workspace_files.stream_repository_files().await {
-                        Ok(mut stream) => {
-                            let mut files = Vec::new();
-                            while let Some(result) = stream.next().await {
-                                if let Ok(file) = result {
-                                    files.push(file.path);
-                                }
-                            }
-                            Some(files)
-                        }
-                        Err(_) => {
-                            // If we can't load files, use empty cache
-                            Some(Vec::new())
-                        }
-                    };
+        match trigger {
+            Trigger::At => {
+                {
+                    let mut state = cache_state.lock().unwrap();
+                    if state.files_refresh_in_progress {
+                        return;
+                    }
+                    state.files_refresh_in_progress = true;
+                }
 
-                // Refresh workflows cache
-                let workflows_result =
-                    match dependencies.workspace_workflows.enumerate_workflow_commands().await {
-                        Ok(commands) => Some(commands.into_iter().map(|c| c.name).collect()),
-                        Err(_) => {
-                            // If we can't load workflows, use empty cache
-                            Some(Vec::new())
-                        }
-                    };
+                let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-                // Update cache state using Mutex
-                let mut cache_state_mut = cache_state.lock().unwrap();
-                cache_state_mut.files = files_result;
-                cache_state_mut.workflows = workflows_result;
-                cache_state_mut.refresh_in_progress = false;
-                cache_state_mut.last_update = Some(Instant::now());
-            });
-        } else {
-            // No async runtime available (e.g., synchronous unit tests). Mark refresh as finished.
-            let mut cache_state_mut = self.cache_state.lock().unwrap();
-            cache_state_mut.refresh_in_progress = false;
-            cache_state_mut.last_update = Some(Instant::now());
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let files_result = tokio::task::spawn_blocking(move || {
+                            Some(Arc::new(WorkspaceIndex::build(&root)))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Some(Arc::new(WorkspaceIndex::empty())));
+
+                        let mut state = cache_state.lock().unwrap();
+                        state.files_index = files_result;
+                        state.files_refresh_in_progress = false;
+                        state.files_last_update = Some(Instant::now());
+                    });
+                } else {
+                    let files = Arc::new(WorkspaceIndex::build(&root));
+                    let mut state = cache_state.lock().unwrap();
+                    state.files_index = Some(files);
+                    state.files_refresh_in_progress = false;
+                    state.files_last_update = Some(Instant::now());
+                }
+            }
+            Trigger::Slash => {
+                {
+                    let mut state = cache_state.lock().unwrap();
+                    if state.workflows_refresh_in_progress {
+                        return;
+                    }
+                    state.workflows_refresh_in_progress = true;
+                }
+
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let workflows_result = match dependencies
+                            .workspace_workflows
+                            .enumerate_workflow_commands()
+                            .await
+                        {
+                            Ok(commands) => Some(commands.into_iter().map(|c| c.name).collect()),
+                            Err(_) => Some(Vec::new()),
+                        };
+
+                        let mut state = cache_state.lock().unwrap();
+                        state.workflows = workflows_result;
+                        state.workflows_refresh_in_progress = false;
+                        state.workflows_last_update = Some(Instant::now());
+                    });
+                } else {
+                    let mut state = cache_state.lock().unwrap();
+                    state.workflows = Some(Vec::new());
+                    state.workflows_refresh_in_progress = false;
+                    state.workflows_last_update = Some(Instant::now());
+                }
+            }
         }
     }
 
@@ -457,6 +515,13 @@ impl InlineAutocomplete {
                 AutocompleteKeyResult::Consumed {
                     text_changed: false,
                 }
+            }
+            KeyCode::Backspace => {
+                // Hide the dropdown on backspace, but do NOT suspend autocomplete.
+                // We want subsequent edits (including this backspace-triggered edit) to keep
+                // refreshing suggestions for speed.
+                self.close(needs_redraw);
+                AutocompleteKeyResult::Ignored
             }
             _ => AutocompleteKeyResult::Ignored,
         };
@@ -572,28 +637,43 @@ impl InlineAutocomplete {
 
     /// Check if cache has been updated and refresh search results if needed
     fn check_cache_updates(&mut self) -> bool {
-        if !self.vm.open || self.vm.query.is_empty() {
+        // For `@` completion, we may be waiting on an async index build; don't require the menu
+        // to already be open in order to refresh and show results.
+        if self.vm.query.is_empty() {
             return false;
         }
 
-        let cache_changed = {
-            let cache_state = self.cache_state.lock().unwrap();
-            let last_update = cache_state.last_update;
-            let has_pending_refresh = cache_state.refresh_in_progress;
+        let Some(MenuContext::Trigger(trigger)) = self.vm.context else {
+            return false;
+        };
 
-            // Only refresh if we have a recent update and no refresh is in progress
-            last_update.is_some_and(|update_time| {
-                self.vm.last_applied_id == 0 || update_time.elapsed().as_millis() < 100
-            }) && !has_pending_refresh
+        // Keep `@` mode live-updating while the dropdown is open.
+        if trigger == Trigger::At {
+            self.start_cache_refresh_for(Trigger::At);
+        }
+
+        let cache_changed = {
+            let state = self.cache_state.lock().unwrap();
+            match trigger {
+                Trigger::At => {
+                    state
+                        .files_last_update
+                        .is_some_and(|update_time| update_time.elapsed().as_millis() < 100)
+                        && !state.files_refresh_in_progress
+                }
+                Trigger::Slash => {
+                    state
+                        .workflows_last_update
+                        .is_some_and(|update_time| update_time.elapsed().as_millis() < 100)
+                        && !state.workflows_refresh_in_progress
+                }
+            }
         };
 
         if cache_changed {
-            if let Some(MenuContext::Trigger(trigger)) = self.vm.context {
-                // Re-run search with updated cache
-                let current_query = self.vm.query.clone();
-                self.perform_search_immediate(trigger, current_query);
-                return true;
-            }
+            let current_query = self.vm.query.clone();
+            self.perform_search_immediate(trigger, current_query);
+            return true;
         }
 
         false
@@ -713,25 +793,25 @@ impl InlineAutocomplete {
         match ghost.source {
             GhostSource::Menu => self.commit_current_selection(textarea, needs_redraw),
             GhostSource::Terms => {
-                // Workspace-term completion replaces the entire current token (single-step).
-                // This allows case-only fixes (e.g. `agentf` -> `AgentFS`) and avoids partial
-                // suffix insertion.
-                let _ = full_completion;
-                let replacement = ghost.completion_extension().to_string();
-                if replacement.is_empty() {
+                // Workspace-term completion is a two-step completion when the dropdown is
+                // disabled:
+                // - Tab inserts the shared extension first, then the shortest completion.
+                // - Right arrow inserts the full shortest completion in one go.
+                //
+                // This matches PRD tests in `prd_input_tests.rs`.
+                let extension = if full_completion {
+                    ghost.completion_extension().to_string()
+                } else if !ghost.shared_extension().is_empty() {
+                    ghost.shared_extension().to_string()
+                } else {
+                    ghost.completion_extension().to_string()
+                };
+
+                if extension.is_empty() {
                     return false;
                 }
 
-                let steps_back = ghost.typed_len();
-                for _ in 0..steps_back {
-                    textarea.move_cursor(tui_textarea::CursorMove::Back);
-                }
-                textarea.start_selection();
-                for _ in 0..steps_back {
-                    textarea.move_cursor(tui_textarea::CursorMove::Forward);
-                }
-                let _ = textarea.cut();
-                for ch in replacement.chars() {
+                for ch in extension.chars() {
                     textarea.insert_char(ch);
                 }
                 *needs_redraw = true;
@@ -911,17 +991,11 @@ impl InlineAutocomplete {
             return self.set_ghost_state(None);
         }
 
-        // Workspace-term completion replaces the entire current token (single-step).
-        // When the dropdown is disabled, we still offer a single best candidate for TAB to accept.
-        let Some(best) = entries.first().map(|entry| entry.term.clone()) else {
-            return self.set_ghost_state(None);
-        };
-
         let ghost = GhostState {
             token: token.clone(),
             typed_len: prefix.chars().count(),
-            shared_extension: String::new(),
-            completion_extension: best,
+            shared_extension,
+            completion_extension: shortest_completion,
             source: GhostSource::Terms,
         };
         self.set_ghost_state(Some(ghost))
@@ -943,12 +1017,23 @@ impl InlineAutocomplete {
                 self.vm.query = query.clone(); // Update query as cursor moves
 
                 if query_changed {
-                    // Query changed - schedule debounced search
-                    self.vm.last_query_time = Some(Instant::now());
-                    self.vm.pending_search = true;
-                    // For short queries, perform search immediately for responsiveness
-                    if query.len() <= 2 {
+                    self.vm.reset_selection_on_update = true;
+                    // Query changed – refresh suggestions immediately.
+                    //
+                    // For `@` filename lookup we strongly prefer responsiveness: the index makes
+                    // searches cheap enough to run on every keystroke.
+                    //
+                    // For other triggers we keep the debounce behaviour.
+                    if trigger == Trigger::At {
+                        self.vm.pending_search = false;
                         self.perform_search_immediate(trigger, query);
+                    } else {
+                        self.vm.last_query_time = Some(Instant::now());
+                        self.vm.pending_search = true;
+                        // For short queries, perform search immediately for responsiveness
+                        if query.len() <= 2 {
+                            self.perform_search_immediate(trigger, query);
+                        }
                     }
                 } else {
                     // Same query - just keep menu visible
@@ -967,6 +1052,7 @@ impl InlineAutocomplete {
                 self.vm.query = query.clone();
                 self.vm.open = false;
                 self.vm.pending_search = false;
+                self.vm.reset_selection_on_update = false;
 
                 // Perform search immediately for new triggers
                 self.perform_search_immediate(trigger, query);
@@ -1003,7 +1089,12 @@ impl InlineAutocomplete {
         }
 
         if let Some(last_time) = self.vm.last_query_time {
-            if last_time.elapsed() >= QUERY_DEBOUNCE {
+            let debounce = match self.vm.context {
+                Some(MenuContext::Trigger(Trigger::At)) => FILE_LOOKUP_QUERY_DEBOUNCE,
+                Some(MenuContext::Trigger(_)) => DEFAULT_QUERY_DEBOUNCE,
+                _ => DEFAULT_QUERY_DEBOUNCE,
+            };
+            if last_time.elapsed() >= debounce {
                 self.vm.pending_search = false;
                 if let Some(MenuContext::Trigger(trigger)) = self.vm.context {
                     self.perform_search_immediate(trigger, self.vm.query.clone());
@@ -1022,7 +1113,7 @@ impl InlineAutocomplete {
         }
 
         // Start cache loading if needed (non-blocking)
-        self.start_cache_refresh();
+        self.start_cache_refresh_for(trigger);
 
         // Try incremental search first
         if let Some(results) = self.try_incremental_search(trigger, &needle) {
@@ -1035,13 +1126,52 @@ impl InlineAutocomplete {
             return;
         }
 
-        // Fall back to full search
+        // `@` filename lookup uses a dedicated index to avoid scoring the whole workspace
+        // per keystroke.
+        if trigger == Trigger::At {
+            let index = {
+                let cache_state = self.cache_state.lock().unwrap();
+                cache_state.files_index.clone()
+            };
+
+            let Some(index) = index else {
+                // Index build in progress (or failed). Keep the current `@query` context so a
+                // later tick can refresh results and open the dropdown without requiring
+                // another keystroke.
+                self.vm.open = false;
+                self.vm.results.clear();
+                let _ = self.set_ghost_state(None);
+                return;
+            };
+
+            let results = index.search(
+                needle.as_str(),
+                &mut self.matcher,
+                &mut self.last_pattern,
+                &self.vm,
+            );
+
+            let previous_selected_id =
+                self.vm.results.get(self.vm.selected).map(|item| item.item.id.clone());
+
+            self.vm.results = results;
+            self.vm.last_applied_id += 1;
+            if self.vm.reset_selection_on_update {
+                self.vm.selected = 0;
+                self.vm.reset_selection_on_update = false;
+                self.finalize_search_results(None);
+            } else {
+                self.finalize_search_results(previous_selected_id);
+            }
+            self.show_or_hide_menu();
+            self.last_search_results = Some((trigger, self.vm.results.clone()));
+            return;
+        }
+
+        // Fall back to full search for other triggers.
         let candidates = {
             let cache_state = self.cache_state.lock().unwrap();
-            match trigger {
-                Trigger::At => cache_state.files.as_ref().cloned().unwrap_or_default(),
-                Trigger::Slash => cache_state.workflows.as_ref().cloned().unwrap_or_default(),
-            }
+            cache_state.workflows.as_ref().cloned().unwrap_or_default()
         };
 
         // Reuse or create fuzzy matching objects
@@ -1076,27 +1206,36 @@ impl InlineAutocomplete {
             .iter()
             .filter_map(|candidate| {
                 let haystack = nucleo_matcher::Utf32String::from(candidate.as_str());
-                let score = pattern.score(haystack.slice(..), &mut self.matcher);
-                if score.is_some() {
-                    Some(ScoredMatch {
-                        item: Item {
-                            id: candidate.clone(),
-                            context: MenuContext::Trigger(trigger),
-                            label: candidate.clone(),
-                            detail: None, // Could add more details later
-                            replacement: format!("{}{}", trigger.as_char(), candidate),
-                        },
-                        score: score.unwrap_or(0),
-                        indices: Vec::new(), // Indices not supported in this version
-                    })
+                let full_score = pattern.score(haystack.slice(..), &mut self.matcher)?;
+
+                let score = if trigger == Trigger::At {
+                    // Basename-focused ranking while still matching full relative path.
+                    let base = candidate.trim_end_matches('/');
+                    let basename = base.rsplit('/').next().unwrap_or(base);
+                    let basename_haystack = nucleo_matcher::Utf32String::from(basename);
+                    let basename_score =
+                        pattern.score(basename_haystack.slice(..), &mut self.matcher).unwrap_or(0);
+                    full_score.saturating_add(basename_score.saturating_mul(2))
                 } else {
-                    None
-                }
+                    full_score
+                };
+
+                Some(ScoredMatch {
+                    item: Item {
+                        id: candidate.clone(),
+                        context: MenuContext::Trigger(trigger),
+                        label: candidate.clone(),
+                        detail: None, // Could add more details later
+                        replacement: format!("{}{}", trigger.as_char(), candidate),
+                    },
+                    score,
+                    indices: Vec::new(), // Indices not supported in this version
+                })
             })
             .collect();
 
         // Sort by score (higher is better)
-        results.sort_by(|a, b| b.score.cmp(&a.score));
+        results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.item.label.cmp(&b.item.label)));
 
         // Dynamic result limiting based on query characteristics
         let dynamic_limit = self.calculate_dynamic_limit(&needle);
@@ -1109,7 +1248,13 @@ impl InlineAutocomplete {
         self.vm.results = results;
         self.vm.last_applied_id += 1;
 
-        self.finalize_search_results(previous_selected_id);
+        if self.vm.reset_selection_on_update {
+            self.vm.selected = 0;
+            self.vm.reset_selection_on_update = false;
+            self.finalize_search_results(None);
+        } else {
+            self.finalize_search_results(previous_selected_id);
+        }
         self.show_or_hide_menu();
         self.last_search_results = Some((trigger, self.vm.results.clone()));
     }
@@ -1250,35 +1395,38 @@ fn extract_token(textarea: &TextArea<'_>) -> Option<(Trigger, TokenPosition, Str
         .map(|(char_idx, (byte_idx, ch))| (char_idx, byte_idx, ch))
         .collect();
 
-    let mut trigger_idx = None;
-    for &(char_idx, byte_idx, ch) in positions.iter().rev() {
-        if ch == '@' {
-            trigger_idx = Some((char_idx, byte_idx, Trigger::At));
-            break;
-        }
-        if ch == '/' {
-            trigger_idx = Some((char_idx, byte_idx, Trigger::Slash));
-            break;
-        }
+    // Identify the start of the current token (bounded by whitespace).
+    // Triggers are only recognized at the token start; characters like '/' inside an `@` query
+    // must remain literal query text (no provider switching mid-token).
+    let mut token_start_char_idx = 0usize;
+    for &(char_idx, _byte_idx, ch) in positions.iter().rev() {
         if is_token_boundary(ch) {
-            return None;
+            token_start_char_idx = char_idx + 1;
+            break;
         }
+        token_start_char_idx = char_idx;
     }
 
-    let (char_idx, byte_idx, trigger) = trigger_idx?;
-    if char_idx > 0 {
-        let (_, _, prev) = positions[char_idx - 1];
+    let (trigger, trigger_byte_idx) = match positions.get(token_start_char_idx) {
+        Some((_idx, byte_idx, '@')) => (Trigger::At, *byte_idx),
+        Some((_idx, byte_idx, '/')) => (Trigger::Slash, *byte_idx),
+        _ => return None,
+    };
+
+    // Ensure this is truly at a token boundary (start of line or preceded by whitespace).
+    if token_start_char_idx > 0 {
+        let (_, _, prev) = positions[token_start_char_idx - 1];
         if !is_token_boundary(prev) {
             return None;
         }
     }
 
-    let query = prefix[byte_idx + trigger.as_char().len_utf8()..].to_string();
+    let query = prefix[trigger_byte_idx + trigger.as_char().len_utf8()..].to_string();
     Some((
         trigger,
         TokenPosition {
             row,
-            start_col: char_idx,
+            start_col: token_start_char_idx,
         },
         query,
     ))
@@ -1372,6 +1520,371 @@ fn compute_remainder(candidate: &str, typed_prefix: &str, case_sensitive: bool) 
     } else {
         None
     }
+}
+
+#[derive(Clone, Debug)]
+struct FileEntry {
+    id: u32,
+    /// Relative path as displayed/inserted (directories end with `/`).
+    path: String,
+    /// Normalized for searching (lowercased, `/` separators, directories end with `/`).
+    norm: String,
+    /// Byte offset in `norm` where basename starts.
+    base_off: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkspaceIndex {
+    entries: Vec<FileEntry>,
+    path_sorted: Vec<(String, u32)>,
+    tri_index: HashMap<u32, Vec<u32>>,
+}
+
+impl WorkspaceIndex {
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            path_sorted: Vec::new(),
+            tri_index: HashMap::new(),
+        }
+    }
+
+    pub fn build(root: &Path) -> Self {
+        let mut raw_paths = scan_filesystem_entries_fast(root);
+        Self::build_from_paths(&mut raw_paths)
+    }
+
+    /// Test helper: build an index from a pre-populated list of relative paths.
+    ///
+    /// Paths should be normalized to use `/` separators and include a trailing `/` for
+    /// directories (matching insertion semantics).
+    pub fn build_for_test(paths: Vec<String>) -> Self {
+        let mut raw_paths = paths;
+        Self::build_from_paths(&mut raw_paths)
+    }
+
+    fn build_from_paths(raw_paths: &mut Vec<String>) -> Self {
+        raw_paths.sort();
+        raw_paths.dedup();
+
+        let mut entries = Vec::with_capacity(raw_paths.len());
+        for (id, path) in raw_paths.drain(..).enumerate() {
+            let norm = normalize_path_for_search(&path);
+            let base_off = norm.rfind('/').map(|i| i + 1).unwrap_or(0);
+            entries.push(FileEntry {
+                id: id as u32,
+                path,
+                norm,
+                base_off,
+            });
+        }
+
+        let mut path_sorted = Vec::with_capacity(entries.len());
+        let mut tri_index: HashMap<u32, Vec<u32>> = HashMap::new();
+
+        for entry in &entries {
+            // Prefix fallback should match the full relative path (spec behavior).
+            path_sorted.push((entry.norm.clone(), entry.id));
+
+            // Trigram prefilter is built from full path to preserve recall for queries like
+            // "sr/ma" -> "src/main.rs".
+            for tri in trigrams_unique(entry.norm.as_bytes()) {
+                tri_index.entry(tri).or_default().push(entry.id);
+            }
+        }
+
+        path_sorted.sort_by(|(a_name, a_id), (b_name, b_id)| {
+            a_name.cmp(b_name).then_with(|| a_id.cmp(b_id))
+        });
+
+        // Sort and dedup posting lists for fast intersection.
+        for list in tri_index.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+
+        Self {
+            entries,
+            path_sorted,
+            tri_index,
+        }
+    }
+
+    fn search(
+        &self,
+        query: &str,
+        matcher: &mut nucleo_matcher::Matcher,
+        pattern_cache: &mut Option<(String, Pattern)>,
+        vm: &InlineMenuViewModel,
+    ) -> Vec<ScoredMatch> {
+        let query_norm = normalize_path_for_search(query);
+        if query_norm.is_empty() {
+            return Vec::new();
+        }
+
+        let candidate_ids = if query_norm.len() <= FILE_LOOKUP_SHORT_QUERY_LEN {
+            self.prefix_candidates(&query_norm, FILE_LOOKUP_RESULTS.min(128))
+        } else {
+            self.trigram_candidates(&query_norm)
+        };
+
+        if candidate_ids.is_empty() {
+            return Vec::new();
+        }
+
+        let pattern = if let Some((ref cached, ref pat)) = pattern_cache {
+            if cached == &query_norm {
+                pat.clone()
+            } else {
+                let pat = Pattern::new(
+                    query_norm.as_str(),
+                    nucleo_matcher::pattern::CaseMatching::Ignore,
+                    nucleo_matcher::pattern::Normalization::Smart,
+                    nucleo_matcher::pattern::AtomKind::Fuzzy,
+                );
+                *pattern_cache = Some((query_norm.clone(), pat.clone()));
+                pat
+            }
+        } else {
+            let pat = Pattern::new(
+                query_norm.as_str(),
+                nucleo_matcher::pattern::CaseMatching::Ignore,
+                nucleo_matcher::pattern::Normalization::Smart,
+                nucleo_matcher::pattern::AtomKind::Fuzzy,
+            );
+            *pattern_cache = Some((query_norm.clone(), pat.clone()));
+            pat
+        };
+
+        // Score only prefiltered candidates.
+        let mut results: Vec<ScoredMatch> = candidate_ids
+            .into_iter()
+            .filter_map(|id| {
+                let entry = self.entries.get(id as usize)?;
+                let full_hay = nucleo_matcher::Utf32String::from(entry.norm.as_str());
+                let full_score = pattern.score(full_hay.slice(..), matcher)?;
+
+                let basename = &entry.norm[entry.base_off..];
+                let base_hay = nucleo_matcher::Utf32String::from(basename);
+                let base_score = pattern.score(base_hay.slice(..), matcher).unwrap_or(0);
+
+                let score = (base_score.saturating_add(FILE_LOOKUP_BASENAME_BONUS)).max(full_score);
+
+                Some(ScoredMatch {
+                    item: Item {
+                        id: entry.path.clone(),
+                        context: vm.context.unwrap_or(MenuContext::Trigger(Trigger::At)),
+                        label: entry.path.clone(),
+                        detail: None,
+                        replacement: format!("@{}", entry.path),
+                    },
+                    score,
+                    indices: Vec::new(),
+                })
+            })
+            .collect();
+
+        results.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.item.label.len().cmp(&b.item.label.len()))
+                .then_with(|| a.item.label.cmp(&b.item.label))
+        });
+        results.truncate(FILE_LOOKUP_RESULTS);
+        results
+    }
+
+    fn prefix_candidates(&self, prefix: &str, limit: usize) -> Vec<u32> {
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let hi_key = format!("{prefix}\u{10FFFF}");
+
+        let lo = lower_bound_by(&self.path_sorted, |(name, _)| name.as_str(), prefix);
+        let hi = lower_bound_by(
+            &self.path_sorted,
+            |(name, _)| name.as_str(),
+            hi_key.as_str(),
+        );
+
+        self.path_sorted[lo..hi].iter().take(limit).map(|(_, id)| *id).collect()
+    }
+
+    fn trigram_candidates(&self, query_norm: &str) -> Vec<u32> {
+        let tris = trigrams_unique(query_norm.as_bytes());
+        if tris.is_empty() {
+            return Vec::new();
+        }
+
+        let mut scored: Vec<(usize, u32)> = tris
+            .into_iter()
+            .filter_map(|tri| self.tri_index.get(&tri).map(|list| (list.len(), tri)))
+            .collect();
+
+        if scored.is_empty() {
+            return Vec::new();
+        }
+
+        scored.sort_by_key(|(len, _)| *len);
+        scored.truncate(FILE_LOOKUP_MAX_TRIGRAMS);
+
+        // Start with the rarest trigram.
+        let mut candidates = self.tri_index.get(&scored[0].1).cloned().unwrap_or_default();
+
+        for &(_, tri) in scored.iter().skip(1) {
+            if candidates.is_empty() {
+                break;
+            }
+            let list = match self.tri_index.get(&tri) {
+                Some(list) => list,
+                None => continue,
+            };
+            candidates = intersect_sorted(&candidates, list);
+            if candidates.len() <= FILE_LOOKUP_CANDIDATE_CAP {
+                break;
+            }
+        }
+
+        if candidates.is_empty() {
+            // Fallback: union of the two rarest posting lists.
+            if scored.len() >= 2 {
+                let a = self.tri_index.get(&scored[0].1).unwrap();
+                let b = self.tri_index.get(&scored[1].1).unwrap();
+                candidates = union_sorted(a, b);
+            }
+        }
+
+        if candidates.len() > FILE_LOOKUP_CANDIDATE_CAP {
+            candidates.truncate(FILE_LOOKUP_CANDIDATE_CAP);
+        }
+        candidates
+    }
+}
+
+fn normalize_path_for_search(path: &str) -> String {
+    path.replace('\\', "/").to_lowercase()
+}
+
+fn scan_filesystem_entries_fast(root: &Path) -> Vec<String> {
+    // Fast, allocation-light DFS that skips common mega-directories.
+    // We still include dotfiles by default.
+    const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "dist", "build", ".next"];
+
+    let mut results = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+
+            if file_type.is_dir() && SKIP_DIRS.contains(&file_name) {
+                continue;
+            }
+
+            let rel = match path.strip_prefix(root) {
+                Ok(rel) => rel,
+                Err(_) => continue,
+            };
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str.is_empty() {
+                continue;
+            }
+
+            if file_type.is_dir() {
+                results.push(format!("{rel_str}/"));
+                stack.push(path);
+            } else {
+                results.push(rel_str);
+            }
+        }
+    }
+
+    results
+}
+
+fn lower_bound_by<T, F>(slice: &[T], key: F, target: &str) -> usize
+where
+    F: Fn(&T) -> &str,
+{
+    let mut lo = 0usize;
+    let mut hi = slice.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if key(&slice[mid]) < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn trigrams_unique(bytes: &[u8]) -> Vec<u32> {
+    if bytes.len() < 3 {
+        return Vec::new();
+    }
+    let mut tris = Vec::with_capacity(bytes.len().saturating_sub(2));
+    for w in bytes.windows(3) {
+        let tri = (w[0] as u32) | ((w[1] as u32) << 8) | ((w[2] as u32) << 16);
+        tris.push(tri);
+    }
+    tris.sort_unstable();
+    tris.dedup();
+    tris
+}
+
+fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
+}
+
+fn union_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a.len() || j < b.len() {
+        if j >= b.len() || (i < a.len() && a[i] < b[j]) {
+            out.push(a[i]);
+            i += 1;
+        } else if i >= a.len() || b[j] < a[i] {
+            out.push(b[j]);
+            j += 1;
+        } else {
+            out.push(a[i]);
+            i += 1;
+            j += 1;
+        }
+    }
+    out.dedup();
+    out
 }
 
 // ========================================================================
