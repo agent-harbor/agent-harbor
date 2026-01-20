@@ -431,6 +431,7 @@
                   # Server management utilities for test orchestration
                   pkgs.netcat # For port checking (nc command)
                   pkgs.procps # For process management (pgrep, kill, etc.)
+                  pkgs.which # For command lookup (used by cargo-test-catalog Y004 rule)
                   pkgs.process-compose # Process orchestration for API testing
 
                   # Terminal recording and sharing
