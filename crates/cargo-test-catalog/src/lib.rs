@@ -14,6 +14,7 @@
 //!
 //! - [`parse`] - JSON parsing for rustdoc output files
 //! - [`test_discovery`] - Test function identification and attribute extraction
+//! - [`rust_discovery`] - Source-based test discovery using syn (no nightly required)
 //! - [`directives`] - Directive parsing from doc comments (tags, owner, ticket, timeout)
 //! - [`catalog`] - Catalog data model with stable unique identifiers
 //! - [`build`] - Build command implementation (cargo rustdoc invocation)
@@ -95,5 +96,6 @@ pub mod list;
 pub mod nextest_filter;
 pub mod parse;
 pub mod results;
+pub mod rust_discovery;
 pub mod test_discovery;
 pub mod yaml;

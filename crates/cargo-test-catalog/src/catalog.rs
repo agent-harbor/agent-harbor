@@ -252,6 +252,7 @@ impl Catalog {
     ///
     /// let entry = CatalogEntry {
     ///     id: "my_crate/lib:my_crate::test_foo".to_string(),
+    ///     id_hash: None,
     ///     package: "my_crate".to_string(),
     ///     target_kind: "lib".to_string(),
     ///     target_name: "my_crate".to_string(),
