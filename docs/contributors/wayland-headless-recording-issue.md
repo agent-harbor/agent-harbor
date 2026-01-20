@@ -4,7 +4,121 @@
 
 We are unable to record video from a **headless Wayland compositor** (Cage with `WLR_BACKENDS=headless`) using `wf-recorder`. The recorder captures only a single frame before exiting due to a colorspace metadata mismatch between consecutive frames.
 
-**STATUS (January 2026)**: This issue remains **unsolved**. We attempted a patch to wf-recorder but testing showed it doesn't fully fix the issue. The X11/Xvfb approach (`ffmpeg -f x11grab`) remains the recommended solution for headless GUI test recording. See the [Attempted Solution](#attempted-solution) section for details on what was tried.
+**STATUS (January 2026)**: **SOLVED!** Use **Sway** instead of Cage for headless Wayland recording. Sway's headless backend has proper output management with a render loop that produces continuous frames. See the [Sway Solution](#sway-solution-working) section below.
+
+For X11 testing, the X11/Xvfb approach (`ffmpeg -f x11grab`) remains the recommended solution.
+
+## Sway Solution (WORKING!)
+
+After extensive testing, we discovered that **Sway** provides working headless Wayland recording, unlike Cage which only captures a single frame.
+
+### Why Sway Works and Cage Doesn't
+
+The core issue with Cage's headless backend is that it's a **passive kiosk compositor** without an active render loop. When running headless, Cage only produces frames when there's actual screen damage (content changes). Since wf-recorder uses `wlr-screencopy` to request frames, and the headless backend has no content to update, only 1 frame is ever produced.
+
+**Sway**, on the other hand, has proper **output management with a virtual monitor render loop**. Even in headless mode, Sway actively drives the frame timing at the configured refresh rate, producing continuous frames that wf-recorder can capture.
+
+### Configuration
+
+We created a dedicated Sway configuration for headless testing at `nix/sway-headless.conf`:
+
+```bash
+# Sway headless configuration for CI/headless GUI testing
+# This config creates a virtual output with a software render loop that
+# drives the frame timing needed for video recording with wf-recorder.
+
+output HEADLESS-1 {
+    mode 1920x1080@60Hz
+    pos 0 0
+    bg #000000 solid_color
+}
+
+# Kiosk-style configuration (minimal UI, no bars/decorations)
+default_border none
+titlebar_border_thickness 0
+titlebar_padding 0
+
+bar {
+    mode invisible
+}
+
+focus_follows_mouse no
+
+input "*" {
+    repeat_delay 200
+    repeat_rate 50
+}
+
+popup_during_fullscreen leave_fullscreen
+```
+
+### Usage
+
+```bash
+# Set up environment
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+export WLR_BACKENDS=headless
+export WLR_RENDERER=pixman  # Software rendering for headless
+
+# Clean up any stale sockets
+rm -f "$XDG_RUNTIME_DIR"/wayland-* "$XDG_RUNTIME_DIR"/sway-ipc.*
+
+# Start Sway with headless config
+sway -c nix/sway-headless.conf &
+SWAY_PID=$!
+sleep 2
+
+# Find the Wayland socket (use newest one)
+export WAYLAND_DISPLAY=$(ls -t "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v '\.lock$' | head -1 | xargs basename)
+export SWAYSOCK=$(ls -t "$XDG_RUNTIME_DIR"/sway-ipc.* 2>/dev/null | head -1)
+
+# Verify Sway is running and output is configured
+swaymsg -t get_outputs
+# Should show: HEADLESS-1 with refresh rate 60000 (60Hz)
+
+# Record with wf-recorder
+wf-recorder -f recording.mp4 &
+WF_PID=$!
+
+# ... run your GUI tests ...
+
+# Stop recording
+kill -INT $WF_PID
+wait $WF_PID
+
+# Cleanup
+kill $SWAY_PID
+```
+
+### Test Results
+
+```
+=== Recording Results ===
+-rw-r--r-- 1 user users 8592 Jan 19 14:54 /tmp/sway-test-recording.mp4
+codec_name=h264
+width=1920
+height=1080
+avg_frame_rate=13200/10889  (~1.2 fps)
+nb_frames=11
+duration=9.074167
+```
+
+**Key observations:**
+
+- Multi-second recordings now work (9+ seconds vs. 1 frame with Cage)
+- Framerate is low (~1.2 fps) because headless only produces frames on screen damage
+- For CI debugging purposes, this is acceptable - the video captures actual screen content over time
+- If higher framerates are needed, you could add a constantly-updating widget to force screen damage
+
+### Integration with CI
+
+The project's `flake.nix` now includes Sway in the `gui-test-tools` list:
+
+```nix
+pkgs.sway # Sway compositor with proper headless output management and active render loop
+```
+
+This allows CI workflows to use Sway for Wayland GUI test recording.
 
 ## Environment
 
@@ -21,12 +135,13 @@ We are unable to record video from a **headless Wayland compositor** (Cage with 
 
 ### Wayland Compositors
 
-| Component        | Version                    | Notes                                                   |
-| ---------------- | -------------------------- | ------------------------------------------------------- |
-| Weston           | 14.0.1                     | Primary headless compositor (no wlr-screencopy support) |
-| Cage             | 0.2.1                      | wlroots-based compositor with wlr-screencopy support    |
-| wlroots          | 0.19.2                     | Library used by Cage                                    |
-| Wayland protocol | wlr-screencopy-unstable-v1 | Required for screen capture                             |
+| Component        | Version                    | Notes                                                                   |
+| ---------------- | -------------------------- | ----------------------------------------------------------------------- |
+| Sway             | (from Nix)                 | **WORKING** - wlroots-based compositor with active headless render loop |
+| Weston           | 14.0.1                     | Primary headless compositor (no wlr-screencopy support)                 |
+| Cage             | 0.2.1                      | wlroots-based compositor - passive headless (no render loop)            |
+| wlroots          | 0.19.2                     | Library used by Cage and Sway                                           |
+| Wayland protocol | wlr-screencopy-unstable-v1 | Required for screen capture                                             |
 
 ### Video Recording Tools
 

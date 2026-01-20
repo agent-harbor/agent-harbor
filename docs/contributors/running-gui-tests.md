@@ -98,7 +98,7 @@ just test-mux-gui-all --record --stream
 
 This saves a recording AND shows a live view.
 
-## Headless Wayland Testing (Weston/Cage)
+## Headless Wayland Testing
 
 ### Running Wayland Tests
 
@@ -108,15 +108,40 @@ WezTerm supports both X11 and Wayland. To test in headless Wayland:
 just test-mux-wayland-all
 ```
 
-Or individually:
+### Compositor Selection
+
+The script supports three Wayland compositors. You can select one explicitly:
 
 ```bash
-just test-mux-wezterm-wayland
+# Use Sway (default for recording, has active render loop)
+just test-mux-wayland-all --compositor sway
+
+# Use Weston (default for basic tests, lightweight)
+just test-mux-wayland-all --compositor weston
+
+# Use Cage (kiosk mode, has damage-based rendering issues)
+just test-mux-wayland-all --compositor cage
 ```
 
-### Wayland Video Recording (Limited)
+Or use the convenience just targets:
 
-> **Known limitation:** Video recording with headless Wayland compositors is currently unreliable. The wf-recorder tool may only capture a single frame due to colorspace metadata changes between frames in headless mode. For reliable recordings, prefer X11/Xvfb testing with `just test-mux-gui-all --record`.
+```bash
+just test-mux-wayland-sway      # Force Sway compositor
+just test-mux-wayland-weston    # Force Weston compositor
+just test-mux-wayland-cage      # Force Cage compositor
+```
+
+**Compositor comparison:**
+
+| Compositor | wlr-screencopy | Headless Render Loop   | Best For                  |
+| ---------- | -------------- | ---------------------- | ------------------------- |
+| Sway       | Yes            | Active                 | Recording (recommended)   |
+| Weston     | No             | N/A                    | Basic tests (lightweight) |
+| Cage       | Yes            | Passive (damage-based) | Testing, but low FPS      |
+
+### Wayland Video Recording
+
+> **Note:** Wayland recording uses Sway compositor by default (when `--record` is specified) because it has an active render loop that produces consistent frame output.
 
 ```bash
 just test-mux-wayland-all --record
@@ -124,7 +149,7 @@ just test-mux-wayland-all --record
 
 **Recording location:** `target/test-recordings/wayland-test-YYYYMMDD-HHMMSS.mp4`
 
-> **Technical note:** Wayland recording uses Cage compositor (instead of Weston) because it supports the `wlr-screencopy` protocol required by wf-recorder. However, the headless backend may produce inconsistent colorspace metadata that causes wf-recorder to exit early.
+> **Known limitation:** Wayland headless recording typically achieves lower framerates (~1-5 FPS) compared to X11/Xvfb (~30 FPS). This is due to Wayland's damage-based rendering model where frames are only produced when screen content changes. For higher framerate recordings, prefer X11/Xvfb testing with `just test-mux-gui-all --record`. See [docs/contributors/wayland-headless-recording-issue.md](wayland-headless-recording-issue.md) for technical details.
 
 ### Wayland Live Streaming
 
@@ -221,23 +246,29 @@ For more control, use the scripts directly:
 # X11
 ./scripts/xvfb-run-test.sh [--record] [--stream] <command> [args...]
 
-# Wayland
+# Wayland (auto-selects compositor based on options)
 ./scripts/wayland-run-test.sh [--record] [--stream] <command> [args...]
+
+# Wayland with explicit compositor selection
+./scripts/wayland-run-test.sh --compositor sway <command> [args...]
+./scripts/wayland-run-test.sh --compositor weston <command> [args...]
+./scripts/wayland-run-test.sh --compositor cage <command> [args...]
 ```
 
 ## Configuration
 
 ### Environment Variables
 
-| Variable                     | Default                  | Description                    |
-| ---------------------------- | ------------------------ | ------------------------------ |
-| `HEADLESS_GUI_RECORD`        | `0`                      | Set to `1` to enable recording |
-| `HEADLESS_GUI_STREAM`        | `0`                      | Set to `1` to enable streaming |
-| `HEADLESS_GUI_RECORDING_DIR` | `target/test-recordings` | Directory for recordings       |
-| `HEADLESS_GUI_RESOLUTION`    | `1920x1080`              | Display resolution             |
-| `HEADLESS_GUI_DEPTH`         | `24`                     | Color depth                    |
-| `HEADLESS_GUI_FRAMERATE`     | `30`                     | Video framerate                |
-| `HEADLESS_GUI_PLAYER`        | `mpv`                    | Video player for streaming     |
+| Variable                     | Default                  | Description                                  |
+| ---------------------------- | ------------------------ | -------------------------------------------- |
+| `HEADLESS_GUI_RECORD`        | `0`                      | Set to `1` to enable recording               |
+| `HEADLESS_GUI_STREAM`        | `0`                      | Set to `1` to enable streaming               |
+| `HEADLESS_GUI_COMPOSITOR`    | (auto)                   | Wayland compositor: `sway`, `weston`, `cage` |
+| `HEADLESS_GUI_RECORDING_DIR` | `target/test-recordings` | Directory for recordings                     |
+| `HEADLESS_GUI_RESOLUTION`    | `1920x1080`              | Display resolution                           |
+| `HEADLESS_GUI_DEPTH`         | `24`                     | Color depth                                  |
+| `HEADLESS_GUI_FRAMERATE`     | `30`                     | Video framerate                              |
+| `HEADLESS_GUI_PLAYER`        | `mpv`                    | Video player for streaming                   |
 
 ### Example: Custom Recording Directory
 

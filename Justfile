@@ -815,12 +815,27 @@ test-mux-pty-all:
 
 # Run ALL Wayland multiplexer tests in a SINGLE headless Wayland session
 # Currently only WezTerm supports Wayland (Kitty and Tilix are X11-only)
-# Runs WezTerm test in one Weston compositor instance
+# Uses Weston compositor for basic tests, Sway compositor for recording
 # Tests are in the `gui` module and selected via regex filter
-# Usage: just test-mux-wayland-all           # Run tests in headless Wayland
-#        just test-mux-wayland-all --record  # Run tests with video recording
+# Usage: just test-mux-wayland-all                      # Run tests in headless Wayland (Weston)
+#        just test-mux-wayland-all --record             # Run tests with video recording (Sway)
+#        just test-mux-wayland-all --compositor sway    # Force Sway compositor
+#        just test-mux-wayland-all --compositor cage    # Force Cage compositor
 test-mux-wayland-all *args:
     ./scripts/wayland-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
+
+# Run Wayland tests with a specific compositor (convenience targets)
+# Sway: Has active render loop, best for recording (uses wlr-screencopy)
+# Weston: Lightweight, good for basic tests, no wlr-screencopy support
+# Cage: Kiosk mode, has damage-based rendering issues in headless mode
+test-mux-wayland-sway *args:
+    ./scripts/wayland-run-test.sh --compositor sway {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
+
+test-mux-wayland-weston *args:
+    ./scripts/wayland-run-test.sh --compositor weston {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
+
+test-mux-wayland-cage *args:
+    ./scripts/wayland-run-test.sh --compositor cage {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
 
 # Run ALL multiplexer tests (GUI in Xvfb + PTY without display)
 # This is the master target that runs the complete multiplexer test suite

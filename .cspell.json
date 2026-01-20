@@ -1632,6 +1632,9 @@
     "wcap",
     "WCAP",
     "wtype",
-    "ydotoold"
+    "ydotoold",
+    "framerates",
+    "SWAYSOCK",
+    "titlebar"
   ]
 }
