@@ -937,7 +937,10 @@ impl InlineAutocomplete {
         self.vm.results = results;
         self.vm.last_applied_id += 1;
 
-        if let Some(prev_id) = previous_selected_id {
+        if self.vm.reset_selection_on_update {
+            self.vm.selected = 0;
+            self.vm.reset_selection_on_update = false;
+        } else if let Some(prev_id) = previous_selected_id {
             if let Some(pos) = self.vm.results.iter().position(|res| res.item.id == prev_id) {
                 self.vm.selected = pos;
             } else if self.vm.selected >= self.vm.results.len() {
@@ -965,6 +968,10 @@ impl InlineAutocomplete {
             self.clear_terms_menu();
             return self.set_ghost_state(None);
         };
+
+        if matches!(self.vm.context, Some(MenuContext::WorkspaceTerms)) && self.vm.query != prefix {
+            self.vm.reset_selection_on_update = true;
+        }
 
         if prefix.chars().count() < 1 {
             self.clear_terms_menu();
