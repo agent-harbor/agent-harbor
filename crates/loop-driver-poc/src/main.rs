@@ -1120,15 +1120,23 @@ mod tests {
 
     /// End-to-end test: Verify loop-driver-poc runs with sandbox enabled.
     ///
-    /// This test is ignored by default because it requires:
+    /// This test requires:
     /// - Linux operating system with user namespace support
     /// - A working `ah` binary in PATH for sandbox execution
     /// - A mock agent or real agent available
     ///
-    /// To run manually: `cargo test e2e_loop_driver_sandboxed_execution -- --ignored`
+    /// The test will skip gracefully if these prerequisites are not met.
+    #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "Requires Linux namespaces and ah binary - run manually on Linux"]
     fn e2e_loop_driver_sandboxed_execution() {
+        use std::process::Command;
+
+        // Skip if `ah` binary is not available
+        let which_result = Command::new("which").arg("ah").output();
+        if which_result.is_err() || !which_result.unwrap().status.success() {
+            println!("Skipping test: `ah` binary not found in PATH");
+            return;
+        }
         // This test validates that when --sandbox is passed:
         // 1. CLI arguments are correctly parsed
         // 2. SandboxConfig is created with correct values

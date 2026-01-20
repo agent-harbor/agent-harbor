@@ -502,8 +502,12 @@ async fn test_snapshot_rate_limiting() {
 /// 3. Modifies files (simulating failed work)
 /// 4. Restores from snapshot
 /// 5. Verifies files are restored to original state
+///
+/// The test will skip gracefully if:
+/// - Only Git provider is available (which doesn't support full restore)
+/// - Snapshot manager cannot be created
+/// - Snapshot creation fails
 #[tokio::test]
-#[ignore = "Requires ZFS, Btrfs, or AgentFS filesystem for full restore support"]
 async fn e2e_snapshot_restore_after_failure() {
     // This test needs a proper CoW filesystem (ZFS/Btrfs/AgentFS)
     // Git provider doesn't support true restore without worktree management
@@ -544,10 +548,20 @@ async fn e2e_snapshot_restore_after_failure() {
     let manager: SnapshotManager = match SnapshotManager::new(config) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("Skipping test: Failed to create snapshot manager: {}", e);
+            println!("Skipping test: Failed to create snapshot manager: {}", e);
             return;
         }
     };
+
+    // Check if the detected provider supports restore. Git provider doesn't support
+    // true restore, so we skip the test in that case to avoid false failures.
+    if matches!(manager.provider_kind(), SnapshotProviderKind::Git) {
+        println!(
+            "Skipping test: Git provider detected. This test requires ZFS, Btrfs, or AgentFS \
+             for full restore support. Git provider doesn't support true workspace restore."
+        );
+        return;
+    }
 
     // Create a snapshot of the clean state
     let snapshot: Result<Option<SnapshotRecord>> =
@@ -556,11 +570,11 @@ async fn e2e_snapshot_restore_after_failure() {
     let snapshot: SnapshotRecord = match snapshot {
         Ok(Some(s)) => s,
         Ok(None) => {
-            eprintln!("Skipping test: Snapshot creation rate-limited");
+            println!("Skipping test: Snapshot creation rate-limited");
             return;
         }
         Err(e) => {
-            eprintln!("Skipping test: Snapshot creation failed: {}", e);
+            println!("Skipping test: Snapshot creation failed: {}", e);
             return;
         }
     };
@@ -596,10 +610,10 @@ async fn e2e_snapshot_restore_after_failure() {
             );
         }
         Err(e) => {
-            // Git provider may not support full restore
-            eprintln!(
-                "Restore not supported by current provider: {}. \
-                This is expected for Git provider without worktree support.",
+            // Unexpected failure - we already filtered out Git provider
+            panic!(
+                "Restore failed unexpectedly for non-Git provider: {}. \
+                 This indicates an issue with the snapshot provider.",
                 e
             );
         }

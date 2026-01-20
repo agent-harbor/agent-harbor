@@ -177,13 +177,13 @@ async fn test_sandbox_config_passthrough() {
 /// - Network connectivity (to verify isolation works)
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "Requires `ah` binary in PATH and Linux namespace support"]
 async fn test_sandboxed_terminal_network_isolation() {
     use std::process::Command;
 
     // Skip if `ah` binary is not available
-    if Command::new("which").arg("ah").output().is_err() {
-        eprintln!("Skipping test: `ah` binary not found in PATH");
+    let which_result = Command::new("which").arg("ah").output();
+    if which_result.is_err() || !which_result.unwrap().status.success() {
+        println!("Skipping test: `ah` binary not found in PATH");
         return;
     }
 
@@ -221,16 +221,17 @@ async fn test_sandboxed_terminal_network_isolation() {
         )
         .await;
 
-    if result.is_err() {
-        // If we can't even start the sandbox, log and skip
-        eprintln!(
-            "Warning: Could not start sandboxed terminal (may need elevated privileges): {:?}",
-            result.err()
-        );
-        return;
-    }
-
-    let (execution_id, _) = result.unwrap();
+    let (execution_id, _) = match result {
+        Ok(val) => val,
+        Err(e) => {
+            // If we can't even start the sandbox, log and skip
+            println!(
+                "Skipping test: Could not start sandboxed terminal (may need elevated privileges): {:?}",
+                e
+            );
+            return;
+        }
+    };
 
     // Wait for completion (with longer timeout for sandbox setup)
     let mut attempts = 0;
@@ -260,13 +261,13 @@ async fn test_sandboxed_terminal_network_isolation() {
 /// that the sandbox infrastructure works correctly.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "Requires `ah` binary in PATH and Linux namespace support"]
 async fn test_terminal_executor_sandbox_enforcement() {
     use std::process::Command;
 
     // Skip if `ah` binary is not available
-    if Command::new("which").arg("ah").output().is_err() {
-        eprintln!("Skipping test: `ah` binary not found in PATH");
+    let which_result = Command::new("which").arg("ah").output();
+    if which_result.is_err() || !which_result.unwrap().status.success() {
+        println!("Skipping test: `ah` binary not found in PATH");
         return;
     }
 
@@ -298,15 +299,13 @@ async fn test_terminal_executor_sandbox_enforcement() {
         )
         .await;
 
-    if result.is_err() {
-        eprintln!(
-            "Warning: Could not start sandboxed terminal: {:?}",
-            result.err()
-        );
-        return;
-    }
-
-    let (execution_id, _) = result.unwrap();
+    let (execution_id, _) = match result {
+        Ok(val) => val,
+        Err(e) => {
+            println!("Skipping test: Could not start sandboxed terminal: {:?}", e);
+            return;
+        }
+    };
 
     // Wait for completion
     let mut attempts = 0;
@@ -332,19 +331,20 @@ async fn test_terminal_executor_sandbox_enforcement() {
 /// It verifies that when allow_network is enabled, network requests succeed.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "Requires `ah` binary in PATH, Linux namespace support, and network access"]
 async fn test_sandboxed_terminal_with_network_enabled() {
     use std::process::Command;
 
     // Skip if `ah` binary is not available
-    if Command::new("which").arg("ah").output().is_err() {
-        eprintln!("Skipping test: `ah` binary not found in PATH");
+    let which_ah = Command::new("which").arg("ah").output();
+    if which_ah.is_err() || !which_ah.unwrap().status.success() {
+        println!("Skipping test: `ah` binary not found in PATH");
         return;
     }
 
     // Skip if slirp4netns is not available
-    if Command::new("which").arg("slirp4netns").output().is_err() {
-        eprintln!("Skipping test: `slirp4netns` not found in PATH (required for network access)");
+    let which_slirp = Command::new("which").arg("slirp4netns").output();
+    if which_slirp.is_err() || !which_slirp.unwrap().status.success() {
+        println!("Skipping test: `slirp4netns` not found in PATH (required for network access)");
         return;
     }
 
@@ -380,15 +380,13 @@ async fn test_sandboxed_terminal_with_network_enabled() {
         )
         .await;
 
-    if result.is_err() {
-        eprintln!(
-            "Warning: Could not start sandboxed terminal: {:?}",
-            result.err()
-        );
-        return;
-    }
-
-    let (execution_id, _) = result.unwrap();
+    let (execution_id, _) = match result {
+        Ok(val) => val,
+        Err(e) => {
+            println!("Skipping test: Could not start sandboxed terminal: {:?}", e);
+            return;
+        }
+    };
 
     // Wait for completion (longer timeout for network)
     let mut attempts = 0;
