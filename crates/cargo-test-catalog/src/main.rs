@@ -208,7 +208,10 @@ struct ExportArgs {
     #[arg(long, short = 'p')]
     path: Option<String>,
 
-    /// Output format (currently only 'json' is supported).
+    /// Output format: json (default), text.
+    ///
+    /// - `json`: Full catalog with metadata as pretty-printed JSON
+    /// - `text`: Plain text with one test per line (ID and summary)
     #[arg(long, short = 'f', default_value = "json")]
     format: String,
 
