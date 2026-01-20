@@ -126,7 +126,7 @@ jobs:
         run: |
           # Configure shards per platform (adjust these numbers based on available runners)
           LINUX_SHARDS=8
-          MACOS_SHARDS=2
+          # MACOS_SHARDS=2  # Uncomment when macFUSE is installed on macOS runners
 
           # Generate matrix JSON
           matrix='{"include":['
@@ -136,10 +136,10 @@ jobs:
             matrix+='{"name":"x86_64-linux","runner":["self-hosted","nixos","x86-64-v3","microvm"],"shard":'$i',"total":'$LINUX_SHARDS',"allowedToFail":false},'
           done
 
-          # macOS shards
-          for i in $(seq 1 $MACOS_SHARDS); do
-            matrix+='{"name":"aarch64-darwin","runner":["self-hosted","nix-darwin"],"shard":'$i',"total":'$MACOS_SHARDS',"allowedToFail":true},'
-          done
+          # macOS shards (disabled until macFUSE is installed on runners)
+          # for i in $(seq 1 $MACOS_SHARDS); do
+          #   matrix+='{"name":"aarch64-darwin","runner":["self-hosted","nix-darwin"],"shard":'$i',"total":'$MACOS_SHARDS',"allowedToFail":true},'
+          # done
 
           # Remove trailing comma and close JSON
           matrix="${matrix%,}]}"
