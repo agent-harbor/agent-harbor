@@ -1660,7 +1660,10 @@ impl ViewModel {
                     };
 
                     // Create and add a task card for this agent instance
-                    let task_card = create_task_card_from_execution(task_execution, &self.settings);
+                    let mut task_card =
+                        create_task_card_from_execution(task_execution, &self.settings);
+                    // Store the user's prompt/description in the task card
+                    task_card.description = Some(description.clone());
                     let task_card_arc = Arc::new(Mutex::new(task_card));
                     self.task_cards.push(task_card_arc.clone());
 
@@ -7752,6 +7755,7 @@ fn create_task_card_from_execution(
         id: task.id.clone(),
         task: task.clone(),
         title: title.clone(),
+        description: None, // No description available from TaskExecution (not stored in domain)
         metadata,
         height: 1, // Will be calculated in the view layer
         card_type,
@@ -7907,6 +7911,7 @@ fn create_task_card_view_models(
                         id: task_execution.id.clone(),
                         task: task_execution.clone(),
                         title,
+                        description: None, // No description available when loading from existing tasks
                         metadata,
                         height: calculate_card_height(&task_execution, settings),
                         card_type,
@@ -8380,6 +8385,7 @@ impl ViewModel {
             id: task.id.clone(),
             task,
             title: String::new(),
+            description: None, // No description available in this context
             metadata,
             height: 10,
             card_type,

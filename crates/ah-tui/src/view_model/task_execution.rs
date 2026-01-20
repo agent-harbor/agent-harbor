@@ -133,6 +133,7 @@ pub struct TaskExecutionViewModel {
     pub id: String,          // Unique identifier for the task card
     pub task: TaskExecution, // Domain object
     pub title: String,
+    pub description: Option<String>, // User's task prompt/description
     pub metadata: TaskMetadataViewModel,
     pub height: u16,
     pub card_type: TaskCardType, // Active, Completed, or Merged
