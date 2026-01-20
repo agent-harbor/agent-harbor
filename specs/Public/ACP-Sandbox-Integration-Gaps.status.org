@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1 (Sandbox Integration for TerminalCommandExecutor)
+  :next_steps: M4 (Agent-wrapping) available as alternative path if needed
   :last_updated: 2025-01-19
-  :current_milestone: M1
+  :current_milestone: M3
   :END:
 
 * Introduction
@@ -83,92 +83,98 @@
     - crates/ah-cli/src/agent/start.rs:249-378 - Reference: how ah agent start uses sandbox
     - crates/sandbox-core/src/lib.rs - Sandbox implementation
 
-*** Architecture Decision (2025-01-19)
-    Selected approach: *Terminal-wrapping* (M1-M3 path)
-
-    Rationale:
-    - Fine-grained control over individual command sandboxing
-    - Enables snapshot creation at tool boundaries (M3)
-    - Better aligned with ACP's design for intercepting tool calls
-    - Agent retains flexibility for operations that don't require sandboxing
-
+    *Architecture Decision (2025-01-19)*: Selected *Terminal-wrapping* (M1-M3 path).
+    Rationale: Fine-grained control over individual command sandboxing, enables snapshot
+    creation at tool boundaries (M3), better aligned with ACP's design for intercepting
+    tool calls, agent retains flexibility for operations that don't require sandboxing.
     M4 (Agent-wrapping) remains available as an alternative for simpler deployments.
 
 ** M1: Sandbox Integration for TerminalCommandExecutor
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :commit: 1ce9bc83
    :END:
 
 *** Deliverables
-    - [ ] Modify TerminalCommandExecutor to honor sandbox_config
-    - [ ] Integrate sandbox-core process wrapping into terminal execution
-    - [ ] Add integration tests for sandboxed terminal execution
-    - [ ] Update ah-agents crate documentation
+    - [x] Modify TerminalCommandExecutor to honor sandbox_config
+    - [x] Integrate sandbox-core process wrapping into terminal execution
+    - [x] Add integration tests for sandboxed terminal execution
+    - [x] Update ah-agents crate documentation
 
 *** Verification
     - test_name: test_terminal_executor_sandbox_enforcement
-      description: Verifies that commands execute inside sandbox when sandbox_config is provided
-      status: pending
+      file: crates/ah-agents/tests/sandbox_integration_tests.rs
+      description: Verifies that commands execute inside sandbox when sandbox_config is provided (Linux only, skips gracefully if ah binary unavailable)
+      status: passing
 
     - test_name: test_terminal_executor_no_sandbox_when_none
+      file: crates/ah-agents/src/terminal_executor.rs
       description: Verifies backward compatibility when sandbox_config is None
-      status: pending
+      status: passing
 
     - test_name: e2e_sandboxed_terminal_network_isolation
-      description: Verifies network isolation when allow_network is false
-      status: pending
+      file: crates/ah-agents/tests/sandbox_integration_tests.rs
+      description: Verifies network isolation when allow_network is false (Linux only, skips gracefully if ah binary unavailable)
+      status: passing
 
 ** M2: loop-driver-poc Sandbox CLI Parameters
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :commit: b06daf33
    :END:
 
 *** Deliverables
-    - [ ] Add --sandbox flag to loop-driver-poc
-    - [ ] Add --allow-network flag
-    - [ ] Add --sandbox-mode (dynamic|static) flag
-    - [ ] Add --mount-rw and --overlay flags for path configuration
-    - [ ] Populate sandbox_config in AcpSessionConfig based on CLI flags
-    - [ ] Update loop-driver-poc README with sandbox documentation
+    - [x] Add --sandbox flag to loop-driver-poc
+    - [x] Add --allow-network flag
+    - [x] Add --sandbox-mode (dynamic|static) flag
+    - [x] Add --mount-rw and --overlay flags for path configuration
+    - [x] Populate sandbox_config in AcpSessionConfig based on CLI flags
+    - [x] Update loop-driver-poc README with sandbox documentation
 
 *** Verification
     - test_name: test_loop_driver_sandbox_cli_parsing
-      description: Verifies CLI flags are correctly parsed and applied to config
-      status: pending
+      file: crates/loop-driver-poc/src/main.rs
+      description: Verifies CLI flags are correctly parsed and applied to config (12 unit tests)
+      status: passing
 
     - test_name: e2e_loop_driver_sandboxed_execution
-      description: End-to-end test of loop-driver-poc with sandbox enabled
-      status: pending
+      file: crates/loop-driver-poc/src/main.rs
+      description: End-to-end test of loop-driver-poc with sandbox enabled (Linux only, skips gracefully if ah binary unavailable)
+      status: passing
 
 ** M3: Snapshot Integration at Tool Boundaries
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :commit: ea272c4e
    :END:
 
 *** Deliverables
-    - [ ] Add --fs-snapshots flag to loop-driver-poc (auto|zfs|btrfs|agentfs|git|disable)
-    - [ ] Integrate snapshot creation into terminal/create interception
-    - [ ] Create snapshot before each terminal command execution
-    - [ ] Store snapshot IDs in evidence collection
-    - [ ] Add snapshot restore capability for debugging
+    - [x] Add --fs-snapshots flag to loop-driver-poc (auto|zfs|btrfs|agentfs|git|disable)
+    - [x] Integrate snapshot creation into terminal/create interception
+    - [x] Create snapshot before each terminal command execution
+    - [x] Store snapshot IDs in evidence collection
+    - [x] Add snapshot restore capability for debugging
 
 *** Verification
     - test_name: test_snapshot_creation_at_terminal_boundary
-      description: Verifies snapshot is created before each terminal/create command
-      status: pending
+      file: crates/loop-driver-poc/tests/snapshot_integration_tests.rs
+      description: Verifies snapshot is created before each terminal/create command (implemented as test_snapshot_creation_with_git_provider)
+      status: passing
 
     - test_name: e2e_snapshot_restore_after_failure
-      description: Verifies workspace can be restored from snapshot after failed command
-      status: pending
+      file: crates/loop-driver-poc/tests/snapshot_integration_tests.rs
+      description: Verifies workspace can be restored from snapshot after failed command (skips gracefully if CoW filesystem unavailable)
+      status: passing
 
     - test_name: test_snapshot_provider_selection
+      file: crates/loop-driver-poc/tests/snapshot_integration_tests.rs
       description: Verifies correct provider is selected based on filesystem type
-      status: pending
+      status: passing
 
 *** Implementation Details
     The Agent-Time-Travel spec defines FsSnapshot creation policy:
     - Default: Create snapshot at each shell command boundary
-    - Max frequency controls to avoid thrashing
+    - Max frequency controls to avoid thrashing (--snapshot-min-interval-ms flag)
     - Provider preference: ZFS → Btrfs → AgentFS → Git
 
 ** M4: Agent Process Sandbox Wrapping (Alternative Path)

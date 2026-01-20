@@ -31,6 +31,7 @@ use std::time::Duration;
 use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
 use ah_config_types::sandbox::SandboxConfig;
 use tempfile::TempDir;
+use tracing::info;
 
 /// Test that TerminalCommandExecutor correctly reports sandbox state.
 #[tokio::test]
@@ -145,9 +146,9 @@ async fn test_sandbox_config_passthrough() {
     let executor = TerminalCommandExecutor::new(config);
 
     let cfg = executor.sandbox_config().expect("Should have sandbox config");
-    assert_eq!(cfg.effective_allow_network(), true);
-    assert_eq!(cfg.effective_containers(), true);
-    assert_eq!(cfg.effective_allow_kvm(), true);
+    assert!(cfg.effective_allow_network());
+    assert!(cfg.effective_containers());
+    assert!(cfg.effective_allow_kvm());
     assert_eq!(cfg.rw_paths, vec!["/tmp/test".to_string()]);
     assert_eq!(cfg.overlay_paths, vec!["/overlay".to_string()]);
     assert_eq!(cfg.tmpfs_size, Some("512m".to_string()));
@@ -183,7 +184,7 @@ async fn test_sandboxed_terminal_network_isolation() {
     // Skip if `ah` binary is not available
     let which_result = Command::new("which").arg("ah").output();
     if which_result.is_err() || !which_result.unwrap().status.success() {
-        println!("Skipping test: `ah` binary not found in PATH");
+        info!("Skipping test: `ah` binary not found in PATH");
         return;
     }
 
@@ -225,9 +226,9 @@ async fn test_sandboxed_terminal_network_isolation() {
         Ok(val) => val,
         Err(e) => {
             // If we can't even start the sandbox, log and skip
-            println!(
-                "Skipping test: Could not start sandboxed terminal (may need elevated privileges): {:?}",
-                e
+            info!(
+                error = ?e,
+                "Skipping test: Could not start sandboxed terminal (may need elevated privileges)"
             );
             return;
         }
@@ -267,7 +268,7 @@ async fn test_terminal_executor_sandbox_enforcement() {
     // Skip if `ah` binary is not available
     let which_result = Command::new("which").arg("ah").output();
     if which_result.is_err() || !which_result.unwrap().status.success() {
-        println!("Skipping test: `ah` binary not found in PATH");
+        info!("Skipping test: `ah` binary not found in PATH");
         return;
     }
 
@@ -302,7 +303,7 @@ async fn test_terminal_executor_sandbox_enforcement() {
     let (execution_id, _) = match result {
         Ok(val) => val,
         Err(e) => {
-            println!("Skipping test: Could not start sandboxed terminal: {:?}", e);
+            info!(error = ?e, "Skipping test: Could not start sandboxed terminal");
             return;
         }
     };
@@ -337,14 +338,14 @@ async fn test_sandboxed_terminal_with_network_enabled() {
     // Skip if `ah` binary is not available
     let which_ah = Command::new("which").arg("ah").output();
     if which_ah.is_err() || !which_ah.unwrap().status.success() {
-        println!("Skipping test: `ah` binary not found in PATH");
+        info!("Skipping test: `ah` binary not found in PATH");
         return;
     }
 
     // Skip if slirp4netns is not available
     let which_slirp = Command::new("which").arg("slirp4netns").output();
     if which_slirp.is_err() || !which_slirp.unwrap().status.success() {
-        println!("Skipping test: `slirp4netns` not found in PATH (required for network access)");
+        info!("Skipping test: `slirp4netns` not found in PATH (required for network access)");
         return;
     }
 
@@ -383,7 +384,7 @@ async fn test_sandboxed_terminal_with_network_enabled() {
     let (execution_id, _) = match result {
         Ok(val) => val,
         Err(e) => {
-            println!("Skipping test: Could not start sandboxed terminal: {:?}", e);
+            info!(error = ?e, "Skipping test: Could not start sandboxed terminal");
             return;
         }
     };

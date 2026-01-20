@@ -146,6 +146,7 @@ impl SessionRunner {
     }
 
     /// Get the snapshot manager, if available.
+    #[allow(dead_code)] // Public API for snapshot management access
     pub fn snapshot_manager(&self) -> Option<&Arc<SnapshotManager>> {
         self.snapshot_manager.as_ref()
     }
