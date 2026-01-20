@@ -127,8 +127,13 @@ pub struct AddArgs {
 /// Arguments for `ah repo remove`
 #[derive(Debug, Clone, Args)]
 pub struct RemoveArgs {
-    /// Repository path or ID
-    pub repository: String,
+    /// Repository path or ID (not required if --all is used)
+    #[arg(required_unless_present = "all")]
+    pub repository: Option<String>,
+
+    /// Remove all repositories from the catalog
+    #[arg(long, conflicts_with = "repository")]
+    pub all: bool,
 
     /// Skip confirmation prompt
     #[arg(short = 'y', long)]
@@ -592,42 +597,120 @@ async fn remove_repository(
     args: &RemoveArgs,
     json_output: bool,
 ) -> Result<()> {
-    // Try to find repository by ID or path
-    let repo = match registry.get_by_id(&args.repository).await? {
-        Some(r) => r,
-        None => {
-            let path = PathBuf::from(&args.repository);
-            registry.get_by_path(&path).await?.context("Repository not found")?
-        }
-    };
+    if args.all {
+        // Remove all repositories
+        let repos = registry.list_all().await?;
 
-    // Confirm deletion unless --yes flag is set
-    if !args.yes && !json_output {
-        print!("Remove repository '{}' ({})? [y/N] ", repo.name, repo.id);
-        io::stdout().flush()?;
-
-        let mut response = String::new();
-        io::stdin().read_line(&mut response)?;
-
-        if !response.trim().eq_ignore_ascii_case("y") {
-            println!("Cancelled.");
+        if repos.is_empty() {
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "removed": 0,
+                        "message": "No repositories to remove"
+                    }))?
+                );
+            } else {
+                println!("No repositories to remove.");
+            }
             return Ok(());
         }
-    }
 
-    // Remove from registry
-    registry.remove(&repo.id).await?;
+        // Confirm deletion unless --yes flag is set
+        if !args.yes && !json_output {
+            println!("Found {} repositories:", repos.len());
+            for repo in &repos {
+                println!("  - {} ({})", repo.name, repo.path.display());
+            }
+            print!("\nRemove all {} repositories? [y/N] ", repos.len());
+            io::stdout().flush()?;
 
-    if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "removed": true,
-                "repository_id": repo.id
-            }))?
-        );
+            let mut response = String::new();
+            io::stdin().read_line(&mut response)?;
+
+            if !response.trim().eq_ignore_ascii_case("y") {
+                println!("Cancelled.");
+                return Ok(());
+            }
+        }
+
+        // Remove all repositories
+        let mut removed_count = 0;
+        let mut errors = Vec::new();
+
+        for repo in &repos {
+            match registry.remove(&repo.id).await {
+                Ok(()) => {
+                    removed_count += 1;
+                    if !json_output {
+                        println!("  ✓ Removed: {}", repo.name);
+                    }
+                }
+                Err(e) => {
+                    errors.push((repo.name.clone(), e.to_string()));
+                    if !json_output {
+                        eprintln!("  ✗ Failed to remove {}: {}", repo.name, e);
+                    }
+                }
+            }
+        }
+
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "removed": removed_count,
+                    "total": repos.len(),
+                    "errors": errors
+                }))?
+            );
+        } else {
+            println!("\n✓ Removed {} repositories", removed_count);
+            if !errors.is_empty() {
+                println!("  Errors: {}", errors.len());
+            }
+        }
     } else {
-        println!("✓ Removed repository: {}", repo.name);
+        // Remove single repository
+        let repository = args.repository.as_ref().unwrap();
+
+        // Try to find repository by ID or path
+        let repo = match registry.get_by_id(repository).await? {
+            Some(r) => r,
+            None => {
+                let path = PathBuf::from(repository);
+                registry.get_by_path(&path).await?.context("Repository not found")?
+            }
+        };
+
+        // Confirm deletion unless --yes flag is set
+        if !args.yes && !json_output {
+            print!("Remove repository '{}' ({})? [y/N] ", repo.name, repo.id);
+            io::stdout().flush()?;
+
+            let mut response = String::new();
+            io::stdin().read_line(&mut response)?;
+
+            if !response.trim().eq_ignore_ascii_case("y") {
+                println!("Cancelled.");
+                return Ok(());
+            }
+        }
+
+        // Remove from registry
+        registry.remove(&repo.id).await?;
+
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "removed": true,
+                    "repository_id": repo.id
+                }))?
+            );
+        } else {
+            println!("✓ Removed repository: {}", repo.name);
+        }
     }
 
     Ok(())

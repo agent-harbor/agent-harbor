@@ -811,21 +811,24 @@ Generates a unique ID from the repository's path hash and adds metadata to the c
 #### ah repo remove
 
 ```text
-ah repo remove <PATH> [OPTIONS]
+ah repo remove [PATH] [OPTIONS]
 
 DESCRIPTION
-  Remove a repository from the catalog. Requires confirmation unless --yes is specified.
+  Remove one or all repositories from the catalog. Requires confirmation unless --yes is specified.
 
 OPTIONS
+  --all                 Remove all repositories from the catalog
   --yes                 Skip confirmation prompt
   --json                Output as JSON for automation
 
 ARGUMENTS
-  PATH                  Repository path (absolute or relative)
+  PATH                  Repository path (absolute or relative, not required if --all is used)
 
 EXAMPLES
   ah repo remove ~/code/oldproject
   ah repo remove /path/to/repo --yes
+  ah repo remove --all
+  ah repo remove --all --yes
 ```
 
 Only removes the catalog entry; does not delete the repository from disk.
