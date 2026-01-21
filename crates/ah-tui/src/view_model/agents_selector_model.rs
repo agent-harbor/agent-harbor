@@ -1701,7 +1701,49 @@ impl ViewModel {
                     };
 
                     // Create and add a task card for this agent instance
-                    let task_card = create_task_card_from_execution(task_execution, &self.settings);
+                    //
+                    // We start with a best-effort info view model constructed from the
+                    // task execution and current settings via
+                    // create_task_card_from_execution, then enrich it with the
+                    // concrete launch parameters so the Task Info modal can display
+                    // the effective working copy mode, snapshot provider and
+                    // target branch instead of generic "<not available>" placeholders.
+                    let mut task_card =
+                        create_task_card_from_execution(task_execution, &self.settings);
+
+                    // Enrich task info for the info modal using launch parameters
+                    // and current settings.
+                    //
+                    // - working_dir / project_workspace / source_branch are
+                    //   initialized inside create_task_card_from_execution
+                    // - working_copy_mode reflects the core WorkingCopyMode used
+                    //   for this launch (Snapshots vs InPlace, Worktree, etc.)
+                    // - fs_snapshot_mode comes from the advanced fs_snapshots
+                    //   option when present, otherwise from agent defaults in
+                    //   Settings when available
+                    // - target_branch comes from launch parameters when set
+                    let working_copy_mode_label = format!("{:?}", base_params.working_copy_mode());
+                    task_card.info.working_copy_mode = Some(working_copy_mode_label);
+
+                    if let Some(fs_snapshots) = base_params.fs_snapshots() {
+                        let value = fs_snapshots.trim();
+                        if !value.is_empty() {
+                            task_card.info.fs_snapshot_mode = Some(value.to_string());
+                        }
+                    } else if let Some(provider) = &self.settings.agent_fs_snapshots_provider {
+                        let value = provider.trim();
+                        if !value.is_empty() {
+                            task_card.info.fs_snapshot_mode = Some(value.to_string());
+                        }
+                    }
+
+                    if let Some(target_branch) = base_params.target_branch() {
+                        let value = target_branch.trim();
+                        if !value.is_empty() {
+                            task_card.info.target_branch = Some(value.to_string());
+                        }
+                    }
+
                     let task_card_arc = Arc::new(Mutex::new(task_card));
                     self.task_cards.push(task_card_arc.clone());
 
@@ -3782,6 +3824,25 @@ impl ViewModel {
                     false
                 }
             }
+            KeyboardOperation::Copy => {
+                // In the Task Info modal, "Copy" is bound to the
+                // working directory copy-to-clipboard shortcut ("c").
+                if self.modal_state == ModalState::TaskInfo {
+                    if let Some(modal) = self.active_modal.as_ref() {
+                        if let ModalType::TaskInfo = modal.modal_type {
+                            if !modal.input_value.is_empty() {
+                                copy_to_system_clipboard(&modal.input_value);
+                                self.set_status_message(
+                                    "Working directory copied to clipboard".to_string(),
+                                );
+                                self.needs_redraw = true;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
             KeyboardOperation::DismissOverlay => self.handle_dismiss_overlay(),
             KeyboardOperation::IncrementValue => self.handle_increment_decrement_value(true),
             KeyboardOperation::DecrementValue => self.handle_increment_decrement_value(false),
@@ -5823,6 +5884,29 @@ impl ViewModel {
                         self.needs_redraw = true;
                     }
                 }
+                ModalType::TaskInfo => {
+                    // Task Info modal: scroll through the info lines in a
+                    // circular fashion so that repeated scroll events wrap
+                    // around instead of clamping at the ends.
+                    let options_count = modal.filtered_options.len();
+                    if options_count > 0 {
+                        let new_index = match direction {
+                            NavigationDirection::Next => (modal.selected_index + 1) % options_count,
+                            NavigationDirection::Previous => {
+                                if modal.selected_index == 0 {
+                                    options_count.saturating_sub(1)
+                                } else {
+                                    modal.selected_index.saturating_sub(1)
+                                }
+                            }
+                        };
+
+                        if new_index != modal.selected_index {
+                            modal.selected_index = new_index;
+                            self.needs_redraw = true;
+                        }
+                    }
+                }
                 _ => {
                     // Other modal types (e.g. LaunchOptions, Settings) don't
                     // have their own scrollable lists, but while they are
@@ -7106,12 +7190,14 @@ impl ViewModel {
 
     /// Set status message
     pub fn set_status_message(&mut self, message: String) {
-        self.status_message = Some(message);
+        self.status_message = Some(message.clone());
+        self.status_bar.status_message = Some(message);
     }
 
     /// Clear status message
     pub fn clear_status_message(&mut self) {
         self.status_message = None;
+        self.status_bar.status_message = None;
     }
 
     /// Set error message

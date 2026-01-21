@@ -30,7 +30,7 @@ use ah_tui::view_model::DashboardFocusState;
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{
     FilterControl, ModalState, ModalType, MouseAction, Msg, TaskCardType, TaskExecutionFocusState,
-    TaskExecutionViewModel, TaskMetadataViewModel, ViewModel,
+    TaskExecutionInfoViewModel, TaskExecutionViewModel, TaskMetadataViewModel, ViewModel,
     agents_selector_model::{
         AdvancedLaunchOptions, FilteredOption, LaunchOptionsColumn, LaunchOptionsViewModel,
     },

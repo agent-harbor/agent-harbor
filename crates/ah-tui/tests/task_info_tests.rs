@@ -73,7 +73,7 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
 
 #[test]
 fn task_info_modal_contains_expected_lines() {
-    let (mut _log, mut log_path) = create_test_log("task_info_modal_contains_expected_lines");
+    let (mut _log, log_path) = create_test_log("task_info_modal_contains_expected_lines");
     let mut vm = new_view_model();
 
     // Attach a sample task card so index 0 exists
@@ -250,5 +250,5 @@ fn pressing_c_in_task_info_sets_status_message() {
     let handled = vm.handle_key_event(key);
 
     assert!(handled, "Key event should be handled by Task Info modal");
-    assert!(vm.status_bar.status_message.as_deref().unwrap_or("").contains("copied"));
+    assert!(vm.status_bar.status_message.as_deref().unwrap_or("").contains("clipboard"));
 }
