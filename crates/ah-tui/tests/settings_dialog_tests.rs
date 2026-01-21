@@ -317,7 +317,8 @@ fn test_load_from_settings() {
     let (mut log, log_path) = common::create_test_log("load_settings");
     let log_hint = log_path.display().to_string();
 
-    let settings = create_test_settings();
+    let mut settings = create_test_settings();
+    settings.workspace_terms_menu = Some(false);
     let state = SettingsDialogState::new(&settings, None);
 
     writeln!(log, "Loaded settings into dialog state").expect("write log");
@@ -347,6 +348,12 @@ fn test_load_from_settings() {
         "Dialog style should match Settings (log: {log_hint})"
     );
 
+    assert_eq!(
+        state.general.workspace_terms_menu,
+        settings.workspace_terms_menu(),
+        "Workspace terms menu toggle should match Settings (log: {log_hint})"
+    );
+
     // Agent settings tab should reflect Settings agent defaults when present
     // (we rely on Settings::default() having None for these, so dialog keeps
     // its internal defaults; explicit values are covered in dedicated tests).
@@ -365,6 +372,7 @@ fn test_apply_changes_updates_settings() {
     state.general.activity_lines = 7;
     state.general.font_style = FontStyle::Ascii;
     state.general.dialog_style = SelectionDialogStyle::Inline;
+    state.general.workspace_terms_menu = false;
 
     writeln!(log, "Applying settings changes").expect("write log");
 
@@ -384,6 +392,10 @@ fn test_apply_changes_updates_settings() {
         updated.selection_dialog_style(),
         SelectionDialogStyle::Inline,
         "Dialog style should reflect dialog changes (log: {log_hint})"
+    );
+    assert!(
+        !updated.workspace_terms_menu(),
+        "Workspace terms menu should reflect dialog changes (log: {log_hint})"
     );
 }
 
@@ -1205,6 +1217,7 @@ fn test_save_to_scope_persists_general_options() {
     state.general.activity_lines = 5;
     state.general.card_height = 17;
     state.general.word_wrap = false;
+    state.general.workspace_terms_menu = false;
 
     writeln!(log, "Saving settings to project scope").expect("write log");
 
@@ -1242,6 +1255,10 @@ fn test_save_to_scope_persists_general_options() {
     assert!(
         contents.contains("word-wrap = false"),
         "Config should persist word-wrap (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("workspace-terms-menu = false"),
+        "Config should persist workspace-terms-menu (log: {log_hint})"
     );
 }
 

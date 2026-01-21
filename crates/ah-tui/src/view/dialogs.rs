@@ -293,6 +293,15 @@ fn render_general_tab(
             },
             "Wrap long lines in text areas",
         ),
+        (
+            "Workspace Terms",
+            if settings_state.general.workspace_terms_menu {
+                "Menu"
+            } else {
+                "Inline only"
+            },
+            "Show suggestions menu for workspace term autocomplete",
+        ),
     ];
 
     let mut lines = Vec::new();
@@ -326,7 +335,7 @@ fn render_general_tab(
 
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
-        "  Use ← → to change values, ↑ ↓ to navigate",
+        "  Use ← → to change values, Space to toggle, ↑ ↓ to navigate",
         Style::default().fg(theme.muted).italic(),
     )]));
 

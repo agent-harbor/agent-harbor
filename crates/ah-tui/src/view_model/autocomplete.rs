@@ -334,6 +334,32 @@ impl InlineAutocomplete {
         self.show_border = value;
     }
 
+    /// Update whether workspace-terms suggestions may open the dropdown menu.
+    ///
+    /// This preference is cached on the autocomplete instance for performance,
+    /// so the TUI must call this when settings change at runtime (e.g. via the
+    /// Settings dialog).
+    pub fn set_workspace_terms_menu_enabled(&mut self, value: bool, needs_redraw: &mut bool) {
+        if self.terms_menu_enabled == value {
+            return;
+        }
+
+        self.terms_menu_enabled = value;
+
+        // If the menu is currently showing workspace terms and the user just
+        // disabled the dropdown, hide it immediately while keeping the inline
+        // ghost completion intact.
+        if !value && self.vm.open && matches!(self.vm.context, Some(MenuContext::WorkspaceTerms)) {
+            self.vm.open = false;
+            self.vm.context = None;
+            self.vm.results.clear();
+            self.vm.selected = 0;
+            self.vm.token = None;
+            self.vm.query.clear();
+            *needs_redraw = true;
+        }
+    }
+
     /// Dismiss the autocomplete dropdown without changing textarea content.
     ///
     /// This is used for `Esc` behavior: close the dropdown and keep typed text intact,

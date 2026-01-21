@@ -150,6 +150,8 @@ pub struct GeneralTabState {
     pub font_style: FontStyle,
     /// High contrast mode toggle
     pub high_contrast: bool,
+    /// Whether inline workspace term completions should open the suggestions menu
+    pub workspace_terms_menu: bool,
     /// Activity lines per card
     pub activity_lines: u16,
     /// Default card height
@@ -166,10 +168,13 @@ impl Default for GeneralTabState {
     fn default() -> Self {
         Self {
             selected_field: 0,
+            // Keep this in sync with the fields rendered in `render_general_tab`
+            // (crates/ah-tui/src/view/dialogs.rs).
             field_count: 8,
             theme: "catppuccin-mocha".to_string(),
             font_style: FontStyle::Unicode,
             high_contrast: false,
+            workspace_terms_menu: true,
             activity_lines: 10,
             card_height: 20,
             dialog_style: SelectionDialogStyle::Modal,
@@ -505,6 +510,9 @@ impl SettingsDialogState {
 
         // Selection dialog style preference
         self.general.dialog_style = settings.selection_dialog_style();
+
+        // Workspace terms autocomplete menu toggle
+        self.general.workspace_terms_menu = settings.workspace_terms_menu();
 
         // Load active agents
         if let Some(agents) = &settings.default_agents {
@@ -857,6 +865,11 @@ impl SettingsDialogState {
                     // Word wrap toggle
                     self.general.word_wrap = !self.general.word_wrap;
                 }
+                7 => {
+                    // Workspace terms menu toggle
+                    let _ = forward;
+                    self.general.workspace_terms_menu = !self.general.workspace_terms_menu;
+                }
                 _ => {}
             },
             SettingsTab::AgentSettings => match self.agent.selected_field {
@@ -966,6 +979,7 @@ impl SettingsDialogState {
         new_settings.active_sessions_activity_rows = Some(self.general.activity_lines as usize);
         new_settings.font_style = Some(self.general.font_style.clone());
         new_settings.selection_dialog_style = Some(self.general.dialog_style.clone());
+        new_settings.workspace_terms_menu = Some(self.general.workspace_terms_menu);
 
         // Apply active agents
         new_settings.default_agents = Some(self.active_agents.enabled_agents.clone());
@@ -1123,6 +1137,12 @@ impl SettingsDialogState {
                 SelectionDialogStyle::Inline => "inline",
                 SelectionDialogStyle::Default => "default",
             }
+        )
+        .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(
+            &mut toml,
+            "workspace-terms-menu = {}",
+            self.general.workspace_terms_menu
         )
         .map_err(|e| format!("Failed to write TOML: {}", e))?;
         writeln!(&mut toml, "word-wrap = {}\n", self.general.word_wrap)
@@ -1326,7 +1346,7 @@ impl SettingsDialogState {
                 self.general.next_field();
                 true
             }
-            KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
+            KeyCode::Char(' ') if key.modifiers.is_empty() => {
                 // Toggle boolean fields or enter edit mode for text fields
                 self.toggle_or_edit_general_field();
                 true
@@ -1596,6 +1616,10 @@ impl SettingsDialogState {
             6 => {
                 // Word Wrap
                 self.general.word_wrap = !self.general.word_wrap;
+            }
+            7 => {
+                // Workspace terms menu
+                self.general.workspace_terms_menu = !self.general.workspace_terms_menu;
             }
             _ => {
                 // For other fields, would enter edit mode (not implemented yet)

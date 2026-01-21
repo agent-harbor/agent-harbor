@@ -1921,6 +1921,27 @@ impl Settings {
             }
         }
 
+        // Extract workspace terms menu toggle if configured.
+        //
+        // The Settings dialog currently persists General options under a `[general]` TOML
+        // section, so we check there first. For forward/backward compatibility we also
+        // accept the same key at the top level.
+        if let Some(general_cfg) = config.json.get("general").and_then(|v| v.as_object()) {
+            if let Some(v) = general_cfg.get("workspace-terms-menu").and_then(|v| v.as_bool()) {
+                settings.workspace_terms_menu = Some(v);
+            } else if let Some(v) =
+                general_cfg.get("workspace_terms_menu").and_then(|v| v.as_bool())
+            {
+                settings.workspace_terms_menu = Some(v);
+            }
+        }
+
+        if let Some(v) = config.json.get("workspace-terms-menu").and_then(|v| v.as_bool()) {
+            settings.workspace_terms_menu = Some(v);
+        } else if let Some(v) = config.json.get("workspace_terms_menu").and_then(|v| v.as_bool()) {
+            settings.workspace_terms_menu = Some(v);
+        }
+
         Ok(settings)
     }
 

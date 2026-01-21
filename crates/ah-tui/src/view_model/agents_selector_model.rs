@@ -3957,6 +3957,13 @@ impl ViewModel {
                         let updated_settings = settings_state.apply_changes(&self.settings);
                         self.settings = updated_settings;
 
+                        // Refresh runtime autocomplete preferences (the autocomplete component
+                        // caches these at initialization time).
+                        self.autocomplete.set_workspace_terms_menu_enabled(
+                            self.settings.workspace_terms_menu(),
+                            &mut self.needs_redraw,
+                        );
+
                         // Update task manager with new MCP config path
                         if let Some(mcp_config_path) = self.settings.mcp_config_path() {
                             self.task_manager.set_mcp_config_path(Some(mcp_config_path));
@@ -3980,6 +3987,13 @@ impl ViewModel {
 
                         let updated_settings = settings_state.apply_changes(&self.settings);
                         self.settings = updated_settings;
+
+                        // Refresh runtime autocomplete preferences (the autocomplete component
+                        // caches these at initialization time).
+                        self.autocomplete.set_workspace_terms_menu_enabled(
+                            self.settings.workspace_terms_menu(),
+                            &mut self.needs_redraw,
+                        );
 
                         // Update task manager with new MCP config path
                         if let Some(mcp_config_path) = self.settings.mcp_config_path() {
