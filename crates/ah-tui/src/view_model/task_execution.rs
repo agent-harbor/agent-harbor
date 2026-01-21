@@ -8,7 +8,36 @@ use crate::settings::Settings;
 use ah_core::TaskEvent;
 use ah_domain_types::task::ToolStatus;
 use ah_domain_types::{AgentChoice, TaskExecution, TaskState};
+use std::time::{Duration, Instant};
 use tracing::debug;
+
+/// Common agent thoughts to cycle through for demo purposes
+/// These thoughts create a dynamic, engaging visual effect in the TUI
+const AGENT_THOUGHTS: &[&str] = &[
+    "analyzing code structure...",
+    "searching for relevant patterns...",
+    "reviewing implementation details...",
+    "understanding project architecture...",
+    "checking code dependencies...",
+    "evaluating test coverage...",
+    "exploring file relationships...",
+    "examining API interfaces...",
+    "studying error handling...",
+    "inspecting configuration files...",
+    "reviewing documentation...",
+    "analyzing code quality...",
+    "understanding data flow...",
+    "checking security patterns...",
+    "exploring optimization opportunities...",
+    "reviewing best practices...",
+    "analyzing component interactions...",
+    "understanding business logic...",
+    "examining edge cases...",
+    "studying performance metrics...",
+];
+
+/// How often to cycle to the next agent thought (in milliseconds)
+const THOUGHT_CYCLE_INTERVAL_MS: u64 = 1500;
 
 /// Focus states specific to task execution cards
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -139,6 +168,11 @@ pub struct TaskExecutionViewModel {
     pub card_type: TaskCardType, // Active, Completed, or Merged
     pub focus_element: TaskExecutionFocusState, // Current focus within this card
     pub needs_redraw: bool,      // Flag indicating if the task card needs to be redrawn
+
+    /// Current index in the AGENT_THOUGHTS array for cycling display
+    pub current_thought_index: usize,
+    /// Last time the thought was updated (for cycling logic)
+    pub last_thought_update: Instant,
 }
 
 impl TaskExecutionViewModel {
@@ -237,6 +271,44 @@ impl TaskExecutionViewModel {
     /// Clear the needs_redraw flag (call after redrawing)
     pub fn clear_needs_redraw(&mut self) {
         self.needs_redraw = false;
+    }
+
+    /// Get the current agent thought for display
+    /// This is only used for active tasks in demo mode
+    pub fn current_agent_thought(&self) -> &'static str {
+        AGENT_THOUGHTS[self.current_thought_index % AGENT_THOUGHTS.len()]
+    }
+
+    /// Get 3 consecutive agent thoughts for display
+    /// Returns an array of 3 thoughts starting from the current index
+    pub fn current_agent_thoughts(&self) -> [&'static str; 3] {
+        let len = AGENT_THOUGHTS.len();
+        [
+            AGENT_THOUGHTS[self.current_thought_index % len],
+            AGENT_THOUGHTS[(self.current_thought_index + 1) % len],
+            AGENT_THOUGHTS[(self.current_thought_index + 2) % len],
+        ]
+    }
+
+    /// Update the cycling agent thought if enough time has elapsed
+    /// Returns true if the thought was updated (requiring a redraw)
+    pub fn update_cycling_thought(&mut self) -> bool {
+        // Only cycle thoughts for active tasks
+        if !matches!(self.card_type, TaskCardType::Active { .. }) {
+            return false;
+        }
+
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_thought_update);
+
+        if elapsed >= Duration::from_millis(THOUGHT_CYCLE_INTERVAL_MS) {
+            self.current_thought_index = (self.current_thought_index + 1) % AGENT_THOUGHTS.len();
+            self.last_thought_update = now;
+            self.needs_redraw = true;
+            true
+        } else {
+            false
+        }
     }
 }
 

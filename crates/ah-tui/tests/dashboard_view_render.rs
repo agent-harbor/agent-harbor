@@ -159,6 +159,8 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         },
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
+        current_thought_index: 0,
+        last_thought_update: std::time::Instant::now(),
     }
 }
 
@@ -209,6 +211,8 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         },
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
+        current_thought_index: 0,
+        last_thought_update: std::time::Instant::now(),
     }
 }
 

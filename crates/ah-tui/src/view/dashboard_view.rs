@@ -1025,12 +1025,42 @@ fn render_active_task_card(
         ])
     };
 
-    // Build all_lines: title + separator + working message + padding to fill inner area
+    // Get the current cycling agent thoughts (3 lines)
+    let thoughts = card.current_agent_thoughts();
+    let thought_line_1 = Line::from(vec![
+        Span::raw("   "), // Indent to align under "working on"
+        Span::styled("→ ", Style::default().fg(theme.primary)),
+        Span::styled(
+            thoughts[0],
+            Style::default().fg(theme.muted).add_modifier(Modifier::ITALIC),
+        ),
+    ]);
+    let thought_line_2 = Line::from(vec![
+        Span::raw("   "), // Indent to align under "working on"
+        Span::styled("→ ", Style::default().fg(theme.primary)),
+        Span::styled(
+            thoughts[1],
+            Style::default().fg(theme.muted).add_modifier(Modifier::ITALIC),
+        ),
+    ]);
+    let thought_line_3 = Line::from(vec![
+        Span::raw("   "), // Indent to align under "working on"
+        Span::styled("→ ", Style::default().fg(theme.primary)),
+        Span::styled(
+            thoughts[2],
+            Style::default().fg(theme.muted).add_modifier(Modifier::ITALIC),
+        ),
+    ]);
+
+    // Build all_lines: title + separator + working message + 3 thoughts + padding to fill inner area
     let mut all_lines = vec![
         title_line,
         Line::from(""), // Empty separator line
         working_line,
-        Line::from(""), // Spacing after working line
+        thought_line_1, // Add the cycling thought lines
+        thought_line_2,
+        thought_line_3,
+        Line::from(""), // Spacing after thought lines
     ];
 
     // Pad with empty lines to fill the inner area (7 lines total)

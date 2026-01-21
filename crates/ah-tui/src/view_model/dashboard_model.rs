@@ -5885,7 +5885,7 @@ impl ViewModel {
         // Simulate activity updates for active tasks
         let mut had_changes = false;
         for card in &self.task_cards {
-            if let Ok(card_guard) = card.lock() {
+            if let Ok(mut card_guard) = card.lock() {
                 let is_active = matches!(
                     card_guard.task.state,
                     TaskState::Queued
@@ -5898,10 +5898,10 @@ impl ViewModel {
                         | TaskState::Stopped
                 );
                 if is_active {
-                    // In real implementation, would receive via SSE
-                    // For testing, simulate random activities
-                    // For now, just return false since we don't actually change anything
-                    had_changes = false;
+                    // Update cycling agent thoughts for active tasks
+                    if card_guard.update_cycling_thought() {
+                        had_changes = true;
+                    }
                 }
             }
         }
@@ -6336,6 +6336,8 @@ fn create_task_card_from_execution(
         card_type,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
         needs_redraw: false,
+        current_thought_index: 0,
+        last_thought_update: std::time::Instant::now(),
     }
 }
 
@@ -6491,6 +6493,8 @@ fn create_task_card_view_models(
                         card_type,
                         focus_element: TaskExecutionFocusState::None,
                         needs_redraw: false,
+                        current_thought_index: 0,
+                        last_thought_update: std::time::Instant::now(),
                     }
                 }
                 TaskItem::Draft(_) => {
