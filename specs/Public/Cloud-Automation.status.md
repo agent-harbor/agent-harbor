@@ -12,24 +12,36 @@ This document tracks the implementation status of the CLI Cloud Automation funct
 
 **Current Status**: ✅ M0 complete. ✅ M1 complete. 🚧 M2 in progress — provider adapters/streaming bridge implemented, mock driver + mock site working in CI; real provider flows and Electron RPC integration still pending.
 
-**Last Updated**: 2026-01-21
+**Last Updated**: 2026-01-22
 
 ---
 
 ### Target Services
 
-This infrastructure supports automation of the following AI services:
+This infrastructure supports automation of two categories of AI services:
 
-| Service                    | Type               | Domain             | Status File                                                            |
-| -------------------------- | ------------------ | ------------------ | ---------------------------------------------------------------------- |
-| **ChatGPT** (regular chat) | Chat interface     | chatgpt.com        | [ChatGPT.status.md](Cloud-Providers/ChatGPT.status.md)                 |
-| **OpenAI Codex**           | Coding agent       | chatgpt.com/codex  | [ChatGPT.status.md](Cloud-Providers/ChatGPT.status.md)                 |
-| **Claude Code for Web**    | Coding agent       | claude.ai/code     | [Claude-Code-Web.status.md](Cloud-Providers/Claude-Code-Web.status.md) |
-| **Google Jules**           | Coding agent       | jules.google       | [Jules.status.md](Cloud-Providers/Jules.status.md)                     |
-| **GitHub Copilot**         | Coding agent       | github.com/copilot | [Copilot.status.md](Cloud-Providers/Copilot.status.md)                 |
-| **Cursor Web**             | Coding agent       | cursor.com/agents  | [Cursor.status.md](Cloud-Providers/Cursor.status.md)                   |
-| **Google Gemini**          | Chat + Code Assist | gemini.google.com  | [Gemini.status.md](Cloud-Providers/Gemini.status.md)                   |
-| **xAI Grok**               | Chat + Code        | grok.x.ai          | [Grok.status.md](Cloud-Providers/Grok.status.md)                       |
+#### Chat Services (for research workflows)
+
+Used by the research agent in [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) for external AI queries.
+
+| Service         | Domain            | Status File                                                                                            |
+| --------------- | ----------------- | ------------------------------------------------------------------------------------------------------ |
+| **ChatGPT**     | chatgpt.com       | [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md)    |
+| **Claude.ai**   | claude.ai         | [Claude.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md)      |
+| **Google Gemini** | gemini.google.com | [Gemini.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md)    |
+| **xAI Grok**    | grok.com          | [Grok.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md)          |
+
+#### Coding Agents (for task execution)
+
+Cloud-based coding agents that execute software development tasks autonomously.
+
+| Service                 | Domain             | Status File                                                            |
+| ----------------------- | ------------------ | ---------------------------------------------------------------------- |
+| **OpenAI Codex**        | chatgpt.com/codex  | [Codex.status.md](Cloud-Providers/Codex.status.md)                     |
+| **Claude Code for Web** | claude.ai/code     | [Claude-Code-Web.status.md](Cloud-Providers/Claude-Code-Web.status.md) |
+| **Google Jules**        | jules.google       | [Jules.status.md](Cloud-Providers/Jules.status.md)                     |
+| **GitHub Copilot**      | github.com/copilot | [Copilot.status.md](Cloud-Providers/Copilot.status.md)                 |
+| **Cursor Web**          | cursor.com/agents  | [Cursor.status.md](Cloud-Providers/Cursor.status.md)                   |
 
 Each service has its own status file tracking service-specific implementation details. This document tracks the shared infrastructure.
 
@@ -123,11 +135,11 @@ Each milestone is designed so that:
 
 **MUST IMPLEMENT** the TypeScript adapter design documents in `electron-app/src/main/browser-automation/adapters/docs/`:
 
-- [ChatServiceAdapter-Design.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter-Design.md) - Shared interfaces and abstract base class
-- [ChatGPT-Adapter.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT-Adapter.md) - ChatGPT implementation
-- [Claude-Adapter.md](../../electron-app/src/main/browser-automation/adapters/docs/Claude-Adapter.md) - Claude.ai implementation
-- [Gemini-Adapter.md](../../electron-app/src/main/browser-automation/adapters/docs/Gemini-Adapter.md) - Gemini implementation
-- [Grok-Adapter.md](../../electron-app/src/main/browser-automation/adapters/docs/Grok-Adapter.md) - Grok implementation
+- [ChatServiceAdapter.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.status.md) - Shared interfaces and abstract base class
+- [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) - ChatGPT implementation
+- [Claude.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md) - Claude.ai implementation
+- [Gemini.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md) - Gemini implementation
+- [Grok.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md) - Grok implementation
 
 Each adapter has incremental milestones with automated tests. See design documents for details.
 
@@ -550,7 +562,7 @@ ah profile verify chatgpt-main
 
 **Goal**: Define TypeScript interfaces for chat-based AI services that abstract prompt submission, response extraction, chat history management, and service-specific features.
 
-**MUST IMPLEMENT**: [ChatServiceAdapter-Design.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter-Design.md)
+**MUST IMPLEMENT**: [ChatServiceAdapter.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.status.md)
 
 The design document specifies:
 
@@ -748,24 +760,22 @@ Each service adapter is tracked in its own status file under `specs/Public/Cloud
 **Success Criteria (automated tests):**
 
 - [ ] Mock chat page works with ChatGPT selectors
-- [ ] `ChatGptChatAdapter` passes trait tests
+- [ ] `ChatGptChatAdapter` passes interface tests
 - [ ] Response text is correctly extracted from mock
 
-**See**: [ChatGPT.status.md](Cloud-Providers/ChatGPT.status.md) for full details.
+**See**: [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) for full details.
 
 ---
 
-#### M2.1–M2.7: Service-Specific Adapters
+#### Coding Agent Adapters
 
-Each adapter is documented in its respective status file:
+Each coding agent adapter is documented in its respective status file under `specs/Public/Cloud-Providers/`:
 
-- **M2.1 OpenAI Codex**: [ChatGPT.status.md](Cloud-Providers/ChatGPT.status.md) — workspace/branch selection, "Code" button, task streaming
-- **M2.2 Claude Code for Web**: [Claude-Code-Web.status.md](Cloud-Providers/Claude-Code-Web.status.md) — claude.ai/code interface, task assignment, PR creation
-- **M2.3 Google Jules**: [Jules.status.md](Cloud-Providers/Jules.status.md) — jules.google, async execution, GitHub integration
-- **M2.4 GitHub Copilot**: [Copilot.status.md](Cloud-Providers/Copilot.status.md) — copilot.github.com, agent mode, issue assignment
-- **M2.5 Cursor Web**: [Cursor.status.md](Cloud-Providers/Cursor.status.md) — cursor.com/agents, background tasks, Slack integration
-- **M2.6 Google Gemini**: [Gemini.status.md](Cloud-Providers/Gemini.status.md) — gemini.google.com, Code Assist agent mode
-- **M2.7 xAI Grok**: [Grok.status.md](Cloud-Providers/Grok.status.md) — grok.x.ai, Grok Studio, code execution
+- **OpenAI Codex**: [Codex.status.md](Cloud-Providers/Codex.status.md) — workspace/branch selection, "Code" button, task streaming
+- **Claude Code for Web**: [Claude-Code-Web.status.md](Cloud-Providers/Claude-Code-Web.status.md) — claude.ai/code interface, task assignment, PR creation
+- **Google Jules**: [Jules.status.md](Cloud-Providers/Jules.status.md) — jules.google, async execution, GitHub integration
+- **GitHub Copilot**: [Copilot.status.md](Cloud-Providers/Copilot.status.md) — copilot.github.com, agent mode, issue assignment
+- **Cursor Web**: [Cursor.status.md](Cloud-Providers/Cursor.status.md) — cursor.com/agents, background tasks, Slack integration
 
 ---
 
