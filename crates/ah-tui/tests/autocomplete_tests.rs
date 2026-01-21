@@ -429,6 +429,41 @@ fn workspace_terms_menu_can_be_disabled() {
     assert_eq!(ghost.completion_extension(), "loWorld");
 }
 
+#[test]
+fn workspace_terms_menu_setting_can_be_applied_at_runtime() {
+    let mut vm = common::build_view_model_with_terms(vec![
+        "helloWorld".to_string(),
+        "helloWarehouse".to_string(),
+    ]);
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    for ch in ['h', 'e', 'l'] {
+        vm.handle_char_input(ch);
+    }
+
+    assert!(
+        vm.autocomplete.menu_state().is_some(),
+        "workspace terms menu should open by default"
+    );
+
+    let mut needs_redraw = false;
+    vm.autocomplete.set_workspace_terms_menu_enabled(false, &mut needs_redraw);
+
+    assert!(
+        vm.autocomplete.menu_state().is_none(),
+        "workspace terms menu should hide immediately when disabled at runtime"
+    );
+    assert!(
+        needs_redraw,
+        "disabling an open workspace terms menu should request a redraw"
+    );
+    assert!(
+        vm.autocomplete.ghost_state().is_some(),
+        "ghost text should remain available after disabling the menu"
+    );
+}
+
 /// Test that autocomplete triggers immediately after typing a single character after '/'
 #[tokio::test]
 async fn autocomplete_triggers_after_single_character_slash() {
