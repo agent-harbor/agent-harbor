@@ -395,6 +395,27 @@
                     platforms = platforms.all;
                   };
                 };
+
+                # VM image fetchers for multi-OS testing
+                isoFetchers = import ./nix/vm-recipes/lib/iso-fetchers.nix { inherit pkgs; };
+
+                # Ubuntu 24.04 (Noble Numbat) cloud image
+                # URL: https://cloud-images.ubuntu.com/releases/noble/release/
+                # SHA256 verified on 2025-01-21
+                ubuntu-cloud-image-2404 = isoFetchers.fetchUbuntuCloudImage {
+                  version = "24.04";
+                  codename = "noble";
+                  sha256 = "2b5f90ffe8180def601c021c874e55d8303e8bcbfc66fee2b94414f43ac5eb1f";
+                };
+
+                # Ubuntu 22.04 (Jammy Jellyfish) cloud image
+                # URL: https://cloud-images.ubuntu.com/releases/jammy/release/
+                # SHA256 verified on 2025-01-21
+                ubuntu-cloud-image-2204 = isoFetchers.fetchUbuntuCloudImage {
+                  version = "22.04";
+                  codename = "jammy";
+                  sha256 = "2cbbe814d84c9dc7d749ea0afda924d9e26f771a3f824b48f33cf3a438a21f4b";
+                };
               in
               {
                 ah = ah-binary;
@@ -414,6 +435,8 @@
                     findByName = name: list: lib.findFirst (x: x.pname or x.name or "" == name) null list;
                   in
                   findByName "claude-with-playwright" agents;
+                ubuntu-cloud-image-2404 = ubuntu-cloud-image-2404;
+                ubuntu-cloud-image-2204 = ubuntu-cloud-image-2204;
                 default = ah-binary;
               }
             );
