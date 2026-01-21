@@ -29,6 +29,28 @@ pub struct TaskMetadataViewModel {
     pub delivery_indicators: String, // Delivery status indicators (⎇ ⇄ ✓)
 }
 
+/// Additional execution metadata shown in the task info modal.
+///
+/// This is populated from launch parameters (when available) or falls back
+/// to best-effort values derived from the task itself. All fields are
+/// optional to keep the view model robust when some data is unavailable
+/// (for example, for tasks loaded from older backends or external systems).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TaskExecutionInfoViewModel {
+    /// Effective working directory where the agent is running commands.
+    pub working_dir: Option<String>,
+    /// Logical project/workspace identifier (typically the repository path).
+    pub project_workspace: Option<String>,
+    /// Target branch where results are intended to be merged (e.g. main).
+    pub target_branch: Option<String>,
+    /// Source branch where the PR will be opened from.
+    pub source_branch: Option<String>,
+    /// Working copy isolation mode (InPlace, Worktree, CowOverlay, Auto).
+    pub working_copy_mode: Option<String>,
+    /// Filesystem snapshot mode/provider description.
+    pub fs_snapshot_mode: Option<String>,
+}
+
 /// Activity entries for active task cards
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentActivityRow {
@@ -132,6 +154,8 @@ pub struct TaskExecutionViewModel {
     pub task: TaskExecution, // Domain object
     pub title: String,
     pub metadata: TaskMetadataViewModel,
+    /// Rich execution metadata used by the task info modal.
+    pub info: TaskExecutionInfoViewModel,
     pub height: u16,
     pub card_type: TaskCardType, // Active, Completed, or Merged
     pub focus_element: TaskExecutionFocusState, // Current focus within this card

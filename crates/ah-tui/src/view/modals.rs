@@ -125,6 +125,86 @@ pub fn render_modals(
                 }
             }
         }
+        ModalState::TaskInfo => {
+            if let Some(modal) = &view_model.active_modal {
+                if let crate::view_model::ModalType::TaskInfo = modal.modal_type {
+                    render_task_info_modal(frame, modal, area, theme, hit_registry);
+                }
+            }
+        }
+    }
+}
+
+/// Render a read-only task info modal with scrollable content
+fn render_task_info_modal(
+    frame: &mut Frame,
+    modal: &crate::view_model::ModalViewModel,
+    area: Rect,
+    theme: &Theme,
+    _hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
+) {
+    // Calculate modal dimensions
+    let modal_width = 70.min(area.width.saturating_sub(4));
+    let modal_height = 18.min(area.height.saturating_sub(4));
+
+    let modal_area = Rect {
+        x: (area.width.saturating_sub(modal_width)) / 2,
+        y: (area.height.saturating_sub(modal_height)) / 2,
+        width: modal_width,
+        height: modal_height,
+    };
+
+    // Shadow effect
+    let mut shadow_area = modal_area;
+    shadow_area.x = shadow_area.x.saturating_add(1);
+    shadow_area.y = shadow_area.y.saturating_add(1);
+    let shadow = Block::default().style(Style::default().bg(theme.shadow));
+    frame.render_widget(Clear, shadow_area);
+    frame.render_widget(shadow, shadow_area);
+
+    // Main modal block
+    let title_span = Span::styled(
+        modal.title.clone(),
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+    );
+    let title_line = Line::from(title_span);
+
+    let modal_block = Block::default()
+        .title(title_line)
+        .title_alignment(Alignment::Left)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border_focused))
+        .padding(Padding::new(1, 1, 0, 1))
+        .style(Style::default().bg(theme.surface));
+
+    frame.render_widget(Clear, modal_area);
+    let inner_area = modal_block.inner(modal_area);
+    frame.render_widget(modal_block, modal_area);
+
+    // Render scrollable lines from filtered_options starting at selected_index
+    let max_lines = inner_area.height as usize;
+    let start_index = modal.selected_index.min(modal.filtered_options.len().saturating_sub(1));
+
+    let visible = modal
+        .filtered_options
+        .iter()
+        .enumerate()
+        .skip(start_index)
+        .take(max_lines)
+        .collect::<Vec<_>>();
+
+    for (row, (_idx, option)) in visible.iter().enumerate() {
+        if let FilteredOption::Option { text, .. } = option {
+            let line = Line::from(Span::styled(text.clone(), Style::default().fg(theme.text)));
+            let rect = Rect {
+                x: inner_area.x,
+                y: inner_area.y + row as u16,
+                width: inner_area.width,
+                height: 1,
+            };
+            frame.render_widget(Paragraph::new(line), rect);
+        }
     }
 }
 
