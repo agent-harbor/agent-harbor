@@ -118,12 +118,13 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         working_dir: None,
     };
 
+    let now = std::time::Instant::now();
     let metadata = TaskMetadataViewModel {
         repository: "agent-harbor".to_string(),
         branch: "main".to_string(),
         models: vec![agent_choice],
         state: TaskState::Running,
-        timestamp: "14:22".to_string(),
+        timestamp: "0s ago".to_string(),
         delivery_indicators: "".to_string(),
     };
 
@@ -162,7 +163,9 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
         current_thought_index: 0,
-        last_thought_update: std::time::Instant::now(),
+        last_thought_update: now,
+        created_at: now,
+        last_relative_time_update: now,
     }
 }
 
@@ -192,12 +195,13 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         working_dir: None,
     };
 
+    let now = std::time::Instant::now();
     let metadata = TaskMetadataViewModel {
         repository: "agent-harbor".to_string(),
         branch: "feature/payments".to_string(),
         models: vec![agent_choice],
         state: TaskState::Completed,
-        timestamp: "12:15".to_string(),
+        timestamp: "0s ago".to_string(),
         delivery_indicators: "⎇ feature/payments".to_string(),
     };
 
@@ -215,7 +219,9 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
         current_thought_index: 0,
-        last_thought_update: std::time::Instant::now(),
+        last_thought_update: now,
+        created_at: now,
+        last_relative_time_update: now,
     }
 }
 
