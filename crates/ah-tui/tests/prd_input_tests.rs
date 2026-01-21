@@ -153,6 +153,7 @@ where
 
 mod keyboard {
     use super::*;
+    use ah_tui::view_model::TaskExecutionInfoViewModel;
 
     /// Verifies Up arrow wraps navigation from draft task to filter bar.
     #[test]
@@ -273,6 +274,7 @@ mod keyboard {
                     timestamp: task.timestamp.clone(),
                     delivery_indicators: String::new(),
                 },
+                info: TaskExecutionInfoViewModel::default(),
                 height: 2,
                 card_type: TaskCardType::Completed {
                     delivery_indicators: String::new(),
@@ -343,6 +345,7 @@ mod keyboard {
                     timestamp: task.timestamp.clone(),
                     delivery_indicators: String::new(),
                 },
+                info: TaskExecutionInfoViewModel::default(),
                 height: 2,
                 card_type: TaskCardType::Active {
                     activity_entries: vec![],
@@ -899,6 +902,7 @@ mod keyboard {
                     timestamp: task.timestamp.clone(),
                     delivery_indicators: String::new(),
                 },
+                info: TaskExecutionInfoViewModel::default(),
                 height: 2,
                 card_type: TaskCardType::Completed {
                     delivery_indicators: String::new(),
@@ -1097,6 +1101,7 @@ mod keyboard {
                     timestamp: task.timestamp.clone(),
                     delivery_indicators: String::new(),
                 },
+                info: TaskExecutionInfoViewModel::default(),
                 height: 2,
                 card_type: TaskCardType::Active {
                     activity_entries: vec![],
@@ -1977,6 +1982,7 @@ mod mouse {
                     timestamp: task.timestamp.clone(),
                     delivery_indicators: String::new(),
                 },
+                info: TaskExecutionInfoViewModel::default(),
                 height: 2,
                 card_type: TaskCardType::Completed {
                     delivery_indicators: String::new(),
@@ -2431,6 +2437,7 @@ mod mouse {
                     timestamp: task.timestamp.clone(),
                     delivery_indicators: String::new(),
                 },
+                info: TaskExecutionInfoViewModel::default(),
                 height: 2,
                 card_type: TaskCardType::Completed {
                     delivery_indicators: String::new(),
@@ -3626,6 +3633,7 @@ mod mouse {
                     timestamp: task.timestamp.clone(),
                     delivery_indicators: String::new(),
                 },
+                info: TaskExecutionInfoViewModel::default(),
                 height: 2,
                 card_type: TaskCardType::Completed {
                     delivery_indicators: String::new(),

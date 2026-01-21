@@ -16,7 +16,8 @@ use ah_tui::view_model::task_entry::{
     CardFocusElement, TaskEntryControlsViewModel, TaskEntryViewModel,
 };
 use ah_tui::view_model::task_execution::{
-    AgentActivityRow, TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel,
+    AgentActivityRow, TaskCardType, TaskExecutionInfoViewModel, TaskExecutionViewModel,
+    TaskMetadataViewModel,
 };
 use ah_tui::view_model::{ButtonStyle, ButtonViewModel, DraftSaveState};
 use ratatui::buffer::Buffer;
@@ -150,6 +151,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         task,
         title: "Implement JWT authentication".to_string(),
         metadata,
+        info: TaskExecutionInfoViewModel::default(),
         height: 9,
         card_type: TaskCardType::Active {
             activity_entries: activity,
@@ -199,6 +201,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         task,
         title: "Add payment processing".to_string(),
         metadata,
+        info: TaskExecutionInfoViewModel::default(),
         height: 5,
         card_type: TaskCardType::Completed {
             delivery_indicators: "⎇ feature/payments".to_string(),
