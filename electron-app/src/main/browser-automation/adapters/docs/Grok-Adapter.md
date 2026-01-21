@@ -1,0 +1,722 @@
+# Grok Adapter Design Document
+
+## Status: MUST IMPLEMENT
+
+This document specifies the xAI Grok adapter implementation. Implementers MUST follow
+this design and complete all milestones with their associated automated tests.
+
+## Service Overview
+
+| Property       | Value                   |
+| -------------- | ----------------------- |
+| Service ID     | `grok`                  |
+| Display Name   | Grok                    |
+| Primary URL    | `https://grok.com`      |
+| Authentication | X (Twitter) Account     |
+| Guest Access   | Limited                 |
+
+## Supported Features
+
+| Feature            | Supported | Tier Required | Notes                          |
+| ------------------ | --------- | ------------- | ------------------------------ |
+| `ExtendedThinking` | Yes       | Free          | Think Mode toggle              |
+| `DeepResearch`     | Yes       | Free          | DeepSearch feature             |
+| `AgentMode`        | No        | -             | Not a native feature           |
+| `WebSearch`        | Yes       | Free          | Integrated (real-time X data)  |
+| `CodeExecution`    | Yes       | Premium       | Grok Studio                    |
+| `ImageGeneration`  | Yes       | Premium       | Grok Imagine                   |
+| `VideoGeneration`  | Yes       | Premium       | Grok Imagine                   |
+| `FileUpload`       | Yes       | Free          | Images, documents              |
+| `VoiceInput`       | Yes       | Free          | Voice mode button              |
+| `Artifacts`        | No        | -             | Not supported                  |
+| `Canvas`           | No        | -             | Not supported                  |
+| `ModelSelection`   | Yes       | Free          | Auto, Grok 2/3/4               |
+| `ChatHistory`      | Yes       | Free          | Requires sign-in               |
+| `ChatExport`       | No        | -             | Not directly supported         |
+| `ChatSharing`      | No        | -             | Not directly supported         |
+
+## Unique Features
+
+### Think Mode
+
+Grok's reasoning mode ("quasarflux"):
+
+- Toggle for extended reasoning
+- Shows step-by-step thinking process
+- Uses special "thinking tokens"
+- Smooth transition between fast/deep reasoning
+
+### DeepSearch
+
+Comprehensive web search:
+
+- Multi-source search
+- Source citations
+- Real-time X/Twitter data integration
+
+### Grok Imagine
+
+Image and video generation:
+
+- Text-to-image generation
+- Text-to-video with audio
+- Separate `/imagine` interface
+
+### Real-Time X Data
+
+Unique integration with X (Twitter):
+
+- Access to recent posts
+- Trending topics
+- User mentions and context
+
+## Selectors
+
+### Core Selectors
+
+```typescript
+import { selector, Selector } from '../selector';
+
+export const grokSelectors = {
+  input: selector('div[role="textbox"][aria-label="Ask Grok anything"]')
+    .withFallback('[contenteditable="true"]')
+    .withDescription('Main prompt input'),
+
+  submit: selector('button[aria-label="Submit"]').withDescription('Submit message button'),
+
+  stop: selector('button[aria-label="Stop"]').withDescription('Stop generation button'),
+
+  responseContainer: selector('[data-message-role="assistant"]')
+    .withFallback('.grok-response')
+    .withDescription('Grok response container'),
+
+  userMessage: selector('[data-message-role="user"]').withDescription('User message'),
+
+  assistantMessage: selector('[data-message-role="assistant"]').withDescription('Assistant message'),
+};
+```
+
+### Authentication Selectors
+
+```typescript
+export const grokAuthSelectors = {
+  // Logged-in detection (X profile image)
+  loggedIn: ['img[src*="pbs.twimg.com"]', '[data-testid="user-avatar"]'],
+
+  // Logged-out detection
+  loggedOut: ['a[href="/sign-in"]', 'a[href="/sign-up"]'],
+
+  signInUrl: 'https://grok.com/sign-in',
+};
+```
+
+### Feature Selectors
+
+```typescript
+export const grokFeatureSelectors = {
+  // Model selection
+  modelSelect: 'button[aria-label="Model select"]',
+
+  // Think Mode
+  thinkModeToggle: 'button[aria-label="Think mode"]',
+  thinkingIndicator: '[data-testid="thinking-indicator"]',
+  thinkingContent: '[data-testid="thinking-content"]',
+
+  // DeepSearch
+  deepsearchToggle: 'button[aria-label="DeepSearch"]',
+  searchSources: '[data-testid="search-sources"]',
+
+  // Imagine
+  imagineButton: 'a[href="/imagine"]',
+
+  // Voice
+  voiceModeButton: 'button[aria-label="Enter voice mode"]',
+
+  // Settings
+  settingsButton: 'button[aria-label="Settings"]',
+
+  // Upload
+  attachButton: 'button[aria-label="Attach"]',
+};
+```
+
+## URL Patterns
+
+| Pattern                      | Description              |
+| ---------------------------- | ------------------------ |
+| `https://grok.com/`          | Home / New chat          |
+| `https://grok.com/chat/{id}` | Existing conversation    |
+| `https://grok.com/sign-in`   | Sign in page             |
+| `https://grok.com/sign-up`   | Sign up page             |
+| `https://grok.com/imagine`   | Image/video generation   |
+| `https://grok.com/settings`  | Settings                 |
+
+## Implementation
+
+### GrokAdapter Class
+
+```typescript
+import { Frame } from 'playwright';
+import { ChatServiceAdapter, LoginStatus, ChatFeature, ChatSession, MessageRole } from '../base-adapter';
+import { ChatStreamEvent, SubmitOptions, ChatResponse, ListChatsOptions, ChatSummary } from '../types';
+import { grokSelectors, grokAuthSelectors, grokFeatureSelectors } from './selectors';
+import { ChatError } from '../errors';
+
+export class GrokAdapter extends ChatServiceAdapter {
+  readonly serviceId = 'grok';
+  readonly displayName = 'Grok';
+  readonly primaryUrl = 'https://grok.com';
+
+  private static readonly SUPPORTED_FEATURES = new Set<ChatFeature>([
+    ChatFeature.ExtendedThinking, // Think Mode - free
+    ChatFeature.DeepResearch,     // DeepSearch - free
+    ChatFeature.WebSearch,
+    ChatFeature.FileUpload,
+    ChatFeature.VoiceInput,
+    ChatFeature.ModelSelection,
+    ChatFeature.ChatHistory,
+    // Premium features - detected dynamically
+    // ChatFeature.CodeExecution,
+    // ChatFeature.ImageGeneration,
+    // ChatFeature.VideoGeneration,
+  ]);
+
+  supports(feature: ChatFeature): boolean {
+    return GrokAdapter.SUPPORTED_FEATURES.has(feature);
+  }
+
+  supportedFeatures(): Set<ChatFeature> {
+    return new Set(GrokAdapter.SUPPORTED_FEATURES);
+  }
+
+  availableModels() {
+    return [
+      { id: 'auto', displayName: 'Auto', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
+      { id: 'grok-2', displayName: 'Grok 2', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
+      { id: 'grok-3', displayName: 'Grok 3', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
+      { id: 'grok-4', displayName: 'Grok 4', modelFeatures: new Set([ChatFeature.ExtendedThinking]), requiresPaid: true },
+    ];
+  }
+
+  // === Selectors ===
+  inputSelector() { return grokSelectors.input; }
+  submitSelector() { return grokSelectors.submit; }
+  stopSelector() { return grokSelectors.stop; }
+  responseContainerSelector() { return grokSelectors.responseContainer; }
+  messageSelector(role: MessageRole) {
+    switch (role) {
+      case MessageRole.User: return grokSelectors.userMessage;
+      case MessageRole.Assistant: return grokSelectors.assistantMessage;
+      case MessageRole.System: return selector('[data-message-role="system"]');
+    }
+  }
+  streamingIndicatorSelector() { return grokSelectors.stop; }
+  sidebarSelector() { return selector('[data-testid="conversation-list"]'); }
+  chatItemSelector() { return selector('a[href^="/chat/"]'); }
+  newChatSelector() { return selector('[data-testid="new-chat-button"]'); }
+
+  // === Implementation - see milestones below ===
+}
+```
+
+## Implementation Milestones
+
+### M-Grok-0: Login Verification
+
+**Goal**: Verify that the browser profile is authenticated to Grok.
+
+**Dependencies**: M0.L (Manual Login Setup)
+
+**Test**: `grok-adapter.spec.ts::test_grok_login_verification`
+
+```typescript
+import { test, expect } from '@playwright/test';
+import { GrokAdapter } from '../src/main/browser-automation/adapters/grok';
+import { playwrightManager } from '../src/main/browser-automation/playwright-manager';
+
+test('Grok login verification', async () => {
+  const adapter = new GrokAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const status = await adapter.verifyLogin(webview);
+  // Check for X profile avatar or sign-in links
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Detects authenticated state (X profile image)
+- [ ] Detects unauthenticated state
+- [ ] Handles timeout gracefully
+
+---
+
+### M-Grok-1: Chat History Listing
+
+**Goal**: List available chats from the sidebar.
+
+**Dependencies**: M-Grok-0
+
+**Test**: `grok-adapter.spec.ts::test_grok_list_chats`
+
+```typescript
+test('Grok list chats', async () => {
+  const adapter = new GrokAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const chats = await adapter.listChats(webview, {});
+  for (const chat of chats) {
+    console.log(`Chat: ${chat.id} - ${chat.title}`);
+  }
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Returns list of chats
+- [ ] Extracts chat ID from URL
+
+---
+
+### M-Grok-2: Load Chat Messages
+
+**Goal**: Load and enumerate messages from a specific chat.
+
+**Dependencies**: M-Grok-1
+
+**Test**: `grok-adapter.spec.ts::test_grok_load_chat_messages`
+
+```typescript
+test('Grok load chat messages', async () => {
+  const adapter = new GrokAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const chats = await adapter.listChats(webview, { limit: 1 });
+  if (chats.length > 0) {
+    const session = await adapter.loadChat(webview, chats[0].id);
+    expect(session.messages().length).toBeGreaterThan(0);
+  }
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Navigates to chat
+- [ ] Extracts messages
+- [ ] Identifies roles correctly
+
+---
+
+### M-Grok-3: New Chat Creation
+
+**Goal**: Create a new chat session.
+
+**Dependencies**: M-Grok-0
+
+**Test**: `grok-adapter.spec.ts::test_grok_new_chat`
+
+```typescript
+test('Grok new chat', async () => {
+  const adapter = new GrokAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const session = await adapter.newChat(webview);
+  expect(session.messages()).toHaveLength(0);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Creates new chat
+- [ ] Input is ready
+
+---
+
+### M-Grok-4: Prompt Submission
+
+**Goal**: Submit a prompt and wait for response.
+
+**Dependencies**: M-Grok-3
+
+**Test**: `grok-adapter.spec.ts::test_grok_submit_prompt`
+
+```typescript
+test('Grok submit prompt', async () => {
+  const adapter = new GrokAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  await adapter.newChat(webview);
+  const response = await adapter.submitAndWait(webview, 'What is 2+2?', {});
+  expect(response.content).toContain('4');
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Types prompt
+- [ ] Submits successfully
+- [ ] Waits for completion
+
+---
+
+### M-Grok-5: Streaming Observation
+
+**Goal**: Observe streaming response events.
+
+**Dependencies**: M-Grok-4
+
+**Test**: `grok-adapter.spec.ts::test_grok_streaming`
+
+```typescript
+test('Grok streaming', async () => {
+  const adapter = new GrokAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  await adapter.newChat(webview);
+  const events: ChatStreamEvent[] = [];
+  for await (const event of adapter.submitPrompt(webview, 'Count 1 to 5', {})) {
+    events.push(event);
+  }
+
+  expect(events.some(e => e.event === 'started')).toBe(true);
+  expect(events.some(e => e.event === 'completed')).toBe(true);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Yields started event
+- [ ] Yields text_delta events
+- [ ] Yields completed event
+
+---
+
+### M-Grok-6: Model Selection
+
+**Goal**: Change the active model.
+
+**Dependencies**: M-Grok-0
+
+**Test**: `grok-adapter.spec.ts::test_grok_model_selection`
+
+```typescript
+test('Grok model selection', async () => {
+  const adapter = new GrokAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const models = adapter.availableModels();
+  console.log(`Available models: ${JSON.stringify(models)}`);
+
+  if (models.length > 1) {
+    await adapter.selectModel(webview, models[0].id);
+  }
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Opens model selector
+- [ ] Selects model
+
+---
+
+### M-Grok-7: Think Mode
+
+**Goal**: Enable Think Mode and observe thinking events.
+
+**Dependencies**: M-Grok-5
+
+**Test**: `grok-adapter.spec.ts::test_grok_think_mode`
+
+```typescript
+test('Grok think mode', async () => {
+  const adapter = new GrokAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const grok = adapter as GrokService;
+
+  // Enable Think Mode
+  await grok.setThinkMode(webview, true);
+
+  await adapter.newChat(webview);
+  const events: ChatStreamEvent[] = [];
+  for await (const event of adapter.submitPrompt(
+    webview,
+    'Solve this step by step: What is 15% of 240?',
+    {},
+  )) {
+    events.push(event);
+  }
+
+  // Should have thinking events
+  const hasThinking = events.some(e => e.event === 'thinking_delta');
+  console.log(`Has thinking events: ${hasThinking}`);
+
+  // Get thinking content
+  const thinking = await grok.getThinkingContent(webview);
+  console.log(`Thinking content: ${thinking}`);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Enables Think Mode
+- [ ] Yields thinking_delta events
+- [ ] Extracts thinking content
+
+---
+
+### M-Grok-8: DeepSearch
+
+**Goal**: Use DeepSearch for comprehensive web search.
+
+**Dependencies**: M-Grok-5
+
+**Test**: `grok-adapter.spec.ts::test_grok_deepsearch`
+
+```typescript
+test('Grok DeepSearch', async () => {
+  const adapter = new GrokAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const grok = adapter as GrokService;
+
+  // Enable DeepSearch
+  await grok.setDeepsearch(webview, true);
+
+  await adapter.newChat(webview);
+  const events: ChatStreamEvent[] = [];
+  for await (const event of adapter.submitPrompt(
+    webview,
+    'What are the latest news about AI in 2025?',
+    {},
+  )) {
+    events.push(event);
+  }
+
+  // Should have citation events
+  const hasCitations = events.some(e => e.event === 'citation');
+  console.log(`Has citations: ${hasCitations}`);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Enables DeepSearch
+- [ ] Yields citation events
+- [ ] Shows search sources
+
+---
+
+### M-Grok-9: Grok Imagine (Premium)
+
+**Goal**: Generate images with Grok Imagine.
+
+**Dependencies**: M-Grok-0, Premium subscription
+
+**Test**: `grok-adapter.spec.ts::test_grok_imagine`
+
+```typescript
+test.skip('Grok Imagine (requires Premium)', async () => {
+  const adapter = new GrokAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  if (!adapter.supports(ChatFeature.ImageGeneration)) {
+    return;
+  }
+
+  const grok = adapter as GrokService;
+
+  await grok.openImagine(webview);
+
+  const images = await grok.generateImage(webview, 'A futuristic city with flying cars', {});
+
+  expect(images.length).toBeGreaterThan(0);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Opens Imagine interface
+- [ ] Generates images
+- [ ] Returns image URLs
+
+---
+
+### M-Grok-10: Real-Time X Data
+
+**Goal**: Query with real-time X/Twitter data.
+
+**Dependencies**: M-Grok-4
+
+**Test**: `grok-adapter.spec.ts::test_grok_realtime_data`
+
+```typescript
+test('Grok real-time X data', async () => {
+  const adapter = new GrokAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const grok = adapter as GrokService;
+
+  // Enable real-time X data (usually on by default)
+  await grok.setRealtimeData(webview, true);
+
+  await adapter.newChat(webview);
+  const response = await adapter.submitAndWait(
+    webview,
+    "What's trending on X right now?",
+    {},
+  );
+
+  // Response should contain recent X/Twitter references
+  expect(response.content).toBeTruthy();
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Enables real-time data
+- [ ] Response includes X content
+
+## Grok-Specific Service Interface
+
+```typescript
+export interface GrokImageOptions {
+  count?: number;
+  style?: string;
+  aspectRatio?: string;
+}
+
+export interface GeneratedImage {
+  url: string;
+  prompt: string;
+  revisedPrompt?: string;
+}
+
+export interface GrokService extends ChatServiceAdapter {
+  /** Enable Think Mode for extended reasoning */
+  setThinkMode(frame: Frame, enabled: boolean): Promise<void>;
+
+  /** Enable DeepSearch for comprehensive web search */
+  setDeepsearch(frame: Frame, enabled: boolean): Promise<void>;
+
+  /** Get thinking content from last response */
+  getThinkingContent(frame: Frame): Promise<string | null>;
+
+  /** Enable Imagine mode for image/video generation */
+  openImagine(frame: Frame): Promise<void>;
+
+  /** Generate image with Grok Imagine */
+  generateImage(
+    frame: Frame,
+    prompt: string,
+    options?: GrokImageOptions,
+  ): Promise<GeneratedImage[]>;
+
+  /** Access real-time X/Twitter data in response */
+  setRealtimeData(frame: Frame, enabled: boolean): Promise<void>;
+}
+
+// Implementation
+export class GrokAdapter extends ChatServiceAdapter implements GrokService {
+  async setThinkMode(frame: Frame, enabled: boolean): Promise<void> {
+    const toggle = await frame.$(grokFeatureSelectors.thinkModeToggle);
+    if (!toggle) throw ChatError.elementNotFound('Think mode toggle');
+
+    const isActive = await toggle.evaluate(el => el.getAttribute('aria-pressed') === 'true');
+    if (isActive !== enabled) {
+      await toggle.click();
+    }
+  }
+
+  async setDeepsearch(frame: Frame, enabled: boolean): Promise<void> {
+    const toggle = await frame.$(grokFeatureSelectors.deepsearchToggle);
+    if (!toggle) throw ChatError.elementNotFound('DeepSearch toggle');
+
+    const isActive = await toggle.evaluate(el => el.getAttribute('aria-pressed') === 'true');
+    if (isActive !== enabled) {
+      await toggle.click();
+    }
+  }
+
+  async getThinkingContent(frame: Frame): Promise<string | null> {
+    const thinking = await frame.$(grokFeatureSelectors.thinkingContent);
+    if (!thinking) return null;
+    return await thinking.textContent();
+  }
+
+  async openImagine(frame: Frame): Promise<void> {
+    await frame.goto('https://grok.com/imagine');
+    await frame.waitForLoadState('domcontentloaded');
+  }
+
+  async generateImage(
+    frame: Frame,
+    prompt: string,
+    options?: GrokImageOptions,
+  ): Promise<GeneratedImage[]> {
+    // Implementation...
+    return [];
+  }
+
+  async setRealtimeData(frame: Frame, enabled: boolean): Promise<void> {
+    // Toggle real-time X data integration
+    // Implementation...
+  }
+}
+```
+
+## Milestone Dependency Graph
+
+```
+M-Grok-0 (Login Verification)
+    |
+    +---> M-Grok-1 (Chat History)
+    |        |
+    |        +---> M-Grok-2 (Load Messages)
+    |
+    +---> M-Grok-3 (New Chat)
+    |        |
+    |        +---> M-Grok-4 (Prompt Submission)
+    |                 |
+    |                 +---> M-Grok-5 (Streaming)
+    |                 |        |
+    |                 |        +---> M-Grok-7 (Think Mode)
+    |                 |        |
+    |                 |        +---> M-Grok-8 (DeepSearch)
+    |                 |
+    |                 +---> M-Grok-10 (Real-Time X Data)
+    |
+    +---> M-Grok-6 (Model Selection)
+    |
+    +---> M-Grok-9 (Grok Imagine)
+```
+
+## References
+
+- [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
+- [Grok.status.md](../../../../../../specs/Public/Cloud-Providers/Grok.status.md) - Status tracking
+- [xAI Grok](https://x.ai/grok) - Official Grok page
+- [Grok Model Card](https://data.x.ai/) - Model documentation

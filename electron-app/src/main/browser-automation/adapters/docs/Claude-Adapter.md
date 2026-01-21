@@ -1,0 +1,949 @@
+# Claude.ai Adapter Design Document
+
+## Status: MUST IMPLEMENT
+
+This document specifies the Claude.ai adapter implementation. Implementers MUST follow
+this design and complete all milestones with their associated automated tests.
+
+## Service Overview
+
+| Property       | Value                 |
+| -------------- | --------------------- |
+| Service ID     | `claude`              |
+| Display Name   | Claude                |
+| Primary URL    | `https://claude.ai`   |
+| Authentication | Email, Google SSO     |
+| Guest Access   | No (requires account) |
+
+## Supported Features
+
+| Feature            | Supported | Tier Required | Notes                           |
+| ------------------ | --------- | ------------- | ------------------------------- |
+| `ExtendedThinking` | Yes       | Pro/Max       | Visible reasoning chain         |
+| `DeepResearch`     | No        | -             | Not a native feature            |
+| `AgentMode`        | No        | -             | Claude Code is separate         |
+| `WebSearch`        | Yes       | Free          | Integrated search results       |
+| `CodeExecution`    | No        | -             | Via artifacts only              |
+| `ImageGeneration`  | No        | -             | Not supported                   |
+| `FileUpload`       | Yes       | Free          | Images, documents               |
+| `VoiceInput`       | No        | -             | Not on web interface            |
+| `Artifacts`        | Yes       | Free          | Code, documents, React, SVG     |
+| `Canvas`           | No        | -             | Artifacts serve similar purpose |
+| `ModelSelection`   | Yes       | Pro/Max       | Opus, Sonnet, Haiku             |
+| `ChatHistory`      | Yes       | Free          | Conversation sidebar            |
+| `ChatExport`       | Yes       | Free          | Settings -> Privacy             |
+| `ChatSharing`      | Yes       | Free          | Share conversation link         |
+| `McpIntegration`   | Yes       | Pro/Max       | Connect external services       |
+
+## Unique Features
+
+### Extended Thinking
+
+Claude's extended thinking is a distinct feature that:
+
+- Shows reasoning chain in expandable "Thinking" section
+- Can be configured with a token budget (1,024 - 128,000 tokens)
+- Claude 4 models return summarized thinking by default
+- Claude 3.7 Sonnet returns full thinking output
+- Streams `thinking_delta` events separately from `text_delta`
+
+### Artifacts
+
+Artifacts are self-contained content pieces rendered in a side panel:
+
+- **Code**: Syntax-highlighted, with language detection
+- **Documents**: Markdown rendered documents
+- **HTML**: Interactive HTML/CSS/JS previews
+- **SVG**: Rendered vector graphics
+- **Mermaid**: Rendered diagrams
+- **React**: Live React component preview
+
+### Projects
+
+Pro/Max users can organize conversations into Projects:
+
+- Group related conversations
+- Share context across conversations
+- Attach files to projects
+
+### MCP Integration
+
+Pro/Max users can connect external services via MCP:
+
+- Asana, Google Calendar, Slack, etc.
+- Custom MCP servers
+- Artifacts can interact with MCP servers
+
+## Selectors
+
+### Core Selectors
+
+```typescript
+import { selector, Selector } from '../selector';
+
+export const claudeSelectors = {
+  input: selector('[data-testid="prompt-textarea"]')
+    .withFallback('div[contenteditable="true"]')
+    .withFallback('.ProseMirror')
+    .withDescription('Main prompt input (contenteditable)'),
+
+  submit: selector('[data-testid="send-button"]')
+    .withFallback('button[aria-label="Send"]')
+    .withFallback('button:has-text("Send")')
+    .withDescription('Send message button'),
+
+  stop: selector('[data-testid="stop-button"]')
+    .withFallback('button[aria-label="Stop"]')
+    .withDescription('Stop generation button'),
+
+  responseContainer: selector('[data-message-role="assistant"]')
+    .withFallback('[data-testid="assistant-message"]')
+    .withDescription('Assistant message container'),
+
+  userMessage: selector('[data-message-role="user"]')
+    .withFallback('[data-testid="user-message"]')
+    .withDescription('User message'),
+
+  assistantMessage: selector('[data-message-role="assistant"]')
+    .withFallback('[data-testid="assistant-message"]')
+    .withDescription('Assistant message'),
+
+  systemMessage: selector('[data-message-role="system"]').withDescription('System message'),
+
+  streamingIndicator: selector('[data-testid="stop-button"]')
+    .withFallback('[data-streaming="true"]')
+    .withDescription('Streaming indicator'),
+};
+```
+
+### Authentication Selectors
+
+```typescript
+export const claudeAuthSelectors = {
+  // Logged-in detection
+  loggedIn: ['[data-testid="user-menu"]', '.user-avatar', '[data-testid="account-menu"]'],
+
+  // Logged-out detection (login page)
+  loggedOut: [
+    '[data-testid="login-with-google"]',
+    '[data-testid="email"]',
+    '[data-testid="continue"]',
+  ],
+
+  // Profile/Settings access
+  settingsUrl: 'https://claude.ai/settings',
+  usageUrl: 'https://claude.ai/settings/usage',
+};
+```
+
+### History Selectors
+
+```typescript
+export const claudeHistorySelectors = {
+  sidebar: selector('[data-testid="conversation-list"]')
+    .withFallback('.conversation-sidebar')
+    .withFallback('nav.conversation-list')
+    .withDescription('Conversation history sidebar'),
+
+  chatItem: selector('[data-testid="conversation-item"]')
+    .withFallback('a[href^="/chat/"]')
+    .withDescription('Individual conversation item'),
+
+  newChat: selector('[data-testid="new-chat-button"]')
+    .withFallback('a[href="/new"]')
+    .withFallback('button:has-text("New chat")')
+    .withDescription('New chat button'),
+};
+```
+
+### Extended Thinking Selectors
+
+```typescript
+export const claudeThinkingSelectors = {
+  // Thinking toggle/dropdown
+  thinkingToggle: '[data-testid="thinking-toggle"]',
+  thinkingDropdown: '[data-testid="thinking-dropdown"]',
+  thinkingContent: '[data-testid="thinking-content"]',
+
+  // Thinking is often shown as expandable section
+  thinkingExpandButton: 'button:has-text("Thinking")',
+  thinkingContainer: '.thinking-container',
+};
+```
+
+### Artifact Selectors
+
+```typescript
+export const claudeArtifactSelectors = {
+  // Artifact panel
+  panel: '[data-testid="artifact-panel"]',
+  container: '[data-testid="artifact-container"]',
+  content: '[data-testid="artifact-content"]',
+
+  // Artifact controls
+  runButton: '[data-testid="artifact-run"]',
+  copyButton: '[data-testid="artifact-copy"]',
+  downloadButton: '[data-testid="artifact-download"]',
+};
+```
+
+### Feature Selectors
+
+```typescript
+export const claudeFeatureSelectors = {
+  // Model selection
+  modelSelector: '[data-testid="model-selector"]',
+  modelOptionOpus: '[data-testid="model-option-opus"]',
+  modelOptionSonnet: '[data-testid="model-option-sonnet"]',
+  modelOptionHaiku: '[data-testid="model-option-haiku"]',
+
+  // File upload
+  uploadButton: '[data-testid="upload-button"]',
+  fileInput: 'input[type="file"]',
+
+  // Projects
+  projectSelector: '[data-testid="project-selector"]',
+  projectList: '[data-testid="project-list"]',
+};
+```
+
+## URL Patterns
+
+| Pattern                                  | Description                     |
+| ---------------------------------------- | ------------------------------- |
+| `https://claude.ai/`                     | Redirect to `/new` or last chat |
+| `https://claude.ai/new`                  | New conversation                |
+| `https://claude.ai/chat/{uuid}`          | Existing conversation           |
+| `https://claude.ai/login`                | Login page                      |
+| `https://claude.ai/settings`             | Settings page                   |
+| `https://claude.ai/settings/usage`       | Usage statistics                |
+| `https://claude.ai/settings/privacy`     | Privacy/export settings         |
+| `https://claude.ai/project/{project-id}` | Project view                    |
+
+## Implementation
+
+### ClaudeAdapter Class
+
+```typescript
+import { Frame } from 'playwright';
+import { ChatServiceAdapter, LoginStatus, ChatFeature, ChatSession, MessageRole } from '../base-adapter';
+import { ChatStreamEvent, SubmitOptions, ChatResponse, ListChatsOptions, ChatSummary, ArtifactInfo } from '../types';
+import { claudeSelectors, claudeAuthSelectors, claudeHistorySelectors, claudeThinkingSelectors, claudeArtifactSelectors, claudeFeatureSelectors } from './selectors';
+import { ChatError } from '../errors';
+
+export class ClaudeAdapter extends ChatServiceAdapter {
+  readonly serviceId = 'claude';
+  readonly displayName = 'Claude';
+  readonly primaryUrl = 'https://claude.ai';
+
+  private static readonly SUPPORTED_FEATURES = new Set<ChatFeature>([
+    ChatFeature.WebSearch,
+    ChatFeature.FileUpload,
+    ChatFeature.Artifacts,
+    ChatFeature.ChatHistory,
+    ChatFeature.ChatExport,
+    ChatFeature.ChatSharing,
+    // Pro/Max features - detected dynamically
+    // ChatFeature.ExtendedThinking,
+    // ChatFeature.ModelSelection,
+    // ChatFeature.McpIntegration,
+  ]);
+
+  supports(feature: ChatFeature): boolean {
+    return ClaudeAdapter.SUPPORTED_FEATURES.has(feature);
+  }
+
+  supportedFeatures(): Set<ChatFeature> {
+    return new Set(ClaudeAdapter.SUPPORTED_FEATURES);
+  }
+
+  availableModels() {
+    return [
+      { id: 'opus', displayName: 'Claude Opus', modelFeatures: new Set([ChatFeature.ExtendedThinking]), requiresPaid: true },
+      { id: 'sonnet', displayName: 'Claude Sonnet', modelFeatures: new Set([ChatFeature.ExtendedThinking]), requiresPaid: false },
+      { id: 'haiku', displayName: 'Claude Haiku', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
+    ];
+  }
+
+  // === Selectors ===
+  inputSelector() { return claudeSelectors.input; }
+  submitSelector() { return claudeSelectors.submit; }
+  stopSelector() { return claudeSelectors.stop; }
+  responseContainerSelector() { return claudeSelectors.responseContainer; }
+  messageSelector(role: MessageRole) {
+    switch (role) {
+      case MessageRole.User: return claudeSelectors.userMessage;
+      case MessageRole.Assistant: return claudeSelectors.assistantMessage;
+      case MessageRole.System: return claudeSelectors.systemMessage;
+    }
+  }
+  streamingIndicatorSelector() { return claudeSelectors.streamingIndicator; }
+  sidebarSelector() { return claudeHistorySelectors.sidebar; }
+  chatItemSelector() { return claudeHistorySelectors.chatItem; }
+  newChatSelector() { return claudeHistorySelectors.newChat; }
+
+  // === Implementation - see milestones below ===
+}
+```
+
+## Implementation Milestones
+
+### M-Claude-0: Login Verification
+
+**Goal**: Verify that the browser profile is authenticated to Claude.ai.
+
+**Dependencies**: M0.L (Manual Login Setup)
+
+**Implementation**:
+
+1. Navigate to `https://claude.ai/settings`
+2. Wait for page load (max 10s)
+3. If redirected to `/login`, return `NotAuthenticated`
+4. Check for logged-in indicators (user menu)
+
+**Test**: `claude-adapter.spec.ts::test_claude_login_verification`
+
+```typescript
+import { test, expect } from '@playwright/test';
+import { ClaudeAdapter } from '../src/main/browser-automation/adapters/claude';
+import { playwrightManager } from '../src/main/browser-automation/playwright-manager';
+
+test('Claude login verification', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(
+    'https://claude.ai/settings',
+    false,
+  );
+
+  const status = await adapter.verifyLogin(webview);
+
+  if (status.status === 'authenticated') {
+    console.log(`Logged in: ${status.username}`);
+  } else if (status.status === 'not_authenticated') {
+    console.log('Not authenticated - manual login required');
+  } else {
+    throw new Error(`Unexpected status: ${JSON.stringify(status)}`);
+  }
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Detects authenticated state correctly
+- [ ] Detects unauthenticated state (redirect to login)
+- [ ] Timeout after 10s if page doesn't load
+
+---
+
+### M-Claude-1: Chat History Listing
+
+**Goal**: List available conversations from the sidebar.
+
+**Dependencies**: M-Claude-0
+
+**Implementation**:
+
+1. Navigate to `https://claude.ai/new`
+2. Wait for sidebar to load
+3. Query all conversation items
+4. Extract conversation ID, title from each item
+
+**Test**: `claude-adapter.spec.ts::test_claude_list_chats`
+
+```typescript
+test('Claude list chats', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const chats = await adapter.listChats(webview, {});
+
+  for (const chat of chats) {
+    expect(chat.id).toBeTruthy();
+    expect(chat.url).toMatch(/\/chat\//);
+    console.log(`Chat: ${chat.id} - ${chat.title}`);
+  }
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Returns list of conversations
+- [ ] Extracts conversation UUID from URL
+- [ ] Extracts conversation title
+
+---
+
+### M-Claude-2: Load Chat Messages
+
+**Goal**: Load and enumerate messages from a specific conversation.
+
+**Dependencies**: M-Claude-1
+
+**Implementation**:
+
+1. Navigate to `https://claude.ai/chat/{uuid}`
+2. Wait for messages to load
+3. Query all message containers
+4. Extract role, content, and any artifacts
+
+**Test**: `claude-adapter.spec.ts::test_claude_load_chat_messages`
+
+```typescript
+test('Claude load chat messages', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const chats = await adapter.listChats(webview, { limit: 1 });
+  const chat = chats[0];
+  expect(chat).toBeDefined();
+
+  const session = await adapter.loadChat(webview, chat.id);
+  const messages = session.messages();
+
+  expect(messages.length).toBeGreaterThanOrEqual(2);
+  expect(messages.some(m => m.role === MessageRole.User)).toBe(true);
+  expect(messages.some(m => m.role === MessageRole.Assistant)).toBe(true);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Navigates to conversation
+- [ ] Extracts all messages
+- [ ] Correctly identifies roles
+- [ ] Detects artifacts in messages
+
+---
+
+### M-Claude-3: New Chat Creation
+
+**Goal**: Create a new conversation.
+
+**Dependencies**: M-Claude-0
+
+**Implementation**:
+
+1. Click new chat button or navigate to `/new`
+2. Verify input is ready
+
+**Test**: `claude-adapter.spec.ts::test_claude_new_chat`
+
+```typescript
+test('Claude new chat', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const session = await adapter.newChat(webview);
+
+  expect(session.messages()).toHaveLength(0);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Creates new conversation
+- [ ] Input is ready for typing
+
+---
+
+### M-Claude-4: Prompt Submission (Non-Streaming)
+
+**Goal**: Submit a prompt and wait for complete response.
+
+**Dependencies**: M-Claude-3
+
+**Implementation**:
+
+1. Type prompt into input (contenteditable)
+2. Click send button
+3. Wait for response completion
+4. Extract response text
+
+**Test**: `claude-adapter.spec.ts::test_claude_submit_prompt`
+
+```typescript
+test('Claude submit prompt', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  await adapter.newChat(webview);
+
+  const response = await adapter.submitAndWait(
+    webview,
+    'What is 2 + 2? Reply with just the number.',
+    {},
+  );
+
+  expect(response.content).toBeTruthy();
+  expect(response.content).toContain('4');
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Types into contenteditable input
+- [ ] Submits successfully
+- [ ] Waits for completion
+- [ ] Extracts response
+
+---
+
+### M-Claude-5: Streaming Observation
+
+**Goal**: Observe streaming response events.
+
+**Dependencies**: M-Claude-4
+
+**Implementation**:
+
+1. Set up DOM observer
+2. Submit prompt
+3. Yield stream events
+4. Detect completion
+
+**Test**: `claude-adapter.spec.ts::test_claude_streaming`
+
+```typescript
+test('Claude streaming', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  await adapter.newChat(webview);
+
+  const events: ChatStreamEvent[] = [];
+  for await (const event of adapter.submitPrompt(webview, 'Count from 1 to 5.', {})) {
+    events.push(event);
+  }
+
+  expect(events.some(e => e.event === 'started')).toBe(true);
+  expect(events.some(e => e.event === 'completed')).toBe(true);
+  expect(events.filter(e => e.event === 'text_delta').length).toBeGreaterThan(1);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Yields started event
+- [ ] Yields text_delta events
+- [ ] Yields completed event
+
+---
+
+### M-Claude-6: Model Selection
+
+**Goal**: Change the active model.
+
+**Dependencies**: M-Claude-0
+
+**Test**: `claude-adapter.spec.ts::test_claude_model_selection`
+
+```typescript
+test('Claude model selection', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  // Check available models (depends on subscription)
+  const models = adapter.availableModels();
+
+  if (models.length > 1) {
+    const target = models[0];
+    await adapter.selectModel(webview, target.id);
+    const current = await adapter.currentModel(webview);
+    expect(current).toBe(target.id);
+  }
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Opens model selector
+- [ ] Lists available models
+- [ ] Selects specified model
+
+---
+
+### M-Claude-7: Extended Thinking (Pro/Max)
+
+**Goal**: Enable extended thinking and observe thinking events.
+
+**Dependencies**: M-Claude-5, Pro/Max subscription
+
+**Implementation**:
+
+1. Enable extended thinking toggle
+2. Set thinking budget (optional)
+3. Submit prompt
+4. Observe thinking_delta events
+
+**Test**: `claude-adapter.spec.ts::test_claude_extended_thinking`
+
+```typescript
+test.skip('Claude extended thinking (requires Pro/Max)', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  if (!adapter.supports(ChatFeature.ExtendedThinking)) {
+    return;
+  }
+
+  const claude = adapter as ClaudeService;
+
+  // Enable extended thinking
+  await adapter.setExtendedThinking(webview, true, 10000);
+
+  await adapter.newChat(webview);
+
+  const events: ChatStreamEvent[] = [];
+  for await (const event of adapter.submitPrompt(
+    webview,
+    'What is the square root of 144? Think through this step by step.',
+    {},
+  )) {
+    events.push(event);
+  }
+
+  // Should have thinking events
+  const hasThinking = events.some(e => e.event === 'thinking_delta');
+  expect(hasThinking).toBe(true);
+
+  // Get thinking content
+  const thinking = await claude.getThinkingContent(webview);
+  expect(thinking).toBeTruthy();
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Detects extended thinking availability
+- [ ] Enables/disables thinking
+- [ ] Sets thinking budget
+- [ ] Yields thinking_delta events
+- [ ] Extracts thinking content
+
+---
+
+### M-Claude-8: Artifact Detection
+
+**Goal**: Detect and list artifacts in responses.
+
+**Dependencies**: M-Claude-4
+
+**Implementation**:
+
+1. Submit prompt that generates artifact
+2. Detect artifact in response
+3. List artifact details
+
+**Test**: `claude-adapter.spec.ts::test_claude_artifact_detection`
+
+```typescript
+test('Claude artifact detection', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const claude = adapter as ClaudeService;
+
+  await adapter.newChat(webview);
+
+  // Submit prompt that should generate code artifact
+  const response = await adapter.submitAndWait(
+    webview,
+    'Write a Python function that calculates factorial. Put it in an artifact.',
+    {},
+  );
+
+  // Check for artifacts
+  const artifacts = await claude.listArtifacts(webview);
+
+  // May or may not generate artifact depending on model's decision
+  if (artifacts.length > 0) {
+    const artifact = artifacts[0];
+    expect(artifact.artifactType.type).toBe('code');
+    console.log(`Artifact: ${JSON.stringify(artifact)}`);
+  }
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Detects artifact creation
+- [ ] Extracts artifact type
+- [ ] Extracts artifact content
+
+---
+
+### M-Claude-9: Artifact Streaming
+
+**Goal**: Observe artifact creation events during streaming.
+
+**Dependencies**: M-Claude-5, M-Claude-8
+
+**Test**: `claude-adapter.spec.ts::test_claude_artifact_streaming`
+
+```typescript
+test('Claude artifact streaming', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  await adapter.newChat(webview);
+
+  const events: ChatStreamEvent[] = [];
+  for await (const event of adapter.submitPrompt(
+    webview,
+    "Create an HTML page with a button that says 'Click me'. Put it in an artifact.",
+    {},
+  )) {
+    events.push(event);
+  }
+
+  // Check for artifact events
+  const hasArtifactStart = events.some(e => e.event === 'artifact_start');
+  const hasArtifactDelta = events.some(e => e.event === 'artifact_delta');
+
+  // Artifacts may or may not be generated
+  if (hasArtifactStart) {
+    expect(hasArtifactDelta).toBe(true);
+  }
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Yields artifact_start event
+- [ ] Yields artifact_delta events
+- [ ] Yields artifact_end event
+
+---
+
+### M-Claude-10: Projects (Pro/Max)
+
+**Goal**: List and select projects.
+
+**Dependencies**: M-Claude-0, Pro/Max subscription
+
+**Test**: `claude-adapter.spec.ts::test_claude_projects`
+
+```typescript
+test.skip('Claude projects (requires Pro/Max)', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const claude = adapter as ClaudeService;
+
+  const projects = await claude.listProjects(webview);
+
+  if (projects.length > 0) {
+    const project = projects[0];
+    await claude.selectProject(webview, project.id);
+    console.log(`Selected project: ${JSON.stringify(project)}`);
+  }
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Lists available projects
+- [ ] Selects project
+- [ ] Verifies project context applied
+
+---
+
+### M-Claude-11: Chat Export
+
+**Goal**: Trigger conversation export.
+
+**Dependencies**: M-Claude-0
+
+**Test**: `claude-adapter.spec.ts::test_claude_export`
+
+```typescript
+test('Claude export', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  // Navigate to privacy settings
+  await webview.goto('https://claude.ai/settings/privacy');
+
+  // Find export button
+  const exportButton = await webview.$('button:has-text("Export")');
+  expect(exportButton).not.toBeNull();
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Navigates to export settings
+- [ ] Locates export functionality
+
+## Claude-Specific Service Interface
+
+```typescript
+export interface ClaudeService extends ChatServiceAdapter {
+  /** Set extended thinking budget (1024-128000 tokens) */
+  setThinkingBudget(frame: Frame, tokens: number): Promise<void>;
+
+  /** Get thinking content from last response */
+  getThinkingContent(frame: Frame): Promise<string | null>;
+
+  /** List artifacts in current chat */
+  listArtifacts(frame: Frame): Promise<ArtifactInfo[]>;
+
+  /** Open artifact panel for specific artifact */
+  openArtifact(frame: Frame, artifactId: string): Promise<void>;
+
+  /** Run artifact (for executable artifacts like React) */
+  runArtifact(frame: Frame, artifactId: string): Promise<void>;
+
+  /** List projects */
+  listProjects(frame: Frame): Promise<ProjectInfo[]>;
+
+  /** Select project */
+  selectProject(frame: Frame, projectId: string): Promise<void>;
+
+  /** Get MCP server status */
+  mcpStatus(frame: Frame): Promise<McpServerInfo[]>;
+}
+
+// Implementation in ClaudeAdapter
+export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
+  async setThinkingBudget(frame: Frame, tokens: number): Promise<void> {
+    // Validate budget (1024 - 128000)
+    if (tokens < 1024 || tokens > 128000) {
+      throw new ChatError('ServiceError', 'Thinking budget must be 1024-128000', { tokens });
+    }
+    // Find thinking dropdown and set budget
+    // Implementation...
+  }
+
+  async getThinkingContent(frame: Frame): Promise<string | null> {
+    // Find and expand thinking section
+    const thinking = await frame.$(claudeThinkingSelectors.thinkingContent);
+    if (!thinking) return null;
+
+    // Expand if collapsed
+    const expandButton = await frame.$(claudeThinkingSelectors.thinkingExpandButton);
+    if (expandButton) await expandButton.click();
+
+    return await thinking.textContent();
+  }
+
+  async listArtifacts(frame: Frame): Promise<ArtifactInfo[]> {
+    const containers = await frame.$$(claudeArtifactSelectors.container);
+    const artifacts: ArtifactInfo[] = [];
+
+    for (const container of containers) {
+      const id = await container.getAttribute('data-artifact-id');
+      const typeAttr = await container.getAttribute('data-artifact-type');
+      const title = await container.$eval('[data-testid="artifact-title"]', el => el.textContent).catch(() => undefined);
+
+      if (id && typeAttr) {
+        artifacts.push({
+          id,
+          artifactType: parseArtifactType(typeAttr),
+          title: title || undefined,
+        });
+      }
+    }
+
+    return artifacts;
+  }
+
+  async openArtifact(frame: Frame, artifactId: string): Promise<void> {
+    const artifact = await frame.$(`[data-artifact-id="${artifactId}"]`);
+    if (artifact) await artifact.click();
+  }
+
+  async runArtifact(frame: Frame, artifactId: string): Promise<void> {
+    await this.openArtifact(frame, artifactId);
+    const runButton = await frame.$(claudeArtifactSelectors.runButton);
+    if (runButton) await runButton.click();
+  }
+
+  async listProjects(frame: Frame): Promise<ProjectInfo[]> {
+    // Implementation...
+    return [];
+  }
+
+  async selectProject(frame: Frame, projectId: string): Promise<void> {
+    await frame.goto(`https://claude.ai/project/${projectId}`);
+    await frame.waitForLoadState('domcontentloaded');
+  }
+
+  async mcpStatus(frame: Frame): Promise<McpServerInfo[]> {
+    // Implementation...
+    return [];
+  }
+}
+
+function parseArtifactType(typeAttr: string): ArtifactType {
+  switch (typeAttr) {
+    case 'code': return { type: 'code', language: 'unknown' };
+    case 'document': return { type: 'document' };
+    case 'html': return { type: 'html' };
+    case 'svg': return { type: 'svg' };
+    case 'mermaid': return { type: 'mermaid' };
+    case 'react': return { type: 'react' };
+    case 'markdown': return { type: 'markdown' };
+    default: return { type: 'other', name: typeAttr };
+  }
+}
+```
+
+## Milestone Dependency Graph
+
+```
+M-Claude-0 (Login Verification)
+    |
+    +---> M-Claude-1 (Chat History Listing)
+    |        |
+    |        +---> M-Claude-2 (Load Chat Messages)
+    |
+    +---> M-Claude-3 (New Chat Creation)
+    |        |
+    |        +---> M-Claude-4 (Prompt Submission)
+    |                 |
+    |                 +---> M-Claude-5 (Streaming)
+    |                 |        |
+    |                 |        +---> M-Claude-7 (Extended Thinking)
+    |                 |        |
+    |                 |        +---> M-Claude-9 (Artifact Streaming)
+    |                 |
+    |                 +---> M-Claude-8 (Artifact Detection)
+    |
+    +---> M-Claude-6 (Model Selection)
+    |
+    +---> M-Claude-10 (Projects)
+    |
+    +---> M-Claude-11 (Chat Export)
+```
+
+## References
+
+- [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
+- [Claude-Code-Web.status.md](../../../../../../specs/Public/Cloud-Providers/Claude-Code-Web.status.md) - Status tracking
+- [Claude Documentation](https://docs.claude.com) - Official documentation
+- [Extended Thinking](https://docs.claude.com/en/docs/build-with-claude/extended-thinking) - Thinking mode docs
