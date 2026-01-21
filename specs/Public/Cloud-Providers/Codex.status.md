@@ -1,15 +1,14 @@
 ### Overview
 
-This document tracks the implementation of browser automation for OpenAI's ChatGPT platform, including:
+This document tracks the implementation of browser automation for **OpenAI Codex**, a cloud coding agent accessible at chatgpt.com/codex.
 
-1. **Regular ChatGPT Chat Interface** — For research queries in [Long-Horizon Task Execution](../Long-Horizon-Task-Execution.md)
-2. **OpenAI Codex** — Cloud coding agent accessible at chatgpt.com/codex
+**Note:** For ChatGPT's regular chat interface automation (used for research queries), see [ChatGPT.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md).
 
 **Parent Document**: [Cloud-Automation.status.md](../Cloud-Automation.status.md)
 
-**Current Status**: 🚧 Pending — Adapter stub exists, real provider flows not implemented.
+**Current Status**: 🚧 Pending — Not yet started.
 
-**Last Updated**: 2026-01-21
+**Last Updated**: 2026-01-22
 
 ---
 
@@ -18,9 +17,8 @@ This document tracks the implementation of browser automation for OpenAI's ChatG
 | Property       | Value                                                         |
 | -------------- | ------------------------------------------------------------- |
 | Provider       | OpenAI                                                        |
-| Service Name   | ChatGPT / Codex                                               |
-| Chat Domain    | `chatgpt.com`                                                 |
-| Codex Domain   | `chatgpt.com/codex`                                           |
+| Service Name   | Codex                                                         |
+| Domain         | `chatgpt.com/codex`                                           |
 | Settings       | `chatgpt.com/codex/settings/environments`                     |
 | Authentication | OpenAI account (email/password, Google, Microsoft, Apple SSO) |
 | Subscription   | Plus ($20/mo), Pro ($200/mo), Team, Enterprise                |
@@ -34,114 +32,7 @@ This document tracks the implementation of browser automation for OpenAI's ChatG
 
 ---
 
-### Part 1: Regular ChatGPT Chat Interface
-
-Used by the research agent in Long-Horizon Task Execution to query ChatGPT for solutions when the implementation agent encounters technical difficulties.
-
-#### UI Workflow (Chat)
-
-```
-1. Navigate to chatgpt.com
-2. If not logged in:
-   - Login form appears
-   - Enter credentials or SSO
-   - Complete MFA if required
-3. Once logged in:
-   - Chat interface loads with sidebar
-   - Input textarea at bottom
-   - Optional: Click "New chat" button for fresh conversation
-4. Submit prompt:
-   - Type in textarea [data-testid="prompt-textarea"]
-   - Click send button [data-testid="send-button"] or press Enter
-5. Wait for response:
-   - Stop button appears while generating [data-testid="stop-button"]
-   - Response streams in markdown container
-   - Stop button disappears when complete
-6. Extract response:
-   - Find last assistant message [data-message-author-role="assistant"]
-   - Extract markdown content from .markdown class
-```
-
-#### Milestones (Chat Interface)
-
-##### C.0 Chat Prompt Submission (🚧 PENDING)
-
-**Goal:** Automate prompt submission to the ChatGPT chat interface.
-
-**Deliverables:**
-
-- [ ] Navigate to chatgpt.com
-- [ ] Detect login state (logged in vs. login required)
-- [ ] If logged in: locate chat input textarea
-- [ ] Fill textarea with prompt text
-- [ ] Click send button to submit
-- [ ] Handle "New chat" flow for fresh conversations
-
-**Selectors:**
-
-| Element     | Primary Selector                  | Fallback                    | Notes                       |
-| ----------- | --------------------------------- | --------------------------- | --------------------------- |
-| Chat input  | `[data-testid="prompt-textarea"]` | `#prompt-textarea`          | Main chat textarea          |
-| Send button | `[data-testid="send-button"]`     | `button[aria-label="Send"]` | May be disabled until input |
-| New chat    | `[data-testid="new-chat-button"]` | —                           | Starts fresh conversation   |
-
-**Success Criteria:**
-
-- [ ] Mock page accepts prompt via textarea
-- [ ] Send button click initiates submission
-- [ ] New chat button resets conversation state
-
----
-
-##### C.1 Chat Response Extraction (🚧 PENDING)
-
-**Goal:** Detect response completion and extract the response text.
-
-**Deliverables:**
-
-- [ ] Detect streaming state (stop button visible)
-- [ ] Wait for streaming to complete (stop button disappears)
-- [ ] Locate the last assistant message
-- [ ] Extract markdown content preserving formatting
-- [ ] Handle timeout for long responses
-
-**Selectors:**
-
-| Element           | Primary Selector                         | Fallback      | Notes                            |
-| ----------------- | ---------------------------------------- | ------------- | -------------------------------- |
-| Stop button       | `[data-testid="stop-button"]`            | —             | Visible while generating         |
-| Assistant message | `[data-message-author-role="assistant"]` | `.agent-turn` | Container for assistant response |
-| Markdown content  | `.markdown`                              | `.prose`      | Rendered response text           |
-| Message list      | `[data-testid="conversation-turn"]`      | —             | All conversation turns           |
-
-**Streaming Detection Logic:**
-
-```
-1. After submit, wait for stop button to appear (max 5s)
-2. While stop button visible:
-   - Response is streaming
-   - Optionally capture incremental text
-3. When stop button disappears:
-   - Response complete
-   - Extract final text
-4. If stop button never appears within timeout:
-   - Check if response already complete
-   - Or handle as error
-```
-
-**Success Criteria:**
-
-- [ ] Streaming state correctly detected
-- [ ] Response extraction works with markdown formatting
-- [ ] Timeout triggers after configurable duration (default: 120s)
-
----
-
-### Part 2: OpenAI Codex (Coding Agent)
-
-Cloud coding agent for automated software development tasks.
-
-#### UI Workflow (Codex)
+### UI Workflow
 
 Based on [official documentation](https://developers.openai.com/codex/quickstart/):
 
@@ -180,9 +71,11 @@ TASK SUBMISSION:
    - Or apply changes locally
 ```
 
-#### Milestones (Codex)
+---
 
-##### C.2 GitHub Connection Setup (🚧 PENDING)
+### Milestones
+
+#### C.0 GitHub Connection Setup (🚧 PENDING)
 
 **Goal:** Automate the initial GitHub connection flow.
 
@@ -206,7 +99,7 @@ TASK SUBMISSION:
 
 ---
 
-##### C.3 Environment/Workspace Selection (🚧 PENDING)
+#### C.1 Environment/Workspace Selection (🚧 PENDING)
 
 **Goal:** Automate workspace and environment selection.
 
@@ -234,7 +127,7 @@ TASK SUBMISSION:
 
 ---
 
-##### C.4 Task Submission (🚧 PENDING)
+#### C.2 Task Submission (🚧 PENDING)
 
 **Goal:** Automate coding task submission.
 
@@ -261,7 +154,7 @@ TASK SUBMISSION:
 
 ---
 
-##### C.5 Progress Monitoring (🚧 PENDING)
+#### C.3 Progress Monitoring (🚧 PENDING)
 
 **Goal:** Monitor task execution and capture progress.
 
@@ -290,7 +183,7 @@ TASK SUBMISSION:
 
 ---
 
-##### C.6 Result Review and PR Creation (🚧 PENDING)
+#### C.4 Result Review and PR Creation (🚧 PENDING)
 
 **Goal:** Extract results and create pull requests.
 
@@ -320,7 +213,7 @@ TASK SUBMISSION:
 
 ---
 
-##### C.7 Authentication Handling (🚧 PENDING)
+#### C.5 Authentication Handling (🚧 PENDING)
 
 **Goal:** Handle login state and authentication flows.
 
@@ -345,29 +238,6 @@ TASK SUBMISSION:
 
 ### Mock Test Implementation
 
-#### Mock Chat Page (`/chat/chatgpt`)
-
-```html
-<!-- tests/tools/mock-cloud-agent-service/pages/chat-chatgpt.html -->
-<div id="chat-container">
-  <div id="messages">
-    <!-- Messages appear here -->
-  </div>
-  <div id="input-area">
-    <textarea data-testid="prompt-textarea" placeholder="Message ChatGPT..."></textarea>
-    <button data-testid="send-button" aria-label="Send">Send</button>
-  </div>
-  <button data-testid="stop-button" style="display: none;">Stop</button>
-</div>
-```
-
-**Mock Behavior:**
-
-1. On send click: show stop button, start streaming
-2. Stream response chunks with delays
-3. Hide stop button when complete
-4. Add response to messages with `data-message-author-role="assistant"`
-
 #### Mock Codex Page (`/codex`)
 
 Existing mock at `tests/tools/mock-cloud-agent-service/` should be extended with:
@@ -384,20 +254,16 @@ Existing mock at `tests/tools/mock-cloud-agent-service/` should be extended with
 ```toml
 # ah.toml
 
-[cloud_automation.chatgpt]
-# Browser profile for ChatGPT automation
+[cloud_automation.codex]
+# Browser profile for Codex automation
 browser_profile = "chatgpt-work"
 
 # ChatGPT account username for profile discovery
 username = "user@example.com"
 
-# Timeout for chat responses (seconds)
-chat_timeout = 120
-
 # Timeout for Codex tasks (seconds)
-codex_timeout = 1800  # 30 minutes
+task_timeout = 1800  # 30 minutes
 
-[cloud_automation.chatgpt.codex]
 # Default workspace/environment
 workspace = "my-repo"
 
@@ -413,12 +279,6 @@ auto_create_pr = true
 ### CLI Commands
 
 ```bash
-# Submit prompt to ChatGPT chat interface
-ah chat submit --service chatgpt \
-  --browser-profile chatgpt-work \
-  --timeout 120 \
-  "Explain how to implement rate limiting in Rust"
-
 # Submit coding task to Codex
 ah task --agent cloud-codex \
   --workspace my-repo \
@@ -442,9 +302,9 @@ Users need to create a browser profile with ChatGPT login expectations:
 {
   "schemaVersion": 1,
   "profileName": "chatgpt-work",
-  "description": "Work ChatGPT account for automation",
-  "createdAt": "2026-01-21T12:00:00Z",
-  "updatedAt": "2026-01-21T12:00:00Z",
+  "description": "Work ChatGPT account for Codex automation",
+  "createdAt": "2026-01-22T12:00:00Z",
+  "updatedAt": "2026-01-22T12:00:00Z",
   "createdBy": ["ah", "v0.1.0"],
   "loginExpectations": [
     {
@@ -461,68 +321,6 @@ Users need to create a browser profile with ChatGPT login expectations:
 2. Run automation with `--show` flag to complete initial login
 3. Complete OAuth/MFA in the visible browser window
 4. Authentication state persists in profile
-
----
-
-### Login Verification (M0.V)
-
-This section defines how to verify that the ChatGPT profile has a valid authenticated session.
-
-#### Verification Selectors
-
-| Purpose                      | Selector                                           | Expected State |
-| ---------------------------- | -------------------------------------------------- | -------------- |
-| User avatar (logged in)      | `img[alt*="User"], [data-testid="profile-button"]` | Visible        |
-| Login prompt (not logged in) | `[data-testid="login-button"], a[href*="auth"]`    | Not visible    |
-| Settings access              | `[data-testid="profile-button"]` → Settings link   | Accessible     |
-| Chat history sidebar         | `.conversation-list, [data-testid="chat-history"]` | Contains items |
-
-#### Non-Destructive Verification Actions
-
-**Primary Check:** Navigate to chatgpt.com and verify user avatar is visible.
-
-```typescript
-// Verification for ChatGPT login
-const chatgptCheck: LoginCheck = {
-  service: 'ChatGPT',
-  profilePath: '~/.local/share/agent-browser-profiles/chatgpt-main/browsers/chromium',
-  url: 'https://chatgpt.com',
-  verifySteps: [
-    { action: 'wait', selector: 'body', timeout: 5000 },
-    {
-      action: 'check',
-      selector: '[data-testid="profile-button"], img[alt*="User"]',
-      expected: 'visible',
-    },
-    { action: 'check', selector: '[data-testid="login-button"]', expected: 'not_visible' },
-  ],
-};
-```
-
-**Secondary Check:** Access settings to verify full account access.
-
-1. Click profile button (top-right avatar)
-2. Click "Settings" in dropdown menu
-3. Verify settings panel loads
-4. Confirm account email visible
-
-#### Chat History Export (Verification Method)
-
-Triggering a chat history export (without downloading) confirms full account access:
-
-1. Navigate to chatgpt.com
-2. Click profile menu (avatar)
-3. Select "Settings"
-4. Navigate to "Data Controls"
-5. Look for "Export data" button (don't click unless actually exporting)
-
-**Export verification selector:**
-
-```
-[data-testid="settings-panel"] button:has-text("Export")
-```
-
-**Note:** Actual export sends a zip file to the user's email. For verification, we only confirm the button is accessible.
 
 ---
 
@@ -543,22 +341,20 @@ Triggering a chat history export (without downloading) confirms full account acc
 
 | Milestone | Status     | Description                     |
 | --------- | ---------- | ------------------------------- |
-| C.0       | 🚧 Pending | Chat prompt submission          |
-| C.1       | 🚧 Pending | Chat response extraction        |
-| C.2       | 🚧 Pending | GitHub connection setup         |
-| C.3       | 🚧 Pending | Environment/workspace selection |
-| C.4       | 🚧 Pending | Task submission                 |
-| C.5       | 🚧 Pending | Progress monitoring             |
-| C.6       | 🚧 Pending | Result review and PR creation   |
-| C.7       | 🚧 Pending | Authentication handling         |
+| C.0       | 🚧 Pending | GitHub connection setup         |
+| C.1       | 🚧 Pending | Environment/workspace selection |
+| C.2       | 🚧 Pending | Task submission                 |
+| C.3       | 🚧 Pending | Progress monitoring             |
+| C.4       | 🚧 Pending | Result review and PR creation   |
+| C.5       | 🚧 Pending | Authentication handling         |
 
 ---
 
 ### References
 
 - [Cloud-Automation.status.md](../Cloud-Automation.status.md) — Parent status file
+- [ChatGPT.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) — ChatGPT chat interface (for research queries)
 - [Agent-Browser-Profiles.md](../Agent-Browsers/Agent-Browser-Profiles.md) — Profile specification
-- [Long-Horizon-Task-Execution.md](../Long-Horizon-Task-Execution.md) — Research integration
 - [Codex Quickstart](https://developers.openai.com/codex/quickstart/) — Official getting started guide
 - [Codex Web Documentation](https://developers.openai.com/codex/cloud/) — Cloud interface docs
 - [DataCamp Codex Tutorial](https://www.datacamp.com/tutorial/openai-codex) — Step-by-step guide
