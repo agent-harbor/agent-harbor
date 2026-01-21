@@ -1322,9 +1322,12 @@ impl ViewModel {
 
                     // Create and add a task card for this agent instance
                     let mut task_card =
-                        create_task_card_from_execution(task_execution, &self.settings);
+                        create_task_card_from_execution(task_execution.clone(), &self.settings);
                     // Store the user's prompt/description in the task card
                     task_card.description = Some(description.clone());
+                    // Update the title now that we have the description
+                    task_card.title =
+                        format_title_from_execution(&task_execution, Some(&description));
                     let task_card_arc = Arc::new(Mutex::new(task_card));
                     self.task_cards.push(task_card_arc.clone());
 
@@ -6268,10 +6271,12 @@ fn create_task_card_from_execution(
     task: TaskExecution,
     _settings: &Settings,
 ) -> TaskExecutionViewModel {
-    let title = format_title_from_execution(&task);
+    // Title will be set to a placeholder initially; the real title is set
+    // after the description becomes available (see task launch flow)
+    let title = format_title_from_execution(&task, None);
 
     let metadata = TaskMetadataViewModel {
-        repository: task.repository.clone(),
+        repository: shorten_repository_path(&task.repository),
         branch: task.branch.clone(),
         models: task.agents.clone(),
         state: task.state,
@@ -6428,10 +6433,12 @@ fn create_task_card_view_models(
         .map(|task_item| {
             match task_item {
                 TaskItem::Task(task_execution, _) => {
-                    let title = format_title_from_execution(&task_execution);
+                    // Use None for description since we don't have it in this path
+                    // (tasks loaded from persistent state)
+                    let title = format_title_from_execution(&task_execution, None);
 
                     let metadata = TaskMetadataViewModel {
-                        repository: task_execution.repository.clone(),
+                        repository: shorten_repository_path(&task_execution.repository),
                         branch: task_execution.branch.clone(),
                         models: task_execution.agents.clone(),
                         state: task_execution.state,
@@ -6506,10 +6513,58 @@ fn create_task_card_view_models(
         .collect()
 }
 
-fn format_title_from_execution(task: &TaskExecution) -> String {
-    // For executed tasks, we might want to generate a title from the repository/branch
-    // or use some other logic. For now, use a generic title.
-    format!("Task {}", task.id)
+/// Format a user-friendly title for a task execution.
+///
+/// Priority:
+/// 1. Use the description if available (first line, truncated to ~50 chars)
+/// 2. Fall back to shortened repository name + branch
+///
+/// # Arguments
+/// * `task` - The task execution to format a title for
+/// * `description` - Optional task description (user's prompt)
+fn format_title_from_execution(task: &TaskExecution, description: Option<&str>) -> String {
+    // Try to use the task description as the title
+    if let Some(desc) = description {
+        let clean = desc.trim();
+        if !clean.is_empty() {
+            // Take first line only
+            let first_line = clean.lines().next().unwrap_or(clean);
+            // Truncate to reasonable length for title box
+            if first_line.chars().count() > 50 {
+                // Use char-based truncation to handle Unicode properly
+                let truncated: String = first_line.chars().take(47).collect();
+                return format!("{}...", truncated);
+            } else {
+                return first_line.to_string();
+            }
+        }
+    }
+
+    // Fallback: use shortened repo name + branch
+    let repo_name = shorten_repository_path(&task.repository);
+    format!("{}/{}", repo_name, task.branch)
+}
+
+/// Extract a short display name from a repository path.
+///
+/// Handles:
+/// - GitHub URLs: "https://github.com/user/repo" -> "repo"
+/// - File paths: "/home/user/projects/repo" -> "repo"
+/// - Trailing slashes and `.git` suffix
+fn shorten_repository_path(full_path: &str) -> String {
+    let trimmed = full_path.trim_end_matches('/');
+
+    // Try to get the last path component
+    if let Some(last_component) = trimmed.rsplit('/').next() {
+        // Handle ".git" suffix
+        let name = last_component.trim_end_matches(".git");
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+
+    // Fallback to the original (shouldn't happen normally)
+    full_path.to_string()
 }
 
 #[allow(unused)]
