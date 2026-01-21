@@ -91,6 +91,9 @@ use uuid;
 
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+// Column width for labels in the Task Info modal so that values line up
+// in a visually distinct value column.
+const TASK_INFO_LABEL_WIDTH: usize = 18;
 
 // Minor mode for modal dialogs (navigation, text editing, and model selection)
 static MODAL_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
@@ -698,25 +701,24 @@ impl ViewModel {
                     return false;
                 }
 
-                let max_index = modal.filtered_options.len().saturating_sub(1);
+                let len = modal.filtered_options.len();
 
                 match direction {
                     NavigationDirection::Next => {
-                        if modal.selected_index < max_index {
-                            modal.selected_index += 1;
-                            self.needs_redraw = true;
-                            return true;
-                        }
+                        modal.selected_index = (modal.selected_index + 1) % len;
+                        self.needs_redraw = true;
+                        true
                     }
                     NavigationDirection::Previous => {
-                        if modal.selected_index > 0 {
+                        if modal.selected_index == 0 {
+                            modal.selected_index = len - 1;
+                        } else {
                             modal.selected_index -= 1;
-                            self.needs_redraw = true;
-                            return true;
                         }
+                        self.needs_redraw = true;
+                        true
                     }
                 }
-                false
             }
             ModalType::AgentSelection { .. } => {
                 if modal.filtered_options.is_empty() {
@@ -1185,7 +1187,18 @@ impl ViewModel {
                     return false;
                 }
                 ModalType::TaskInfo => {
-                    // Task info modals are read-only; ignore character input
+                    // Task info modals are read-only, but support a
+                    // single-key shortcut to copy the Working Dir to the
+                    // system clipboard on macOS.
+                    if matches!(ch, 'c' | 'C') && !modal.input_value.is_empty() {
+                        copy_to_system_clipboard(&modal.input_value);
+                        self.set_status_message(
+                            "Working directory copied to clipboard".to_string(),
+                        );
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
                     return false;
                 }
                 ModalType::LaunchOptions { view_model } => {
@@ -6908,30 +6921,59 @@ impl ViewModel {
             Err(_) => return false,
         };
 
+        // Prepare user-facing values with sensible fallbacks so that the
+        // modal always shows the full info list, even when some fields are
+        // missing for older tasks.
+        let working_dir_value = card.info.working_dir.as_deref().unwrap_or("<not available>");
+        let workspace_value = card.info.project_workspace.as_deref().unwrap_or("<not available>");
+        let target_branch_value = card.info.target_branch.as_deref().unwrap_or("<not available>");
+        let source_branch_value = card.info.source_branch.as_deref().unwrap_or("<not available>");
+        let working_copy_mode_value =
+            card.info.working_copy_mode.as_deref().unwrap_or("<not available>");
+        let fs_snapshot_mode_value =
+            card.info.fs_snapshot_mode.as_deref().unwrap_or("<not available>");
+
         let mut lines: Vec<String> = Vec::new();
 
-        if let Some(dir) = &card.info.working_dir {
-            lines.push(format!("Working dir: {}", dir));
-        }
-        if let Some(ws) = &card.info.project_workspace {
-            lines.push(format!("Project / Workspace: {}", ws));
-        }
-        if let Some(src) = &card.info.source_branch {
-            lines.push(format!("Source branch: {}", src));
-        }
-        if let Some(tgt) = &card.info.target_branch {
-            lines.push(format!("Target branch: {}", tgt));
-        }
-        if let Some(mode) = &card.info.working_copy_mode {
-            lines.push(format!("WorkingCopyMode: {}", mode));
-        }
-        if let Some(fs) = &card.info.fs_snapshot_mode {
-            lines.push(format!("FS Snapshot mode: {}", fs));
-        }
-
-        if lines.is_empty() {
-            lines.push("No additional task information available.".to_string());
-        }
+        // Render a compact two-column layout where field labels are
+        // padded to TASK_INFO_LABEL_WIDTH so values line up, making the
+        // distinction between field and value immediately clear.
+        lines.push(format!(
+            "{:<width$}: {}",
+            "Working Dir",
+            working_dir_value,
+            width = TASK_INFO_LABEL_WIDTH
+        ));
+        lines.push(format!(
+            "{:<width$}: {}",
+            "Project / Workspace",
+            workspace_value,
+            width = TASK_INFO_LABEL_WIDTH
+        ));
+        lines.push(format!(
+            "{:<width$}: {}",
+            "Target branch",
+            target_branch_value,
+            width = TASK_INFO_LABEL_WIDTH
+        ));
+        lines.push(format!(
+            "{:<width$}: {}",
+            "Source branch",
+            source_branch_value,
+            width = TASK_INFO_LABEL_WIDTH
+        ));
+        lines.push(format!(
+            "{:<width$}: {}",
+            "WorkingCopyMode",
+            working_copy_mode_value,
+            width = TASK_INFO_LABEL_WIDTH
+        ));
+        lines.push(format!(
+            "{:<width$}: {}",
+            "FS Snapshot mode",
+            fs_snapshot_mode_value,
+            width = TASK_INFO_LABEL_WIDTH
+        ));
 
         let filtered_options: Vec<FilteredOption> = lines
             .into_iter()
@@ -6945,7 +6987,11 @@ impl ViewModel {
         self.modal_state = ModalState::TaskInfo;
         self.active_modal = Some(ModalViewModel {
             title: format!("Task Info - {}", card.title),
-            input_value: String::new(),
+            // Stash the raw working directory path (if any) so the
+            // TaskInfo modal can offer a one-key copy-to-clipboard
+            // action without having to re-derive it from formatted
+            // display strings.
+            input_value: card.info.working_dir.clone().unwrap_or_default(),
             filtered_options,
             selected_index: 0,
             modal_type: ModalType::TaskInfo,
@@ -8263,6 +8309,35 @@ fn build_modal_options(
     (filtered_options, selected_index)
 }
 
+/// Copy a string to the system clipboard on platforms where this is
+/// supported without introducing additional dependencies.
+///
+/// On macOS we shell out to `pbcopy`. On other platforms this is a
+/// no-op to avoid imposing clipboard tooling requirements.
+fn copy_to_system_clipboard(text: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        if text.is_empty() {
+            return;
+        }
+
+        if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+            if let Some(stdin) = child.stdin.as_mut() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+    }
+}
+
 fn create_footer_view_model(
     focused_draft: Option<&DraftTask>,
     focus_element: DashboardFocusState,
@@ -8336,6 +8411,36 @@ fn create_footer_view_model(
                 KeyboardOperation::DismissOverlay,
                 vec![KeyMatcher::new(
                     KeyCode::Esc,
+                    KeyModifiers::empty(),
+                    KeyModifiers::empty(),
+                    None,
+                )],
+            ));
+        }
+        (_, ModalState::TaskInfo) => {
+            // Task Info modal: "↑↓ Scroll • Esc Close • c Copy Dir"
+            shortcuts.push(KeyboardShortcut::new(
+                KeyboardOperation::MoveToNextLine,
+                vec![KeyMatcher::new(
+                    KeyCode::Down,
+                    KeyModifiers::empty(),
+                    KeyModifiers::empty(),
+                    None,
+                )],
+            ));
+            shortcuts.push(KeyboardShortcut::new(
+                KeyboardOperation::DismissOverlay,
+                vec![KeyMatcher::new(
+                    KeyCode::Esc,
+                    KeyModifiers::empty(),
+                    KeyModifiers::empty(),
+                    None,
+                )],
+            ));
+            shortcuts.push(KeyboardShortcut::new(
+                KeyboardOperation::Copy,
+                vec![KeyMatcher::new(
+                    KeyCode::Char('c'),
                     KeyModifiers::empty(),
                     KeyModifiers::empty(),
                     None,
