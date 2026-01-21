@@ -283,6 +283,8 @@ mod keyboard {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                current_thought_index: 0,
+                last_thought_update: std::time::Instant::now(),
             },
         )));
 
@@ -357,6 +359,8 @@ mod keyboard {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                current_thought_index: 0,
+                last_thought_update: std::time::Instant::now(),
             },
         )));
 
@@ -915,6 +919,8 @@ mod keyboard {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                current_thought_index: 0,
+                last_thought_update: std::time::Instant::now(),
             },
         )));
 
@@ -1117,6 +1123,8 @@ mod keyboard {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                current_thought_index: 0,
+                last_thought_update: std::time::Instant::now(),
             },
         )));
 
@@ -2007,6 +2015,8 @@ mod mouse {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                current_thought_index: 0,
+                last_thought_update: std::time::Instant::now(),
             },
         )));
 
@@ -2464,6 +2474,8 @@ mod mouse {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                current_thought_index: 0,
+                last_thought_update: std::time::Instant::now(),
             },
         )));
 
@@ -3662,6 +3674,8 @@ mod mouse {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                current_thought_index: 0,
+                last_thought_update: std::time::Instant::now(),
             },
         )));
 
