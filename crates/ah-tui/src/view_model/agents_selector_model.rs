@@ -64,7 +64,8 @@ use crate::view_model::task_entry::{
 use crate::view_model::{
     AgentActivityRow, ButtonStyle, ButtonViewModel, DraftSaveState, FilterControl, ModalState,
     SearchMode, TaskCardType, TaskEntryControlsViewModel, TaskEntryViewModel,
-    TaskExecutionFocusState, TaskExecutionViewModel, TaskMetadataViewModel,
+    TaskExecutionFocusState, TaskExecutionInfoViewModel, TaskExecutionViewModel,
+    TaskMetadataViewModel,
 };
 use ah_core::branches_enumerator::BranchesEnumerator;
 use ah_core::repositories_enumerator::RepositoriesEnumerator;
@@ -692,6 +693,31 @@ impl ViewModel {
                 self.needs_redraw = true;
                 true
             }
+            ModalType::TaskInfo => {
+                if modal.filtered_options.is_empty() {
+                    return false;
+                }
+
+                let max_index = modal.filtered_options.len().saturating_sub(1);
+
+                match direction {
+                    NavigationDirection::Next => {
+                        if modal.selected_index < max_index {
+                            modal.selected_index += 1;
+                            self.needs_redraw = true;
+                            return true;
+                        }
+                    }
+                    NavigationDirection::Previous => {
+                        if modal.selected_index > 0 {
+                            modal.selected_index -= 1;
+                            self.needs_redraw = true;
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
             ModalType::AgentSelection { .. } => {
                 if modal.filtered_options.is_empty() {
                     return false;
@@ -1029,6 +1055,9 @@ impl ViewModel {
             ModalType::EnumSelection { .. } => {
                 // Enum selection doesn't use filtered_options
             }
+            ModalType::TaskInfo => {
+                // Task info modals are read-only; they don't use filtered options
+            }
         }
     }
     /// Navigate to the next focusable control
@@ -1153,6 +1182,10 @@ impl ViewModel {
                 }
                 ModalType::EnumSelection { .. } => {
                     // Enum selection doesn't handle character input
+                    return false;
+                }
+                ModalType::TaskInfo => {
+                    // Task info modals are read-only; ignore character input
                     return false;
                 }
                 ModalType::LaunchOptions { view_model } => {
@@ -1327,6 +1360,10 @@ impl ViewModel {
                     // Settings modals don't handle backspace
                     return false;
                 }
+                ModalType::TaskInfo => {
+                    // Task info modals are read-only; backspace has no effect
+                    return false;
+                }
             }
         }
 
@@ -1427,6 +1464,10 @@ impl ViewModel {
                 }
                 ModalType::Settings { .. } => {
                     // Settings modals don't handle delete
+                    return false;
+                }
+                ModalType::TaskInfo => {
+                    // Task info modal is read-only; delete has no effect
                     return false;
                 }
             }
@@ -2154,6 +2195,10 @@ pub enum MouseAction {
     ActivateModelModal,
     LaunchTask,
     StopTask(usize),
+    /// Open the read-only task info modal for a specific existing task card
+    /// (index is the 0-based index into the task_cards vector, not including
+    /// the draft card).
+    OpenTaskInfo(usize),
     OpenSettings,
     EditFilter(FilterControl),
     Footer(FooterAction),
@@ -2410,6 +2455,8 @@ pub enum ModalType {
         selected_index: usize,
         original_option_index: usize, // Index in the launch options config
     },
+    /// Read-only task info modal backed by precomputed lines.
+    TaskInfo,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3844,6 +3891,18 @@ impl ViewModel {
         if key.code == KeyCode::Right && key.modifiers.is_empty() {
             if let Some(idx) = self.focused_textarea_index() {
                 if self.handle_autocomplete_accept(idx, AutocompleteAcceptance::FullCompletion) {
+                    return true;
+                }
+            }
+        }
+
+        // Allow quick access to task info when a task card is focused
+        if self.modal_state == ModalState::None
+            && key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Char('i'))
+        {
+            if let DashboardFocusState::ExistingTask(task_index) = self.focus_element {
+                if self.open_task_info_for_index(task_index) {
                     return true;
                 }
             }
@@ -6449,6 +6508,17 @@ impl ViewModel {
                 self.open_modal(ModalState::Settings);
                 self.needs_redraw = true;
             }
+            MouseAction::OpenTaskInfo(task_index) => {
+                // Ensure focus reflects the clicked task, then open the
+                // read-only Task Info modal for that card. The open helper
+                // guards against out-of-bounds indices.
+                let new_focus = DashboardFocusState::ExistingTask(task_index);
+                self.close_autocomplete_if_leaving_textarea(new_focus);
+                self.focus_element = new_focus;
+                if self.open_task_info_for_index(task_index) {
+                    self.needs_redraw = true;
+                }
+            }
             MouseAction::FocusDraftTextarea(_idx) => {
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                 self.change_focus(DashboardFocusState::DraftTask(0));
@@ -6824,6 +6894,66 @@ impl ViewModel {
             self.show_autocomplete_border,
         );
         self.exit_confirmation_armed = false;
+    }
+
+    /// Open a read-only task info modal for the given existing task index.
+    pub fn open_task_info_for_index(&mut self, task_index: usize) -> bool {
+        // Guard against out-of-bounds indices
+        let Some(card_arc) = self.task_cards.get(task_index) else {
+            return false;
+        };
+
+        let card = match card_arc.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+
+        let mut lines: Vec<String> = Vec::new();
+
+        if let Some(dir) = &card.info.working_dir {
+            lines.push(format!("Working dir: {}", dir));
+        }
+        if let Some(ws) = &card.info.project_workspace {
+            lines.push(format!("Project / Workspace: {}", ws));
+        }
+        if let Some(src) = &card.info.source_branch {
+            lines.push(format!("Source branch: {}", src));
+        }
+        if let Some(tgt) = &card.info.target_branch {
+            lines.push(format!("Target branch: {}", tgt));
+        }
+        if let Some(mode) = &card.info.working_copy_mode {
+            lines.push(format!("WorkingCopyMode: {}", mode));
+        }
+        if let Some(fs) = &card.info.fs_snapshot_mode {
+            lines.push(format!("FS Snapshot mode: {}", fs));
+        }
+
+        if lines.is_empty() {
+            lines.push("No additional task information available.".to_string());
+        }
+
+        let filtered_options: Vec<FilteredOption> = lines
+            .into_iter()
+            .map(|text| FilteredOption::Option {
+                text,
+                selected: false,
+                original_index: None,
+            })
+            .collect();
+
+        self.modal_state = ModalState::TaskInfo;
+        self.active_modal = Some(ModalViewModel {
+            title: format!("Task Info - {}", card.title),
+            input_value: String::new(),
+            filtered_options,
+            selected_index: 0,
+            modal_type: ModalType::TaskInfo,
+        });
+        self.exit_confirmation_armed = false;
+        self.needs_full_clear = true;
+        self.needs_redraw = true;
+        true
     }
 
     /// Open the advanced launch options modal for a draft task
@@ -7635,7 +7765,7 @@ pub fn create_draft_card_from_task(
 /// Create a task card from a TaskExecution
 fn create_task_card_from_execution(
     task: TaskExecution,
-    _settings: &Settings,
+    settings: &Settings,
 ) -> TaskExecutionViewModel {
     let title = format_title_from_execution(&task);
 
@@ -7656,6 +7786,31 @@ fn create_task_card_from_execution(
             .collect::<Vec<_>>()
             .join(" "),
     };
+
+    // Populate best-effort execution info for the task info modal.
+    //
+    // At the moment we don't receive per-task overrides for working copy
+    // and snapshot providers back from the core, so we derive values from
+    // the task itself and current settings:
+    // - working_dir: repository path
+    // - project_workspace: repository path (logical project id)
+    // - source_branch: task.branch
+    // - target_branch / working_copy_mode / fs_snapshot_mode: filled from
+    //   Settings when available by higher-level helpers.
+    let mut info = TaskExecutionInfoViewModel {
+        working_dir: Some(task.repository.clone()),
+        project_workspace: Some(task.repository.clone()),
+        source_branch: Some(task.branch.clone()),
+        ..Default::default()
+    };
+
+    // Fill in execution-mode details from current settings when available.
+    if let Some(mode) = &settings.agent_working_copy_mode {
+        info.working_copy_mode = Some(mode.clone());
+    }
+    if let Some(fs) = &settings.agent_fs_snapshots_provider {
+        info.fs_snapshot_mode = Some(fs.clone());
+    }
 
     let card_type = match task.state {
         // Map running/intermediate states to Active card type
@@ -7700,6 +7855,7 @@ fn create_task_card_from_execution(
         task: task.clone(),
         title: title.clone(),
         metadata,
+        info,
         height: 1, // Will be calculated in the view layer
         card_type,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
@@ -7850,11 +8006,20 @@ fn create_task_card_view_models(
                         TaskState::Draft => unreachable!("Drafts should not be in task_executions"),
                     };
 
+                    // Populate best-effort execution info for the task info modal.
+                    let info = TaskExecutionInfoViewModel {
+                        working_dir: Some(task_execution.repository.clone()),
+                        project_workspace: Some(task_execution.repository.clone()),
+                        source_branch: Some(task_execution.branch.clone()),
+                        ..Default::default()
+                    };
+
                     TaskExecutionViewModel {
                         id: task_execution.id.clone(),
                         task: task_execution.clone(),
                         title,
                         metadata,
+                        info,
                         height: calculate_card_height(&task_execution, settings),
                         card_type,
                         focus_element: TaskExecutionFocusState::None,
@@ -8061,6 +8226,7 @@ fn create_modal_view_model(
                 modal_type: ModalType::Settings { fields },
             })
         }
+        ModalState::TaskInfo => None,
     }
 }
 

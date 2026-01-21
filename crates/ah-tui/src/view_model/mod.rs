@@ -84,8 +84,8 @@ pub use settings_dialog::{
 };
 pub use task_entry::{TaskEntryControlsViewModel, TaskEntryViewModel};
 pub use task_execution::{
-    AgentActivityRow, TaskCardType, TaskExecutionFocusState, TaskExecutionViewModel,
-    TaskMetadataViewModel,
+    AgentActivityRow, TaskCardType, TaskExecutionFocusState, TaskExecutionInfoViewModel,
+    TaskExecutionViewModel, TaskMetadataViewModel,
 };
 
 // Filter bar types are defined in this module, no need to re-export them
@@ -101,6 +101,8 @@ pub enum ModalState {
     ModelSearch,
     Settings,
     LaunchOptions,
+    /// Read-only task execution info modal
+    TaskInfo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

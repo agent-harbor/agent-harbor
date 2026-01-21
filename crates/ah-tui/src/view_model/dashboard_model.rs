@@ -65,7 +65,8 @@ use crate::view_model::task_entry::{
 use crate::view_model::{
     AgentActivityRow, ButtonStyle, ButtonViewModel, DraftSaveState, FilterControl, ModalState,
     SearchMode, TaskCardType, TaskEntryControlsViewModel, TaskEntryViewModel,
-    TaskExecutionFocusState, TaskExecutionViewModel, TaskMetadataViewModel,
+    TaskExecutionFocusState, TaskExecutionInfoViewModel, TaskExecutionViewModel,
+    TaskMetadataViewModel,
 };
 use ah_core::branches_enumerator::BranchesEnumerator;
 use ah_core::repositories_enumerator::RepositoriesEnumerator;
@@ -132,25 +133,13 @@ static MODEL_SELECTION_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::IncrementValue,
     KeyboardOperation::DecrementValue,
     KeyboardOperation::DismissOverlay,
-    // Text editing operations for the filter input
-    KeyboardOperation::MoveToBeginningOfLine,
-    KeyboardOperation::MoveToEndOfLine,
-    KeyboardOperation::MoveForwardOneCharacter,
-    KeyboardOperation::MoveBackwardOneCharacter,
-    KeyboardOperation::MoveForwardOneWord,
-    KeyboardOperation::MoveBackwardOneWord,
-    KeyboardOperation::DeleteCharacterForward,
-    KeyboardOperation::DeleteCharacterBackward,
-    KeyboardOperation::DeleteWordForward,
-    KeyboardOperation::DeleteWordBackward,
-    KeyboardOperation::DeleteToEndOfLine,
-    KeyboardOperation::DeleteToBeginningOfLine,
 ]);
 
 // Minor mode for transitioning from draft textarea to buttons (Tab/Shift+Tab)
 static DRAFT_TEXTAREA_TO_BUTTONS_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::MoveToNextField,
     KeyboardOperation::MoveToPreviousField,
+    KeyboardOperation::ShowLaunchOptions,
     KeyboardOperation::DeleteCurrentTask,
 ]);
 
@@ -163,51 +152,6 @@ static DRAFT_BUTTON_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::ActivateCurrentItem,
 ]);
 
-// Minor mode for navigating matched items in selection dialogs
-#[allow(unused)]
-static SELECTION_DIALOG_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
-    KeyboardOperation::MoveToNextLine,
-    KeyboardOperation::MoveToPreviousLine,
-    KeyboardOperation::ActivateCurrentItem,
-    KeyboardOperation::IncrementValue,
-    KeyboardOperation::DecrementValue,
-    KeyboardOperation::DismissOverlay,
-]);
-
-// Minor mode for active task cards
-#[allow(unused)]
-static ACTIVE_TASK_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
-    KeyboardOperation::MoveToNextLine,
-    KeyboardOperation::MoveToPreviousLine,
-    KeyboardOperation::MoveToNextField,
-    KeyboardOperation::MoveToPreviousField,
-    KeyboardOperation::ActivateCurrentItem,
-    KeyboardOperation::MoveToPreviousSnapshot,
-    KeyboardOperation::MoveToNextSnapshot,
-]);
-
-// Minor mode for settings dialog navigation
-#[allow(unused)]
-static SETTINGS_DIALOG_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
-    KeyboardOperation::MoveToNextLine,
-    KeyboardOperation::MoveToPreviousLine,
-    KeyboardOperation::ActivateCurrentItem,
-    KeyboardOperation::DismissOverlay,
-]);
-
-// Minor mode for settings field editing
-#[allow(unused)]
-static SETTINGS_FIELD_EDITING_MODE: InputMinorMode = InputMinorMode::new(&[
-    KeyboardOperation::MoveToBeginningOfLine,
-    KeyboardOperation::MoveToEndOfLine,
-    KeyboardOperation::MoveForwardOneCharacter,
-    KeyboardOperation::MoveBackwardOneCharacter,
-    KeyboardOperation::DeleteCharacterForward,
-    KeyboardOperation::DeleteCharacterBackward,
-    KeyboardOperation::ActivateCurrentItem,
-    KeyboardOperation::DismissOverlay,
-]);
-
 // Minor mode for general dashboard navigation (global navigation between cards and UI elements)
 static DASHBOARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::MoveToNextLine,
@@ -216,37 +160,11 @@ static DASHBOARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::MoveToPreviousField,
     KeyboardOperation::MoveForwardOneCharacter,
     KeyboardOperation::MoveBackwardOneCharacter,
-    KeyboardOperation::NavigateUp,
-    KeyboardOperation::NavigateDown,
-    KeyboardOperation::NavigateLeft,
-    KeyboardOperation::NavigateRight,
     KeyboardOperation::DismissOverlay,
     KeyboardOperation::DraftNewTask,
     KeyboardOperation::ActivateCurrentItem,
     KeyboardOperation::DeleteCurrentTask,
 ]);
-
-// Minor mode for task card selection and navigation (when cards are focused)
-#[allow(unused)]
-static TASK_CARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
-    KeyboardOperation::MoveToNextLine,
-    KeyboardOperation::MoveToPreviousLine,
-    KeyboardOperation::ActivateCurrentItem,
-    KeyboardOperation::DismissOverlay,
-]);
-
-#[derive(Clone)]
-struct AutoSaveRequestPayload {
-    draft_id: String,
-    request_id: u64,
-    generation: u64,
-    description: String,
-    repository: String,
-    branch: String,
-    models: Vec<AgentChoice>,
-}
-
-/// Represents different types of items in a filtered options list
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilteredOption {
     /// A selectable option with text and selection state
@@ -564,6 +482,31 @@ impl ViewModel {
                 self.needs_redraw = true;
                 true
             }
+            ModalType::TaskInfo => {
+                if modal.filtered_options.is_empty() {
+                    return false;
+                }
+
+                let max_index = modal.filtered_options.len().saturating_sub(1);
+
+                match direction {
+                    NavigationDirection::Next => {
+                        if modal.selected_index < max_index {
+                            modal.selected_index += 1;
+                            self.needs_redraw = true;
+                            return true;
+                        }
+                    }
+                    NavigationDirection::Previous => {
+                        if modal.selected_index > 0 {
+                            modal.selected_index -= 1;
+                            self.needs_redraw = true;
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
             ModalType::AgentSelection { options } => {
                 if options.is_empty() {
                     return false;
@@ -733,6 +676,10 @@ impl ViewModel {
             ModalType::Settings { .. } => {
                 // Settings don't have filtered options based on input
                 modal.filtered_options = Vec::new();
+            }
+            ModalType::TaskInfo => {
+                // Task info modals are read-only; filtered options are precomputed
+                // when the modal is opened and are not affected by input.
             }
         }
     }
@@ -914,6 +861,10 @@ impl ViewModel {
                     // as settings are handled via navigation and selection
                     return false;
                 }
+                ModalType::TaskInfo => {
+                    // Task info modals are read-only; ignore character input
+                    return false;
+                }
             }
         }
 
@@ -1024,6 +975,10 @@ impl ViewModel {
                     // Settings modals don't handle backspace
                     return false;
                 }
+                ModalType::TaskInfo => {
+                    // Task info modals are read-only; backspace has no effect
+                    return false;
+                }
             }
         }
 
@@ -1116,6 +1071,10 @@ impl ViewModel {
                 }
                 ModalType::Settings { .. } => {
                     // Settings modals don't handle delete
+                    return false;
+                }
+                ModalType::TaskInfo => {
+                    // Task info modals are read-only; delete has no effect
                     return false;
                 }
             }
@@ -1320,7 +1279,42 @@ impl ViewModel {
                     };
 
                     // Create and add a task card for this agent instance
-                    let task_card = create_task_card_from_execution(task_execution, &self.settings);
+                    let mut task_card =
+                        create_task_card_from_execution(task_execution, &self.settings);
+
+                    // Enrich task info for the info modal using launch parameters
+                    // and current settings.
+                    //
+                    // - working_dir / project_workspace / source_branch are
+                    //   initialized inside create_task_card_from_execution
+                    // - working_copy_mode reflects the core WorkingCopyMode used
+                    //   for this launch (Snapshots vs InPlace)
+                    // - fs_snapshot_mode comes from the advanced fs_snapshots
+                    //   option when present, otherwise from agent defaults in
+                    //   Settings when available
+                    // - target_branch comes from launch parameters when set
+                    let working_copy_mode_label = format!("{:?}", base_params.working_copy_mode());
+                    task_card.info.working_copy_mode = Some(working_copy_mode_label);
+
+                    if let Some(fs_snapshots) = base_params.fs_snapshots() {
+                        let value = fs_snapshots.trim();
+                        if !value.is_empty() {
+                            task_card.info.fs_snapshot_mode = Some(value.to_string());
+                        }
+                    } else if let Some(provider) = &self.settings.agent_fs_snapshots_provider {
+                        let value = provider.trim();
+                        if !value.is_empty() {
+                            task_card.info.fs_snapshot_mode = Some(value.to_string());
+                        }
+                    }
+
+                    if let Some(target_branch) = base_params.target_branch() {
+                        let value = target_branch.trim();
+                        if !value.is_empty() {
+                            task_card.info.target_branch = Some(value.to_string());
+                        }
+                    }
+
                     let task_card_arc = Arc::new(Mutex::new(task_card));
                     self.task_cards.push(task_card_arc.clone());
 
@@ -1907,6 +1901,8 @@ pub enum ModalType {
     Settings {
         fields: Vec<SettingsFieldViewModel>,
     },
+    /// Read-only task info modal backed by precomputed lines.
+    TaskInfo,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1932,6 +1928,17 @@ pub enum SettingsFieldType {
     Boolean,
     Text,
     Selection,
+}
+
+#[derive(Clone)]
+struct AutoSaveRequestPayload {
+    draft_id: String,
+    request_id: u64,
+    generation: u64,
+    description: String,
+    repository: String,
+    branch: String,
+    models: Vec<AgentChoice>,
 }
 
 /// Footer shortcuts presentation
@@ -2964,6 +2971,18 @@ impl ViewModel {
         if key.code == KeyCode::Right && key.modifiers.is_empty() {
             if let Some(idx) = self.focused_textarea_index() {
                 if self.handle_autocomplete_accept(idx, AutocompleteAcceptance::FullCompletion) {
+                    return true;
+                }
+            }
+        }
+
+        // Allow quick access to task info when a task card is focused
+        if self.modal_state == ModalState::None
+            && key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Char('i'))
+        {
+            if let DashboardFocusState::ExistingTask(task_index) = self.focus_element {
+                if self.open_task_info_for_index(task_index) {
                     return true;
                 }
             }
@@ -5393,6 +5412,66 @@ impl ViewModel {
         self.exit_confirmation_armed = false;
     }
 
+    /// Open a read-only task info modal for the given existing task index.
+    pub fn open_task_info_for_index(&mut self, task_index: usize) -> bool {
+        // Guard against out-of-bounds indices
+        let Some(card_arc) = self.task_cards.get(task_index) else {
+            return false;
+        };
+
+        let card = match card_arc.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+
+        let mut lines: Vec<String> = Vec::new();
+
+        if let Some(dir) = &card.info.working_dir {
+            lines.push(format!("Working dir: {}", dir));
+        }
+        if let Some(ws) = &card.info.project_workspace {
+            lines.push(format!("Project / Workspace: {}", ws));
+        }
+        if let Some(src) = &card.info.source_branch {
+            lines.push(format!("Source branch: {}", src));
+        }
+        if let Some(tgt) = &card.info.target_branch {
+            lines.push(format!("Target branch: {}", tgt));
+        }
+        if let Some(mode) = &card.info.working_copy_mode {
+            lines.push(format!("WorkingCopyMode: {}", mode));
+        }
+        if let Some(fs) = &card.info.fs_snapshot_mode {
+            lines.push(format!("FS Snapshot mode: {}", fs));
+        }
+
+        if lines.is_empty() {
+            lines.push("No additional task information available.".to_string());
+        }
+
+        let filtered_options: Vec<FilteredOption> = lines
+            .into_iter()
+            .map(|text| FilteredOption::Option {
+                text,
+                selected: false,
+                original_index: None,
+            })
+            .collect();
+
+        self.modal_state = ModalState::TaskInfo;
+        self.active_modal = Some(ModalViewModel {
+            title: format!("Task Info - {}", card.title),
+            input_value: String::new(),
+            filtered_options,
+            selected_index: 0,
+            modal_type: ModalType::TaskInfo,
+        });
+        self.exit_confirmation_armed = false;
+        self.needs_full_clear = true;
+        self.needs_redraw = true;
+        true
+    }
+
     /// Close the current modal
     pub fn close_modal(&mut self) {
         self.modal_state = ModalState::None;
@@ -6183,7 +6262,7 @@ pub fn create_draft_card_from_task(
 /// Create a task card from a TaskExecution
 fn create_task_card_from_execution(
     task: TaskExecution,
-    _settings: &Settings,
+    settings: &Settings,
 ) -> TaskExecutionViewModel {
     let title = format_title_from_execution(&task);
 
@@ -6204,6 +6283,31 @@ fn create_task_card_from_execution(
             .collect::<Vec<_>>()
             .join(" "),
     };
+
+    // Populate best-effort execution info for the task info modal.
+    //
+    // At the moment we don't receive per-task overrides for working copy
+    // and snapshot providers back from the core, so we derive values from
+    // the task itself and current settings:
+    // - working_dir: repository path
+    // - project_workspace: repository path (logical project id)
+    // - source_branch: task.branch
+    // - target_branch / working_copy_mode / fs_snapshot_mode: filled from
+    //   Settings when available by higher-level helpers.
+    let mut info = TaskExecutionInfoViewModel {
+        working_dir: Some(task.repository.clone()),
+        project_workspace: Some(task.repository.clone()),
+        source_branch: Some(task.branch.clone()),
+        ..Default::default()
+    };
+
+    // Fill in execution-mode details from current settings when available.
+    if let Some(mode) = &settings.agent_working_copy_mode {
+        info.working_copy_mode = Some(mode.clone());
+    }
+    if let Some(fs) = &settings.agent_fs_snapshots_provider {
+        info.fs_snapshot_mode = Some(fs.clone());
+    }
 
     let card_type = match task.state {
         // Map running/intermediate states to Active card type
@@ -6248,6 +6352,7 @@ fn create_task_card_from_execution(
         task: task.clone(),
         title: title.clone(),
         metadata,
+        info,
         height: 1, // Will be calculated in the view layer
         card_type,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
@@ -6397,11 +6502,20 @@ fn create_task_card_view_models(
                         TaskState::Draft => unreachable!("Drafts should not be in task_executions"),
                     };
 
+                    // Populate best-effort execution info for the task info modal.
+                    let mut info = TaskExecutionInfoViewModel {
+                        working_dir: Some(task_execution.repository.clone()),
+                        project_workspace: Some(task_execution.repository.clone()),
+                        source_branch: Some(task_execution.branch.clone()),
+                        ..Default::default()
+                    };
+
                     TaskExecutionViewModel {
                         id: task_execution.id.clone(),
                         task: task_execution.clone(),
                         title,
                         metadata,
+                        info,
                         height: calculate_card_height(&task_execution, settings),
                         card_type,
                         focus_element: TaskExecutionFocusState::None,
@@ -6575,6 +6689,7 @@ fn create_modal_view_model(
                 modal_type: ModalType::Settings { fields },
             })
         }
+        ModalState::TaskInfo => None,
     }
 }
 
@@ -6722,7 +6837,7 @@ fn create_footer_view_model(
             ));
         }
         (DashboardFocusState::ExistingTask(_), ModalState::None) => {
-            // Completed/merged task focused: "↑↓ Navigate • Enter Show Task Details • Ctrl+C x2 Quit"
+            // Existing task focused: "↑↓ Navigate • Enter Show Task Details • i Task Info"
             shortcuts.push(KeyboardShortcut::new(
                 KeyboardOperation::MoveToNextLine,
                 vec![KeyMatcher::new(
@@ -6736,6 +6851,16 @@ fn create_footer_view_model(
                 KeyboardOperation::ActivateCurrentItem,
                 vec![KeyMatcher::new(
                     KeyCode::Enter,
+                    KeyModifiers::empty(),
+                    KeyModifiers::empty(),
+                    None,
+                )],
+            ));
+            // Hint for task info shortcut (mapped to 'i')
+            shortcuts.push(KeyboardShortcut::new(
+                KeyboardOperation::ActivateCurrentItem,
+                vec![KeyMatcher::new(
+                    KeyCode::Char('i'),
                     KeyModifiers::empty(),
                     KeyModifiers::empty(),
                     None,
