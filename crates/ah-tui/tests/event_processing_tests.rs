@@ -92,7 +92,9 @@ mod event_processing_tests {
             delivery_status: vec![],
         };
 
-        use ah_tui::view_model::{TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel};
+        use ah_tui::view_model::{
+            TaskCardType, TaskExecutionInfoViewModel, TaskExecutionViewModel, TaskMetadataViewModel,
+        };
         let test_card = TaskExecutionViewModel {
             id: "test_task_1".to_string(),
             task: test_task,
@@ -115,6 +117,7 @@ mod event_processing_tests {
                 timestamp: "2024-01-01T12:00:00Z".to_string(),
                 delivery_indicators: "".to_string(),
             },
+            info: TaskExecutionInfoViewModel::default(),
             height: 5,
             card_type: TaskCardType::Active {
                 activity_entries: vec![],
