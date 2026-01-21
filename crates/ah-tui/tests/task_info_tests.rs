@@ -100,13 +100,34 @@ fn task_info_modal_contains_expected_lines() {
         })
         .collect();
 
+    // We now always render a full, labeled list of fields using an
+    // aligned "Label : Value" layout. The hint line is rendered by the
+    // view as a fixed footer, not as part of filtered_options.
     assert_eq!(texts.len(), 6);
-    assert_eq!(texts[0], "Working dir: /workspaces/myrepo");
-    assert_eq!(texts[1], "Project / Workspace: myorg/myrepo");
-    assert_eq!(texts[2], "Source branch: feature/xyz");
-    assert_eq!(texts[3], "Target branch: main");
-    assert_eq!(texts[4], "WorkingCopyMode: Worktree");
-    assert_eq!(texts[5], "FS Snapshot mode: btrfs");
+
+    let (label0, value0) = texts[0].split_once(':').expect("label/value");
+    assert_eq!(label0.trim_end(), "Working Dir");
+    assert_eq!(value0.trim_start(), "/workspaces/myrepo");
+
+    let (label1, value1) = texts[1].split_once(':').expect("label/value");
+    assert_eq!(label1.trim_end(), "Project / Workspace");
+    assert_eq!(value1.trim_start(), "myorg/myrepo");
+
+    let (label2, value2) = texts[2].split_once(':').expect("label/value");
+    assert_eq!(label2.trim_end(), "Target branch");
+    assert_eq!(value2.trim_start(), "main");
+
+    let (label3, value3) = texts[3].split_once(':').expect("label/value");
+    assert_eq!(label3.trim_end(), "Source branch");
+    assert_eq!(value3.trim_start(), "feature/xyz");
+
+    let (label4, value4) = texts[4].split_once(':').expect("label/value");
+    assert_eq!(label4.trim_end(), "WorkingCopyMode");
+    assert_eq!(value4.trim_start(), "Worktree");
+
+    let (label5, value5) = texts[5].split_once(':').expect("label/value");
+    assert_eq!(label5.trim_end(), "FS Snapshot mode");
+    assert_eq!(value5.trim_start(), "btrfs");
 
     let _ = writeln!(
         _log,
@@ -139,8 +160,34 @@ fn task_info_modal_falls_back_when_no_fields() {
         })
         .collect();
 
-    assert_eq!(texts.len(), 1);
-    assert_eq!(texts[0], "No additional task information available.");
+    // Even when no fields are populated we still render the full list
+    // with "<not available>" placeholders. The hint line is rendered
+    // separately by the view.
+    assert_eq!(texts.len(), 6);
+
+    let (label0, value0) = texts[0].split_once(':').expect("label/value");
+    assert_eq!(label0.trim_end(), "Working Dir");
+    assert_eq!(value0.trim_start(), "<not available>");
+
+    let (label1, value1) = texts[1].split_once(':').expect("label/value");
+    assert_eq!(label1.trim_end(), "Project / Workspace");
+    assert_eq!(value1.trim_start(), "<not available>");
+
+    let (label2, value2) = texts[2].split_once(':').expect("label/value");
+    assert_eq!(label2.trim_end(), "Target branch");
+    assert_eq!(value2.trim_start(), "<not available>");
+
+    let (label3, value3) = texts[3].split_once(':').expect("label/value");
+    assert_eq!(label3.trim_end(), "Source branch");
+    assert_eq!(value3.trim_start(), "<not available>");
+
+    let (label4, value4) = texts[4].split_once(':').expect("label/value");
+    assert_eq!(label4.trim_end(), "WorkingCopyMode");
+    assert_eq!(value4.trim_start(), "<not available>");
+
+    let (label5, value5) = texts[5].split_once(':').expect("label/value");
+    assert_eq!(label5.trim_end(), "FS Snapshot mode");
+    assert_eq!(value5.trim_start(), "<not available>");
 }
 
 #[test]
@@ -161,8 +208,8 @@ fn keyboard_i_opens_task_info_for_focused_task() {
 }
 
 #[test]
-fn task_info_modal_scrolling_clamps_at_bounds() {
-    let (_log, _log_path) = create_test_log("task_info_modal_scrolling_clamps_at_bounds");
+fn task_info_modal_scrolling_wraps_around() {
+    let (_log, _log_path) = create_test_log("task_info_modal_scrolling_wraps_around");
     let mut vm = new_view_model();
 
     vm.task_cards.push(Arc::new(Mutex::new(make_sample_task_card())));
@@ -173,15 +220,35 @@ fn task_info_modal_scrolling_clamps_at_bounds() {
     // delegate to the modal navigation helpers under the hood.
     assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 0);
 
-    // Scroll down several times; index should stop at the last item (5)
-    for _ in 0..10 {
+    let len = vm.active_modal.as_ref().unwrap().filtered_options.len();
+
+    // Scroll down exactly len times; index should wrap back to 0.
+    for _ in 0..len {
         vm.update(Msg::MouseScrollDown).unwrap();
     }
-    assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 5);
-
-    // Scroll up several times; index should stop at 0
-    for _ in 0..10 {
-        vm.update(Msg::MouseScrollUp).unwrap();
-    }
     assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 0);
+
+    // Scroll up once from 0; index should wrap to the last item.
+    vm.update(Msg::MouseScrollUp).unwrap();
+    let last_index = len - 1;
+    assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, last_index);
+}
+
+#[test]
+fn pressing_c_in_task_info_sets_status_message() {
+    let (_log, _log_path) = create_test_log("pressing_c_in_task_info_sets_status_message");
+    let mut vm = new_view_model();
+
+    vm.task_cards.push(Arc::new(Mutex::new(make_sample_task_card())));
+
+    assert!(vm.open_task_info_for_index(0));
+    assert!(matches!(vm.modal_state, ModalState::TaskInfo));
+    assert!(vm.status_bar.status_message.is_none());
+
+    // Press 'c' to trigger copy-to-clipboard behaviour inside Task Info.
+    let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty());
+    let handled = vm.handle_key_event(key);
+
+    assert!(handled, "Key event should be handled by Task Info modal");
+    assert!(vm.status_bar.status_message.as_deref().unwrap_or("").contains("copied"));
 }
