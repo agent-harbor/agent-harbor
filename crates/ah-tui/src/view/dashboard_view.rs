@@ -190,6 +190,7 @@ fn render_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
 
     // Create a colorful ASCII logo with circles and text
     // Use smaller circles for kitty, larger circles for other terminals
+    let text_color = Color::Rgb(252, 255, 254);
     let logo_lines = if in_kitty {
         vec![
             Line::from(""),
@@ -205,7 +206,7 @@ fn render_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
                 Span::raw(" "),
                 Span::styled("●", Style::default().fg(c4)),
                 Span::raw("    "),
-                Span::styled("agent", Style::default().fg(Color::Cyan).bold()),
+                Span::styled("agent", Style::default().fg(text_color).bold()),
             ]),
             Line::from(vec![
                 Span::styled("●", Style::default().fg(c5)),
@@ -216,7 +217,7 @@ fn render_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
                 Span::raw(" "),
                 Span::styled("●", Style::default().fg(c8)),
                 Span::raw("  "),
-                Span::styled("harbor", Style::default().fg(Color::Cyan).bold()),
+                Span::styled("harbor", Style::default().fg(text_color).bold()),
             ]),
             Line::from(vec![
                 Span::raw("  "),
@@ -246,7 +247,7 @@ fn render_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
                 Span::raw(" "),
                 Span::styled("⬤", Style::default().fg(c4)),
                 Span::raw("    "),
-                Span::styled("agent", Style::default().fg(Color::Cyan).bold()),
+                Span::styled("agent", Style::default().fg(text_color).bold()),
             ]),
             Line::from(vec![
                 Span::styled("⬤", Style::default().fg(c5)),
@@ -257,7 +258,7 @@ fn render_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
                 Span::raw(" "),
                 Span::styled("⬤", Style::default().fg(c8)),
                 Span::raw("  "),
-                Span::styled("harbor", Style::default().fg(Color::Cyan).bold()),
+                Span::styled("harbor", Style::default().fg(text_color).bold()),
             ]),
             Line::from(vec![
                 Span::raw("  "),
