@@ -2,259 +2,933 @@
 
 This document tracks the implementation status of the CLI Cloud Automation functionality and serves as the single source of truth for the execution plan, milestones, automated success criteria, and integration points.
 
-Goal: Deliver production-ready cloud agent execution support with Playwright-driven browser automation workers, real-time streaming, provider-specific adapters, and seamless integration with agent browser profiles for authenticated cloud platform access.
+**Goal**: Deliver production-ready cloud agent execution support with Playwright-driven browser automation workers, real-time streaming, provider-specific adapters, and seamless integration with agent browser profiles for authenticated cloud platform access.
 
-Approach: Build reusable Rust components for browser automation and provider adapters with custom streaming. Integrate with the existing agent browser profiles system for seamless authentication. Execute in phases with parallelizable tracks for different cloud providers.
+**Extended Goal**: Enable browser automation for AI chat interfaces (ChatGPT, Claude, Gemini, Grok) to support research workflows in [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md), including external research via `chatgpt_deep_research` and similar targets.
 
-Testing strategy update (deterministic Playwright runs): Before targeting live provider UIs, we will stand up a lightweight mock web site that mirrors the required DOM flows for Codex/Copilot/Cursor/Jules. Playwright will be launched against this mock site in CI to validate navigation, submission, streaming, and adapter decoding deterministically (no external network, no third-party drift). Once stable, the same flows will be exercised against real providers with feature flags. The mock site assets now live in `tests/tools/mock-cloud-agent-service` so they are versioned and available to CI runners by default.
+**Approach**: Build reusable Rust components for browser automation and provider adapters with custom streaming. Integrate with the existing agent browser profiles system for seamless authentication. Execute in phases with parallelizable tracks for different cloud providers. Each milestone is designed to be independently testable with fully automated tests that do not require external network access.
 
-**Current Status**: ✅ M1 complete. 🚧 M2 in progress — provider adapters/streaming bridge implemented, mock driver + mock site working in CI; real provider flows and Electron-bundled browser launch still pending.
-**Last Updated**: December 6, 2025
+**Testing Strategy**: Before targeting live provider UIs, we stand up lightweight mock websites that mirror the required DOM flows. Playwright runs against these mock sites in CI to validate navigation, submission, streaming, and adapter decoding deterministically (no external network, no third-party drift). Once stable, the same flows are exercised against real providers with feature flags. Mock site assets live in `tests/tools/mock-cloud-agent-service`.
 
-### Component architecture (parallel tracks)
+**Current Status**: ✅ M0 complete. ✅ M1 complete. 🚧 M2 in progress — provider adapters/streaming bridge implemented, mock driver + mock site working in CI; real provider flows and Electron RPC integration still pending.
 
-- `crates/agent-browser-profiles`: Core library for discovering, validating, and managing browser profiles per [Agent-Browser-Profiles.md](Agent Browsers/Agent-Browser-Profiles.md).
-- `crates/cloud-automation-core`: Core browser automation engine and session handling.
-- `crates/cloud-providers`: Provider-specific adapters with custom streaming for monitoring and control (OpenAI Codex, GitHub Copilot, Cursor Claude, Google Jules).
-- `bins/cloud-worker`: Rust binary for browser automation workers with isolated execution.
-- `apps/agent-harbor-desktop` (Electron): Desktop app that bundles the Node.js runtime and Chromium engine used as the browser automation host. Cloud workers delegate automation to this Electron host, which creates per-task hidden/visible windows bound to Agent Browser Profiles.
+**Last Updated**: 2026-01-21
 
-All crates target stable Rust with cross-platform browser automation support. Browser automation is driven by Rust (`cloud-worker`) but executed inside an Electron host that reuses the shipped Node.js and Chromium runtimes.
-Compatibility note: ensure the bundled Electron/Node version stays within Playwright’s supported range (currently Node 20/22/24) and lock it in CI checks.
+---
 
-### Milestones and tasks (with automated success criteria)
+### Target Services
 
-M0. Agent browser profiles crate and project bootstrap (3–4d)
+This infrastructure supports automation of the following AI services:
 
-- Create `crates/agent-browser-profiles` crate implementing the [Agent-Browser-Profiles.md](Agent Browsers/Agent-Browser-Profiles.md) specification.
-- Implement profile discovery, validation, and management APIs.
-- Add cross-platform base directory resolution (Linux/macOS/Windows).
-- Initialize Cargo workspace for remaining cloud automation crates.
-- Set up CI: build + test on Linux/macOS/Windows.
-- Success criteria (unit + integration tests):
-  - Profile directory resolution works correctly across platforms.
-  - Profile metadata parsing and validation (schema v1).
-  - Profile discovery finds existing profiles by login expectations.
-  - Profile name validation and default profile handling.
-  - Environment variable overrides (`AGENT_BROWSER_PROFILES_DIR`, `AGENT_BROWSER_PROFILE`).
-- Deliverable: Reusable `agent-browser-profiles` crate with comprehensive test coverage.
+| Service                    | Type               | Domain             | Status File                                                            |
+| -------------------------- | ------------------ | ------------------ | ---------------------------------------------------------------------- |
+| **ChatGPT** (regular chat) | Chat interface     | chatgpt.com        | [ChatGPT.status.md](Cloud-Providers/ChatGPT.status.md)                 |
+| **OpenAI Codex**           | Coding agent       | chatgpt.com/codex  | [ChatGPT.status.md](Cloud-Providers/ChatGPT.status.md)                 |
+| **Claude Code for Web**    | Coding agent       | claude.ai/code     | [Claude-Code-Web.status.md](Cloud-Providers/Claude-Code-Web.status.md) |
+| **Google Jules**           | Coding agent       | jules.google       | [Jules.status.md](Cloud-Providers/Jules.status.md)                     |
+| **GitHub Copilot**         | Coding agent       | github.com/copilot | [Copilot.status.md](Cloud-Providers/Copilot.status.md)                 |
+| **Cursor Web**             | Coding agent       | cursor.com/agents  | [Cursor.status.md](Cloud-Providers/Cursor.status.md)                   |
+| **Google Gemini**          | Chat + Code Assist | gemini.google.com  | [Gemini.status.md](Cloud-Providers/Gemini.status.md)                   |
+| **xAI Grok**               | Chat + Code        | grok.x.ai          | [Grok.status.md](Cloud-Providers/Grok.status.md)                       |
 
-Acceptance checklist (M0)
+Each service has its own status file tracking service-specific implementation details. This document tracks the shared infrastructure.
 
-- [x] `agent-browser-profiles` crate created and builds
-- [x] Cross-platform directory resolution implemented
-- [x] Profile metadata parsing and validation working
-- [x] Profile discovery by login expectations functional
-- [x] Environment variable overrides tested
-- [x] Cargo workspace initialized for cloud automation
+---
 
-Implementation Details (M0)
+### Component Architecture
 
-- `agent-browser-profiles`: schema v1 validation, login expectation matching, env overrides, cross-platform base dir resolution, default profile handling, robust metadata parsing with forward-compatible unknown-field tolerance.
-- `cloud-automation-core`: login selector (origin + optional username), profile discovery wrappers, named profile loading helpers; TempDir-based tests cover invalid origins and discovery wiring.
-- `cloud-providers`: modular per-provider adapters (Codex, Copilot, Cursor, Jules) plus shared traits/types and registry for detection/streaming decoding.
-- `cloud-worker`: thin binary delegating to a reusable library that bridges Playwright events to NDJSON streaming.
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                              CLI Layer (ah)                                  │
+│  ah task --agent cloud-codex    ah agent follow-cloud-task <ID>             │
+│  ah agent ask-expert            ah chat --service chatgpt                   │
+└─────────────────────────────────────────────────────────────────────────────┘
+                                      │
+                                      ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         cloud-worker (Rust binary)                           │
+│  Thin binary bridging CLI ↔ Playwright automation via NDJSON streaming      │
+└─────────────────────────────────────────────────────────────────────────────┘
+                                      │
+              ┌───────────────────────┼───────────────────────┐
+              ▼                       ▼                       ▼
+┌─────────────────────┐  ┌─────────────────────┐  ┌─────────────────────┐
+│ cloud-providers     │  │ cloud-automation-   │  │ agent-browser-      │
+│ (per-service        │  │ core                │  │ profiles            │
+│  adapters)          │  │ (Playwright engine) │  │ (profile discovery) │
+└─────────────────────┘  └─────────────────────┘  └─────────────────────┘
+              │                       │
+              └───────────┬───────────┘
+                          ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                    Electron Automation Host (RPC)                            │
+│  Hidden BrowserWindow with profile-bound userData, IPC visibility control   │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
 
-Key Source Files (M0)
+**Crates:**
+
+- `crates/agent-browser-profiles`: Profile discovery per [Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md)
+- `crates/cloud-automation-core`: Playwright engine, session management, auth persistence
+- `crates/cloud-providers`: Per-service adapters with host detection and event decoding
+- `bins/cloud-worker`: Rust binary bridging automation events to NDJSON streaming
+
+**Electron App:**
+
+- `electron-app/src/main/browser-automation/automation-shell.ts`: Hidden automation window
+- `electron-app/src/main/browser-automation/playwright-manager.ts`: Electron-focused Playwright launcher
+
+---
+
+### Milestone Structure (Incremental & Testable)
+
+Each milestone is designed so that:
+
+1. All tests pass with `just test-rust` before and after the milestone
+2. Tests do not require external network access (use mocks)
+3. Each milestone delivers independently valuable functionality
+4. No milestone introduces regressions in the larger test suite
+
+#### Phase 0: Foundation (Infrastructure)
+
+| Milestone | Status      | Description                                     |
+| --------- | ----------- | ----------------------------------------------- |
+| M0        | ✅ Complete | Agent browser profiles crate                    |
+| M0.MCP    | ✅ Complete | MCP server evaluation and setup                 |
+| M0.L      | 🚧 Pending  | Manual login setup (user action required)       |
+| M0.V      | 🚧 Pending  | Login verification with non-destructive actions |
+| M0.1      | 🚧 Pending  | Generic chat interface abstraction              |
+| M0.2      | 🚧 Pending  | Mock chat service for testing                   |
+| M0.E      | 🚧 Pending  | Electron host RPC integration                   |
+
+#### Phase 1: Core Automation Engine
+
+| Milestone | Status      | Description             |
+| --------- | ----------- | ----------------------- |
+| M1        | ✅ Complete | Browser automation core |
+| M1.5      | ✅ Complete | Mock provider website   |
+
+#### Phase 2: Service Adapters
+
+| Milestone | Status     | Description                                         |
+| --------- | ---------- | --------------------------------------------------- |
+| M2.0      | 🚧 Pending | Generic chat automation (ChatGPT regular interface) |
+| M2.1      | 🚧 Pending | OpenAI Codex adapter                                |
+| M2.2      | 🚧 Pending | Claude Code for Web adapter                         |
+| M2.3      | 🚧 Pending | Google Jules adapter                                |
+| M2.4      | 🚧 Pending | GitHub Copilot adapter                              |
+| M2.5      | 🚧 Pending | Cursor Web adapter                                  |
+| M2.6      | 🚧 Pending | Google Gemini adapter                               |
+| M2.7      | 🚧 Pending | xAI Grok adapter                                    |
+
+#### Phase 3: CLI Integration
+
+| Milestone | Status     | Description                 |
+| --------- | ---------- | --------------------------- |
+| M3        | 🚧 Pending | CLI commands and monitoring |
+
+#### Phase 4: Hardening
+
+| Milestone | Status     | Description                              |
+| --------- | ---------- | ---------------------------------------- |
+| M4        | 🚧 Pending | Anti-detection, retry logic, performance |
+
+---
+
+### Phase 0: Foundation
+
+#### M0. Agent Browser Profiles (✅ COMPLETE)
+
+**Crate**: `crates/agent-browser-profiles`
+
+Implements the [Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md) specification.
+
+**Delivered:**
+
+- [x] Cross-platform base directory resolution (Linux: `$XDG_DATA_HOME`, macOS: `~/Library/Application Support`, Windows: `%APPDATA%`)
+- [x] Profile name validation (lowercase slugs: `[a-z0-9][a-z0-9-_]{0,62}`)
+- [x] Metadata parsing and validation (schema v1)
+- [x] Profile discovery by login expectations (origin + optional username)
+- [x] Environment variable overrides (`AGENT_BROWSER_PROFILES_DIR`, `AGENT_BROWSER_PROFILE`)
+- [x] Default profile handling (reserved name: `default`)
+- [x] Forward-compatible unknown-field tolerance
+
+**Key Source Files:**
 
 - `crates/agent-browser-profiles/src/lib.rs`
+
+**Verification:**
+
+```bash
+just test-rust-single profile_name_validation
+just test-rust-single discovery_matches_profile
+just test-rust-single env_override_base_dir
+```
+
+---
+
+#### M0.MCP. MCP Server Evaluation and Setup (✅ COMPLETE)
+
+**Goal:** Evaluate existing MCP servers and Claude Code skills for browser automation to accelerate development.
+
+**Why This Milestone First:** Using existing MCP servers like [Microsoft Playwright MCP](https://github.com/microsoft/playwright-mcp) or the [Playwright Skill](https://github.com/lackeyjb/playwright-skill) can significantly accelerate the development of browser automation by providing:
+
+- Interactive browser control during development
+- Quick prototyping of selectors and flows
+- Visible browser execution for debugging
+- Direct access to Playwright's accessibility tree
+
+**MCP Options Evaluated:**
+
+| MCP Server                                 | Source                                                                      | Key Features                                                                      | Result                  |
+| ------------------------------------------ | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | ----------------------- |
+| `@playwright/mcp`                          | [Microsoft](https://github.com/microsoft/playwright-mcp)                    | Official, accessibility-tree based, `--user-data-dir` support, `--extension` mode | ✅ Selected and working |
+| `@executeautomation/playwright-mcp-server` | [ExecuteAutomation](https://github.com/executeautomation/mcp-playwright)    | Community, comprehensive tool set                                                 | Not evaluated           |
+| `playwright-skill`                         | [lackeyjb](https://github.com/lackeyjb/playwright-skill)                    | Claude Code Skill, custom code generation                                         | Not evaluated           |
+| `puppeteer-real-browser-mcp-server`        | [withLinda](https://github.com/withLinda/puppeteer-real-browser-mcp-server) | Anti-detection, stealth mode                                                      | Not evaluated           |
+
+**Deliverables:**
+
+- [x] Install and configure Microsoft Playwright MCP
+- [x] Test `--user-data-dir` integration with Agent Browser Profiles
+- [x] Verify profile path: `<AGENT_BROWSER_PROFILES_DIR>/<profile>/browsers/chromium`
+- [x] Document working configuration in [Playwright-MCP-Guide.md](../../docs/Playwright-MCP-Guide.md)
+- [ ] Evaluate Playwright Skill for complex automation tasks (deferred)
+
+**Working Configuration (for Claude Code in Nix environment):**
+
+```bash
+# Get the chromium path from nix
+CHROMIUM_PATH=$(which chromium)
+
+# Add the MCP with proper configuration
+claude mcp add-json playwright "{
+  \"command\": \"npx\",
+  \"args\": [
+    \"@playwright/mcp@latest\",
+    \"--browser\", \"chromium\",
+    \"--executable-path\", \"$CHROMIUM_PATH\",
+    \"--user-data-dir\", \"$HOME/.local/share/agent-browser-profiles/default/browsers/chromium\"
+  ],
+  \"env\": {
+    \"PLAYWRIGHT_BROWSERS_PATH\": \"$PLAYWRIGHT_BROWSERS_PATH\"
+  }
+}"
+```
+
+**Key Configuration Notes:**
+
+- Must use `--browser chromium` (not default `chrome`) for Nix environments
+- Must specify `--executable-path` pointing to Nix-provided chromium
+- Environment variable `PLAYWRIGHT_BROWSERS_PATH` alone is insufficient
+- Use `--dangerously-skip-permissions` for non-interactive automation
+
+**Configuration for `~/.claude.json`:**
+
+```json
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": [
+        "@playwright/mcp@latest",
+        "--browser",
+        "chromium",
+        "--executable-path",
+        "/nix/store/.../bin/chromium",
+        "--user-data-dir",
+        "~/.local/share/agent-browser-profiles/default/browsers/chromium"
+      ],
+      "env": {
+        "PLAYWRIGHT_BROWSERS_PATH": "/nix/store/.../playwright-browsers"
+      }
+    }
+  }
+}
+```
+
+**Success Criteria:**
+
+- [x] MCP server launches successfully
+- [x] Browser opens with specified user data directory
+- [x] Profile directory is created/used correctly
+- [x] Can navigate to a test URL via MCP commands
+
+**Guide:** See [Playwright-MCP-Guide.md](../../docs/Playwright-MCP-Guide.md) for complete setup instructions, troubleshooting, and usage examples.
+
+**References:**
+
+- [Microsoft Playwright MCP](https://github.com/microsoft/playwright-mcp)
+- [Using Playwright MCP with Claude Code](https://til.simonwillison.net/claude-code/playwright-mcp-claude-code)
+- [Playwright MCP Guide](https://medium.com/@bluudit/playwright-mcp-comprehensive-guide-to-ai-powered-browser-automation-in-2025-712c9fd6cffa)
+
+---
+
+#### M0.L. Manual Login Setup (🚧 PENDING — USER ACTION REQUIRED)
+
+**Goal:** Create browser profiles and complete manual login to each target service. This is a one-time setup step that requires user interaction.
+
+**Why Manual Login:** AI services use sophisticated bot detection. The safest approach is:
+
+1. Create a persistent browser profile
+2. User completes login manually in a visible browser
+3. Authentication state (cookies, localStorage) persists in the profile
+4. Subsequent automation uses the authenticated profile headlessly
+
+**Step-by-Step Setup:**
+
+**1. Create Profile Directories:**
+
+```bash
+# Create profiles for each service
+mkdir -p ~/.local/share/agent-browser-profiles/{chatgpt-main,claude-main,gemini-main,grok-main,github-main}/browsers/chromium
+
+# Or use the ah CLI (once implemented)
+ah profile create chatgpt-main --origin https://chatgpt.com --username your@email.com
+ah profile create claude-main --origin https://claude.ai --username your@email.com
+ah profile create gemini-main --origin https://gemini.google.com --username your@email.com
+```
+
+**2. Launch Browser with Profile (using Playwright MCP):**
+
+```bash
+# Open browser with chatgpt-main profile
+# In Claude Code with Playwright MCP configured:
+"Use playwright to navigate to https://chatgpt.com with the user data directory ~/.local/share/agent-browser-profiles/chatgpt-main/browsers/chromium"
+```
+
+**3. Complete Manual Login:**
+
+| Service | Login URL         | Actions                                   |
+| ------- | ----------------- | ----------------------------------------- |
+| ChatGPT | chatgpt.com       | Sign in with email/Google/Microsoft/Apple |
+| Claude  | claude.ai         | Sign in with email/Google                 |
+| Gemini  | gemini.google.com | Sign in with Google account               |
+| Grok    | grok.com          | Sign in with X (Twitter) account          |
+| GitHub  | github.com        | Sign in with username/password + 2FA      |
+
+**4. Create Profile Metadata:**
+
+For each profile, create `metadata.json`:
+
+```json
+{
+  "schemaVersion": 1,
+  "profileName": "chatgpt-main",
+  "description": "Primary ChatGPT account for automation",
+  "createdAt": "2026-01-21T12:00:00Z",
+  "updatedAt": "2026-01-21T12:00:00Z",
+  "createdBy": ["manual", "v1.0.0"],
+  "loginExpectations": [
+    {
+      "origins": ["https://chatgpt.com"],
+      "username": "your@email.com"
+    }
+  ]
+}
+```
+
+**Profiles to Create:**
+
+| Profile Name   | Service              | Origin                      |
+| -------------- | -------------------- | --------------------------- |
+| `chatgpt-main` | ChatGPT + Codex      | `https://chatgpt.com`       |
+| `claude-main`  | Claude + Claude Code | `https://claude.ai`         |
+| `gemini-main`  | Google Gemini        | `https://gemini.google.com` |
+| `grok-main`    | xAI Grok             | `https://grok.com`          |
+| `github-main`  | GitHub + Copilot     | `https://github.com`        |
+| `cursor-main`  | Cursor Agents        | `https://cursor.com`        |
+
+**Acceptance Checklist (manual verification):**
+
+- [ ] chatgpt-main profile created, logged in, can access ChatGPT
+- [ ] claude-main profile created, logged in, can access Claude
+- [ ] gemini-main profile created, logged in, can access Gemini
+- [ ] grok-main profile created, logged in, can access Grok
+- [ ] github-main profile created, logged in, can access GitHub
+- [ ] cursor-main profile created, logged in, can access Cursor (if subscribed)
+
+---
+
+#### M0.V. Login Verification with Non-Destructive Actions (🚧 PENDING)
+
+**Goal:** Verify that logins were successfully persisted by performing non-destructive read-only actions on each service.
+
+**Verification Strategy:** Use chat history export or profile information retrieval as non-destructive verification that authentication is working.
+
+**Non-Destructive Verification Actions by Service:**
+
+| Service     | Verification Action                           | Expected Result                     |
+| ----------- | --------------------------------------------- | ----------------------------------- |
+| **ChatGPT** | Navigate to Settings → Data Controls → Export | Export button visible (don't click) |
+| **ChatGPT** | Check for user avatar/menu in top-right       | Avatar visible = logged in          |
+| **Claude**  | Navigate to Settings → Privacy                | Export option visible               |
+| **Claude**  | Check for user menu                           | Profile menu accessible             |
+| **Gemini**  | Check for Google account avatar               | Avatar visible = logged in          |
+| **Gemini**  | Verify can access chat history sidebar        | Previous chats visible              |
+| **Grok**    | Check for X profile indicator                 | Profile visible = logged in         |
+| **GitHub**  | Navigate to github.com/settings/profile       | Profile page loads                  |
+| **Cursor**  | Check for Cursor account menu                 | Account menu accessible             |
+
+**Automated Verification Script (Playwright):**
+
+```typescript
+// verification/check-login-status.ts
+import { chromium } from 'playwright';
+
+interface LoginCheck {
+  service: string;
+  profilePath: string;
+  url: string;
+  loggedInSelector: string;
+  loggedOutSelector: string;
+}
+
+const checks: LoginCheck[] = [
+  {
+    service: 'ChatGPT',
+    profilePath: '~/.local/share/agent-browser-profiles/chatgpt-main/browsers/chromium',
+    url: 'https://chatgpt.com',
+    loggedInSelector: '[data-testid="profile-button"], img[alt*="User"]',
+    loggedOutSelector: '[data-testid="login-button"], a[href*="auth"]',
+  },
+  {
+    service: 'Claude',
+    profilePath: '~/.local/share/agent-browser-profiles/claude-main/browsers/chromium',
+    url: 'https://claude.ai',
+    loggedInSelector: '[data-testid="user-menu"], .user-avatar',
+    loggedOutSelector: 'a[href*="login"], button:has-text("Sign")',
+  },
+  // ... more services
+];
+
+async function verifyLogins() {
+  for (const check of checks) {
+    const context = await chromium.launchPersistentContext(check.profilePath, {
+      headless: true,
+    });
+    const page = await context.newPage();
+    await page.goto(check.url);
+
+    const isLoggedIn = await page.locator(check.loggedInSelector).isVisible();
+    const isLoggedOut = await page.locator(check.loggedOutSelector).isVisible();
+
+    console.log(`${check.service}: ${isLoggedIn ? '✅ Logged in' : '❌ Not logged in'}`);
+
+    await context.close();
+  }
+}
+```
+
+**Alternative Verification: Export Chat History**
+
+For services that support it, attempting to export chat history is a comprehensive login verification:
+
+| Service     | Export Method                     | Notes                               |
+| ----------- | --------------------------------- | ----------------------------------- |
+| **ChatGPT** | Settings → Data Controls → Export | Sends zip to email                  |
+| **Claude**  | Settings → Privacy → Export       | Sends zip to email                  |
+| **Gemini**  | No native export                  | Use extension or verify via sidebar |
+| **Grok**    | Check profile settings            | Limited export options              |
+
+**Deliverables:**
+
+- [ ] Verification script for all services
+- [ ] `ah profile verify <profile-name>` CLI command
+- [ ] Verification results logged to profile metadata (`lastVerified` field)
+- [ ] Clear error messages for failed verifications
+
+**Success Criteria (automated tests):**
+
+- [ ] Each profile passes login verification
+- [ ] Verification runs headlessly (no visible browser)
+- [ ] Verification completes in < 30s per service
+- [ ] Failed verification produces actionable error message
+
+**Test Command:**
+
+```bash
+# Verify all profiles
+ah profile verify --all
+
+# Verify specific profile
+ah profile verify chatgpt-main
+
+# Expected output:
+# ✅ chatgpt-main: Logged in as user@example.com
+# ✅ claude-main: Logged in as user@example.com
+# ❌ gemini-main: Session expired - please re-login
+```
+
+---
+
+#### M0.1. Generic Chat Interface Abstraction (🚧 PENDING)
+
+**Goal**: Define a trait for chat-based AI interfaces that abstracts prompt submission and response extraction, enabling reuse across ChatGPT, Gemini, Grok, and other chat services.
+
+**Deliverables:**
+
+- [ ] `ChatInterface` trait in `cloud-providers`:
+
+  ```rust
+  pub trait ChatInterface: Send + Sync {
+      fn id(&self) -> &'static str;
+      fn display_name(&self) -> &'static str;
+      fn supports_origin(&self, origin: &Url) -> bool;
+
+      /// Selectors for the chat input element
+      fn input_selector(&self) -> &str;
+      /// Selectors for the submit button
+      fn submit_selector(&self) -> &str;
+      /// Selectors for response container
+      fn response_selector(&self) -> &str;
+      /// Selectors for streaming indicator (optional)
+      fn streaming_indicator_selector(&self) -> Option<&str>;
+
+      /// Build driver config for chat interaction
+      fn chat_driver_config(&self, prompt: &str) -> ChatDriverConfig;
+  }
+  ```
+
+- [ ] `ChatDriverConfig` struct with prompt, selectors, timeout settings
+- [ ] `ChatResponse` struct with response text, token count, streaming events
+- [ ] Unit tests for trait implementations (mock services)
+
+**Success Criteria (automated tests):**
+
+- [ ] `ChatInterface` trait compiles and is object-safe
+- [ ] Mock implementation passes trait bounds
+- [ ] Selector validation rejects empty/invalid selectors
+- [ ] `ChatDriverConfig` serializes to valid driver payload
+
+**Test Command:**
+
+```bash
+just test-rust-single chat_interface
+```
+
+---
+
+#### M0.2. Mock Chat Service for Testing (🚧 PENDING)
+
+**Goal**: Extend the mock provider site with a generic chat interface that simulates prompt/response cycles, enabling deterministic testing of chat automation without external dependencies.
+
+**Deliverables:**
+
+- [ ] `/chat` endpoint in `tests/tools/mock-cloud-agent-service/server.ts`:
+  - Renders a chat interface with input, submit button, and response area
+  - Simulates streaming response with configurable delay
+  - Echoes prompt in response for verification
+- [ ] Mock chat page uses the same selectors as the `ChatInterface` trait expects
+- [ ] Playwright test that submits a prompt and verifies streamed response
+
+**Success Criteria (automated tests):**
+
+- [ ] Mock chat page loads without errors
+- [ ] Playwright can fill input, click submit, and read response
+- [ ] Streaming simulation produces incremental text updates
+- [ ] Response text contains the submitted prompt (echo verification)
+
+**Test Command:**
+
+```bash
+just test-cloud-automation-playwright-mock
+```
+
+---
+
+#### M0.E. Electron Host RPC Integration (🚧 PENDING)
+
+**Goal**: Enable `cloud-worker` to spawn and control the Electron app via RPC for browser automation sessions.
+
+**Deliverables:**
+
+- [ ] `electron-app/src/main/automation-rpc.ts`: RPC server over stdio/socket
+- [ ] RPC methods:
+  - `startSession(provider, profilePath, options) → sessionId`
+  - `sendInput(sessionId, event) → void`
+  - `closeSession(sessionId) → void`
+  - `getSessionStatus(sessionId) → SessionStatus`
+- [ ] `cloud-worker` spawns Electron with `--automation-mode` flag
+- [ ] Profile isolation: `app.setPath("userData", profilePath)` before window creation
+- [ ] Window visibility control via IPC (`show`, `hide`)
+
+**Success Criteria (automated tests):**
+
+- [ ] RPC server starts and responds to ping
+- [ ] `startSession` creates hidden BrowserWindow
+- [ ] `closeSession` cleanly terminates window
+- [ ] Profile path is correctly bound to userData
+- [ ] Round-trip latency < 100ms for local socket
+
+**Test Command:**
+
+```bash
+just test-rust-single electron_rpc
+```
+
+**Integration Test (requires Electron build):**
+
+```bash
+cd electron-app && just test-automation-rpc
+```
+
+---
+
+### Phase 1: Core Automation Engine
+
+#### M1. Browser Automation Core (✅ COMPLETE)
+
+**Crate**: `crates/cloud-automation-core`
+
+**Delivered:**
+
+- [x] `PlaywrightConfig` with driver command, browser, headless mode, env vars
+- [x] `PlaywrightConfig::bundled_driver()` for Electron-based automation
+- [x] `LaunchRequest` with selector, profile, start URL, headless flag
+- [x] `AutomationSession` with event receiver and completion handle
+- [x] `AutomationEvent` enum: Started, AuthStateLoaded, Navigation, Console, DriverEvent, Completed
+- [x] `DriverEvent` parsing from NDJSON (started, nav, console, done, custom)
+- [x] Auth state persistence (`auth_state.json`)
+- [x] Dry-run simulation mode for unit tests
+
+**Key Source Files:**
+
 - `crates/cloud-automation-core/src/lib.rs`
-- `crates/cloud-providers/src/lib.rs` (and `codex.rs`, `copilot.rs`, `cursor.rs`, `jules.rs`, `types.rs`)
-- `bins/cloud-worker/src/lib.rs` (binary at `bins/cloud-worker/src/main.rs`)
 
-Verification (M0)
+**Verification:**
 
-- [x] `pre-commit run --all-files` (includes `clippy`, `cargo fmt`, SPDX headers, linting)
-- [x] Unit tests: `agent-browser-profiles` (env overrides, name validation, discovery, metadata validation)
-- [x] Unit tests: `cloud-automation-core` (selector validation, profile discovery wiring)
-- [x] Unit tests: `cloud-providers` (adapter detection/conflict handling)
-- [ ] End-to-end browser automation & streaming (scheduled for M1/M2)
+```bash
+just test-rust-single playwright_dry_run
+just test-rust-single driver_events_are_parsed
+just test-rust-single driver_mock_provider_streams
+```
 
-Outstanding Tasks (M0)
+---
 
-- Add CI matrix jobs (Linux/macOS/Windows) for new cloud automation crates once M1 browser automation code lands.
+#### M1.5. Mock Provider Website (✅ COMPLETE)
 
-M0.E. Electron browser host & RPC integration (3–5d)
+**Location**: `tests/tools/mock-cloud-agent-service/`
 
-- Add an automation-host entrypoint to the Electron app (e.g., `apps/agent-harbor-desktop/src/automationHost.ts`) that runs without showing the main UI and listens for a small RPC protocol over stdio or a local TCP/Unix socket.
-- RPC methods (initial): `startSession(provider, profilePath, options)`, `sendInput(sessionId, event)`, `closeSession(sessionId)`.
-- Wire `cloud-worker` to spawn the Electron automation host instead of a standalone browser, passing the resolved `<profile>/browsers/chromium` path.
-- In automation mode, set `app.setPath("userData", "<profile>/browsers/chromium")` before creating windows, then create hidden `BrowserWindow` instances per session with automation-friendly defaults.
-- Success criteria (integration tests):
-  - Launching a session from `cloud-worker` starts Electron in automation mode and navigates a hidden window to `https://chatgpt.com`.
-  - Authentication persists via the profile directory across multiple sessions.
-  - RPC round-trips are reliable with acceptable latency/backpressure.
-  - Electron/Node version used for automation is validated against the Playwright support matrix.
+**Delivered:**
 
-Acceptance checklist (M0.E)
+- [x] Mock server with Codex, Copilot, Cursor, Jules pages
+- [x] Each page has form, submit button, streaming simulation, result display
+- [x] `playwright-mock.ts` harness drives Electron against mock pages
+- [x] Integration test: `driver_launches_bundled_playwright_against_mock_site`
 
-- [ ] Electron automation host entrypoint exists and runs headless UI
-- [ ] RPC start/close/input round-trips validated
-- [ ] userData is set to the selected profile’s `browsers/chromium`
-- [ ] Hidden automation window reaches target URL under automation
-- [ ] `cloud-worker` launches and controls Electron host end-to-end
+**Test Command:**
 
-M1. Core browser automation engine (4–6d)
+```bash
+just test-cloud-automation-playwright-mock
+```
 
-- Implement browser automation core with Playwright support (single JS/TS driver program invoked by Rust over a configurable CLI/protocol).
-- Add session management, authentication handling, and progress monitoring.
-- Implement cross-platform launch of the Electron host with profile isolation.
-- Success criteria (integration tests):
-  - Can launch the Electron automation host with a specific profile and navigate to target cloud platforms.
-  - Authentication state persists across sessions via Electron `userData` bound to `<profile>/browsers/chromium`.
-  - Progress monitoring captures console output and completion signals.
+---
 
-Acceptance checklist (M1)
+### Phase 2: Service Adapters
 
-- [x] Playwright driver launches successfully across platforms
-- [x] Profile-based authentication works for target cloud platforms
-- [x] Session management and monitoring operational
+Each service adapter is tracked in its own status file under `specs/Public/Cloud-Providers/`. This allows parallel development and independent testing.
 
-Implementation Details (M1)
+#### M2.0. Generic Chat Automation (🚧 PENDING)
 
-- `cloud-automation-core` exposes a Playwright backend with profile-bound launch helpers, auth-state persistence (`auth_state.json`), and progress streaming over channels.
-- Playwright runner shells out to the external JS/TS driver program (configurable command/args), supports dry-run simulation, per-profile user-data directories, driver stdin payloads, and event streaming from stdout/stderr.
-- Structured driver NDJSON is parsed into `DriverEvent` stream items while also preserving raw console lines.
-- Auth state persisted after successful runs; prior state is loaded and emitted as session events for monitoring/telemetry.
-- Event model includes started/navigation/console/driver/auth-persisted/completed signals for integration with workers and provider adapters.
+**Goal**: Implement chat automation for the regular ChatGPT interface to support research workflows in [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md).
 
-M1.5. Mock provider web site for deterministic Playwright tests (3–4d)
+**Use Case**: The research agent in Long-Horizon Task Execution uses `chatgpt_deep_research` to query external AI for solutions when the implementation agent is stuck. This requires automating the regular ChatGPT chat interface (not Codex).
 
-- Build a minimal web server + pages that emulate Codex/Copilot/Cursor/Jules flows (forms, buttons, streaming endpoints).
-- Wire Playwright driver to target the mock host via config/flag. **Use the Node.js runtime and Playwright/browser binaries shipped with the Electron app**, not system Node; keep npm/pnpm/yarn installs aligned with the electron-app package set.
-- Add integration tests that drive the mock site headless in CI to validate adapters and streaming without external dependencies.
-- Acceptance: CI job `cloud-automation-mock` green; adapters extract results and stream tokens from the mock site for all providers.
-- Execution note: run mock-site Playwright tests from the Electron app yarn root (`cd electron-app && just test-cloud-automation-playwright-mock`) so module resolution picks up the Electron-shipped Playwright and browsers.
+**Deliverables:**
 
-Verification (M1.5)
+- [ ] `ChatGptChatAdapter` implementing `ChatInterface` trait
+- [ ] Selectors for ChatGPT chat interface:
+  - Input: `[data-testid="prompt-textarea"]` or `#prompt-textarea`
+  - Submit: `[data-testid="send-button"]`
+  - Response: `.markdown` or `[data-message-author-role="assistant"]`
+  - Streaming: `[data-testid="stop-button"]` (visible while generating)
+- [ ] `ah chat submit` CLI command (see [CLI Commands](#cli-commands))
+- [ ] Response extraction with markdown preservation
+- [ ] Timeout handling for long responses
 
-- [x] Playwright mock cloud-agent-service smoke: Electron-launched via Playwright `_electron`, drives Codex/Copilot/Cursor/Jules mock pages, asserts incremental stream tokens and echoed results.
-- [x] Rust integration: bundled Playwright (Electron) driver hits the mock provider site and streams driver events end-to-end into Rust (`driver_launches_bundled_playwright_against_mock_site`).
-- [x] JS automation shell test: `just test-cloud-automation-playwright-mock` compiles the mock Playwright harness against the packaged Electron app and drives the mock provider site through the automation iframe inside the hidden shell.
+**Mock Test:**
 
-M2. Provider-specific adapters with streaming (6–8d)
+- [ ] Update mock site with `/chat/chatgpt` endpoint
+- [ ] Playwright test submits prompt, waits for streaming complete, extracts response
 
-- Implement adapters for each cloud provider: OpenAI Codex (ChatGPT), GitHub Copilot, Cursor Claude, Google Jules.
-- Add provider-specific navigation, task submission, result extraction, and custom streaming for real-time monitoring.
-- Implement provider detection and automatic adapter selection.
-- Integrate with CLI monitoring commands (`ah agent follow-cloud-task`).
-- Success criteria (integration tests):
-  - Each provider adapter can submit tasks, extract results, and stream progress.
-  - Provider auto-detection works reliably.
-  - Real-time streaming connections establish between local CLI and cloud workers.
-  - Error handling for authentication failures, rate limits, and streaming issues.
+**Success Criteria (automated tests):**
 
-Implementation Details (M2 — progress)
+- [ ] Mock chat page works with ChatGPT selectors
+- [ ] `ChatGptChatAdapter` passes trait tests
+- [ ] Response text is correctly extracted from mock
 
-- Driver NDJSON parsing and stdin payload plumbing are in place, allowing provider adapters to send tasks to the JS/TS driver and receive structured events without changing the Rust event surface.
-- Provider adapters added (Codex, Copilot, Cursor/Claude, Google Jules) with default registry, host detection, provider payload builders, and driver-event decoding into typed streaming events.
-- Playwright driver now launches the packaged Electron app via `_electron` and drives provider pages inside a dedicated automation shell window that embeds the target page in an automation iframe (and optional webview for user display). The shell stays hidden by default and can be surfaced (via IPC) when user interaction is required (e.g., login). No standalone Chromium/Nix fallback remains.
-- `cloud-worker` is now a thin binary; main logic lives in the library and bridges automation events to NDJSON for CLI/TUI streaming; supports mock mode for CI.
+**See**: [ChatGPT.status.md](Cloud-Providers/ChatGPT.status.md) for full details.
 
-Outstanding Tasks (M2)
+---
 
-- [ ] Implement provider-specific navigation/task flows in the JS/TS driver and surface structured results (current driver uses deterministic mock flow and mock site).
-- [ ] Validate/confirm host detection domains for all providers (Codex/ChatGPT, Copilot, Cursor/Claude, Google Jules) against production endpoints.
-- [ ] Harden real-time streaming bridge with end-to-end CLI/TUI monitoring against real providers.
-- [ ] Add integration tests that run the Playwright driver against the mock provider site per provider and assert result extraction/streaming.
-- [ ] Add CI entry to exercise the driver + adapters in headless mode across Linux/macOS/Windows (mock site plus real-provider smoke when available).
-- [x] Switch Playwright launch to use Electron-bundled browser binaries (not nix-installed headless shell) per [Driving-Electron-with-Playwright.md](../Research/Electron-Packaging/Driving-Electron-with-Playwright.md); Electron is now the only supported runtime (no Nix/system fallbacks).
+#### M2.1–M2.7: Service-Specific Adapters
 
-Acceptance checklist (M2)
+Each adapter is documented in its respective status file:
 
-- [ ] OpenAI Codex adapter functional on ChatGPT platform
-- [ ] GitHub Copilot adapter working
-- [ ] Cursor Claude adapter operational
-- [ ] Google Jules adapter implemented
-- [ ] Real-time streaming working for all providers
+- **M2.1 OpenAI Codex**: [ChatGPT.status.md](Cloud-Providers/ChatGPT.status.md) — workspace/branch selection, "Code" button, task streaming
+- **M2.2 Claude Code for Web**: [Claude-Code-Web.status.md](Cloud-Providers/Claude-Code-Web.status.md) — claude.ai/code interface, task assignment, PR creation
+- **M2.3 Google Jules**: [Jules.status.md](Cloud-Providers/Jules.status.md) — jules.google, async execution, GitHub integration
+- **M2.4 GitHub Copilot**: [Copilot.status.md](Cloud-Providers/Copilot.status.md) — copilot.github.com, agent mode, issue assignment
+- **M2.5 Cursor Web**: [Cursor.status.md](Cloud-Providers/Cursor.status.md) — cursor.com/agents, background tasks, Slack integration
+- **M2.6 Google Gemini**: [Gemini.status.md](Cloud-Providers/Gemini.status.md) — gemini.google.com, Code Assist agent mode
+- **M2.7 xAI Grok**: [Grok.status.md](Cloud-Providers/Grok.status.md) — grok.x.ai, Grok Studio, code execution
 
-M3. CLI integration and monitoring (4–6d)
+---
 
-- Integrate cloud automation into main CLI (`ah agent run --cloud-*`).
-- Implement `ah agent follow-cloud-task` for browser stream monitoring.
-- Add TUI integration for cloud agent progress alongside local activities.
-- Success criteria (CLI tests):
-  - Cloud agent commands work end-to-end from task submission to completion.
-  - Monitoring commands display real-time progress.
-  - Error states and completion properly communicated to user.
+### Phase 3: CLI Integration
 
-Acceptance checklist (M3)
+#### M3. CLI Commands and Monitoring (🚧 PENDING)
 
-- [ ] Cloud agent CLI commands fully integrated
-- [ ] Browser stream monitoring working
-- [ ] TUI integration functional
+**Goal**: Integrate cloud automation into the AH CLI with commands for task submission, monitoring, and chat interaction.
 
-M4. Advanced features and hardening (3–5d)
+##### CLI Commands
 
-- Add advanced browser automation features: retry logic, anti-detection measures (including Electron-specific fingerprints such as UA/UA-CH headers, window sizing, and feature flags).
-- Implement comprehensive error handling and recovery.
-- Add performance optimizations and resource management.
-- Success criteria (system tests):
-  - Robust error recovery for network issues and authentication failures.
-  - Performance meets latency targets for cloud agent execution.
-  - Resource usage bounded and configurable.
+**Cloud Task Commands** (from [CLI.md](CLI.md)):
 
-Acceptance checklist (M4)
+```
+ah task --agent cloud-codex|cloud-copilot|cloud-cursor|cloud-jules
+        --workspace <NAME>
+        --browser-profile <PROFILE>
+        [--chatgpt-username <EMAIL>]  # Codex only
+        <TASK_DESCRIPTION>
 
-- [ ] Error recovery and retry logic robust
-- [ ] Performance optimizations implemented
-- [ ] Resource management and limits working
+DESCRIPTION
+  Submit a task to a cloud coding agent. Returns a task ID for monitoring.
 
-### Overall success criteria
+OPTIONS
+  --agent <TYPE>           Cloud agent type (required)
+  --workspace <NAME>       Workspace/repository name
+  --browser-profile <NAME> Agent browser profile for authentication
+  --chatgpt-username <EMAIL> Filter profiles by ChatGPT username (Codex only)
+  --branch <NAME>          Target branch (optional)
+```
 
-- All supported cloud agent types (cloud-codex, cloud-copilot, cloud-cursor, cloud-jules) work end-to-end.
-- Browser automation reliably handles authentication and task execution.
-- Real-time streaming provides monitoring and control of cloud agent execution.
-- Integration with agent browser profiles seamless and transparent to users.
-- CLI commands provide consistent experience between local and cloud agents.
+```
+ah agent follow-cloud-task <TASK_ID>
+        [--browser-profile <NAME>]
+        [--refresh-interval <SEC>]
+        [--output-format text|json]
 
-### Test strategy & tooling
+DESCRIPTION
+  Monitor a cloud agent task by translating live browser output to terminal.
 
-- Unit tests for `agent-browser-profiles` crate: directory resolution, metadata validation, profile discovery.
-- Unit tests for individual provider adapters and core components.
-- Integration tests for full browser automation workflows with mock cloud platforms.
-- System tests for end-to-end CLI workflows with real cloud platforms (where feasible).
-- Browser automation testing using Playwright with isolated test profiles.
-- Cross-platform CI matrix: GitHub Actions with Windows/macOS/Ubuntu runners.
-- Agent browser profile integration tests with mock authentication states.
+OPTIONS
+  --browser-profile <NAME>     Browser profile for monitoring context
+  --refresh-interval <SEC>     Output refresh interval (default: 5)
+  --output-format <FORMAT>     Display format (default: text)
+```
 
-### Deliverables
+**Chat Commands** (NEW for research integration):
 
-- Cloud automation Rust crates: agent-browser-profiles, cloud-automation-core, cloud-providers.
-- cloud-worker binary for browser automation execution.
-- Updated AH CLI with cloud agent support and monitoring commands.
-- Comprehensive integration with agent browser profiles system.
-- Documentation and examples for cloud agent usage.
+```
+ah chat submit --service chatgpt|gemini|grok|claude
+               --browser-profile <PROFILE>
+               [--timeout <SEC>]
+               <PROMPT>
 
-### Risks & mitigations
+DESCRIPTION
+  Submit a prompt to a chat AI service and return the response.
+  Used by the research agent in Long-Horizon Task Execution.
 
-- Cloud platform API changes: Provider-specific adapters isolated for easy updates; comprehensive monitoring for breakage detection.
-- Browser automation detection: Anti-detection measures, fallback to manual authentication flows.
-- Authentication complexity: Agent browser profiles provide consistent authentication state management.
-- Runtime compatibility: Track Electron/Node versions to remain within Playwright’s supported matrix; gate upgrades with CI checks.
-- Network reliability: Robust retry logic and streaming recovery mechanisms.
+OPTIONS
+  --service <NAME>         Chat service (required)
+  --browser-profile <NAME> Browser profile for authentication
+  --timeout <SEC>          Response timeout (default: 120)
+  --stream                 Stream response tokens as they arrive
+```
 
-### Parallelization notes
+```
+ah agent ask-expert [--service chatgpt|gemini]
+                    [--browser-profile <PROFILE>]
 
-- M0 (`agent-browser-profiles` crate) can proceed independently as foundation.
-- M0.E (Electron host + RPC) can start after M0 and before core automation work.
-- M1 (core automation) can start after M0 for basic profile integration.
-- M2 (provider adapters with streaming) can proceed in parallel with M1 once core is stable.
-- M3 (CLI integration) requires M1–M2 to be stable.
-- M4 (hardening) proceeds after all core functionality is working.
+DESCRIPTION
+  Submit a research brief via stdin and return expert feedback on stdout.
+  Reads the research brief from stdin, submits to the specified service,
+  and outputs the response to stdout.
+```
 
-### Status tracking
+##### Configuration Keys
 
-- M0: complete
-- M0.E: pending
-- M1: pending
-- M2: pending
-- M3: pending
-- M4: pending
+From [Configuration.md](Configuration.md):
+
+```toml
+[cloud_automation]
+browser-automation = true              # Enable/disable browser automation
+browser-profile = "default"            # Default browser profile name
+chatgpt-username = "user@example.com"  # Default ChatGPT username for Codex
+
+[cloud_automation.workspaces]
+codex-workspace = "main"               # Default Codex workspace
+copilot-workspace = "main"             # Default Copilot workspace
+cursor-workspace = "main"              # Default Cursor workspace
+jules-workspace = "main"               # Default Jules workspace
+
+[research]
+external_targets = ["web_search", "chatgpt_deep_research"]
+browser_profile = "research-agent"     # Profile for research queries
+timeout = "30m"
+```
+
+##### Environment Variables
+
+| Variable                | Description                                    |
+| ----------------------- | ---------------------------------------------- |
+| `AH_BROWSER_AUTOMATION` | Enable/disable browser automation (true/false) |
+| `AH_BROWSER_PROFILE`    | Override default browser profile               |
+| `AH_CHATGPT_USERNAME`   | Default ChatGPT username for profile discovery |
+
+**Deliverables:**
+
+- [ ] `ah task --agent cloud-*` command implementation
+- [ ] `ah agent follow-cloud-task` command implementation
+- [ ] `ah chat submit` command implementation
+- [ ] `ah agent ask-expert` command implementation
+- [ ] Configuration loading from `ah.toml`
+- [ ] TUI integration for cloud task progress
+
+**Success Criteria (automated tests):**
+
+- [ ] CLI commands parse arguments correctly
+- [ ] `--help` output matches specification
+- [ ] Mock mode works without Electron for unit tests
+- [ ] Config file overrides environment variables
+
+**Test Command:**
+
+```bash
+just test-rust-single cli_cloud_task
+just test-rust-single cli_chat_submit
+```
+
+---
+
+### Phase 4: Hardening
+
+#### M4. Advanced Features (🚧 PENDING)
+
+**Goal**: Production-ready browser automation with anti-detection, retry logic, and performance optimization.
+
+**Deliverables:**
+
+- [ ] Retry logic for transient failures (network, timeout, rate limit)
+- [ ] Anti-detection measures:
+  - Electron-specific UA/UA-CH header normalization
+  - Window sizing variation
+  - Feature flag masking
+  - Human-like input timing
+- [ ] Error recovery for authentication failures
+- [ ] Performance monitoring and optimization
+- [ ] Resource usage limits (concurrent sessions, memory)
+
+**Success Criteria (automated tests):**
+
+- [ ] Retry logic handles simulated network failures
+- [ ] Headers match expected fingerprint
+- [ ] Resource limits are enforced
+- [ ] Performance metrics are collected
+
+---
+
+### Integration with Long-Horizon Task Execution
+
+This infrastructure supports the research integration described in [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md):
+
+**Research Agent Flow:**
+
+1. Implementation agent gets stuck on a technical challenge
+2. Coordinator detects abandonment and prepares research brief
+3. Research agent invokes `ah agent ask-expert` with the brief
+4. `ask-expert` uses browser automation to submit the brief to ChatGPT/Gemini
+5. Response is captured and returned to the research agent
+6. Research agent forks the session and injects helpful feedback
+
+**Configuration in `ah.toml`:**
+
+```toml
+[research]
+enabled = true
+trigger_after_revisions = 2
+agent_model = "sonnet"
+external_targets = ["web_search", "chatgpt_deep_research"]
+browser_profile = "research-agent"
+timeout = "30m"
+```
+
+---
+
+### Test Strategy
+
+#### Unit Tests (no external dependencies)
+
+- Profile resolution, metadata validation, discovery
+- Adapter detection, selector validation, event parsing
+- CLI argument parsing, config loading
+
+#### Mock Integration Tests (deterministic, CI-safe)
+
+- Playwright against mock provider site
+- Full automation flow with simulated responses
+- Streaming event verification
+
+#### Live Integration Tests (optional, feature-flagged)
+
+- Real provider automation with manual profiles
+- Skipped in CI, enabled locally with `--features live-tests`
+
+#### Test Commands
+
+```bash
+# All Rust tests (unit + mock integration)
+just test-rust
+
+# Single test
+just test-rust-single <test_name>
+
+# Playwright mock tests
+just test-cloud-automation-playwright-mock
+
+# Lint and format
+just lint-rust
+pre-commit run --all-files
+```
+
+---
+
+### Status Tracking
+
+| Milestone | Status      | Last Updated          |
+| --------- | ----------- | --------------------- |
+| M0        | ✅ Complete | 2025-12-06            |
+| M0.MCP    | ✅ Complete | 2026-01-21            |
+| M0.L      | 🚧 Pending  | —                     |
+| M0.V      | 🚧 Pending  | —                     |
+| M0.1      | 🚧 Pending  | —                     |
+| M0.2      | 🚧 Pending  | —                     |
+| M0.E      | 🚧 Pending  | —                     |
+| M1        | ✅ Complete | 2025-12-06            |
+| M1.5      | ✅ Complete | 2025-12-06            |
+| M2.0      | 🚧 Pending  | —                     |
+| M2.1–M2.7 | 🚧 Pending  | See per-service files |
+| M3        | 🚧 Pending  | —                     |
+| M4        | 🚧 Pending  | —                     |
+
+---
 
 ### References
 
-- See [CLI.md](CLI.md) for cloud agent command specifications.
-- See [Agent-Browser-Profiles.md](Agent Browsers/Agent-Browser-Profiles.md) for profile integration requirements.
-- Reference implementations in `reference_projects/` for browser automation patterns.
-- Electron GUI dev notes: Electron uses a localized Yarn root (`electron-app/.yarnrc.yml` with `nodeLinker: node-modules`) so Playwright/Electron runs resolve deps without PnP. Native addon work is currently removed/paused; browser automation should target the minimal Electron shell until shared WebUI asset packaging is implemented (see Agent-Harbor-GUI.status.md milestone M7).
+- [Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md) — Profile specification
+- [CLI.md](CLI.md) — Cloud agent command specifications
+- [Configuration.md](Configuration.md) — Configuration keys and environment variables
+- [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) — Research integration requirements
+- [Agent-Harbor-GUI.status.md](Agent-Harbor-GUI.status.md) — Electron app development status
+
+**External References (services):**
+
+- [OpenAI Codex](https://openai.com/codex/) — Cloud coding agent on ChatGPT
+- [Claude Code for Web](https://www.anthropic.com/claude-code) — Anthropic's async coding agent
+- [Google Jules](https://jules.google/) — Google's autonomous coding agent
+- [GitHub Copilot](https://github.com/features/copilot) — Agent mode and coding agent
+- [Cursor Agents](https://cursor.com/agents) — Web app for background coding agents
+- [Gemini Code Assist](https://codeassist.google/) — Google's AI coding assistant
+- [Grok](https://x.ai/news/grok-4) — xAI's coding and chat AI
