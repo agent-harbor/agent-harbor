@@ -19,6 +19,7 @@
   #   username: The primary user account to create
   #   sshPublicKey: SSH public key for key-based authentication
   #   sshPort: Port for SSH server (default: 22)
+  #   installNix: Whether to install Nix multi-user daemon (default: false)
   #
   # Returns: A derivation containing user-data and meta-data files
   #
@@ -28,6 +29,7 @@
   #     username = "agent";
   #     sshPublicKey = "ssh-ed25519 AAAAC3...";
   #     sshPort = 22;
+  #     installNix = true;
   #   }
   makeCloudInitConfig =
     {
@@ -35,6 +37,7 @@
       username,
       sshPublicKey,
       sshPort ? 22,
+      installNix ? false,
     }:
     let
       # Cloud-init user-data configuration in YAML format
@@ -73,11 +76,76 @@
         package_update: true
         package_upgrade: false  # Don't upgrade to save time on first boot
 
-        # Configure SSH to listen on the specified port if not default
-        ${lib.optionalString (sshPort != 22) ''
+        # Install required packages for Nix installation (if needed)
+        # The Nix installer requires curl and other basic utilities
+        ${lib.optionalString installNix ''
+          packages:
+            - curl
+            - xz-utils
+        ''}
+
+        # Run commands during first boot
+        # These commands are executed after the user is created and packages are installed
+        # Reference: https://cloudinit.readthedocs.io/en/latest/reference/modules.html#runcmd
+        ${lib.optionalString (sshPort != 22 || installNix) ''
           runcmd:
-            - sed -i 's/^#Port 22/Port ${toString sshPort}/' /etc/ssh/sshd_config
-            - systemctl restart sshd
+        ''}
+        ${lib.optionalString (sshPort != 22) ''
+          # Configure SSH to listen on the specified port
+          - sed -i 's/^#Port 22/Port ${toString sshPort}/' /etc/ssh/sshd_config
+          - systemctl restart sshd
+        ''}
+        ${lib.optionalString installNix ''
+          # Install Nix package manager (multi-user installation)
+          #
+          # We use the official Nix installer which:
+          # 1. Creates the /nix directory and sets up the Nix store
+          # 2. Creates build users (nixbld1, nixbld2, ...) for sandboxed builds
+          # 3. Installs and starts the nix-daemon systemd service
+          # 4. Configures shell profiles to source Nix environment
+          #
+          # The --daemon flag enables multi-user installation (required for production use)
+          # The --yes flag makes the installation non-interactive (required for automation)
+          #
+          # Why multi-user installation:
+          # - Sandboxed builds: Each build runs as a separate user for security
+          # - System-wide installation: All users can access Nix
+          # - Nix daemon: Manages builds and store operations centrally
+          #
+          # Reference: https://nixos.org/manual/nix/stable/installation/multi-user.html
+          # Installer source: https://github.com/NixOS/nix/blob/master/scripts/install-multi-user.sh
+          - |
+            echo "Installing Nix package manager..."
+
+            # Set HOME for the installer script (required for multi-user installation)
+            # The cloud-init runcmd context doesn't have HOME set by default
+            export HOME=/root
+
+            # Download and run the official Nix installer
+            # Using --daemon for multi-user installation (creates nix-daemon service)
+            # Using --yes for non-interactive installation
+            curl -L https://nixos.org/nix/install | sh -s -- --daemon --yes
+
+            # Verify installation succeeded by checking for /nix/store
+            if [ ! -d /nix/store ]; then
+              echo "ERROR: Nix installation failed - /nix/store does not exist" >&2
+              exit 1
+            fi
+
+            # Verify nix-daemon service is running
+            if ! systemctl is-active --quiet nix-daemon; then
+              echo "ERROR: Nix daemon is not running" >&2
+              exit 1
+            fi
+
+            # Source Nix environment for all users by creating daemon config
+            # This ensures nix commands are available in PATH
+            # The installer already sets this up, but we verify it exists
+            if [ ! -f /etc/profile.d/nix.sh ]; then
+              echo "WARNING: /etc/profile.d/nix.sh not found after installation" >&2
+            fi
+
+            echo "Nix installation complete"
         ''}
 
         # Final message to indicate cloud-init has completed
