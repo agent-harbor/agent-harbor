@@ -20,6 +20,7 @@
   #   sshPublicKey: SSH public key for key-based authentication
   #   sshPort: Port for SSH server (default: 22)
   #   installNix: Whether to install Nix multi-user daemon (default: false)
+  #   ahFollowerdPath: Optional path to ah-followerd binary to deploy (default: null)
   #
   # Returns: A derivation containing user-data and meta-data files
   #
@@ -30,6 +31,7 @@
   #     sshPublicKey = "ssh-ed25519 AAAAC3...";
   #     sshPort = 22;
   #     installNix = true;
+  #     ahFollowerdPath = "${ah-followerd}/bin/ah-followerd";
   #   }
   makeCloudInitConfig =
     {
@@ -38,8 +40,20 @@
       sshPublicKey,
       sshPort ? 22,
       installNix ? false,
+      ahFollowerdPath ? null,
     }:
     let
+      # Base64-encode ah-followerd binary if provided
+      # Cloud-init's write_files module supports base64 encoding for binary files
+      # Reference: https://cloudinit.readthedocs.io/en/latest/reference/modules.html#write-files
+      ahFollowerdBase64 =
+        if ahFollowerdPath != null then
+          pkgs.runCommand "ah-followerd-base64" { } ''
+            base64 -w 0 ${ahFollowerdPath} > $out
+          ''
+        else
+          null;
+
       # Cloud-init user-data configuration in YAML format
       # This configures the initial user, SSH access, and basic system settings
       userData = pkgs.writeText "user-data" ''
@@ -75,6 +89,19 @@
         # This ensures we have access to the latest packages
         package_update: true
         package_upgrade: false  # Don't upgrade to save time on first boot
+
+        # Deploy ah-followerd binary if provided
+        # The write_files module allows us to write arbitrary files during cloud-init
+        # We use base64 encoding for binary files to ensure correct transfer
+        # Reference: https://cloudinit.readthedocs.io/en/latest/reference/modules.html#write-files
+        ${lib.optionalString (ahFollowerdPath != null) ''
+          write_files:
+            - path: /usr/local/bin/ah-followerd
+              permissions: '0755'
+              owner: root:root
+              encoding: b64
+              content: ${builtins.readFile ahFollowerdBase64}
+        ''}
 
         # Install required packages for Nix installation (if needed)
         # The Nix installer requires curl and other basic utilities

@@ -40,6 +40,7 @@ in
   #   cpus: Number of CPU cores (default: 2)
   #   diskSize: Virtual disk size (default: "20G")
   #   installNix: Install Nix package manager via cloud-init (default: false)
+  #   ahFollowerdPath: Optional path to ah-followerd binary to deploy (default: null)
   #
   # Returns: A derivation with:
   #   - $out/disk.qcow2: The VM disk image
@@ -55,6 +56,7 @@ in
   #     username = "agent";
   #     sshPort = 2224;
   #     installNix = true;
+  #     ahFollowerdPath = "${ah-followerd}/bin/ah-followerd";
   #   }
   makeLinuxVM =
     {
@@ -67,14 +69,21 @@ in
       cpus ? 2,
       diskSize ? "20G",
       installNix ? false,
+      ahFollowerdPath ? null,
     }:
     let
       # Generate SSH key pair for VM access
       sshKey = cloudInit.generateTestSSHKey { name = "${name}-key"; };
 
       # Generate cloud-init configuration with the SSH public key
+      # Pass ahFollowerdPath to deploy the binary if provided
       cloudInitConfig = cloudInit.makeCloudInitConfig {
-        inherit hostname username installNix;
+        inherit
+          hostname
+          username
+          installNix
+          ahFollowerdPath
+          ;
         sshPublicKey = sshKey.publicKey;
         sshPort = 22; # VM internal port (always 22, we forward to sshPort)
       };
@@ -202,19 +211,26 @@ in
 
     in
     pkgs.runCommand name
-      {
-        # Include necessary build tools
-        nativeBuildInputs = [ pkgs.qemu_kvm ];
+      (
+        {
+          # Include necessary build tools
+          nativeBuildInputs = [ pkgs.qemu_kvm ];
 
-        # Metadata for the VM package
-        meta = {
-          description = "${name} - Linux VM for multi-OS testing";
-          platforms = [
-            "x86_64-linux"
-            "aarch64-linux"
-          ];
-        };
-      }
+          # Metadata for the VM package
+          meta = {
+            description = "${name} - Linux VM for multi-OS testing";
+            platforms = [
+              "x86_64-linux"
+              "aarch64-linux"
+            ];
+          };
+        }
+        // (
+          # If ahFollowerdPath is provided, add it as a build input
+          # This ensures Nix tracks the dependency and rebuilds the VM when the binary changes
+          if ahFollowerdPath != null then { inherit ahFollowerdPath; } else { }
+        )
+      )
       ''
         mkdir -p $out/bin
         mkdir -p $out/ssh-key
@@ -242,7 +258,11 @@ in
         ${name} - Ubuntu VM for Multi-OS Testing
         =========================================
 
-        This package contains a pre-configured Ubuntu VM with cloud-init setup.${lib.optionalString installNix "\nNix package manager is pre-installed via cloud-init."}
+        This package contains a pre-configured Ubuntu VM with cloud-init setup.${lib.optionalString installNix "\nNix package manager is pre-installed via cloud-init."}${
+          lib.optionalString (
+            ahFollowerdPath != null
+          ) "\nah-followerd binary is deployed to /usr/local/bin/ah-followerd."
+        }
 
         Quick Start:
         -----------
@@ -251,7 +271,10 @@ in
 
         SSH Access:
         ----------
-        ssh -p ${toString sshPort} -i ssh-key/id_ed25519 ${username}@localhost
+        ssh -p ${toString sshPort} -i ssh-key/id_ed25519 ${username}@localhost${
+          lib.optionalString (ahFollowerdPath != null)
+            "\n\nVerify ah-followerd:\n  ssh -p ${toString sshPort} -i ssh-key/id_ed25519 ${username}@localhost '/usr/local/bin/ah-followerd --version'"
+        }
 
         Files:
         -----
@@ -266,7 +289,11 @@ in
         Username: ${username}
         SSH Port: ${toString sshPort} (host) -> 22 (VM)
         Memory: ${toString memory} MB
-        CPUs: ${toString cpus}${lib.optionalString installNix "\nNix: Installed (multi-user daemon)"}
+        CPUs: ${toString cpus}${lib.optionalString installNix "\nNix: Installed (multi-user daemon)"}${
+          lib.optionalString (
+            ahFollowerdPath != null
+          ) "\nah-followerd: Deployed to /usr/local/bin/ah-followerd"
+        }
 
         Note: First boot may take ${
           if installNix then

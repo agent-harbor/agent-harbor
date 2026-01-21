@@ -316,6 +316,62 @@
                     license = licenses.mit;
                   };
                 };
+                # Build ah-followerd binary from the workspace
+                # This is the follower daemon for multi-OS fleet testing
+                # We wrap it with patchelf to make it use the system dynamic linker
+                # so it can run in Ubuntu VMs without Nix store dependencies
+                ah-followerd-binary-unwrapped = pkgs.rustPlatform.buildRustPackage rec {
+                  pname = "ah-followerd";
+                  version = "0.1.0";
+                  src = rustWorkspaceSource;
+                  cargoLock = {
+                    lockFile = ./Cargo.lock;
+                    outputHashes = {
+                      "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+                      "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+                      "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+                    };
+                  };
+                  nativeBuildInputs = [ pkgs.pkg-config ];
+                  buildInputs = [
+                    pkgs.openssl
+                    pkgs.zlib
+                  ]
+                  ++ pkgs.lib.optionals hostIsLinux [ pkgs.libseccomp ];
+                  cargoBuildFlags = [
+                    "--bin"
+                    "ah-followerd"
+                  ];
+                  doCheck = false; # Skip tests for faster builds
+                  meta = with pkgs.lib; {
+                    description = "Agent Harbor Follower Daemon for multi-OS testing";
+                    license = licenses.mit;
+                    mainProgram = "ah-followerd";
+                  };
+                };
+                # Patch ah-followerd to use the system dynamic linker
+                # This allows it to run in Ubuntu VMs without requiring the Nix store
+                # We use patchelf to change the interpreter to /lib64/ld-linux-x86-64.so.2
+                # which is the standard dynamic linker location on most Linux distributions
+                ah-followerd-binary =
+                  pkgs.runCommand "ah-followerd-patched"
+                    {
+                      nativeBuildInputs = [ pkgs.patchelf ];
+                    }
+                    ''
+                      mkdir -p $out/bin
+                      cp ${ah-followerd-binary-unwrapped}/bin/ah-followerd $out/bin/ah-followerd
+                      chmod +w $out/bin/ah-followerd
+
+                      # Patch the interpreter to use the standard system dynamic linker
+                      # Ubuntu 24.04 uses /lib64/ld-linux-x86-64.so.2 as the dynamic linker
+                      patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/ah-followerd
+
+                      # Remove rpath references to Nix store (not needed since Ubuntu has the libs)
+                      patchelf --remove-rpath $out/bin/ah-followerd || true
+
+                      chmod -w $out/bin/ah-followerd
+                    '';
                 # Combine both binaries into the agent-harbor package
                 agent-harbor = pkgs.symlinkJoin {
                   name = "agent-harbor";
@@ -408,10 +464,34 @@
                     }
                   else
                     null;
+
+                # Ubuntu 24.04 VM with Nix and ah-followerd pre-installed
+                # This VM extends ubuntu-2404-vm-with-nix with the ah-followerd binary
+                # deployed to /usr/local/bin/ah-followerd during cloud-init.
+                # The binary is installed with correct permissions (755) and ownership (root:root).
+                # User: agent (key-based auth only)
+                # Boot time: <90 seconds (includes Nix installation + binary deployment)
+                ubuntu-2404-vm-with-followerd =
+                  if hostIsLinux then
+                    linuxVMBuilder.makeLinuxVM {
+                      name = "ubuntu-2404-vm-with-followerd";
+                      cloudImage = ubuntu-cloud-image-2404;
+                      hostname = "ubuntu-follower";
+                      username = "agent";
+                      sshPort = 2224;
+                      memory = 2048;
+                      cpus = 2;
+                      diskSize = "20G";
+                      installNix = true;
+                      ahFollowerdPath = "${ah-followerd-binary}/bin/ah-followerd";
+                    }
+                  else
+                    null;
               in
               {
                 ah = ah-binary;
                 ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
+                ah-followerd = ah-followerd-binary;
                 agent-harbor = agent-harbor;
                 sandbox-tools = sandbox-tools;
                 legacy-cloud-agent-utils = legacy-cloud-agent-utils;
@@ -426,6 +506,12 @@
               // (
                 if hostIsLinux && ubuntu-2404-vm-with-nix != null then
                   { ubuntu-2404-vm-with-nix = ubuntu-2404-vm-with-nix; }
+                else
+                  { }
+              )
+              // (
+                if hostIsLinux && ubuntu-2404-vm-with-followerd != null then
+                  { ubuntu-2404-vm-with-followerd = ubuntu-2404-vm-with-followerd; }
                 else
                   { }
               )
