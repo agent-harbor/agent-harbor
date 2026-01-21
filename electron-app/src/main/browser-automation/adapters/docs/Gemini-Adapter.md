@@ -1,0 +1,590 @@
+# Gemini Adapter Design Document
+
+## Status: MUST IMPLEMENT
+
+This document specifies the Google Gemini adapter implementation. Implementers MUST follow
+this design and complete all milestones with their associated automated tests.
+
+## Service Overview
+
+| Property       | Value                                       |
+| -------------- | ------------------------------------------- |
+| Service ID     | `gemini`                                    |
+| Display Name   | Google Gemini                               |
+| Primary URL    | `https://gemini.google.com`                 |
+| Authentication | Google Account                              |
+| Guest Access   | Limited (sign-in prompt in sidebar)         |
+
+## Supported Features
+
+| Feature              | Supported | Tier Required | Notes                          |
+| -------------------- | --------- | ------------- | ------------------------------ |
+| `ExtendedThinking`   | Yes       | Advanced/Ultra| Deep Think mode                |
+| `DeepResearch`       | Yes       | Advanced      | Multi-step research with plan  |
+| `AgentMode`          | No        | -             | Not a native feature           |
+| `WebSearch`          | Yes       | Free          | Integrated search              |
+| `CodeExecution`      | Yes       | Free          | Code execution sandbox         |
+| `ImageGeneration`    | Yes       | Free          | Imagen integration             |
+| `FileUpload`         | Yes       | Free          | Images, documents              |
+| `VoiceInput`         | Yes       | Free          | Microphone button              |
+| `Artifacts`          | No        | -             | Not supported                  |
+| `Canvas`             | Yes       | Advanced      | Collaborative canvas           |
+| `ModelSelection`     | Yes       | Free          | Via "Mode picker" (Fast/Quality)|
+| `ChatHistory`        | Yes       | Free          | Requires sign-in               |
+| `ChatExport`         | No        | -             | Not directly supported         |
+| `ChatSharing`        | Yes       | Free          | Share conversation             |
+| `ExternalIntegrations`| Yes      | Advanced      | Google Workspace               |
+
+## Unique Features
+
+### Deep Research
+
+Gemini's Deep Research is a standout feature:
+
+- Creates multi-step research plan
+- Shows thinking panel with progress
+- Streams questions and answers iteratively
+- Provides source citations
+- Can run in background mode
+
+### Gems
+
+Custom personas/assistants:
+
+- Pre-configured for specific tasks
+- User can create custom Gems
+- Available in sidebar
+
+### Google Workspace Integration
+
+Connect to Google services:
+
+- Gmail
+- Google Drive
+- Google Calendar
+- Google Docs
+
+### Quality Modes
+
+- **Fast**: Quick responses, lower quality
+- **Quality**: Balanced
+- **Creative**: More elaborate responses
+
+## Selectors
+
+### Core Selectors
+
+```typescript
+import { selector, Selector } from '../selector';
+
+export const geminiSelectors = {
+  input: selector('div[role="textbox"][aria-label="Enter a prompt here"]')
+    .withFallback('[contenteditable="true"]')
+    .withDescription('Main prompt input'),
+
+  submit: selector('button[aria-label="Send message"]')
+    .withFallback('button:has-text("send")')
+    .withDescription('Send message button'),
+
+  stop: selector('button[aria-label="Stop"]').withDescription('Stop generation button'),
+
+  responseContainer: selector('[data-message-role="model"]')
+    .withFallback('.model-response')
+    .withDescription('Model response container'),
+
+  userMessage: selector('[data-message-role="user"]').withDescription('User message'),
+
+  assistantMessage: selector('[data-message-role="model"]').withDescription('Model message'),
+};
+```
+
+### Authentication Selectors
+
+```typescript
+export const geminiAuthSelectors = {
+  // Logged-in detection
+  loggedIn: [
+    'img[alt*="Google Account"]',
+    '[data-ogsr-up]', // Google account indicator
+  ],
+
+  // Logged-out detection
+  loggedOut: ['a[href*="ServiceLogin"]', 'button:has-text("Sign in")'],
+};
+```
+
+### Feature Selectors
+
+```typescript
+export const geminiFeatureSelectors = {
+  // Mode picker
+  modePicker: 'group[aria-label="Open mode picker"]',
+  modeButton: 'button:has-text("Fast"), button:has-text("Quality")',
+
+  // Deep Research
+  deepResearchToggle: 'button[aria-label="Deep Research"]',
+  researchPlanContainer: '[data-testid="research-plan"]',
+  researchStep: '[data-testid="research-step"]',
+  thinkingPanel: '[data-testid="thinking-panel"]',
+
+  // Gems
+  gemsButton: 'button[aria-label="Gems"]',
+  gemList: '[data-testid="gem-list"]',
+
+  // Upload
+  uploadButton: 'button[aria-label="Open upload file menu"]',
+  microphoneButton: 'button[aria-label="Microphone"]',
+};
+```
+
+## URL Patterns
+
+| Pattern                            | Description           |
+| ---------------------------------- | --------------------- |
+| `https://gemini.google.com/app`    | Main app / New chat   |
+| `https://gemini.google.com/app/{id}`| Existing conversation |
+| `https://gemini.google.com/app/download` | Download page    |
+
+## Implementation
+
+### GeminiAdapter Class
+
+```typescript
+import { Frame } from 'playwright';
+import { ChatServiceAdapter, LoginStatus, ChatFeature, ChatSession, MessageRole } from '../base-adapter';
+import { ChatStreamEvent, SubmitOptions, ChatResponse, ListChatsOptions, ChatSummary } from '../types';
+import { geminiSelectors, geminiAuthSelectors, geminiFeatureSelectors } from './selectors';
+import { ChatError } from '../errors';
+
+export class GeminiAdapter extends ChatServiceAdapter {
+  readonly serviceId = 'gemini';
+  readonly displayName = 'Google Gemini';
+  readonly primaryUrl = 'https://gemini.google.com/app';
+
+  private static readonly SUPPORTED_FEATURES = new Set<ChatFeature>([
+    ChatFeature.WebSearch,
+    ChatFeature.CodeExecution,
+    ChatFeature.ImageGeneration,
+    ChatFeature.FileUpload,
+    ChatFeature.VoiceInput,
+    ChatFeature.ModelSelection,
+    ChatFeature.ChatHistory,
+    ChatFeature.ChatSharing,
+    // Advanced features - detected dynamically
+    // ChatFeature.ExtendedThinking,
+    // ChatFeature.DeepResearch,
+    // ChatFeature.Canvas,
+    // ChatFeature.ExternalIntegrations,
+  ]);
+
+  supports(feature: ChatFeature): boolean {
+    return GeminiAdapter.SUPPORTED_FEATURES.has(feature);
+  }
+
+  supportedFeatures(): Set<ChatFeature> {
+    return new Set(GeminiAdapter.SUPPORTED_FEATURES);
+  }
+
+  availableModels() {
+    return [
+      { id: 'fast', displayName: 'Fast', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
+      { id: 'quality', displayName: 'Quality', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
+      { id: 'creative', displayName: 'Creative', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
+    ];
+  }
+
+  // === Selectors ===
+  inputSelector() { return geminiSelectors.input; }
+  submitSelector() { return geminiSelectors.submit; }
+  stopSelector() { return geminiSelectors.stop; }
+  responseContainerSelector() { return geminiSelectors.responseContainer; }
+  messageSelector(role: MessageRole) {
+    switch (role) {
+      case MessageRole.User: return geminiSelectors.userMessage;
+      case MessageRole.Assistant: return geminiSelectors.assistantMessage;
+      case MessageRole.System: return selector('[data-message-role="system"]');
+    }
+  }
+  streamingIndicatorSelector() { return geminiSelectors.stop; }
+  sidebarSelector() { return selector('[data-testid="conversation-list"]'); }
+  chatItemSelector() { return selector('[data-testid="conversation-item"]'); }
+  newChatSelector() { return selector('[data-testid="new-chat-button"]'); }
+
+  // === Implementation - see milestones below ===
+}
+```
+
+## Implementation Milestones
+
+### M-Gemini-0: Login Verification
+
+**Goal**: Verify that the browser profile is authenticated to Gemini.
+
+**Dependencies**: M0.L (Manual Login Setup)
+
+**Test**: `gemini-adapter.spec.ts::test_gemini_login_verification`
+
+```typescript
+import { test, expect } from '@playwright/test';
+import { GeminiAdapter } from '../src/main/browser-automation/adapters/gemini';
+import { playwrightManager } from '../src/main/browser-automation/playwright-manager';
+
+test('Gemini login verification', async () => {
+  const adapter = new GeminiAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const status = await adapter.verifyLogin(webview);
+  // Check for Google account avatar or sign-in prompt
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Detects authenticated state
+- [ ] Detects unauthenticated state
+- [ ] Handles partial auth (guest mode)
+
+---
+
+### M-Gemini-1: Chat History Listing
+
+**Goal**: List available chats from the sidebar.
+
+**Dependencies**: M-Gemini-0
+
+**Test**: `gemini-adapter.spec.ts::test_gemini_list_chats`
+
+```typescript
+test('Gemini list chats', async () => {
+  const adapter = new GeminiAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const chats = await adapter.listChats(webview, {});
+  // Verify chat summaries
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Returns list of chats
+- [ ] Extracts chat ID and title
+
+---
+
+### M-Gemini-2: Load Chat Messages
+
+**Goal**: Load and enumerate messages from a specific chat.
+
+**Dependencies**: M-Gemini-1
+
+**Test**: `gemini-adapter.spec.ts::test_gemini_load_chat_messages`
+
+```typescript
+test('Gemini load chat messages', async () => {
+  const adapter = new GeminiAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const chats = await adapter.listChats(webview, { limit: 1 });
+  if (chats.length > 0) {
+    const session = await adapter.loadChat(webview, chats[0].id);
+    expect(session.messages().length).toBeGreaterThan(0);
+  }
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Navigates to chat
+- [ ] Extracts messages
+- [ ] Identifies roles correctly
+
+---
+
+### M-Gemini-3: New Chat Creation
+
+**Goal**: Create a new chat session.
+
+**Dependencies**: M-Gemini-0
+
+**Test**: `gemini-adapter.spec.ts::test_gemini_new_chat`
+
+```typescript
+test('Gemini new chat', async () => {
+  const adapter = new GeminiAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const session = await adapter.newChat(webview);
+  expect(session.messages()).toHaveLength(0);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Creates new chat
+- [ ] Input is ready
+
+---
+
+### M-Gemini-4: Prompt Submission
+
+**Goal**: Submit a prompt and wait for response.
+
+**Dependencies**: M-Gemini-3
+
+**Test**: `gemini-adapter.spec.ts::test_gemini_submit_prompt`
+
+```typescript
+test('Gemini submit prompt', async () => {
+  const adapter = new GeminiAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  await adapter.newChat(webview);
+  const response = await adapter.submitAndWait(webview, 'What is 2+2?', {});
+  expect(response.content).toContain('4');
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Types prompt
+- [ ] Submits successfully
+- [ ] Waits for completion
+
+---
+
+### M-Gemini-5: Streaming Observation
+
+**Goal**: Observe streaming response events.
+
+**Dependencies**: M-Gemini-4
+
+**Test**: `gemini-adapter.spec.ts::test_gemini_streaming`
+
+```typescript
+test('Gemini streaming', async () => {
+  const adapter = new GeminiAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  await adapter.newChat(webview);
+  const events: ChatStreamEvent[] = [];
+  for await (const event of adapter.submitPrompt(webview, 'Count 1 to 5', {})) {
+    events.push(event);
+  }
+
+  expect(events.some(e => e.event === 'started')).toBe(true);
+  expect(events.some(e => e.event === 'completed')).toBe(true);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Yields started event
+- [ ] Yields text_delta events
+- [ ] Yields completed event
+
+---
+
+### M-Gemini-6: Quality Mode Selection
+
+**Goal**: Change the quality mode.
+
+**Dependencies**: M-Gemini-0
+
+**Test**: `gemini-adapter.spec.ts::test_gemini_quality_mode`
+
+```typescript
+test('Gemini quality mode', async () => {
+  const adapter = new GeminiAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const gemini = adapter as GeminiService;
+  await gemini.setQualityMode(webview, 'quality');
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Opens mode picker
+- [ ] Selects quality mode
+
+---
+
+### M-Gemini-7: Deep Research (Advanced)
+
+**Goal**: Use Deep Research for comprehensive queries.
+
+**Dependencies**: M-Gemini-5, Advanced subscription
+
+**Test**: `gemini-adapter.spec.ts::test_gemini_deep_research`
+
+```typescript
+test.skip('Gemini deep research (requires Advanced)', async () => {
+  const adapter = new GeminiAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  if (!adapter.supports(ChatFeature.DeepResearch)) {
+    return;
+  }
+
+  const events: ChatStreamEvent[] = [];
+  for await (const event of adapter.startDeepResearch(
+    webview,
+    'Latest developments in quantum computing 2025',
+    {},
+  )) {
+    events.push(event);
+  }
+
+  // Should see research plan and source events
+  const hasPlan = events.some(e => e.event === 'research_plan_created');
+  const hasSources = events.some(e => e.event === 'research_source');
+  expect(hasPlan || hasSources).toBe(true);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Activates research mode
+- [ ] Yields research plan events
+- [ ] Yields source events
+
+---
+
+### M-Gemini-8: Gems
+
+**Goal**: List and select Gems.
+
+**Dependencies**: M-Gemini-0
+
+**Test**: `gemini-adapter.spec.ts::test_gemini_gems`
+
+```typescript
+test('Gemini gems', async () => {
+  const adapter = new GeminiAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const gemini = adapter as GeminiService;
+  const gems = await gemini.listGems(webview);
+  console.log(`Available gems: ${JSON.stringify(gems)}`);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Lists available Gems
+- [ ] Can select a Gem
+
+---
+
+### M-Gemini-9: Google Workspace Integration (Advanced)
+
+**Goal**: Connect Google Workspace services.
+
+**Dependencies**: M-Gemini-0, Advanced subscription
+
+**Test**: `gemini-adapter.spec.ts::test_gemini_workspace_integration`
+
+```typescript
+test.skip('Gemini workspace integration (requires Advanced)', async () => {
+  const adapter = new GeminiAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const gemini = adapter as GeminiService;
+  await gemini.connectWorkspace(webview, ['gmail', 'drive']);
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Opens workspace settings
+- [ ] Connects services
+
+## Gemini-Specific Service Interface
+
+```typescript
+export type GeminiMode = 'fast' | 'quality' | 'creative';
+export type GoogleService = 'gmail' | 'drive' | 'calendar' | 'docs';
+
+export interface GemInfo {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface GeminiResearchOptions {
+  maxDurationMs?: number;
+  maxSources?: number;
+  background?: boolean;
+}
+
+export interface GeminiService extends ChatServiceAdapter {
+  /** Start Deep Research with custom options */
+  startDeepResearchExtended(
+    frame: Frame,
+    query: string,
+    options?: GeminiResearchOptions,
+  ): AsyncGenerator<ChatStreamEvent, void, unknown>;
+
+  /** List available Gems (custom personas) */
+  listGems(frame: Frame): Promise<GemInfo[]>;
+
+  /** Select a Gem */
+  selectGem(frame: Frame, gemId: string): Promise<void>;
+
+  /** Connect Google Workspace */
+  connectWorkspace(frame: Frame, services: GoogleService[]): Promise<void>;
+
+  /** Set quality mode (Fast, Quality, etc.) */
+  setQualityMode(frame: Frame, mode: GeminiMode): Promise<void>;
+}
+```
+
+## Milestone Dependency Graph
+
+```
+M-Gemini-0 (Login Verification)
+    |
+    +---> M-Gemini-1 (Chat History)
+    |        |
+    |        +---> M-Gemini-2 (Load Messages)
+    |
+    +---> M-Gemini-3 (New Chat)
+    |        |
+    |        +---> M-Gemini-4 (Prompt Submission)
+    |                 |
+    |                 +---> M-Gemini-5 (Streaming)
+    |                          |
+    |                          +---> M-Gemini-7 (Deep Research)
+    |
+    +---> M-Gemini-6 (Quality Mode)
+    |
+    +---> M-Gemini-8 (Gems)
+    |
+    +---> M-Gemini-9 (Workspace Integration)
+```
+
+## References
+
+- [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
+- [Gemini.status.md](../../../../../../specs/Public/Cloud-Providers/Gemini.status.md) - Status tracking
+- [Gemini Deep Research](https://ai.google.dev/gemini-api/docs/deep-research) - Deep Research API docs
