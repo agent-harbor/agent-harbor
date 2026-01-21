@@ -11,6 +11,40 @@ use ah_domain_types::{AgentChoice, TaskExecution, TaskState};
 use std::time::{Duration, Instant};
 use tracing::debug;
 
+/// How often to update the relative time display (in milliseconds)
+/// This is synced with the thought cycling interval for simplicity.
+const RELATIVE_TIME_UPDATE_INTERVAL_MS: u64 = 1500;
+
+/// Format a duration as a human-readable relative time string.
+///
+/// Displays time elapsed since task creation in a concise format:
+/// - Less than 60 seconds: "Xs ago"
+/// - Less than 60 minutes: "Xm ago"
+/// - Less than 24 hours: "Xh Ym ago" (or "Xh ago" if no minutes)
+/// - 24 hours or more: "Xd ago"
+///
+/// This provides an at-a-glance understanding of how long a task has been running
+/// or completed, which is more intuitive than absolute timestamps during demos.
+pub fn format_relative_time(duration: std::time::Duration) -> String {
+    let secs = duration.as_secs();
+    if secs < 60 {
+        format!("{}s ago", secs)
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins > 0 {
+            format!("{}h {}m ago", hours, mins)
+        } else {
+            format!("{}h ago", hours)
+        }
+    } else {
+        let days = secs / 86400;
+        format!("{}d ago", days)
+    }
+}
+
 /// Common agent thoughts to cycle through for demo purposes
 /// These thoughts create a dynamic, engaging visual effect in the TUI
 const AGENT_THOUGHTS: &[&str] = &[
@@ -173,6 +207,12 @@ pub struct TaskExecutionViewModel {
     pub current_thought_index: usize,
     /// Last time the thought was updated (for cycling logic)
     pub last_thought_update: Instant,
+    /// When this task card was created, used for computing relative time display.
+    /// This captures the instant when the ViewModel was created (which may differ
+    /// from when the underlying task was actually created in the backend).
+    pub created_at: Instant,
+    /// Last time the relative time display was updated
+    pub last_relative_time_update: Instant,
 }
 
 impl TaskExecutionViewModel {
@@ -309,6 +349,32 @@ impl TaskExecutionViewModel {
         } else {
             false
         }
+    }
+
+    /// Update the relative time display if enough time has elapsed.
+    /// Returns true if the timestamp was updated (requiring a redraw).
+    ///
+    /// The relative time is computed from `created_at` and stored in
+    /// `metadata.timestamp`. This provides a continuously updating display
+    /// like "5m ago" that changes as time passes.
+    pub fn update_relative_time(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed_since_update = now.duration_since(self.last_relative_time_update);
+
+        if elapsed_since_update >= Duration::from_millis(RELATIVE_TIME_UPDATE_INTERVAL_MS) {
+            let elapsed_since_creation = now.duration_since(self.created_at);
+            let new_timestamp = format_relative_time(elapsed_since_creation);
+
+            // Only mark as needing redraw if the timestamp actually changed
+            if new_timestamp != self.metadata.timestamp {
+                self.metadata.timestamp = new_timestamp;
+                self.last_relative_time_update = now;
+                self.needs_redraw = true;
+                return true;
+            }
+            self.last_relative_time_update = now;
+        }
+        false
     }
 }
 
@@ -596,4 +662,84 @@ pub fn process_activity_event(
     }
 
     modified
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_relative_time_seconds() {
+        // Less than 60 seconds
+        assert_eq!(format_relative_time(Duration::from_secs(0)), "0s ago");
+        assert_eq!(format_relative_time(Duration::from_secs(1)), "1s ago");
+        assert_eq!(format_relative_time(Duration::from_secs(30)), "30s ago");
+        assert_eq!(format_relative_time(Duration::from_secs(59)), "59s ago");
+    }
+
+    #[test]
+    fn test_format_relative_time_minutes() {
+        // 60 seconds to 59 minutes
+        assert_eq!(format_relative_time(Duration::from_secs(60)), "1m ago");
+        assert_eq!(format_relative_time(Duration::from_secs(90)), "1m ago"); // 1.5 minutes rounds down
+        assert_eq!(format_relative_time(Duration::from_secs(120)), "2m ago");
+        assert_eq!(format_relative_time(Duration::from_secs(300)), "5m ago");
+        assert_eq!(format_relative_time(Duration::from_secs(3599)), "59m ago");
+    }
+
+    #[test]
+    fn test_format_relative_time_hours() {
+        // 1 hour to 23 hours 59 minutes
+        assert_eq!(format_relative_time(Duration::from_secs(3600)), "1h ago");
+        assert_eq!(format_relative_time(Duration::from_secs(3660)), "1h 1m ago"); // 1 hour 1 minute
+        assert_eq!(
+            format_relative_time(Duration::from_secs(3600 + 30 * 60)),
+            "1h 30m ago"
+        ); // 1.5 hours
+        assert_eq!(format_relative_time(Duration::from_secs(7200)), "2h ago"); // 2 hours exactly
+        assert_eq!(
+            format_relative_time(Duration::from_secs(7200 + 23 * 60)),
+            "2h 23m ago"
+        ); // 2 hours 23 minutes
+        assert_eq!(
+            format_relative_time(Duration::from_secs(86399)),
+            "23h 59m ago"
+        ); // Just under 24 hours
+    }
+
+    #[test]
+    fn test_format_relative_time_days() {
+        // 24 hours and beyond
+        assert_eq!(format_relative_time(Duration::from_secs(86400)), "1d ago");
+        assert_eq!(
+            format_relative_time(Duration::from_secs(86400 * 2)),
+            "2d ago"
+        );
+        assert_eq!(
+            format_relative_time(Duration::from_secs(86400 * 7)),
+            "7d ago"
+        ); // 1 week
+        assert_eq!(
+            format_relative_time(Duration::from_secs(86400 * 30)),
+            "30d ago"
+        ); // ~1 month
+        assert_eq!(
+            format_relative_time(Duration::from_secs(86400 * 365)),
+            "365d ago"
+        ); // ~1 year
+    }
+
+    #[test]
+    fn test_format_relative_time_edge_cases() {
+        // Boundary conditions
+        assert_eq!(format_relative_time(Duration::from_secs(59)), "59s ago"); // Last second before minute
+        assert_eq!(format_relative_time(Duration::from_secs(60)), "1m ago"); // First second of minute
+        assert_eq!(format_relative_time(Duration::from_secs(3599)), "59m ago"); // Last second before hour
+        assert_eq!(format_relative_time(Duration::from_secs(3600)), "1h ago"); // First second of hour
+        assert_eq!(
+            format_relative_time(Duration::from_secs(86399)),
+            "23h 59m ago"
+        ); // Last second before day
+        assert_eq!(format_relative_time(Duration::from_secs(86400)), "1d ago"); // First second of day
+    }
 }

@@ -7380,6 +7380,10 @@ impl ViewModel {
                         had_changes = true;
                     }
                 }
+                // Update relative time display for all task cards (active and completed)
+                if card_guard.update_relative_time() {
+                    had_changes = true;
+                }
             }
         }
         had_changes
@@ -7700,12 +7704,22 @@ fn create_task_card_from_execution(
     // after the description becomes available (see task launch flow)
     let title = format_title_from_execution(&task, None);
 
+    // Initialize created_at to now - we don't have historical creation time
+    // from the TaskExecution domain object, so we use the current instant.
+    // For newly launched tasks this is accurate; for restored tasks it represents
+    // when they were loaded into the TUI session.
+    let now = std::time::Instant::now();
+
+    // Start with "0s ago" since the task was just loaded/created in this session
+    let relative_time =
+        crate::view_model::task_execution::format_relative_time(std::time::Duration::from_secs(0));
+
     let metadata = TaskMetadataViewModel {
         repository: shorten_repository_path(&task.repository),
         branch: task.branch.clone(),
         models: task.agents.clone(),
         state: task.state,
-        timestamp: task.timestamp.clone(),
+        timestamp: relative_time,
         delivery_indicators: task
             .delivery_status
             .iter()
@@ -7767,7 +7781,9 @@ fn create_task_card_from_execution(
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
         needs_redraw: false,
         current_thought_index: 0,
-        last_thought_update: std::time::Instant::now(),
+        last_thought_update: now,
+        created_at: now,
+        last_relative_time_update: now,
     }
 }
 
@@ -7863,12 +7879,19 @@ fn create_task_card_view_models(
                     // (tasks loaded from persistent state)
                     let title = format_title_from_execution(&task_execution, None);
 
+                    // Initialize created_at to now - we use the current instant since
+                    // we don't have historical creation time from the domain object.
+                    let now = std::time::Instant::now();
+                    let relative_time = crate::view_model::task_execution::format_relative_time(
+                        std::time::Duration::from_secs(0),
+                    );
+
                     let metadata = TaskMetadataViewModel {
                         repository: shorten_repository_path(&task_execution.repository),
                         branch: task_execution.branch.clone(),
                         models: task_execution.agents.clone(),
                         state: task_execution.state,
-                        timestamp: task_execution.timestamp.clone(),
+                        timestamp: relative_time,
                         delivery_indicators: task_execution
                             .delivery_status
                             .iter()
@@ -7927,7 +7950,9 @@ fn create_task_card_view_models(
                         focus_element: TaskExecutionFocusState::None,
                         needs_redraw: false,
                         current_thought_index: 0,
-                        last_thought_update: std::time::Instant::now(),
+                        last_thought_update: now,
+                        created_at: now,
+                        last_relative_time_update: now,
                     }
                 }
                 TaskItem::Draft(_) => {
@@ -8416,12 +8441,17 @@ impl ViewModel {
     /// add task execution view models to the task_cards collection.
     #[cfg(test)]
     pub fn add_task_card_for_testing(&mut self, task: TaskExecution) {
+        let now = std::time::Instant::now();
+        let relative_time = crate::view_model::task_execution::format_relative_time(
+            std::time::Duration::from_secs(0),
+        );
+
         let metadata = TaskMetadataViewModel {
             repository: shorten_repository_path(&task.repository),
             branch: task.branch.clone(),
             models: task.agents.clone(),
             state: task.state,
-            timestamp: task.timestamp.clone(),
+            timestamp: relative_time,
             delivery_indicators: String::new(),
         };
 
@@ -8451,7 +8481,9 @@ impl ViewModel {
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
             current_thought_index: 0,
-            last_thought_update: std::time::Instant::now(),
+            last_thought_update: now,
+            created_at: now,
+            last_relative_time_update: now,
         };
 
         self.task_cards.push(Arc::new(Mutex::new(card)));
