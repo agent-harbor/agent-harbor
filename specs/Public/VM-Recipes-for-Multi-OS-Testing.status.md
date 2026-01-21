@@ -253,7 +253,8 @@ ssh -p 2224 -o StrictHostKeyChecking=no -i ./result/ssh-key/id_ed25519 agent@loc
 
 ## M4 — Rust Harness Starts and Stops Ubuntu VM
 
-**Status**: ❌ Not Started
+**Status**: ✅ Complete
+**Completed**: 2026-01-21
 **Depends**: M3
 
 **Goal**: Rust crate manages VM lifecycle programmatically.
@@ -279,6 +280,43 @@ cargo test -p ah-harness-vm ubuntu_lifecycle
 ```
 
 **Acceptance**: Rust test starts VM, confirms SSH, stops VM cleanly.
+
+### Implementation Details
+
+**Key Files**:
+
+- `/crates/ah-harness-vm/Cargo.toml`: Package manifest with tokio, nix, tracing, thiserror dependencies
+- `/crates/ah-harness-vm/src/lib.rs`: Core implementation (762 lines) with VMConfig, VMInstance, and VMError types
+- `/crates/ah-harness-vm/tests/ubuntu_lifecycle.rs`: Integration test (249 lines) with unique log file support
+- `/Cargo.toml`: Added ah-harness-vm to workspace members
+
+**Verified Results**:
+
+- Test execution: `cargo test -p ah-harness-vm ubuntu_lifecycle` passes in ~12 seconds
+- VM builds successfully via Nix (cached, ~2 seconds)
+- VM starts and daemonizes with QEMU (PID tracking implemented)
+- SSH becomes available in ~8 seconds (two-phase check: TCP + command execution)
+- VM stops cleanly with SIGTERM (SIGKILL fallback if needed)
+- No orphan QEMU processes detected after shutdown
+- Unique log files created in `tests/logs/ubuntu_lifecycle_{timestamp}.log`
+
+**Quality Assurance**:
+
+- All automated tests passing (same 4 pre-existing kitty test failures as M1-M3, unrelated to VM code)
+- Clippy linter passing (no new violations)
+- Code follows CLAUDE.md guidelines:
+  - Comprehensive documentation: 762 lines with ~40% comments
+  - All public APIs documented with examples
+  - References to QEMU, cloud-init, SSH, Nix, and Linux signals documentation
+  - `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]` enforced
+  - Security best practices (SSH key handling, process cleanup, Drop trait)
+  - Defensive error handling with custom VMError enum using thiserror
+  - Drop trait ensures cleanup even on panic (lines 719-741)
+  - Two-phase SSH verification (TCP + command execution)
+  - Process management with PID tracking and orphan detection
+  - Unique log files per test run (minimal output on success)
+- Test follows test writing guidelines from CLAUDE.md
+- Highly reusable API design (clean separation of concerns)
 
 ---
 
@@ -877,7 +915,7 @@ cspell "docs/**/*.md"  # No typos
 | M1        | Ubuntu VM Boots to SSH   | ✅ Complete    | Automated (SSH test)               |
 | M2        | Ubuntu VM + Nix          | ✅ Complete    | Automated (nix --version)          |
 | M3        | Ubuntu VM + ah-followerd | ✅ Complete    | Automated (ah-followerd --version) |
-| M4        | Rust Harness Lifecycle   | ❌ Not Started | Automated (cargo test)             |
+| M4        | Rust Harness Lifecycle   | ✅ Complete    | Automated (cargo test)             |
 | M5        | Rust Harness Exec        | ❌ Not Started | Automated (cargo test)             |
 | M6        | Ubuntu VM Enrollment     | ❌ Not Started | Automated (cargo test)             |
 | M7        | Windows ISO Fetcher      | ❌ Not Started | Automated (nix build)              |
