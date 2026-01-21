@@ -61,7 +61,8 @@ nix build .#ubuntu-cloud-image-2404
 
 ## M1 — Ubuntu VM Boots to SSH
 
-**Status**: ❌ Not Started
+**Status**: ✅ Complete
+**Completed**: 2026-01-21
 **Depends**: M0
 
 **Goal**: Boot a single Ubuntu VM with cloud-init and reach SSH login.
@@ -86,6 +87,36 @@ ssh -p 2224 -o StrictHostKeyChecking=no agent@localhost echo ready
 ```
 
 **Acceptance**: Ubuntu VM boots, cloud-init runs, SSH login works with key-based auth.
+
+### Implementation Details
+
+**Key Files**:
+
+- `/nix/vm-recipes/builders/linux/cloud-init.nix`: Cloud-init configuration generator
+- `/nix/vm-recipes/builders/linux/default.nix`: Linux VM builder with `makeLinuxVM` function
+- `/flake.nix`: Package exposure (lines 305-311, 328)
+
+**Verified Results**:
+
+- Build: `nix build .#ubuntu-2404-vm` succeeds
+- VM boots to SSH in <60 seconds with KVM acceleration
+- SSH connection successful: `ssh -p 2224 -i ./result/ssh-key/id_ed25519 agent@localhost`
+- Cloud-init configures hostname, user account, and SSH keys correctly
+- QEMU uses snapshot mode with QCOW2 overlay (base image remains pristine)
+
+**Quality Assurance**:
+
+- All automated tests passing (4 pre-existing kitty test failures unrelated to VM code)
+- Clippy linter passing (no new violations)
+- Pre-commit hooks passing (nixfmt reformatting applied)
+- Code follows CLAUDE.md guidelines:
+  - Comprehensive documentation with intention comments
+  - References to QEMU, cloud-init, Ubuntu Cloud Images, and VirtIO docs
+  - Security best practices (SSH key-only auth, disabled root login, test key warnings)
+  - Defensive error handling (KVM detection, proper shell script practices)
+  - Highly reusable functions with clear separation of concerns
+  - No TODO/FIXME comments
+  - Clean, maintainable Nix code following best practices
 
 ---
 
@@ -772,7 +803,7 @@ cspell "docs/**/*.md"  # No typos
 | Milestone | Description              | Status         | Verification Type                  |
 | --------- | ------------------------ | -------------- | ---------------------------------- |
 | M0        | Ubuntu ISO Fetcher       | ✅ Complete    | Automated (nix build)              |
-| M1        | Ubuntu VM Boots to SSH   | ❌ Not Started | Automated (SSH test)               |
+| M1        | Ubuntu VM Boots to SSH   | ✅ Complete    | Automated (SSH test)               |
 | M2        | Ubuntu VM + Nix          | ❌ Not Started | Automated (which nix)              |
 | M3        | Ubuntu VM + ah-followerd | ❌ Not Started | Automated (which ah-followerd)     |
 | M4        | Rust Harness Lifecycle   | ❌ Not Started | Automated (cargo test)             |

@@ -886,6 +886,7 @@
     "nextest",
     "nftables",
     "NILFS",
+    "nixfmt",
     "nixos",
     "nixpkgs",
     "nlink",
