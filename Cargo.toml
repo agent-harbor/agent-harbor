@@ -41,6 +41,7 @@ members = [
   "crates/ah-config-types",
   "crates/ah-connectivity",
   "crates/ah-container-runtime",
+  "crates/ah-harness-vm",
   "crates/ah-core",
   # Credentials management
   "crates/ah-credentials",
@@ -172,6 +173,7 @@ ah-command-trace-shim = { path = "./crates/ah-command-trace-shim" }
 ah-config-types = { path = "./crates/ah-config-types" }
 ah-connectivity = { path = "./crates/ah-connectivity" }
 ah-container-runtime = { path = "./crates/ah-container-runtime" }
+ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-core = { path = "./crates/ah-core" }
 ah-credentials = { path = "./crates/ah-credentials" }
 ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
