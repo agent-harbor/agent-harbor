@@ -124,6 +124,58 @@
                 goose-local-wrapper = pkgs.writeShellScriptBin "goose-local" ''
                   exec ${goose.defaultPackage.${system}}/bin/goose "$@"
                 '';
+
+                # Claude Code with Playwright MCP pre-configured for browser automation
+                # This wrapper sets up the Playwright MCP with nix-provided chromium browser
+                # Usage: claude-with-playwright [claude-args...]
+                # Example: claude-with-playwright -p "Navigate to example.com and take a snapshot"
+                claude-with-playwright = pkgs.writeShellScriptBin "claude-with-playwright" ''
+                  # Determine platform-specific chromium executable path
+                  ${
+                    if pkgs.stdenv.hostPlatform.isLinux then
+                      ''CHROMIUM_EXECUTABLE="${pkgs.chromium}/bin/chromium"''
+                    else
+                      ''CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-mac/Chromium.app/Contents/MacOS/Chromium"''
+                  }
+
+                  # Default profile directory for browser automation
+                  PROFILE_DIR="''${PLAYWRIGHT_USER_DATA_DIR:-$HOME/.local/share/agent-browser-profiles/default/browsers/chromium}"
+
+                  # Ensure profile directory exists
+                  mkdir -p "$PROFILE_DIR"
+
+                  # Set Playwright browsers path for the MCP server
+                  export PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}"
+
+                  # Create MCP configuration JSON
+                  MCP_CONFIG=$(cat <<EOF
+                  {
+                    "mcpServers": {
+                      "playwright": {
+                        "command": "${pkgs.nodejs}/bin/npx",
+                        "args": [
+                          "@playwright/mcp@latest",
+                          "--browser", "chromium",
+                          "--executable-path", "$CHROMIUM_EXECUTABLE",
+                          "--user-data-dir", "$PROFILE_DIR"
+                        ],
+                        "env": {
+                          "PLAYWRIGHT_BROWSERS_PATH": "${pkgs.playwright-driver.browsers}"
+                        }
+                      }
+                    }
+                  }
+                  EOF
+                  )
+
+                  # Write config to a temporary file
+                  CONFIG_FILE=$(mktemp --suffix=.json)
+                  echo "$MCP_CONFIG" > "$CONFIG_FILE"
+                  trap "rm -f $CONFIG_FILE" EXIT
+
+                  # Run Claude Code with the MCP configuration
+                  exec ${pkgs.claude-code}/bin/claude --mcp-config "$CONFIG_FILE" "$@"
+                '';
               in
               [
                 pkgs.goose-cli
@@ -136,6 +188,7 @@
                 codex.packages.${system}.codex-rs
                 opencode-local-wrapper
                 goose-local-wrapper
+                claude-with-playwright
                 nix-ai-tools.packages.${system}.copilot-cli
                 nix-ai-tools.packages.${system}.crush
                 # nix-ai-tools.packages.${system}.groq-code-cli
@@ -352,6 +405,15 @@
                 pjdfstest = pjdfstest;
                 sosumi-docs-downloader = sosumi-docs-downloader.packages.${system}.sosumi-docs-downloader;
                 codetracer-python-recorder = codetracerPythonRecorderForSystem system;
+                # Claude with Playwright wrapper - reference from aiCodingAgentsForSystem
+                # This extracts the wrapper from the list for standalone package export
+                claude-with-playwright =
+                  let
+                    agents = aiCodingAgentsForSystem system;
+                    # Find the claude-with-playwright wrapper in the list
+                    findByName = name: list: lib.findFirst (x: x.pname or x.name or "" == name) null list;
+                  in
+                  findByName "claude-with-playwright" agents;
                 default = ah-binary;
               }
             );
