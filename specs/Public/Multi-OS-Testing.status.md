@@ -138,13 +138,31 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
 
 ## M5 — Simulation Harness (Cross-Platform VMs)
 
+**Implementation Plan**: See [`VM-Recipes-for-Multi-OS-Testing.md`](VM-Recipes-for-Multi-OS-Testing.md) for detailed design and [`VM-Recipes-for-Multi-OS-Testing.status.md`](VM-Recipes-for-Multi-OS-Testing.status.md) for milestone tracking (25 atomic milestones with automated verification).
+
+**Prerequisites**: Complete milestones M0-M21 from `VM-Recipes-for-Multi-OS-Testing.status.md`:
+
+- **VM Image Building**: M0-M16 (Ubuntu/Windows/macOS VMs with Nix, ah-followerd, SSH)
+- **Fleet Testing**: M17-M21 (cross-OS fleet boot, exec all, tag/host filtering, failure aggregation)
+- **CI Integration**: M22-M23 (nightly builds, self-hosted runners from `../infra`)
+
 - **Deliverables**
-  - Crate `ah-harness-vm` with profiles for macOS/Windows/Lima followers, host-key and path mapping configs; hybrid client-relay exercised.
+  - Crate `ah-harness-vm` with profiles for macOS/Windows/Ubuntu followers, host-key and path mapping configs; hybrid client-relay exercised.
+  - Nix-based VM builders: `makeLinuxVM`, `makeWindowsVM`, `makeDarwinVM` functions
+  - Self-hosted GitHub runners configured in `../infra` (systemd for builds, microvm for tests)
+  - Cached VM images in Cachix for fast CI runs
   - Smoke driver to verify Proxy-Authorization header propagation.
 - **Verification**
   - Cross-OS scenario: one macOS, one Windows, one Linux follower → all return mock exec outputs; relay path recorded where direct not allowed.
   - Host-key mismatch test: wrong key rejected with explicit error and telemetry.
   - Token expiry test: expired JWT causes CONNECT denial; harness asserts error surface and no executor side effects.
+
+  **Automated Tests** (from VM-Recipes status M17-M21):
+  - `cargo test cross_os_fleet`: 3 VMs boot simultaneously, all enroll, no crashes
+  - `cargo test fleet_exec_all`: command executes on all 3 VMs, results aggregated correctly
+  - `cargo test fleet_exec_tag_filter`: only VMs matching `--tag os=darwin` execute command
+  - `cargo test fleet_exec_host_filter`: only specified host executes command
+  - `cargo test fleet_exec_failure`: aggregate exit code reflects partial failures
 
 ## M6 — Mutagen Project Skeleton (mock flush)
 

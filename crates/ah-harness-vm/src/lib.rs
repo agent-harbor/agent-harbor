@@ -1,0 +1,762 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! VM lifecycle management for multi-OS testing.
+//!
+//! This crate provides programmatic control over QEMU virtual machines for testing
+//! purposes. It manages the full lifecycle of VMs including:
+//! - Building VM images via Nix
+//! - Starting VMs with proper configuration
+//! - Waiting for SSH availability
+//! - Stopping VMs cleanly without orphan processes
+//!
+//! # Architecture
+//!
+//! The VM lifecycle is managed through `VMInstance` which encapsulates:
+//! - Configuration (`VMConfig`)
+//! - Process management (QEMU process)
+//! - SSH connectivity checks
+//! - Clean shutdown with process verification
+//!
+//! # Example
+//!
+//! ```no_run
+//! use ah_harness_vm::{VMConfig, VMInstance};
+//! use std::path::PathBuf;
+//! use std::time::Duration;
+//!
+//! # tokio_test::block_on(async {
+//! let config = VMConfig {
+//!     name: "test-vm".to_string(),
+//!     vm_package: "ubuntu-2404-vm".to_string(),
+//!     ssh_port: 2224,
+//!     ssh_username: "agent".to_string(),
+//!     ssh_key_path: PathBuf::from("./result/ssh-key/id_ed25519"),
+//! };
+//!
+//! let mut vm = VMInstance::new(config).expect("Failed to create VM");
+//! vm.start().await.expect("Failed to start VM");
+//! vm.wait_for_ssh(Duration::from_secs(120)).await.expect("Failed to connect via SSH");
+//! vm.stop().await.expect("Failed to stop VM");
+//! # });
+//! ```
+//!
+//! # Safety and Resource Management
+//!
+//! The implementation follows defensive programming practices:
+//! - VMs are automatically stopped when `VMInstance` is dropped
+//! - Process cleanup is verified to prevent orphan QEMU processes
+//! - SSH keys are handled securely (file permissions should be 600)
+//! - All errors are properly propagated with context
+//!
+//! # References
+//!
+//! - QEMU documentation: <https://www.qemu.org/docs/master/>
+//! - Cloud-init: <https://cloudinit.readthedocs.io/>
+//! - SSH protocol: <https://www.openssh.com/specs.html>
+//! - Nix flakes: <https://nixos.org/manual/nix/stable/command-ref/new-cli/nix3-flake.html>
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use anyhow::{Context, Result};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::process::{Child, Command};
+use tokio::time::{sleep, timeout};
+use tracing::{debug, info, warn};
+
+/// Errors that can occur during VM lifecycle operations.
+#[derive(Debug, Error)]
+pub enum VMError {
+    /// Failed to build the VM package using Nix.
+    #[error("VM build failed: {0}")]
+    BuildFailed(String),
+
+    /// Failed to start the VM process.
+    #[error("VM start failed: {0}")]
+    StartFailed(String),
+
+    /// Timeout waiting for SSH to become available.
+    #[error("SSH connection timeout after {0:?}")]
+    SSHTimeout(Duration),
+
+    /// Failed to stop the VM cleanly.
+    #[error("VM stop failed: {0}")]
+    StopFailed(String),
+
+    /// Attempted operation on a VM that is not running.
+    #[error("VM process is not running")]
+    ProcessNotRunning,
+
+    /// I/O error occurred during VM operations.
+    #[error("I/O error: {0}")]
+    IoError(#[from] std::io::Error),
+
+    /// Generic error with context.
+    #[error("VM operation failed: {0}")]
+    Other(#[from] anyhow::Error),
+}
+
+/// Configuration for a VM instance.
+///
+/// This struct contains all the parameters needed to create and manage a VM.
+#[derive(Debug, Clone)]
+pub struct VMConfig {
+    /// Unique name for this VM instance (used for logging and identification).
+    pub name: String,
+
+    /// Nix flake package name for the VM (e.g., "ubuntu-2404-vm").
+    /// This is passed to `nix build .#{vm_package}`.
+    pub vm_package: String,
+
+    /// SSH port on the host that forwards to port 22 in the guest.
+    /// Default is 2224 for Ubuntu VMs.
+    pub ssh_port: u16,
+
+    /// Username for SSH connections (typically "agent" for our VMs).
+    pub ssh_username: String,
+
+    /// Path to the SSH private key for authentication.
+    /// The VM's authorized_keys must contain the corresponding public key.
+    pub ssh_key_path: PathBuf,
+}
+
+/// A managed VM instance.
+///
+/// This struct represents a running (or startable) VM and provides methods for
+/// lifecycle management. The VM is automatically stopped when this instance is
+/// dropped, ensuring no orphan processes remain.
+///
+/// # Process Management
+///
+/// The implementation tracks the QEMU process and ensures proper cleanup:
+/// - Process is started with daemonization flag
+/// - PID is tracked for graceful shutdown
+/// - Orphan detection verifies no QEMU processes remain after stop
+pub struct VMInstance {
+    /// Configuration for this VM instance.
+    config: VMConfig,
+
+    /// Path to the Nix build result (typically "./result" symlink).
+    vm_result_path: PathBuf,
+
+    /// The QEMU process handle, if the VM is running.
+    /// This is set by `start()` and cleared by `stop()`.
+    process: Option<Child>,
+
+    /// PID of the QEMU process for manual termination if needed.
+    /// The daemonized QEMU process may not be the direct child, so we track
+    /// the PID separately by parsing ps output.
+    qemu_pid: Option<i32>,
+}
+
+impl VMInstance {
+    /// Create a new VM instance with the given configuration.
+    ///
+    /// This method performs a Nix build of the VM package to ensure the VM image
+    /// is available. The build result is stored as a symlink at `./result-{name}`.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - VM configuration including package name and SSH settings
+    ///
+    /// # Errors
+    ///
+    /// Returns `VMError::BuildFailed` if the Nix build fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use ah_harness_vm::{VMConfig, VMInstance};
+    /// use std::path::PathBuf;
+    ///
+    /// let config = VMConfig {
+    ///     name: "test-vm".to_string(),
+    ///     vm_package: "ubuntu-2404-vm".to_string(),
+    ///     ssh_port: 2224,
+    ///     ssh_username: "agent".to_string(),
+    ///     ssh_key_path: PathBuf::from("./result/ssh-key/id_ed25519"),
+    /// };
+    ///
+    /// let vm = VMInstance::new(config).expect("Failed to create VM");
+    /// ```
+    pub fn new(config: VMConfig) -> Result<Self, VMError> {
+        info!("Creating VM instance: {}", config.name);
+
+        // Build the VM package using Nix.
+        // We use a unique result symlink per VM to avoid conflicts with parallel tests.
+        // The --no-link option would avoid creating the symlink, but we need it to
+        // find the run-vm script later.
+        let result_link = format!("result-{}", config.name);
+        let build_output = std::process::Command::new("nix")
+            .args([
+                "build",
+                &format!(".#{}", config.vm_package),
+                "-o",
+                &result_link,
+            ])
+            .output()
+            .context("Failed to execute nix build command")?;
+
+        // Check if the build succeeded.
+        // Nix build failures are usually due to:
+        // - Package doesn't exist in flake.nix
+        // - Build errors in the VM recipe
+        // - Missing dependencies or network issues
+        if !build_output.status.success() {
+            let stderr = String::from_utf8_lossy(&build_output.stderr);
+            return Err(VMError::BuildFailed(format!(
+                "nix build .#{} failed: {}",
+                config.vm_package, stderr
+            )));
+        }
+
+        info!("VM package built successfully: {}", result_link);
+
+        Ok(Self {
+            config,
+            vm_result_path: PathBuf::from(result_link),
+            process: None,
+            qemu_pid: None,
+        })
+    }
+
+    /// Start the VM.
+    ///
+    /// This method launches the QEMU process using the run-vm script from the Nix
+    /// build result. The VM is started with the `-daemonize` flag, which causes
+    /// QEMU to fork into the background after initialization.
+    ///
+    /// # Process Management
+    ///
+    /// The daemonization means:
+    /// - The initial QEMU process exits immediately after forking
+    /// - The actual VM runs as a separate daemon process
+    /// - We need to find the QEMU PID by name after starting
+    ///
+    /// # Errors
+    ///
+    /// Returns `VMError::StartFailed` if:
+    /// - The run-vm script is not found
+    /// - QEMU fails to start
+    /// - We cannot find the QEMU process after daemonization
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use ah_harness_vm::{VMConfig, VMInstance};
+    /// # use std::path::PathBuf;
+    /// # tokio_test::block_on(async {
+    /// # let config = VMConfig {
+    /// #     name: "test".to_string(),
+    /// #     vm_package: "ubuntu-2404-vm".to_string(),
+    /// #     ssh_port: 2224,
+    /// #     ssh_username: "agent".to_string(),
+    /// #     ssh_key_path: PathBuf::from("./result/ssh-key/id_ed25519"),
+    /// # };
+    /// let mut vm = VMInstance::new(config).unwrap();
+    /// vm.start().await.expect("Failed to start VM");
+    /// # });
+    /// ```
+    pub async fn start(&mut self) -> Result<(), VMError> {
+        info!("Starting VM: {}", self.config.name);
+
+        // Check if VM is already running.
+        if self.process.is_some() {
+            warn!("VM {} is already running", self.config.name);
+            return Ok(());
+        }
+
+        // Construct the path to the run-vm script.
+        // The Nix build creates a result directory with bin/run-vm script.
+        let run_vm_script = self.vm_result_path.join("bin/run-vm");
+        if !run_vm_script.exists() {
+            return Err(VMError::StartFailed(format!(
+                "run-vm script not found at {}",
+                run_vm_script.display()
+            )));
+        }
+
+        // Start the QEMU process with daemonization.
+        // The -daemonize flag causes QEMU to fork and run in the background.
+        // We capture stdout/stderr for debugging purposes.
+        let mut child = Command::new(&run_vm_script)
+            .arg("-daemonize")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Failed to spawn QEMU process")?;
+
+        // Wait for the initial process to exit (it forks and daemonizes).
+        // This should happen quickly (within a few seconds).
+        let status = timeout(Duration::from_secs(10), child.wait())
+            .await
+            .context("Timeout waiting for QEMU to daemonize")?
+            .context("Failed to wait for QEMU process")?;
+
+        if !status.success() {
+            // Read stderr to get error details.
+            let stderr = if let Some(mut stderr_stream) = child.stderr.take() {
+                let mut reader = BufReader::new(&mut stderr_stream);
+                let mut error_output = String::new();
+                while let Ok(line) = reader.read_line(&mut error_output).await {
+                    if line == 0 {
+                        break;
+                    }
+                }
+                error_output
+            } else {
+                "No stderr available".to_string()
+            };
+
+            return Err(VMError::StartFailed(format!(
+                "QEMU process exited with status {}: {}",
+                status, stderr
+            )));
+        }
+
+        info!("QEMU process daemonized, searching for VM process");
+
+        // After daemonization, find the actual QEMU process.
+        // We search for processes matching "qemu-system-x86_64" that are associated
+        // with our VM (e.g., by checking command line arguments).
+        // We need to wait a moment for the daemon to fully initialize.
+        sleep(Duration::from_secs(2)).await;
+
+        // Find the QEMU process by searching for qemu-system-x86_64.
+        // This is a heuristic approach since the daemonized process is not a direct child.
+        let qemu_pid = self.find_qemu_process().await?;
+        self.qemu_pid = Some(qemu_pid);
+
+        info!(
+            "VM {} started successfully with PID {}",
+            self.config.name, qemu_pid
+        );
+
+        // Store a placeholder for the process (the daemonized process is not tracked
+        // directly as a Child, but we keep this field for consistency).
+        // In practice, we'll use qemu_pid for termination.
+        // Set process to Some to indicate the VM is running.
+        self.process = Some(child);
+
+        Ok(())
+    }
+
+    /// Find the QEMU process PID by searching for qemu-system-x86_64.
+    ///
+    /// This method searches for QEMU processes by name and returns the PID of the
+    /// most recently started one. This is necessary because the daemonized QEMU
+    /// process is not a direct child of our process.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VMError::StartFailed` if no QEMU process is found.
+    async fn find_qemu_process(&self) -> Result<i32, VMError> {
+        // Use pgrep to find QEMU processes.
+        // The -f flag matches against the full command line, and -n returns the newest.
+        let output = Command::new("pgrep")
+            .args(["-f", "qemu-system-x86_64"])
+            .output()
+            .await
+            .context("Failed to run pgrep")?;
+
+        if !output.status.success() {
+            return Err(VMError::StartFailed(
+                "Could not find QEMU process (pgrep returned no results)".to_string(),
+            ));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let pids: Vec<i32> = stdout.lines().filter_map(|line| line.trim().parse().ok()).collect();
+
+        if pids.is_empty() {
+            return Err(VMError::StartFailed(
+                "No QEMU process found after daemonization".to_string(),
+            ));
+        }
+
+        // Return the last PID (most recently started, which should be our VM).
+        // This is a heuristic - in production, we might want to store a marker file
+        // with the PID or use other identification mechanisms.
+        Ok(*pids.last().unwrap())
+    }
+
+    /// Wait for SSH to become available on the VM.
+    ///
+    /// This method polls the SSH port until:
+    /// - A TCP connection can be established
+    /// - An SSH handshake succeeds
+    /// - Or the timeout is reached
+    ///
+    /// # Connection Strategy
+    ///
+    /// We use a two-phase approach:
+    /// 1. TCP connectivity check (port is open)
+    /// 2. SSH command execution verification (SSH service is ready)
+    ///
+    /// This ensures the VM is not just network-accessible but actually ready
+    /// to accept SSH commands.
+    ///
+    /// # Arguments
+    ///
+    /// * `timeout_duration` - Maximum time to wait for SSH availability
+    ///
+    /// # Errors
+    ///
+    /// Returns `VMError::SSHTimeout` if SSH does not become available within
+    /// the specified timeout.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use ah_harness_vm::{VMConfig, VMInstance};
+    /// # use std::path::PathBuf;
+    /// # use std::time::Duration;
+    /// # tokio_test::block_on(async {
+    /// # let config = VMConfig {
+    /// #     name: "test".to_string(),
+    /// #     vm_package: "ubuntu-2404-vm".to_string(),
+    /// #     ssh_port: 2224,
+    /// #     ssh_username: "agent".to_string(),
+    /// #     ssh_key_path: PathBuf::from("./result/ssh-key/id_ed25519"),
+    /// # };
+    /// # let mut vm = VMInstance::new(config).unwrap();
+    /// # vm.start().await.unwrap();
+    /// vm.wait_for_ssh(Duration::from_secs(120))
+    ///     .await
+    ///     .expect("SSH did not become available");
+    /// # });
+    /// ```
+    pub async fn wait_for_ssh(&self, timeout_duration: Duration) -> Result<(), VMError> {
+        info!(
+            "Waiting for SSH on port {} (timeout: {:?})",
+            self.config.ssh_port, timeout_duration
+        );
+
+        // Polling interval for SSH checks.
+        // We start with 2 second intervals to balance responsiveness and CPU usage.
+        let poll_interval = Duration::from_secs(2);
+        let start = std::time::Instant::now();
+
+        loop {
+            // Check if we've exceeded the timeout.
+            if start.elapsed() >= timeout_duration {
+                return Err(VMError::SSHTimeout(timeout_duration));
+            }
+
+            // Phase 1: Check if the port is open (TCP connection succeeds).
+            debug!(
+                "Attempting TCP connection to localhost:{}",
+                self.config.ssh_port
+            );
+            match timeout(
+                Duration::from_secs(5),
+                TcpStream::connect(("localhost", self.config.ssh_port)),
+            )
+            .await
+            {
+                Ok(Ok(_stream)) => {
+                    debug!("TCP connection successful, trying SSH handshake");
+
+                    // Phase 2: Try to execute a simple SSH command.
+                    // We use "echo ready" as a canary command to verify SSH is functional.
+                    if self.test_ssh_connection().await {
+                        info!("SSH is available on port {}", self.config.ssh_port);
+                        return Ok(());
+                    } else {
+                        debug!("SSH connection failed, retrying...");
+                    }
+                }
+                Ok(Err(e)) => {
+                    debug!("TCP connection failed: {}, retrying...", e);
+                }
+                Err(_) => {
+                    debug!("TCP connection timeout, retrying...");
+                }
+            }
+
+            // Wait before the next poll attempt.
+            sleep(poll_interval).await;
+        }
+    }
+
+    /// Test SSH connection by executing a simple command.
+    ///
+    /// This method attempts to run `echo ready` via SSH and returns true if
+    /// the command succeeds. This verifies that:
+    /// - SSH service is running
+    /// - Authentication works (key-based)
+    /// - Shell is available for command execution
+    ///
+    /// # Returns
+    ///
+    /// `true` if the SSH command succeeds, `false` otherwise.
+    async fn test_ssh_connection(&self) -> bool {
+        // Construct the SSH command.
+        // We disable strict host key checking for test environments (not production).
+        // We also disable password authentication to ensure key-based auth works.
+        let output = Command::new("ssh")
+            .args([
+                "-p",
+                &self.config.ssh_port.to_string(),
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "PasswordAuthentication=no",
+                "-o",
+                "ConnectTimeout=5",
+                "-i",
+                &self.config.ssh_key_path.display().to_string(),
+                &format!("{}@localhost", self.config.ssh_username),
+                "echo",
+                "ready",
+            ])
+            .output()
+            .await;
+
+        match output {
+            Ok(output) if output.status.success() => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                stdout.trim() == "ready"
+            }
+            Ok(output) => {
+                debug!(
+                    "SSH command failed with status {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                false
+            }
+            Err(e) => {
+                debug!("Failed to execute SSH command: {}", e);
+                false
+            }
+        }
+    }
+
+    /// Stop the VM cleanly.
+    ///
+    /// This method terminates the QEMU process and verifies that no orphan
+    /// processes remain. The shutdown sequence is:
+    ///
+    /// 1. Send SIGTERM to the QEMU process (graceful shutdown)
+    /// 2. Wait up to 10 seconds for the process to exit
+    /// 3. If still running, send SIGKILL (force kill)
+    /// 4. Verify no QEMU processes remain
+    ///
+    /// # Process Cleanup
+    ///
+    /// The implementation ensures complete cleanup:
+    /// - QEMU process is terminated
+    /// - All child processes are cleaned up
+    /// - The process list is checked to verify no orphans
+    ///
+    /// # Errors
+    ///
+    /// Returns `VMError::StopFailed` if:
+    /// - The VM is not running
+    /// - The process cannot be terminated
+    /// - Orphan processes are detected after termination
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use ah_harness_vm::{VMConfig, VMInstance};
+    /// # use std::path::PathBuf;
+    /// # tokio_test::block_on(async {
+    /// # let config = VMConfig {
+    /// #     name: "test".to_string(),
+    /// #     vm_package: "ubuntu-2404-vm".to_string(),
+    /// #     ssh_port: 2224,
+    /// #     ssh_username: "agent".to_string(),
+    /// #     ssh_key_path: PathBuf::from("./result/ssh-key/id_ed25519"),
+    /// # };
+    /// # let mut vm = VMInstance::new(config).unwrap();
+    /// # vm.start().await.unwrap();
+    /// vm.stop().await.expect("Failed to stop VM");
+    /// # });
+    /// ```
+    pub async fn stop(&mut self) -> Result<(), VMError> {
+        info!("Stopping VM: {}", self.config.name);
+
+        // Check if VM is running.
+        if self.process.is_none() && self.qemu_pid.is_none() {
+            warn!("VM {} is not running", self.config.name);
+            return Err(VMError::ProcessNotRunning);
+        }
+
+        // Get the PID to terminate.
+        let pid = self.qemu_pid.ok_or(VMError::ProcessNotRunning)?;
+
+        info!("Terminating QEMU process with PID {}", pid);
+
+        // Send SIGTERM for graceful shutdown.
+        // SIGTERM allows the process to clean up resources before exiting.
+        // See: https://www.gnu.org/software/libc/manual/html_node/Termination-Signals.html
+        if let Err(e) = kill(Pid::from_raw(pid), Signal::SIGTERM) {
+            warn!("Failed to send SIGTERM to PID {}: {}", pid, e);
+            // Process might have already exited, which is fine.
+            // We'll verify below.
+        }
+
+        // Wait for the process to exit (up to 10 seconds).
+        let shutdown_timeout = Duration::from_secs(10);
+        let start = std::time::Instant::now();
+
+        loop {
+            // Check if the process is still running.
+            let still_running = self.is_process_running(pid).await;
+
+            if !still_running {
+                info!("QEMU process {} has exited", pid);
+                break;
+            }
+
+            // Check if we've exceeded the graceful shutdown timeout.
+            if start.elapsed() >= shutdown_timeout {
+                warn!(
+                    "QEMU process {} did not exit after SIGTERM, sending SIGKILL",
+                    pid
+                );
+
+                // Send SIGKILL to force termination.
+                if let Err(e) = kill(Pid::from_raw(pid), Signal::SIGKILL) {
+                    return Err(VMError::StopFailed(format!(
+                        "Failed to send SIGKILL to PID {}: {}",
+                        pid, e
+                    )));
+                }
+
+                // Wait a moment for SIGKILL to take effect.
+                sleep(Duration::from_secs(1)).await;
+
+                // Verify the process is dead.
+                if self.is_process_running(pid).await {
+                    return Err(VMError::StopFailed(format!(
+                        "QEMU process {} is still running after SIGKILL",
+                        pid
+                    )));
+                }
+
+                break;
+            }
+
+            // Wait before checking again.
+            sleep(Duration::from_millis(500)).await;
+        }
+
+        // Clear the process state.
+        self.process = None;
+        self.qemu_pid = None;
+
+        // Verify no orphan QEMU processes remain.
+        // This is critical to prevent resource leaks in test environments.
+        if self.has_orphan_qemu_processes().await {
+            return Err(VMError::StopFailed(
+                "Orphan QEMU processes detected after VM stop".to_string(),
+            ));
+        }
+
+        info!("VM {} stopped successfully", self.config.name);
+        Ok(())
+    }
+
+    /// Check if a process with the given PID is running.
+    async fn is_process_running(&self, pid: i32) -> bool {
+        // Use kill with signal 0 to check if process exists.
+        // Signal 0 doesn't actually send a signal, but performs error checking.
+        // See: https://man7.org/linux/man-pages/man2/kill.2.html
+        kill(Pid::from_raw(pid), None).is_ok()
+    }
+
+    /// Check if there are any orphan QEMU processes running.
+    ///
+    /// This method searches for any qemu-system-x86_64 processes that might
+    /// have been left behind. It's used to verify clean shutdown.
+    async fn has_orphan_qemu_processes(&self) -> bool {
+        let output = Command::new("pgrep").args(["-f", "qemu-system-x86_64"]).output().await;
+
+        match output {
+            Ok(output) => output.status.success(),
+            Err(_) => false,
+        }
+    }
+
+    /// Check if the VM is currently running.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the VM process is active, `false` otherwise.
+    pub fn is_running(&self) -> bool {
+        self.process.is_some() && self.qemu_pid.is_some()
+    }
+
+    /// Get the SSH port for this VM.
+    pub fn ssh_port(&self) -> u16 {
+        self.config.ssh_port
+    }
+
+    /// Get the SSH username for this VM.
+    pub fn ssh_username(&self) -> &str {
+        &self.config.ssh_username
+    }
+
+    /// Get the path to the SSH key for this VM.
+    pub fn ssh_key_path(&self) -> &Path {
+        &self.config.ssh_key_path
+    }
+}
+
+// Implement Drop to ensure cleanup even if stop() is not called explicitly.
+// This provides defense-in-depth against resource leaks.
+impl Drop for VMInstance {
+    fn drop(&mut self) {
+        if let Some(pid) = self.qemu_pid {
+            warn!(
+                "VMInstance for {} dropped while running, terminating process {}",
+                self.config.name, pid
+            );
+
+            // We can't use async in Drop, so we use blocking kill.
+            // This is a best-effort cleanup - if it fails, the process will
+            // remain as an orphan, which should be caught by test verification.
+            let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+
+            // Wait a moment for graceful shutdown.
+            std::thread::sleep(Duration::from_secs(2));
+
+            // Force kill if still running.
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vm_config_creation() {
+        let config = VMConfig {
+            name: "test-vm".to_string(),
+            vm_package: "ubuntu-2404-vm".to_string(),
+            ssh_port: 2224,
+            ssh_username: "agent".to_string(),
+            ssh_key_path: PathBuf::from("./result/ssh-key/id_ed25519"),
+        };
+
+        assert_eq!(config.name, "test-vm");
+        assert_eq!(config.vm_package, "ubuntu-2404-vm");
+        assert_eq!(config.ssh_port, 2224);
+        assert_eq!(config.ssh_username, "agent");
+    }
+}
