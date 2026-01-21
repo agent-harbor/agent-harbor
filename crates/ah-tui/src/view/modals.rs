@@ -162,12 +162,13 @@ fn render_task_info_modal(
     frame.render_widget(Clear, shadow_area);
     frame.render_widget(shadow, shadow_area);
 
-    // Main modal block
-    let title_span = Span::styled(
-        modal.title.clone(),
-        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-    );
-    let title_line = Line::from(title_span);
+    // Main modal block with Charm-style title similar to advanced settings
+    let title_line = Line::from(vec![
+        Span::raw("┤").fg(theme.primary),
+        Span::raw(format!(" {} ", modal.title))
+            .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+        Span::raw("├").fg(theme.primary),
+    ]);
 
     let modal_block = Block::default()
         .title(title_line)
@@ -175,16 +176,49 @@ fn render_task_info_modal(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_focused))
-        .padding(Padding::new(1, 1, 0, 1))
+        .padding(Padding::new(1, 1, 1, 1))
         .style(Style::default().bg(theme.surface));
 
     frame.render_widget(Clear, modal_area);
     let inner_area = modal_block.inner(modal_area);
     frame.render_widget(modal_block, modal_area);
 
-    // Render scrollable lines from filtered_options starting at selected_index
-    let max_lines = inner_area.height as usize;
-    let start_index = modal.selected_index.min(modal.filtered_options.len().saturating_sub(1));
+    // Split into scrollable content and a fixed hint line at the bottom,
+    // mirroring the advanced launch options modal layout.
+    let main_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(0),    // Content area
+            Constraint::Length(1), // Hint line
+        ])
+        .split(inner_area);
+
+    let content_area = main_chunks[0];
+    let hint_area = main_chunks[1];
+
+    // Render scrollable lines from filtered_options with a viewport that
+    // keeps earlier rows visible as you move down, only scrolling once
+    // the selection would move past the bottom of the content area.
+    let max_lines = content_area.height as usize;
+    if max_lines == 0 {
+        return;
+    }
+
+    let total_items = modal.filtered_options.len();
+    if total_items == 0 {
+        return;
+    }
+
+    let selected = modal.selected_index.min(total_items.saturating_sub(1));
+
+    // If everything fits or the selection is within the initial
+    // viewport, pin the viewport to the top. Only once the selection
+    // would move past the bottom edge do we scroll.
+    let start_index = if total_items <= max_lines || selected < max_lines {
+        0
+    } else {
+        selected + 1 - max_lines
+    };
 
     let visible = modal
         .filtered_options
@@ -194,18 +228,52 @@ fn render_task_info_modal(
         .take(max_lines)
         .collect::<Vec<_>>();
 
-    for (row, (_idx, option)) in visible.iter().enumerate() {
+    for (row, (global_idx, option)) in visible.iter().enumerate() {
         if let FilteredOption::Option { text, .. } = option {
-            let line = Line::from(Span::styled(text.clone(), Style::default().fg(theme.text)));
+            let is_selected = *global_idx == modal.selected_index;
+            let style = if is_selected {
+                Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.text)
+            };
+
+            let line = Line::from(Span::styled(text.clone(), style));
             let rect = Rect {
-                x: inner_area.x,
-                y: inner_area.y + row as u16,
-                width: inner_area.width,
+                x: content_area.x,
+                y: content_area.y + row as u16,
+                width: content_area.width,
                 height: 1,
             };
             frame.render_widget(Paragraph::new(line), rect);
         }
     }
+
+    // Render a dedicated hint bar at the bottom with styled key labels.
+    let spans = vec![
+        Span::styled(
+            "↑/↓",
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" scroll ", Style::default().fg(theme.text)),
+        Span::styled("• ", Style::default().fg(theme.muted)),
+        Span::styled(
+            "Esc",
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" close ", Style::default().fg(theme.text)),
+        Span::styled("• ", Style::default().fg(theme.muted)),
+        Span::styled(
+            "'c'",
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" copy Working Dir", Style::default().fg(theme.text)),
+    ];
+
+    let hint_line = Line::from(spans);
+    frame.render_widget(
+        Paragraph::new(hint_line).alignment(Alignment::Left),
+        hint_area,
+    );
 }
 
 /// Render fuzzy search modal with mouse click support
