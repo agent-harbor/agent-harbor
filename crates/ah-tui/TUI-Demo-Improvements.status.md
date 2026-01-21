@@ -78,14 +78,14 @@ fn format_title_from_execution(task: &TaskExecution) -> String {
 
 ### Checklist
 
-- [ ] Add `format_relative_time()` helper function
-- [ ] Add `created_at: Instant` field to `TaskExecutionViewModel` struct
-- [ ] Update `TaskMetadataViewModel.timestamp` to store relative time string
-- [ ] Update `create_task_card_from_execution()` in `dashboard_model.rs` to compute relative time
-- [ ] Update `create_task_card_from_execution()` in `agents_selector_model.rs` (duplicate)
-- [ ] Add periodic refresh mechanism to update relative time during card lifecycle
-- [ ] Add unit tests for `format_relative_time()` covering all time ranges
-- [ ] Verify display in active, completed, and merged task cards
+- [x] Add `format_relative_time()` helper function
+- [x] Add `created_at: Instant` field to `TaskExecutionViewModel` struct
+- [x] Update `TaskMetadataViewModel.timestamp` to store relative time string
+- [x] Update `create_task_card_from_execution()` in `dashboard_model.rs` to compute relative time
+- [x] Update `create_task_card_from_execution()` in `agents_selector_model.rs` (duplicate)
+- [x] Add periodic refresh mechanism to update relative time during card lifecycle
+- [x] Add unit tests for `format_relative_time()` covering all time ranges
+- [x] Verify display in active, completed, and merged task cards
 
 ### Current State
 

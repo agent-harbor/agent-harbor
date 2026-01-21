@@ -262,6 +262,7 @@ mod keyboard {
             working_dir: None,
         };
 
+        let now = std::time::Instant::now();
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
                 id: "task-1".to_string(),
@@ -273,7 +274,7 @@ mod keyboard {
                     branch: task.branch.clone(),
                     models: task.agents.clone(),
                     state: task.state,
-                    timestamp: task.timestamp.clone(),
+                    timestamp: "0s ago".to_string(),
                     delivery_indicators: String::new(),
                 },
                 info: TaskExecutionInfoViewModel::default(),
@@ -284,7 +285,9 @@ mod keyboard {
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 current_thought_index: 0,
-                last_thought_update: std::time::Instant::now(),
+                last_thought_update: now,
+                created_at: now,
+                last_relative_time_update: now,
             },
         )));
 
@@ -337,6 +340,7 @@ mod keyboard {
             working_dir: None,
         };
 
+        let now = std::time::Instant::now();
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
                 id: "task-2".to_string(),
@@ -348,7 +352,7 @@ mod keyboard {
                     branch: task.branch.clone(),
                     models: task.agents.clone(),
                     state: task.state,
-                    timestamp: task.timestamp.clone(),
+                    timestamp: "0s ago".to_string(),
                     delivery_indicators: String::new(),
                 },
                 info: TaskExecutionInfoViewModel::default(),
@@ -360,7 +364,9 @@ mod keyboard {
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 current_thought_index: 0,
-                last_thought_update: std::time::Instant::now(),
+                last_thought_update: now,
+                created_at: now,
+                last_relative_time_update: now,
             },
         )));
 
@@ -898,6 +904,7 @@ mod keyboard {
             working_dir: None,
         };
 
+        let now = std::time::Instant::now();
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
                 id: "task-1".to_string(),
@@ -909,7 +916,7 @@ mod keyboard {
                     branch: task.branch.clone(),
                     models: task.agents.clone(),
                     state: task.state,
-                    timestamp: task.timestamp.clone(),
+                    timestamp: "0s ago".to_string(),
                     delivery_indicators: String::new(),
                 },
                 info: TaskExecutionInfoViewModel::default(),
@@ -920,7 +927,9 @@ mod keyboard {
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 current_thought_index: 0,
-                last_thought_update: std::time::Instant::now(),
+                last_thought_update: now,
+                created_at: now,
+                last_relative_time_update: now,
             },
         )));
 
@@ -1101,6 +1110,7 @@ mod keyboard {
             working_dir: None,
         };
 
+        let now = std::time::Instant::now();
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
                 id: "task-2".to_string(),
@@ -1112,7 +1122,7 @@ mod keyboard {
                     branch: task.branch.clone(),
                     models: task.agents.clone(),
                     state: task.state,
-                    timestamp: task.timestamp.clone(),
+                    timestamp: "0s ago".to_string(),
                     delivery_indicators: String::new(),
                 },
                 info: TaskExecutionInfoViewModel::default(),
@@ -1124,7 +1134,9 @@ mod keyboard {
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 current_thought_index: 0,
-                last_thought_update: std::time::Instant::now(),
+                last_thought_update: now,
+                created_at: now,
+                last_relative_time_update: now,
             },
         )));
 
@@ -1994,6 +2006,7 @@ mod mouse {
             delivery_status: vec![DeliveryStatus::BranchCreated],
             working_dir: None,
         };
+        let now = std::time::Instant::now();
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
                 id: "task-1".to_string(),
@@ -2005,7 +2018,7 @@ mod mouse {
                     branch: task.branch.clone(),
                     models: task.agents.clone(),
                     state: task.state,
-                    timestamp: task.timestamp.clone(),
+                    timestamp: "0s ago".to_string(),
                     delivery_indicators: String::new(),
                 },
                 info: TaskExecutionInfoViewModel::default(),
@@ -2016,7 +2029,9 @@ mod mouse {
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 current_thought_index: 0,
-                last_thought_update: std::time::Instant::now(),
+                last_thought_update: now,
+                created_at: now,
+                last_relative_time_update: now,
             },
         )));
 
@@ -2453,6 +2468,7 @@ mod mouse {
             delivery_status: vec![DeliveryStatus::BranchCreated],
             working_dir: None,
         };
+        let now = std::time::Instant::now();
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
                 id: "task-1".to_string(),
@@ -2464,7 +2480,7 @@ mod mouse {
                     branch: task.branch.clone(),
                     models: task.agents.clone(),
                     state: task.state,
-                    timestamp: task.timestamp.clone(),
+                    timestamp: "0s ago".to_string(),
                     delivery_indicators: String::new(),
                 },
                 info: TaskExecutionInfoViewModel::default(),
@@ -2475,7 +2491,9 @@ mod mouse {
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 current_thought_index: 0,
-                last_thought_update: std::time::Instant::now(),
+                last_thought_update: now,
+                created_at: now,
+                last_relative_time_update: now,
             },
         )));
 
@@ -3653,6 +3671,7 @@ mod mouse {
             delivery_status: vec![DeliveryStatus::BranchCreated],
             working_dir: None,
         };
+        let now = std::time::Instant::now();
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
                 id: "task-1".to_string(),
@@ -3664,7 +3683,7 @@ mod mouse {
                     branch: task.branch.clone(),
                     models: task.agents.clone(),
                     state: task.state,
-                    timestamp: task.timestamp.clone(),
+                    timestamp: "0s ago".to_string(),
                     delivery_indicators: String::new(),
                 },
                 info: TaskExecutionInfoViewModel::default(),
@@ -3675,7 +3694,9 @@ mod mouse {
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 current_thought_index: 0,
-                last_thought_update: std::time::Instant::now(),
+                last_thought_update: now,
+                created_at: now,
+                last_relative_time_update: now,
             },
         )));
 
