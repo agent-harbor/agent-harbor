@@ -58,6 +58,7 @@ use tempfile::TempDir;
 use cargo_test_catalog::build::{BuildConfig, execute_build};
 use cargo_test_catalog::export::{ExportConfig, execute_export};
 use cargo_test_catalog::filter::FilterConfig;
+use cargo_test_catalog::list::DiscoveryMethod;
 
 // =============================================================================
 // Test Utilities
@@ -402,6 +403,7 @@ fn test_golden_catalog_matches_expected() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
+        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let export_result = match execute_export(&export_config) {

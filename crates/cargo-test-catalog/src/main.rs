@@ -67,11 +67,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Build the test catalog by scanning the workspace for test functions.
+    /// [DEPRECATED] Build rustdoc JSON files for the workspace.
     ///
-    /// This command parses all Rust source files in the workspace, extracts test
-    /// function metadata (names, attributes, module paths), and builds a structured
-    /// catalog. The catalog is cached for fast subsequent lookups.
+    /// This command is deprecated. All commands now use source-based discovery
+    /// by default, which parses Rust source files directly without requiring
+    /// a build step. Use `--discovery rustdoc` on other commands if you still
+    /// need rustdoc-based discovery.
     Build(BuildArgs),
 
     /// List all tests in the catalog with optional filtering.
@@ -199,6 +200,14 @@ struct ListArgs {
     /// Valid values: rustdoc, external_yaml.
     #[arg(long = "origin", value_name = "TYPE")]
     filter_origin: Option<String>,
+
+    /// Test discovery method: source (default), rustdoc, auto.
+    ///
+    /// - `source`: Parse Rust source files directly (fast, no nightly required)
+    /// - `rustdoc`: Use pre-built rustdoc JSON files (deprecated)
+    /// - `auto`: Try source first, fall back to rustdoc if no tests found
+    #[arg(long, short = 'd', default_value = "source")]
+    discovery: String,
 }
 
 /// Arguments for the `export` subcommand.
@@ -237,6 +246,14 @@ struct ExportArgs {
     /// Valid values: rustdoc, external_yaml.
     #[arg(long = "origin", value_name = "TYPE")]
     filter_origin: Option<String>,
+
+    /// Test discovery method: source (default), rustdoc, auto.
+    ///
+    /// - `source`: Parse Rust source files directly (fast, no nightly required)
+    /// - `rustdoc`: Use pre-built rustdoc JSON files (deprecated)
+    /// - `auto`: Try source first, fall back to rustdoc if no tests found
+    #[arg(long, short = 'd', default_value = "source")]
+    discovery: String,
 }
 
 /// Arguments for the `lint` subcommand.
@@ -456,6 +473,23 @@ fn load_command_config(
 /// JSON documentation for test targets. The JSON output is used to build a structured
 /// test catalog for the workspace.
 fn run_build(args: BuildArgs, config_path: Option<String>) -> anyhow::Result<()> {
+    // DEPRECATION WARNING
+    eprintln!("╭─────────────────────────────────────────────────────────────────────╮");
+    eprintln!("│ DEPRECATION WARNING: The 'build' command is deprecated.            │");
+    eprintln!("│                                                                     │");
+    eprintln!("│ All commands now use source-based discovery by default, which      │");
+    eprintln!("│ parses Rust source files directly and doesn't require running      │");
+    eprintln!("│ 'cargo test-catalog build' first.                                  │");
+    eprintln!("│                                                                     │");
+    eprintln!("│ You can safely skip the build step and use commands like:          │");
+    eprintln!("│   cargo test-catalog list                                          │");
+    eprintln!("│   cargo test-catalog export                                        │");
+    eprintln!("│   cargo test-catalog stats                                         │");
+    eprintln!("│                                                                     │");
+    eprintln!("│ If you need rustdoc-based discovery, use --discovery rustdoc.      │");
+    eprintln!("╰─────────────────────────────────────────────────────────────────────╯");
+    eprintln!();
+
     // Load configuration (for future use with toolchain channel)
     let (_workspace, catalog_config) =
         load_command_config(args.path.as_deref(), config_path.as_deref())?;
@@ -501,6 +535,14 @@ fn run_list(args: ListArgs, config_path: Option<String>) -> anyhow::Result<()> {
     // Parse the output format using the FromStr trait implementation
     let format: list::OutputFormat = format_str.parse()?;
 
+    // Parse the discovery method
+    let discovery: list::DiscoveryMethod = args.discovery.parse()?;
+
+    // Warn about deprecated rustdoc discovery
+    if matches!(discovery, list::DiscoveryMethod::Rustdoc) {
+        eprintln!("Warning: rustdoc discovery is deprecated. Consider using --discovery source.");
+    }
+
     // Warn about unimplemented filters
     if args.crate_name.is_some() || args.module.is_some() || args.name.is_some() {
         eprintln!("Note: Filter options (--crate-name, --module, --name) are not yet implemented.");
@@ -514,11 +556,13 @@ fn run_list(args: ListArgs, config_path: Option<String>) -> anyhow::Result<()> {
         args.filter_origin,
     )?;
 
-    let list_config = list::ListConfig::new_with_filters(
+    let list_config = list::ListConfig::new_with_discovery(
         args.path.map(PathBuf::from),
         format,
         args.long,
         filter_config,
+        None, // yaml_path
+        discovery,
     );
 
     let result = list::execute_list(&list_config)?;
@@ -553,6 +597,14 @@ fn run_export(args: ExportArgs, config_path: Option<String>) -> anyhow::Result<(
         catalog_config.output_format().map(String::from).unwrap_or(args.format.clone())
     };
 
+    // Parse the discovery method
+    let discovery: list::DiscoveryMethod = args.discovery.parse()?;
+
+    // Warn about deprecated rustdoc discovery
+    if matches!(discovery, list::DiscoveryMethod::Rustdoc) {
+        eprintln!("Warning: rustdoc discovery is deprecated. Consider using --discovery source.");
+    }
+
     // Parse filter configuration from CLI arguments
     let filter_config = FilterConfig::from_cli_args(
         args.tags,
@@ -561,12 +613,14 @@ fn run_export(args: ExportArgs, config_path: Option<String>) -> anyhow::Result<(
         args.filter_origin,
     )?;
 
-    let export_config = export::ExportConfig::new_with_filters(
+    let export_config = export::ExportConfig::new_with_discovery(
         args.path.map(PathBuf::from),
         args.out.map(PathBuf::from),
         format_str,
         None, // Toolchain info could be added in the future
         filter_config,
+        None, // yaml_path
+        discovery,
     );
 
     let result = export::execute_export(&export_config)?;

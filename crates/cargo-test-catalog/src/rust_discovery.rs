@@ -136,11 +136,18 @@ impl SourceTestInfo {
 /// This function walks through source files matching the configured patterns,
 /// parses them with `syn`, and extracts test functions with their documentation.
 /// Files matching any of the exclusion patterns are skipped.
+///
+/// Note: Multiple glob patterns may match the same file. This function
+/// deduplicates files by their canonical path to avoid processing the same
+/// file multiple times.
 pub fn discover_tests_from_source(
     root: &Path,
     config: &SourceDiscoveryConfig,
 ) -> Result<Vec<SourceTestInfo>> {
+    use std::collections::HashSet;
+
     let mut tests = Vec::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
 
     // Compile exclusion patterns
     let exclude_matchers: Vec<glob::Pattern> = config
@@ -156,6 +163,13 @@ pub fn discover_tests_from_source(
         for entry in glob::glob(pattern_str).context("Invalid glob pattern")? {
             let path = entry.context("Error reading glob entry")?;
             if path.is_file() {
+                // Canonicalize path to handle symlinks and deduplicate
+                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if seen_files.contains(&canonical) {
+                    continue;
+                }
+                seen_files.insert(canonical);
+
                 // Check if file matches any exclusion pattern
                 let relative_path = path.strip_prefix(root).unwrap_or(&path);
                 let relative_str = relative_path.to_string_lossy();
@@ -219,6 +233,8 @@ fn discover_tests_in_file(
 /// - `src/foo/mod.rs` -> `crate::foo`
 /// - `src/foo/bar.rs` -> `crate::foo::bar`
 /// - `tests/integration.rs` -> `integration`
+/// - `crates/foo/src/lib.rs` -> `foo::crate`
+/// - `crates/foo/tests/bar.rs` -> `foo::bar`
 fn file_path_to_module(file_path: &Path, root: &Path) -> Result<String> {
     let relative = file_path.strip_prefix(root).unwrap_or(file_path);
 
@@ -239,7 +255,65 @@ fn file_path_to_module(file_path: &Path, root: &Path) -> Result<String> {
         }
     }
 
-    // Handle src/ prefix
+    // Handle workspace patterns: crates/<pkg>/src/ or crates/<pkg>/tests/
+    // Also handle packages/<pkg>/ and tests/<pkg>/
+    let workspace_dirs = ["crates", "packages"];
+    if let Some(first) = components.first() {
+        if workspace_dirs.contains(&first.as_str()) && components.len() >= 3 {
+            let pkg_name = components[1].clone();
+            // Remove workspace dir and package name
+            components.drain(0..2);
+
+            // Now handle src/ or tests/ within the package
+            if components.first().map(|s| s.as_str()) == Some("src") {
+                components.remove(0);
+                if components.is_empty() {
+                    return Ok(format!("{}::crate", pkg_name));
+                }
+                return Ok(format!("{}::crate::{}", pkg_name, components.join("::")));
+            }
+
+            if components.first().map(|s| s.as_str()) == Some("tests") {
+                components.remove(0);
+                if components.is_empty() {
+                    return Ok(pkg_name);
+                }
+                return Ok(format!("{}::{}", pkg_name, components.join("::")));
+            }
+
+            // Other directories within the package
+            return Ok(format!("{}::{}", pkg_name, components.join("::")));
+        }
+    }
+
+    // Handle tests/<pkg>/ pattern (test crates in tests/ directory)
+    if components.first().map(|s| s.as_str()) == Some("tests") && components.len() >= 2 {
+        let pkg_name = components[1].clone();
+        components.drain(0..2);
+
+        if components.first().map(|s| s.as_str()) == Some("src") {
+            components.remove(0);
+            if components.is_empty() {
+                return Ok(format!("{}::crate", pkg_name));
+            }
+            return Ok(format!("{}::crate::{}", pkg_name, components.join("::")));
+        }
+
+        if components.first().map(|s| s.as_str()) == Some("tests") {
+            components.remove(0);
+            if components.is_empty() {
+                return Ok(pkg_name);
+            }
+            return Ok(format!("{}::{}", pkg_name, components.join("::")));
+        }
+
+        if components.is_empty() {
+            return Ok(pkg_name);
+        }
+        return Ok(format!("{}::{}", pkg_name, components.join("::")));
+    }
+
+    // Handle src/ prefix (root-level crate)
     if components.first().map(|s| s.as_str()) == Some("src") {
         components.remove(0);
         if components.is_empty() {
@@ -420,6 +494,65 @@ fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
         }
     }
     false
+}
+
+/// Discover tests from source and convert to catalog entries.
+///
+/// This is a convenience function that combines `discover_tests_from_source`
+/// with conversion to `CatalogEntry` format, suitable for use with the
+/// `list`, `export`, and other commands.
+///
+/// # Arguments
+///
+/// * `workspace_path` - Path to the workspace root.
+///
+/// # Returns
+///
+/// A vector of `CatalogEntry` structs representing all discovered tests.
+///
+/// # Note
+///
+/// Since source-based discovery doesn't have access to Cargo metadata,
+/// the package name is set to "unknown" and target information is inferred
+/// from the file path.
+///
+/// Tests with the same name in the same file (differentiated only by `#[cfg]`
+/// attributes) are deduplicated, keeping only the first occurrence. This is
+/// necessary because only one cfg'd variant will compile in practice.
+pub fn discover_catalog_entries_from_source(
+    workspace_path: &Path,
+) -> Result<Vec<crate::catalog::CatalogEntry>> {
+    use std::collections::HashSet;
+
+    let config = SourceDiscoveryConfig::default();
+    let tests = discover_tests_from_source(workspace_path, &config)?;
+
+    // Deduplicate tests by path (file + module path + name)
+    // This handles cases where the same test name appears multiple times in a file
+    // with different #[cfg] attributes (only one will compile in practice)
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    let entries: Vec<crate::catalog::CatalogEntry> = tests
+        .into_iter()
+        .filter(|test| {
+            // Use file path + test path as unique key
+            let key = format!("{}:{}", test.file.display(), test.path);
+            seen_paths.insert(key)
+        })
+        .map(|test| {
+            let test_fn = test.to_test_function();
+            let mut entry = crate::catalog::CatalogEntry::from_test_function(
+                test_fn, "unknown", // Package name not available from source parsing
+                "lib",     // Assume lib target
+                "unknown", // Target name not available
+            );
+            // Compute and populate the id_hash for deterministic sharding
+            entry.id_hash = Some(entry.compute_id_hash());
+            entry
+        })
+        .collect();
+
+    Ok(entries)
 }
 
 /// Extract doc comment from function attributes.

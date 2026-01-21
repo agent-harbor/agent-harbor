@@ -25,6 +25,7 @@ use tempfile::TempDir;
 use cargo_test_catalog::catalog::{Catalog, ToolchainInfo};
 use cargo_test_catalog::export::{ExportConfig, execute_export};
 use cargo_test_catalog::filter::FilterConfig;
+use cargo_test_catalog::list::DiscoveryMethod;
 
 // =============================================================================
 // Test Logging Utilities
@@ -283,6 +284,7 @@ fn test_export_produces_valid_json() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
+        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let result = match execute_export(&config) {
@@ -382,6 +384,7 @@ fn test_export_includes_all_tests() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
+        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let result = execute_export(&config)?;
@@ -510,6 +513,7 @@ fn test_export_includes_metadata() -> Result<()> {
         toolchain: Some(toolchain.clone()),
         filter_config: FilterConfig::default(),
         yaml_path: None,
+        discovery: DiscoveryMethod::Rustdoc,
     };
 
     execute_export(&config)?;
@@ -604,6 +608,7 @@ fn test_export_without_toolchain() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
+        discovery: DiscoveryMethod::Rustdoc,
     };
 
     execute_export(&config)?;
@@ -731,6 +736,7 @@ fn test_export_multiple_crates() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
+        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let result = execute_export(&config)?;
@@ -791,6 +797,7 @@ fn test_export_empty_workspace() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
+        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let result = execute_export(&config)?;
@@ -836,6 +843,7 @@ fn test_export_output_determinism() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
+        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let config_2 = ExportConfig {
@@ -845,6 +853,7 @@ fn test_export_output_determinism() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
+        discovery: DiscoveryMethod::Rustdoc,
     };
 
     execute_export(&config_1)?;
@@ -904,6 +913,7 @@ fn test_export_unsupported_format() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
+        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let result = execute_export(&config);
