@@ -439,6 +439,28 @@
                     }
                   else
                     null;
+
+                # Ubuntu 24.04 VM with Nix pre-installed via cloud-init
+                # This VM extends ubuntu-2404-vm with automatic Nix installation
+                # during first boot via cloud-init. Nix is installed in multi-user
+                # mode with nix-daemon service running.
+                # User: agent (key-based auth only)
+                # Boot time: <90 seconds (includes Nix installation)
+                ubuntu-2404-vm-with-nix =
+                  if hostIsLinux then
+                    linuxVMBuilder.makeLinuxVM {
+                      name = "ubuntu-2404-vm-with-nix";
+                      cloudImage = ubuntu-cloud-image-2404;
+                      hostname = "ubuntu-follower";
+                      username = "agent";
+                      sshPort = 2224;
+                      memory = 2048;
+                      cpus = 2;
+                      diskSize = "20G";
+                      installNix = true;
+                    }
+                  else
+                    null;
               in
               {
                 ah = ah-binary;
@@ -463,6 +485,12 @@
                 default = ah-binary;
               }
               // (if hostIsLinux && ubuntu-2404-vm != null then { ubuntu-2404-vm = ubuntu-2404-vm; } else { })
+              // (
+                if hostIsLinux && ubuntu-2404-vm-with-nix != null then
+                  { ubuntu-2404-vm-with-nix = ubuntu-2404-vm-with-nix; }
+                else
+                  { }
+              )
             );
 
             devShells = forAllSystems (
