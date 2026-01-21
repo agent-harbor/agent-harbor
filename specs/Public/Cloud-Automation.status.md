@@ -108,18 +108,91 @@ Each milestone is designed so that:
 | M1        | ✅ Complete | Browser automation core |
 | M1.5      | ✅ Complete | Mock provider website   |
 
-#### Phase 2: Service Adapters
+#### Phase 2: Chat Service Adapters
 
-| Milestone | Status     | Description                                         |
-| --------- | ---------- | --------------------------------------------------- |
-| M2.0      | 🚧 Pending | Generic chat automation (ChatGPT regular interface) |
-| M2.1      | 🚧 Pending | OpenAI Codex adapter                                |
-| M2.2      | 🚧 Pending | Claude Code for Web adapter                         |
-| M2.3      | 🚧 Pending | Google Jules adapter                                |
-| M2.4      | 🚧 Pending | GitHub Copilot adapter                              |
-| M2.5      | 🚧 Pending | Cursor Web adapter                                  |
-| M2.6      | 🚧 Pending | Google Gemini adapter                               |
-| M2.7      | 🚧 Pending | xAI Grok adapter                                    |
+**MUST IMPLEMENT** the design documents in `crates/cloud-providers/docs/`:
+
+- [ChatInterface-Design.md](../../crates/cloud-providers/docs/ChatInterface-Design.md) - Shared traits
+- [ChatGPT-Adapter.md](../../crates/cloud-providers/docs/ChatGPT-Adapter.md) - ChatGPT implementation
+- [Claude-Adapter.md](../../crates/cloud-providers/docs/Claude-Adapter.md) - Claude.ai implementation
+- [Gemini-Adapter.md](../../crates/cloud-providers/docs/Gemini-Adapter.md) - Gemini implementation
+- [Grok-Adapter.md](../../crates/cloud-providers/docs/Grok-Adapter.md) - Grok implementation
+
+Each adapter has incremental milestones with automated tests. See design documents for details.
+
+**ChatGPT Adapter (M2.0.x)**
+
+| Milestone    | Status     | Description                    | Test                              |
+| ------------ | ---------- | ------------------------------ | --------------------------------- |
+| M-ChatGPT-0  | 🚧 Pending | Login verification             | `test_chatgpt_login_verification` |
+| M-ChatGPT-1  | 🚧 Pending | Chat history listing           | `test_chatgpt_list_chats`         |
+| M-ChatGPT-2  | 🚧 Pending | Load chat messages             | `test_chatgpt_load_chat_messages` |
+| M-ChatGPT-3  | 🚧 Pending | New chat creation              | `test_chatgpt_new_chat`           |
+| M-ChatGPT-4  | 🚧 Pending | Prompt submission (non-stream) | `test_chatgpt_submit_prompt`      |
+| M-ChatGPT-5  | 🚧 Pending | Streaming observation          | `test_chatgpt_streaming`          |
+| M-ChatGPT-6  | 🚧 Pending | Model selection                | `test_chatgpt_model_selection`    |
+| M-ChatGPT-7  | 🚧 Pending | Web search toggle              | `test_chatgpt_web_search`         |
+| M-ChatGPT-8  | 🚧 Pending | Agent mode (Plus/Pro)          | `test_chatgpt_agent_mode`         |
+| M-ChatGPT-9  | 🚧 Pending | Deep research (Plus/Pro)       | `test_chatgpt_deep_research`      |
+| M-ChatGPT-10 | 🚧 Pending | Chat export                    | `test_chatgpt_export_trigger`     |
+
+**Claude.ai Adapter (M2.1.x)**
+
+| Milestone   | Status     | Description                 | Test                             |
+| ----------- | ---------- | --------------------------- | -------------------------------- |
+| M-Claude-0  | 🚧 Pending | Login verification          | `test_claude_login_verification` |
+| M-Claude-1  | 🚧 Pending | Chat history listing        | `test_claude_list_chats`         |
+| M-Claude-2  | 🚧 Pending | Load chat messages          | `test_claude_load_chat_messages` |
+| M-Claude-3  | 🚧 Pending | New chat creation           | `test_claude_new_chat`           |
+| M-Claude-4  | 🚧 Pending | Prompt submission           | `test_claude_submit_prompt`      |
+| M-Claude-5  | 🚧 Pending | Streaming observation       | `test_claude_streaming`          |
+| M-Claude-6  | 🚧 Pending | Model selection             | `test_claude_model_selection`    |
+| M-Claude-7  | 🚧 Pending | Extended thinking (Pro/Max) | `test_claude_extended_thinking`  |
+| M-Claude-8  | 🚧 Pending | Artifact detection          | `test_claude_artifact_detection` |
+| M-Claude-9  | 🚧 Pending | Artifact streaming          | `test_claude_artifact_streaming` |
+| M-Claude-10 | 🚧 Pending | Projects (Pro/Max)          | `test_claude_projects`           |
+| M-Claude-11 | 🚧 Pending | Chat export                 | `test_claude_export`             |
+
+**Gemini Adapter (M2.2.x)**
+
+| Milestone  | Status     | Description                      | Test                             |
+| ---------- | ---------- | -------------------------------- | -------------------------------- |
+| M-Gemini-0 | 🚧 Pending | Login verification               | `test_gemini_login_verification` |
+| M-Gemini-1 | 🚧 Pending | Chat history listing             | `test_gemini_list_chats`         |
+| M-Gemini-2 | 🚧 Pending | Load chat messages               | `test_gemini_load_chat_messages` |
+| M-Gemini-3 | 🚧 Pending | New chat creation                | `test_gemini_new_chat`           |
+| M-Gemini-4 | 🚧 Pending | Prompt submission                | `test_gemini_submit_prompt`      |
+| M-Gemini-5 | 🚧 Pending | Streaming observation            | `test_gemini_streaming`          |
+| M-Gemini-6 | 🚧 Pending | Quality mode selection           | `test_gemini_quality_mode`       |
+| M-Gemini-7 | 🚧 Pending | Deep research (Advanced)         | `test_gemini_deep_research`      |
+| M-Gemini-8 | 🚧 Pending | Gems                             | `test_gemini_gems`               |
+| M-Gemini-9 | 🚧 Pending | Workspace integration (Advanced) | `test_gemini_workspace`          |
+
+**Grok Adapter (M2.3.x)**
+
+| Milestone | Status     | Description            | Test                           |
+| --------- | ---------- | ---------------------- | ------------------------------ |
+| M-Grok-0  | 🚧 Pending | Login verification     | `test_grok_login_verification` |
+| M-Grok-1  | 🚧 Pending | Chat history listing   | `test_grok_list_chats`         |
+| M-Grok-2  | 🚧 Pending | Load chat messages     | `test_grok_load_chat_messages` |
+| M-Grok-3  | 🚧 Pending | New chat creation      | `test_grok_new_chat`           |
+| M-Grok-4  | 🚧 Pending | Prompt submission      | `test_grok_submit_prompt`      |
+| M-Grok-5  | 🚧 Pending | Streaming observation  | `test_grok_streaming`          |
+| M-Grok-6  | 🚧 Pending | Model selection        | `test_grok_model_selection`    |
+| M-Grok-7  | 🚧 Pending | Think mode             | `test_grok_think_mode`         |
+| M-Grok-8  | 🚧 Pending | DeepSearch             | `test_grok_deepsearch`         |
+| M-Grok-9  | 🚧 Pending | Grok Imagine (Premium) | `test_grok_imagine`            |
+| M-Grok-10 | 🚧 Pending | Real-time X data       | `test_grok_realtime_data`      |
+
+**Coding Agent Adapters (Existing)**
+
+| Milestone | Status     | Description            |
+| --------- | ---------- | ---------------------- |
+| M2.C1     | 🚧 Pending | OpenAI Codex adapter   |
+| M2.C2     | 🚧 Pending | Claude Code for Web    |
+| M2.C3     | 🚧 Pending | Google Jules adapter   |
+| M2.C4     | 🚧 Pending | GitHub Copilot adapter |
+| M2.C5     | 🚧 Pending | Cursor Web adapter     |
 
 #### Phase 3: CLI Integration
 
@@ -464,47 +537,55 @@ ah profile verify chatgpt-main
 
 #### M0.1. Generic Chat Interface Abstraction (🚧 PENDING)
 
-**Goal**: Define a trait for chat-based AI interfaces that abstracts prompt submission and response extraction, enabling reuse across ChatGPT, Gemini, Grok, and other chat services.
+**Goal**: Define traits for chat-based AI interfaces that abstract prompt submission, response extraction, chat history management, and service-specific features.
+
+**MUST IMPLEMENT**: [ChatInterface-Design.md](../../crates/cloud-providers/docs/ChatInterface-Design.md)
+
+The design document specifies:
+
+- `ChatCapabilities` trait for feature discovery
+- `ChatInterface` trait for prompt/response operations
+- `ChatHistoryProvider` trait for chat history management
+- `ChatStreamEvent` unified streaming model
+- Service-specific strongly-typed interfaces
 
 **Deliverables:**
 
-- [ ] `ChatInterface` trait in `cloud-providers`:
-
-  ```rust
-  pub trait ChatInterface: Send + Sync {
-      fn id(&self) -> &'static str;
-      fn display_name(&self) -> &'static str;
-      fn supports_origin(&self, origin: &Url) -> bool;
-
-      /// Selectors for the chat input element
-      fn input_selector(&self) -> &str;
-      /// Selectors for the submit button
-      fn submit_selector(&self) -> &str;
-      /// Selectors for response container
-      fn response_selector(&self) -> &str;
-      /// Selectors for streaming indicator (optional)
-      fn streaming_indicator_selector(&self) -> Option<&str>;
-
-      /// Build driver config for chat interaction
-      fn chat_driver_config(&self, prompt: &str) -> ChatDriverConfig;
-  }
-  ```
-
-- [ ] `ChatDriverConfig` struct with prompt, selectors, timeout settings
-- [ ] `ChatResponse` struct with response text, token count, streaming events
-- [ ] Unit tests for trait implementations (mock services)
+- [ ] `ChatCapabilities` trait with feature discovery (`supports(ChatFeature)`)
+- [ ] `ChatInterface` trait with:
+  - Selector definitions (input, submit, stop, response containers)
+  - `submit_prompt()` returning `Stream<ChatStreamEvent>`
+  - `submit_and_wait()` convenience method
+  - Model selection methods
+  - Feature activation methods (web search, extended thinking, deep research)
+- [ ] `ChatHistoryProvider` trait with:
+  - `list_chats()` for sidebar enumeration
+  - `load_chat()` returning `ChatSession` with message access
+  - `new_chat()`, `delete_chat()`, `rename_chat()`
+- [ ] `ChatStreamEvent` enum covering all streaming scenarios:
+  - Lifecycle: Started, Completed, Failed
+  - Thinking: ThinkingDelta, ThinkingComplete
+  - Research: ResearchPlanCreated, ResearchStepUpdate, ResearchSource
+  - Content: TextDelta, CodeBlockStart/Delta/End
+  - Artifacts: ArtifactStart/Delta/End
+  - Citations: Citation events
+- [ ] `Selector` type with fallback chain support
+- [ ] `ChatError` error type
+- [ ] Unit tests for all trait bounds
 
 **Success Criteria (automated tests):**
 
-- [ ] `ChatInterface` trait compiles and is object-safe
-- [ ] Mock implementation passes trait bounds
-- [ ] Selector validation rejects empty/invalid selectors
-- [ ] `ChatDriverConfig` serializes to valid driver payload
+- [ ] All traits compile and are object-safe
+- [ ] Mock implementation passes all trait bounds
+- [ ] Selector fallback chain works correctly
+- [ ] Stream events serialize/deserialize correctly
 
 **Test Command:**
 
 ```bash
 just test-rust-single chat_interface
+just test-rust-single chat_capabilities
+just test-rust-single chat_stream_events
 ```
 
 ---
