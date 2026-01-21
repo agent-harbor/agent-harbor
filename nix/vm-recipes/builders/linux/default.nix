@@ -39,6 +39,7 @@ in
   #   memory: Amount of RAM in MB (default: 2048)
   #   cpus: Number of CPU cores (default: 2)
   #   diskSize: Virtual disk size (default: "20G")
+  #   installNix: Install Nix package manager via cloud-init (default: false)
   #
   # Returns: A derivation with:
   #   - $out/disk.qcow2: The VM disk image
@@ -53,6 +54,7 @@ in
   #     hostname = "ubuntu-follower";
   #     username = "agent";
   #     sshPort = 2224;
+  #     installNix = true;
   #   }
   makeLinuxVM =
     {
@@ -64,6 +66,7 @@ in
       memory ? 2048,
       cpus ? 2,
       diskSize ? "20G",
+      installNix ? false,
     }:
     let
       # Generate SSH key pair for VM access
@@ -71,7 +74,7 @@ in
 
       # Generate cloud-init configuration with the SSH public key
       cloudInitConfig = cloudInit.makeCloudInitConfig {
-        inherit hostname username;
+        inherit hostname username installNix;
         sshPublicKey = sshKey.publicKey;
         sshPort = 22; # VM internal port (always 22, we forward to sshPort)
       };
@@ -239,7 +242,7 @@ in
         ${name} - Ubuntu VM for Multi-OS Testing
         =========================================
 
-        This package contains a pre-configured Ubuntu VM with cloud-init setup.
+        This package contains a pre-configured Ubuntu VM with cloud-init setup.${lib.optionalString installNix "\nNix package manager is pre-installed via cloud-init."}
 
         Quick Start:
         -----------
@@ -263,9 +266,14 @@ in
         Username: ${username}
         SSH Port: ${toString sshPort} (host) -> 22 (VM)
         Memory: ${toString memory} MB
-        CPUs: ${toString cpus}
+        CPUs: ${toString cpus}${lib.optionalString installNix "\nNix: Installed (multi-user daemon)"}
 
-        Note: First boot may take 30-60 seconds for cloud-init to complete.
+        Note: First boot may take ${
+          if installNix then
+            "60-90 seconds for cloud-init + Nix installation"
+          else
+            "30-60 seconds for cloud-init"
+        } to complete.
         EOF
       '';
 }
