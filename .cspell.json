@@ -1240,6 +1240,7 @@
     "Rootfs",
     "rpath",
     "rprivate",
+    "rsplit",
     "rstest",
     "RTLD",
     "RTLD_DEFAULT",
