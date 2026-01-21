@@ -73,7 +73,7 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
 
 #[test]
 fn task_info_modal_contains_expected_lines() {
-    let (_log, mut log_path) = create_test_log("task_info_modal_contains_expected_lines");
+    let (mut _log, mut log_path) = create_test_log("task_info_modal_contains_expected_lines");
     let mut vm = new_view_model();
 
     // Attach a sample task card so index 0 exists
@@ -139,7 +139,7 @@ fn task_info_modal_contains_expected_lines() {
 
 #[test]
 fn task_info_modal_falls_back_when_no_fields() {
-    let (_log, _log_path) = create_test_log("task_info_modal_falls_back_when_no_fields");
+    let (mut _log, _log_path) = create_test_log("task_info_modal_falls_back_when_no_fields");
     let mut vm = new_view_model();
 
     // Attach a card with empty info
@@ -192,7 +192,7 @@ fn task_info_modal_falls_back_when_no_fields() {
 
 #[test]
 fn keyboard_i_opens_task_info_for_focused_task() {
-    let (_log, _log_path) = create_test_log("keyboard_i_opens_task_info_for_focused_task");
+    let (mut _log, _log_path) = create_test_log("keyboard_i_opens_task_info_for_focused_task");
     let mut vm = new_view_model();
 
     vm.task_cards.push(Arc::new(Mutex::new(make_sample_task_card())));
@@ -209,7 +209,7 @@ fn keyboard_i_opens_task_info_for_focused_task() {
 
 #[test]
 fn task_info_modal_scrolling_wraps_around() {
-    let (_log, _log_path) = create_test_log("task_info_modal_scrolling_wraps_around");
+    let (mut _log, _log_path) = create_test_log("task_info_modal_scrolling_wraps_around");
     let mut vm = new_view_model();
 
     vm.task_cards.push(Arc::new(Mutex::new(make_sample_task_card())));
@@ -236,7 +236,7 @@ fn task_info_modal_scrolling_wraps_around() {
 
 #[test]
 fn pressing_c_in_task_info_sets_status_message() {
-    let (_log, _log_path) = create_test_log("pressing_c_in_task_info_sets_status_message");
+    let (mut _log, _log_path) = create_test_log("pressing_c_in_task_info_sets_status_message");
     let mut vm = new_view_model();
 
     vm.task_cards.push(Arc::new(Mutex::new(make_sample_task_card())));
