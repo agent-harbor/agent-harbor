@@ -127,6 +127,8 @@ mod event_processing_tests {
             },
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
+            current_thought_index: 0,
+            last_thought_update: std::time::Instant::now(),
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(test_card)));
