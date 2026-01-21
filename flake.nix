@@ -363,6 +363,29 @@
                   codename = "jammy";
                   sha256 = "2cbbe814d84c9dc7d749ea0afda924d9e26f771a3f824b48f33cf3a438a21f4b";
                 };
+
+                # Linux VM builders for multi-OS testing (Linux only)
+                linuxVMBuilder =
+                  if hostIsLinux then import ./nix/vm-recipes/builders/linux { inherit pkgs lib; } else null;
+
+                # Ubuntu 24.04 VM with cloud-init for testing
+                # This VM boots Ubuntu 24.04 with SSH access on port 2224
+                # User: agent (key-based auth only)
+                # Boot time: <60 seconds
+                ubuntu-2404-vm =
+                  if hostIsLinux then
+                    linuxVMBuilder.makeLinuxVM {
+                      name = "ubuntu-2404-vm";
+                      cloudImage = ubuntu-cloud-image-2404;
+                      hostname = "ubuntu-follower";
+                      username = "agent";
+                      sshPort = 2224;
+                      memory = 2048;
+                      cpus = 2;
+                      diskSize = "20G";
+                    }
+                  else
+                    null;
               in
               {
                 ah = ah-binary;
@@ -377,6 +400,7 @@
                 ubuntu-cloud-image-2204 = ubuntu-cloud-image-2204;
                 default = ah-binary;
               }
+              // (if hostIsLinux && ubuntu-2404-vm != null then { ubuntu-2404-vm = ubuntu-2404-vm; } else { })
             );
 
             devShells = forAllSystems (
