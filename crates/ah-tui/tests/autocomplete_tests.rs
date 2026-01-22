@@ -613,6 +613,60 @@ async fn at_directory_completion_inserts_trailing_slash_and_does_not_add_space()
 }
 
 #[tokio::test]
+async fn at_accept_does_not_reopen_suggestions_on_space_then_backspace() {
+    use std::sync::Arc;
+
+    let mut vm = common::build_view_model();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card must exist");
+    card.description = tui_textarea::TextArea::default();
+
+    // Seed file candidates.
+    {
+        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        cache_state.files_index = Some(Arc::new(
+            ah_tui::view_model::autocomplete::WorkspaceIndex::build_for_test(vec![
+                "src/main.rs".to_string(),
+            ]),
+        ));
+        cache_state.files_refresh_in_progress = false;
+        cache_state.files_last_update = Some(std::time::Instant::now());
+    }
+
+    // Type "@s" to open `@` menu.
+    for ch in "@s".chars() {
+        vm.handle_char_input(ch);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert!(vm.autocomplete.is_open(), "menu should be open");
+
+    // Accept the selection (should become "@src/main.rs") and close the menu.
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+    assert!(vm.handle_key_event(tab), "Tab should accept selection");
+    assert!(
+        !vm.autocomplete.is_open(),
+        "menu should close after accepting an @ suggestion"
+    );
+
+    // Space then backspace returns to end of the accepted token.
+    assert!(
+        vm.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty())),
+        "space should be handled"
+    );
+    assert!(
+        vm.handle_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty())),
+        "backspace should be handled"
+    );
+
+    assert!(
+        vm.autocomplete.menu_state().is_none(),
+        "menu must not reopen for the accepted @ token"
+    );
+}
+
+#[tokio::test]
 async fn at_autocomplete_appears_after_first_character_even_if_index_build_completes_later() {
     use std::sync::Arc;
 
@@ -1074,5 +1128,38 @@ async fn absolute_path_completion_file_accept_does_not_append_slash() {
     assert!(
         text.ends_with("/test-file"),
         "file acceptance must not append a trailing slash, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn absolute_path_file_accept_does_not_reopen_suggestions_on_space_then_backspace() {
+    let mut vm = common::build_view_model();
+    let fixture = PathFixture::new();
+
+    // Narrow to a file-only match and accept it.
+    prepare_path_autocomplete(&mut vm, &fixture, fixture.typed_prefix("test-f").as_str()).await;
+    assert!(vm.autocomplete.is_open(), "menu should be open");
+
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+    assert!(vm.handle_key_event(tab), "Tab should accept selection");
+    assert!(
+        !vm.autocomplete.is_open(),
+        "menu should close after accepting a file"
+    );
+
+    // Type space (exit the token) then backspace (cursor returns to end of accepted token).
+    let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    assert!(vm.handle_key_event(space), "space should be handled");
+
+    let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty());
+    assert!(
+        vm.handle_key_event(backspace),
+        "backspace should be handled"
+    );
+
+    // Suggestions must remain hidden for the accepted file token.
+    assert!(
+        vm.autocomplete.menu_state().is_none(),
+        "menu must not reopen for the accepted file token"
     );
 }
