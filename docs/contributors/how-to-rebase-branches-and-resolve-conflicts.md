@@ -1,0 +1,69 @@
+# How To Rebase Branches And Resolve Conflicts
+
+<!-- cspell:ignore rerere oneline -->
+
+This guide distills our house rules (see `AGENTS.md`) plus battle‑tested techniques for keeping rebases safe, fast, and correct. It is intentionally general—follow it for any branch you rebase.
+
+## Preparation
+
+- **Sync first:** `git fetch origin` and note `origin/main` (or your target base). Check divergence with `git status -sb`.
+- **Review history:** Skim `git log --oneline --decorate --graph` to understand what the branch adds and what the base recently changed.
+- **See the whole branch diff:** Before touching conflicts, inspect everything that will be replayed:  
+  `git diff "$(git merge-base HEAD origin/main)"..HEAD --stat` for an overview, and `git diff "$(git merge-base HEAD origin/main)"..HEAD` when you need full context. This keeps conflict decisions consistent with the branch’s intent.
+- **Workspace hygiene:** Ensure your working tree is clean before starting (`git status`). If not, stash or commit with `--gpg-no-sign`.
+- **Know policies:** Apply project rules—high code quality, defensive coding, thorough tests, no disabling lints, unique log files per test, and always prefer automated tests over ad‑hoc manual steps.
+
+## Start the Rebase (agent-friendly)
+
+- Prefer non-interactive commands to avoid getting stuck in editors:  
+  `git rebase origin/main` (simple replay) or  
+  `git rebase --rebase-merges origin/main` (preserve merges).
+- Keep signing off: add `--gpg-no-sign` to any fixup commits if your setup signs by default.
+- Need to drop or move a commit without an editor? Use non-interactive patterns:
+  - **Skip one commit:** `git rebase --onto origin/main <commit-to-skip>^`
+  - **Reorder/squash a few commits:** make a temporary branch and cherry-pick in the desired order:  
+    `git switch -c tmp-reorder origin/main && git cherry-pick <hash1> <hash2> ...` then fast‑forward your feature branch to `tmp-reorder`.
+
+## Navigating Conflicts
+
+- **Pause and read:** Let Git stop; inspect conflicts with `git status` and `git diff`.
+- **Identify intent:** For each conflicted file, compare all sides:
+  - `git show :1:path` (base)
+  - `git show :2:path` (upstream)
+  - `git show :3:path` (branch)  
+    Understand _why_ each side changed—match design, tests, and specs, not just code shape.
+- **Prefer upstream invariants:** Keep fixes from main unless they contradict the branch’s feature; then reconcile by re‑applying the upstream fix on top of the branch logic.
+- **Preserve integrations:** When new crates/packages were added on either side (e.g., new workspace members), ensure both membership and dependency entries are kept.
+- **Documentation conflicts:** Merge narrative carefully—never drop status updates, links, or checklists added in upstream docs.
+- **Resolve small conflicts quickly:** For simple additions, use `git checkout --theirs/--ours path` judiciously; but always re‑read the result.
+
+## Validate Before Continuing
+
+- After editing, run formatters/lints if quick (`just lint-rust`), then stage files: `git add ...`.
+- Continue: `git rebase --continue`.
+- If you made a mistake, use `git rebase --abort` and restart; do **not** reset hard over others’ work.
+
+## Handling Large or Repeated Conflicts
+
+- **Use rerere:** Enable once per repo (`git config rerere.enabled true`) so Git remembers identical resolutions.
+- **Apply patches selectively:** Use `git checkout origin/main -- path` to re‑import a known-good version, then re‑apply branch changes manually.
+
+## Testing Checklist (per AGENTS.md)
+
+- Use the project runners: `just test-rust`, `just lint-rust`; when debugging failures, narrow scope with `just test-rust-single <name>`.
+- Ensure each test creates a unique log file and keeps success output minimal; on failure, surface log paths, not giant inline dumps.
+- After tests and lints pass, run `pre-commit run`.
+
+## Finalize
+
+- Verify `git status` is clean and branch points to the new base.
+- If rebasing a shared branch, force-push with care: `git push --force-with-lease origin <branch>`.
+- Document tricky resolutions in commit messages or a short note in related docs so future rebases go smoother.
+
+## Troubleshooting Quick Reference
+
+- Stuck mid-rebase: `git rebase --abort` to reset, or `git rebase --skip` to drop a faulty commit (only if intentional).
+- Reused rebase directory warning: remove stale `.git/rebase-merge` only when sure no work will be lost.
+- Conflicted lockfiles: prefer regenerating with the project’s tooling, then re-stage; never hand-edit unless trivial.
+
+Following this playbook keeps rebases reproducible, minimizes regressions, and respects the project’s quality bar.
