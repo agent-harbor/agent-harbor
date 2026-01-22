@@ -173,6 +173,13 @@ pub struct InlineAutocomplete {
     /// When set, the inline ghost completion must remain hidden until the user types
     /// (calls `notify_text_input`) or the dropdown selection changes.
     ghost_suppressed: bool,
+    /// When a file (not a directory) is accepted in absolute-path mode (`/` or `~`),
+    /// do not re-open suggestions while the cursor is still on that exact accepted token.
+    ///
+    /// This prevents the sequence: accept file → type space → backspace → suggestions re-open.
+    ///
+    /// This behavior is also applied to `@` filename lookup mode.
+    last_accepted_trigger_token: Option<(Trigger, String)>,
     // Cached fuzzy matching objects for performance
     matcher: nucleo_matcher::Matcher,
     last_pattern: Option<(String, nucleo_matcher::pattern::Pattern)>,
@@ -199,6 +206,7 @@ impl Clone for InlineAutocomplete {
             cache_state: Arc::clone(&self.cache_state),
             ghost: self.ghost.clone(),
             ghost_suppressed: self.ghost_suppressed,
+            last_accepted_trigger_token: self.last_accepted_trigger_token.clone(),
             matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
             last_pattern: None, // Don't clone pattern cache
         }
@@ -297,6 +305,7 @@ impl InlineAutocomplete {
             })),
             ghost: None,
             ghost_suppressed: false,
+            last_accepted_trigger_token: None,
             matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
             last_pattern: None,
         }
@@ -331,6 +340,7 @@ impl InlineAutocomplete {
             })),
             ghost: None,
             ghost_suppressed: false,
+            last_accepted_trigger_token: None,
             matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
             last_pattern: None,
         }
@@ -655,6 +665,7 @@ impl InlineAutocomplete {
         // Assume '/' trigger for testing purposes since our tests use '/'
         self.vm.context = Some(MenuContext::Trigger(Trigger::Slash));
         self.ghost_suppressed = false;
+        self.last_accepted_trigger_token = None;
     }
 
     fn set_ghost_state(&mut self, ghost: Option<GhostState>) -> bool {
@@ -1082,29 +1093,48 @@ impl InlineAutocomplete {
         self.start_cache_refresh_for(trigger);
 
         // Absolute-path completion: filesystem-backed, segment-prefix matching.
-        if matches!(trigger, Trigger::Slash | Trigger::Tilde) {
-            let previous_selected_id =
-                self.vm.results.get(self.vm.selected).map(|item| item.item.id.clone());
-
-            self.vm.results = complete_absolute_paths(trigger, needle.as_str())
-                .into_iter()
-                .map(|item| ScoredMatch {
-                    item,
-                    score: 0,
-                    indices: Vec::new(),
-                })
-                .collect();
-            self.vm.last_applied_id += 1;
-
-            if self.vm.reset_selection_on_update {
-                self.vm.selected = 0;
-                self.vm.reset_selection_on_update = false;
-                self.finalize_search_results(None);
-            } else {
-                self.finalize_search_results(previous_selected_id);
+        //
+        // If the last accepted token in trigger mode matches the current token exactly,
+        // do not re-open suggestions while the cursor is still positioned on that token.
+        // (prevents accept → space → backspace from re-opening).
+        if matches!(trigger, Trigger::Slash | Trigger::Tilde | Trigger::At) {
+            let typed_prefix = format!("{}{}", trigger.as_char(), needle);
+            if self
+                .last_accepted_trigger_token
+                .as_ref()
+                .is_some_and(|(t, s)| *t == trigger && s == &typed_prefix)
+            {
+                self.vm.open = false;
+                self.vm.results.clear();
+                let _ = self.set_ghost_state(None);
+                return;
             }
-            self.show_or_hide_menu();
-            return;
+
+            // Absolute-path completion continues below.
+            if matches!(trigger, Trigger::Slash | Trigger::Tilde) {
+                let previous_selected_id =
+                    self.vm.results.get(self.vm.selected).map(|item| item.item.id.clone());
+
+                self.vm.results = complete_absolute_paths(trigger, needle.as_str())
+                    .into_iter()
+                    .map(|item| ScoredMatch {
+                        item,
+                        score: 0,
+                        indices: Vec::new(),
+                    })
+                    .collect();
+                self.vm.last_applied_id += 1;
+
+                if self.vm.reset_selection_on_update {
+                    self.vm.selected = 0;
+                    self.vm.reset_selection_on_update = false;
+                    self.finalize_search_results(None);
+                } else {
+                    self.finalize_search_results(previous_selected_id);
+                }
+                self.show_or_hide_menu();
+                return;
+            }
         }
 
         // `@` filename lookup uses a dedicated index to avoid scoring the whole workspace
@@ -1186,6 +1216,7 @@ impl InlineAutocomplete {
                     if current_col >= token.start_col {
                         match context {
                             MenuContext::WorkspaceTerms => {
+                                self.last_accepted_trigger_token = None;
                                 // Workspace term completion: replace the whole current token.
                                 let steps_back = current_col - token.start_col;
                                 for _ in 0..steps_back {
@@ -1222,13 +1253,37 @@ impl InlineAutocomplete {
                                     changed = true;
                                 }
 
-                                // For absolute-path completion, keep the menu open and refresh
-                                // suggestions for the updated path (classic path completion).
+                                // Absolute-path completion:
+                                // - accepting a directory keeps the menu open and refreshes
+                                // - accepting a file closes the menu and keeps suggestions hidden
+                                //   while the cursor remains on the accepted file token
                                 if matches!(
                                     result.item.context,
                                     MenuContext::Trigger(Trigger::Slash | Trigger::Tilde)
                                 ) {
-                                    keep_open = true;
+                                    if result.item.replacement.ends_with('/') {
+                                        keep_open = true;
+                                        self.last_accepted_trigger_token = None;
+                                    } else {
+                                        keep_open = false;
+                                        let t = match result.item.context {
+                                            MenuContext::Trigger(t) => t,
+                                            _ => Trigger::Slash,
+                                        };
+                                        self.last_accepted_trigger_token =
+                                            Some((t, result.item.replacement.clone()));
+                                    }
+                                } else if matches!(
+                                    result.item.context,
+                                    MenuContext::Trigger(Trigger::At)
+                                ) {
+                                    // Filename lookup mode: after accepting any suggestion,
+                                    // do not re-open suggestions while the cursor remains on
+                                    // the exact accepted `@token`.
+                                    self.last_accepted_trigger_token =
+                                        Some((Trigger::At, result.item.replacement.clone()));
+                                } else {
+                                    self.last_accepted_trigger_token = None;
                                 }
                             }
                         }
