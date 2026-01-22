@@ -64,6 +64,7 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 - The ghost text is a **preview of what `Tab` would accept**, rendered as **only the remainder** after the already-typed query (i.e., it completes the current token rather than inserting a whole phrase).
 - Moving selection (`Up` / `Down`) updates the ghost text immediately to match the newly selected item.
 - The ghost text **must not be shown** if it would exceed the available terminal width.
+- If the last action was navigation/editing (Left/Right/Home/End, mouse, etc.), hide ghost and keep it hidden until the user types or changes dropdown selection.
 
 ---
 

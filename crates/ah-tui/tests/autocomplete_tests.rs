@@ -787,6 +787,57 @@ fn workspace_terms_autocomplete_requires_cursor_at_end_of_token() {
 }
 
 #[test]
+fn ghost_is_hidden_after_navigation_until_typing() {
+    use tui_textarea::CursorMove;
+
+    let mut vm = common::build_view_model_with_terms(vec!["helloWorld".to_string()]);
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    // Type enough to produce a ghost completion.
+    for ch in ['h', 'e', 'l'] {
+        vm.handle_char_input(ch);
+    }
+    assert!(
+        vm.autocomplete.ghost_state().is_some(),
+        "ghost should appear while typing at end of token"
+    );
+
+    // Navigation action: move caret left by one.
+    {
+        let card = vm.draft_cards.get_mut(0).expect("draft card");
+        card.description.move_cursor(CursorMove::Back);
+        vm.autocomplete.suppress_ghost_until_input(&mut vm.needs_redraw);
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
+
+    assert!(
+        vm.autocomplete.ghost_state().is_none(),
+        "ghost must be hidden after navigation"
+    );
+
+    // Move caret back to end (still navigation): ghost must remain hidden.
+    {
+        let card = vm.draft_cards.get_mut(0).expect("draft card");
+        card.description.move_cursor(CursorMove::End);
+        vm.autocomplete.suppress_ghost_until_input(&mut vm.needs_redraw);
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
+
+    assert!(
+        vm.autocomplete.ghost_state().is_none(),
+        "ghost must remain hidden until user types"
+    );
+
+    // Typing should re-enable the ghost.
+    vm.handle_char_input('l'); // "hell"
+    assert!(
+        vm.autocomplete.ghost_state().is_some(),
+        "ghost should reappear after typing resumes"
+    );
+}
+
+#[test]
 fn workspace_terms_autocomplete_matching_is_case_insensitive_prefix_only() {
     // Lowercase prefix should not match.
     let mut vm = common::build_view_model_with_terms(vec!["HelloWorld".to_string()]);

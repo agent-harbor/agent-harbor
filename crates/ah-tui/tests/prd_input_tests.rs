@@ -1358,9 +1358,9 @@ mod autocomplete_ghost {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    /// Verifies plaintext ghost completion accepts with Right arrow.
+    /// Verifies plaintext ghost completion does not accept with Right arrow.
     #[test]
-    fn plaintext_terms_ghost_accepts_with_right_arrow() {
+    fn plaintext_terms_ghost_must_not_accept_with_right_arrow() {
         let settings = Settings {
             workspace_terms_menu: Some(false),
             ..Default::default()
@@ -1376,6 +1376,10 @@ mod autocomplete_ghost {
             let _ = vm.handle_char_input(ch);
         }
 
+        // Verify initial state after typing 'hel'
+        let draft_text_after_typing = vm.draft_cards[0].description.lines().join("\n");
+        assert_eq!(draft_text_after_typing, "hel");
+
         let ghost = vm
             .autocomplete
             .ghost_state()
@@ -1386,12 +1390,16 @@ mod autocomplete_ghost {
         let accept_event = KeyEvent::new(KeyCode::Right, KeyModifiers::empty());
         assert!(vm.handle_key_event(accept_event));
 
+        // Right arrow should NOT accept the ghost completion
         let draft_text = vm.draft_cards[0].description.lines().join("\n");
-        assert_eq!(draft_text, "helloWorld");
+        assert_eq!(
+            draft_text, "hel",
+            "text should remain unchanged when right arrow suppresses ghost"
+        );
 
         assert!(
             vm.autocomplete.ghost_state().is_none(),
-            "ghost should clear after accepting completion"
+            "ghost should be suppressed after right arrow"
         );
     }
 

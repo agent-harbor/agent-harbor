@@ -170,6 +170,9 @@ pub struct InlineAutocomplete {
     // Single Mutex protects entire cache state for thread-safe updates
     pub cache_state: Arc<std::sync::Mutex<CacheState>>,
     ghost: Option<GhostState>,
+    /// When set, the inline ghost completion must remain hidden until the user types
+    /// (calls `notify_text_input`) or the dropdown selection changes.
+    ghost_suppressed: bool,
     // Cached fuzzy matching objects for performance
     matcher: nucleo_matcher::Matcher,
     last_pattern: Option<(String, nucleo_matcher::pattern::Pattern)>,
@@ -195,6 +198,7 @@ impl Clone for InlineAutocomplete {
             suspended: self.suspended,
             cache_state: Arc::clone(&self.cache_state),
             ghost: self.ghost.clone(),
+            ghost_suppressed: self.ghost_suppressed,
             matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
             last_pattern: None, // Don't clone pattern cache
         }
@@ -292,6 +296,7 @@ impl InlineAutocomplete {
                 workflows_last_update: None,
             })),
             ghost: None,
+            ghost_suppressed: false,
             matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
             last_pattern: None,
         }
@@ -325,6 +330,7 @@ impl InlineAutocomplete {
                 workflows_last_update: None,
             })),
             ghost: None,
+            ghost_suppressed: false,
             matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
             last_pattern: None,
         }
@@ -433,6 +439,16 @@ impl InlineAutocomplete {
 
     pub fn notify_text_input(&mut self) {
         self.suspended = false;
+        self.ghost_suppressed = false;
+    }
+
+    /// Hide ghost inline text and keep it hidden until the user types or changes
+    /// the dropdown selection.
+    pub fn suppress_ghost_until_input(&mut self, needs_redraw: &mut bool) {
+        self.ghost_suppressed = true;
+        if self.set_ghost_state(None) {
+            *needs_redraw = true;
+        }
     }
 
     pub fn handle_key_event(
@@ -565,10 +581,9 @@ impl InlineAutocomplete {
     }
 
     fn show_or_hide_menu(&mut self) {
-        // Show menu if we have results, hide if empty
-        if self.vm.results.is_empty() {
-            self.close(&mut false);
-        } else {
+        // Show menu if we have results, but don't hide if empty
+        // The menu should stay open during cursor navigation even with no results
+        if !self.vm.results.is_empty() {
             self.vm.open = true;
         }
     }
@@ -639,6 +654,7 @@ impl InlineAutocomplete {
         // For testing, we need to set the trigger based on the query
         // Assume '/' trigger for testing purposes since our tests use '/'
         self.vm.context = Some(MenuContext::Trigger(Trigger::Slash));
+        self.ghost_suppressed = false;
     }
 
     fn set_ghost_state(&mut self, ghost: Option<GhostState>) -> bool {
@@ -663,6 +679,7 @@ impl InlineAutocomplete {
         }
         self.constrain_selected();
         if previous != self.vm.selected {
+            self.ghost_suppressed = false;
             self.update_menu_ghost();
         }
         true
@@ -681,6 +698,7 @@ impl InlineAutocomplete {
         }
         self.constrain_selected();
         if previous != self.vm.selected {
+            self.ghost_suppressed = false;
             self.update_menu_ghost();
         }
         true
@@ -694,6 +712,7 @@ impl InlineAutocomplete {
         let target = index.min(self.vm.results.len().saturating_sub(1));
         if self.vm.selected != target {
             self.vm.selected = target;
+            self.ghost_suppressed = false;
             self.update_menu_ghost();
             true
         } else {
@@ -723,6 +742,9 @@ impl InlineAutocomplete {
         needs_redraw: &mut bool,
         full_completion: bool,
     ) -> bool {
+        if self.ghost_suppressed {
+            return false;
+        }
         let ghost = match self.ghost.clone() {
             Some(ghost) => ghost,
             None => return false,
@@ -760,6 +782,9 @@ impl InlineAutocomplete {
     }
 
     fn update_menu_ghost(&mut self) -> bool {
+        if self.ghost_suppressed {
+            return self.set_ghost_state(None);
+        }
         if !self.is_open() || self.vm.results.is_empty() {
             return self.set_ghost_state(None);
         }
@@ -898,6 +923,10 @@ impl InlineAutocomplete {
     }
 
     fn update_plaintext_ghost(&mut self, textarea: &TextArea<'_>) -> bool {
+        if self.ghost_suppressed {
+            self.clear_terms_menu();
+            return self.set_ghost_state(None);
+        }
         if self.vm.open && !matches!(self.vm.context, Some(MenuContext::WorkspaceTerms)) {
             return self.set_ghost_state(None);
         }
