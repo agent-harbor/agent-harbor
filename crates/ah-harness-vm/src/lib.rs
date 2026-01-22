@@ -99,6 +99,19 @@ pub enum VMError {
     #[error("I/O error: {0}")]
     IoError(#[from] std::io::Error),
 
+    /// Command execution failed with non-zero exit code.
+    #[error("Command failed with exit code {exit_code}: {stderr}")]
+    CommandFailed {
+        /// The exit code returned by the command.
+        exit_code: i32,
+        /// Standard error output from the command.
+        stderr: String,
+    },
+
+    /// Command execution timed out.
+    #[error("Command timed out after {0:?}")]
+    CommandTimeout(Duration),
+
     /// Generic error with context.
     #[error("VM operation failed: {0}")]
     Other(#[from] anyhow::Error),
@@ -541,6 +554,121 @@ impl VMInstance {
                 false
             }
         }
+    }
+
+    /// Execute a command on the VM via SSH.
+    ///
+    /// This method runs an arbitrary command on the VM and returns its output.
+    /// The command is executed via SSH with the configured credentials.
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The shell command to execute on the VM
+    /// * `timeout_duration` - Maximum time to wait for command completion
+    ///
+    /// # Returns
+    ///
+    /// Returns the standard output of the command as a `String` on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - `VMError::CommandTimeout` if the command exceeds the timeout
+    /// - `VMError::CommandFailed` if the command exits with non-zero status
+    /// - `VMError::ProcessNotRunning` if the VM is not running
+    /// - `VMError::IoError` if SSH execution fails
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use ah_harness_vm::{VMConfig, VMInstance};
+    /// # use std::path::PathBuf;
+    /// # use std::time::Duration;
+    /// # tokio_test::block_on(async {
+    /// # let config = VMConfig {
+    /// #     name: "test".to_string(),
+    /// #     vm_package: "ubuntu-2404-vm".to_string(),
+    /// #     ssh_port: 2224,
+    /// #     ssh_username: "agent".to_string(),
+    /// #     ssh_key_path: PathBuf::from("./result/ssh-key/id_ed25519"),
+    /// # };
+    /// # let mut vm = VMInstance::new(config).unwrap();
+    /// # vm.start().await.unwrap();
+    /// # vm.wait_for_ssh(Duration::from_secs(120)).await.unwrap();
+    /// let output = vm.exec("uname -a", Duration::from_secs(30))
+    ///     .await
+    ///     .expect("Failed to execute command");
+    /// println!("Output: {}", output);
+    /// # });
+    /// ```
+    pub async fn exec(&self, command: &str, timeout_duration: Duration) -> Result<String, VMError> {
+        info!("Executing command on VM {}: {}", self.config.name, command);
+
+        // Verify VM is running before attempting to execute commands.
+        if !self.is_running() {
+            return Err(VMError::ProcessNotRunning);
+        }
+
+        // Construct the SSH command with the user's command passed as arguments.
+        // We use the same SSH options as test_ssh_connection() for consistency.
+        // The command is passed as a single argument to preserve quoting and escaping.
+        let ssh_future = Command::new("ssh")
+            .args([
+                "-p",
+                &self.config.ssh_port.to_string(),
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "PasswordAuthentication=no",
+                "-o",
+                "ConnectTimeout=5",
+                "-i",
+                &self.config.ssh_key_path.display().to_string(),
+                &format!("{}@localhost", self.config.ssh_username),
+                command,
+            ])
+            .output();
+
+        // Apply timeout to the SSH command execution.
+        // This ensures long-running or hung commands don't block indefinitely.
+        let output = match timeout(timeout_duration, ssh_future).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(e)) => {
+                // SSH command failed to execute (e.g., ssh binary not found, permission denied).
+                return Err(VMError::IoError(e));
+            }
+            Err(_) => {
+                // Timeout elapsed before command completed.
+                return Err(VMError::CommandTimeout(timeout_duration));
+            }
+        };
+
+        // Check the exit status of the command.
+        // Non-zero exit codes indicate command failure.
+        if !output.status.success() {
+            let exit_code = output.status.code().unwrap_or(-1);
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+            debug!(
+                "Command failed with exit code {}: {}",
+                exit_code, stderr
+            );
+
+            return Err(VMError::CommandFailed { exit_code, stderr });
+        }
+
+        // Command succeeded, return stdout.
+        // We preserve the output as-is (including trailing newlines) for maximum fidelity.
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+
+        debug!(
+            "Command completed successfully, output length: {} bytes",
+            stdout.len()
+        );
+
+        Ok(stdout)
     }
 
     /// Stop the VM cleanly.

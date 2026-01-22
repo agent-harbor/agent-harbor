@@ -322,7 +322,8 @@ cargo test -p ah-harness-vm ubuntu_lifecycle
 
 ## M5 — Rust Harness Executes Commands via SSH
 
-**Status**: ❌ Not Started
+**Status**: ✅ Complete
+**Completed**: 2026-01-22
 **Depends**: M4
 
 **Goal**: Execute arbitrary commands on running VM.
@@ -331,6 +332,7 @@ cargo test -p ah-harness-vm ubuntu_lifecycle
 
 - `VMInstance::exec(command: &str) -> Result<String, VMError>` method
 - SSH command execution with timeout handling
+- Test: `crates/ah-harness-vm/tests/ubuntu_exec.rs`
 
 ### Verification
 
@@ -347,6 +349,40 @@ cargo test -p ah-harness-vm ubuntu_exec
 ```
 
 **Acceptance**: Command execution works, errors propagate correctly, timeout enforced.
+
+### Implementation Details
+
+**Key Files**:
+
+- `/crates/ah-harness-vm/src/lib.rs`: Added `exec()` method (lines 559-672), `CommandFailed` and `CommandTimeout` error variants (lines 102-113)
+- `/crates/ah-harness-vm/tests/ubuntu_exec.rs`: Integration test (229 lines) verifying all 4 scenarios
+
+**Verified Results**:
+
+- Test execution: `cargo test -p ah-harness-vm ubuntu_exec` passes in ~20 seconds
+- Command execution: `exec()` method successfully executes arbitrary shell commands via SSH
+- Timeout handling: Commands exceeding timeout return `VMError::CommandTimeout`
+- Error handling: Non-zero exit codes return `VMError::CommandFailed` with exit code and stderr
+- stdout capture: Command output returned exactly as-is (preserving trailing newlines)
+- VM state validation: Method checks VM is running before executing commands
+
+**Quality Assurance**:
+
+- All automated tests passing
+- Clippy linter passing (no new violations)
+- Pre-commit hooks passing
+- Code follows CLAUDE.md guidelines:
+  - Comprehensive documentation with examples in rustdoc
+  - Defensive error handling (checks VM is running, proper timeout handling)
+  - Consistent SSH options with `test_ssh_connection()` method
+  - Preserves output fidelity (trailing newlines, exact stdout)
+  - Uses tokio::time::timeout for reliable timeout enforcement
+  - Error types use thiserror derive for clear error messages
+- Test follows test writing guidelines:
+  - Unique log file per test run with timestamp
+  - Minimal console output on success
+  - Full detailed logging to file for debugging
+  - Tests all 4 acceptance criteria scenarios
 
 ---
 
@@ -1670,7 +1706,7 @@ cspell "docs/**/*.md"  # No typos
 | M2        | Ubuntu VM + Nix          | ✅ Complete    | Automated (nix --version)          |
 | M3        | Ubuntu VM + ah-followerd | ✅ Complete    | Automated (ah-followerd --version) |
 | M4        | Rust Harness Lifecycle   | ✅ Complete    | Automated (cargo test)             |
-| M5        | Rust Harness Exec        | ❌ Not Started | Automated (cargo test)             |
+| M5        | Rust Harness Exec        | ✅ Complete    | Automated (cargo test)             |
 | M6        | Ubuntu VM Enrollment     | ❌ Not Started | Automated (cargo test)             |
 | M7        | Windows ISO Fetcher      | ❌ Not Started | Automated (nix build)              |
 | M8        | Windows Unattended XML   | ❌ Not Started | Automated (xmllint)                |
