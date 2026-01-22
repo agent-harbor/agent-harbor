@@ -138,6 +138,14 @@ in
         DISK="$VM_DIR/disk.qcow2"
         SEED_ISO="$VM_DIR/seed.iso"
 
+        # Allow overriding the SSH forward port at runtime.
+        # This is useful for running multiple VMs in parallel without port collisions.
+        SSH_PORT="''${AH_VM_SSH_PORT:-${toString sshPort}}"
+        if ! [[ "$SSH_PORT" =~ ^[0-9]+$ ]]; then
+          echo "Invalid SSH port: $SSH_PORT" >&2
+          exit 1
+        fi
+
         # Check if KVM acceleration is available
         # KVM provides near-native performance but requires /dev/kvm
         if [ -e /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
@@ -165,11 +173,11 @@ in
         if [ "$DAEMONIZE" = false ]; then
           echo "Starting ${name}..."
           echo "  Hostname: ${hostname}"
-          echo "  SSH: localhost:${toString sshPort} (VM port 22)"
+          echo "  SSH: localhost:$SSH_PORT (VM port 22)"
           echo "  Memory: ${toString memory} MB"
           echo "  CPUs: ${toString cpus}"
           echo ""
-          echo "To connect: ssh -p ${toString sshPort} -i $VM_DIR/ssh-key/id_ed25519 ${username}@localhost"
+          echo "To connect: ssh -p $SSH_PORT -i $VM_DIR/ssh-key/id_ed25519 ${username}@localhost"
           echo ""
         fi
 
@@ -188,7 +196,7 @@ in
             -snapshot \
             -drive file="$DISK",if=virtio,format=qcow2,cache=writeback \
             -drive file="$SEED_ISO",if=virtio,format=raw,media=cdrom,readonly=on \
-            -netdev user,id=net0,hostfwd=tcp::${toString sshPort}-:22 \
+            -netdev user,id=net0,hostfwd=tcp::$SSH_PORT-:22 \
             -device virtio-net-pci,netdev=net0 \
             "$@"
         else
@@ -203,7 +211,7 @@ in
             -snapshot \
             -drive file="$DISK",if=virtio,format=qcow2,cache=writeback \
             -drive file="$SEED_ISO",if=virtio,format=raw,media=cdrom,readonly=on \
-            -netdev user,id=net0,hostfwd=tcp::${toString sshPort}-:22 \
+            -netdev user,id=net0,hostfwd=tcp::$SSH_PORT-:22 \
             -device virtio-net-pci,netdev=net0 \
             "$@"
         fi

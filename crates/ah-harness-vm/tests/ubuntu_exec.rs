@@ -68,8 +68,19 @@ fn init_logging(log_file: &PathBuf) {
         .with_ansi(false)
         .finish();
 
-    tracing::subscriber::set_global_default(subscriber)
-        .expect("Failed to set tracing subscriber");
+    tracing::subscriber::set_global_default(subscriber).expect("Failed to set tracing subscriber");
+}
+
+/// Pick an available local TCP port for SSH forwarding.
+///
+/// This binds to port 0 to let the OS select a free port, then releases it
+/// immediately. While there's a small race window, it avoids hard-coded ports
+/// that can collide when tests run in parallel.
+fn pick_available_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .expect("Failed to allocate an available TCP port")
 }
 
 /// Ensures the log file path is printed on test failure.
@@ -93,9 +104,7 @@ impl TestLogGuard {
 impl Drop for TestLogGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let log_size = fs::metadata(&self.log_file)
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
+            let log_size = fs::metadata(&self.log_file).map(|metadata| metadata.len()).unwrap_or(0);
             let mut stderr = stderr().lock();
             let _ = writeln!(
                 stderr,
@@ -122,10 +131,11 @@ async fn test_ubuntu_exec() {
 
     // Create VM configuration.
     // We use the same configuration pattern as ubuntu_lifecycle test.
+    let ssh_port = pick_available_port();
     let config = VMConfig {
         name: "test-ubuntu-exec".to_string(),
         vm_package: "ubuntu-2404-vm".to_string(),
-        ssh_port: 2224,
+        ssh_port,
         ssh_username: "agent".to_string(),
         // The SSH key is in the result directory created by the VM build.
         ssh_key_path: PathBuf::from("result-test-ubuntu-exec/ssh-key/id_ed25519"),
@@ -146,7 +156,10 @@ async fn test_ubuntu_exec() {
 
     // Step 3: Wait for SSH to become available.
     // We use a 2-minute timeout which should be sufficient for cloud-init to complete.
-    info!("Waiting for SSH (timeout: 120 seconds)");
+    info!(
+        "Waiting for SSH on port {} (timeout: 120 seconds)",
+        ssh_port
+    );
     vm.wait_for_ssh(Duration::from_secs(120))
         .await
         .expect("Failed to connect via SSH");
@@ -158,7 +171,8 @@ async fn test_ubuntu_exec() {
     // - stdout is captured and returned
     // - The output contains expected Linux kernel information
     info!("Test 1: Executing 'uname -a'");
-    let uname_output = vm.exec("uname -a", Duration::from_secs(10))
+    let uname_output = vm
+        .exec("uname -a", Duration::from_secs(10))
         .await
         .expect("Failed to execute uname -a");
 
@@ -175,7 +189,8 @@ async fn test_ubuntu_exec() {
     // - Simple commands work correctly
     // - Output is returned exactly as printed (including newline)
     info!("Test 2: Executing 'echo hello'");
-    let echo_output = vm.exec("echo hello", Duration::from_secs(10))
+    let echo_output = vm
+        .exec("echo hello", Duration::from_secs(10))
         .await
         .expect("Failed to execute echo hello");
 
@@ -202,7 +217,10 @@ async fn test_ubuntu_exec() {
             assert_ne!(exit_code, 0, "false command should have non-zero exit code");
         }
         Ok(output) => {
-            panic!("false command should have failed but succeeded with output: {:?}", output);
+            panic!(
+                "false command should have failed but succeeded with output: {:?}",
+                output
+            );
         }
         Err(e) => {
             panic!("false command failed with unexpected error type: {}", e);
@@ -225,7 +243,10 @@ async fn test_ubuntu_exec() {
             );
         }
         Ok(output) => {
-            panic!("sleep 999 should have timed out but succeeded with output: {:?}", output);
+            panic!(
+                "sleep 999 should have timed out but succeeded with output: {:?}",
+                output
+            );
         }
         Err(e) => {
             panic!("sleep 999 failed with unexpected error type: {}", e);
