@@ -1,0 +1,5 @@
+# Build output
+dist/
+
+# Node modules (handled by yarn PnP, but ignore if somehow created)
+node_modules/

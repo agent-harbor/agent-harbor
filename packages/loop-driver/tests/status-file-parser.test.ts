@@ -1,0 +1,427 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Tests for the status file parser.
+ */
+
+import { describe, it, expect } from 'vitest';
+import {
+  parseStatusFile,
+  getCurrentMilestone,
+  getNextMilestone,
+  areAllDeliverablesCompleted,
+  areAllTestsPassing,
+  isMilestoneReady,
+} from '../src/status-file/parser.js';
+import type { StatusFile, Milestone } from '../src/types.js';
+
+describe('parseStatusFile', () => {
+  it('parses a basic status file', () => {
+    const content = `#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement feature X
+  :last_updated: 2026-01-20
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build a test project
+  :related_specs: [[file:spec.md][Spec]]
+  :END:
+
+  This is the introduction.
+
+* Milestones
+
+** M0: Initial Setup
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] Create project structure
+    - [ ] Add configuration
+
+*** Verification
+    - test_name: test_setup
+      file: tests/setup.test.ts
+      description: Verifies initial setup
+      status: passing
+`;
+
+    const result = parseStatusFile(content);
+
+    expect(result.title).toBe('Test Status');
+    expect(result.document.nextSteps).toBe('Implement feature X');
+    expect(result.document.lastUpdated).toBe('2026-01-20');
+    expect(result.document.currentMilestone).toBe('M0');
+
+    expect(result.introduction.initiativeGoals).toBe('Build a test project');
+    expect(result.introduction.relatedSpecs).toEqual(['spec.md']);
+    expect(result.introduction.content).toBe('This is the introduction.');
+
+    expect(result.milestones).toHaveLength(1);
+    expect(result.milestones[0]?.id).toBe('M0');
+    expect(result.milestones[0]?.name).toBe('Initial Setup');
+    expect(result.milestones[0]?.status).toBe('in_progress');
+
+    expect(result.milestones[0]?.deliverables).toHaveLength(2);
+    expect(result.milestones[0]?.deliverables[0]?.description).toBe('Create project structure');
+    expect(result.milestones[0]?.deliverables[0]?.completed).toBe(true);
+    expect(result.milestones[0]?.deliverables[1]?.description).toBe('Add configuration');
+    expect(result.milestones[0]?.deliverables[1]?.completed).toBe(false);
+
+    expect(result.milestones[0]?.verification).toHaveLength(1);
+    expect(result.milestones[0]?.verification[0]?.testName).toBe('test_setup');
+    expect(result.milestones[0]?.verification[0]?.file).toBe('tests/setup.test.ts');
+    expect(result.milestones[0]?.verification[0]?.status).toBe('passing');
+  });
+
+  it('parses multiple milestones', () => {
+    const content = `#+TITLE: Multi-Milestone Test
+
+* Document
+  :PROPERTIES:
+  :next_steps: Continue work
+  :last_updated: 2026-01-20
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Test multiple milestones
+  :related_specs:
+  :END:
+
+* Milestones
+
+** M0: First Milestone
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] First deliverable
+
+*** Verification
+    - test_name: test_first
+      description: First test
+      status: passing
+
+** M1: Second Milestone
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [ ] Second deliverable
+
+*** Verification
+    - test_name: test_second
+      description: Second test
+      status: pending
+
+** M2: Third Milestone
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Third deliverable
+
+*** Verification
+    - test_name: test_third
+      description: Third test
+      status: pending
+`;
+
+    const result = parseStatusFile(content);
+
+    expect(result.milestones).toHaveLength(3);
+    expect(result.milestones[0]?.id).toBe('M0');
+    expect(result.milestones[0]?.status).toBe('completed');
+    expect(result.milestones[1]?.id).toBe('M1');
+    expect(result.milestones[1]?.status).toBe('in_progress');
+    expect(result.milestones[2]?.id).toBe('M2');
+    expect(result.milestones[2]?.status).toBe('planned');
+  });
+
+  it('parses optional sections', () => {
+    const content = `#+TITLE: Full Status File
+
+* Document
+  :PROPERTIES:
+  :next_steps: Finish implementation
+  :last_updated: 2026-01-20
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Complete test
+  :related_specs:
+  :END:
+
+* Milestones
+
+** M0: Main Milestone
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] Main deliverable
+
+*** Verification
+    - test_name: test_main
+      description: Main test
+      status: passing
+
+*** Implementation Details
+    This section contains implementation details.
+    Multiple lines are supported.
+
+*** Key Source Files
+    - src/main.ts - Main entry point
+    - src/utils.ts - Utility functions
+
+*** Outstanding Tasks
+    - [ ] Add error handling
+    - [ ] Improve performance
+
+* References
+  - [[file:ref1.md][Reference 1]]
+  - [[file:ref2.md][Reference 2]]
+`;
+
+    const result = parseStatusFile(content);
+
+    expect(result.milestones[0]?.implementationDetails).toContain('implementation details');
+    expect(result.milestones[0]?.keySourceFiles).toHaveLength(2);
+    expect(result.milestones[0]?.keySourceFiles[0]?.path).toBe('src/main.ts');
+    expect(result.milestones[0]?.keySourceFiles[0]?.description).toBe('Main entry point');
+    expect(result.milestones[0]?.outstandingTasks).toHaveLength(2);
+    expect(result.milestones[0]?.outstandingTasks[0]).toBe('Add error handling');
+
+    expect(result.references).toHaveLength(2);
+    expect(result.references).toContain('ref1.md');
+    expect(result.references).toContain('ref2.md');
+  });
+});
+
+describe('milestone utilities', () => {
+  const createTestStatusFile = (): StatusFile => ({
+    title: 'Test',
+    document: {
+      nextSteps: 'Continue',
+      lastUpdated: '2026-01-20',
+      currentMilestone: 'M1',
+    },
+    introduction: {
+      initiativeGoals: 'Test',
+      relatedSpecs: [],
+      content: '',
+    },
+    milestones: [
+      {
+        id: 'M0',
+        name: 'First',
+        status: 'completed',
+        deliverables: [{ description: 'D1', completed: true }],
+        verification: [{ testName: 't1', description: 'd', status: 'passing' }],
+        implementationDetails: '',
+        keySourceFiles: [],
+        outstandingTasks: [],
+      },
+      {
+        id: 'M1',
+        name: 'Second',
+        status: 'in_progress',
+        deliverables: [
+          { description: 'D2', completed: true },
+          { description: 'D3', completed: false },
+        ],
+        verification: [
+          { testName: 't2', description: 'd', status: 'passing' },
+          { testName: 't3', description: 'd', status: 'failing' },
+        ],
+        implementationDetails: '',
+        keySourceFiles: [],
+        outstandingTasks: [],
+      },
+      {
+        id: 'M2',
+        name: 'Third',
+        status: 'planned',
+        deliverables: [{ description: 'D4', completed: false }],
+        verification: [{ testName: 't4', description: 'd', status: 'pending' }],
+        implementationDetails: '',
+        keySourceFiles: [],
+        outstandingTasks: [],
+      },
+    ],
+  });
+
+  describe('getCurrentMilestone', () => {
+    it('returns the current milestone', () => {
+      const statusFile = createTestStatusFile();
+      const current = getCurrentMilestone(statusFile);
+
+      expect(current?.id).toBe('M1');
+      expect(current?.name).toBe('Second');
+    });
+
+    it('returns undefined if current milestone not found', () => {
+      const statusFile = createTestStatusFile();
+      statusFile.document.currentMilestone = 'M99';
+      const current = getCurrentMilestone(statusFile);
+
+      expect(current).toBeUndefined();
+    });
+  });
+
+  describe('getNextMilestone', () => {
+    it('returns the next milestone', () => {
+      const statusFile = createTestStatusFile();
+      const next = getNextMilestone(statusFile);
+
+      expect(next?.id).toBe('M2');
+      expect(next?.name).toBe('Third');
+    });
+
+    it('returns undefined at last milestone', () => {
+      const statusFile = createTestStatusFile();
+      statusFile.document.currentMilestone = 'M2';
+      const next = getNextMilestone(statusFile);
+
+      expect(next).toBeUndefined();
+    });
+  });
+
+  describe('areAllDeliverablesCompleted', () => {
+    it('returns true when all deliverables are completed', () => {
+      const milestone: Milestone = {
+        id: 'M0',
+        name: 'Test',
+        status: 'in_progress',
+        deliverables: [
+          { description: 'D1', completed: true },
+          { description: 'D2', completed: true },
+        ],
+        verification: [],
+        implementationDetails: '',
+        keySourceFiles: [],
+        outstandingTasks: [],
+      };
+
+      expect(areAllDeliverablesCompleted(milestone)).toBe(true);
+    });
+
+    it('returns false when some deliverables are incomplete', () => {
+      const milestone: Milestone = {
+        id: 'M0',
+        name: 'Test',
+        status: 'in_progress',
+        deliverables: [
+          { description: 'D1', completed: true },
+          { description: 'D2', completed: false },
+        ],
+        verification: [],
+        implementationDetails: '',
+        keySourceFiles: [],
+        outstandingTasks: [],
+      };
+
+      expect(areAllDeliverablesCompleted(milestone)).toBe(false);
+    });
+  });
+
+  describe('areAllTestsPassing', () => {
+    it('returns true when all tests are passing', () => {
+      const milestone: Milestone = {
+        id: 'M0',
+        name: 'Test',
+        status: 'in_progress',
+        deliverables: [],
+        verification: [
+          { testName: 't1', description: 'd', status: 'passing' },
+          { testName: 't2', description: 'd', status: 'passing' },
+        ],
+        implementationDetails: '',
+        keySourceFiles: [],
+        outstandingTasks: [],
+      };
+
+      expect(areAllTestsPassing(milestone)).toBe(true);
+    });
+
+    it('returns false when some tests are not passing', () => {
+      const milestone: Milestone = {
+        id: 'M0',
+        name: 'Test',
+        status: 'in_progress',
+        deliverables: [],
+        verification: [
+          { testName: 't1', description: 'd', status: 'passing' },
+          { testName: 't2', description: 'd', status: 'failing' },
+        ],
+        implementationDetails: '',
+        keySourceFiles: [],
+        outstandingTasks: [],
+      };
+
+      expect(areAllTestsPassing(milestone)).toBe(false);
+    });
+  });
+
+  describe('isMilestoneReady', () => {
+    it('returns true when all deliverables and tests are done', () => {
+      const milestone: Milestone = {
+        id: 'M0',
+        name: 'Test',
+        status: 'in_progress',
+        deliverables: [{ description: 'D1', completed: true }],
+        verification: [{ testName: 't1', description: 'd', status: 'passing' }],
+        implementationDetails: '',
+        keySourceFiles: [],
+        outstandingTasks: [],
+      };
+
+      expect(isMilestoneReady(milestone)).toBe(true);
+    });
+
+    it('returns false when deliverables are incomplete', () => {
+      const milestone: Milestone = {
+        id: 'M0',
+        name: 'Test',
+        status: 'in_progress',
+        deliverables: [{ description: 'D1', completed: false }],
+        verification: [{ testName: 't1', description: 'd', status: 'passing' }],
+        implementationDetails: '',
+        keySourceFiles: [],
+        outstandingTasks: [],
+      };
+
+      expect(isMilestoneReady(milestone)).toBe(false);
+    });
+
+    it('returns false when tests are not passing', () => {
+      const milestone: Milestone = {
+        id: 'M0',
+        name: 'Test',
+        status: 'in_progress',
+        deliverables: [{ description: 'D1', completed: true }],
+        verification: [{ testName: 't1', description: 'd', status: 'pending' }],
+        implementationDetails: '',
+        keySourceFiles: [],
+        outstandingTasks: [],
+      };
+
+      expect(isMilestoneReady(milestone)).toBe(false);
+    });
+  });
+});
