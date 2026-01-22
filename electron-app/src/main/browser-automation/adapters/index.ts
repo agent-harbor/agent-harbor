@@ -147,3 +147,21 @@ export {
   type McpServerInfo,
   type ClaudeService,
 } from './claude/index.js';
+
+// Re-export Gemini adapter and selectors
+export {
+  GeminiAdapter,
+  geminiSelectors,
+  geminiAuthSelectors,
+  geminiHistorySelectors,
+  geminiModeSelectors,
+  geminiResearchSelectors,
+  geminiGemsSelectors,
+  geminiWorkspaceSelectors,
+  geminiFeatureSelectors,
+  type GeminiMode,
+  type GoogleService,
+  type GemInfo,
+  type GeminiResearchOptions,
+  type GeminiService,
+} from './gemini/index.js';
