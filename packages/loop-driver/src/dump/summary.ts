@@ -300,10 +300,22 @@ function formatSummary(data: DumpData): string {
     lines.push(`> ${data.startupDecision.reasoning}`);
     lines.push('');
 
-    if (data.startupDecision.planningHints?.length) {
+    if (data.startupDecision.planningHints) {
       lines.push('**Planning Hints**:');
-      for (const hint of data.startupDecision.planningHints) {
-        lines.push(`- ${hint}`);
+      lines.push(
+        `- Estimated Complexity: ${data.startupDecision.planningHints.estimatedComplexity}`,
+      );
+      if (data.startupDecision.planningHints.suggestedMilestones.length > 0) {
+        lines.push('- Suggested Milestones:');
+        for (const milestone of data.startupDecision.planningHints.suggestedMilestones) {
+          lines.push(`  - ${milestone}`);
+        }
+      }
+      if (data.startupDecision.planningHints.keyTechnicalChallenges?.length) {
+        lines.push('- Key Technical Challenges:');
+        for (const challenge of data.startupDecision.planningHints.keyTechnicalChallenges) {
+          lines.push(`  - ${challenge}`);
+        }
       }
       lines.push('');
     }

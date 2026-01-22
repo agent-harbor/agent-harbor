@@ -1,0 +1,79 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Strategy exports for the Loop Driver.
+ *
+ * Provides execution strategies that determine how tasks are executed
+ * based on the Start-Up Agent's decision.
+ *
+ * @see specs/Public/Long-Horizon-Task-Execution.md
+ */
+
+export { OneOffStrategy, createOneOffStrategy } from './one-off.js';
+export { PlanningStrategy, createPlanningStrategy } from './planning.js';
+
+// Re-export types
+export type { ExecutionStrategy, StrategyExecutionContext, StrategyResult } from '../types.js';
+
+import type { Strategy, ExecutionStrategy } from '../types.js';
+import { OneOffStrategy } from './one-off.js';
+import { PlanningStrategy } from './planning.js';
+
+/**
+ * Gets the appropriate strategy class for a given strategy type.
+ *
+ * @param strategy - Strategy type from Start-Up Agent decision
+ * @returns Execution strategy instance
+ * @throws Error if strategy is not implemented
+ */
+export function getStrategy(strategy: Strategy): ExecutionStrategy {
+  switch (strategy) {
+    case 'ONE_OFF':
+      return new OneOffStrategy();
+
+    case 'PLANNING':
+      return new PlanningStrategy();
+
+    case 'RESEARCH':
+      // RESEARCH will be implemented in a future milestone
+      // For now, fall back to PLANNING with research hints
+      throw new Error('RESEARCH strategy not yet implemented - use PLANNING with research hints');
+
+    case 'CUSTOM':
+      // CUSTOM will be implemented in a future milestone
+      throw new Error('CUSTOM strategy not yet implemented');
+
+    case 'SPEC_WRITING':
+      // SPEC_WRITING will be implemented in a future milestone
+      throw new Error('SPEC_WRITING strategy not yet implemented');
+
+    default: {
+      // Type guard to ensure exhaustive check
+      const _exhaustive: never = strategy;
+      throw new Error(`Unknown strategy: ${_exhaustive}`);
+    }
+  }
+}
+
+/**
+ * Checks if a strategy is currently implemented.
+ *
+ * @param strategy - Strategy type to check
+ * @returns true if the strategy is implemented
+ */
+export function isStrategyImplemented(strategy: Strategy): boolean {
+  switch (strategy) {
+    case 'ONE_OFF':
+    case 'PLANNING':
+      return true;
+
+    case 'RESEARCH':
+    case 'CUSTOM':
+    case 'SPEC_WRITING':
+      return false;
+
+    default:
+      return false;
+  }
+}
