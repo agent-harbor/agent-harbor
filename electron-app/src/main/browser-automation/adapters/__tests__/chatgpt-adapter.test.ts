@@ -1,0 +1,542 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Unit tests for ChatGptAdapter.
+ * Tests login verification against mock ChatGPT pages.
+ */
+
+import { test, expect } from '@playwright/test';
+import type { Frame, ElementHandle, Page, Browser, BrowserContext } from 'playwright';
+import { chromium } from 'playwright';
+import { ChatGptAdapter } from '../chatgpt/index.js';
+import { ChatFeature } from '../types.js';
+import { ChatError } from '../errors.js';
+import type { PlaywrightManager } from '../../playwright-manager.js';
+import * as http from 'http';
+import type { IncomingMessage, ServerResponse } from 'http';
+import type { AddressInfo } from 'net';
+
+/**
+ * Interface for mock server.
+ */
+interface MockServer {
+  server: http.Server;
+  port: number;
+  close: () => Promise<void>;
+}
+
+/**
+ * Configuration for ChatGPT mock page.
+ */
+interface ChatGptConfig {
+  loggedIn: boolean;
+  username: string;
+}
+
+/**
+ * Parse ChatGPT config from URL query params.
+ */
+function parseChatGptConfig(urlString: string): ChatGptConfig {
+  const url = new URL(urlString, 'http://localhost');
+  const params = url.searchParams;
+  return {
+    loggedIn: params.get('logged_in') !== 'false',
+    username: params.get('username') ?? 'TestUser',
+  };
+}
+
+/**
+ * Generate ChatGPT mock page HTML.
+ */
+function chatGptPageHtml(config: ChatGptConfig): string {
+  const authSection = config.loggedIn
+    ? `<button data-testid="profile-button" aria-label="Open profile menu">
+        <img alt="User avatar" src="" />
+        <span>${config.username}</span>
+      </button>`
+    : `<button data-testid="login-button">Log in</button>
+       <button>Sign up</button>`;
+
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>ChatGPT</title></head>
+<body>
+  <header>
+    <div class="logo">ChatGPT</div>
+    <div class="auth-buttons">${authSection}</div>
+  </header>
+  ${
+    config.loggedIn
+      ? `
+  <nav aria-label="Chat history" data-testid="chat-history">
+    <button data-testid="new-chat-button">+ New chat</button>
+    <a href="/c/chat-1" data-testid="conversation-item">Previous chat</a>
+  </nav>`
+      : ''
+  }
+  <main>
+    <textarea id="prompt-textarea" data-testid="prompt-textarea" placeholder="Message ChatGPT..."></textarea>
+    <button id="send-button" data-testid="send-button" aria-label="Send">Send</button>
+    <button id="stop-button" data-testid="stop-button" aria-label="Stop" style="display:none">Stop</button>
+  </main>
+</body>
+</html>`;
+}
+
+/**
+ * Start a minimal mock server for ChatGPT testing.
+ */
+function startMockServer(port = 0): Promise<MockServer> {
+  const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
+    const url = req.url || '/';
+    if (url.startsWith('/chatgpt')) {
+      const config = parseChatGptConfig(url);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(chatGptPageHtml(config));
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+
+  return new Promise(resolve => {
+    server.listen(port, () => {
+      const info = server.address() as AddressInfo;
+      resolve({
+        server,
+        port: info.port,
+        close: () =>
+          new Promise<void>((resolveClose, reject) => {
+            server.close(err => (err ? reject(err) : resolveClose()));
+          }),
+      });
+    });
+  });
+}
+
+/**
+ * Create a mock PlaywrightManager for testing.
+ * The ChatGptAdapter only needs the PlaywrightManager for its constructor,
+ * and doesn't use any methods in the tests below.
+ */
+function createMockPlaywrightManager(): PlaywrightManager {
+  return {} as PlaywrightManager;
+}
+
+/**
+ * Create a mock Frame for testing selector methods.
+ */
+function createMockFrame(elementMap: Map<string, ElementHandle | null> = new Map()): Frame {
+  return {
+    $: async (sel: string) => elementMap.get(sel) ?? null,
+    $$: async (sel: string) => {
+      const el = elementMap.get(sel);
+      return el ? [el] : [];
+    },
+    goto: async () => null,
+    waitForLoadState: async () => {},
+    waitForSelector: async () => null,
+  } as unknown as Frame;
+}
+
+/**
+ * Create a mock ElementHandle with optional text content.
+ */
+function createMockElement(id: string = 'mock-element', textContent?: string): ElementHandle {
+  return {
+    id,
+    evaluate: async () => null,
+    focus: async () => {},
+    fill: async () => {},
+    click: async () => {},
+    isVisible: async () => true,
+    textContent: async () => textContent ?? null,
+    getAttribute: async () => null,
+  } as unknown as ElementHandle;
+}
+
+test.describe('ChatGptAdapter - Properties', () => {
+  test('has correct serviceId', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    expect(adapter.serviceId).toBe('chatgpt');
+  });
+
+  test('has correct displayName', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    expect(adapter.displayName).toBe('ChatGPT');
+  });
+
+  test('has correct primaryUrl', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    expect(adapter.primaryUrl).toBe('https://chatgpt.com');
+  });
+
+  test('supports expected features', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Features that should be supported
+    expect(adapter.supports(ChatFeature.WebSearch)).toBe(true);
+    expect(adapter.supports(ChatFeature.FileUpload)).toBe(true);
+    expect(adapter.supports(ChatFeature.VoiceInput)).toBe(true);
+    expect(adapter.supports(ChatFeature.ModelSelection)).toBe(true);
+    expect(adapter.supports(ChatFeature.ChatHistory)).toBe(true);
+    expect(adapter.supports(ChatFeature.ChatExport)).toBe(true);
+    expect(adapter.supports(ChatFeature.ChatSharing)).toBe(true);
+
+    // Features that should NOT be supported (Plus/Pro tier)
+    expect(adapter.supports(ChatFeature.ExtendedThinking)).toBe(false);
+    expect(adapter.supports(ChatFeature.DeepResearch)).toBe(false);
+    expect(adapter.supports(ChatFeature.AgentMode)).toBe(false);
+    expect(adapter.supports(ChatFeature.CodeExecution)).toBe(false);
+    expect(adapter.supports(ChatFeature.ImageGeneration)).toBe(false);
+  });
+
+  test('supportedFeatures returns correct set', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const features = adapter.supportedFeatures();
+
+    expect(features.has(ChatFeature.WebSearch)).toBe(true);
+    expect(features.has(ChatFeature.FileUpload)).toBe(true);
+    expect(features.has(ChatFeature.ModelSelection)).toBe(true);
+    expect(features.size).toBe(7);
+  });
+
+  test('availableModels returns expected models', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const models = adapter.availableModels();
+
+    expect(models.length).toBe(4);
+
+    // Check GPT-4o (free)
+    const gpt4o = models.find(m => m.id === 'gpt-4o');
+    expect(gpt4o).toBeDefined();
+    expect(gpt4o!.displayName).toBe('GPT-4o');
+    expect(gpt4o!.requiresPaid).toBe(false);
+
+    // Check GPT-4o-mini (free)
+    const gpt4oMini = models.find(m => m.id === 'gpt-4o-mini');
+    expect(gpt4oMini).toBeDefined();
+    expect(gpt4oMini!.displayName).toBe('GPT-4o mini');
+    expect(gpt4oMini!.requiresPaid).toBe(false);
+
+    // Check o1 (paid, with ExtendedThinking)
+    const o1 = models.find(m => m.id === 'o1');
+    expect(o1).toBeDefined();
+    expect(o1!.displayName).toBe('o1');
+    expect(o1!.requiresPaid).toBe(true);
+    expect(o1!.modelFeatures.has(ChatFeature.ExtendedThinking)).toBe(true);
+
+    // Check o3 (paid, with ExtendedThinking)
+    const o3 = models.find(m => m.id === 'o3');
+    expect(o3).toBeDefined();
+    expect(o3!.displayName).toBe('o3');
+    expect(o3!.requiresPaid).toBe(true);
+    expect(o3!.modelFeatures.has(ChatFeature.ExtendedThinking)).toBe(true);
+  });
+});
+
+test.describe('ChatGptAdapter - Selectors', () => {
+  test('inputSelector returns valid selector', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const selector = adapter.inputSelector();
+
+    expect(selector.primary).toBe('[data-testid="prompt-textarea"]');
+    expect(selector.fallbacks.length).toBeGreaterThan(0);
+  });
+
+  test('submitSelector returns valid selector', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const selector = adapter.submitSelector();
+
+    expect(selector.primary).toBe('[data-testid="send-button"]');
+    expect(selector.fallbacks.length).toBeGreaterThan(0);
+  });
+
+  test('stopSelector returns valid selector', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const selector = adapter.stopSelector();
+
+    expect(selector).not.toBeNull();
+    expect(selector!.primary).toBe('[data-testid="stop-button"]');
+  });
+
+  test('responseContainerSelector returns valid selector', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const selector = adapter.responseContainerSelector();
+
+    expect(selector.primary).toBe('[data-message-author-role="assistant"]');
+  });
+
+  test('sidebarSelector returns valid selector', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const selector = adapter.sidebarSelector();
+
+    expect(selector.primary).toBe('nav[aria-label="Chat history"]');
+  });
+
+  test('newChatSelector returns valid selector', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const selector = adapter.newChatSelector();
+
+    expect(selector.primary).toBe('[data-testid="new-chat-button"]');
+  });
+});
+
+test.describe('ChatGptAdapter - verifyLogin with mock Frame', () => {
+  test('returns authenticated when profile button is present', async () => {
+    const mockElement = createMockElement('profile-btn', 'TestUser');
+    const mockFrame = createMockFrame(new Map([[`[data-testid="profile-button"]`, mockElement]]));
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const status = await adapter.verifyLogin(mockFrame);
+
+    expect(status.status).toBe('authenticated');
+  });
+
+  test('returns authenticated when user avatar is present', async () => {
+    const mockElement = createMockElement('avatar');
+    const mockFrame = createMockFrame(new Map([[`img[alt*="User"]`, mockElement]]));
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const status = await adapter.verifyLogin(mockFrame);
+
+    expect(status.status).toBe('authenticated');
+  });
+
+  test('returns not_authenticated when login button is present', async () => {
+    const mockElement = createMockElement('login-btn');
+    const mockFrame = createMockFrame(new Map([[`[data-testid="login-button"]`, mockElement]]));
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const status = await adapter.verifyLogin(mockFrame);
+
+    expect(status.status).toBe('not_authenticated');
+  });
+
+  test('returns not_authenticated when sign up button is present', async () => {
+    const mockElement = createMockElement('signup-btn');
+    const mockFrame = createMockFrame(new Map([[`button:has-text("Sign up")`, mockElement]]));
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const status = await adapter.verifyLogin(mockFrame);
+
+    expect(status.status).toBe('not_authenticated');
+  });
+
+  test('returns unknown when no indicators are present', async () => {
+    const mockFrame = createMockFrame(new Map());
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const status = await adapter.verifyLogin(mockFrame);
+
+    expect(status.status).toBe('unknown');
+  });
+});
+
+test.describe('ChatGptAdapter - Not Implemented Methods', () => {
+  test('submitPrompt throws NotImplemented', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const mockFrame = createMockFrame(new Map());
+
+    let thrownError: unknown = null;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      for await (const _event of adapter.submitPrompt(mockFrame, 'test')) {
+        // Should not reach here
+      }
+      // If we get here, the test should fail
+      throw new Error('Expected NotImplemented error to be thrown');
+    } catch (error) {
+      thrownError = error;
+    }
+
+    expect(thrownError).not.toBeNull();
+    expect(ChatError.isChatError(thrownError)).toBe(true);
+    if (ChatError.isChatError(thrownError)) {
+      expect(thrownError.code).toBe('NotImplemented');
+    }
+  });
+
+  test('isStreaming throws NotImplemented', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const mockFrame = createMockFrame(new Map());
+
+    await expect(adapter.isStreaming(mockFrame)).rejects.toThrow();
+  });
+
+  test('stopGeneration throws NotImplemented', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const mockFrame = createMockFrame(new Map());
+
+    await expect(adapter.stopGeneration(mockFrame)).rejects.toThrow();
+  });
+
+  test('enumerateMessages throws NotImplemented', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const mockFrame = createMockFrame(new Map());
+
+    await expect(adapter.enumerateMessages(mockFrame)).rejects.toThrow();
+  });
+
+  test('listChats throws NotImplemented', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const mockFrame = createMockFrame(new Map());
+
+    await expect(adapter.listChats(mockFrame)).rejects.toThrow();
+  });
+
+  test('loadChat throws NotImplemented', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const mockFrame = createMockFrame(new Map());
+
+    await expect(adapter.loadChat(mockFrame, 'test-id')).rejects.toThrow();
+  });
+
+  test('newChat throws NotImplemented', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const mockFrame = createMockFrame(new Map());
+
+    await expect(adapter.newChat(mockFrame)).rejects.toThrow();
+  });
+});
+
+test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+
+  test.beforeAll(async () => {
+    // Start mock server on a random port
+    mockServer = await startMockServer(0);
+    browser = await chromium.launch({ headless: true });
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext();
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('returns authenticated when logged_in=true on main page', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const status = await adapter.verifyLogin(page.mainFrame());
+
+    expect(status.status).toBe('authenticated');
+    if (status.status === 'authenticated') {
+      expect(status.username).toBe('TestUser');
+    }
+  });
+
+  test('returns authenticated with custom username', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&username=JaneDoe`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const status = await adapter.verifyLogin(page.mainFrame());
+
+    expect(status.status).toBe('authenticated');
+    if (status.status === 'authenticated') {
+      expect(status.username).toBe('JaneDoe');
+    }
+  });
+
+  test('returns not_authenticated when logged_in=false on main page', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const status = await adapter.verifyLogin(page.mainFrame());
+
+    expect(status.status).toBe('not_authenticated');
+  });
+
+  test('returns authenticated when logged_in=true on settings page', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt/settings?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const status = await adapter.verifyLogin(page.mainFrame());
+
+    expect(status.status).toBe('authenticated');
+  });
+
+  test('returns not_authenticated when logged_in=false on settings page', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt/settings?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const status = await adapter.verifyLogin(page.mainFrame());
+
+    expect(status.status).toBe('not_authenticated');
+  });
+
+  test('finds profile button element on logged in page', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    // Verify the selector actually matches the element
+    const profileButton = await page.$('[data-testid="profile-button"]');
+    expect(profileButton).not.toBeNull();
+  });
+
+  test('finds login button element on logged out page', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    // Verify the selector actually matches the element
+    const loginButton = await page.$('[data-testid="login-button"]');
+    expect(loginButton).not.toBeNull();
+  });
+
+  test('finds chat history sidebar when logged in', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const sidebar = await page.$('nav[aria-label="Chat history"]');
+    expect(sidebar).not.toBeNull();
+
+    const newChatButton = await page.$('[data-testid="new-chat-button"]');
+    expect(newChatButton).not.toBeNull();
+  });
+
+  test('chat history sidebar hidden when logged out', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const sidebar = await page.$('nav[aria-label="Chat history"]');
+    if (sidebar) {
+      const isVisible = await sidebar.isVisible();
+      expect(isVisible).toBe(false);
+    }
+  });
+
+  test('input and submit selectors work on mock page', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Test input selector
+    const inputSelector = adapter.inputSelector();
+    const input = await page.$(inputSelector.primary);
+    expect(input).not.toBeNull();
+
+    // Test submit selector
+    const submitSelector = adapter.submitSelector();
+    const submit = await page.$(submitSelector.primary);
+    expect(submit).not.toBeNull();
+  });
+});

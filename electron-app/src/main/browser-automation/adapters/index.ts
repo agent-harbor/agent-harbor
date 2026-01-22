@@ -123,3 +123,12 @@ export {
   ChatSession,
   ChatServiceAdapter,
 } from './base-adapter.js';
+
+// Re-export ChatGPT adapter and selectors
+export {
+  ChatGptAdapter,
+  chatGptSelectors,
+  chatGptAuthSelectors,
+  chatGptHistorySelectors,
+  chatGptFeatureSelectors,
+} from './chatgpt/index.js';

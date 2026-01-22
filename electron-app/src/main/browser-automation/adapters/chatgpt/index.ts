@@ -1,0 +1,327 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * ChatGPT adapter for browser automation.
+ * Implements the ChatServiceAdapter interface for the ChatGPT web interface.
+ *
+ * Supported features:
+ * - Login verification
+ * - Model selection (GPT-4o, GPT-4o-mini, o1, o3)
+ * - Web search toggle
+ * - File upload
+ * - Voice input
+ * - Chat history management
+ * - Chat export and sharing
+ *
+ * @see ChatGPT.status.md for the full design specification and milestones
+ */
+
+import type { Frame } from 'playwright';
+import { ChatServiceAdapter, MessageRole, ChatSession } from '../base-adapter.js';
+import { ChatError } from '../errors.js';
+import type { Selector } from '../selector.js';
+import {
+  ChatFeature,
+  type ModelInfo,
+  type ChatMessage,
+  type ChatStreamEvent,
+  type SubmitOptions,
+  type ListChatsOptions,
+  type ChatSummary,
+  type LoginStatus,
+} from '../types.js';
+import { chatGptSelectors, chatGptAuthSelectors, chatGptHistorySelectors } from './selectors.js';
+
+/**
+ * ChatGPT adapter for browser automation.
+ * Extends ChatServiceAdapter to provide ChatGPT-specific functionality.
+ *
+ * This adapter automates the ChatGPT web interface at https://chatgpt.com
+ * for prompt submission, response streaming, and conversation management.
+ */
+export class ChatGptAdapter extends ChatServiceAdapter {
+  /** Unique service identifier */
+  readonly serviceId = 'chatgpt';
+
+  /** Human-readable service name */
+  readonly displayName = 'ChatGPT';
+
+  /** Primary URL for the ChatGPT web interface */
+  readonly primaryUrl = 'https://chatgpt.com';
+
+  /**
+   * Features supported by ChatGPT on free tier.
+   * Additional features (ExtendedThinking, DeepResearch, AgentMode, etc.)
+   * are available on Plus/Pro tiers and detected dynamically.
+   */
+  private static readonly SUPPORTED_FEATURES = new Set<ChatFeature>([
+    ChatFeature.WebSearch,
+    ChatFeature.FileUpload,
+    ChatFeature.VoiceInput,
+    ChatFeature.ModelSelection,
+    ChatFeature.ChatHistory,
+    ChatFeature.ChatExport,
+    ChatFeature.ChatSharing,
+  ]);
+
+  /**
+   * Check if a specific feature is supported.
+   *
+   * @param feature - The feature to check
+   * @returns True if the feature is supported
+   */
+  supports(feature: ChatFeature): boolean {
+    return ChatGptAdapter.SUPPORTED_FEATURES.has(feature);
+  }
+
+  /**
+   * Get all supported features.
+   *
+   * @returns Set of supported features
+   */
+  supportedFeatures(): Set<ChatFeature> {
+    return new Set(ChatGptAdapter.SUPPORTED_FEATURES);
+  }
+
+  /**
+   * Get available models on ChatGPT.
+   * Returns models available to free users; Plus/Pro users may have additional models.
+   *
+   * @returns Array of available models
+   */
+  availableModels(): ModelInfo[] {
+    return [
+      {
+        id: 'gpt-4o',
+        displayName: 'GPT-4o',
+        modelFeatures: new Set<ChatFeature>(),
+        requiresPaid: false,
+      },
+      {
+        id: 'gpt-4o-mini',
+        displayName: 'GPT-4o mini',
+        modelFeatures: new Set<ChatFeature>(),
+        requiresPaid: false,
+      },
+      {
+        id: 'o1',
+        displayName: 'o1',
+        modelFeatures: new Set([ChatFeature.ExtendedThinking]),
+        requiresPaid: true,
+      },
+      {
+        id: 'o3',
+        displayName: 'o3',
+        modelFeatures: new Set([ChatFeature.ExtendedThinking]),
+        requiresPaid: true,
+      },
+    ];
+  }
+
+  // ============================================================================
+  // Selectors
+  // ============================================================================
+
+  inputSelector(): Selector {
+    return chatGptSelectors.input;
+  }
+
+  submitSelector(): Selector {
+    return chatGptSelectors.submit;
+  }
+
+  stopSelector(): Selector | null {
+    return chatGptSelectors.stop;
+  }
+
+  responseContainerSelector(): Selector {
+    return chatGptSelectors.responseContainer;
+  }
+
+  messageSelector(role: MessageRole): Selector {
+    switch (role) {
+      case MessageRole.User:
+        return chatGptSelectors.userMessage;
+      case MessageRole.Assistant:
+        return chatGptSelectors.assistantMessage;
+      case MessageRole.System:
+        return chatGptSelectors.systemMessage;
+    }
+  }
+
+  streamingIndicatorSelector(): Selector | null {
+    return chatGptSelectors.streamingIndicator;
+  }
+
+  sidebarSelector(): Selector {
+    return chatGptHistorySelectors.sidebar;
+  }
+
+  chatItemSelector(): Selector {
+    return chatGptHistorySelectors.chatItem;
+  }
+
+  newChatSelector(): Selector {
+    return chatGptHistorySelectors.newChat;
+  }
+
+  // ============================================================================
+  // Authentication
+  // ============================================================================
+
+  /**
+   * Verify the login status for ChatGPT.
+   * Checks for logged-in indicators (profile button, user avatar) or
+   * logged-out indicators (login button, sign up button).
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @returns Login status indicating authenticated, not_authenticated, or unknown
+   */
+  async verifyLogin(frame: Frame): Promise<LoginStatus> {
+    // Check for logged-in indicators
+    for (const selector of chatGptAuthSelectors.loggedIn) {
+      try {
+        const element = await frame.$(selector);
+        if (element) {
+          // Try to extract username from profile area
+          const username = await this.extractUsername(frame);
+          return { status: 'authenticated', username };
+        }
+      } catch {
+        // Selector might fail, continue checking
+        continue;
+      }
+    }
+
+    // Check for logged-out indicators
+    for (const selector of chatGptAuthSelectors.loggedOut) {
+      try {
+        const element = await frame.$(selector);
+        if (element) {
+          return { status: 'not_authenticated' };
+        }
+      } catch {
+        // Selector might fail, continue checking
+        continue;
+      }
+    }
+
+    // Neither logged-in nor logged-out indicators found
+    return { status: 'unknown' };
+  }
+
+  /**
+   * Attempt to extract the username from the profile area.
+   * This is a best-effort operation; returns undefined if username cannot be found.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @returns The username if found, undefined otherwise
+   */
+  private async extractUsername(frame: Frame): Promise<string | undefined> {
+    try {
+      // Try to find username in profile button or nearby elements
+      // ChatGPT may show username in various places depending on UI version
+      const profileButton = await frame.$('[data-testid="profile-button"]');
+      if (profileButton) {
+        const text = await profileButton.textContent();
+        if (text && text.trim()) {
+          return text.trim();
+        }
+      }
+
+      // Try aria-label which may contain username
+      const profileWithLabel = await frame.$('button[aria-label*="profile"]');
+      if (profileWithLabel) {
+        const label = await profileWithLabel.getAttribute('aria-label');
+        if (label && label.includes("'s")) {
+          // Extract name from "User's profile" pattern
+          const match = label.match(/^([^']+)'s/);
+          if (match) {
+            return match[1].trim();
+          }
+        }
+      }
+    } catch {
+      // Username extraction failed, return undefined
+    }
+
+    return undefined;
+  }
+
+  // ============================================================================
+  // Chat Interface (Not Implemented - Future Milestones)
+  // ============================================================================
+
+  /**
+   * Submit a prompt and receive streaming events.
+   * Not implemented in M-ChatGPT-0.
+   */
+  async *submitPrompt(
+    _frame: Frame,
+    _prompt: string,
+    _options?: SubmitOptions,
+  ): AsyncGenerator<ChatStreamEvent, void, unknown> {
+    throw ChatError.notImplemented('submitPrompt');
+  }
+
+  /**
+   * Check if a response is currently being generated.
+   * Not implemented in M-ChatGPT-0.
+   */
+  async isStreaming(_frame: Frame): Promise<boolean> {
+    throw ChatError.notImplemented('isStreaming');
+  }
+
+  /**
+   * Stop the current generation.
+   * Not implemented in M-ChatGPT-0.
+   */
+  async stopGeneration(_frame: Frame): Promise<void> {
+    throw ChatError.notImplemented('stopGeneration');
+  }
+
+  /**
+   * Get all messages visible in the current chat.
+   * Not implemented in M-ChatGPT-0.
+   */
+  async enumerateMessages(_frame: Frame): Promise<ChatMessage[]> {
+    throw ChatError.notImplemented('enumerateMessages');
+  }
+
+  // ============================================================================
+  // Chat History (Not Implemented - Future Milestones)
+  // ============================================================================
+
+  /**
+   * List available chat sessions from the sidebar.
+   * Not implemented in M-ChatGPT-0.
+   */
+  async listChats(_frame: Frame, _options?: ListChatsOptions): Promise<ChatSummary[]> {
+    throw ChatError.notImplemented('listChats');
+  }
+
+  /**
+   * Load a specific chat by ID.
+   * Not implemented in M-ChatGPT-0.
+   */
+  async loadChat(_frame: Frame, _chatId: string): Promise<ChatSession> {
+    throw ChatError.notImplemented('loadChat');
+  }
+
+  /**
+   * Create a new chat session.
+   * Not implemented in M-ChatGPT-0.
+   */
+  async newChat(_frame: Frame): Promise<ChatSession> {
+    throw ChatError.notImplemented('newChat');
+  }
+}
+
+// Re-export selectors for direct access
+export {
+  chatGptSelectors,
+  chatGptAuthSelectors,
+  chatGptHistorySelectors,
+  chatGptFeatureSelectors,
+} from './selectors.js';
