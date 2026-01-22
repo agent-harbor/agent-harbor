@@ -41,6 +41,7 @@
 use crate::view::autocomplete::{render_autocomplete, render_autocomplete_ghost};
 use crate::view::colors::brighten_color;
 use crate::view::draft_card;
+use crate::view::header::render_agent_harbor_ascii_logo;
 use crate::view::text_utils::sanitize_single_line;
 use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::AgentActivityRow;
@@ -145,138 +146,7 @@ fn render_header(
     }
 
     // Fallback to ASCII logo
-    render_ascii_logo(frame, content_area);
-}
-
-/// Render the ASCII logo as fallback
-fn render_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
-    // Check if running in GNU Screen which may not support RGB colors
-    let in_screen = std::env::var("TERM").is_ok_and(|term| term.contains("screen"));
-    // Check if running in kitty which has different font rendering
-    let in_kitty = std::env::var("TERM").is_ok_and(|term| term.contains("kitty"));
-
-    // Use basic cyan/blue colors for Screen, RGB gradient for others
-    let (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12) = if in_screen {
-        // Use 256-color palette indices that closely match the RGB gradient
-        let c1 = Color::Indexed(117); // Light sky blue
-        let c2 = Color::Indexed(123); // Light cyan
-        let c3 = Color::Indexed(117); // Light sky blue
-        let c4 = Color::Indexed(153); // Light steel blue
-        let c5 = Color::Indexed(111); // Sky blue
-        let c6 = Color::Indexed(117); // Light sky blue
-        let c7 = Color::Indexed(153); // Light steel blue
-        let c8 = Color::Indexed(189); // Pale blue
-        let c9 = Color::Indexed(117); // Light sky blue
-        let c10 = Color::Indexed(153); // Light steel blue
-        let c11 = Color::Indexed(189); // Pale blue
-        let c12 = Color::Indexed(189); // Pale blue
-        (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12)
-    } else {
-        // Use RGB gradient for terminals that support it
-        let c1 = Color::Rgb(118, 198, 250);
-        let c2 = Color::Rgb(117, 251, 246);
-        let c3 = Color::Rgb(129, 201, 250);
-        let c4 = Color::Rgb(148, 204, 249);
-        let c5 = Color::Rgb(105, 194, 249);
-        let c6 = Color::Rgb(121, 199, 249);
-        let c7 = Color::Rgb(163, 207, 250);
-        let c8 = Color::Rgb(187, 211, 250);
-        let c9 = Color::Rgb(134, 202, 249);
-        let c10 = Color::Rgb(155, 205, 250);
-        let c11 = Color::Rgb(180, 210, 250);
-        let c12 = Color::Rgb(171, 209, 250);
-        (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12)
-    };
-
-    // Create a colorful ASCII logo with circles and text
-    // Use smaller circles for kitty, larger circles for other terminals
-    let text_color = Color::Rgb(252, 255, 254);
-    let logo_lines = if in_kitty {
-        vec![
-            Line::from(""),
-            Line::from(vec![
-                Span::raw("    "),
-                Span::styled("●", Style::default().fg(c1)),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled("●", Style::default().fg(c2)),
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c3)),
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c4)),
-                Span::raw("    "),
-                Span::styled("agent", Style::default().fg(text_color).bold()),
-            ]),
-            Line::from(vec![
-                Span::styled("●", Style::default().fg(c5)),
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c6)),
-                Span::raw("   "),
-                Span::styled("●", Style::default().fg(c7)),
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c8)),
-                Span::raw("  "),
-                Span::styled("harbor", Style::default().fg(text_color).bold()),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled("●", Style::default().fg(c9)),
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c10)),
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c11)),
-            ]),
-            Line::from(vec![
-                Span::raw("    "),
-                Span::styled("●", Style::default().fg(c12)),
-            ]),
-        ]
-    } else {
-        vec![
-            Line::from(""),
-            Line::from(vec![
-                Span::raw("    "),
-                Span::styled("⬤", Style::default().fg(c1)),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled("⬤", Style::default().fg(c2)),
-                Span::raw(" "),
-                Span::styled("⬤", Style::default().fg(c3)),
-                Span::raw(" "),
-                Span::styled("⬤", Style::default().fg(c4)),
-                Span::raw("    "),
-                Span::styled("agent", Style::default().fg(text_color).bold()),
-            ]),
-            Line::from(vec![
-                Span::styled("⬤", Style::default().fg(c5)),
-                Span::raw(" "),
-                Span::styled("⬤", Style::default().fg(c6)),
-                Span::raw("   "),
-                Span::styled("⬤", Style::default().fg(c7)),
-                Span::raw(" "),
-                Span::styled("⬤", Style::default().fg(c8)),
-                Span::raw("  "),
-                Span::styled("harbor", Style::default().fg(text_color).bold()),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled("⬤", Style::default().fg(c9)),
-                Span::raw(" "),
-                Span::styled("⬤", Style::default().fg(c10)),
-                Span::raw(" "),
-                Span::styled("⬤", Style::default().fg(c11)),
-            ]),
-            Line::from(vec![
-                Span::raw("    "),
-                Span::styled("⬤", Style::default().fg(c12)),
-            ]),
-        ]
-    };
-
-    let header = Paragraph::new(logo_lines).style(Style::default()).alignment(Alignment::Left);
-    frame.render_widget(header, area);
+    render_agent_harbor_ascii_logo(frame, content_area);
 }
 
 /// Main rendering function - transforms ViewModel to Ratatui widgets

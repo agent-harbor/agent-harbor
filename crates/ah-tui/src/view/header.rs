@@ -174,11 +174,11 @@ pub fn render_header(
     }
 
     // Fallback to ASCII logo
-    render_ascii_logo(frame, content_area);
+    render_agent_harbor_ascii_logo(frame, content_area);
 }
 
-/// Render the ASCII logo as fallback
-fn render_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
+/// Render the Agent Harbor ASCII logo as fallback
+pub(crate) fn render_agent_harbor_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
     // Check if running in GNU Screen which may not support RGB colors
     let in_screen = std::env::var("TERM").is_ok_and(|term| term.contains("screen"));
     // Check if running in kitty which has different font rendering
@@ -186,7 +186,6 @@ fn render_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
     // Use basic cyan/blue colors for Screen, RGB gradient for others
     let (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12) = if in_screen {
         // Use 256-color palette indices that closely match the RGB gradient
-        // These colors approximate the original blue gradient
         let c1 = Color::Indexed(117); // Light sky blue
         let c2 = Color::Indexed(123); // Light cyan
         let c3 = Color::Indexed(117); // Light sky blue
@@ -211,9 +210,9 @@ fn render_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
         let c7 = Color::Rgb(163, 207, 250);
         let c8 = Color::Rgb(187, 211, 250);
         let c9 = Color::Rgb(134, 202, 249);
-        let c10 = Color::Rgb(153, 204, 249);
-        let c11 = Color::Rgb(187, 211, 250);
-        let c12 = Color::Rgb(187, 211, 250);
+        let c10 = Color::Rgb(155, 205, 250);
+        let c11 = Color::Rgb(180, 210, 250);
+        let c12 = Color::Rgb(171, 209, 250);
         (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12)
     };
 
