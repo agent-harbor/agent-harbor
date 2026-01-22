@@ -27,6 +27,8 @@ fn make_request() -> CreateTaskRequest {
             resources: None,
         },
         workspace: None,
+        workspace_path: None,
+        working_copy_mode: None,
         agents: vec![AgentChoice {
             agent: AgentSoftwareBuild {
                 software: AgentSoftware::Claude,

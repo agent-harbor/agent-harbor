@@ -295,6 +295,8 @@ impl RestClient {
                 resources: None,
             },
             workspace: None,
+            workspace_path: None,
+            working_copy_mode: None,
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             labels: std::collections::HashMap::new(),

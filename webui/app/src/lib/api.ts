@@ -45,6 +45,10 @@ export interface CreateTaskRequest {
   repo: Repository;
   runtime: Runtime;
   agent: Agent;
+  /** Local filesystem path for in-place task execution */
+  workspace_path?: string;
+  /** Working copy mode: 'in_place', 'git_worktree', 'overlay', 'snapshot' */
+  working_copy_mode?: string;
   delivery?: Delivery;
   output: OutputConfig;
   labels?: Record<string, string>;

@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! RestTaskManager Harness Implementation (M3)
+//! RestTaskManager Harness Implementation (M3/M7)
 //!
 //! This module implements the TestHarness trait for RestTaskManager, enabling
 //! unified scenario testing through the REST API + SSE event streaming infrastructure.
@@ -11,9 +11,20 @@
 //! The RestTaskHarness uses:
 //! - **REST Server**: Spawned locally with ACP support enabled
 //! - **RestTaskManager**: Generic task manager wrapping REST client
-//! - **Mock Agent**: Uses mock-agent binary configured with scenario file via acp_stdio_launch_command
+//! - **Mock Agent or Real Agent**: Configurable via SpawnMode
 //! - **SSE Streaming**: Event stream via `GET /api/v1/sessions/{id}/events`
 //! - **Event Collection**: Subscribes to task_events_receiver() for TestEvent conversion
+//!
+//! # Spawn Modes (M7)
+//!
+//! The harness supports two spawn modes:
+//!
+//! - **SimulationMode**: Uses mock-agent with pre-scripted scenario files for
+//!   deterministic, fast tests. This is the default mode for backwards compatibility.
+//!
+//! - **RealAgentMode**: Spawns real ACP agent processes (e.g., `opencode-local acp`
+//!   or `mock-agent` without scenarios) for full integration testing. This mode
+//!   requires longer timeouts as agent execution time is variable.
 //!
 //! # Key Differences from LocalTaskHarness
 //!
@@ -27,8 +38,8 @@
 //! # Event Flow
 //!
 //! ```text
-//! mock-agent → REST Server → SessionStore → SSE Stream → RestTaskManager
-//!                                                        → TestEvent conversion
+//! Agent (mock or real) → REST Server → SessionStore → SSE Stream → RestTaskManager
+//!                                                                   → TestEvent conversion
 //! ```
 
 use crate::port_allocator::allocate_port;
@@ -52,25 +63,150 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use url::Url;
 
+/// Agent spawn mode for RestTaskHarness.
+///
+/// This enum controls how the harness spawns agents for testing:
+///
+/// - `Simulation`: Uses pre-scripted scenario files for deterministic testing
+/// - `RealAgent`: Spawns actual agent processes for integration testing
+///
+/// # Example
+///
+/// ```rust,ignore
+/// // Fast, deterministic testing with scenarios
+/// let harness = RestTaskHarnessBuilder::new(scenario_path)
+///     .spawn_mode(SpawnMode::Simulation)
+///     .build()
+///     .await?;
+///
+/// // Full integration testing with real agents
+/// let harness = RestTaskHarnessBuilder::new_real_agent("opencode-local acp")
+///     .timeout(Duration::from_secs(120))
+///     .build()
+///     .await?;
+/// ```
+#[derive(Debug, Clone)]
+pub enum SpawnMode {
+    /// Simulation mode using pre-scripted scenario files.
+    ///
+    /// Uses `mock-agent --scenario <path>` to replay deterministic sequences.
+    /// This is the default mode and is suitable for fast, reproducible tests.
+    Simulation {
+        /// Path to the scenario file for mock-agent
+        scenario_path: PathBuf,
+    },
+
+    /// Real agent mode for full integration testing.
+    ///
+    /// Spawns actual ACP-compatible agents that perform real work.
+    /// Requires longer timeouts as agent execution time is variable.
+    RealAgent {
+        /// Command to launch the agent (e.g., "opencode-local acp" or "mock-agent")
+        agent_command: String,
+
+        /// Timeout for agent execution. Should be longer than simulation mode
+        /// to account for LLM response times.
+        timeout: Duration,
+    },
+}
+
+impl Default for SpawnMode {
+    fn default() -> Self {
+        // Default to a placeholder simulation mode - actual scenario path must be set
+        SpawnMode::Simulation {
+            scenario_path: PathBuf::new(),
+        }
+    }
+}
+
+impl SpawnMode {
+    /// Create a simulation mode with the given scenario file.
+    pub fn simulation(scenario_path: PathBuf) -> Self {
+        SpawnMode::Simulation { scenario_path }
+    }
+
+    /// Create a real agent mode with the given command and timeout.
+    ///
+    /// # Arguments
+    ///
+    /// * `agent_command` - The command to launch the agent (e.g., "opencode-local acp")
+    /// * `timeout` - Timeout for agent execution (recommended: 60-300 seconds)
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let mode = SpawnMode::real_agent("opencode-local acp", Duration::from_secs(120));
+    /// ```
+    pub fn real_agent(agent_command: impl Into<String>, timeout: Duration) -> Self {
+        SpawnMode::RealAgent {
+            agent_command: agent_command.into(),
+            timeout,
+        }
+    }
+
+    /// Create a real agent mode using mock-agent (for fast real-mode testing).
+    ///
+    /// This uses mock-agent without a scenario file, which means it will
+    /// actually execute tools but with a simple echo-back response pattern.
+    pub fn mock_agent_real(timeout: Duration) -> Self {
+        SpawnMode::RealAgent {
+            agent_command: "mock-agent".to_string(),
+            timeout,
+        }
+    }
+
+    /// Returns true if this is simulation mode.
+    pub fn is_simulation(&self) -> bool {
+        matches!(self, SpawnMode::Simulation { .. })
+    }
+
+    /// Returns true if this is real agent mode.
+    pub fn is_real_agent(&self) -> bool {
+        matches!(self, SpawnMode::RealAgent { .. })
+    }
+
+    /// Get the timeout for this mode.
+    pub fn timeout(&self) -> Duration {
+        match self {
+            SpawnMode::Simulation { .. } => Duration::from_secs(30),
+            SpawnMode::RealAgent { timeout, .. } => *timeout,
+        }
+    }
+}
+
 /// RestTaskManager harness implementation.
 ///
 /// This harness tests scenario execution through the REST API infrastructure,
 /// which normally would be used for remote task execution. For testing purposes,
 /// we spawn a local REST server and connect to it via RestClient.
+///
+/// # Spawn Modes (M7)
+///
+/// The harness supports two spawn modes:
+///
+/// - **SimulationMode**: Uses mock-agent with pre-scripted scenario files.
+///   This is the default mode for fast, deterministic testing.
+///
+/// - **RealAgentMode**: Spawns real ACP agent processes (e.g., `opencode-local acp`)
+///   for full integration testing with longer timeouts.
 pub struct RestTaskHarness {
-    /// Loaded scenario
+    // Note: Manual Debug implementation below avoids exposing internal server/client details
+    /// Loaded scenario (optional - only present in SimulationMode)
     /// Note: Currently unused but reserved for future scenario-based validation
     #[allow(dead_code)]
-    scenario: Scenario,
+    scenario: Option<Scenario>,
 
-    /// Path to the scenario file (needed for mock-agent command)
-    scenario_path: PathBuf,
+    /// Spawn mode controlling how agents are launched
+    spawn_mode: SpawnMode,
 
     /// Working directory for the test
     working_dir: PathBuf,
 
-    /// Timeout for operations
+    /// Timeout for operations (from spawn_mode or explicit override)
     timeout: Duration,
+
+    /// The prompt to send to the agent
+    prompt: String,
 
     /// REST server instance (spawned when needed)
     server: Option<Server>,
@@ -94,8 +230,22 @@ pub struct RestTaskHarness {
     last_stop_reason: Option<StopReason>,
 }
 
+impl std::fmt::Debug for RestTaskHarness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestTaskHarness")
+            .field("spawn_mode", &self.spawn_mode)
+            .field("working_dir", &self.working_dir)
+            .field("timeout", &self.timeout)
+            .field("prompt", &self.prompt)
+            .field("session_id", &self.session_id)
+            .field("server_addr", &self.server_addr)
+            .field("all_events_count", &self.all_events.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl RestTaskHarness {
-    /// Create a new RestTaskHarness from scenario and config.
+    /// Create a new RestTaskHarness for simulation mode (backwards compatible).
     ///
     /// # Arguments
     ///
@@ -114,10 +264,11 @@ impl RestTaskHarness {
         timeout: Duration,
     ) -> Self {
         Self {
-            scenario,
-            scenario_path,
+            scenario: Some(scenario),
+            spawn_mode: SpawnMode::Simulation { scenario_path },
             working_dir,
             timeout,
+            prompt: "Test scenario execution".to_string(),
             server: None,
             server_addr: None,
             rest_client: None,
@@ -125,6 +276,64 @@ impl RestTaskHarness {
             session_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
+        }
+    }
+
+    /// Create a new RestTaskHarness for real agent mode.
+    ///
+    /// # Arguments
+    ///
+    /// * `spawn_mode` - The spawn mode configuration (must be RealAgentMode)
+    /// * `working_dir` - Working directory for the test session
+    /// * `prompt` - The initial prompt to send to the agent
+    ///
+    /// # Returns
+    ///
+    /// A new RestTaskHarness instance ready to execute with real agents.
+    pub fn new_real_agent(spawn_mode: SpawnMode, working_dir: PathBuf, prompt: String) -> Self {
+        let timeout = spawn_mode.timeout();
+        Self {
+            scenario: None,
+            spawn_mode,
+            working_dir,
+            timeout,
+            prompt,
+            server: None,
+            server_addr: None,
+            rest_client: None,
+            task_manager: None,
+            session_id: None,
+            all_events: Vec::new(),
+            last_stop_reason: None,
+        }
+    }
+
+    /// Get the current spawn mode.
+    pub fn spawn_mode(&self) -> &SpawnMode {
+        &self.spawn_mode
+    }
+
+    /// Get the timeout for this harness.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Build the ACP launch command based on the current spawn mode.
+    fn build_launch_command(&self) -> Result<AcpLaunchCommand> {
+        match &self.spawn_mode {
+            SpawnMode::Simulation { scenario_path } => {
+                // Simulation mode: use mock-agent with scenario file
+                let mock_agent_cmd = format!("mock-agent --scenario {}", scenario_path.display());
+                info!("Simulation mode agent command: {}", mock_agent_cmd);
+                AcpLaunchCommand::from_command_string(&mock_agent_cmd)
+                    .map_err(|e| anyhow::anyhow!("Failed to parse mock-agent command: {}", e))
+            }
+            SpawnMode::RealAgent { agent_command, .. } => {
+                // Real agent mode: use the configured command
+                info!("Real agent mode command: {}", agent_command);
+                AcpLaunchCommand::from_command_string(agent_command)
+                    .map_err(|e| anyhow::anyhow!("Failed to parse agent command: {}", e))
+            }
         }
     }
 
@@ -218,17 +427,17 @@ impl RestTaskHarness {
         // Ensure task manager is created
         self.ensure_task_manager_created().await?;
 
-        info!("Launching task via REST API");
+        info!(
+            "Launching task via REST API (mode: {:?})",
+            if self.spawn_mode.is_simulation() {
+                "Simulation"
+            } else {
+                "RealAgent"
+            }
+        );
 
-        // Build the agent launch command for mock-agent
-        // mock-agent is a test agent that replays scenario files deterministically
-        let mock_agent_cmd = format!("mock-agent --scenario {}", self.scenario_path.display());
-
-        info!("Mock agent command: {}", mock_agent_cmd);
-
-        // Parse the command into AcpLaunchCommand
-        let acp_launch_cmd = AcpLaunchCommand::from_command_string(&mock_agent_cmd)
-            .map_err(|e| anyhow::anyhow!("Failed to parse agent command: {}", e))?;
+        // Build the agent launch command based on spawn mode
+        let acp_launch_cmd = self.build_launch_command()?;
 
         // Build AgentChoice with the ACP launch command
         let agent_choice = AgentChoice {
@@ -250,7 +459,7 @@ impl RestTaskHarness {
         let request = CreateTaskRequest {
             tenant_id: None,
             project_id: None,
-            prompt: "Test scenario execution".to_string(),
+            prompt: self.prompt.clone(),
             repo: RepoConfig {
                 mode: RepoMode::Git,
                 url: Some(repo_url),
@@ -263,6 +472,8 @@ impl RestTaskHarness {
                 resources: None,
             },
             workspace: None,
+            workspace_path: None,
+            working_copy_mode: None,
             agents: vec![agent_choice],
             delivery: None,
             output: OutputConfig::default(),
@@ -519,51 +730,180 @@ impl TestHarness for RestTaskHarness {
 }
 
 /// Builder for RestTaskHarness
+///
+/// Supports both simulation mode (using scenario files) and real agent mode
+/// (using actual ACP agents like `opencode-local acp`).
+///
+/// # Example - Simulation Mode (default)
+///
+/// ```rust,ignore
+/// let harness = RestTaskHarnessBuilder::new(scenario_path)
+///     .working_dir(temp_dir.path().to_path_buf())
+///     .build()
+///     .await?;
+/// ```
+///
+/// # Example - Real Agent Mode
+///
+/// ```rust,ignore
+/// let harness = RestTaskHarnessBuilder::new_real_agent("opencode-local acp")
+///     .working_dir(temp_dir.path().to_path_buf())
+///     .timeout(Duration::from_secs(120))
+///     .prompt("Write hello world to test.txt")
+///     .build()
+///     .await?;
+/// ```
 pub struct RestTaskHarnessBuilder {
-    scenario_path: PathBuf,
+    /// Spawn mode configuration
+    spawn_mode: SpawnMode,
+
+    /// Working directory for the test
     working_dir: Option<PathBuf>,
-    timeout: Duration,
+
+    /// Timeout override (if not set, uses spawn_mode default)
+    timeout: Option<Duration>,
+
+    /// Prompt to send to the agent
+    prompt: Option<String>,
 }
 
 impl RestTaskHarnessBuilder {
-    /// Create a new builder with the scenario path
+    /// Create a new builder for simulation mode with the scenario path.
+    ///
+    /// This is the default mode for backwards compatibility with existing tests.
     pub fn new(scenario_path: PathBuf) -> Self {
         Self {
-            scenario_path,
+            spawn_mode: SpawnMode::Simulation { scenario_path },
             working_dir: None,
-            timeout: Duration::from_secs(30),
+            timeout: None,
+            prompt: None,
         }
     }
 
-    /// Set the working directory
+    /// Create a new builder for real agent mode.
+    ///
+    /// # Arguments
+    ///
+    /// * `agent_command` - The command to launch the agent (e.g., "opencode-local acp")
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let harness = RestTaskHarnessBuilder::new_real_agent("opencode-local acp")
+    ///     .timeout(Duration::from_secs(120))
+    ///     .prompt("Create a file named hello.txt with 'Hello World' content")
+    ///     .working_dir(temp_dir.path().to_path_buf())
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn new_real_agent(agent_command: impl Into<String>) -> Self {
+        Self {
+            spawn_mode: SpawnMode::RealAgent {
+                agent_command: agent_command.into(),
+                timeout: Duration::from_secs(120), // Default 2 minute timeout for real agents
+            },
+            working_dir: None,
+            timeout: None,
+            prompt: None,
+        }
+    }
+
+    /// Create a new builder with an explicit spawn mode.
+    pub fn with_spawn_mode(spawn_mode: SpawnMode) -> Self {
+        Self {
+            spawn_mode,
+            working_dir: None,
+            timeout: None,
+            prompt: None,
+        }
+    }
+
+    /// Set the working directory.
     pub fn working_dir(mut self, dir: PathBuf) -> Self {
         self.working_dir = Some(dir);
         self
     }
 
-    /// Set the timeout
+    /// Set the timeout.
+    ///
+    /// This overrides the default timeout for the spawn mode.
+    /// For simulation mode, default is 30 seconds.
+    /// For real agent mode, default is specified in SpawnMode::RealAgent.
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = Some(timeout);
         self
     }
 
-    /// Build the harness
-    pub async fn build(self) -> Result<RestTaskHarness> {
-        // Load scenario
-        let scenario =
-            Scenario::from_file(&self.scenario_path).context("Failed to load scenario")?;
+    /// Set the prompt to send to the agent.
+    ///
+    /// For simulation mode, this is typically ignored as the scenario file
+    /// defines the interaction. For real agent mode, this is the task prompt
+    /// that the agent will execute.
+    pub fn prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.prompt = Some(prompt.into());
+        self
+    }
 
+    /// Build the harness.
+    ///
+    /// For simulation mode, this loads the scenario file.
+    /// For real agent mode, this configures the harness for real agent spawning.
+    pub async fn build(self) -> Result<RestTaskHarness> {
         // Determine working directory
         let working_dir = self
             .working_dir
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        Ok(RestTaskHarness::new(
-            scenario,
-            self.scenario_path,
-            working_dir,
-            self.timeout,
-        ))
+        match &self.spawn_mode {
+            SpawnMode::Simulation { scenario_path } => {
+                // Load scenario for simulation mode
+                let scenario =
+                    Scenario::from_file(scenario_path).context("Failed to load scenario")?;
+
+                let timeout = self.timeout.unwrap_or_else(|| Duration::from_secs(30));
+                let prompt = self.prompt.unwrap_or_else(|| "Test scenario execution".to_string());
+
+                Ok(RestTaskHarness {
+                    scenario: Some(scenario),
+                    spawn_mode: self.spawn_mode,
+                    working_dir,
+                    timeout,
+                    prompt,
+                    server: None,
+                    server_addr: None,
+                    rest_client: None,
+                    task_manager: None,
+                    session_id: None,
+                    all_events: Vec::new(),
+                    last_stop_reason: None,
+                })
+            }
+            SpawnMode::RealAgent {
+                timeout: mode_timeout,
+                ..
+            } => {
+                // Real agent mode - no scenario file needed
+                let timeout = self.timeout.unwrap_or(*mode_timeout);
+                let prompt = self.prompt.ok_or_else(|| {
+                    anyhow::anyhow!("Real agent mode requires a prompt - use .prompt() to set one")
+                })?;
+
+                Ok(RestTaskHarness {
+                    scenario: None,
+                    spawn_mode: self.spawn_mode,
+                    working_dir,
+                    timeout,
+                    prompt,
+                    server: None,
+                    server_addr: None,
+                    rest_client: None,
+                    task_manager: None,
+                    session_id: None,
+                    all_events: Vec::new(),
+                    last_stop_reason: None,
+                })
+            }
+        }
     }
 }
 
@@ -572,9 +912,9 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// Tests RestTaskHarness builder sets timeout and working directory.
+    /// Tests RestTaskHarness builder sets timeout and working directory in simulation mode.
     #[tokio::test]
-    async fn test_rest_task_harness_creation() -> Result<()> {
+    async fn test_rest_task_harness_simulation_mode() -> Result<()> {
         let temp_dir = TempDir::new()?;
         let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
 
@@ -590,10 +930,67 @@ mod tests {
             .build()
             .await?;
 
-        assert_eq!(harness.timeout, Duration::from_secs(10));
+        assert_eq!(harness.timeout(), Duration::from_secs(10));
         assert!(harness.working_dir.exists());
+        assert!(harness.spawn_mode().is_simulation());
 
         Ok(())
+    }
+
+    /// Tests RestTaskHarness builder for real agent mode.
+    #[tokio::test]
+    async fn test_rest_task_harness_real_agent_mode() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+
+        let harness = RestTaskHarnessBuilder::new_real_agent("opencode-local acp")
+            .working_dir(temp_dir.path().to_path_buf())
+            .timeout(Duration::from_secs(120))
+            .prompt("Write hello world to test.txt")
+            .build()
+            .await?;
+
+        assert_eq!(harness.timeout(), Duration::from_secs(120));
+        assert!(harness.working_dir.exists());
+        assert!(harness.spawn_mode().is_real_agent());
+        assert_eq!(harness.prompt, "Write hello world to test.txt");
+
+        Ok(())
+    }
+
+    /// Tests that real agent mode requires a prompt.
+    #[tokio::test]
+    async fn test_real_agent_mode_requires_prompt() {
+        let temp_dir = TempDir::new().unwrap();
+
+        let result = RestTaskHarnessBuilder::new_real_agent("opencode-local acp")
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await;
+
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("requires a prompt"));
+    }
+
+    /// Tests SpawnMode enum properties.
+    #[test]
+    fn test_spawn_mode_properties() {
+        // Test simulation mode
+        let sim_mode = SpawnMode::simulation(PathBuf::from("test.yaml"));
+        assert!(sim_mode.is_simulation());
+        assert!(!sim_mode.is_real_agent());
+        assert_eq!(sim_mode.timeout(), Duration::from_secs(30));
+
+        // Test real agent mode
+        let real_mode = SpawnMode::real_agent("opencode-local acp", Duration::from_secs(120));
+        assert!(!real_mode.is_simulation());
+        assert!(real_mode.is_real_agent());
+        assert_eq!(real_mode.timeout(), Duration::from_secs(120));
+
+        // Test mock_agent_real
+        let mock_real = SpawnMode::mock_agent_real(Duration::from_secs(60));
+        assert!(mock_real.is_real_agent());
+        assert_eq!(mock_real.timeout(), Duration::from_secs(60));
     }
 
     /// Tests ensure_server_started sets server_addr after startup.

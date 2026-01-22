@@ -276,6 +276,28 @@ pub struct CreateTaskRequest {
     pub runtime: RuntimeConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceConfig>,
+    /// Local filesystem path for in-place task execution.
+    ///
+    /// When set, the agent will execute directly in this directory without
+    /// any workspace isolation (no sandbox, no snapshots). This is the simplest
+    /// execution mode, suitable for development and testing.
+    ///
+    /// Safety: The REST server may be configured with `allowed_workspace_prefixes`
+    /// to restrict which paths can be used. If the path is not within an allowed
+    /// prefix, the request will be rejected with HTTP 400.
+    ///
+    /// Example: `/AH_test_zfs/test_dataset/my-project` or `/tmp/test-repo`
+    #[serde(rename = "workspace_path", skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    /// Working copy mode for the task execution.
+    ///
+    /// Determines how the workspace is prepared for the agent:
+    /// - `in_place`: Execute directly in the specified workspace_path (no isolation)
+    /// - `git_worktree`: Create a git worktree for isolation
+    /// - `overlay`: Use OverlayFS for copy-on-write isolation
+    /// - `snapshot`: Use filesystem snapshots (ZFS/Btrfs) for isolation
+    #[serde(rename = "working_copy_mode", skip_serializing_if = "Option::is_none")]
+    pub working_copy_mode: Option<String>,
     #[validate(length(min = 1, message = "At least one agent must be specified"))]
     pub agents: Vec<AgentChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]

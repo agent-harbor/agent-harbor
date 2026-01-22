@@ -43,14 +43,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("Starting Agent Harbor REST API server");
 
-    // Create server configuration
-    let config = ServerConfig {
+    // Create base server configuration from command-line arguments
+    let mut config = ServerConfig {
         bind_addr: args.bind,
         database_path: args.database,
         enable_cors: args.cors,
-        config_file: args.config,
+        config_file: args.config.clone(),
         ..Default::default()
     };
+
+    // Load additional configuration from TOML file if specified
+    if let Some(config_path) = &args.config {
+        tracing::info!(config_file = %config_path, "Loading configuration file");
+        config = config.load_toml_file(config_path).map_err(|e| {
+            tracing::error!(error = %e, "Failed to load configuration file");
+            e
+        })?;
+
+        // Log important configuration values
+        if let Some(ref prefixes) = config.execution.allowed_workspace_prefixes {
+            tracing::info!(
+                allowed_prefixes = ?prefixes,
+                "Workspace path safety guard enabled"
+            );
+        }
+    }
+
+    tracing::info!(
+        bind_addr = %config.bind_addr,
+        acp_enabled = config.acp.enabled,
+        sandbox_enabled = config.execution.sandbox_enabled,
+        "Server configuration loaded"
+    );
 
     // Create and start server
     let server = Server::new(config).await?;
