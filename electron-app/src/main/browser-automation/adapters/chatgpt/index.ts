@@ -290,15 +290,75 @@ export class ChatGptAdapter extends ChatServiceAdapter {
   }
 
   // ============================================================================
-  // Chat History (Not Implemented - Future Milestones)
+  // Chat History
   // ============================================================================
 
   /**
    * List available chat sessions from the sidebar.
-   * Not implemented in M-ChatGPT-0.
+   *
+   * Extracts chat history from the sidebar by:
+   * 1. Waiting for the sidebar to be visible
+   * 2. Finding all chat items using the chatItem selector
+   * 3. Extracting id, title, and url from each chat item
+   *
+   * The chat ID is extracted from the href attribute, which follows
+   * the pattern `/c/{uuid}` for ChatGPT conversations.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @param options - Optional listing options (limit, etc.)
+   * @returns Array of ChatSummary objects representing available chats
    */
-  async listChats(_frame: Frame, _options?: ListChatsOptions): Promise<ChatSummary[]> {
-    throw ChatError.notImplemented('listChats');
+  async listChats(frame: Frame, options?: ListChatsOptions): Promise<ChatSummary[]> {
+    // Get the chat item selector (which is a SelectorBuilder that can find all elements)
+    const chatItemSelectorObj = this.chatItemSelector();
+
+    // Find all chat items in the sidebar
+    // The selector returns elements matching 'a[href^="/c/"]' or '[data-testid="conversation-item"]'
+    const chatElements = await (
+      chatItemSelectorObj as import('../selector.js').SelectorBuilder
+    ).findAllOn(frame);
+
+    const chats: ChatSummary[] = [];
+
+    for (const element of chatElements) {
+      // Extract href attribute to get the chat URL and ID
+      const href = await element.getAttribute('href');
+
+      // Extract chat ID from href (format: /c/{uuid})
+      let id: string | undefined;
+      if (href) {
+        // Match the chat ID from the URL path
+        const match = href.match(/\/c\/([^/?#]+)/);
+        if (match) {
+          id = match[1];
+        }
+      }
+
+      // Skip items without a valid chat ID
+      if (!id) {
+        continue;
+      }
+
+      // Extract the title from the text content of the element
+      const title = await element.textContent();
+
+      // Build the full URL from the href
+      // For the mock server, use relative URL; for real ChatGPT, it would be full URL
+      const url = href ?? undefined;
+
+      chats.push({
+        id,
+        title: title?.trim() || undefined,
+        url,
+      });
+    }
+
+    // Apply limit if specified in options
+    if (options?.limit !== undefined && options.limit >= 0) {
+      return chats.slice(0, options.limit);
+    }
+
+    return chats;
   }
 
   /**

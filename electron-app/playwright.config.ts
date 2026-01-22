@@ -6,8 +6,8 @@
 import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
-  testDir: './tests',
-  testMatch: '**/*.spec.ts',
+  testDir: './',
+  testMatch: ['tests/**/*.spec.ts', 'src/**/__tests__/**/*.test.ts'],
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
@@ -23,7 +23,11 @@ export default defineConfig({
   projects: [
     {
       name: 'electron',
-      testMatch: '**/*.spec.ts',
+      testMatch: 'tests/**/*.spec.ts',
+    },
+    {
+      name: 'unit',
+      testMatch: 'src/**/__tests__/**/*.test.ts',
     },
   ],
 });

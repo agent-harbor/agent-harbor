@@ -35,6 +35,8 @@ interface ChatGptConfig {
   loggedIn: boolean;
   /** Username to display when logged in. Default: 'TestUser' */
   username: string;
+  /** Number of mock chat items to display in sidebar. Default: 2 */
+  chats: number;
 }
 
 /**
@@ -43,6 +45,7 @@ interface ChatGptConfig {
  * Supported parameters:
  * - logged_in: Whether user is logged in (default: true)
  * - username: Username to display when logged in (default: 'TestUser')
+ * - chats: Number of mock chat items in sidebar (default: 2)
  *
  * @param urlString - The URL string with query parameters
  * @returns Parsed ChatGPT configuration
@@ -54,6 +57,7 @@ function parseChatGptConfig(urlString: string): ChatGptConfig {
   return {
     loggedIn: params.get('logged_in') !== 'false',
     username: params.get('username') ?? 'TestUser',
+    chats: parseInt(params.get('chats') ?? '2', 10),
   };
 }
 
@@ -565,6 +569,36 @@ function providerTemplate(opts: {
 }
 
 /**
+ * Generate mock chat items for the sidebar.
+ *
+ * Creates a specified number of chat item links with proper selectors:
+ * - href: /c/{uuid} format
+ * - data-testid="conversation-item"
+ * - class="conversation-item"
+ *
+ * UUIDs are generated as deterministic values for testing (chat-uuid-1, chat-uuid-2, etc.)
+ *
+ * @param count - Number of chat items to generate
+ * @returns HTML string containing all chat item links
+ */
+function generateChatItems(count: number): string {
+  if (count <= 0) {
+    return '';
+  }
+
+  const items: string[] = [];
+  for (let i = 1; i <= count; i++) {
+    // Use a UUID-like format for the chat ID
+    const uuid = `chat-uuid-${i}`;
+    const title = `Chat ${i} Title`;
+    items.push(
+      `<a href="/c/${uuid}" class="conversation-item" data-testid="conversation-item">${title}</a>`,
+    );
+  }
+  return items.join('\n      ');
+}
+
+/**
  * Generate mock ChatGPT main page.
  *
  * This page simulates the ChatGPT interface with login state detection.
@@ -752,8 +786,7 @@ function chatGptPage(config: ChatGptConfig): string {
   <nav aria-label="Chat history" data-testid="chat-history">
     <button class="new-chat-btn" data-testid="new-chat-button">+ New chat</button>
     <div class="conversation-list">
-      <a href="/c/chat-1" class="conversation-item" data-testid="conversation-item">Previous chat 1</a>
-      <a href="/c/chat-2" class="conversation-item" data-testid="conversation-item">Previous chat 2</a>
+      ${generateChatItems(config.chats)}
     </div>
   </nav>
   `
