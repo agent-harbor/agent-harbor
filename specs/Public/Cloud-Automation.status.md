@@ -10,7 +10,7 @@ This document tracks the implementation status of the CLI Cloud Automation funct
 
 **Testing Strategy**: Before targeting live provider UIs, we stand up lightweight mock websites that mirror the required DOM flows. Playwright runs against these mock sites in CI to validate navigation, submission, streaming, and adapter decoding deterministically (no external network, no third-party drift). Once stable, the same flows are exercised against real providers with feature flags. Mock site assets live in `tests/tools/mock-cloud-agent-service`.
 
-**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ ChatGPT adapter complete (M-ChatGPT-0 through M-ChatGPT-10). 🚧 Claude/Gemini/Grok adapters pending.
+**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ All chat service adapters complete (ChatGPT, Claude, Gemini, Grok). 🚧 Coding agent adapters pending.
 
 **Last Updated**: 2026-01-22
 
@@ -24,12 +24,12 @@ This infrastructure supports automation of two categories of AI services:
 
 Used by the research agent in [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) for external AI queries.
 
-| Service         | Domain            | Status File                                                                                            |
-| --------------- | ----------------- | ------------------------------------------------------------------------------------------------------ |
-| **ChatGPT**     | chatgpt.com       | [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md)    |
-| **Claude.ai**   | claude.ai         | [Claude.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md)      |
-| **Google Gemini** | gemini.google.com | [Gemini.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md)    |
-| **xAI Grok**    | grok.com          | [Grok.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md)          |
+| Service           | Domain            | Status File                                                                                         |
+| ----------------- | ----------------- | --------------------------------------------------------------------------------------------------- |
+| **ChatGPT**       | chatgpt.com       | [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) |
+| **Claude.ai**     | claude.ai         | [Claude.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md)   |
+| **Google Gemini** | gemini.google.com | [Gemini.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md)   |
+| **xAI Grok**      | grok.com          | [Grok.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md)       |
 
 #### Coding Agents (for task execution)
 
@@ -161,51 +161,51 @@ Each adapter has incremental milestones with automated tests. See design documen
 
 **Claude.ai Adapter (M2.1.x)**
 
-| Milestone   | Status     | Description                 | Test                             |
-| ----------- | ---------- | --------------------------- | -------------------------------- |
-| M-Claude-0  | 🚧 Pending | Login verification          | `test_claude_login_verification` |
-| M-Claude-1  | 🚧 Pending | Chat history listing        | `test_claude_list_chats`         |
-| M-Claude-2  | 🚧 Pending | Load chat messages          | `test_claude_load_chat_messages` |
-| M-Claude-3  | 🚧 Pending | New chat creation           | `test_claude_new_chat`           |
-| M-Claude-4  | 🚧 Pending | Prompt submission           | `test_claude_submit_prompt`      |
-| M-Claude-5  | 🚧 Pending | Streaming observation       | `test_claude_streaming`          |
-| M-Claude-6  | 🚧 Pending | Model selection             | `test_claude_model_selection`    |
-| M-Claude-7  | 🚧 Pending | Extended thinking (Pro/Max) | `test_claude_extended_thinking`  |
-| M-Claude-8  | 🚧 Pending | Artifact detection          | `test_claude_artifact_detection` |
-| M-Claude-9  | 🚧 Pending | Artifact streaming          | `test_claude_artifact_streaming` |
-| M-Claude-10 | 🚧 Pending | Projects (Pro/Max)          | `test_claude_projects`           |
-| M-Claude-11 | 🚧 Pending | Chat export                 | `test_claude_export`             |
+| Milestone   | Status      | Description                 | Test                             |
+| ----------- | ----------- | --------------------------- | -------------------------------- |
+| M-Claude-0  | ✅ Complete | Login verification          | `test_claude_login_verification` |
+| M-Claude-1  | ✅ Complete | Chat history listing        | `test_claude_list_chats`         |
+| M-Claude-2  | ✅ Complete | Load chat messages          | `test_claude_load_chat_messages` |
+| M-Claude-3  | ✅ Complete | New chat creation           | `test_claude_new_chat`           |
+| M-Claude-4  | ✅ Complete | Prompt submission           | `test_claude_submit_prompt`      |
+| M-Claude-5  | ✅ Complete | Streaming observation       | `test_claude_streaming`          |
+| M-Claude-6  | ✅ Complete | Model selection             | `test_claude_model_selection`    |
+| M-Claude-7  | ✅ Complete | Extended thinking (Pro/Max) | `test_claude_extended_thinking`  |
+| M-Claude-8  | ✅ Complete | Artifact detection          | `test_claude_artifact_detection` |
+| M-Claude-9  | ✅ Complete | Artifact streaming          | `test_claude_artifact_streaming` |
+| M-Claude-10 | ✅ Complete | Projects (Pro/Max)          | `test_claude_projects`           |
+| M-Claude-11 | ✅ Complete | Chat export                 | `test_claude_export`             |
 
 **Gemini Adapter (M2.2.x)**
 
-| Milestone  | Status     | Description                      | Test                             |
-| ---------- | ---------- | -------------------------------- | -------------------------------- |
-| M-Gemini-0 | 🚧 Pending | Login verification               | `test_gemini_login_verification` |
-| M-Gemini-1 | 🚧 Pending | Chat history listing             | `test_gemini_list_chats`         |
-| M-Gemini-2 | 🚧 Pending | Load chat messages               | `test_gemini_load_chat_messages` |
-| M-Gemini-3 | 🚧 Pending | New chat creation                | `test_gemini_new_chat`           |
-| M-Gemini-4 | 🚧 Pending | Prompt submission                | `test_gemini_submit_prompt`      |
-| M-Gemini-5 | 🚧 Pending | Streaming observation            | `test_gemini_streaming`          |
-| M-Gemini-6 | 🚧 Pending | Quality mode selection           | `test_gemini_quality_mode`       |
-| M-Gemini-7 | 🚧 Pending | Deep research (Advanced)         | `test_gemini_deep_research`      |
-| M-Gemini-8 | 🚧 Pending | Gems                             | `test_gemini_gems`               |
-| M-Gemini-9 | 🚧 Pending | Workspace integration (Advanced) | `test_gemini_workspace`          |
+| Milestone  | Status      | Description                      | Test                             |
+| ---------- | ----------- | -------------------------------- | -------------------------------- |
+| M-Gemini-0 | ✅ Complete | Login verification               | `test_gemini_login_verification` |
+| M-Gemini-1 | ✅ Complete | Chat history listing             | `test_gemini_list_chats`         |
+| M-Gemini-2 | ✅ Complete | Load chat messages               | `test_gemini_load_chat_messages` |
+| M-Gemini-3 | ✅ Complete | New chat creation                | `test_gemini_new_chat`           |
+| M-Gemini-4 | ✅ Complete | Prompt submission                | `test_gemini_submit_prompt`      |
+| M-Gemini-5 | ✅ Complete | Streaming observation            | `test_gemini_streaming`          |
+| M-Gemini-6 | ✅ Complete | Quality mode selection           | `test_gemini_quality_mode`       |
+| M-Gemini-7 | ✅ Complete | Deep research (Advanced)         | `test_gemini_deep_research`      |
+| M-Gemini-8 | ✅ Complete | Gems                             | `test_gemini_gems`               |
+| M-Gemini-9 | ✅ Complete | Workspace integration (Advanced) | `test_gemini_workspace`          |
 
 **Grok Adapter (M2.3.x)**
 
-| Milestone | Status     | Description            | Test                           |
-| --------- | ---------- | ---------------------- | ------------------------------ |
-| M-Grok-0  | 🚧 Pending | Login verification     | `test_grok_login_verification` |
-| M-Grok-1  | 🚧 Pending | Chat history listing   | `test_grok_list_chats`         |
-| M-Grok-2  | 🚧 Pending | Load chat messages     | `test_grok_load_chat_messages` |
-| M-Grok-3  | 🚧 Pending | New chat creation      | `test_grok_new_chat`           |
-| M-Grok-4  | 🚧 Pending | Prompt submission      | `test_grok_submit_prompt`      |
-| M-Grok-5  | 🚧 Pending | Streaming observation  | `test_grok_streaming`          |
-| M-Grok-6  | 🚧 Pending | Model selection        | `test_grok_model_selection`    |
-| M-Grok-7  | 🚧 Pending | Think mode             | `test_grok_think_mode`         |
-| M-Grok-8  | 🚧 Pending | DeepSearch             | `test_grok_deepsearch`         |
-| M-Grok-9  | 🚧 Pending | Grok Imagine (Premium) | `test_grok_imagine`            |
-| M-Grok-10 | 🚧 Pending | Real-time X data       | `test_grok_realtime_data`      |
+| Milestone | Status      | Description            | Test                           |
+| --------- | ----------- | ---------------------- | ------------------------------ |
+| M-Grok-0  | ✅ Complete | Login verification     | `test_grok_login_verification` |
+| M-Grok-1  | ✅ Complete | Chat history listing   | `test_grok_list_chats`         |
+| M-Grok-2  | ✅ Complete | Load chat messages     | `test_grok_load_chat_messages` |
+| M-Grok-3  | ✅ Complete | New chat creation      | `test_grok_new_chat`           |
+| M-Grok-4  | ✅ Complete | Prompt submission      | `test_grok_submit_prompt`      |
+| M-Grok-5  | ✅ Complete | Streaming observation  | `test_grok_streaming`          |
+| M-Grok-6  | ✅ Complete | Model selection        | `test_grok_model_selection`    |
+| M-Grok-7  | ✅ Complete | Think mode             | `test_grok_think_mode`         |
+| M-Grok-8  | ✅ Complete | DeepSearch             | `test_grok_deepsearch`         |
+| M-Grok-9  | ✅ Complete | Grok Imagine (Premium) | `test_grok_imagine`            |
+| M-Grok-10 | ✅ Complete | Real-time X data       | `test_grok_realtime_data`      |
 
 **Coding Agent Adapters (Existing)**
 
@@ -1000,23 +1000,23 @@ pre-commit run --all-files
 
 ### Status Tracking
 
-| Milestone      | Status      | Last Updated          |
-| -------------- | ----------- | --------------------- |
-| M0             | ✅ Complete | 2025-12-06            |
-| M0.MCP         | ✅ Complete | 2026-01-21            |
-| M0.L           | 🚧 Pending  | —                     |
-| M0.V           | 🚧 Pending  | —                     |
-| M0.1           | ✅ Complete | 2026-01-22            |
-| M0.2           | ✅ Complete | 2026-01-22            |
-| M0.E           | ✅ Complete | 2026-01-22            |
-| M1             | ✅ Complete | 2025-12-06            |
-| M1.5           | ✅ Complete | 2025-12-06            |
-| M-ChatGPT-0–10 | ✅ Complete | 2026-01-22            |
-| M-Claude-0–11  | 🚧 Pending  | See per-service files |
-| M-Gemini-0–9   | 🚧 Pending  | See per-service files |
-| M-Grok-0–10    | 🚧 Pending  | See per-service files |
-| M3             | 🚧 Pending  | —                     |
-| M4             | 🚧 Pending  | —                     |
+| Milestone      | Status      | Last Updated |
+| -------------- | ----------- | ------------ |
+| M0             | ✅ Complete | 2025-12-06   |
+| M0.MCP         | ✅ Complete | 2026-01-21   |
+| M0.L           | 🚧 Pending  | —            |
+| M0.V           | 🚧 Pending  | —            |
+| M0.1           | ✅ Complete | 2026-01-22   |
+| M0.2           | ✅ Complete | 2026-01-22   |
+| M0.E           | ✅ Complete | 2026-01-22   |
+| M1             | ✅ Complete | 2025-12-06   |
+| M1.5           | ✅ Complete | 2025-12-06   |
+| M-ChatGPT-0–10 | ✅ Complete | 2026-01-22   |
+| M-Claude-0–11  | ✅ Complete | 2026-01-22   |
+| M-Gemini-0–9   | ✅ Complete | 2026-01-22   |
+| M-Grok-0–10    | ✅ Complete | 2026-01-22   |
+| M3             | 🚧 Pending  | —            |
+| M4             | 🚧 Pending  | —            |
 
 ---
 
