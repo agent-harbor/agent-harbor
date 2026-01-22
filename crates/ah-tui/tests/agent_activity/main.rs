@@ -9,6 +9,7 @@
 //! See `specs/Public/Agent-Activity-TUI-Tests.status.org` for the full test plan.
 
 mod card_navigation;
+mod code_block;
 mod command_syntax;
 mod diff;
 mod dimmed;
