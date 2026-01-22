@@ -152,6 +152,16 @@ name = "rest_task_harness_tests"
 path = "tests/rest_task_harness_tests.rs"
 harness = true
 
+[[test]]
+name = "rest_workspace_modes"
+path = "tests/rest_workspace_modes.rs"
+harness = true
+
+[[test]]
+name = "rest_harness_real_agent"
+path = "tests/rest_harness_real_agent.rs"
+harness = true
+
 [dependencies]
 # ACP protocol support
 agent-client-protocol = { workspace = true }
