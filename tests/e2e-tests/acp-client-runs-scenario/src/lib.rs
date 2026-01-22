@@ -86,6 +86,9 @@ pub mod test_template;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 
+// Re-export SpawnMode from rest_task_harness for convenient access
+pub use rest_task_harness::{RestTaskHarness, RestTaskHarnessBuilder, SpawnMode};
+
 /// Test harness error types
 #[derive(Debug, thiserror::Error)]
 pub enum TestError {

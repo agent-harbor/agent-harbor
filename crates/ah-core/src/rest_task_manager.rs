@@ -320,6 +320,8 @@ where
             repo,
             runtime,
             workspace: None,
+            workspace_path: None,
+            working_copy_mode: None,
             agents,
             delivery: None,
             output,

@@ -288,6 +288,8 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
             resources: None,
         },
         workspace: None,
+        workspace_path: None,
+        working_copy_mode: None,
         agents: vec![sample_agent_choice()],
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
