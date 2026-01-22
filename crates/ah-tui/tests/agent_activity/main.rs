@@ -11,6 +11,7 @@
 mod card_navigation;
 mod code_block;
 mod command_syntax;
+mod command_trace_e2e;
 mod diff;
 mod dimmed;
 mod footer;
