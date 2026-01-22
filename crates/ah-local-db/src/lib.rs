@@ -52,8 +52,29 @@ pub use connection::Database;
 
 /// Database models and operations.
 pub use models::{
-    AgentRecord, AgentStore, FsSnapshotRecord, FsSnapshotStore, KvStore, RepoRecord, RepoStore,
-    RuntimeRecord, RuntimeStore, SessionRecord, SessionStore, TaskRecord, TaskStore,
+    AgentRecord,
+    AgentStore,
+    // Loop driver types (M9: Task/Session Database Schema)
+    CreateLoopTaskParams,
+    FsSnapshotRecord,
+    FsSnapshotStore,
+    KvStore,
+    LoopTaskFilter,
+    LoopTaskId,
+    LoopTaskRecord,
+    LoopTaskStatus,
+    LoopTaskStore,
+    LoopType,
+    RepoRecord,
+    RepoStore,
+    RuntimeRecord,
+    RuntimeStore,
+    SessionRecord,
+    SessionRole,
+    SessionStore,
+    TaskRecord,
+    TaskStore,
+    UpdateLoopTaskParams,
 };
 
 /// Schema definitions and constants.

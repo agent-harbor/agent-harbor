@@ -37,6 +37,9 @@ impl MigrationManager {
         if current_version < 4 {
             Self::apply_migration_4(conn)?;
         }
+        if current_version < 5 {
+            Self::apply_migration_5(conn)?;
+        }
 
         Ok(())
     }
@@ -207,6 +210,72 @@ impl MigrationManager {
 
         // Record the migration
         conn.execute("INSERT INTO schema_migrations (version) VALUES (4)", [])?;
+
+        Ok(())
+    }
+
+    /// Apply migration version 5 - M9: Task/Session Database Schema
+    ///
+    /// This migration adds the loop_tasks table and updates the sessions table
+    /// with loop task relationship fields. All changes are additive (nullable columns,
+    /// new tables) to maintain backwards compatibility with existing code.
+    ///
+    /// New table: loop_tasks
+    /// - First-class Task entity for the long-horizon loop driver
+    /// - Contains loop execution strategy, state, iteration counter, and status
+    ///
+    /// Updated table: sessions
+    /// - Added loop_task_id (nullable FK to loop_tasks.id)
+    /// - Added session_role (nullable, role within the loop)
+    /// - Added session_iteration (nullable, iteration when session was created)
+    ///
+    /// See: specs/Public/Long-Horizon-Loop-Driver.status.org M9
+    fn apply_migration_5(conn: &Connection) -> crate::Result<()> {
+        conn.execute_batch(
+            r#"
+            -- Create loop_tasks table for long-horizon loop driver
+            -- This is a first-class Task entity that contains multiple sessions
+            CREATE TABLE IF NOT EXISTS loop_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                -- User's original task prompt/description
+                prompt TEXT NOT NULL,
+                -- Execution strategy: ONE_OFF, PLANNING, RESEARCH, CUSTOM, SPEC_WRITING
+                loop_type TEXT NOT NULL DEFAULT 'ONE_OFF',
+                -- Arbitrary JSON state for the loop driver (current milestone, etc.)
+                loop_state TEXT NOT NULL DEFAULT '{}',
+                -- Current iteration of the main loop (0-indexed)
+                iteration INTEGER NOT NULL DEFAULT 0,
+                -- Task status: pending, running, paused, completed, failed, cancelled
+                status TEXT NOT NULL DEFAULT 'pending',
+                -- Path to workspace directory for this task
+                workspace_path TEXT,
+                -- Timestamps
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            );
+
+            -- Add loop task relationship columns to sessions (nullable for backwards compatibility)
+            -- Reference to parent LoopTask
+            ALTER TABLE sessions ADD COLUMN loop_task_id INTEGER REFERENCES loop_tasks(id) ON DELETE SET NULL;
+            -- Role within the loop: startup, implementation, coordinator, reviewer, supervisor
+            ALTER TABLE sessions ADD COLUMN session_role TEXT;
+            -- Iteration number when this session was created
+            ALTER TABLE sessions ADD COLUMN session_iteration INTEGER;
+
+            -- Indexes for common query patterns
+            -- Query sessions by loop task
+            CREATE INDEX IF NOT EXISTS idx_sessions_loop_task_id ON sessions(loop_task_id);
+            -- Query loop tasks by status
+            CREATE INDEX IF NOT EXISTS idx_loop_tasks_status ON loop_tasks(status);
+            -- Query loop tasks by workspace path for safety filtering
+            CREATE INDEX IF NOT EXISTS idx_loop_tasks_workspace_path ON loop_tasks(workspace_path);
+            -- Query sessions by role within a task
+            CREATE INDEX IF NOT EXISTS idx_sessions_loop_task_role ON sessions(loop_task_id, session_role);
+            "#,
+        )?;
+
+        // Record the migration
+        conn.execute("INSERT INTO schema_migrations (version) VALUES (5)", [])?;
 
         Ok(())
     }

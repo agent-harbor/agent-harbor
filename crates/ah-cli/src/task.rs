@@ -779,6 +779,10 @@ impl TaskCreateArgs {
                 ended_at: None,
                 agent_config: Some(agent_meta.to_string()),
                 runtime_config: Some(workspace_meta.to_string()),
+                // Loop task fields (nullable for backwards compatibility)
+                loop_task_id: None,
+                session_role: None,
+                session_iteration: None,
             };
 
             db_manager
