@@ -11,6 +11,33 @@ use ah_tui::view_model::autocomplete::{MenuContext, Trigger};
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, MouseAction, ViewModel};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tempfile::TempDir;
+
+struct PathFixture {
+    _tmp: TempDir,
+    root: std::path::PathBuf,
+}
+
+impl PathFixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+
+        std::fs::create_dir(root.join("test-dir")).expect("create test-dir");
+        std::fs::write(root.join("test-file"), b"").expect("create test-file");
+        std::fs::write(root.join("test-another"), b"").expect("create test-another");
+        std::fs::write(root.join(".hidden-file"), b"").expect("create hidden file");
+
+        std::fs::write(root.join("test-dir").join("child"), b"").expect("create nested child");
+
+        Self { _tmp: tmp, root }
+    }
+
+    fn typed_prefix(&self, suffix: &str) -> String {
+        // We type absolute paths to exercise the `/` provider.
+        format!("{}/{}", self.root.display(), suffix.trim_start_matches('/'))
+    }
+}
 
 async fn prepare_autocomplete(vm: &mut ViewModel, trigger_char: char, query: &str) {
     vm.focus_element = DashboardFocusState::DraftTask(0);
@@ -19,19 +46,10 @@ async fn prepare_autocomplete(vm: &mut ViewModel, trigger_char: char, query: &st
     let card = vm.draft_cards.get_mut(0).expect("draft card");
     card.description = tui_textarea::TextArea::default();
 
-    // For testing, populate the cache synchronously
+    // For testing, populate the cache synchronously (only needed for '@').
     {
         let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
-        if trigger_char == '/' {
-            let workflows = vec![
-                "test-workflow".to_string(),
-                "test-another".to_string(),
-                "test-command".to_string(),
-            ];
-            cache_state.workflows = Some(workflows);
-            cache_state.workflows_refresh_in_progress = false;
-            cache_state.workflows_last_update = Some(std::time::Instant::now());
-        } else if trigger_char == '@' {
+        if trigger_char == '@' {
             let files = vec!["src/main.rs".to_string(), "Cargo.toml".to_string()];
             cache_state.files_index = Some(std::sync::Arc::new(
                 ah_tui::view_model::autocomplete::WorkspaceIndex::build_for_test(files),
@@ -52,11 +70,27 @@ async fn prepare_autocomplete(vm: &mut ViewModel, trigger_char: char, query: &st
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 }
 
+async fn prepare_path_autocomplete(vm: &mut ViewModel, _fixture: &PathFixture, typed: &str) {
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card");
+    card.description = tui_textarea::TextArea::default();
+
+    for ch in typed.chars() {
+        card.description.insert_char(ch);
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+}
+
 /// Verifies autocomplete navigation wraps around at list boundaries.
 #[tokio::test]
 async fn autocomplete_navigation_does_not_wrap_for_keyboard_operations() {
     let mut vm = common::build_view_model();
-    prepare_autocomplete(&mut vm, '/', "test").await;
+    let fixture = PathFixture::new();
+    prepare_path_autocomplete(&mut vm, &fixture, fixture.typed_prefix("t").as_str()).await;
 
     let state = vm.autocomplete.menu_state().expect("menu should be open after preparation");
     assert_eq!(
@@ -134,12 +168,16 @@ async fn autocomplete_navigation_does_not_wrap_for_keyboard_operations() {
 #[tokio::test]
 async fn caret_movement_closes_autocomplete_menu() {
     let mut vm = common::build_view_model();
-    prepare_autocomplete(&mut vm, '/', "test").await;
+    let fixture = PathFixture::new();
+    prepare_path_autocomplete(&mut vm, &fixture, fixture.typed_prefix("t").as_str()).await;
 
     // Verify autocomplete is open with some query
     assert!(vm.autocomplete.is_open());
     let initial_query = vm.autocomplete.get_query().to_string();
-    assert_eq!(initial_query, "test"); // Should be "test" since we typed "/test"
+    assert!(
+        !initial_query.is_empty(),
+        "query should be non-empty for absolute path prefix"
+    );
 
     // Simulate moving caret to beginning of line (should close autocomplete)
     let home_key = KeyEvent::new(KeyCode::Home, KeyModifiers::empty());
@@ -164,16 +202,12 @@ async fn autocomplete_trigger_requires_whitespace_token_boundary() {
     let card = vm.draft_cards.get_mut(0).expect("draft card must exist");
     card.description = tui_textarea::TextArea::default();
 
-    // Populate cache with known workflow items
-    {
-        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
-        cache_state.workflows = Some(vec!["test-workflow".to_string()]);
-        cache_state.workflows_refresh_in_progress = false;
-        cache_state.workflows_last_update = Some(std::time::Instant::now());
-    }
+    let fixture = PathFixture::new();
+    let typed = fixture.typed_prefix("t");
 
-    // Type "hello/test" (no whitespace before '/'): should NOT trigger dropdown
-    for ch in "hello/test".chars() {
+    // Type "hello<ABS_PATH>" (no whitespace before '/'): should NOT trigger dropdown.
+    let input = format!("hello{typed}");
+    for ch in input.chars() {
         card.description.insert_char(ch);
         vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
     }
@@ -207,7 +241,8 @@ fn workspace_terms_autocomplete_does_not_trigger_after_backtick() {
 #[tokio::test]
 async fn esc_dismisses_dropdown_without_changing_text() {
     let mut vm = common::build_view_model();
-    prepare_autocomplete(&mut vm, '/', "test").await;
+    let fixture = PathFixture::new();
+    prepare_path_autocomplete(&mut vm, &fixture, fixture.typed_prefix("t").as_str()).await;
 
     let card = vm.draft_cards.first().expect("draft card should exist");
     let before = card.description.lines().join("\n");
@@ -231,7 +266,9 @@ async fn esc_dismisses_dropdown_without_changing_text() {
 #[tokio::test]
 async fn space_closes_dropdown_and_inserts_space_without_accepting() {
     let mut vm = common::build_view_model();
-    prepare_autocomplete(&mut vm, '/', "test").await;
+    let fixture = PathFixture::new();
+    let typed = fixture.typed_prefix("t");
+    prepare_path_autocomplete(&mut vm, &fixture, typed.as_str()).await;
 
     assert!(
         vm.autocomplete.is_open(),
@@ -250,14 +287,15 @@ async fn space_closes_dropdown_and_inserts_space_without_accepting() {
     let card = vm.draft_cards.first().expect("draft card should exist");
     let text = card.description.lines().join("\n");
     assert_eq!(
-        text, "/test ",
+        text,
+        format!("{typed} "),
         "space should be inserted and no suggestion should be auto-accepted"
     );
 }
 
 #[tokio::test]
 async fn mouse_selection_commits_autocomplete_entry() {
-    // Arrange: Set up the view model with a known set of workflow items
+    // Arrange: Set up the view model with a known filesystem fixture
     let mut vm = common::build_view_model();
 
     // Set focus to the draft card's description field
@@ -268,21 +306,10 @@ async fn mouse_selection_commits_autocomplete_entry() {
     let card = vm.draft_cards.get_mut(0).expect("draft card must exist");
     card.description = tui_textarea::TextArea::default();
 
-    // Populate cache with three known workflow items - all starting with "test-"
-    // to ensure reliable fuzzy matching for our query
-    {
-        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
-        cache_state.workflows = Some(vec![
-            "test-build".to_string(),
-            "test-deploy".to_string(),
-            "test-integration".to_string(),
-        ]);
-        cache_state.workflows_refresh_in_progress = false;
-        cache_state.workflows_last_update = Some(std::time::Instant::now());
-    }
+    let fixture = PathFixture::new();
 
-    // Type the trigger character '/' followed by query "test" to open autocomplete
-    let input_text = "/test";
+    // Type an absolute path prefix ending with "/t" to open autocomplete
+    let input_text = fixture.typed_prefix("t");
     for ch in input_text.chars() {
         card.description.insert_char(ch);
         vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
@@ -300,7 +327,7 @@ async fn mouse_selection_commits_autocomplete_entry() {
     assert_eq!(
         menu_state.context,
         MenuContext::Trigger(Trigger::Slash),
-        "autocomplete should be in workflow trigger mode"
+        "autocomplete should be in absolute path trigger mode"
     );
 
     assert!(
@@ -330,12 +357,9 @@ async fn mouse_selection_commits_autocomplete_entry() {
         "the selected autocomplete item should replace the typed trigger and query"
     );
 
-    // Verify the replacement is one of our known workflows
     assert!(
-        actual_text == "/test-build"
-            || actual_text == "/test-deploy"
-            || actual_text == "/test-integration",
-        "the replacement should be one of the known workflow commands, found: {actual_text}"
+        actual_text.starts_with(fixture.root.to_string_lossy().as_ref()),
+        "the replacement should be an absolute path under the fixture root: {actual_text}"
     );
 }
 
@@ -468,18 +492,19 @@ fn workspace_terms_menu_setting_can_be_applied_at_runtime() {
 #[tokio::test]
 async fn autocomplete_triggers_after_single_character_slash() {
     let mut vm = common::build_view_model();
-    prepare_autocomplete(&mut vm, '/', "t").await;
+    // Spec requirement: dropdown appears immediately after typing a single '/'.
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+    vm.draft_cards[0].description = tui_textarea::TextArea::default();
+    vm.handle_char_input('/');
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
-    // Verify autocomplete menu opens with single character after slash
-    let state = vm.autocomplete.menu_state().expect("menu should open after single character");
+    let state = vm.autocomplete.menu_state().expect("menu should open after '/'");
     assert_eq!(state.context, MenuContext::Trigger(Trigger::Slash));
-    assert!(
-        !state.results.is_empty(),
-        "should have results for single character 't'"
-    );
+    assert!(!state.results.is_empty(), "should have results for '/'");
 
-    // Verify the query is just "t"
-    assert_eq!(vm.autocomplete.get_query(), "t");
+    // Query is empty when only '/' was typed.
+    assert_eq!(vm.autocomplete.get_query(), "");
 }
 
 /// Test that autocomplete triggers immediately after typing a single character after '@'
@@ -876,7 +901,9 @@ fn workspace_terms_no_autocomplete_for_zero_characters() {
 #[tokio::test]
 async fn single_character_autocomplete_immediate_vs_debounced() {
     let mut vm = common::build_view_model();
-    prepare_autocomplete(&mut vm, '/', "t").await;
+    let fixture = PathFixture::new();
+    let typed = fixture.typed_prefix("t");
+    prepare_path_autocomplete(&mut vm, &fixture, typed.as_str()).await;
 
     // Single character should trigger immediately (no debouncing)
     let state = vm.autocomplete.menu_state().expect("menu should open immediately");
@@ -885,26 +912,116 @@ async fn single_character_autocomplete_immediate_vs_debounced() {
         "should have immediate results for single character"
     );
 
-    // Now test that longer queries still work with debouncing
+    // Now test that longer queries still refresh immediately (path completion is non-debounced).
     let card = vm.draft_cards.get_mut(0).expect("draft card");
-    card.description.insert_char('e'); // Now "te"
+    card.description.insert_char('e');
     vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
 
-    // "te" should still trigger immediately (since len <= 2)
-    let state = vm.autocomplete.menu_state().expect("menu should still be open for 'te'");
+    let state = vm.autocomplete.menu_state().expect("menu should still be open");
     assert!(
         !state.results.is_empty(),
-        "should have results for two characters"
+        "should have results after adding another character"
     );
 
-    // Add more characters to trigger debouncing
-    card.description.insert_char('s'); // Now "tes"
+    // Add more characters.
+    card.description.insert_char('s');
     vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
 
-    // "tes" should still work (debouncing applies to queries > 2 chars, but we allow <= 2)
-    let state = vm.autocomplete.menu_state().expect("menu should be open for 'tes'");
+    let state = vm.autocomplete.menu_state().expect("menu should be open");
     assert!(
         !state.results.is_empty(),
-        "should have results for three characters"
+        "should have results after adding more characters"
+    );
+}
+
+#[tokio::test]
+async fn absolute_path_completion_double_slash_shows_no_results() {
+    let mut vm = common::build_view_model();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card");
+    card.description = tui_textarea::TextArea::default();
+
+    for ch in "//".chars() {
+        card.description.insert_char(ch);
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    assert!(
+        vm.autocomplete.menu_state().is_none(),
+        "typing '//' should produce no results"
+    );
+}
+
+#[tokio::test]
+async fn absolute_path_completion_excludes_hidden_until_dot_prefix() {
+    let mut vm = common::build_view_model();
+    let fixture = PathFixture::new();
+
+    // Without dot prefix: hidden file must not appear.
+    prepare_path_autocomplete(&mut vm, &fixture, fixture.typed_prefix("t").as_str()).await;
+    let state = vm.autocomplete.menu_state().expect("menu should be open");
+    assert!(
+        !state.results.iter().any(|r| r.item.replacement.ends_with("/.hidden-file")),
+        "hidden entries must be excluded unless the current segment starts with '.'"
+    );
+
+    // With dot prefix: hidden file can appear.
+    prepare_path_autocomplete(&mut vm, &fixture, fixture.typed_prefix(".h").as_str()).await;
+    let state = vm.autocomplete.menu_state().expect("menu should be open");
+    assert!(
+        state.results.iter().any(|r| r.item.replacement.ends_with("/.hidden-file")),
+        "hidden entry should be included when completing a dot-prefixed segment"
+    );
+}
+
+#[tokio::test]
+async fn absolute_path_completion_directory_accept_appends_slash_and_keeps_menu_open() {
+    let mut vm = common::build_view_model();
+    let fixture = PathFixture::new();
+
+    // Open suggestions for children under the fixture root.
+    prepare_path_autocomplete(&mut vm, &fixture, fixture.typed_prefix("t").as_str()).await;
+    assert!(vm.autocomplete.is_open(), "menu should be open");
+
+    // Accept the top candidate ("test-dir/"), which should insert a trailing slash.
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+    assert!(vm.handle_key_event(tab), "Tab should accept selection");
+
+    let card = vm.draft_cards.first().expect("draft card should exist");
+    let text = card.description.lines().join("\n");
+    assert!(
+        text.ends_with("/test-dir/"),
+        "directory acceptance must append a trailing slash, got: {text}"
+    );
+
+    // Menu should remain open and refresh to show children of the selected directory.
+    assert!(vm.autocomplete.is_open(), "menu should remain open");
+    let state = vm.autocomplete.menu_state().expect("menu should still be open");
+    assert!(
+        state.results.iter().any(|r| r.item.replacement.ends_with("/child")),
+        "menu should refresh to show directory children"
+    );
+}
+
+#[tokio::test]
+async fn absolute_path_completion_file_accept_does_not_append_slash() {
+    let mut vm = common::build_view_model();
+    let fixture = PathFixture::new();
+
+    // Narrow to a file-only match.
+    prepare_path_autocomplete(&mut vm, &fixture, fixture.typed_prefix("test-f").as_str()).await;
+    assert!(vm.autocomplete.is_open(), "menu should be open");
+
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+    assert!(vm.handle_key_event(tab), "Tab should accept selection");
+
+    let card = vm.draft_cards.first().expect("draft card should exist");
+    let text = card.description.lines().join("\n");
+    assert!(
+        text.ends_with("/test-file"),
+        "file acceptance must not append a trailing slash, got: {text}"
     );
 }

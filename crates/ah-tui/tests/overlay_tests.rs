@@ -100,15 +100,6 @@ async fn dismiss_overlay_behaviour_follows_priority_and_exit_rules() {
     let card = vm.draft_cards.get_mut(0).expect("draft card");
     card.description = tui_textarea::TextArea::default();
 
-    // For testing, populate the cache synchronously
-    {
-        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
-        if cache_state.workflows.is_none() {
-            let workflows = vec!["test-workflow".to_string()];
-            cache_state.workflows = Some(workflows);
-        }
-    }
-
     // Input trigger character and some text
     let key_event = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::empty());
     vm.autocomplete.notify_text_input();
