@@ -8,7 +8,8 @@
       "webui/mock-server",
       "webui/e2e-tests",
       "apps/docs.agent-harbor.com",
-      "apps/agent-harbor.com"
+      "apps/agent-harbor.com",
+      "packages/loop-driver"
     ]
   },
   "scripts": {

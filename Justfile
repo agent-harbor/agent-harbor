@@ -1911,3 +1911,22 @@ start-rest-server-test:
 # See scripts/test-m12-basic-execution.sh for details
 test-m12-basic-execution:
     ./scripts/test-m12-basic-execution.sh
+
+# ============================================================================
+# TypeScript Loop Driver Targets (M13+)
+# ============================================================================
+
+# Build the TypeScript loop driver package
+# This is the M13 verification target - verifies the project compiles without errors
+build-loop-driver:
+    yarn workspace @agent-harbor/loop-driver run build
+
+# Run loop driver tests
+test-loop-driver:
+    yarn workspace @agent-harbor/loop-driver run test
+
+# Run loop driver CLI
+# Usage: just run-loop-driver --help
+#        just run-loop-driver parse specs/Public/Long-Horizon-Loop-Driver.status.org
+run-loop-driver *args:
+    cd packages/loop-driver && node dist/cli.js {{args}}

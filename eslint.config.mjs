@@ -52,6 +52,17 @@ export default defineConfig(
       },
     },
   },
+  {
+    files: ['packages/loop-driver/**/*.{ts,tsx}'],
+    languageOptions: {
+      parserOptions: {
+        projectService: {
+          noWarnOnMultipleProjects: true,
+          allowDefaultProject: ['packages/loop-driver/tests/*.ts', 'packages/loop-driver/*.ts'],
+        },
+      },
+    },
+  },
   js.configs.recommended,
   tseslint.configs.strict,
   importConfigs.recommended,
