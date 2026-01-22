@@ -22,10 +22,10 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { ApiClient, type CreateTaskRequest } from '@agent-harbor/rest-client';
+import { collectSessionEvents } from '@agent-harbor/sse-client';
 import type { LoopConfig, StartupDecision } from '../types.js';
 import { StartupDecisionSchema } from '../types.js';
-import { ApiClient, type CreateTaskRequest } from '../api/client.js';
-import { collectSessionEvents } from '../api/sse.js';
 import type { DumpRecorder } from '../dump/recorder.js';
 import {
   buildStartupPrompt,

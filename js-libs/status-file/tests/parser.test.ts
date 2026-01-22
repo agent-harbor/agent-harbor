@@ -13,7 +13,7 @@ import {
   areAllDeliverablesCompleted,
   areAllTestsPassing,
   isMilestoneReady,
-} from '../src/status-file/parser.js';
+} from '../src/parser.js';
 import type { StatusFile, Milestone } from '../src/types.js';
 
 describe('parseStatusFile', () => {

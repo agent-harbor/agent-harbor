@@ -29,6 +29,9 @@
   "author": "Schelling Point Labs Inc",
   "license": "AGPL-3.0-only",
   "dependencies": {
+    "@agent-harbor/rest-client": "workspace:*",
+    "@agent-harbor/sse-client": "workspace:*",
+    "@agent-harbor/status-file": "workspace:*",
     "commander": "^13.1.0",
     "eventsource": "^3.0.6",
     "zod": "^4.1.13"

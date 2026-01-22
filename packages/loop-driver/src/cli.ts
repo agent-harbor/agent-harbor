@@ -19,9 +19,9 @@
 import { Command } from 'commander';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
+import { parseStatusFileFromPath } from '@agent-harbor/status-file';
 import { createLoopDriver, LoopDriver, type LoopEventHandler } from './driver.js';
 import { generateSummary } from './dump/summary.js';
-import { parseStatusFileFromPath } from './status-file/parser.js';
 import { readTransitionLog, getPhaseDescription } from './state-machine.js';
 import type { LoopConfig, Strategy, LoopState } from './types.js';
 

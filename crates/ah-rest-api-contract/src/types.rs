@@ -1066,9 +1066,10 @@ pub struct LogQuery {
 pub struct IdempotencyKey(pub String);
 
 // =============================================================================
-// Loop Task API Types (M10: Task REST API Endpoints)
+// Task API Types (Long-Horizon Task Execution)
 // =============================================================================
 // These types support the long-horizon loop driver's Task management endpoints.
+// A Task is a user request that may involve multiple sessions.
 // See: specs/Public/Long-Horizon-Loop-Driver.status.org M10
 
 /// Loop execution type that determines the execution strategy.
@@ -1111,13 +1112,13 @@ impl std::fmt::Display for LoopType {
     }
 }
 
-/// Status of a loop task in its lifecycle.
+/// Status of a task in its lifecycle.
 ///
 /// Tracks the overall state of a long-horizon task execution.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
-pub enum LoopTaskStatus {
+pub enum TaskStatus {
     /// Task has been created but not started
     #[default]
     Pending,
@@ -1133,25 +1134,31 @@ pub enum LoopTaskStatus {
     Cancelled,
 }
 
-impl std::fmt::Display for LoopTaskStatus {
+impl std::fmt::Display for TaskStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LoopTaskStatus::Pending => write!(f, "pending"),
-            LoopTaskStatus::Running => write!(f, "running"),
-            LoopTaskStatus::Paused => write!(f, "paused"),
-            LoopTaskStatus::Completed => write!(f, "completed"),
-            LoopTaskStatus::Failed => write!(f, "failed"),
-            LoopTaskStatus::Cancelled => write!(f, "cancelled"),
+            TaskStatus::Pending => write!(f, "pending"),
+            TaskStatus::Running => write!(f, "running"),
+            TaskStatus::Paused => write!(f, "paused"),
+            TaskStatus::Completed => write!(f, "completed"),
+            TaskStatus::Failed => write!(f, "failed"),
+            TaskStatus::Cancelled => write!(f, "cancelled"),
         }
     }
 }
 
-/// Request body for creating a new loop task.
+// Type alias for backwards compatibility
+pub type LoopTaskStatus = TaskStatus;
+
+/// Request body for creating a new long-horizon task.
 ///
-/// POST /api/v1/loop-tasks
+/// POST /api/v1/tasks (with loop_type field)
+///
+/// This extends the basic task creation with loop-specific fields for
+/// multi-session task execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct CreateLoopTaskRequest {
+pub struct CreateLongHorizonTaskRequest {
     /// User's task prompt/description - the main instruction for the agent
     #[validate(length(min = 1, message = "Prompt cannot be empty"))]
     pub prompt: String,
@@ -1182,24 +1189,30 @@ pub struct CreateLoopTaskRequest {
     pub labels: HashMap<String, String>,
 }
 
-/// Response body for loop task creation.
+// Type alias for backwards compatibility
+pub type CreateLoopTaskRequest = CreateLongHorizonTaskRequest;
+
+/// Response body for long-horizon task creation.
 ///
-/// POST /api/v1/loop-tasks response
+/// POST /api/v1/tasks response (when creating a long-horizon task)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct CreateLoopTaskResponse {
+pub struct CreateLongHorizonTaskResponse {
     /// Unique identifier for the created task
     pub id: String,
     /// Current status of the task (initially "pending")
-    pub status: LoopTaskStatus,
+    pub status: TaskStatus,
     /// Links to related resources
-    pub links: LoopTaskLinks,
+    pub links: TaskResourceLinks,
 }
 
-/// Links for loop task resources
+// Type alias for backwards compatibility
+pub type CreateLoopTaskResponse = CreateLongHorizonTaskResponse;
+
+/// Links for task resources
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct LoopTaskLinks {
+pub struct TaskResourceLinks {
     /// Link to this task resource
     #[serde(rename = "self")]
     pub self_link: String,
@@ -1209,13 +1222,16 @@ pub struct LoopTaskLinks {
     pub events: String,
 }
 
-/// Loop task details response.
+// Type alias for backwards compatibility
+pub type LoopTaskLinks = TaskResourceLinks;
+
+/// Long-horizon task details response.
 ///
-/// GET /api/v1/loop-tasks/{id} response
+/// GET /api/v1/tasks/{id} response (for long-horizon tasks)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct LoopTaskResponse {
-    /// Unique identifier for this loop task
+pub struct LongHorizonTaskResponse {
+    /// Unique identifier for this task
     pub id: String,
     /// User's original task prompt/description
     pub prompt: String,
@@ -1227,8 +1243,8 @@ pub struct LoopTaskResponse {
     pub loop_state: serde_json::Value,
     /// Current iteration of the main loop (0-indexed)
     pub iteration: i32,
-    /// Current status of this loop task
-    pub status: LoopTaskStatus,
+    /// Current status of this task
+    pub status: TaskStatus,
     /// Path to the workspace directory for this task
     #[serde(rename = "workspace_path", skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
@@ -1242,17 +1258,20 @@ pub struct LoopTaskResponse {
     #[serde(rename = "updated_at")]
     pub updated_at: String,
     /// Links to related resources
-    pub links: LoopTaskLinks,
+    pub links: TaskResourceLinks,
 }
 
-/// Response body for listing loop tasks.
+// Type alias for backwards compatibility
+pub type LoopTaskResponse = LongHorizonTaskResponse;
+
+/// Response body for listing long-horizon tasks.
 ///
-/// GET /api/v1/loop-tasks response
+/// GET /api/v1/tasks response (with loop task filtering)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct LoopTaskListResponse {
-    /// List of loop tasks matching the query
-    pub tasks: Vec<LoopTaskResponse>,
+pub struct LongHorizonTaskListResponse {
+    /// List of tasks matching the query
+    pub tasks: Vec<LongHorizonTaskResponse>,
     /// Total number of tasks matching the filter (before pagination)
     pub total: i64,
     /// Link to the next page of results, if available
@@ -1260,12 +1279,15 @@ pub struct LoopTaskListResponse {
     pub next_page: Option<String>,
 }
 
-/// Query parameters for filtering loop tasks.
+// Type alias for backwards compatibility
+pub type LoopTaskListResponse = LongHorizonTaskListResponse;
+
+/// Query parameters for filtering tasks.
 ///
-/// GET /api/v1/loop-tasks query parameters
+/// GET /api/v1/tasks query parameters
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct LoopTaskFilterQuery {
+pub struct TaskFilterQuery {
     /// Filter by task status
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
@@ -1287,27 +1309,33 @@ pub struct LoopTaskFilterQuery {
     pub offset: Option<i64>,
 }
 
-/// Response for listing sessions belonging to a loop task.
+// Type alias for backwards compatibility
+pub type LoopTaskFilterQuery = TaskFilterQuery;
+
+/// Response for listing sessions belonging to a task.
 ///
-/// GET /api/v1/loop-tasks/{id}/sessions response
+/// GET /api/v1/tasks/{id}/sessions response
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct LoopTaskSessionsResponse {
+pub struct TaskSessionsResponse {
     /// Task ID that owns these sessions
     #[serde(rename = "task_id")]
     pub task_id: String,
     /// List of sessions for this task
-    pub sessions: Vec<LoopTaskSessionInfo>,
+    pub sessions: Vec<TaskSessionInfo>,
     /// Total number of sessions
     pub total: i64,
 }
 
-/// Session information within a loop task context.
+// Type alias for backwards compatibility
+pub type LoopTaskSessionsResponse = TaskSessionsResponse;
+
+/// Session information within a task context.
 ///
 /// Includes role and iteration information specific to loop task execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct LoopTaskSessionInfo {
+pub struct TaskSessionInfo {
     /// Session ID
     pub id: String,
     /// Role of this session in the loop (startup, implementation, coordinator, reviewer, supervisor)
@@ -1326,45 +1354,121 @@ pub struct LoopTaskSessionInfo {
     pub ended_at: Option<String>,
 }
 
-/// Request body for pausing a loop task.
+// Type alias for backwards compatibility
+pub type LoopTaskSessionInfo = TaskSessionInfo;
+
+/// Request body for pausing a task.
 ///
-/// POST /api/v1/loop-tasks/{id}/pause
+/// POST /api/v1/tasks/{id}/pause
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct PauseLoopTaskRequest {
+pub struct PauseTaskRequest {
     /// Optional reason for pausing
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
-/// Request body for resuming a loop task.
+// Type alias for backwards compatibility
+pub type PauseLoopTaskRequest = PauseTaskRequest;
+
+/// Request body for resuming a task.
 ///
-/// POST /api/v1/loop-tasks/{id}/resume
+/// POST /api/v1/tasks/{id}/resume
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct ResumeLoopTaskRequest {
+pub struct ResumeTaskRequest {
     /// Optional message to send to the agent when resuming
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
+// Type alias for backwards compatibility
+pub type ResumeLoopTaskRequest = ResumeTaskRequest;
+
 /// Response for pause/resume operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct LoopTaskControlResponse {
+pub struct TaskControlResponse {
     /// Task ID
     pub id: String,
     /// New status after the operation
-    pub status: LoopTaskStatus,
+    pub status: TaskStatus,
     /// Human-readable message about the operation result
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
+// Type alias for backwards compatibility
+pub type LoopTaskControlResponse = TaskControlResponse;
+
+// =============================================================================
+// Session Creation API Types
+// =============================================================================
+// These types support creating sessions within tasks.
+// A Session is a single agent execution within a task.
+
+/// Request body for creating a new session within a task.
+///
+/// POST /api/v1/sessions
+///
+/// This allows the loop driver to create sessions for each phase of the loop.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateSessionRequest {
+    /// Optional task ID that this session belongs to.
+    /// If not provided, creates a standalone session.
+    #[serde(rename = "task_id", skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+
+    /// The prompt/instruction for this session
+    #[validate(length(min = 1, message = "Prompt cannot be empty"))]
+    pub prompt: String,
+
+    /// Role of this session in the loop (implementation, coordinator, reviewer, supervisor).
+    /// Only meaningful when task_id is provided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+
+    /// Path to the workspace directory for this session.
+    /// Inherits from task if not specified and task_id is provided.
+    #[serde(rename = "workspace_path", skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+
+    /// Agent configuration for this session
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentChoice>,
+
+    /// Output configuration for the session execution
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<OutputConfig>,
+
+    /// Labels for session categorization and filtering
+    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    pub labels: HashMap<String, String>,
+}
+
+/// Response body for session creation.
+///
+/// POST /api/v1/sessions response
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateSessionResponse {
+    /// Unique identifier for the created session
+    #[serde(rename = "session_id")]
+    pub session_id: String,
+    /// Task ID that this session belongs to (if any)
+    #[serde(rename = "task_id", skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Current status of the session
+    pub status: SessionStatus,
+    /// Links to related resources
+    pub links: SessionLinks,
+}
+
 // =============================================================================
 // Feedback API Types (M11: Human Feedback Database & API)
 // =============================================================================
-// These types support asynchronous human feedback during loop execution.
+// These types support asynchronous human feedback during task execution.
 // Feedback uses HTML for rich content (images, videos, diagrams, live previews).
 // See: specs/Public/Long-Horizon-Loop-Driver.status.org M11
 
@@ -1427,7 +1531,7 @@ impl std::fmt::Display for FeedbackStatus {
 
 /// Request body for creating a new feedback request.
 ///
-/// POST /api/v1/loop-tasks/{id}/feedback
+/// POST /api/v1/tasks/{id}/feedback
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateFeedbackRequest {
@@ -1471,7 +1575,7 @@ pub struct FeedbackOption {
 
 /// Response body for feedback request creation.
 ///
-/// POST /api/v1/loop-tasks/{id}/feedback response
+/// POST /api/v1/tasks/{id}/feedback response
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateFeedbackResponse {
@@ -1502,7 +1606,7 @@ pub struct FeedbackLinks {
 
 /// Feedback request details response.
 ///
-/// GET /api/v1/loop-tasks/{id}/feedback/{fid} response
+/// GET /api/v1/tasks/{id}/feedback/{fid} response
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct FeedbackResponse {
@@ -1545,7 +1649,7 @@ pub struct FeedbackResponse {
 
 /// Response body for listing feedback requests.
 ///
-/// GET /api/v1/loop-tasks/{id}/feedback response
+/// GET /api/v1/tasks/{id}/feedback response
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct FeedbackListResponse {
@@ -1560,7 +1664,7 @@ pub struct FeedbackListResponse {
 
 /// Request body for submitting a response to a feedback request.
 ///
-/// POST /api/v1/loop-tasks/{id}/feedback/{fid}/respond
+/// POST /api/v1/tasks/{id}/feedback/{fid}/respond
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RespondToFeedbackRequest {
@@ -1574,7 +1678,7 @@ pub struct RespondToFeedbackRequest {
 
 /// Response body for submitting a feedback response.
 ///
-/// POST /api/v1/loop-tasks/{id}/feedback/{fid}/respond response
+/// POST /api/v1/tasks/{id}/feedback/{fid}/respond response
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RespondToFeedbackResponse {
@@ -1592,7 +1696,7 @@ pub struct RespondToFeedbackResponse {
 
 /// Response body for withdrawing a feedback request.
 ///
-/// DELETE /api/v1/loop-tasks/{id}/feedback/{fid} response
+/// DELETE /api/v1/tasks/{id}/feedback/{fid} response
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct WithdrawFeedbackResponse {
@@ -1610,7 +1714,7 @@ pub struct WithdrawFeedbackResponse {
 
 /// Query parameters for filtering feedback requests.
 ///
-/// GET /api/v1/loop-tasks/{id}/feedback query parameters
+/// GET /api/v1/tasks/{id}/feedback query parameters
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct FeedbackFilterQuery {

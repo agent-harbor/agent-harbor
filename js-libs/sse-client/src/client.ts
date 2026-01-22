@@ -5,69 +5,20 @@
  * SSE (Server-Sent Events) client for real-time session event streaming.
  *
  * Provides an event emitter pattern for subscribing to session events
- * from the Agent Harbor REST API.
+ * from the Agent Harbor REST API. Supports automatic reconnection with
+ * exponential backoff.
  *
  * @see https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events
  */
 
 import { EventSource, type EventSourceInit } from 'eventsource';
-import type { SessionEvent } from './client.js';
-
-// =============================================================================
-// Types
-// =============================================================================
-
-/**
- * Event types that can be subscribed to.
- */
-export type SSEEventType =
-  | 'status'
-  | 'log'
-  | 'progress'
-  | 'thinking'
-  | 'tool_execution'
-  | 'file_edit'
-  | 'error'
-  | 'open'
-  | 'close';
-
-/**
- * Handler function for session events.
- */
-export type SessionEventHandler = (event: SessionEvent) => void;
-
-/**
- * Handler function for connection events.
- */
-export type ConnectionEventHandler = (event?: Error) => void;
-
-/**
- * Options for the SSE client.
- */
-export interface SSEClientOptions {
-  /**
-   * Headers to include in the SSE connection request.
-   */
-  headers?: Record<string, string>;
-
-  /**
-   * Whether to automatically reconnect on connection loss.
-   * @default true
-   */
-  autoReconnect?: boolean;
-
-  /**
-   * Delay in milliseconds before attempting to reconnect.
-   * @default 3000
-   */
-  reconnectDelayMs?: number;
-
-  /**
-   * Maximum number of reconnection attempts.
-   * @default 10
-   */
-  maxReconnectAttempts?: number;
-}
+import type {
+  ConnectionEventHandler,
+  SessionEvent,
+  SessionEventHandler,
+  SSEClientOptions,
+  SSEEventType,
+} from './types.js';
 
 // =============================================================================
 // SSE Client
@@ -79,8 +30,16 @@ export interface SSEClientOptions {
  * Uses the EventSource API to connect to the SSE endpoint and
  * provides an event emitter pattern for handling events.
  *
+ * Features:
+ * - Automatic reconnection with exponential backoff
+ * - Custom headers support for authentication
+ * - Event handler registration with unsubscribe functions
+ * - Connection state tracking
+ *
  * @example
  * ```typescript
+ * import { SSEClient } from '@agent-harbor/sse-client';
+ *
  * const client = new SSEClient('http://localhost:8080/api/v1/sessions/abc123/events');
  *
  * client.onEvent((event) => {
@@ -118,7 +77,7 @@ export class SSEClient {
   /**
    * Creates a new SSE client.
    *
-   * @param url - SSE endpoint URL
+   * @param url - SSE endpoint URL (e.g., 'http://localhost:8080/api/v1/sessions/abc/events')
    * @param options - Client options
    */
   constructor(url: string, options: SSEClientOptions = {}) {
@@ -129,6 +88,13 @@ export class SSEClient {
       reconnectDelayMs: options.reconnectDelayMs ?? 3000,
       maxReconnectAttempts: options.maxReconnectAttempts ?? 10,
     };
+  }
+
+  /**
+   * Gets the URL this client connects to.
+   */
+  getUrl(): string {
+    return this.url;
   }
 
   /**
@@ -148,7 +114,7 @@ export class SSEClient {
   /**
    * Closes the SSE connection.
    *
-   * Cancels any pending reconnection attempts.
+   * Cancels any pending reconnection attempts and notifies close handlers.
    */
   close(): void {
     this.isClosing = true;
@@ -174,6 +140,20 @@ export class SSEClient {
   }
 
   /**
+   * Returns whether the client is currently connecting.
+   */
+  get isConnecting(): boolean {
+    return this.eventSource?.readyState === EventSource.CONNECTING;
+  }
+
+  /**
+   * Returns whether the client is closed.
+   */
+  get isClosed(): boolean {
+    return this.eventSource === null || this.eventSource.readyState === EventSource.CLOSED;
+  }
+
+  /**
    * Registers a handler for session events.
    *
    * @param handler - Event handler function
@@ -192,6 +172,8 @@ export class SSEClient {
   /**
    * Registers a handler for connection open events.
    *
+   * Called when the SSE connection is established.
+   *
    * @param handler - Connection handler function
    * @returns Function to unregister the handler
    */
@@ -207,6 +189,8 @@ export class SSEClient {
 
   /**
    * Registers a handler for connection close events.
+   *
+   * Called when the SSE connection is closed (either intentionally or due to error).
    *
    * @param handler - Connection handler function
    * @returns Function to unregister the handler
@@ -224,6 +208,9 @@ export class SSEClient {
   /**
    * Registers a handler for connection error events.
    *
+   * Called when an SSE connection error occurs. Note that transient errors
+   * may not close the connection if auto-reconnect is enabled.
+   *
    * @param handler - Error handler function
    * @returns Function to unregister the handler
    */
@@ -238,10 +225,27 @@ export class SSEClient {
   }
 
   /**
+   * Removes all event handlers.
+   *
+   * Useful for cleanup when the client will be reused.
+   */
+  removeAllHandlers(): void {
+    this.eventHandlers = [];
+    this.openHandlers = [];
+    this.closeHandlers = [];
+    this.errorHandlers = [];
+  }
+
+  // ===========================================================================
+  // Private Methods
+  // ===========================================================================
+
+  /**
    * Creates and configures the EventSource connection.
    */
   private createEventSource(): void {
     // The eventsource package accepts options as second parameter
+    // Use custom fetch to inject headers
     const eventSourceInit: EventSourceInit = {
       fetch: (input, init) =>
         fetch(input, {
@@ -319,7 +323,7 @@ export class SSEClient {
   }
 
   /**
-   * Schedules a reconnection attempt.
+   * Schedules a reconnection attempt with exponential backoff.
    */
   private scheduleReconnect(): void {
     if (this.reconnectTimeout) {
@@ -406,16 +410,31 @@ export class SSEClient {
   }
 }
 
+// =============================================================================
+// Factory Functions
+// =============================================================================
+
 /**
- * Creates an SSE client for a session.
+ * Creates an SSE client for a session events URL.
  *
  * @param eventsUrl - SSE events endpoint URL
  * @param options - Client options
  * @returns Configured SSE client
+ *
+ * @example
+ * ```typescript
+ * const client = createSSEClient('http://localhost:8080/api/v1/sessions/abc/events');
+ * client.onEvent(event => console.log(event));
+ * client.connect();
+ * ```
  */
 export function createSSEClient(eventsUrl: string, options?: SSEClientOptions): SSEClient {
   return new SSEClient(eventsUrl, options);
 }
+
+// =============================================================================
+// Utility Functions
+// =============================================================================
 
 /**
  * Waits for a session to complete by monitoring SSE events.
@@ -425,6 +444,16 @@ export function createSSEClient(eventsUrl: string, options?: SSEClientOptions): 
  * @param eventsUrl - SSE events endpoint URL
  * @param timeoutMs - Optional timeout in milliseconds
  * @returns Promise that resolves with the final status
+ * @throws Error if timeout is exceeded
+ *
+ * @example
+ * ```typescript
+ * const finalStatus = await waitForSessionCompletion(
+ *   'http://localhost:8080/api/v1/sessions/abc/events',
+ *   300000 // 5 minute timeout
+ * );
+ * console.log('Session finished with status:', finalStatus);
+ * ```
  */
 export async function waitForSessionCompletion(
   eventsUrl: string,
@@ -474,11 +503,21 @@ export async function waitForSessionCompletion(
 /**
  * Collects all events from a session until it completes.
  *
- * Useful for recording session transcripts.
+ * Useful for recording session transcripts or debugging.
  *
  * @param eventsUrl - SSE events endpoint URL
  * @param timeoutMs - Optional timeout in milliseconds
  * @returns Promise that resolves with all collected events
+ * @throws Error if timeout is exceeded
+ *
+ * @example
+ * ```typescript
+ * const events = await collectSessionEvents(
+ *   'http://localhost:8080/api/v1/sessions/abc/events',
+ *   300000
+ * );
+ * console.log('Collected', events.length, 'events');
+ * ```
  */
 export async function collectSessionEvents(
   eventsUrl: string,

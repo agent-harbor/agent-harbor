@@ -34,6 +34,7 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import type { SessionEvent } from '@agent-harbor/rest-client';
 import type {
   LoopConfig,
   LoopState,
@@ -41,7 +42,6 @@ import type {
   SessionRole,
   StartupDecision,
 } from '../types.js';
-import type { SessionEvent } from '../api/client.js';
 
 // =============================================================================
 // Types

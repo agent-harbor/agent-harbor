@@ -1,0 +1,411 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * REST API client for Agent Harbor.
+ *
+ * Provides typed methods for interacting with the Agent Harbor REST API,
+ * including task creation, session management, and metadata operations.
+ *
+ * @example
+ * ```typescript
+ * import { ApiClient, createApiClient } from '@agent-harbor/rest-client';
+ *
+ * // Create a client
+ * const client = createApiClient('http://localhost:8080/api/v1');
+ *
+ * // Create a task
+ * const response = await client.createTask({
+ *   prompt: 'Fix the bug in main.ts',
+ *   repo: { mode: 'git', url: 'https://github.com/example/repo' },
+ *   runtime: { type: 'devcontainer' },
+ *   agent: { type: 'claude-code', version: 'latest' },
+ *   output: { format: 'stream-json', flavor: 'ah' },
+ * });
+ *
+ * // Monitor the session
+ * const session = await client.getSession(response.session_ids[0]);
+ * console.log(`Session status: ${session.status}`);
+ * ```
+ */
+import { ApiClientError } from './errors.js';
+// =============================================================================
+// API Client
+// =============================================================================
+/**
+ * REST API client for Agent Harbor.
+ *
+ * Provides typed methods for all Agent Harbor REST API operations.
+ * Thread-safe and supports multiple concurrent requests.
+ */
+export class ApiClient {
+    baseUrl;
+    headers;
+    fetchFn;
+    /**
+     * Creates a new API client instance.
+     *
+     * @param options - Client configuration options
+     */
+    constructor(options) {
+        if (typeof options === 'string') {
+            // Legacy constructor: just baseUrl
+            this.baseUrl = options.replace(/\/$/, '');
+            this.headers = {};
+            this.fetchFn = fetch;
+        }
+        else {
+            this.baseUrl = options.baseUrl.replace(/\/$/, '');
+            this.headers = options.headers ?? {};
+            this.fetchFn = options.fetch ?? fetch;
+        }
+    }
+    /**
+     * Gets the base URL for this client.
+     */
+    getBaseUrl() {
+        return this.baseUrl;
+    }
+    // ===========================================================================
+    // Private Helpers
+    // ===========================================================================
+    /**
+     * Makes an HTTP request to the API.
+     *
+     * @param endpoint - API endpoint (e.g., '/tasks')
+     * @param options - Fetch options
+     * @returns Parsed JSON response
+     * @throws ApiClientError if the request fails
+     */
+    async request(endpoint, options = {}) {
+        const url = `${this.baseUrl}${endpoint}`;
+        const response = await this.fetchFn(url, {
+            ...options,
+            headers: {
+                'Content-Type': 'application/json',
+                ...this.headers,
+                ...options.headers,
+            },
+        });
+        if (!response.ok) {
+            throw await ApiClientError.fromResponse(response);
+        }
+        // Handle 204 No Content responses
+        if (response.status === 204) {
+            return undefined;
+        }
+        return response.json();
+    }
+    // ===========================================================================
+    // Task Operations
+    // ===========================================================================
+    /**
+     * Creates a new task.
+     *
+     * A task represents a unit of work to be performed by an AI agent.
+     * Creating a task spawns one or more sessions.
+     *
+     * @param data - Task creation request data
+     * @returns Task creation response with session IDs
+     * @throws ApiClientError if the request fails
+     */
+    async createTask(data) {
+        return this.request('/tasks', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    // ===========================================================================
+    // Session Operations
+    // ===========================================================================
+    /**
+     * Lists sessions with optional filtering.
+     *
+     * @param params - Optional filter parameters
+     * @returns Paginated list of sessions
+     */
+    async listSessions(params) {
+        const searchParams = new URLSearchParams();
+        if (params?.status)
+            searchParams.set('status', params.status);
+        if (params?.projectId)
+            searchParams.set('projectId', params.projectId);
+        if (params?.page)
+            searchParams.set('page', params.page.toString());
+        if (params?.perPage)
+            searchParams.set('perPage', params.perPage.toString());
+        const query = searchParams.toString();
+        return this.request(`/sessions${query ? `?${query}` : ''}`);
+    }
+    /**
+     * Gets a specific session by ID.
+     *
+     * @param id - Session ID
+     * @returns Session details
+     * @throws ApiClientError if session not found or request fails
+     */
+    async getSession(id) {
+        return this.request(`/sessions/${id}`);
+    }
+    /**
+     * Stops a running session gracefully.
+     *
+     * Allows the agent to complete its current operation before stopping.
+     *
+     * @param id - Session ID
+     * @returns Status response
+     */
+    async stopSession(id) {
+        return this.request(`/sessions/${id}/stop`, {
+            method: 'POST',
+        });
+    }
+    /**
+     * Cancels a session immediately.
+     *
+     * Terminates the session without waiting for graceful shutdown.
+     *
+     * @param id - Session ID
+     */
+    async cancelSession(id) {
+        await this.request(`/sessions/${id}`, {
+            method: 'DELETE',
+        });
+    }
+    /**
+     * Pauses a running session.
+     *
+     * The session can be resumed later with resumeSession().
+     *
+     * @param id - Session ID
+     * @returns Status response
+     */
+    async pauseSession(id) {
+        return this.request(`/sessions/${id}/pause`, {
+            method: 'POST',
+        });
+    }
+    /**
+     * Resumes a paused session.
+     *
+     * @param id - Session ID
+     * @returns Status response
+     */
+    async resumeSession(id) {
+        return this.request(`/sessions/${id}/resume`, {
+            method: 'POST',
+        });
+    }
+    /**
+     * Gets session logs.
+     *
+     * @param id - Session ID
+     * @param tail - Optional number of lines to return from the end
+     * @returns Log entries
+     */
+    async getSessionLogs(id, tail) {
+        const params = tail ? `?tail=${tail}` : '';
+        return this.request(`/sessions/${id}/logs${params}`);
+    }
+    /**
+     * Sends a follow-up message to a session.
+     *
+     * This is used to send additional context or instructions to an active session,
+     * such as feedback responses or verification results.
+     *
+     * @param id - Session ID
+     * @param message - Message content
+     * @returns Status response
+     */
+    async sendMessage(id, message) {
+        return this.request(`/sessions/${id}/messages`, {
+            method: 'POST',
+            body: JSON.stringify({ message }),
+        });
+    }
+    // ===========================================================================
+    // SSE Event Streaming
+    // ===========================================================================
+    /**
+     * Gets the SSE events URL for a session.
+     *
+     * Use this URL with an SSE client to subscribe to real-time events.
+     *
+     * @param id - Session ID
+     * @returns SSE events endpoint URL
+     *
+     * @example
+     * ```typescript
+     * const url = client.getSessionEventsUrl(sessionId);
+     * const sseClient = new SSEClient(url);
+     * sseClient.onEvent(event => console.log(event));
+     * sseClient.connect();
+     * ```
+     */
+    getSessionEventsUrl(id) {
+        return `${this.baseUrl}/sessions/${id}/events`;
+    }
+    /**
+     * Subscribes to session events using browser EventSource.
+     *
+     * This method is only available in browser environments. For Node.js,
+     * use the @agent-harbor/sse-client package.
+     *
+     * @param id - Session ID
+     * @param onEvent - Handler function called for each event
+     * @returns EventSource instance (call .close() to unsubscribe)
+     */
+    subscribeToSessionEvents(id, onEvent) {
+        // Check if EventSource is available (browser environment)
+        if (typeof EventSource === 'undefined') {
+            throw new Error('EventSource is not available. Use @agent-harbor/sse-client for Node.js environments.');
+        }
+        const eventSource = new EventSource(`${this.baseUrl}/sessions/${id}/events`);
+        // Handle all event types sent by the server
+        const handleEvent = (event) => {
+            try {
+                const parsedData = JSON.parse(event.data);
+                // Add type field based on SSE event type for discriminated union
+                const data = {
+                    ...parsedData,
+                    type: event.type,
+                };
+                onEvent(data);
+            }
+            catch (error) {
+                console.error('Failed to parse SSE event:', error);
+            }
+        };
+        // Listen for specific event types
+        eventSource.addEventListener('status', handleEvent);
+        eventSource.addEventListener('thinking', handleEvent);
+        eventSource.addEventListener('tool_execution', handleEvent);
+        eventSource.addEventListener('file_edit', handleEvent);
+        eventSource.addEventListener('progress', handleEvent);
+        eventSource.addEventListener('log', handleEvent);
+        // Fallback for generic messages
+        eventSource.onmessage = handleEvent;
+        eventSource.onerror = error => {
+            console.error('SSE connection error:', error);
+        };
+        return eventSource;
+    }
+    // ===========================================================================
+    // Metadata Operations
+    // ===========================================================================
+    /**
+     * Lists available agent types.
+     *
+     * @returns List of agent types with their versions
+     */
+    async listAgents() {
+        return this.request('/agents');
+    }
+    /**
+     * Lists available runtime types.
+     *
+     * @returns List of runtime types
+     */
+    async listRuntimes() {
+        return this.request('/runtimes');
+    }
+    /**
+     * Lists repositories with optional pagination.
+     *
+     * @param params - Optional pagination parameters
+     * @returns Paginated list of repositories
+     */
+    async listRepositories(params) {
+        const searchParams = new URLSearchParams();
+        if (params?.page)
+            searchParams.set('page', params.page.toString());
+        if (params?.perPage)
+            searchParams.set('perPage', params.perPage.toString());
+        const query = searchParams.toString();
+        return this.request(`/repositories${query ? `?${query}` : ''}`);
+    }
+    /**
+     * Gets a specific repository by ID.
+     *
+     * @param id - Repository ID
+     * @returns Repository details
+     */
+    async getRepository(id) {
+        return this.request(`/repositories/${id}`);
+    }
+    // ===========================================================================
+    // Draft Operations
+    // ===========================================================================
+    /**
+     * Lists all draft tasks.
+     *
+     * @returns List of draft tasks
+     */
+    async listDrafts() {
+        return this.request('/drafts');
+    }
+    /**
+     * Creates a new draft task.
+     *
+     * Drafts allow users to save task configurations before execution.
+     *
+     * @param draft - Draft creation data
+     * @returns Created draft task
+     */
+    async createDraft(draft) {
+        return this.request('/drafts', {
+            method: 'POST',
+            body: JSON.stringify(draft),
+        });
+    }
+    /**
+     * Updates an existing draft task.
+     *
+     * @param id - Draft ID
+     * @param updates - Properties to update
+     * @returns Updated draft task
+     */
+    async updateDraft(id, updates) {
+        return this.request(`/drafts/${id}`, {
+            method: 'PUT',
+            body: JSON.stringify(updates),
+        });
+    }
+    /**
+     * Deletes a draft task.
+     *
+     * @param id - Draft ID
+     */
+    async deleteDraft(id) {
+        await this.request(`/drafts/${id}`, {
+            method: 'DELETE',
+        });
+    }
+}
+// =============================================================================
+// Factory Functions
+// =============================================================================
+/**
+ * Creates a new API client.
+ *
+ * Can be called with either a base URL string or a full options object.
+ *
+ * @param optionsOrUrl - Base URL string or client configuration options
+ * @returns Configured API client instance
+ *
+ * @example
+ * ```typescript
+ * // With base URL
+ * const client = createApiClient('http://localhost:8080/api/v1');
+ *
+ * // With options
+ * const client = createApiClient({
+ *   baseUrl: 'http://localhost:8080/api/v1',
+ *   headers: { 'Authorization': 'Bearer token' },
+ * });
+ * ```
+ */
+export function createApiClient(optionsOrUrl) {
+    return new ApiClient(optionsOrUrl);
+}
+//# sourceMappingURL=client.js.map

@@ -1,0 +1,42 @@
+{
+  "name": "@agent-harbor/status-file",
+  "version": "0.1.0",
+  "description": "Org-mode status file parser and writer for Agent Harbor",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc --watch",
+    "test": "vitest",
+    "test:run": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "keywords": [
+    "agent-harbor",
+    "status-file",
+    "org-mode",
+    "parser"
+  ],
+  "author": "Schelling Point Labs Inc",
+  "license": "AGPL-3.0-only",
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "5.9.3",
+    "vitest": "^3.1.4"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

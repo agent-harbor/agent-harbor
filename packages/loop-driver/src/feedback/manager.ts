@@ -23,7 +23,7 @@
  */
 
 import * as crypto from 'node:crypto';
-import type { ApiClient } from '../api/client.js';
+import type { ApiClient } from '@agent-harbor/rest-client';
 import type {
   FeedbackRequest,
   FeedbackResponse,

@@ -16,8 +16,8 @@ import {
   advanceToNextMilestone,
   addOutstandingTask,
   removeOutstandingTask,
-} from '../src/status-file/writer.js';
-import { parseStatusFile } from '../src/status-file/parser.js';
+} from '../src/writer.js';
+import { parseStatusFile } from '../src/parser.js';
 import type { StatusFile } from '../src/types.js';
 
 describe('writeStatusFile', () => {

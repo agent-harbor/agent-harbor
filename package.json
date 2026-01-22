@@ -9,7 +9,10 @@
       "webui/e2e-tests",
       "apps/docs.agent-harbor.com",
       "apps/agent-harbor.com",
-      "packages/loop-driver"
+      "packages/loop-driver",
+      "js-libs/rest-client",
+      "js-libs/sse-client",
+      "js-libs/status-file"
     ]
   },
   "scripts": {

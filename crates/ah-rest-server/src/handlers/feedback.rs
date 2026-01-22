@@ -3,17 +3,17 @@
 
 //! Human Feedback REST API endpoints (M11)
 //!
-//! These endpoints provide asynchronous human feedback during loop execution.
+//! These endpoints provide asynchronous human feedback during task execution.
 //! Feedback uses HTML for rich content (images, videos, diagrams, live previews)
 //! to help users make informed decisions.
 //!
 //! Endpoints:
-//! - POST /api/v1/loop-tasks/{id}/feedback - Create feedback request
-//! - GET /api/v1/loop-tasks/{id}/feedback - List feedback requests
-//! - GET /api/v1/loop-tasks/{id}/feedback/{fid} - Get feedback request details
-//! - POST /api/v1/loop-tasks/{id}/feedback/{fid}/respond - Submit response
-//! - DELETE /api/v1/loop-tasks/{id}/feedback/{fid} - Withdraw request
-//! - GET /api/v1/loop-tasks/{id}/feedback/{fid}/content/* - Serve feedback HTML content
+//! - POST /api/v1/tasks/{id}/feedback - Create feedback request
+//! - GET /api/v1/tasks/{id}/feedback - List feedback requests
+//! - GET /api/v1/tasks/{id}/feedback/{fid} - Get feedback request details
+//! - POST /api/v1/tasks/{id}/feedback/{fid}/respond - Submit response
+//! - DELETE /api/v1/tasks/{id}/feedback/{fid} - Withdraw request
+//! - GET /api/v1/tasks/{id}/feedback/{fid}/content/* - Serve feedback HTML content
 //!
 //! See: specs/Public/Long-Horizon-Loop-Driver.status.org M11
 
@@ -98,14 +98,11 @@ fn parse_feedback_type_filter(s: &str) -> Option<DbFeedbackType> {
 /// Create links for a feedback request
 fn create_feedback_links(task_id: &str, feedback_id: &str, has_content: bool) -> FeedbackLinks {
     FeedbackLinks {
-        self_link: format!("/api/v1/loop-tasks/{}/feedback/{}", task_id, feedback_id),
-        respond: format!(
-            "/api/v1/loop-tasks/{}/feedback/{}/respond",
-            task_id, feedback_id
-        ),
+        self_link: format!("/api/v1/tasks/{}/feedback/{}", task_id, feedback_id),
+        respond: format!("/api/v1/tasks/{}/feedback/{}/respond", task_id, feedback_id),
         content: if has_content {
             Some(format!(
-                "/api/v1/loop-tasks/{}/feedback/{}/content/",
+                "/api/v1/tasks/{}/feedback/{}/content/",
                 task_id, feedback_id
             ))
         } else {
@@ -205,10 +202,10 @@ fn record_to_response(
 
 /// Create a new feedback request
 ///
-/// POST /api/v1/loop-tasks/{id}/feedback
+/// POST /api/v1/tasks/{id}/feedback
 #[utoipa::path(
     post,
-    path = "/api/v1/loop-tasks/{id}/feedback",
+    path = "/api/v1/tasks/{id}/feedback",
     request_body = CreateFeedbackRequest,
     params(
         ("id" = i64, Path, description = "Loop task ID")
@@ -305,10 +302,10 @@ pub async fn create_feedback(
 
 /// List feedback requests for a loop task
 ///
-/// GET /api/v1/loop-tasks/{id}/feedback
+/// GET /api/v1/tasks/{id}/feedback
 #[utoipa::path(
     get,
-    path = "/api/v1/loop-tasks/{id}/feedback",
+    path = "/api/v1/tasks/{id}/feedback",
     params(
         ("id" = i64, Path, description = "Loop task ID")
     ),
@@ -372,10 +369,10 @@ pub async fn list_feedback(
 
 /// Get a specific feedback request
 ///
-/// GET /api/v1/loop-tasks/{id}/feedback/{fid}
+/// GET /api/v1/tasks/{id}/feedback/{fid}
 #[utoipa::path(
     get,
-    path = "/api/v1/loop-tasks/{id}/feedback/{fid}",
+    path = "/api/v1/tasks/{id}/feedback/{fid}",
     params(
         ("id" = i64, Path, description = "Loop task ID"),
         ("fid" = i64, Path, description = "Feedback request ID")
@@ -433,10 +430,10 @@ pub async fn get_feedback(
 
 /// Submit a response to a feedback request
 ///
-/// POST /api/v1/loop-tasks/{id}/feedback/{fid}/respond
+/// POST /api/v1/tasks/{id}/feedback/{fid}/respond
 #[utoipa::path(
     post,
-    path = "/api/v1/loop-tasks/{id}/feedback/{fid}/respond",
+    path = "/api/v1/tasks/{id}/feedback/{fid}/respond",
     request_body = RespondToFeedbackRequest,
     params(
         ("id" = i64, Path, description = "Loop task ID"),
@@ -520,10 +517,10 @@ pub async fn respond_to_feedback(
 
 /// Withdraw a feedback request
 ///
-/// DELETE /api/v1/loop-tasks/{id}/feedback/{fid}
+/// DELETE /api/v1/tasks/{id}/feedback/{fid}
 #[utoipa::path(
     delete,
-    path = "/api/v1/loop-tasks/{id}/feedback/{fid}",
+    path = "/api/v1/tasks/{id}/feedback/{fid}",
     params(
         ("id" = i64, Path, description = "Loop task ID"),
         ("fid" = i64, Path, description = "Feedback request ID")
@@ -606,7 +603,7 @@ pub async fn withdraw_feedback(
 
 /// Serve feedback HTML content
 ///
-/// GET /api/v1/loop-tasks/{id}/feedback/{fid}/content/*path
+/// GET /api/v1/tasks/{id}/feedback/{fid}/content/*path
 ///
 /// Serves static files from the feedback content directory. The content directory
 /// is typically at `.ah/feedback/{task_id}/{feedback_id}/`.
@@ -843,11 +840,11 @@ mod tests {
     #[test]
     fn test_create_feedback_links() {
         let links = create_feedback_links("123", "456", true);
-        assert_eq!(links.self_link, "/api/v1/loop-tasks/123/feedback/456");
-        assert_eq!(links.respond, "/api/v1/loop-tasks/123/feedback/456/respond");
+        assert_eq!(links.self_link, "/api/v1/tasks/123/feedback/456");
+        assert_eq!(links.respond, "/api/v1/tasks/123/feedback/456/respond");
         assert_eq!(
             links.content,
-            Some("/api/v1/loop-tasks/123/feedback/456/content/".to_string())
+            Some("/api/v1/tasks/123/feedback/456/content/".to_string())
         );
 
         let links_no_content = create_feedback_links("123", "456", false);

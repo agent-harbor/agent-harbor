@@ -63,13 +63,6 @@ export {
   type SpecWritingConfig,
   StartupDecisionSchema,
 
-  // Status file types
-  type StatusFile,
-  type Milestone,
-  type Deliverable,
-  type VerificationEntry,
-  type SourceFileEntry,
-
   // Event types
   type LoopEvent,
   type PhaseChangeEvent,
@@ -79,14 +72,6 @@ export {
   type DecisionEvent,
   type ErrorEvent,
   type ProgressEvent,
-
-  // API types
-  type Repository,
-  type Runtime,
-  type AgentConfig,
-  type Delivery,
-  type OutputConfig,
-  type ApiError,
 
   // Strategy types (re-exported from types.ts for convenience)
   type StrategyApiClient,
@@ -109,7 +94,7 @@ export {
 } from './driver.js';
 
 // =============================================================================
-// REST API Client
+// REST API Client (re-exported from @agent-harbor/rest-client)
 // =============================================================================
 
 export {
@@ -131,10 +116,16 @@ export {
   type LogsResponse,
   type AgentType,
   type RuntimeType,
-} from './api/client.js';
+  type Repository,
+  type Runtime,
+  type Agent as AgentConfig,
+  type Delivery,
+  type OutputConfig,
+  type ApiError,
+} from '@agent-harbor/rest-client';
 
 // =============================================================================
-// SSE Client
+// SSE Client (re-exported from @agent-harbor/sse-client)
 // =============================================================================
 
 export {
@@ -146,13 +137,20 @@ export {
   type SessionEventHandler,
   type ConnectionEventHandler,
   type SSEClientOptions,
-} from './api/sse.js';
+} from '@agent-harbor/sse-client';
 
 // =============================================================================
-// Status File Parser/Writer
+// Status File Parser/Writer (re-exported from @agent-harbor/status-file)
 // =============================================================================
 
 export {
+  // Types
+  type StatusFile,
+  type Milestone,
+  type Deliverable,
+  type VerificationEntry,
+  type SourceFileEntry,
+
   // Parser
   parseStatusFile,
   parseStatusFileFromPath,
@@ -164,9 +162,7 @@ export {
   areAllDeliverablesCompleted,
   areAllTestsPassing,
   isMilestoneReady,
-} from './status-file/parser.js';
 
-export {
   // Writer
   writeStatusFile,
   writeStatusFileToPath,
@@ -183,7 +179,7 @@ export {
   addKeySourceFile,
   updateImplementationDetails,
   appendImplementationDetails,
-} from './status-file/writer.js';
+} from '@agent-harbor/status-file';
 
 // =============================================================================
 // Dump Recording
