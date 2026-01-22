@@ -8,4 +8,5 @@
 //!
 //! See `specs/Public/Agent-Activity-TUI-Tests.status.org` for the full test plan.
 
+mod pipeline;
 mod theme;
