@@ -165,3 +165,19 @@ export {
   type GeminiResearchOptions,
   type GeminiService,
 } from './gemini/index.js';
+
+// Re-export Grok adapter and selectors
+export {
+  GrokAdapter,
+  grokSelectors,
+  grokAuthSelectors,
+  grokHistorySelectors,
+  grokModelSelectors,
+  grokThinkingSelectors,
+  grokDeepsearchSelectors,
+  grokImagineSelectors,
+  grokFeatureSelectors,
+  type GrokImageOptions,
+  type GeneratedImage,
+  type GrokService,
+} from './grok/index.js';
