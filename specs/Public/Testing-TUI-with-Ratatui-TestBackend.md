@@ -5,6 +5,7 @@ This guide covers testing terminal UI components that we control using Ratatui's
 ## When to Use This Approach
 
 Use Ratatui TestBackend when:
+
 - Testing ViewModel logic and state transitions
 - Verifying rendering output for components you own
 - Testing keyboard navigation and focus management
@@ -32,6 +33,7 @@ The MVVM architecture enables layered testing:
 ```
 
 Key files:
+
 - `crates/ah-tui/src/view_model/` - ViewModel implementations
 - `crates/ah-tui/tests/support/mod.rs` - Test helpers
 - `crates/ah-tui/tests/__goldens__/` - Golden snapshots
@@ -156,6 +158,7 @@ fn renders_basic_cards_snapshot() {
 ```
 
 Standard test dimensions (`crates/ah-tui/tests/support/mod.rs:341-349`):
+
 - Viewports: `(80, 24)`, `(100, 28)`, `(120, 32)`
 - Themes: `default`, `high_contrast`
 
@@ -255,16 +258,16 @@ See `crates/ah-tui/tests/agent_session_view_model.rs:559-596`.
 
 From `crates/ah-tui/tests/support/mod.rs`:
 
-| Helper | Purpose |
-|--------|---------|
-| `render_snapshot_with_theme()` | Render and get ASCII snapshot |
-| `render_buffer()` | Get raw Buffer for assertions |
-| `vm_with_events()` | Build ViewModel with injected events |
-| `render_hits()` | Render with hit zone tracking |
-| `find_text()` | Search text in buffer |
-| `style_at()` | Get cell style for color assertions |
-| `key()` / `key_with()` | Create KeyEvent objects |
-| `apply_keys()` | Apply key sequence to ViewModel |
+| Helper                         | Purpose                              |
+| ------------------------------ | ------------------------------------ |
+| `render_snapshot_with_theme()` | Render and get ASCII snapshot        |
+| `render_buffer()`              | Get raw Buffer for assertions        |
+| `vm_with_events()`             | Build ViewModel with injected events |
+| `render_hits()`                | Render with hit zone tracking        |
+| `find_text()`                  | Search text in buffer                |
+| `style_at()`                   | Get cell style for color assertions  |
+| `key()` / `key_with()`         | Create KeyEvent objects              |
+| `apply_keys()`                 | Apply key sequence to ViewModel      |
 
 ## Golden File Management
 
@@ -283,14 +286,14 @@ Golden files are stored in `crates/ah-tui/tests/__goldens__/`.
 
 ## Test Organization
 
-| File | Focus |
-|------|-------|
+| File                            | Focus                              |
+| ------------------------------- | ---------------------------------- |
 | `agent_session_event_driven.rs` | Event injection, state transitions |
-| `agent_session_view_model.rs` | Keyboard navigation, focus |
-| `agent_session_view_render.rs` | Multi-theme/viewport snapshots |
-| `agent_session_hit_tests.rs` | Mouse interaction zones |
-| `autocomplete_tests.rs` | Autocomplete menu behavior |
-| `activity_feed_sanitization.rs` | Text sanitization |
+| `agent_session_view_model.rs`   | Keyboard navigation, focus         |
+| `agent_session_view_render.rs`  | Multi-theme/viewport snapshots     |
+| `agent_session_hit_tests.rs`    | Mouse interaction zones            |
+| `autocomplete_tests.rs`         | Autocomplete menu behavior         |
+| `activity_feed_sanitization.rs` | Text sanitization                  |
 
 ## Best Practices
 

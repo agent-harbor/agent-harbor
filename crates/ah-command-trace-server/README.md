@@ -47,12 +47,12 @@ The server is designed to be embedded in higher-level components (such as `ah-re
 
 ### Related Crates
 
-| Crate | Description |
-|-------|-------------|
-| [`ah-command-trace-proto`](../ah-command-trace-proto) | SSZ protocol message types (`Request`, `Response`, `CommandStart`, `CommandChunk`, etc.) |
-| [`ah-command-trace-shim`](../ah-command-trace-shim) | The preloadable shim library injected into traced processes |
-| [`ah-command-trace-client`](../ah-command-trace-client) | Client library used by the shim to connect to the server |
-| [`ah-command-trace-e2e-tests`](../ah-command-trace-e2e-tests) | End-to-end integration tests for the tracing subsystem |
+| Crate                                                         | Description                                                                              |
+| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| [`ah-command-trace-proto`](../ah-command-trace-proto)         | SSZ protocol message types (`Request`, `Response`, `CommandStart`, `CommandChunk`, etc.) |
+| [`ah-command-trace-shim`](../ah-command-trace-shim)           | The preloadable shim library injected into traced processes                              |
+| [`ah-command-trace-client`](../ah-command-trace-client)       | Client library used by the shim to connect to the server                                 |
+| [`ah-command-trace-e2e-tests`](../ah-command-trace-e2e-tests) | End-to-end integration tests for the tracing subsystem                                   |
 
 ## Key Types
 
@@ -150,11 +150,11 @@ See [`ah-command-trace-proto`](../ah-command-trace-proto) for complete message d
 
 The server is configured primarily through the socket path provided at construction time. The shim connects using environment variables:
 
-| Environment Variable | Description |
-|---------------------|-------------|
-| `AH_CMDTRACE_SOCKET` | Path to the Unix domain socket |
+| Environment Variable   | Description                                    |
+| ---------------------- | ---------------------------------------------- |
+| `AH_CMDTRACE_SOCKET`   | Path to the Unix domain socket                 |
 | `AH_CMDTRACE_DISABLED` | Set to `1` to disable shim connection attempts |
-| `AH_CMDTRACE_LOG` | Enable shim-side logging for debugging |
+| `AH_CMDTRACE_LOG`      | Enable shim-side logging for debugging         |
 
 ## Usage in Tests
 
