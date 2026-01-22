@@ -397,6 +397,10 @@ impl DatabaseSessionStore {
             runtime_config: Some(
                 serde_json::to_string(&session.session.runtime).unwrap_or("{}".to_string()),
             ),
+            // Loop task fields (nullable for backwards compatibility)
+            loop_task_id: None,
+            session_role: None,
+            session_iteration: None,
         }
     }
 
@@ -550,6 +554,10 @@ impl SessionStore for DatabaseSessionStore {
                         runtime_config: Some(
                             serde_json::to_string(&request.runtime).unwrap_or("{}".to_string()),
                         ),
+                        // Loop task fields (nullable for backwards compatibility)
+                        loop_task_id: None,
+                        session_role: None,
+                        session_iteration: None,
                     };
                     session_store.insert(&session_record)?;
 
