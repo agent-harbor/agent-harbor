@@ -231,7 +231,10 @@ export class SelectorBuilder implements Selector {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
 
-    throw new ChatError('ElementNotFound', `Element not found: ${this.description || this.primary}`);
+    throw new ChatError(
+      'ElementNotFound',
+      `Element not found: ${this.description || this.primary}`,
+    );
   }
 }
 ```
@@ -943,7 +946,10 @@ export abstract class ChatServiceAdapter
   /**
    * Wait for streaming to complete.
    */
-  protected async waitForStreamingComplete(frame: Frame, timeoutMs: number = 120000): Promise<void> {
+  protected async waitForStreamingComplete(
+    frame: Frame,
+    timeoutMs: number = 120000,
+  ): Promise<void> {
     const startTime = Date.now();
     const indicator = this.streamingIndicatorSelector();
 
@@ -1140,7 +1146,11 @@ export interface GrokService extends ChatServiceAdapter {
   openImagine(frame: Frame): Promise<void>;
 
   /** Generate image with Grok Imagine */
-  generateImage(frame: Frame, prompt: string, options?: GrokImageOptions): Promise<GeneratedImage[]>;
+  generateImage(
+    frame: Frame,
+    prompt: string,
+    options?: GrokImageOptions,
+  ): Promise<GeneratedImage[]>;
 
   /** Access real-time X/Twitter data in response */
   setRealtimeData(frame: Frame, enabled: boolean): Promise<void>;
@@ -1168,10 +1178,7 @@ const adapters = {
   grok: GrokAdapter,
 };
 
-program
-  .name('chat-automation')
-  .description('Chat service automation CLI')
-  .version('1.0.0');
+program.name('chat-automation').description('Chat service automation CLI').version('1.0.0');
 
 program
   .command('verify-login')

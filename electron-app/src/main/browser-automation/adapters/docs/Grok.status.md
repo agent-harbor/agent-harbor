@@ -7,33 +7,33 @@ this design and complete all milestones with their associated automated tests.
 
 ## Service Overview
 
-| Property       | Value                   |
-| -------------- | ----------------------- |
-| Service ID     | `grok`                  |
-| Display Name   | Grok                    |
-| Primary URL    | `https://grok.com`      |
-| Authentication | X (Twitter) Account     |
-| Guest Access   | Limited                 |
+| Property       | Value               |
+| -------------- | ------------------- |
+| Service ID     | `grok`              |
+| Display Name   | Grok                |
+| Primary URL    | `https://grok.com`  |
+| Authentication | X (Twitter) Account |
+| Guest Access   | Limited             |
 
 ## Supported Features
 
-| Feature            | Supported | Tier Required | Notes                          |
-| ------------------ | --------- | ------------- | ------------------------------ |
-| `ExtendedThinking` | Yes       | Free          | Think Mode toggle              |
-| `DeepResearch`     | Yes       | Free          | DeepSearch feature             |
-| `AgentMode`        | No        | -             | Not a native feature           |
-| `WebSearch`        | Yes       | Free          | Integrated (real-time X data)  |
-| `CodeExecution`    | Yes       | Premium       | Grok Studio                    |
-| `ImageGeneration`  | Yes       | Premium       | Grok Imagine                   |
-| `VideoGeneration`  | Yes       | Premium       | Grok Imagine                   |
-| `FileUpload`       | Yes       | Free          | Images, documents              |
-| `VoiceInput`       | Yes       | Free          | Voice mode button              |
-| `Artifacts`        | No        | -             | Not supported                  |
-| `Canvas`           | No        | -             | Not supported                  |
-| `ModelSelection`   | Yes       | Free          | Auto, Grok 2/3/4               |
-| `ChatHistory`      | Yes       | Free          | Requires sign-in               |
-| `ChatExport`       | No        | -             | Not directly supported         |
-| `ChatSharing`      | No        | -             | Not directly supported         |
+| Feature            | Supported | Tier Required | Notes                         |
+| ------------------ | --------- | ------------- | ----------------------------- |
+| `ExtendedThinking` | Yes       | Free          | Think Mode toggle             |
+| `DeepResearch`     | Yes       | Free          | DeepSearch feature            |
+| `AgentMode`        | No        | -             | Not a native feature          |
+| `WebSearch`        | Yes       | Free          | Integrated (real-time X data) |
+| `CodeExecution`    | Yes       | Premium       | Grok Studio                   |
+| `ImageGeneration`  | Yes       | Premium       | Grok Imagine                  |
+| `VideoGeneration`  | Yes       | Premium       | Grok Imagine                  |
+| `FileUpload`       | Yes       | Free          | Images, documents             |
+| `VoiceInput`       | Yes       | Free          | Voice mode button             |
+| `Artifacts`        | No        | -             | Not supported                 |
+| `Canvas`           | No        | -             | Not supported                 |
+| `ModelSelection`   | Yes       | Free          | Auto, Grok 2/3/4              |
+| `ChatHistory`      | Yes       | Free          | Requires sign-in              |
+| `ChatExport`       | No        | -             | Not directly supported        |
+| `ChatSharing`      | No        | -             | Not directly supported        |
 
 ## Unique Features
 
@@ -92,7 +92,9 @@ export const grokSelectors = {
 
   userMessage: selector('[data-message-role="user"]').withDescription('User message'),
 
-  assistantMessage: selector('[data-message-role="assistant"]').withDescription('Assistant message'),
+  assistantMessage: selector('[data-message-role="assistant"]').withDescription(
+    'Assistant message',
+  ),
 };
 ```
 
@@ -142,14 +144,14 @@ export const grokFeatureSelectors = {
 
 ## URL Patterns
 
-| Pattern                      | Description              |
-| ---------------------------- | ------------------------ |
-| `https://grok.com/`          | Home / New chat          |
-| `https://grok.com/chat/{id}` | Existing conversation    |
-| `https://grok.com/sign-in`   | Sign in page             |
-| `https://grok.com/sign-up`   | Sign up page             |
-| `https://grok.com/imagine`   | Image/video generation   |
-| `https://grok.com/settings`  | Settings                 |
+| Pattern                      | Description            |
+| ---------------------------- | ---------------------- |
+| `https://grok.com/`          | Home / New chat        |
+| `https://grok.com/chat/{id}` | Existing conversation  |
+| `https://grok.com/sign-in`   | Sign in page           |
+| `https://grok.com/sign-up`   | Sign up page           |
+| `https://grok.com/imagine`   | Image/video generation |
+| `https://grok.com/settings`  | Settings               |
 
 ## Implementation
 
@@ -157,8 +159,20 @@ export const grokFeatureSelectors = {
 
 ```typescript
 import { Frame } from 'playwright';
-import { ChatServiceAdapter, LoginStatus, ChatFeature, ChatSession, MessageRole } from '../base-adapter';
-import { ChatStreamEvent, SubmitOptions, ChatResponse, ListChatsOptions, ChatSummary } from '../types';
+import {
+  ChatServiceAdapter,
+  LoginStatus,
+  ChatFeature,
+  ChatSession,
+  MessageRole,
+} from '../base-adapter';
+import {
+  ChatStreamEvent,
+  SubmitOptions,
+  ChatResponse,
+  ListChatsOptions,
+  ChatSummary,
+} from '../types';
 import { grokSelectors, grokAuthSelectors, grokFeatureSelectors } from './selectors';
 import { ChatError } from '../errors';
 
@@ -169,7 +183,7 @@ export class GrokAdapter extends ChatServiceAdapter {
 
   private static readonly SUPPORTED_FEATURES = new Set<ChatFeature>([
     ChatFeature.ExtendedThinking, // Think Mode - free
-    ChatFeature.DeepResearch,     // DeepSearch - free
+    ChatFeature.DeepResearch, // DeepSearch - free
     ChatFeature.WebSearch,
     ChatFeature.FileUpload,
     ChatFeature.VoiceInput,
@@ -191,29 +205,68 @@ export class GrokAdapter extends ChatServiceAdapter {
 
   availableModels() {
     return [
-      { id: 'auto', displayName: 'Auto', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
-      { id: 'grok-2', displayName: 'Grok 2', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
-      { id: 'grok-3', displayName: 'Grok 3', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
-      { id: 'grok-4', displayName: 'Grok 4', modelFeatures: new Set([ChatFeature.ExtendedThinking]), requiresPaid: true },
+      {
+        id: 'auto',
+        displayName: 'Auto',
+        modelFeatures: new Set<ChatFeature>(),
+        requiresPaid: false,
+      },
+      {
+        id: 'grok-2',
+        displayName: 'Grok 2',
+        modelFeatures: new Set<ChatFeature>(),
+        requiresPaid: false,
+      },
+      {
+        id: 'grok-3',
+        displayName: 'Grok 3',
+        modelFeatures: new Set<ChatFeature>(),
+        requiresPaid: false,
+      },
+      {
+        id: 'grok-4',
+        displayName: 'Grok 4',
+        modelFeatures: new Set([ChatFeature.ExtendedThinking]),
+        requiresPaid: true,
+      },
     ];
   }
 
   // === Selectors ===
-  inputSelector() { return grokSelectors.input; }
-  submitSelector() { return grokSelectors.submit; }
-  stopSelector() { return grokSelectors.stop; }
-  responseContainerSelector() { return grokSelectors.responseContainer; }
+  inputSelector() {
+    return grokSelectors.input;
+  }
+  submitSelector() {
+    return grokSelectors.submit;
+  }
+  stopSelector() {
+    return grokSelectors.stop;
+  }
+  responseContainerSelector() {
+    return grokSelectors.responseContainer;
+  }
   messageSelector(role: MessageRole) {
     switch (role) {
-      case MessageRole.User: return grokSelectors.userMessage;
-      case MessageRole.Assistant: return grokSelectors.assistantMessage;
-      case MessageRole.System: return selector('[data-message-role="system"]');
+      case MessageRole.User:
+        return grokSelectors.userMessage;
+      case MessageRole.Assistant:
+        return grokSelectors.assistantMessage;
+      case MessageRole.System:
+        return selector('[data-message-role="system"]');
     }
   }
-  streamingIndicatorSelector() { return grokSelectors.stop; }
-  sidebarSelector() { return selector('[data-testid="conversation-list"]'); }
-  chatItemSelector() { return selector('a[href^="/chat/"]'); }
-  newChatSelector() { return selector('[data-testid="new-chat-button"]'); }
+  streamingIndicatorSelector() {
+    return grokSelectors.stop;
+  }
+  sidebarSelector() {
+    return selector('[data-testid="conversation-list"]');
+  }
+  chatItemSelector() {
+    return selector('a[href^="/chat/"]');
+  }
+  newChatSelector() {
+    return selector('[data-testid="new-chat-button"]');
+  }
 
   // === Implementation - see milestones below ===
 }
@@ -582,11 +635,7 @@ test('Grok real-time X data', async () => {
   await grok.setRealtimeData(webview, true);
 
   await adapter.newChat(webview);
-  const response = await adapter.submitAndWait(
-    webview,
-    "What's trending on X right now?",
-    {},
-  );
+  const response = await adapter.submitAndWait(webview, "What's trending on X right now?", {});
 
   // Response should contain recent X/Twitter references
   expect(response.content).toBeTruthy();

@@ -7,33 +7,33 @@ this design and complete all milestones with their associated automated tests.
 
 ## Service Overview
 
-| Property       | Value                                       |
-| -------------- | ------------------------------------------- |
-| Service ID     | `gemini`                                    |
-| Display Name   | Google Gemini                               |
-| Primary URL    | `https://gemini.google.com`                 |
-| Authentication | Google Account                              |
-| Guest Access   | Limited (sign-in prompt in sidebar)         |
+| Property       | Value                               |
+| -------------- | ----------------------------------- |
+| Service ID     | `gemini`                            |
+| Display Name   | Google Gemini                       |
+| Primary URL    | `https://gemini.google.com`         |
+| Authentication | Google Account                      |
+| Guest Access   | Limited (sign-in prompt in sidebar) |
 
 ## Supported Features
 
-| Feature              | Supported | Tier Required | Notes                          |
-| -------------------- | --------- | ------------- | ------------------------------ |
-| `ExtendedThinking`   | Yes       | Advanced/Ultra| Deep Think mode                |
-| `DeepResearch`       | Yes       | Advanced      | Multi-step research with plan  |
-| `AgentMode`          | No        | -             | Not a native feature           |
-| `WebSearch`          | Yes       | Free          | Integrated search              |
-| `CodeExecution`      | Yes       | Free          | Code execution sandbox         |
-| `ImageGeneration`    | Yes       | Free          | Imagen integration             |
-| `FileUpload`         | Yes       | Free          | Images, documents              |
-| `VoiceInput`         | Yes       | Free          | Microphone button              |
-| `Artifacts`          | No        | -             | Not supported                  |
-| `Canvas`             | Yes       | Advanced      | Collaborative canvas           |
-| `ModelSelection`     | Yes       | Free          | Via "Mode picker" (Fast/Quality)|
-| `ChatHistory`        | Yes       | Free          | Requires sign-in               |
-| `ChatExport`         | No        | -             | Not directly supported         |
-| `ChatSharing`        | Yes       | Free          | Share conversation             |
-| `ExternalIntegrations`| Yes      | Advanced      | Google Workspace               |
+| Feature                | Supported | Tier Required  | Notes                            |
+| ---------------------- | --------- | -------------- | -------------------------------- |
+| `ExtendedThinking`     | Yes       | Advanced/Ultra | Deep Think mode                  |
+| `DeepResearch`         | Yes       | Advanced       | Multi-step research with plan    |
+| `AgentMode`            | No        | -              | Not a native feature             |
+| `WebSearch`            | Yes       | Free           | Integrated search                |
+| `CodeExecution`        | Yes       | Free           | Code execution sandbox           |
+| `ImageGeneration`      | Yes       | Free           | Imagen integration               |
+| `FileUpload`           | Yes       | Free           | Images, documents                |
+| `VoiceInput`           | Yes       | Free           | Microphone button                |
+| `Artifacts`            | No        | -              | Not supported                    |
+| `Canvas`               | Yes       | Advanced       | Collaborative canvas             |
+| `ModelSelection`       | Yes       | Free           | Via "Mode picker" (Fast/Quality) |
+| `ChatHistory`          | Yes       | Free           | Requires sign-in                 |
+| `ChatExport`           | No        | -              | Not directly supported           |
+| `ChatSharing`          | Yes       | Free           | Share conversation               |
+| `ExternalIntegrations` | Yes       | Advanced       | Google Workspace                 |
 
 ## Unique Features
 
@@ -139,11 +139,11 @@ export const geminiFeatureSelectors = {
 
 ## URL Patterns
 
-| Pattern                            | Description           |
-| ---------------------------------- | --------------------- |
-| `https://gemini.google.com/app`    | Main app / New chat   |
-| `https://gemini.google.com/app/{id}`| Existing conversation |
-| `https://gemini.google.com/app/download` | Download page    |
+| Pattern                                  | Description           |
+| ---------------------------------------- | --------------------- |
+| `https://gemini.google.com/app`          | Main app / New chat   |
+| `https://gemini.google.com/app/{id}`     | Existing conversation |
+| `https://gemini.google.com/app/download` | Download page         |
 
 ## Implementation
 
@@ -151,8 +151,20 @@ export const geminiFeatureSelectors = {
 
 ```typescript
 import { Frame } from 'playwright';
-import { ChatServiceAdapter, LoginStatus, ChatFeature, ChatSession, MessageRole } from '../base-adapter';
-import { ChatStreamEvent, SubmitOptions, ChatResponse, ListChatsOptions, ChatSummary } from '../types';
+import {
+  ChatServiceAdapter,
+  LoginStatus,
+  ChatFeature,
+  ChatSession,
+  MessageRole,
+} from '../base-adapter';
+import {
+  ChatStreamEvent,
+  SubmitOptions,
+  ChatResponse,
+  ListChatsOptions,
+  ChatSummary,
+} from '../types';
 import { geminiSelectors, geminiAuthSelectors, geminiFeatureSelectors } from './selectors';
 import { ChatError } from '../errors';
 
@@ -187,28 +199,62 @@ export class GeminiAdapter extends ChatServiceAdapter {
 
   availableModels() {
     return [
-      { id: 'fast', displayName: 'Fast', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
-      { id: 'quality', displayName: 'Quality', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
-      { id: 'creative', displayName: 'Creative', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
+      {
+        id: 'fast',
+        displayName: 'Fast',
+        modelFeatures: new Set<ChatFeature>(),
+        requiresPaid: false,
+      },
+      {
+        id: 'quality',
+        displayName: 'Quality',
+        modelFeatures: new Set<ChatFeature>(),
+        requiresPaid: false,
+      },
+      {
+        id: 'creative',
+        displayName: 'Creative',
+        modelFeatures: new Set<ChatFeature>(),
+        requiresPaid: false,
+      },
     ];
   }
 
   // === Selectors ===
-  inputSelector() { return geminiSelectors.input; }
-  submitSelector() { return geminiSelectors.submit; }
-  stopSelector() { return geminiSelectors.stop; }
-  responseContainerSelector() { return geminiSelectors.responseContainer; }
+  inputSelector() {
+    return geminiSelectors.input;
+  }
+  submitSelector() {
+    return geminiSelectors.submit;
+  }
+  stopSelector() {
+    return geminiSelectors.stop;
+  }
+  responseContainerSelector() {
+    return geminiSelectors.responseContainer;
+  }
   messageSelector(role: MessageRole) {
     switch (role) {
-      case MessageRole.User: return geminiSelectors.userMessage;
-      case MessageRole.Assistant: return geminiSelectors.assistantMessage;
-      case MessageRole.System: return selector('[data-message-role="system"]');
+      case MessageRole.User:
+        return geminiSelectors.userMessage;
+      case MessageRole.Assistant:
+        return geminiSelectors.assistantMessage;
+      case MessageRole.System:
+        return selector('[data-message-role="system"]');
     }
   }
-  streamingIndicatorSelector() { return geminiSelectors.stop; }
-  sidebarSelector() { return selector('[data-testid="conversation-list"]'); }
-  chatItemSelector() { return selector('[data-testid="conversation-item"]'); }
-  newChatSelector() { return selector('[data-testid="new-chat-button"]'); }
+  streamingIndicatorSelector() {
+    return geminiSelectors.stop;
+  }
+  sidebarSelector() {
+    return selector('[data-testid="conversation-list"]');
+  }
+  chatItemSelector() {
+    return selector('[data-testid="conversation-item"]');
+  }
+  newChatSelector() {
+    return selector('[data-testid="new-chat-button"]');
+  }
 
   // === Implementation - see milestones below ===
 }
