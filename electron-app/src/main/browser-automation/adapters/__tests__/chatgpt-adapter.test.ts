@@ -37,6 +37,8 @@ interface ChatGptConfig {
   wordDelay: number;
   /** Whether to stream word-by-word (true) or add full response at once (false) */
   streamWords: boolean;
+  /** Currently selected model ID. Default: 'gpt-4o' */
+  currentModel: string;
 }
 
 /**
@@ -52,6 +54,8 @@ interface ChatGptChatPageConfig {
   wordDelay: number;
   /** Whether to stream word-by-word (true) or add full response at once (false) */
   streamWords: boolean;
+  /** Currently selected model ID. Default: 'gpt-4o' */
+  currentModel: string;
 }
 
 /**
@@ -67,6 +71,7 @@ function parseChatGptConfig(urlString: string): ChatGptConfig {
     responseDelay: parseInt(params.get('response_delay') ?? '100', 10),
     wordDelay: parseInt(params.get('word_delay') ?? '20', 10),
     streamWords: params.get('stream_words') !== 'false',
+    currentModel: params.get('model') ?? 'gpt-4o',
   };
 }
 
@@ -87,6 +92,7 @@ function parseChatGptChatPageConfig(urlString: string): ChatGptChatPageConfig {
     responseDelay: parseInt(params.get('response_delay') ?? '100', 10),
     wordDelay: parseInt(params.get('word_delay') ?? '20', 10),
     streamWords: params.get('stream_words') !== 'false',
+    currentModel: params.get('model') ?? 'gpt-4o',
   };
 }
 
@@ -132,6 +138,108 @@ function generateChatMessages(count: number): string {
 }
 
 /**
+ * Available models for the mock model selector.
+ * These match the models defined in ChatGptAdapter.availableModels().
+ */
+const MOCK_MODELS = [
+  { id: 'gpt-4o', displayName: 'GPT-4o' },
+  { id: 'gpt-4o-mini', displayName: 'GPT-4o mini' },
+  { id: 'o1', displayName: 'o1' },
+  { id: 'o3', displayName: 'o3' },
+];
+
+/**
+ * Generate the model selector dropdown HTML.
+ * Includes the button that shows the current model and a dropdown with all model options.
+ *
+ * @param currentModelId - The ID of the currently selected model
+ * @returns HTML string for the model selector component
+ */
+function generateModelSelector(currentModelId: string): string {
+  const currentModel = MOCK_MODELS.find(m => m.id === currentModelId) ?? MOCK_MODELS[0];
+
+  const modelOptions = MOCK_MODELS.map(
+    model =>
+      `<div class="model-option" data-testid="model-option-${model.id}" data-model-id="${model.id}">${model.displayName}</div>`,
+  ).join('\n');
+
+  return `
+    <div class="model-selector">
+      <button
+        data-testid="model-switcher-dropdown-button"
+        data-current-model="${currentModel.id}"
+        aria-label="Select model"
+        aria-expanded="false"
+        aria-haspopup="listbox"
+      >
+        ${currentModel.displayName}
+      </button>
+      <div class="model-dropdown" role="listbox" style="display:none">
+        ${modelOptions}
+      </div>
+    </div>
+  `;
+}
+
+/**
+ * Generate JavaScript for the model selector interaction.
+ * Handles opening/closing the dropdown and selecting models.
+ */
+function generateModelSelectorScript(): string {
+  return `
+      // Model selector functionality
+      var modelSelectorBtn = document.querySelector('[data-testid="model-switcher-dropdown-button"]');
+      var modelDropdown = document.querySelector('.model-dropdown');
+
+      if (modelSelectorBtn && modelDropdown) {
+        // Toggle dropdown on button click
+        modelSelectorBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+          var isExpanded = modelSelectorBtn.getAttribute('aria-expanded') === 'true';
+          modelSelectorBtn.setAttribute('aria-expanded', isExpanded ? 'false' : 'true');
+          modelDropdown.style.display = isExpanded ? 'none' : 'block';
+        });
+
+        // Handle model option selection
+        var modelOptions = document.querySelectorAll('.model-option');
+        modelOptions.forEach(function(option) {
+          option.addEventListener('click', function(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            var modelId = option.getAttribute('data-model-id');
+            var displayName = option.textContent;
+
+            // Update the button to show the selected model
+            modelSelectorBtn.setAttribute('data-current-model', modelId);
+            modelSelectorBtn.textContent = displayName;
+
+            // Close the dropdown
+            modelSelectorBtn.setAttribute('aria-expanded', 'false');
+            modelDropdown.style.display = 'none';
+          });
+        });
+
+        // Close dropdown when clicking outside
+        document.addEventListener('click', function(e) {
+          if (!modelSelectorBtn.contains(e.target) && !modelDropdown.contains(e.target)) {
+            modelSelectorBtn.setAttribute('aria-expanded', 'false');
+            modelDropdown.style.display = 'none';
+          }
+        });
+
+        // Close dropdown on Escape key
+        document.addEventListener('keydown', function(e) {
+          if (e.key === 'Escape') {
+            modelSelectorBtn.setAttribute('aria-expanded', 'false');
+            modelDropdown.style.display = 'none';
+          }
+        });
+      }
+  `;
+}
+
+/**
  * Generate ChatGPT mock page HTML.
  */
 function chatGptPageHtml(config: ChatGptConfig): string {
@@ -144,13 +252,36 @@ function chatGptPageHtml(config: ChatGptConfig): string {
        <button>Sign up</button>`;
 
   const chatItemsHtml = config.loggedIn ? generateChatItems(config.chats) : '';
+  const modelSelectorHtml = config.loggedIn ? generateModelSelector(config.currentModel) : '';
 
   return `<!doctype html>
 <html>
-<head><meta charset="utf-8"><title>ChatGPT</title></head>
+<head><meta charset="utf-8"><title>ChatGPT</title>
+<style>
+  .model-selector { position: relative; display: inline-block; }
+  .model-dropdown {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    background: white;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    min-width: 150px;
+    z-index: 1000;
+  }
+  .model-option {
+    padding: 8px 12px;
+    cursor: pointer;
+  }
+  .model-option:hover {
+    background: #f0f0f0;
+  }
+</style>
+</head>
 <body>
   <header>
     <div class="logo">ChatGPT</div>
+    ${modelSelectorHtml}
     <div class="auth-buttons">${authSection}</div>
   </header>
   ${
@@ -175,6 +306,8 @@ function chatGptPageHtml(config: ChatGptConfig): string {
       var STREAM_WORDS = ${config.streamWords};
       var stopRequested = false;
       var currentStreamInterval = null;
+
+      ${generateModelSelectorScript()}
 
       var newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
       if (newChatBtn) {
@@ -303,13 +436,36 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
 
   const chatTitle = `Chat ${config.chatId}`;
   const messagesHtml = generateChatMessages(config.messages);
+  const modelSelectorHtml = config.loggedIn ? generateModelSelector(config.currentModel) : '';
 
   return `<!doctype html>
 <html>
-<head><meta charset="utf-8"><title>${chatTitle} | ChatGPT</title></head>
+<head><meta charset="utf-8"><title>${chatTitle} | ChatGPT</title>
+<style>
+  .model-selector { position: relative; display: inline-block; }
+  .model-dropdown {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    background: white;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    min-width: 150px;
+    z-index: 1000;
+  }
+  .model-option {
+    padding: 8px 12px;
+    cursor: pointer;
+  }
+  .model-option:hover {
+    background: #f0f0f0;
+  }
+</style>
+</head>
 <body>
   <header>
     <div class="logo">ChatGPT</div>
+    ${modelSelectorHtml}
     <div class="auth-buttons">${authSection}</div>
   </header>
   ${
@@ -336,6 +492,8 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
       var STREAM_WORDS = ${config.streamWords};
       var stopRequested = false;
       var currentStreamInterval = null;
+
+      ${generateModelSelectorScript()}
 
       var newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
       if (newChatBtn) {
@@ -2043,5 +2201,248 @@ test.describe('ChatGptAdapter - Streaming Observation (M-ChatGPT-5)', () => {
     for (let i = 1; i < events.length - 1; i++) {
       expect(events[i].event).toBe('text_delta');
     }
+  });
+});
+
+test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let baseUrl: string;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    browser = await chromium.launch({ headless: true });
+    baseUrl = `http://localhost:${mockServer.port}`;
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext({ baseURL: baseUrl });
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('currentModel returns the current model ID from model selector button', async () => {
+    // Navigate to page with default model (gpt-4o)
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const currentModel = await adapter.currentModel(page.mainFrame());
+
+    expect(currentModel).toBe('gpt-4o');
+  });
+
+  test('currentModel returns null when not logged in (no model selector)', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const currentModel = await adapter.currentModel(page.mainFrame());
+
+    expect(currentModel).toBeNull();
+  });
+
+  test('currentModel returns correct model when different model is set', async () => {
+    // Navigate to page with gpt-4o-mini selected
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&model=gpt-4o-mini`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const currentModel = await adapter.currentModel(page.mainFrame());
+
+    expect(currentModel).toBe('gpt-4o-mini');
+  });
+
+  test('availableModels returns correct models', () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const models = adapter.availableModels();
+
+    expect(models.length).toBe(4);
+    expect(models.map(m => m.id)).toContain('gpt-4o');
+    expect(models.map(m => m.id)).toContain('gpt-4o-mini');
+    expect(models.map(m => m.id)).toContain('o1');
+    expect(models.map(m => m.id)).toContain('o3');
+  });
+
+  test('selectModel opens dropdown and selects model', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&model=gpt-4o`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify starting model
+    const initialModel = await adapter.currentModel(page.mainFrame());
+    expect(initialModel).toBe('gpt-4o');
+
+    // Select a different model
+    await adapter.selectModel(page.mainFrame(), 'gpt-4o-mini');
+
+    // Verify the model was changed
+    const newModel = await adapter.currentModel(page.mainFrame());
+    expect(newModel).toBe('gpt-4o-mini');
+  });
+
+  test('selectModel changes the current model', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&model=gpt-4o`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Select o1 model
+    await adapter.selectModel(page.mainFrame(), 'o1');
+    expect(await adapter.currentModel(page.mainFrame())).toBe('o1');
+
+    // Select o3 model
+    await adapter.selectModel(page.mainFrame(), 'o3');
+    expect(await adapter.currentModel(page.mainFrame())).toBe('o3');
+
+    // Select back to gpt-4o
+    await adapter.selectModel(page.mainFrame(), 'gpt-4o');
+    expect(await adapter.currentModel(page.mainFrame())).toBe('gpt-4o');
+  });
+
+  test('selectModel throws error for invalid model ID', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Attempt to select an invalid model
+    await expect(adapter.selectModel(page.mainFrame(), 'invalid-model')).rejects.toThrow(
+      /Invalid model ID/,
+    );
+  });
+
+  test('selectModel throws error when model selector not found (not logged in)', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Attempt to select model when not logged in (no model selector)
+    await expect(adapter.selectModel(page.mainFrame(), 'gpt-4o')).rejects.toThrow(
+      /Model selector button/,
+    );
+  });
+
+  test('model selector dropdown closes after selection', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.selectModel(page.mainFrame(), 'gpt-4o-mini');
+
+    // Check that the dropdown is hidden after selection
+    const dropdown = await page.$('.model-dropdown');
+    if (dropdown) {
+      const isVisible = await dropdown.isVisible();
+      expect(isVisible).toBe(false);
+    }
+  });
+
+  test('model selection persists (next prompt uses selected model)', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&model=gpt-4o`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // Select gpt-4o-mini model
+    await adapter.selectModel(page.mainFrame(), 'gpt-4o-mini');
+
+    // Verify model is still selected
+    let currentModel = await adapter.currentModel(page.mainFrame());
+    expect(currentModel).toBe('gpt-4o-mini');
+
+    // Submit a prompt (model should remain the same)
+    await adapter.submitAndWait(page.mainFrame(), 'Test prompt');
+
+    // Model should still be gpt-4o-mini after submitting
+    currentModel = await adapter.currentModel(page.mainFrame());
+    expect(currentModel).toBe('gpt-4o-mini');
+  });
+
+  test('model selection works on chat page with messages', async () => {
+    await page.goto(`${baseUrl}/c/test-chat?messages=2&model=gpt-4o`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initial model
+    expect(await adapter.currentModel(page.mainFrame())).toBe('gpt-4o');
+
+    // Select a different model
+    await adapter.selectModel(page.mainFrame(), 'o1');
+
+    // Verify model was changed
+    expect(await adapter.currentModel(page.mainFrame())).toBe('o1');
+  });
+
+  test('model selector button has correct aria attributes', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const modelSelectorBtn = await page.$('[data-testid="model-switcher-dropdown-button"]');
+    expect(modelSelectorBtn).not.toBeNull();
+
+    // Check aria attributes
+    const ariaLabel = await modelSelectorBtn!.getAttribute('aria-label');
+    expect(ariaLabel).toBe('Select model');
+
+    const ariaExpanded = await modelSelectorBtn!.getAttribute('aria-expanded');
+    expect(ariaExpanded).toBe('false');
+
+    const ariaHaspopup = await modelSelectorBtn!.getAttribute('aria-haspopup');
+    expect(ariaHaspopup).toBe('listbox');
+  });
+
+  test('model dropdown opens when button is clicked', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    // Click the model selector button
+    const modelSelectorBtn = await page.$('[data-testid="model-switcher-dropdown-button"]');
+    expect(modelSelectorBtn).not.toBeNull();
+    await modelSelectorBtn!.click();
+
+    // Check that dropdown is visible
+    const dropdown = await page.$('.model-dropdown');
+    expect(dropdown).not.toBeNull();
+    const isVisible = await dropdown!.isVisible();
+    expect(isVisible).toBe(true);
+
+    // Check that all model options are present
+    const options = await page.$$('.model-option');
+    expect(options.length).toBe(4);
+  });
+
+  test('model dropdown closes when Escape key is pressed', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    // Open the dropdown
+    const modelSelectorBtn = await page.$('[data-testid="model-switcher-dropdown-button"]');
+    await modelSelectorBtn!.click();
+
+    // Verify dropdown is open
+    let dropdown = await page.$('.model-dropdown');
+    expect(await dropdown!.isVisible()).toBe(true);
+
+    // Press Escape
+    await page.keyboard.press('Escape');
+
+    // Verify dropdown is closed
+    dropdown = await page.$('.model-dropdown');
+    expect(await dropdown!.isVisible()).toBe(false);
   });
 });
