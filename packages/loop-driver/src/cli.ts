@@ -7,6 +7,10 @@
  *
  * Usage:
  *   npx loop-driver run --workspace <path> --prompt <text> [--dump <dir>]
+ *   npx loop-driver status <dump-dir>   - Show current loop state
+ *   npx loop-driver pause <dump-dir>    - Pause a running loop
+ *   npx loop-driver resume <dump-dir>   - Resume a paused loop
+ *   npx loop-driver recover <dump-dir>  - Recover and resume from crash
  *   npx loop-driver --help
  *
  * @see specs/Public/Long-Horizon-Loop-Driver.status.org
@@ -15,10 +19,11 @@
 import { Command } from 'commander';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
-import { createLoopDriver, type LoopEventHandler } from './driver.js';
+import { createLoopDriver, LoopDriver, type LoopEventHandler } from './driver.js';
 import { generateSummary } from './dump/summary.js';
 import { parseStatusFileFromPath } from './status-file/parser.js';
-import type { LoopConfig, Strategy } from './types.js';
+import { readTransitionLog, getPhaseDescription } from './state-machine.js';
+import type { LoopConfig, Strategy, LoopState } from './types.js';
 
 // =============================================================================
 // CLI Definition
@@ -87,6 +92,53 @@ program
   .action(async dumpDir => {
     try {
       await summaryCommand(dumpDir);
+    } catch (error) {
+      console.error('Error:', error instanceof Error ? error.message : error);
+      process.exit(1);
+    }
+  });
+
+// Status command - show current loop state
+program
+  .command('status')
+  .description('Show the current state of a loop from its dump directory')
+  .argument('<dumpDir>', 'Path to the dump directory')
+  .option('--json', 'Output as JSON')
+  .option('--history', 'Show full transition history')
+  .action(async (dumpDir, options) => {
+    try {
+      await statusCommand(dumpDir, options);
+    } catch (error) {
+      console.error('Error:', error instanceof Error ? error.message : error);
+      process.exit(1);
+    }
+  });
+
+// Recover command - recover and resume from crash
+program
+  .command('recover')
+  .description('Recover a loop from persisted state and optionally resume execution')
+  .argument('<dumpDir>', 'Path to the dump directory')
+  .option('--resume', 'Resume execution after recovery')
+  .option('-v, --verbose', 'Enable verbose output')
+  .action(async (dumpDir, options) => {
+    try {
+      await recoverCommand(dumpDir, options);
+    } catch (error) {
+      console.error('Error:', error instanceof Error ? error.message : error);
+      process.exit(1);
+    }
+  });
+
+// List command - list dump directories
+program
+  .command('list')
+  .description('List loop dump directories and their states')
+  .argument('[dumpBaseDir]', 'Base directory containing dump directories', './dumps')
+  .option('--active', 'Show only non-terminal loops')
+  .action(async (dumpBaseDir, options) => {
+    try {
+      await listCommand(dumpBaseDir, options);
     } catch (error) {
       console.error('Error:', error instanceof Error ? error.message : error);
       process.exit(1);
@@ -346,6 +398,277 @@ async function summaryCommand(dumpDir: string): Promise<void> {
   console.log(`Generating summary for: ${dir}`);
   const summaryPath = await generateSummary(dir);
   console.log(`Summary written to: ${summaryPath}`);
+}
+
+interface StatusOptions {
+  json?: boolean;
+  history?: boolean;
+}
+
+async function statusCommand(dumpDir: string, options: StatusOptions): Promise<void> {
+  const dir = path.resolve(dumpDir);
+
+  // Validate directory exists
+  try {
+    const stat = await fs.stat(dir);
+    if (!stat.isDirectory()) {
+      throw new Error(`Not a directory: ${dir}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`Directory does not exist: ${dir}`);
+    }
+    throw error;
+  }
+
+  // Load state
+  const statePath = path.join(dir, 'loop-state.json');
+  let state: LoopState;
+  try {
+    const content = await fs.readFile(statePath, 'utf-8');
+    const parsed = JSON.parse(content);
+    // Deserialize dates
+    state = {
+      ...parsed,
+      startedAt: new Date(parsed.startedAt),
+      endedAt: parsed.endedAt ? new Date(parsed.endedAt) : null,
+      phaseHistory: parsed.phaseHistory.map((t: { timestamp: string }) => ({
+        ...t,
+        timestamp: new Date(t.timestamp),
+      })),
+    };
+  } catch {
+    throw new Error(`Cannot read loop state from: ${statePath}`);
+  }
+
+  // Load config for additional info
+  let config: LoopConfig | null = null;
+  try {
+    const configPath = path.join(dir, 'task-config.json');
+    const content = await fs.readFile(configPath, 'utf-8');
+    config = JSON.parse(content);
+  } catch {
+    // Config not required
+  }
+
+  // Load transition history if requested
+  let transitions: Awaited<ReturnType<typeof readTransitionLog>> = [];
+  if (options.history) {
+    const logPath = path.join(dir, 'loop-state-log.jsonl');
+    transitions = await readTransitionLog(logPath);
+  }
+
+  if (options.json) {
+    console.log(
+      JSON.stringify(
+        {
+          state,
+          config,
+          transitions: options.history ? transitions : undefined,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  // Human-readable output
+  console.log('Loop Status');
+  console.log('='.repeat(60));
+  console.log(`Loop ID: ${state.loopId}`);
+  console.log(`Phase: ${state.phase} - ${getPhaseDescription(state.phase)}`);
+  console.log(`Strategy: ${state.strategy ?? 'Not yet determined'}`);
+  console.log(`Iteration: ${state.iteration + 1}`);
+
+  if (state.currentMilestone) {
+    console.log(`Current Milestone: ${state.currentMilestone}`);
+  }
+
+  console.log('');
+  console.log('Timing:');
+  console.log(`  Started: ${state.startedAt.toISOString()}`);
+  if (state.endedAt) {
+    console.log(`  Ended: ${state.endedAt.toISOString()}`);
+    const durationMs = state.endedAt.getTime() - state.startedAt.getTime();
+    console.log(`  Duration: ${(durationMs / 1000).toFixed(1)}s`);
+  } else {
+    const elapsedMs = Date.now() - state.startedAt.getTime();
+    console.log(`  Elapsed: ${(elapsedMs / 1000).toFixed(1)}s (still running)`);
+  }
+
+  console.log('');
+  console.log(`Sessions: ${state.sessionIds.length}`);
+  if (state.activeSessionId) {
+    console.log(`Active Session: ${state.activeSessionId}`);
+  }
+
+  if (state.error) {
+    console.log('');
+    console.log(`Error: ${state.error}`);
+  }
+
+  if (config) {
+    console.log('');
+    console.log('Configuration:');
+    console.log(`  Workspace: ${config.workspace}`);
+    console.log(`  Prompt: ${config.prompt.slice(0, 60)}${config.prompt.length > 60 ? '...' : ''}`);
+  }
+
+  if (options.history && transitions.length > 0) {
+    console.log('');
+    console.log('Transition History:');
+    for (const t of transitions) {
+      const decision = t.decision ? ` [${t.decision}]` : '';
+      console.log(`  ${t.timestamp} | ${t.from} -> ${t.to}${decision}`);
+      console.log(`    Reason: ${t.reason}`);
+    }
+  } else {
+    console.log('');
+    console.log(`Phase History: ${state.phaseHistory.length} transitions`);
+    console.log('(Use --history to see full transition log)');
+  }
+}
+
+interface RecoverOptions {
+  resume?: boolean;
+  verbose?: boolean;
+}
+
+async function recoverCommand(dumpDir: string, options: RecoverOptions): Promise<void> {
+  const dir = path.resolve(dumpDir);
+
+  console.log(`Attempting to recover loop from: ${dir}`);
+  console.log('');
+
+  // Try to recover
+  const driver = await LoopDriver.recover(dir);
+
+  if (!driver) {
+    throw new Error('Cannot recover loop: no valid state found or loop already completed');
+  }
+
+  const state = driver.getState();
+  console.log('Recovery successful!');
+  console.log(`  Loop ID: ${state.loopId}`);
+  console.log(`  Phase: ${state.phase} - ${getPhaseDescription(state.phase)}`);
+  console.log(`  Iteration: ${state.iteration + 1}`);
+
+  if (!options.resume) {
+    console.log('');
+    console.log('Loop recovered but not resumed. Use --resume to continue execution.');
+    return;
+  }
+
+  console.log('');
+  console.log('Resuming execution...');
+
+  // Set up event handler
+  const eventHandler: LoopEventHandler = event => {
+    if (options.verbose) {
+      console.log(
+        `[${event.timestamp.toISOString()}] ${event.type}:`,
+        JSON.stringify(event, null, 2),
+      );
+    } else {
+      switch (event.type) {
+        case 'phase_change':
+          console.log(`[PHASE] ${event.from} -> ${event.to}: ${event.reason}`);
+          break;
+        case 'progress':
+          console.log(`[PROGRESS] ${event.message}`);
+          break;
+        case 'error':
+          console.error(`[ERROR] ${event.error}`);
+          break;
+      }
+    }
+  };
+
+  driver.onEvent(eventHandler);
+
+  // Handle interrupts
+  process.on('SIGINT', async () => {
+    console.log('\nReceived SIGINT, stopping...');
+    await driver.stop('SIGINT received');
+  });
+
+  const result = await driver.run();
+
+  console.log('');
+  console.log('='.repeat(60));
+  console.log('Loop Driver Result');
+  console.log('='.repeat(60));
+  console.log(`  Success: ${result.success}`);
+  console.log(`  Final Phase: ${result.state.phase}`);
+  console.log(`  Iterations: ${result.state.iteration + 1}`);
+
+  process.exit(result.success ? 0 : 1);
+}
+
+interface ListOptions {
+  active?: boolean;
+}
+
+async function listCommand(dumpBaseDir: string, options: ListOptions): Promise<void> {
+  const baseDir = path.resolve(dumpBaseDir);
+
+  // Validate directory exists
+  try {
+    const stat = await fs.stat(baseDir);
+    if (!stat.isDirectory()) {
+      throw new Error(`Not a directory: ${baseDir}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`Directory does not exist: ${baseDir}`);
+    }
+    throw error;
+  }
+
+  // List subdirectories
+  const entries = await fs.readdir(baseDir, { withFileTypes: true });
+  const dumpDirs = entries.filter(e => e.isDirectory());
+
+  if (dumpDirs.length === 0) {
+    console.log('No dump directories found.');
+    return;
+  }
+
+  console.log('Loop Dump Directories');
+  console.log('='.repeat(80));
+  console.log('');
+
+  for (const entry of dumpDirs) {
+    const dir = path.join(baseDir, entry.name);
+    const statePath = path.join(dir, 'loop-state.json');
+
+    try {
+      const content = await fs.readFile(statePath, 'utf-8');
+      const state = JSON.parse(content);
+
+      const isTerminal = state.phase === 'completed' || state.phase === 'failed';
+
+      // Skip terminal loops if --active flag is set
+      if (options.active && isTerminal) {
+        continue;
+      }
+
+      const statusIndicator =
+        state.phase === 'completed' ? '[OK]' : state.phase === 'failed' ? '[FAIL]' : '[...]';
+
+      console.log(`${statusIndicator} ${entry.name}`);
+      console.log(`     Loop ID: ${state.loopId}`);
+      console.log(`     Phase: ${state.phase}`);
+      console.log(`     Strategy: ${state.strategy ?? 'N/A'}`);
+      console.log(`     Started: ${state.startedAt}`);
+      console.log('');
+    } catch {
+      // Not a valid dump directory
+      console.log(`[ ? ] ${entry.name} (no valid state)`);
+      console.log('');
+    }
+  }
 }
 
 // =============================================================================

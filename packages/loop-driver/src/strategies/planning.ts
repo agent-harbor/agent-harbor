@@ -1,0 +1,1356 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * PLANNING execution strategy implementation.
+ *
+ * The PLANNING strategy is designed for complex tasks requiring structured
+ * development with milestones. It implements the full 4-step execution loop:
+ *
+ * Flow:
+ * 1. Create or load status.org file
+ * 2. Enter main loop:
+ *    a. Implementation Agent works on current milestone
+ *    b. Coordinator reviews and selects reviewers
+ *    c. Review Agents run (sequential for now)
+ *    d. Supervisor decides next action
+ * 3. Handle supervisor decisions:
+ *    - CONTINUE_DEVELOPMENT: loop back to step 2a
+ *    - NEW_REVIEW_ROUND: loop back to step 2c
+ *    - MILESTONE_COMPLETE: advance to next milestone, loop to 2a
+ *    - DEVELOPMENT_COMPLETE: exit with success
+ *
+ * @see specs/Public/Long-Horizon-Task-Execution.md
+ * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M15 milestone
+ */
+
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { collectSessionEvents } from '../api/sse.js';
+import { parseStatusFileFromPath, getCurrentMilestone } from '../status-file/parser.js';
+import { writeStatusFileToPath, advanceToNextMilestone } from '../status-file/writer.js';
+import { buildPlanningPrompt } from '../prompts/planning-prompt.js';
+import type {
+  ExecutionStrategy,
+  StrategyExecutionContext,
+  StrategyResult,
+  StatusFile,
+  Milestone,
+  SupervisorDecision,
+  SessionRole,
+  CreateTaskRequest,
+} from '../types.js';
+
+// =============================================================================
+// Types
+// =============================================================================
+
+/**
+ * Result from a single phase execution.
+ */
+interface PhaseResult {
+  success: boolean;
+  sessionId: string;
+  status: string;
+  output?: string | undefined;
+  error?: string | undefined;
+}
+
+/**
+ * Coordinator output with reviewer selection.
+ */
+interface CoordinatorOutput {
+  selectedReviewers: string[];
+  reasoning: string;
+  abandoned?: boolean;
+  abandonmentReason?: string;
+}
+
+/**
+ * Reviewer output following Shared Review Harness schema.
+ */
+interface ReviewerOutput {
+  reviewerType: string;
+  fixesApplied: string[];
+  blockingIssues: string[];
+  warnings: string[];
+}
+
+/**
+ * Supervisor output with decision.
+ */
+interface SupervisorOutput {
+  decision: SupervisorDecision;
+  reasoning: string;
+  statusUpdates?: {
+    deliverablesCompleted?: number[];
+    verificationStatus?: Record<string, 'passing' | 'failing'>;
+  };
+}
+
+// =============================================================================
+// PLANNING Strategy Implementation
+// =============================================================================
+
+/**
+ * PLANNING execution strategy.
+ *
+ * Executes the full 4-step loop with status file management.
+ * Best suited for complex, multi-milestone projects.
+ *
+ * @example
+ * ```typescript
+ * const strategy = new PlanningStrategy();
+ * const result = await strategy.execute(context);
+ * ```
+ */
+export class PlanningStrategy implements ExecutionStrategy {
+  readonly name = 'PLANNING' as const;
+
+  /**
+   * Executes the PLANNING strategy.
+   *
+   * @param context - Strategy execution context
+   * @returns Strategy execution result
+   */
+  async execute(context: StrategyExecutionContext): Promise<StrategyResult> {
+    const { config, decision, log, transitionTo, recorder } = context;
+
+    log('Executing PLANNING strategy');
+
+    // Log planning hints if available
+    if (decision.planningHints) {
+      log(`Planning hints - Complexity: ${decision.planningHints.estimatedComplexity}`);
+      log(`Suggested milestones: ${decision.planningHints.suggestedMilestones.length}`);
+      for (const milestone of decision.planningHints.suggestedMilestones) {
+        log(`  - ${milestone}`);
+      }
+    }
+
+    // Transition to planning phase
+    await transitionTo('planning', 'Starting planning phase');
+
+    // Check for cancellation
+    if (context.isCancelled()) {
+      await transitionTo('failed', 'Loop cancelled during planning');
+      return {
+        success: false,
+        decision: null,
+        summary: 'Loop cancelled during planning phase',
+        completedMilestones: [],
+      };
+    }
+
+    // Step 1: Load or create status file
+    let statusFile: StatusFile | null = null;
+    const statusFilePath = this.findStatusFilePath(config);
+
+    try {
+      if (config.statusFilePath) {
+        try {
+          statusFile = await parseStatusFileFromPath(config.statusFilePath);
+          context.setCurrentMilestone(statusFile.document.currentMilestone);
+          log(`Loaded status file, current milestone: ${statusFile.document.currentMilestone}`);
+
+          // Record initial snapshot
+          if (recorder) {
+            const content = await fs.readFile(config.statusFilePath, 'utf-8');
+            await recorder.recordStatusFileSnapshot(content, 'initial');
+          }
+        } catch (error) {
+          log(`Status file not found or parse error: ${error}`);
+        }
+      }
+
+      // If no status file exists, create one via planning session
+      if (!statusFile) {
+        log('No status file found, creating one via planning session');
+        statusFile = await this.createStatusFile(context, statusFilePath);
+
+        if (!statusFile) {
+          context.setError('Failed to create status file');
+          await transitionTo('failed', 'Failed to create status file');
+          return {
+            success: false,
+            decision: null,
+            summary: 'PLANNING failed: could not create status file',
+            completedMilestones: [],
+          };
+        }
+
+        context.setCurrentMilestone(statusFile.document.currentMilestone);
+        log(`Created status file with ${statusFile.milestones.length} milestones`);
+      }
+
+      // Step 2: Execute the main loop
+      return await this.executeMainLoop(context, statusFile, statusFilePath);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      context.setError(message);
+      log(`Error in PLANNING execution: ${message}`);
+      await transitionTo('failed', message);
+
+      return {
+        success: false,
+        decision: null,
+        summary: `PLANNING failed: ${message}`,
+        completedMilestones: [],
+      };
+    }
+  }
+
+  /**
+   * Creates a status file using a planning session.
+   *
+   * @param context - Strategy execution context
+   * @param statusFilePath - Path where the status file should be created
+   * @returns Created status file or null if failed
+   */
+  private async createStatusFile(
+    context: StrategyExecutionContext,
+    statusFilePath: string,
+  ): Promise<StatusFile | null> {
+    const { config, decision, apiClient, recorder, log, emit } = context;
+
+    // Build planning prompt
+    const prompt = buildPlanningPrompt({
+      taskPrompt: config.prompt,
+      planningHints: decision.planningHints,
+      workspace: config.workspace,
+      statusFilePath,
+    });
+
+    // Create planning task
+    const taskRequest = this.createTaskRequest(context, 'planning', prompt);
+
+    if (recorder) {
+      await recorder.recordApiRequest({
+        method: 'POST',
+        url: '/tasks',
+        body: taskRequest,
+      });
+    }
+
+    const response = await apiClient.createTask(taskRequest);
+
+    if (recorder) {
+      await recorder.recordApiResponse({
+        method: 'POST',
+        url: '/tasks',
+        status: 200,
+        body: response,
+      });
+    }
+
+    const sessionId = response.session_ids[0];
+    if (!sessionId) {
+      throw new Error('No session ID returned from planning task creation');
+    }
+
+    context.setActiveSessionId(sessionId);
+    context.addSessionId(sessionId);
+
+    emit({
+      type: 'session_start',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'planning',
+      iteration: context.state.iteration,
+      timestamp: new Date(),
+    });
+
+    // Record session
+    let sessionDir: string | undefined;
+    if (recorder) {
+      sessionDir = await recorder.startSession(sessionId, 'planning', context.state.iteration);
+      await recorder.recordSessionPrompt(sessionDir, prompt);
+    }
+
+    // Wait for completion
+    const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
+    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
+
+    const statusEvents = events.filter(e => e.type === 'status');
+    const lastStatusEvent = statusEvents[statusEvents.length - 1];
+    const finalStatus = lastStatusEvent?.status ?? 'unknown';
+
+    context.setActiveSessionId(null);
+
+    emit({
+      type: 'session_end',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'planning',
+      status: finalStatus,
+      timestamp: new Date(),
+    });
+
+    // Record events
+    if (recorder && sessionDir) {
+      for (const event of events) {
+        await recorder.recordSseEvent(event);
+        await recorder.recordSessionTranscriptEvent(sessionDir, event);
+      }
+      await recorder.endSession(sessionDir, {
+        sessionId,
+        role: 'planning',
+        iteration: context.state.iteration,
+        status: finalStatus,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+      });
+    }
+
+    if (finalStatus !== 'completed') {
+      log(`Planning session failed with status: ${finalStatus}`);
+      return null;
+    }
+
+    // Read the created status file
+    try {
+      const statusFile = await parseStatusFileFromPath(statusFilePath);
+
+      // Record snapshot
+      if (recorder) {
+        const content = await fs.readFile(statusFilePath, 'utf-8');
+        await recorder.recordStatusFileSnapshot(content, 'after-planning');
+      }
+
+      return statusFile;
+    } catch (error) {
+      log(`Failed to read created status file: ${error}`);
+      return null;
+    }
+  }
+
+  /**
+   * Executes the main 4-step loop.
+   *
+   * @param context - Strategy execution context
+   * @param statusFile - Current status file
+   * @param statusFilePath - Path to the status file
+   * @returns Strategy result
+   */
+  private async executeMainLoop(
+    context: StrategyExecutionContext,
+    statusFile: StatusFile,
+    statusFilePath: string,
+  ): Promise<StrategyResult> {
+    const { config, log, transitionTo, recorder } = context;
+
+    let currentStatusFile = statusFile;
+    const completedMilestones: string[] = [];
+    let lastDecision: SupervisorDecision | null = null;
+
+    // Main loop - iterate until completion or max iterations
+    while (context.state.iteration < config.maxIterations) {
+      // Check for cancellation
+      if (context.isCancelled()) {
+        await transitionTo('failed', 'Loop cancelled during iteration');
+        return {
+          success: false,
+          decision: lastDecision,
+          summary: `PLANNING cancelled after ${context.state.iteration} iterations`,
+          completedMilestones,
+        };
+      }
+
+      // Get current milestone
+      const currentMilestone = getCurrentMilestone(currentStatusFile);
+      if (!currentMilestone) {
+        log('No current milestone found, development complete');
+        await transitionTo('completed', 'All milestones completed');
+        return {
+          success: true,
+          decision: 'DEVELOPMENT_COMPLETE',
+          summary: `PLANNING completed all milestones in ${context.state.iteration + 1} iterations`,
+          completedMilestones,
+        };
+      }
+
+      log(`Starting iteration ${context.state.iteration + 1} for milestone ${currentMilestone.id}`);
+
+      // Emit iteration start event
+      context.emit({
+        type: 'iteration_start',
+        loopId: context.state.loopId,
+        iteration: context.state.iteration,
+        milestone: currentMilestone.id,
+        timestamp: new Date(),
+      });
+
+      // Step 2a: Implementation Agent
+      await transitionTo('implementation', `Working on ${currentMilestone.id}`);
+      const implResult = await this.executeImplementationPhase(
+        context,
+        currentMilestone,
+        currentStatusFile,
+      );
+
+      if (!implResult.success) {
+        log(`Implementation phase failed: ${implResult.error}`);
+        // Continue to coordinator to assess the situation
+      }
+
+      // Record status file snapshot after implementation
+      if (recorder) {
+        try {
+          const content = await fs.readFile(statusFilePath, 'utf-8');
+          await recorder.recordStatusFileSnapshot(content, `iter-${context.state.iteration}-impl`);
+          // Reload status file in case agent updated it
+          currentStatusFile = await parseStatusFileFromPath(statusFilePath);
+        } catch {
+          // Status file might not have been updated
+        }
+      }
+
+      // Check for cancellation
+      if (context.isCancelled()) {
+        await transitionTo('failed', 'Loop cancelled after implementation');
+        return {
+          success: false,
+          decision: null,
+          summary: `PLANNING cancelled after implementation in iteration ${context.state.iteration + 1}`,
+          completedMilestones,
+        };
+      }
+
+      // Step 2b: Coordinator Review Agent
+      await transitionTo('coordination', 'Coordinator reviewing implementation');
+      const coordResult = await this.executeCoordinationPhase(
+        context,
+        implResult,
+        currentMilestone,
+      );
+
+      if (!coordResult.success) {
+        log(`Coordination phase failed: ${coordResult.error}`);
+        context.incrementIteration();
+        continue;
+      }
+
+      // Parse coordinator output
+      const coordOutput = this.parseCoordinatorOutput(coordResult.output ?? '');
+
+      if (coordOutput.abandoned) {
+        log(`Coordinator signaled abandonment: ${coordOutput.abandonmentReason}`);
+        context.setError(`Abandoned: ${coordOutput.abandonmentReason}`);
+        await transitionTo('failed', 'Task abandoned by coordinator');
+        return {
+          success: false,
+          decision: 'ABANDONED',
+          summary: `PLANNING abandoned: ${coordOutput.abandonmentReason}`,
+          completedMilestones,
+        };
+      }
+
+      // Step 2c: Review Agents (sequential for M15)
+      let reviewOutputs: ReviewerOutput[] = [];
+      if (coordOutput.selectedReviewers.length > 0) {
+        await transitionTo('review', 'Running review agents');
+        reviewOutputs = await this.executeReviewPhase(
+          context,
+          coordOutput.selectedReviewers,
+          currentMilestone,
+        );
+
+        // Record status file snapshot after reviews
+        if (recorder) {
+          try {
+            const content = await fs.readFile(statusFilePath, 'utf-8');
+            await recorder.recordStatusFileSnapshot(
+              content,
+              `iter-${context.state.iteration}-review`,
+            );
+            currentStatusFile = await parseStatusFileFromPath(statusFilePath);
+          } catch {
+            // Status file might not have been updated
+          }
+        }
+      } else {
+        log('No reviewers selected, skipping review phase');
+      }
+
+      // Check for cancellation
+      if (context.isCancelled()) {
+        await transitionTo('failed', 'Loop cancelled after reviews');
+        return {
+          success: false,
+          decision: null,
+          summary: `PLANNING cancelled after reviews in iteration ${context.state.iteration + 1}`,
+          completedMilestones,
+        };
+      }
+
+      // Step 2d: Supervisor Agent
+      await transitionTo('supervision', 'Supervisor evaluating progress');
+      const supResult = await this.executeSupervisionPhase(
+        context,
+        currentMilestone,
+        reviewOutputs,
+        currentStatusFile,
+      );
+
+      if (!supResult.success) {
+        log(`Supervision phase failed: ${supResult.error}`);
+        context.incrementIteration();
+        continue;
+      }
+
+      // Parse supervisor output
+      const supOutput = this.parseSupervisorOutput(supResult.output ?? '');
+      lastDecision = supOutput.decision;
+
+      // Emit decision event
+      context.emit({
+        type: 'decision',
+        loopId: context.state.loopId,
+        decision: supOutput.decision,
+        reasoning: supOutput.reasoning,
+        timestamp: new Date(),
+      });
+
+      log(`Supervisor decision: ${supOutput.decision} - ${supOutput.reasoning}`);
+
+      // Record status file snapshot after supervision
+      if (recorder) {
+        try {
+          const content = await fs.readFile(statusFilePath, 'utf-8');
+          await recorder.recordStatusFileSnapshot(content, `iter-${context.state.iteration}-sup`);
+          currentStatusFile = await parseStatusFileFromPath(statusFilePath);
+        } catch {
+          // Status file might not have been updated
+        }
+      }
+
+      // Handle supervisor decision
+      switch (supOutput.decision) {
+        case 'CONTINUE_DEVELOPMENT':
+          log('Continuing development on current milestone');
+          context.incrementIteration();
+          break;
+
+        case 'NEW_REVIEW_ROUND':
+          log('Starting new review round');
+          // Don't increment iteration, go back to review phase
+          // In practice, we'll loop back and the coordinator will run again
+          context.incrementIteration();
+          break;
+
+        case 'MILESTONE_COMPLETE': {
+          log(`Milestone ${currentMilestone.id} completed`);
+          completedMilestones.push(currentMilestone.id);
+
+          // Advance to next milestone in status file
+          const updated = advanceToNextMilestone(currentStatusFile);
+          if (updated) {
+            currentStatusFile = updated;
+            await writeStatusFileToPath(statusFilePath, currentStatusFile);
+            context.setCurrentMilestone(currentStatusFile.document.currentMilestone);
+            log(`Advanced to milestone ${currentStatusFile.document.currentMilestone}`);
+
+            // Record snapshot after milestone advance
+            if (recorder) {
+              const content = await fs.readFile(statusFilePath, 'utf-8');
+              await recorder.recordStatusFileSnapshot(
+                content,
+                `milestone-${currentMilestone.id}-complete`,
+              );
+            }
+          } else {
+            // No more milestones
+            await transitionTo('completed', 'All milestones completed');
+            return {
+              success: true,
+              decision: 'DEVELOPMENT_COMPLETE',
+              summary: `PLANNING completed all ${completedMilestones.length} milestones`,
+              completedMilestones,
+            };
+          }
+          context.incrementIteration();
+          break;
+        }
+
+        case 'DEVELOPMENT_COMPLETE':
+          log('Development complete');
+          completedMilestones.push(currentMilestone.id);
+          await transitionTo('completed', 'Development complete');
+          return {
+            success: true,
+            decision: 'DEVELOPMENT_COMPLETE',
+            summary: `PLANNING completed in ${context.state.iteration + 1} iterations`,
+            completedMilestones,
+          };
+
+        case 'BLOCKED':
+          log('Development blocked, needs human intervention');
+          context.setError('Blocked: requires human intervention');
+          await transitionTo('paused', 'Development blocked');
+          return {
+            success: false,
+            decision: 'BLOCKED',
+            summary: `PLANNING blocked: ${supOutput.reasoning}`,
+            completedMilestones,
+          };
+
+        case 'ABANDONED':
+          log('Development abandoned');
+          context.setError(`Abandoned: ${supOutput.reasoning}`);
+          await transitionTo('failed', 'Development abandoned');
+          return {
+            success: false,
+            decision: 'ABANDONED',
+            summary: `PLANNING abandoned: ${supOutput.reasoning}`,
+            completedMilestones,
+          };
+
+        default:
+          log(`Unknown supervisor decision: ${supOutput.decision}`);
+          context.incrementIteration();
+      }
+    }
+
+    // Max iterations reached
+    log(`Max iterations (${config.maxIterations}) reached`);
+    await transitionTo('failed', 'Max iterations reached');
+    return {
+      success: false,
+      decision: lastDecision,
+      summary: `PLANNING stopped after ${config.maxIterations} iterations`,
+      completedMilestones,
+    };
+  }
+
+  /**
+   * Executes the implementation phase.
+   */
+  private async executeImplementationPhase(
+    context: StrategyExecutionContext,
+    milestone: Milestone,
+    statusFile: StatusFile,
+  ): Promise<PhaseResult> {
+    const { config, apiClient, recorder, emit } = context;
+
+    // Build implementation prompt
+    const prompt = this.buildImplementationPrompt(config.prompt, milestone, statusFile);
+
+    // Create task
+    const taskRequest = this.createTaskRequest(context, 'implementation', prompt);
+
+    if (recorder) {
+      await recorder.recordApiRequest({
+        method: 'POST',
+        url: '/tasks',
+        body: taskRequest,
+      });
+    }
+
+    const response = await apiClient.createTask(taskRequest);
+
+    if (recorder) {
+      await recorder.recordApiResponse({
+        method: 'POST',
+        url: '/tasks',
+        status: 200,
+        body: response,
+      });
+    }
+
+    const sessionId = response.session_ids[0];
+    if (!sessionId) {
+      return { success: false, sessionId: '', status: 'failed', error: 'No session ID returned' };
+    }
+
+    context.setActiveSessionId(sessionId);
+    context.addSessionId(sessionId);
+
+    emit({
+      type: 'session_start',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'implementation',
+      iteration: context.state.iteration,
+      timestamp: new Date(),
+    });
+
+    let sessionDir: string | undefined;
+    if (recorder) {
+      sessionDir = await recorder.startSession(
+        sessionId,
+        'implementation',
+        context.state.iteration,
+      );
+      await recorder.recordSessionPrompt(sessionDir, prompt);
+    }
+
+    const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
+    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
+
+    const statusEvents = events.filter(e => e.type === 'status');
+    const lastStatusEvent = statusEvents[statusEvents.length - 1];
+    const finalStatus = lastStatusEvent?.status ?? 'unknown';
+
+    context.setActiveSessionId(null);
+
+    emit({
+      type: 'session_end',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'implementation',
+      status: finalStatus,
+      timestamp: new Date(),
+    });
+
+    if (recorder && sessionDir) {
+      for (const event of events) {
+        await recorder.recordSseEvent(event);
+        await recorder.recordSessionTranscriptEvent(sessionDir, event);
+      }
+      await recorder.endSession(sessionDir, {
+        sessionId,
+        role: 'implementation',
+        iteration: context.state.iteration,
+        status: finalStatus,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+      });
+    }
+
+    return {
+      success: finalStatus === 'completed',
+      sessionId,
+      status: finalStatus,
+      error: finalStatus !== 'completed' ? `Session ended with status: ${finalStatus}` : undefined,
+    };
+  }
+
+  /**
+   * Executes the coordination phase.
+   */
+  private async executeCoordinationPhase(
+    context: StrategyExecutionContext,
+    implResult: PhaseResult,
+    milestone: Milestone,
+  ): Promise<PhaseResult> {
+    const { config, apiClient, recorder, emit } = context;
+
+    // Build coordinator prompt
+    const prompt = this.buildCoordinatorPrompt(implResult, milestone);
+
+    // Create task
+    const taskRequest = this.createTaskRequest(context, 'coordinator', prompt);
+
+    if (recorder) {
+      await recorder.recordApiRequest({
+        method: 'POST',
+        url: '/tasks',
+        body: taskRequest,
+      });
+    }
+
+    const response = await apiClient.createTask(taskRequest);
+
+    if (recorder) {
+      await recorder.recordApiResponse({
+        method: 'POST',
+        url: '/tasks',
+        status: 200,
+        body: response,
+      });
+    }
+
+    const sessionId = response.session_ids[0];
+    if (!sessionId) {
+      return { success: false, sessionId: '', status: 'failed', error: 'No session ID returned' };
+    }
+
+    context.setActiveSessionId(sessionId);
+    context.addSessionId(sessionId);
+
+    emit({
+      type: 'session_start',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'coordinator',
+      iteration: context.state.iteration,
+      timestamp: new Date(),
+    });
+
+    let sessionDir: string | undefined;
+    if (recorder) {
+      sessionDir = await recorder.startSession(sessionId, 'coordinator', context.state.iteration);
+      await recorder.recordSessionPrompt(sessionDir, prompt);
+    }
+
+    const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
+    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
+
+    const statusEvents = events.filter(e => e.type === 'status');
+    const lastStatusEvent = statusEvents[statusEvents.length - 1];
+    const finalStatus = lastStatusEvent?.status ?? 'unknown';
+
+    context.setActiveSessionId(null);
+
+    emit({
+      type: 'session_end',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'coordinator',
+      status: finalStatus,
+      timestamp: new Date(),
+    });
+
+    if (recorder && sessionDir) {
+      for (const event of events) {
+        await recorder.recordSseEvent(event);
+        await recorder.recordSessionTranscriptEvent(sessionDir, event);
+      }
+      await recorder.endSession(sessionDir, {
+        sessionId,
+        role: 'coordinator',
+        iteration: context.state.iteration,
+        status: finalStatus,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+      });
+    }
+
+    // Try to read coordinator output
+    let output: string | undefined;
+    try {
+      output = await fs.readFile('/tmp/coordinator_output.json', 'utf-8');
+    } catch {
+      // Output file might not exist
+    }
+
+    return {
+      success: finalStatus === 'completed',
+      sessionId,
+      status: finalStatus,
+      output,
+      error: finalStatus !== 'completed' ? `Session ended with status: ${finalStatus}` : undefined,
+    };
+  }
+
+  /**
+   * Executes the review phase with sequential reviewers.
+   */
+  private async executeReviewPhase(
+    context: StrategyExecutionContext,
+    reviewers: string[],
+    milestone: Milestone,
+  ): Promise<ReviewerOutput[]> {
+    const outputs: ReviewerOutput[] = [];
+
+    for (const reviewerType of reviewers) {
+      const result = await this.executeReviewer(context, reviewerType, milestone);
+      if (result) {
+        outputs.push(result);
+      }
+    }
+
+    return outputs;
+  }
+
+  /**
+   * Executes a single reviewer.
+   */
+  private async executeReviewer(
+    context: StrategyExecutionContext,
+    reviewerType: string,
+    milestone: Milestone,
+  ): Promise<ReviewerOutput | null> {
+    const { config, apiClient, recorder, emit, log } = context;
+
+    log(`Running reviewer: ${reviewerType}`);
+
+    // Build reviewer prompt
+    const prompt = this.buildReviewerPrompt(reviewerType, milestone);
+
+    // Create task
+    const taskRequest = this.createTaskRequest(context, 'reviewer', prompt, { reviewerType });
+
+    if (recorder) {
+      await recorder.recordApiRequest({
+        method: 'POST',
+        url: '/tasks',
+        body: taskRequest,
+      });
+    }
+
+    const response = await apiClient.createTask(taskRequest);
+
+    if (recorder) {
+      await recorder.recordApiResponse({
+        method: 'POST',
+        url: '/tasks',
+        status: 200,
+        body: response,
+      });
+    }
+
+    const sessionId = response.session_ids[0];
+    if (!sessionId) {
+      log(`No session ID returned for reviewer ${reviewerType}`);
+      return null;
+    }
+
+    context.setActiveSessionId(sessionId);
+    context.addSessionId(sessionId);
+
+    emit({
+      type: 'session_start',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'reviewer',
+      iteration: context.state.iteration,
+      timestamp: new Date(),
+    });
+
+    let sessionDir: string | undefined;
+    if (recorder) {
+      sessionDir = await recorder.startSession(sessionId, 'reviewer', context.state.iteration);
+      await recorder.recordSessionPrompt(sessionDir, prompt);
+    }
+
+    const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
+    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
+
+    const statusEvents = events.filter(e => e.type === 'status');
+    const lastStatusEvent = statusEvents[statusEvents.length - 1];
+    const finalStatus = lastStatusEvent?.status ?? 'unknown';
+
+    context.setActiveSessionId(null);
+
+    emit({
+      type: 'session_end',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'reviewer',
+      status: finalStatus,
+      timestamp: new Date(),
+    });
+
+    if (recorder && sessionDir) {
+      for (const event of events) {
+        await recorder.recordSseEvent(event);
+        await recorder.recordSessionTranscriptEvent(sessionDir, event);
+      }
+      await recorder.endSession(sessionDir, {
+        sessionId,
+        role: 'reviewer',
+        iteration: context.state.iteration,
+        status: finalStatus,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+      });
+    }
+
+    if (finalStatus !== 'completed') {
+      log(`Reviewer ${reviewerType} failed with status: ${finalStatus}`);
+      return null;
+    }
+
+    // Try to read reviewer output
+    try {
+      const output = await fs.readFile('/tmp/reviewer_output.json', 'utf-8');
+      return JSON.parse(output);
+    } catch {
+      return {
+        reviewerType,
+        fixesApplied: [],
+        blockingIssues: [],
+        warnings: [],
+      };
+    }
+  }
+
+  /**
+   * Executes the supervision phase.
+   */
+  private async executeSupervisionPhase(
+    context: StrategyExecutionContext,
+    milestone: Milestone,
+    reviewOutputs: ReviewerOutput[],
+    _statusFile: StatusFile,
+  ): Promise<PhaseResult> {
+    const { config, apiClient, recorder, emit } = context;
+
+    // Build supervisor prompt
+    const prompt = this.buildSupervisorPrompt(milestone, reviewOutputs, _statusFile);
+
+    // Create task
+    const taskRequest = this.createTaskRequest(context, 'supervisor', prompt);
+
+    if (recorder) {
+      await recorder.recordApiRequest({
+        method: 'POST',
+        url: '/tasks',
+        body: taskRequest,
+      });
+    }
+
+    const response = await apiClient.createTask(taskRequest);
+
+    if (recorder) {
+      await recorder.recordApiResponse({
+        method: 'POST',
+        url: '/tasks',
+        status: 200,
+        body: response,
+      });
+    }
+
+    const sessionId = response.session_ids[0];
+    if (!sessionId) {
+      return { success: false, sessionId: '', status: 'failed', error: 'No session ID returned' };
+    }
+
+    context.setActiveSessionId(sessionId);
+    context.addSessionId(sessionId);
+
+    emit({
+      type: 'session_start',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'supervisor',
+      iteration: context.state.iteration,
+      timestamp: new Date(),
+    });
+
+    let sessionDir: string | undefined;
+    if (recorder) {
+      sessionDir = await recorder.startSession(sessionId, 'supervisor', context.state.iteration);
+      await recorder.recordSessionPrompt(sessionDir, prompt);
+    }
+
+    const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
+    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
+
+    const statusEvents = events.filter(e => e.type === 'status');
+    const lastStatusEvent = statusEvents[statusEvents.length - 1];
+    const finalStatus = lastStatusEvent?.status ?? 'unknown';
+
+    context.setActiveSessionId(null);
+
+    emit({
+      type: 'session_end',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'supervisor',
+      status: finalStatus,
+      timestamp: new Date(),
+    });
+
+    if (recorder && sessionDir) {
+      for (const event of events) {
+        await recorder.recordSseEvent(event);
+        await recorder.recordSessionTranscriptEvent(sessionDir, event);
+      }
+      await recorder.endSession(sessionDir, {
+        sessionId,
+        role: 'supervisor',
+        iteration: context.state.iteration,
+        status: finalStatus,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+      });
+    }
+
+    // Try to read supervisor output
+    let output: string | undefined;
+    try {
+      output = await fs.readFile('/tmp/supervisor_decision.json', 'utf-8');
+    } catch {
+      // Output file might not exist
+    }
+
+    return {
+      success: finalStatus === 'completed',
+      sessionId,
+      status: finalStatus,
+      output,
+      error: finalStatus !== 'completed' ? `Session ended with status: ${finalStatus}` : undefined,
+    };
+  }
+
+  // ===========================================================================
+  // Helper Methods
+  // ===========================================================================
+
+  /**
+   * Finds the status file path.
+   */
+  private findStatusFilePath(config: StrategyExecutionContext['config']): string {
+    if (config.statusFilePath) {
+      return config.statusFilePath;
+    }
+    // Default to workspace/.status.org
+    return path.join(config.workspace, '.status.org');
+  }
+
+  /**
+   * Creates a task request for a specific role.
+   */
+  private createTaskRequest(
+    context: StrategyExecutionContext,
+    role: SessionRole,
+    prompt: string,
+    extra?: Record<string, string>,
+  ): CreateTaskRequest {
+    const { config, state } = context;
+
+    return {
+      prompt,
+      repo: {
+        mode: 'none' as const,
+      },
+      runtime: {
+        type: 'local' as const,
+      },
+      agent: {
+        type: config.agentType,
+        version: 'latest',
+        settings: {
+          model: config.model,
+        },
+      },
+      workspace_path: config.workspace,
+      working_copy_mode: config.workingCopyMode,
+      output: {
+        format: 'stream-json' as const,
+        flavor: 'ah' as const,
+        nonInteractive: true,
+      },
+      labels: {
+        'loop-driver': 'true',
+        'loop-id': state.loopId,
+        role,
+        iteration: String(state.iteration),
+        strategy: 'PLANNING',
+        ...extra,
+      },
+    };
+  }
+
+  /**
+   * Builds the implementation prompt.
+   */
+  private buildImplementationPrompt(
+    taskPrompt: string,
+    milestone: Milestone,
+    _statusFile: StatusFile,
+  ): string {
+    const deliverables = milestone.deliverables
+      .map((d, i) => `${i + 1}. [${d.completed ? 'x' : ' '}] ${d.description}`)
+      .join('\n');
+
+    const verification = milestone.verification
+      .map(v => `- ${v.testName}: ${v.description} (${v.status})`)
+      .join('\n');
+
+    return `# Implementation Task
+
+## Original Task
+${taskPrompt}
+
+## Current Milestone: ${milestone.id} - ${milestone.name}
+Status: ${milestone.status}
+
+## Deliverables to Complete
+${deliverables}
+
+## Verification Criteria
+${verification}
+
+## Instructions
+1. Work on the deliverables listed above
+2. Run tests to verify your changes
+3. Update the status file with completed deliverables
+4. Focus on quality and correctness
+
+## Important
+- Update the status file (.status.org) as you complete deliverables
+- Mark deliverables as [x] when completed
+- Ensure all verification tests pass before considering the milestone complete
+`;
+  }
+
+  /**
+   * Builds the coordinator prompt.
+   */
+  private buildCoordinatorPrompt(implResult: PhaseResult, milestone: Milestone): string {
+    return `# Coordinator Review Task
+
+## Context
+The implementation agent has completed its work on milestone ${milestone.id}: ${milestone.name}.
+Implementation session status: ${implResult.status}
+
+## Your Task
+1. Review the changes made by the implementation agent
+2. Determine which reviewers should examine the changes
+3. If the implementation appears to have failed completely, you may signal abandonment
+
+## Available Reviewers
+- code-quality: Reviews code style, patterns, and best practices
+- security: Reviews for security vulnerabilities
+- testing: Reviews test coverage and quality
+- documentation: Reviews documentation completeness
+
+## Output Format
+Write a JSON file to /tmp/coordinator_output.json with this structure:
+{
+  "selectedReviewers": ["reviewer1", "reviewer2"],
+  "reasoning": "explanation of why these reviewers were selected",
+  "abandoned": false
+}
+
+Or if abandoning:
+{
+  "selectedReviewers": [],
+  "reasoning": "",
+  "abandoned": true,
+  "abandonmentReason": "explanation of why the task cannot proceed"
+}
+`;
+  }
+
+  /**
+   * Builds a reviewer prompt.
+   */
+  private buildReviewerPrompt(reviewerType: string, milestone: Milestone): string {
+    const reviewerInstructions: Record<string, string> = {
+      'code-quality': 'Review the code for style, patterns, and best practices. Fix any issues.',
+      security: 'Review the code for security vulnerabilities. Fix any issues found.',
+      testing: 'Review test coverage and quality. Add missing tests or improve existing ones.',
+      documentation: 'Review documentation completeness. Update or add documentation as needed.',
+    };
+
+    const instructions =
+      reviewerInstructions[reviewerType] ?? 'Review the code and fix any issues.';
+
+    return `# ${reviewerType} Review Task
+
+## Context
+Reviewing changes for milestone ${milestone.id}: ${milestone.name}
+
+## Your Task
+${instructions}
+
+## Output Format
+Write a JSON file to /tmp/reviewer_output.json with this structure:
+{
+  "reviewerType": "${reviewerType}",
+  "fixesApplied": ["description of fix 1", "description of fix 2"],
+  "blockingIssues": ["issue that must be fixed before proceeding"],
+  "warnings": ["non-blocking concerns"]
+}
+
+## Important
+- Make fixes directly in the code where possible
+- Document all changes in your output
+- Blocking issues should only be used for critical problems
+`;
+  }
+
+  /**
+   * Builds the supervisor prompt.
+   */
+  private buildSupervisorPrompt(
+    milestone: Milestone,
+    reviewOutputs: ReviewerOutput[],
+    _statusFile: StatusFile,
+  ): string {
+    const reviewSummary = reviewOutputs
+      .map(
+        r =>
+          `### ${r.reviewerType}\n- Fixes: ${r.fixesApplied.length}\n- Blocking: ${r.blockingIssues.length}\n- Warnings: ${r.warnings.length}`,
+      )
+      .join('\n\n');
+
+    const blockingIssues = reviewOutputs.flatMap(r => r.blockingIssues);
+
+    return `# Supervisor Decision Task
+
+## Current Milestone: ${milestone.id} - ${milestone.name}
+
+## Review Summary
+${reviewSummary || 'No reviews conducted'}
+
+## Blocking Issues
+${blockingIssues.length > 0 ? blockingIssues.map(i => `- ${i}`).join('\n') : 'None'}
+
+## Your Task
+Evaluate the current state and decide the next action:
+
+1. **CONTINUE_DEVELOPMENT**: More implementation work needed on this milestone
+2. **NEW_REVIEW_ROUND**: Request additional reviews with different reviewers
+3. **MILESTONE_COMPLETE**: All deliverables done and verified, advance to next milestone
+4. **DEVELOPMENT_COMPLETE**: All milestones are complete, task finished
+5. **BLOCKED**: Cannot proceed without human intervention
+6. **ABANDONED**: Task cannot be completed
+
+## Output Format
+Write a JSON file to /tmp/supervisor_decision.json with this structure:
+{
+  "decision": "CONTINUE_DEVELOPMENT | NEW_REVIEW_ROUND | MILESTONE_COMPLETE | DEVELOPMENT_COMPLETE | BLOCKED | ABANDONED",
+  "reasoning": "detailed explanation of your decision"
+}
+
+## Decision Guidelines
+- Choose MILESTONE_COMPLETE only if all deliverables are checked and tests pass
+- Choose CONTINUE_DEVELOPMENT if there are unfixed blocking issues
+- Choose NEW_REVIEW_ROUND if reviews were incomplete or you need different reviewers
+- Choose BLOCKED if waiting on external resources or human input
+- Choose ABANDONED only as a last resort when the task is clearly impossible
+`;
+  }
+
+  /**
+   * Parses coordinator output.
+   */
+  private parseCoordinatorOutput(output: string): CoordinatorOutput {
+    try {
+      const parsed = JSON.parse(output);
+      return {
+        selectedReviewers: parsed.selectedReviewers ?? [],
+        reasoning: parsed.reasoning ?? '',
+        abandoned: parsed.abandoned ?? false,
+        abandonmentReason: parsed.abandonmentReason,
+      };
+    } catch {
+      return {
+        selectedReviewers: ['code-quality'],
+        reasoning: 'Default reviewer selection due to parse failure',
+      };
+    }
+  }
+
+  /**
+   * Parses supervisor output.
+   */
+  private parseSupervisorOutput(output: string): SupervisorOutput {
+    try {
+      const parsed = JSON.parse(output);
+      return {
+        decision: parsed.decision ?? 'CONTINUE_DEVELOPMENT',
+        reasoning: parsed.reasoning ?? 'No reasoning provided',
+        statusUpdates: parsed.statusUpdates,
+      };
+    } catch {
+      return {
+        decision: 'CONTINUE_DEVELOPMENT',
+        reasoning: 'Default decision due to parse failure',
+      };
+    }
+  }
+}
+
+/**
+ * Creates a new PLANNING strategy instance.
+ *
+ * @returns Configured PLANNING strategy
+ */
+export function createPlanningStrategy(): PlanningStrategy {
+  return new PlanningStrategy();
+}

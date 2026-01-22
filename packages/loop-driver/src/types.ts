@@ -313,30 +313,157 @@ export interface LoopSession {
 // =============================================================================
 
 /**
+ * Planning hints for the PLANNING strategy.
+ *
+ * Provides the implementation agent with structured guidance
+ * on how to approach the task.
+ */
+export interface PlanningHints {
+  /** Suggested milestones for the status file (e.g., ["M1: Core data model", "M2: API endpoints"]) */
+  suggestedMilestones: string[];
+
+  /** Estimated complexity of the task */
+  estimatedComplexity: 'low' | 'medium' | 'high';
+
+  /** Key technical challenges to address (optional) */
+  keyTechnicalChallenges?: string[] | undefined;
+}
+
+/**
+ * Configuration for CUSTOM loop execution.
+ *
+ * Describes the specialized iteration pattern for exploratory
+ * or systematic tasks like bug hunting or security audits.
+ */
+export interface CustomLoopConfig {
+  /** Type of custom loop */
+  loopType: 'bug_hunt' | 'security_audit' | 'spec_validation' | 'performance_tuning' | 'custom';
+
+  /** Maximum iterations before forced termination (required for safety) */
+  maxIterations: number;
+
+  /** Optional path to focus on within the workspace */
+  targetPath?: string | undefined;
+
+  /** Human-readable description of the loop behavior */
+  description: string;
+
+  /** Custom stopping conditions (for 'custom' loopType) */
+  stoppingConditions?: string[] | undefined;
+}
+
+/**
+ * Configuration for SPEC_WRITING strategy.
+ *
+ * Determines the depth and scope of specification generation.
+ */
+export interface SpecWritingConfig {
+  /** Type of specification process */
+  specType: 'quick' | 'deep';
+
+  /** Brief description for the spec writing process */
+  productBrief?: string | undefined;
+
+  /** Scope of the specification */
+  scope?: 'product' | 'subsystem' | 'feature' | undefined;
+
+  /** Document tiers to generate (1-5 per Document Taxonomy) */
+  documentTiers?: number[] | undefined;
+
+  /** Research areas to focus on */
+  researchAreas?: ('market' | 'technical' | 'compliance')[] | undefined;
+}
+
+/**
  * Output from the Start-Up Agent's strategy selection.
+ *
+ * The Start-Up Agent analyzes the task prompt and repository context
+ * to select the optimal execution strategy. This decision includes
+ * strategy-specific hints that guide subsequent phases.
+ *
+ * @see specs/Public/Long-Horizon-Task-Execution.md - Execution strategies section
  */
 export interface StartupDecision {
   /** Selected execution strategy */
   strategy: Strategy;
 
-  /** Reasoning for the strategy selection */
+  /** Detailed reasoning for the strategy selection */
   reasoning: string;
 
-  /** Custom loop modifications (for CUSTOM strategy) */
-  customLoop?: Record<string, unknown>;
+  /**
+   * Planning hints for PLANNING strategy.
+   *
+   * Provides suggested milestones and complexity assessment
+   * to help structure the status file creation.
+   */
+  planningHints?: PlanningHints | undefined;
 
-  /** Planning hints (for PLANNING strategy) */
-  planningHints?: string[];
+  /**
+   * Research questions for RESEARCH strategy.
+   *
+   * Specific questions that should be answered before
+   * proceeding with implementation planning.
+   */
+  researchQuestions?: string[] | undefined;
 
-  /** Research questions (for RESEARCH strategy) */
-  researchQuestions?: string[];
+  /**
+   * Custom loop configuration for CUSTOM strategy.
+   *
+   * Defines the specialized iteration pattern and
+   * stopping conditions for exploratory tasks.
+   */
+  customLoopConfig?: CustomLoopConfig | undefined;
 
-  /** Spec writing guidance (for SPEC_WRITING strategy) */
-  specWriting?: {
-    focusAreas: string[];
-    deliverables: string[];
-  };
+  /**
+   * Spec writing configuration for SPEC_WRITING strategy.
+   *
+   * Determines the scope and depth of specification
+   * generation before implementation begins.
+   */
+  specWritingConfig?: SpecWritingConfig | undefined;
 }
+
+/**
+ * Zod schema for validating StartupDecision from agent output.
+ *
+ * Used to parse and validate the JSON output from the Start-Up Agent.
+ */
+export const StartupDecisionSchema = z.object({
+  strategy: Strategy,
+  reasoning: z.string(),
+  planningHints: z
+    .object({
+      suggestedMilestones: z.array(z.string()),
+      estimatedComplexity: z.enum(['low', 'medium', 'high']),
+      keyTechnicalChallenges: z.array(z.string()).optional(),
+    })
+    .optional(),
+  researchQuestions: z.array(z.string()).optional(),
+  customLoopConfig: z
+    .object({
+      loopType: z.enum([
+        'bug_hunt',
+        'security_audit',
+        'spec_validation',
+        'performance_tuning',
+        'custom',
+      ]),
+      maxIterations: z.number().int().positive(),
+      targetPath: z.string().optional(),
+      description: z.string(),
+      stoppingConditions: z.array(z.string()).optional(),
+    })
+    .optional(),
+  specWritingConfig: z
+    .object({
+      specType: z.enum(['quick', 'deep']),
+      productBrief: z.string().optional(),
+      scope: z.enum(['product', 'subsystem', 'feature']).optional(),
+      documentTiers: z.array(z.number().int().min(1).max(5)).optional(),
+      researchAreas: z.array(z.enum(['market', 'technical', 'compliance'])).optional(),
+    })
+    .optional(),
+});
 
 // =============================================================================
 // Status File Types
@@ -512,6 +639,265 @@ export interface ProgressEvent {
   loopId: string;
   message: string;
   timestamp: Date;
+}
+
+// =============================================================================
+// Execution Strategy Types
+// =============================================================================
+
+/**
+ * Interface for execution strategies.
+ *
+ * Strategies determine how the loop driver executes tasks based on the
+ * Start-Up Agent's decision. Each strategy implements a different execution
+ * flow optimized for specific task types.
+ *
+ * Available strategies:
+ * - ONE_OFF: Single session, direct completion
+ * - PLANNING: Creates status.org, enters main 4-step loop
+ * - RESEARCH: Extended research phase before implementation
+ * - CUSTOM: User-defined loop modifications
+ * - SPEC_WRITING: Specification writing before implementation
+ *
+ * @see specs/Public/Long-Horizon-Task-Execution.md
+ */
+export interface ExecutionStrategy {
+  /** Strategy name for logging and identification */
+  readonly name: Strategy;
+
+  /**
+   * Executes the strategy.
+   *
+   * @param context - Execution context with driver, decision, and config
+   * @returns Loop execution result
+   */
+  execute(context: StrategyExecutionContext): Promise<StrategyResult>;
+}
+
+/**
+ * Context provided to strategy execution.
+ *
+ * Contains all the information a strategy needs to execute, including
+ * access to the API client, configuration, and state management helpers.
+ */
+export interface StrategyExecutionContext {
+  /** Loop configuration */
+  config: LoopConfig;
+
+  /** Start-Up Agent's decision with strategy-specific hints */
+  decision: StartupDecision;
+
+  /** Current loop state (read-only, use helpers to modify) */
+  state: Readonly<LoopState>;
+
+  /** API client for REST API calls */
+  apiClient: StrategyApiClient;
+
+  /** Optional dump recorder for capturing activity */
+  recorder: StrategyDumpRecorder | null;
+
+  /** Optional feedback manager for human-in-the-loop interactions */
+  feedbackManager?: StrategyFeedbackManager | undefined;
+
+  /** Helper to transition to a new phase */
+  transitionTo: (phase: LoopPhase, reason: string, decision?: SupervisorDecision) => Promise<void>;
+
+  /** Helper to emit a loop event */
+  emit: (event: LoopEvent) => void;
+
+  /** Helper to log messages */
+  log: (message: string) => void;
+
+  /** Helper to increment iteration counter */
+  incrementIteration: () => void;
+
+  /** Helper to set current milestone */
+  setCurrentMilestone: (milestoneId: string | null) => void;
+
+  /** Helper to add a session ID to the list */
+  addSessionId: (sessionId: string) => void;
+
+  /** Helper to set/clear the active session ID */
+  setActiveSessionId: (sessionId: string | null) => void;
+
+  /** Helper to set error message */
+  setError: (error: string | null) => void;
+
+  /** Helper to update strategy in state */
+  setStrategy: (strategy: Strategy) => void;
+
+  /** Check if the loop has been cancelled */
+  isCancelled: () => boolean;
+
+  /**
+   * Pause checkpoint - should be called at safe points in the loop.
+   * Returns true if execution should continue, false if cancelled.
+   */
+  pauseCheckpoint: () => Promise<boolean>;
+
+  /**
+   * Check for pending feedback and deliver to current session.
+   * Should be called before each phase to ensure feedback is delivered.
+   */
+  checkAndDeliverFeedback: () => Promise<StrategyFeedbackRecord[]>;
+}
+
+/**
+ * Feedback record type for strategies.
+ */
+export interface StrategyFeedbackRecord {
+  request: {
+    id: string;
+    question: string;
+    type: string;
+    priority: string;
+  };
+  response?: {
+    value: string;
+    notes?: string;
+  };
+}
+
+/**
+ * Feedback manager interface for strategies.
+ */
+export interface StrategyFeedbackManager {
+  /**
+   * Creates a new feedback request.
+   */
+  createRequest(request: {
+    type: 'question' | 'options' | 'confirmation' | 'information';
+    question: string;
+    context?: string | undefined;
+    priority?: 'low' | 'normal' | 'high' | 'critical' | undefined;
+    options?: Array<{ id: string; label: string; description?: string | undefined }> | undefined;
+    timeoutMs?: number | undefined;
+  }): Promise<{ id: string }>;
+
+  /**
+   * Checks if there are pending feedback requests.
+   */
+  hasPendingRequests(): boolean;
+
+  /**
+   * Gets pending request count.
+   */
+  getPendingRequests(): Array<{ id: string; question: string }>;
+
+  /**
+   * Waits for a specific feedback response.
+   */
+  waitForResponse(
+    requestId: string,
+    timeoutMs?: number | undefined,
+  ): Promise<{ value: string; notes?: string | undefined } | null>;
+}
+
+/**
+ * API client interface for strategies.
+ *
+ * Provides a subset of ApiClient methods that strategies need.
+ */
+export interface StrategyApiClient {
+  createTask(request: CreateTaskRequest): Promise<CreateTaskResponse>;
+  getSession(id: string): Promise<StrategySession>;
+  cancelSession(id: string): Promise<void>;
+  sendMessage(id: string, message: string): Promise<{ status: string }>;
+  getSessionEventsUrl(id: string): string;
+}
+
+/**
+ * Simplified session type for strategy use.
+ */
+export interface StrategySession {
+  id: string;
+  status: string;
+}
+
+/**
+ * Create task request type for strategies.
+ */
+export interface CreateTaskRequest {
+  prompt: string;
+  repo: Repository;
+  runtime: Runtime;
+  agent: AgentConfig;
+  workspace_path?: string;
+  working_copy_mode?: string;
+  delivery?: Delivery;
+  output: OutputConfig;
+  labels?: Record<string, string>;
+  webhooks?: Array<{
+    event: string;
+    url: string;
+  }>;
+}
+
+/**
+ * Create task response type for strategies.
+ */
+export interface CreateTaskResponse {
+  session_ids: string[];
+  status: string;
+  links: {
+    self: string;
+    events: string;
+    logs: string;
+  };
+}
+
+/**
+ * Dump recorder interface for strategies.
+ *
+ * Provides a subset of DumpRecorder methods that strategies need.
+ */
+export interface StrategyDumpRecorder {
+  recordApiRequest(request: { method: string; url: string; body?: unknown }): Promise<void>;
+  recordApiResponse(response: {
+    method: string;
+    url: string;
+    status: number;
+    body?: unknown;
+  }): Promise<void>;
+  recordSseEvent(event: unknown): Promise<void>;
+  startSession(sessionId: string, role: SessionRole, iteration: number): Promise<string>;
+  recordSessionPrompt(sessionDir: string, prompt: string): Promise<void>;
+  recordSessionTranscriptEvent(sessionDir: string, event: unknown): Promise<void>;
+  endSession(
+    sessionDir: string,
+    result: {
+      sessionId: string;
+      role: SessionRole;
+      iteration: number;
+      status: string;
+      startedAt: string;
+      endedAt: string;
+      exitReason?: string;
+      error?: string;
+    },
+  ): Promise<void>;
+  recordStatusFileSnapshot(content: string, label: string): Promise<string>;
+  /** Record a feedback request to the dump */
+  recordFeedbackRequest(feedbackId: string, request: Record<string, unknown>): Promise<void>;
+  /** Record a feedback response to the dump */
+  recordFeedbackResponse(feedbackId: string, response: Record<string, unknown>): Promise<void>;
+}
+
+/**
+ * Result from strategy execution.
+ */
+export interface StrategyResult {
+  /** Whether the strategy completed successfully */
+  success: boolean;
+
+  /** Final supervisor decision (if applicable) */
+  decision: SupervisorDecision | null;
+
+  /** Summary of what was accomplished */
+  summary: string;
+
+  /** Milestones that were completed during execution */
+  completedMilestones: string[];
 }
 
 // =============================================================================

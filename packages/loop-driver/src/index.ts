@@ -55,7 +55,13 @@ export {
 
   // Session types
   type LoopSession,
+
+  // Start-Up Agent types
   type StartupDecision,
+  type PlanningHints,
+  type CustomLoopConfig,
+  type SpecWritingConfig,
+  StartupDecisionSchema,
 
   // Status file types
   type StatusFile,
@@ -81,13 +87,26 @@ export {
   type Delivery,
   type OutputConfig,
   type ApiError,
+
+  // Strategy types (re-exported from types.ts for convenience)
+  type StrategyApiClient,
+  type StrategySession,
+  type StrategyDumpRecorder,
+  type CreateTaskRequest as StrategyCreateTaskRequest,
+  type CreateTaskResponse as StrategyCreateTaskResponse,
 } from './types.js';
 
 // =============================================================================
 // Loop Driver
 // =============================================================================
 
-export { LoopDriver, createLoopDriver, type LoopEventHandler } from './driver.js';
+export {
+  LoopDriver,
+  createLoopDriver,
+  type LoopEventHandler,
+  type DriverStatus,
+  type PersistedLoopState,
+} from './driver.js';
 
 // =============================================================================
 // REST API Client
@@ -180,3 +199,139 @@ export {
 } from './dump/recorder.js';
 
 export { generateSummary, readSummary } from './dump/summary.js';
+
+// =============================================================================
+// Start-Up Agent (Phase 0)
+// =============================================================================
+
+export {
+  StartupAgent,
+  createStartupAgent,
+  executeStartupAgent,
+  StartupAgentError,
+  type StartupAgentOptions,
+  type StartupAgentResult,
+} from './phases/startup.js';
+
+// =============================================================================
+// Prompt Templates
+// =============================================================================
+
+export {
+  // Prompt builders
+  buildStartupPrompt,
+  buildStaticSection,
+  buildRepositorySection,
+  buildTaskSection,
+  buildMinimalRepositoryContext,
+
+  // Strategy suggestion helpers
+  suggestStrategy,
+
+  // Types
+  type RepositoryContext,
+  type StartupPromptOptions,
+} from './prompts/startup-prompt.js';
+
+export {
+  // Planning prompt builders
+  buildPlanningPrompt,
+  buildMinimalPlanningPrompt,
+  extractMilestoneSuggestions,
+  isValidStatusFilePath,
+
+  // Types
+  type PlanningPromptOptions,
+} from './prompts/planning-prompt.js';
+
+// =============================================================================
+// State Machine
+// =============================================================================
+
+export {
+  LoopStateMachine,
+  createStateMachine,
+  createStateMachineForDump,
+  readTransitionLog,
+  getPhaseDescription,
+  getDecisionDescription,
+  type SerializableLoopState,
+  type StateTransitionEvent,
+  type StateMachineConfig,
+} from './state-machine.js';
+
+// =============================================================================
+// Feedback System
+// =============================================================================
+
+export {
+  // Types
+  type FeedbackType,
+  type FeedbackStatus,
+  type FeedbackPriority,
+  type FeedbackOption,
+  type FeedbackRequest,
+  type FeedbackResponse,
+  type FeedbackRecord,
+  type FeedbackEvent,
+  type CreateFeedbackRequest,
+  type SubmitFeedbackResponse,
+  type FeedbackSystemMessage,
+
+  // Manager
+  FeedbackManager,
+  createFeedbackManager,
+  formatFeedbackForStatusFile,
+  formatFeedbackSystemMessage,
+  formatFeedbackAsText,
+  type FeedbackManagerConfig,
+  type FeedbackEventHandler,
+} from './feedback/index.js';
+
+// =============================================================================
+// Agent Prompts
+// =============================================================================
+
+export {
+  // Implementation prompt
+  buildImplementationPrompt,
+  buildMinimalImplementationPrompt,
+  type ImplementationPromptOptions,
+
+  // Coordinator prompt
+  buildCoordinatorPrompt,
+  buildMinimalCoordinatorPrompt,
+  AVAILABLE_REVIEWERS,
+  type CoordinatorPromptOptions,
+
+  // Review prompt
+  buildReviewPrompt,
+  buildMinimalReviewPrompt,
+  getReviewerDisplayName,
+  getReviewerDescription,
+  type ReviewPromptOptions,
+  type ReviewerType,
+
+  // Supervisor prompt
+  buildSupervisorPrompt,
+  buildMinimalSupervisorPrompt,
+  getNextPhaseForDecision,
+  type SupervisorPromptOptions,
+  type ReviewerOutput,
+} from './prompts/index.js';
+
+// =============================================================================
+// Execution Strategies
+// =============================================================================
+
+export {
+  // Strategy implementations
+  OneOffStrategy,
+  createOneOffStrategy,
+  PlanningStrategy,
+  createPlanningStrategy,
+
+  // Strategy factory
+  getStrategy,
+  isStrategyImplemented,
+} from './strategies/index.js';
