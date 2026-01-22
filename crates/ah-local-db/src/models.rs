@@ -1628,6 +1628,496 @@ impl<'a> LoopTaskStore<'a> {
 }
 
 // =============================================================================
+// Feedback Request Types (M11: Human Feedback Database & API)
+// =============================================================================
+
+/// Type of feedback request.
+///
+/// Determines the expected format of the response and how the UI should render
+/// the feedback request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FeedbackType {
+    /// Open-ended question requiring a text response.
+    Question,
+    /// Multiple choice selection from provided options.
+    Options,
+    /// Yes/no confirmation request.
+    Confirmation,
+    /// Informational message, no response expected.
+    Information,
+}
+
+impl std::fmt::Display for FeedbackType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FeedbackType::Question => write!(f, "question"),
+            FeedbackType::Options => write!(f, "options"),
+            FeedbackType::Confirmation => write!(f, "confirmation"),
+            FeedbackType::Information => write!(f, "information"),
+        }
+    }
+}
+
+impl FromStr for FeedbackType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "question" => Ok(FeedbackType::Question),
+            "options" => Ok(FeedbackType::Options),
+            "confirmation" => Ok(FeedbackType::Confirmation),
+            "information" => Ok(FeedbackType::Information),
+            _ => Err(format!("Unknown feedback type: {}", s)),
+        }
+    }
+}
+
+/// Status of a feedback request in its lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FeedbackStatus {
+    /// Feedback request is pending user response.
+    Pending,
+    /// User has provided a response.
+    Answered,
+    /// Feedback request has expired without response.
+    Expired,
+    /// Agent has withdrawn the feedback request.
+    Withdrawn,
+}
+
+impl std::fmt::Display for FeedbackStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FeedbackStatus::Pending => write!(f, "pending"),
+            FeedbackStatus::Answered => write!(f, "answered"),
+            FeedbackStatus::Expired => write!(f, "expired"),
+            FeedbackStatus::Withdrawn => write!(f, "withdrawn"),
+        }
+    }
+}
+
+impl FromStr for FeedbackStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "pending" => Ok(FeedbackStatus::Pending),
+            "answered" => Ok(FeedbackStatus::Answered),
+            "expired" => Ok(FeedbackStatus::Expired),
+            "withdrawn" => Ok(FeedbackStatus::Withdrawn),
+            _ => Err(format!("Unknown feedback status: {}", s)),
+        }
+    }
+}
+
+/// Unique identifier for a feedback request in the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FeedbackRequestId(pub i64);
+
+impl std::fmt::Display for FeedbackRequestId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Database model for feedback requests.
+///
+/// A FeedbackRequestRecord represents a request for human feedback during loop
+/// execution. Feedback requests may include rich HTML content served from a
+/// content directory.
+///
+/// See: specs/Public/Long-Horizon-Loop-Driver.status.org M11
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackRequestRecord {
+    /// Unique identifier for this feedback request
+    pub id: FeedbackRequestId,
+    /// Reference to the parent LoopTask
+    pub loop_task_id: i64,
+    /// Optional session ID that created this request
+    pub session_id: Option<String>,
+    /// Type of feedback requested
+    pub feedback_type: FeedbackType,
+    /// The question or message to present to the user
+    pub question: String,
+    /// JSON array of options (for FeedbackType::Options)
+    pub options: Option<serde_json::Value>,
+    /// Path to directory containing HTML content (relative to .ah/feedback/)
+    pub content_dir: Option<String>,
+    /// Current status of this feedback request
+    pub status: FeedbackStatus,
+    /// User's response (JSON value)
+    pub response: Option<serde_json::Value>,
+    /// Timestamp when this request was created (ISO 8601 format)
+    pub created_at: String,
+    /// Timestamp when this request was last updated (ISO 8601 format)
+    pub updated_at: String,
+    /// Optional expiration timestamp (ISO 8601 format)
+    pub expires_at: Option<String>,
+}
+
+impl FeedbackRequestRecord {
+    /// Check if the feedback request is in a terminal state
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.status,
+            FeedbackStatus::Answered | FeedbackStatus::Expired | FeedbackStatus::Withdrawn
+        )
+    }
+
+    /// Check if the feedback request is still pending
+    pub fn is_pending(&self) -> bool {
+        matches!(self.status, FeedbackStatus::Pending)
+    }
+}
+
+/// Parameters for creating a new feedback request.
+#[derive(Debug, Clone)]
+pub struct CreateFeedbackRequestParams {
+    /// Parent LoopTask ID
+    pub loop_task_id: i64,
+    /// Optional session ID that created this request
+    pub session_id: Option<String>,
+    /// Type of feedback requested
+    pub feedback_type: FeedbackType,
+    /// The question or message to present to the user
+    pub question: String,
+    /// Options for multiple choice (FeedbackType::Options)
+    pub options: Option<serde_json::Value>,
+    /// Path to directory containing HTML content
+    pub content_dir: Option<String>,
+    /// Optional expiration timestamp
+    pub expires_at: Option<String>,
+}
+
+/// Parameters for updating a feedback request.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateFeedbackRequestParams {
+    /// New status
+    pub status: Option<FeedbackStatus>,
+    /// User's response
+    pub response: Option<serde_json::Value>,
+}
+
+/// Filter options for listing feedback requests.
+#[derive(Debug, Clone, Default)]
+pub struct FeedbackRequestFilter {
+    /// Filter by loop task ID
+    pub loop_task_id: Option<i64>,
+    /// Filter by session ID
+    pub session_id: Option<String>,
+    /// Filter by status
+    pub status: Option<FeedbackStatus>,
+    /// Filter by feedback type
+    pub feedback_type: Option<FeedbackType>,
+    /// Maximum number of results to return
+    pub limit: Option<i64>,
+    /// Number of results to skip (for pagination)
+    pub offset: Option<i64>,
+}
+
+// =============================================================================
+// Feedback Request Store
+// =============================================================================
+
+/// Database operations for feedback requests.
+///
+/// Provides CRUD operations and query methods for FeedbackRequestRecord entities.
+/// Feedback requests are used for asynchronous human feedback during loop execution.
+pub struct FeedbackRequestStore<'a> {
+    conn: &'a rusqlite::Connection,
+}
+
+impl<'a> FeedbackRequestStore<'a> {
+    /// Create a new FeedbackRequestStore with the given database connection.
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
+    }
+
+    /// Create a new feedback request and return the created record.
+    pub fn create(
+        &self,
+        params: &CreateFeedbackRequestParams,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let options_json = params.options.as_ref().map(serde_json::to_string).transpose()?;
+
+        self.conn.execute(
+            r#"
+            INSERT INTO feedback_requests (
+                loop_task_id, session_id, feedback_type, question, options,
+                content_dir, status, created_at, updated_at, expires_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+            "#,
+            rusqlite::params![
+                params.loop_task_id,
+                params.session_id,
+                params.feedback_type.to_string(),
+                params.question,
+                options_json,
+                params.content_dir,
+                now,
+                now,
+                params.expires_at
+            ],
+        )?;
+
+        let id = FeedbackRequestId(self.conn.last_insert_rowid());
+        self.get(id)?
+            .ok_or_else(|| crate::Error::generic("Failed to retrieve created feedback request"))
+    }
+
+    /// Get a feedback request by its ID.
+    pub fn get(&self, id: FeedbackRequestId) -> crate::Result<Option<FeedbackRequestRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, loop_task_id, session_id, feedback_type, question, options,
+                   content_dir, status, response, created_at, updated_at, expires_at
+            FROM feedback_requests WHERE id = ?
+            "#,
+        )?;
+
+        let mut rows = stmt.query_map(rusqlite::params![id.0], Self::map_row)?;
+
+        match rows.next() {
+            Some(Ok(record)) => Ok(Some(record)),
+            Some(Err(e)) => Err(e.into()),
+            None => Ok(None),
+        }
+    }
+
+    /// Update a feedback request with the given parameters.
+    ///
+    /// Only non-None fields in UpdateFeedbackRequestParams are updated.
+    /// The updated_at timestamp is always refreshed.
+    pub fn update(
+        &self,
+        id: FeedbackRequestId,
+        params: &UpdateFeedbackRequestParams,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        // First, fetch the current record to merge with updates
+        let current = self
+            .get(id)?
+            .ok_or_else(|| crate::Error::generic(format!("Feedback request {} not found", id)))?;
+
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+        let status = params.status.unwrap_or(current.status);
+        let response = match &params.response {
+            Some(r) => Some(r.clone()),
+            None => current.response,
+        };
+        let response_json = response.as_ref().map(serde_json::to_string).transpose()?;
+
+        self.conn.execute(
+            r#"
+            UPDATE feedback_requests
+            SET status = ?, response = ?, updated_at = ?
+            WHERE id = ?
+            "#,
+            rusqlite::params![status.to_string(), response_json, now, id.0],
+        )?;
+
+        self.get(id)?
+            .ok_or_else(|| crate::Error::generic("Failed to retrieve updated feedback request"))
+    }
+
+    /// List feedback requests for a loop task.
+    pub fn list_by_task(&self, task_id: LoopTaskId) -> crate::Result<Vec<FeedbackRequestRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, loop_task_id, session_id, feedback_type, question, options,
+                   content_dir, status, response, created_at, updated_at, expires_at
+            FROM feedback_requests
+            WHERE loop_task_id = ?
+            ORDER BY created_at DESC
+            "#,
+        )?;
+
+        let records = stmt.query_map(rusqlite::params![task_id.0], Self::map_row)?;
+
+        let mut result = Vec::new();
+        for record in records {
+            result.push(record?);
+        }
+        Ok(result)
+    }
+
+    /// List feedback requests with optional filtering.
+    pub fn list(
+        &self,
+        filter: &FeedbackRequestFilter,
+    ) -> crate::Result<Vec<FeedbackRequestRecord>> {
+        // Build the query dynamically based on filter options
+        let mut sql = String::from(
+            "SELECT id, loop_task_id, session_id, feedback_type, question, options, \
+             content_dir, status, response, created_at, updated_at, expires_at \
+             FROM feedback_requests WHERE 1=1",
+        );
+        let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+        if let Some(loop_task_id) = filter.loop_task_id {
+            sql.push_str(" AND loop_task_id = ?");
+            param_values.push(Box::new(loop_task_id));
+        }
+
+        if let Some(ref session_id) = filter.session_id {
+            sql.push_str(" AND session_id = ?");
+            param_values.push(Box::new(session_id.clone()));
+        }
+
+        if let Some(status) = filter.status {
+            sql.push_str(" AND status = ?");
+            param_values.push(Box::new(status.to_string()));
+        }
+
+        if let Some(feedback_type) = filter.feedback_type {
+            sql.push_str(" AND feedback_type = ?");
+            param_values.push(Box::new(feedback_type.to_string()));
+        }
+
+        sql.push_str(" ORDER BY created_at DESC");
+
+        if let Some(limit) = filter.limit {
+            sql.push_str(&format!(" LIMIT {}", limit));
+        }
+
+        if let Some(offset) = filter.offset {
+            sql.push_str(&format!(" OFFSET {}", offset));
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+
+        // Convert param_values to references for the query
+        let param_refs: Vec<&dyn rusqlite::ToSql> =
+            param_values.iter().map(|p| p.as_ref()).collect();
+
+        let records = stmt.query_map(param_refs.as_slice(), Self::map_row)?;
+
+        let mut result = Vec::new();
+        for record in records {
+            result.push(record?);
+        }
+        Ok(result)
+    }
+
+    /// Get pending feedback requests for a loop task.
+    pub fn list_pending_by_task(
+        &self,
+        task_id: LoopTaskId,
+    ) -> crate::Result<Vec<FeedbackRequestRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, loop_task_id, session_id, feedback_type, question, options,
+                   content_dir, status, response, created_at, updated_at, expires_at
+            FROM feedback_requests
+            WHERE loop_task_id = ? AND status = 'pending'
+            ORDER BY created_at ASC
+            "#,
+        )?;
+
+        let records = stmt.query_map(rusqlite::params![task_id.0], Self::map_row)?;
+
+        let mut result = Vec::new();
+        for record in records {
+            result.push(record?);
+        }
+        Ok(result)
+    }
+
+    /// Delete a feedback request by its ID.
+    pub fn delete(&self, id: FeedbackRequestId) -> crate::Result<()> {
+        self.conn.execute(
+            "DELETE FROM feedback_requests WHERE id = ?",
+            rusqlite::params![id.0],
+        )?;
+        Ok(())
+    }
+
+    /// Withdraw a feedback request (set status to withdrawn).
+    pub fn withdraw(&self, id: FeedbackRequestId) -> crate::Result<FeedbackRequestRecord> {
+        self.update(
+            id,
+            &UpdateFeedbackRequestParams {
+                status: Some(FeedbackStatus::Withdrawn),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Submit a response to a feedback request.
+    pub fn respond(
+        &self,
+        id: FeedbackRequestId,
+        response: serde_json::Value,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        // Verify the request is pending
+        let request = self
+            .get(id)?
+            .ok_or_else(|| crate::Error::generic(format!("Feedback request {} not found", id)))?;
+
+        if !request.is_pending() {
+            return Err(crate::Error::generic(format!(
+                "Cannot respond to feedback request in '{}' status",
+                request.status
+            )));
+        }
+
+        self.update(
+            id,
+            &UpdateFeedbackRequestParams {
+                status: Some(FeedbackStatus::Answered),
+                response: Some(response),
+            },
+        )
+    }
+
+    /// Expire feedback requests that have passed their expiration time.
+    ///
+    /// Returns the number of requests that were expired.
+    pub fn expire_overdue(&self) -> crate::Result<usize> {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+        let count = self.conn.execute(
+            r#"
+            UPDATE feedback_requests
+            SET status = 'expired', updated_at = ?
+            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ?
+            "#,
+            rusqlite::params![now, now],
+        )?;
+
+        Ok(count)
+    }
+
+    /// Helper function to map a database row to a FeedbackRequestRecord.
+    fn map_row(row: &rusqlite::Row) -> rusqlite::Result<FeedbackRequestRecord> {
+        let feedback_type_str: String = row.get(3)?;
+        let options_str: Option<String> = row.get(5)?;
+        let status_str: String = row.get(7)?;
+        let response_str: Option<String> = row.get(8)?;
+
+        Ok(FeedbackRequestRecord {
+            id: FeedbackRequestId(row.get(0)?),
+            loop_task_id: row.get(1)?,
+            session_id: row.get(2)?,
+            feedback_type: FeedbackType::from_str(&feedback_type_str)
+                .unwrap_or(FeedbackType::Question),
+            question: row.get(4)?,
+            options: options_str.and_then(|s| serde_json::from_str(&s).ok()),
+            content_dir: row.get(6)?,
+            status: FeedbackStatus::from_str(&status_str).unwrap_or(FeedbackStatus::Pending),
+            response: response_str.and_then(|s| serde_json::from_str(&s).ok()),
+            created_at: row.get(9)?,
+            updated_at: row.get(10)?,
+            expires_at: row.get(11)?,
+        })
+    }
+}
+
+// =============================================================================
 // Tests
 // =============================================================================
 
@@ -2219,5 +2709,512 @@ mod tests {
         // Get latest for non-existent iteration
         let latest_iter99 = task_store.get_latest_session_for_iteration(task.id, 99).unwrap();
         assert!(latest_iter99.is_none());
+    }
+
+    // =========================================================================
+    // FeedbackType tests
+    // =========================================================================
+
+    #[test]
+    fn test_feedback_type_display() {
+        assert_eq!(FeedbackType::Question.to_string(), "question");
+        assert_eq!(FeedbackType::Options.to_string(), "options");
+        assert_eq!(FeedbackType::Confirmation.to_string(), "confirmation");
+        assert_eq!(FeedbackType::Information.to_string(), "information");
+    }
+
+    #[test]
+    fn test_feedback_type_from_str() {
+        assert_eq!(
+            FeedbackType::from_str("question").unwrap(),
+            FeedbackType::Question
+        );
+        assert_eq!(
+            FeedbackType::from_str("OPTIONS").unwrap(),
+            FeedbackType::Options
+        );
+        assert_eq!(
+            FeedbackType::from_str("Confirmation").unwrap(),
+            FeedbackType::Confirmation
+        );
+        assert!(FeedbackType::from_str("invalid").is_err());
+    }
+
+    // =========================================================================
+    // FeedbackStatus tests
+    // =========================================================================
+
+    #[test]
+    fn test_feedback_status_display() {
+        assert_eq!(FeedbackStatus::Pending.to_string(), "pending");
+        assert_eq!(FeedbackStatus::Answered.to_string(), "answered");
+        assert_eq!(FeedbackStatus::Expired.to_string(), "expired");
+        assert_eq!(FeedbackStatus::Withdrawn.to_string(), "withdrawn");
+    }
+
+    #[test]
+    fn test_feedback_status_from_str() {
+        assert_eq!(
+            FeedbackStatus::from_str("pending").unwrap(),
+            FeedbackStatus::Pending
+        );
+        assert_eq!(
+            FeedbackStatus::from_str("ANSWERED").unwrap(),
+            FeedbackStatus::Answered
+        );
+        assert!(FeedbackStatus::from_str("invalid").is_err());
+    }
+
+    // =========================================================================
+    // FeedbackRequestStore tests
+    // =========================================================================
+
+    #[test]
+    fn test_feedback_request_create_and_get() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        // First, create a loop task (required for FK)
+        let task_store = LoopTaskStore::new(&conn);
+        let task = task_store
+            .create(&CreateLoopTaskParams {
+                prompt: "Test task for feedback".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Create a feedback request
+        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback = feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task.id.0,
+                session_id: Some("test-session".to_string()),
+                feedback_type: FeedbackType::Question,
+                question: "What is your favorite color?".to_string(),
+                options: None,
+                content_dir: Some("test/content".to_string()),
+                expires_at: None,
+            })
+            .unwrap();
+
+        assert_eq!(feedback.loop_task_id, task.id.0);
+        assert_eq!(feedback.session_id, Some("test-session".to_string()));
+        assert_eq!(feedback.feedback_type, FeedbackType::Question);
+        assert_eq!(feedback.question, "What is your favorite color?");
+        assert_eq!(feedback.status, FeedbackStatus::Pending);
+        assert!(feedback.response.is_none());
+        assert_eq!(feedback.content_dir, Some("test/content".to_string()));
+
+        // Get the feedback request by ID
+        let retrieved = feedback_store.get(feedback.id).unwrap().unwrap();
+        assert_eq!(retrieved.id, feedback.id);
+        assert_eq!(retrieved.question, feedback.question);
+    }
+
+    #[test]
+    fn test_feedback_request_with_options() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let task_store = LoopTaskStore::new(&conn);
+        let task = task_store
+            .create(&CreateLoopTaskParams {
+                prompt: "Test task".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let feedback_store = FeedbackRequestStore::new(&conn);
+        let options = serde_json::json!([
+            {"id": "a", "label": "Option A"},
+            {"id": "b", "label": "Option B"},
+            {"id": "c", "label": "Option C"}
+        ]);
+
+        let feedback = feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task.id.0,
+                session_id: None,
+                feedback_type: FeedbackType::Options,
+                question: "Choose an option".to_string(),
+                options: Some(options.clone()),
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+
+        assert_eq!(feedback.feedback_type, FeedbackType::Options);
+        assert!(feedback.options.is_some());
+        assert_eq!(feedback.options.unwrap(), options);
+    }
+
+    #[test]
+    fn test_feedback_request_respond() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let task_store = LoopTaskStore::new(&conn);
+        let task = task_store
+            .create(&CreateLoopTaskParams {
+                prompt: "Test task".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback = feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task.id.0,
+                session_id: None,
+                feedback_type: FeedbackType::Confirmation,
+                question: "Do you approve?".to_string(),
+                options: None,
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+
+        assert!(feedback.is_pending());
+        assert!(!feedback.is_terminal());
+
+        // Respond to the feedback
+        let response = serde_json::json!(true);
+        let updated = feedback_store.respond(feedback.id, response.clone()).unwrap();
+
+        assert_eq!(updated.status, FeedbackStatus::Answered);
+        assert!(updated.is_terminal());
+        assert!(!updated.is_pending());
+        assert_eq!(updated.response, Some(response));
+    }
+
+    #[test]
+    fn test_feedback_request_cannot_respond_twice() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let task_store = LoopTaskStore::new(&conn);
+        let task = task_store
+            .create(&CreateLoopTaskParams {
+                prompt: "Test task".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback = feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task.id.0,
+                session_id: None,
+                feedback_type: FeedbackType::Question,
+                question: "Test question".to_string(),
+                options: None,
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+
+        // First response succeeds
+        feedback_store.respond(feedback.id, serde_json::json!("First answer")).unwrap();
+
+        // Second response should fail
+        let result = feedback_store.respond(feedback.id, serde_json::json!("Second answer"));
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("Cannot respond"));
+    }
+
+    #[test]
+    fn test_feedback_request_withdraw() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let task_store = LoopTaskStore::new(&conn);
+        let task = task_store
+            .create(&CreateLoopTaskParams {
+                prompt: "Test task".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback = feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task.id.0,
+                session_id: None,
+                feedback_type: FeedbackType::Information,
+                question: "FYI: something happened".to_string(),
+                options: None,
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+
+        let withdrawn = feedback_store.withdraw(feedback.id).unwrap();
+        assert_eq!(withdrawn.status, FeedbackStatus::Withdrawn);
+        assert!(withdrawn.is_terminal());
+    }
+
+    #[test]
+    fn test_feedback_request_list_by_task() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let task_store = LoopTaskStore::new(&conn);
+        let task1 = task_store
+            .create(&CreateLoopTaskParams {
+                prompt: "Task 1".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let task2 = task_store
+            .create(&CreateLoopTaskParams {
+                prompt: "Task 2".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let feedback_store = FeedbackRequestStore::new(&conn);
+
+        // Create feedback for task1
+        feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task1.id.0,
+                session_id: None,
+                feedback_type: FeedbackType::Question,
+                question: "Task 1 Question 1".to_string(),
+                options: None,
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+        feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task1.id.0,
+                session_id: None,
+                feedback_type: FeedbackType::Confirmation,
+                question: "Task 1 Question 2".to_string(),
+                options: None,
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+
+        // Create feedback for task2
+        feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task2.id.0,
+                session_id: None,
+                feedback_type: FeedbackType::Options,
+                question: "Task 2 Question 1".to_string(),
+                options: Some(serde_json::json!([{"id": "a", "label": "A"}])),
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+
+        // List feedback for task1
+        let task1_feedback = feedback_store.list_by_task(task1.id).unwrap();
+        assert_eq!(task1_feedback.len(), 2);
+
+        // List feedback for task2
+        let task2_feedback = feedback_store.list_by_task(task2.id).unwrap();
+        assert_eq!(task2_feedback.len(), 1);
+    }
+
+    #[test]
+    fn test_feedback_request_list_pending() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let task_store = LoopTaskStore::new(&conn);
+        let task = task_store
+            .create(&CreateLoopTaskParams {
+                prompt: "Test task".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let feedback_store = FeedbackRequestStore::new(&conn);
+
+        // Create multiple feedback requests
+        let fb1 = feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task.id.0,
+                session_id: None,
+                feedback_type: FeedbackType::Question,
+                question: "Pending question 1".to_string(),
+                options: None,
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+        let fb2 = feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task.id.0,
+                session_id: None,
+                feedback_type: FeedbackType::Question,
+                question: "Pending question 2".to_string(),
+                options: None,
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+        feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task.id.0,
+                session_id: None,
+                feedback_type: FeedbackType::Question,
+                question: "Question 3".to_string(),
+                options: None,
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+
+        // Respond to fb1 and withdraw fb2
+        feedback_store.respond(fb1.id, serde_json::json!("answer")).unwrap();
+        feedback_store.withdraw(fb2.id).unwrap();
+
+        // List pending - should only get 1
+        let pending = feedback_store.list_pending_by_task(task.id).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].question, "Question 3");
+    }
+
+    #[test]
+    fn test_feedback_request_filter() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let task_store = LoopTaskStore::new(&conn);
+        let task = task_store
+            .create(&CreateLoopTaskParams {
+                prompt: "Test task".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let feedback_store = FeedbackRequestStore::new(&conn);
+
+        // Create various feedback requests
+        feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task.id.0,
+                session_id: Some("session-1".to_string()),
+                feedback_type: FeedbackType::Question,
+                question: "Q1".to_string(),
+                options: None,
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+        let fb2 = feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task.id.0,
+                session_id: Some("session-2".to_string()),
+                feedback_type: FeedbackType::Options,
+                question: "Q2".to_string(),
+                options: Some(serde_json::json!([])),
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+        feedback_store.respond(fb2.id, serde_json::json!("a")).unwrap();
+
+        // Filter by session_id
+        let filter = FeedbackRequestFilter {
+            session_id: Some("session-1".to_string()),
+            ..Default::default()
+        };
+        let results = feedback_store.list(&filter).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].session_id, Some("session-1".to_string()));
+
+        // Filter by status
+        let filter = FeedbackRequestFilter {
+            status: Some(FeedbackStatus::Answered),
+            ..Default::default()
+        };
+        let results = feedback_store.list(&filter).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].question, "Q2");
+
+        // Filter by feedback_type
+        let filter = FeedbackRequestFilter {
+            feedback_type: Some(FeedbackType::Question),
+            ..Default::default()
+        };
+        let results = feedback_store.list(&filter).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].question, "Q1");
+    }
+
+    #[test]
+    fn test_feedback_request_delete() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let task_store = LoopTaskStore::new(&conn);
+        let task = task_store
+            .create(&CreateLoopTaskParams {
+                prompt: "Test task".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let feedback_store = FeedbackRequestStore::new(&conn);
+        let feedback = feedback_store
+            .create(&CreateFeedbackRequestParams {
+                loop_task_id: task.id.0,
+                session_id: None,
+                feedback_type: FeedbackType::Question,
+                question: "To be deleted".to_string(),
+                options: None,
+                content_dir: None,
+                expires_at: None,
+            })
+            .unwrap();
+
+        // Verify it exists
+        assert!(feedback_store.get(feedback.id).unwrap().is_some());
+
+        // Delete it
+        feedback_store.delete(feedback.id).unwrap();
+
+        // Verify it's gone
+        assert!(feedback_store.get(feedback.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_feedback_record_is_terminal() {
+        let record = FeedbackRequestRecord {
+            id: FeedbackRequestId(1),
+            loop_task_id: 1,
+            session_id: None,
+            feedback_type: FeedbackType::Question,
+            question: "test".to_string(),
+            options: None,
+            content_dir: None,
+            status: FeedbackStatus::Pending,
+            response: None,
+            created_at: "2025-01-01".to_string(),
+            updated_at: "2025-01-01".to_string(),
+            expires_at: None,
+        };
+
+        assert!(!record.is_terminal());
+        assert!(record.is_pending());
+
+        let mut answered = record.clone();
+        answered.status = FeedbackStatus::Answered;
+        assert!(answered.is_terminal());
+        assert!(!answered.is_pending());
+
+        let mut expired = record.clone();
+        expired.status = FeedbackStatus::Expired;
+        assert!(expired.is_terminal());
+
+        let mut withdrawn = record.clone();
+        withdrawn.status = FeedbackStatus::Withdrawn;
+        assert!(withdrawn.is_terminal());
     }
 }

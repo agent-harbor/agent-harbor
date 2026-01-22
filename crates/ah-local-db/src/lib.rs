@@ -54,8 +54,16 @@ pub use connection::Database;
 pub use models::{
     AgentRecord,
     AgentStore,
+    // Feedback types (M11: Human Feedback Database & API)
+    CreateFeedbackRequestParams,
     // Loop driver types (M9: Task/Session Database Schema)
     CreateLoopTaskParams,
+    FeedbackRequestFilter,
+    FeedbackRequestId,
+    FeedbackRequestRecord,
+    FeedbackRequestStore,
+    FeedbackStatus,
+    FeedbackType,
     FsSnapshotRecord,
     FsSnapshotStore,
     KvStore,
@@ -74,6 +82,7 @@ pub use models::{
     SessionStore,
     TaskRecord,
     TaskStore,
+    UpdateFeedbackRequestParams,
     UpdateLoopTaskParams,
 };
 

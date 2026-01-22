@@ -1360,3 +1360,277 @@ pub struct LoopTaskControlResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
+
+// =============================================================================
+// Feedback API Types (M11: Human Feedback Database & API)
+// =============================================================================
+// These types support asynchronous human feedback during loop execution.
+// Feedback uses HTML for rich content (images, videos, diagrams, live previews).
+// See: specs/Public/Long-Horizon-Loop-Driver.status.org M11
+
+/// Type of feedback request.
+///
+/// Determines the expected format of the response and how the UI should render
+/// the feedback request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum FeedbackType {
+    /// Open-ended question requiring a text response.
+    #[default]
+    Question,
+    /// Multiple choice selection from provided options.
+    Options,
+    /// Yes/no confirmation request.
+    Confirmation,
+    /// Informational message, no response expected.
+    Information,
+}
+
+impl std::fmt::Display for FeedbackType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FeedbackType::Question => write!(f, "question"),
+            FeedbackType::Options => write!(f, "options"),
+            FeedbackType::Confirmation => write!(f, "confirmation"),
+            FeedbackType::Information => write!(f, "information"),
+        }
+    }
+}
+
+/// Status of a feedback request in its lifecycle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum FeedbackStatus {
+    /// Feedback request is pending user response.
+    #[default]
+    Pending,
+    /// User has provided a response.
+    Answered,
+    /// Feedback request has expired without response.
+    Expired,
+    /// Agent has withdrawn the feedback request.
+    Withdrawn,
+}
+
+impl std::fmt::Display for FeedbackStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FeedbackStatus::Pending => write!(f, "pending"),
+            FeedbackStatus::Answered => write!(f, "answered"),
+            FeedbackStatus::Expired => write!(f, "expired"),
+            FeedbackStatus::Withdrawn => write!(f, "withdrawn"),
+        }
+    }
+}
+
+/// Request body for creating a new feedback request.
+///
+/// POST /api/v1/loop-tasks/{id}/feedback
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateFeedbackRequest {
+    /// Type of feedback being requested
+    #[serde(rename = "type", default)]
+    pub feedback_type: FeedbackType,
+
+    /// The question or message to present to the user
+    #[validate(length(min = 1, message = "Question cannot be empty"))]
+    pub question: String,
+
+    /// Options for multiple choice (required when type is "options")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<FeedbackOption>>,
+
+    /// Optional session ID that created this request
+    #[serde(rename = "session_id", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+
+    /// Path to directory containing HTML content (relative to .ah/feedback/)
+    #[serde(rename = "content_dir", skip_serializing_if = "Option::is_none")]
+    pub content_dir: Option<String>,
+
+    /// Optional expiration timestamp (ISO 8601 format)
+    #[serde(rename = "expires_at", skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// A single option for multiple choice feedback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct FeedbackOption {
+    /// Unique identifier for this option
+    pub id: String,
+    /// Display label for the option
+    pub label: String,
+    /// Optional longer description of the option
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Response body for feedback request creation.
+///
+/// POST /api/v1/loop-tasks/{id}/feedback response
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateFeedbackResponse {
+    /// Unique identifier for the created feedback request
+    pub id: String,
+    /// Task ID that owns this feedback request
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+    /// Current status of the feedback request (initially "pending")
+    pub status: FeedbackStatus,
+    /// Links to related resources
+    pub links: FeedbackLinks,
+}
+
+/// Links for feedback request resources.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct FeedbackLinks {
+    /// Link to this feedback request resource
+    #[serde(rename = "self")]
+    pub self_link: String,
+    /// Link to respond to this feedback request
+    pub respond: String,
+    /// Link to HTML content for this feedback request (if content_dir is set)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+/// Feedback request details response.
+///
+/// GET /api/v1/loop-tasks/{id}/feedback/{fid} response
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct FeedbackResponse {
+    /// Unique identifier for this feedback request
+    pub id: String,
+    /// Task ID that owns this feedback request
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+    /// Session ID that created this request (if any)
+    #[serde(rename = "session_id", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Type of feedback being requested
+    #[serde(rename = "type")]
+    pub feedback_type: FeedbackType,
+    /// The question or message presented to the user
+    pub question: String,
+    /// Options for multiple choice (if type is "options")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<FeedbackOption>>,
+    /// Path to content directory (if rich content is available)
+    #[serde(rename = "content_dir", skip_serializing_if = "Option::is_none")]
+    pub content_dir: Option<String>,
+    /// Current status of this feedback request
+    pub status: FeedbackStatus,
+    /// User's response (if answered)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<serde_json::Value>,
+    /// Timestamp when this request was created (ISO 8601 format)
+    #[serde(rename = "created_at")]
+    pub created_at: String,
+    /// Timestamp when this request was last updated (ISO 8601 format)
+    #[serde(rename = "updated_at")]
+    pub updated_at: String,
+    /// Optional expiration timestamp (ISO 8601 format)
+    #[serde(rename = "expires_at", skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    /// Links to related resources
+    pub links: FeedbackLinks,
+}
+
+/// Response body for listing feedback requests.
+///
+/// GET /api/v1/loop-tasks/{id}/feedback response
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct FeedbackListResponse {
+    /// Task ID that owns these feedback requests
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+    /// List of feedback requests
+    pub items: Vec<FeedbackResponse>,
+    /// Total number of feedback requests for this task
+    pub total: i64,
+}
+
+/// Request body for submitting a response to a feedback request.
+///
+/// POST /api/v1/loop-tasks/{id}/feedback/{fid}/respond
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RespondToFeedbackRequest {
+    /// The user's response to the feedback request.
+    /// - For "question" type: text response (string)
+    /// - For "options" type: selected option ID (string)
+    /// - For "confirmation" type: true/false (boolean)
+    /// - For "information" type: acknowledgment (any value, or empty)
+    pub response: serde_json::Value,
+}
+
+/// Response body for submitting a feedback response.
+///
+/// POST /api/v1/loop-tasks/{id}/feedback/{fid}/respond response
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RespondToFeedbackResponse {
+    /// Feedback request ID
+    pub id: String,
+    /// Task ID that owns this feedback request
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+    /// New status (should be "answered")
+    pub status: FeedbackStatus,
+    /// Human-readable message about the operation result
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Response body for withdrawing a feedback request.
+///
+/// DELETE /api/v1/loop-tasks/{id}/feedback/{fid} response
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct WithdrawFeedbackResponse {
+    /// Feedback request ID
+    pub id: String,
+    /// Task ID that owned this feedback request
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+    /// New status (should be "withdrawn")
+    pub status: FeedbackStatus,
+    /// Human-readable message about the operation result
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Query parameters for filtering feedback requests.
+///
+/// GET /api/v1/loop-tasks/{id}/feedback query parameters
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct FeedbackFilterQuery {
+    /// Filter by status
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+
+    /// Filter by feedback type
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub feedback_type: Option<String>,
+
+    /// Filter by session ID
+    #[serde(rename = "session_id", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+
+    /// Maximum number of results to return (pagination)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+
+    /// Number of results to skip (pagination)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i64>,
+}
