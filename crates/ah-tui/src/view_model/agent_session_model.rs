@@ -393,48 +393,114 @@ impl AgentSessionViewModel {
         }
     }
 
+    /// Move selection up by delta positions.
+    ///
+    /// Implements off-screen re-entry behavior per PRD:
+    /// > "If the currently selected card is outside the visible viewport, pressing navigate-up
+    /// > selects the bottommost visible card."
+    ///
+    /// When selection is below the visible viewport, pressing Up will jump the selection
+    /// to the bottommost visible card instead of moving by delta from the off-screen position.
     fn move_selection_up(&mut self, delta: usize) {
         if self.activity.is_empty() {
             return;
         }
+
         let current = self.selected.unwrap_or_else(|| self.activity.len().saturating_sub(1));
-        let new = current.saturating_sub(delta);
+        let viewport_bottom = (self.scroll + self.viewport_rows).min(self.activity.len());
+
+        // Off-screen re-entry: if selection is below viewport, jump to bottommost visible
+        let new = if current >= viewport_bottom {
+            // Selection is below viewport - re-enter at bottom edge
+            viewport_bottom.saturating_sub(1)
+        } else {
+            // Normal navigation: move up by delta
+            current.saturating_sub(delta)
+        };
+
         self.selected = Some(new);
+
+        // Adjust scroll if needed to keep selection visible
         if new < self.scroll {
             self.scroll = new;
         }
         self.auto_follow = false;
     }
 
+    /// Move selection down by delta positions.
+    ///
+    /// Implements off-screen re-entry behavior per PRD:
+    /// > "If the currently selected card is outside the visible viewport, pressing navigate-down
+    /// > selects the topmost visible card."
+    ///
+    /// When selection is above the visible viewport, pressing Down will jump the selection
+    /// to the topmost visible card instead of moving by delta from the off-screen position.
     fn move_selection_down(&mut self, delta: usize) {
         if self.activity.is_empty() {
             return;
         }
+
         let max_idx = self.activity.len().saturating_sub(1);
         let current = self.selected.unwrap_or(0);
-        let new = (current + delta).min(max_idx);
+
+        // Off-screen re-entry: if selection is above viewport, jump to topmost visible
+        let new = if current < self.scroll {
+            // Selection is above viewport - re-enter at top edge
+            self.scroll
+        } else {
+            // Normal navigation: move down by delta
+            (current + delta).min(max_idx)
+        };
+
         self.selected = Some(new);
+
+        // Adjust scroll if needed to keep selection visible
         let bottom = self.scroll + self.viewport_rows;
         if new >= bottom {
             self.scroll = new.saturating_sub(self.viewport_rows).saturating_add(1);
         }
+
         if new == max_idx {
             self.auto_follow = true;
         }
     }
 
+    /// Move fork index by delta positions.
+    ///
+    /// Implements off-screen re-entry behavior per PRD:
+    /// > "If the Instructions Card is currently docked or positioned outside the visible viewport,
+    /// > pressing move-to-next-snapshot moves it to the topmost visible insertion point,
+    /// > and move-to-previous-snapshot moves it to the bottommost visible insertion point."
     fn move_fork_index(&mut self, delta: i32) {
         let len = self.activity.len();
         if len == 0 {
             return;
         }
+
         let current = self.fork_index.unwrap_or(0);
         let step = delta.unsigned_abs() as usize;
+        let viewport_bottom = (self.scroll + self.viewport_rows).min(len);
+
         let new = if delta.is_negative() {
-            current.saturating_sub(step.min(current))
+            // Moving up (previous snapshot)
+            if current >= viewport_bottom {
+                // Fork is below viewport - re-enter at bottom edge
+                viewport_bottom.saturating_sub(1)
+            } else {
+                // Normal navigation
+                current.saturating_sub(step.min(current))
+            }
         } else {
-            current.saturating_add(step).min(len.saturating_sub(1))
+            // Moving down (next snapshot)
+            if current < self.scroll {
+                // Fork is above viewport - re-enter at top edge
+                self.scroll
+            } else {
+                // Normal navigation
+                current.saturating_add(step).min(len.saturating_sub(1))
+            }
         };
+
         self.fork_index = Some(new);
         self.show_fork_tooltip = true;
         self.auto_follow = false;
