@@ -11,7 +11,6 @@ import type { Frame, ElementHandle, Page, Browser, BrowserContext } from 'playwr
 import { chromium } from 'playwright';
 import { ChatGptAdapter } from '../chatgpt/index.js';
 import { ChatFeature, MessageRole } from '../types.js';
-import { ChatError } from '../errors.js';
 import type { PlaywrightManager } from '../../playwright-manager.js';
 import * as http from 'http';
 import type { IncomingMessage, ServerResponse } from 'http';
@@ -33,6 +32,7 @@ interface ChatGptConfig {
   loggedIn: boolean;
   username: string;
   chats: number;
+  responseDelay: number;
 }
 
 /**
@@ -43,6 +43,7 @@ interface ChatGptChatPageConfig {
   messages: number;
   loggedIn: boolean;
   username: string;
+  responseDelay: number;
 }
 
 /**
@@ -55,6 +56,7 @@ function parseChatGptConfig(urlString: string): ChatGptConfig {
     loggedIn: params.get('logged_in') !== 'false',
     username: params.get('username') ?? 'TestUser',
     chats: parseInt(params.get('chats') ?? '2', 10),
+    responseDelay: parseInt(params.get('response_delay') ?? '100', 10),
   };
 }
 
@@ -72,6 +74,7 @@ function parseChatGptChatPageConfig(urlString: string): ChatGptChatPageConfig {
     messages: parseInt(params.get('messages') ?? '2', 10),
     loggedIn: params.get('logged_in') !== 'false',
     username: params.get('username') ?? 'TestUser',
+    responseDelay: parseInt(params.get('response_delay') ?? '100', 10),
   };
 }
 
@@ -155,6 +158,7 @@ function chatGptPageHtml(config: ChatGptConfig): string {
   </main>
   <script>
     (function() {
+      var RESPONSE_DELAY = ${config.responseDelay};
       var newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
       if (newChatBtn) {
         newChatBtn.addEventListener('click', function(e) {
@@ -164,6 +168,66 @@ function chatGptPageHtml(config: ChatGptConfig): string {
           var promptTextarea = document.getElementById('prompt-textarea');
           if (promptTextarea) { promptTextarea.value = ''; }
           window.history.pushState({}, '', '/chatgpt');
+        });
+      }
+
+      // Handle send button click - simulate streaming
+      var sendBtn = document.getElementById('send-button');
+      var stopBtn = document.getElementById('stop-button');
+      var messagesContainer = document.getElementById('messages');
+      var promptTextarea = document.getElementById('prompt-textarea');
+
+      if (sendBtn && stopBtn && messagesContainer && promptTextarea) {
+        sendBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          var prompt = promptTextarea.value.trim();
+          if (!prompt) return;
+
+          // Add user message
+          var userMsgId = 'user-msg-' + Date.now();
+          var userMsg = document.createElement('div');
+          userMsg.className = 'message';
+          userMsg.setAttribute('data-message-author-role', 'user');
+          userMsg.setAttribute('data-message-id', userMsgId);
+          userMsg.textContent = prompt;
+          messagesContainer.appendChild(userMsg);
+
+          // Clear input
+          promptTextarea.value = '';
+
+          // Show stop button (streaming started)
+          stopBtn.style.display = 'block';
+
+          // Simulate streaming delay, then add assistant response
+          setTimeout(function() {
+            // Add assistant response
+            var assistantMsgId = 'assistant-msg-' + Date.now();
+            var assistantMsg = document.createElement('div');
+            assistantMsg.className = 'message';
+            assistantMsg.setAttribute('data-message-author-role', 'assistant');
+            assistantMsg.setAttribute('data-message-id', assistantMsgId);
+            // Generate a simple response based on the prompt
+            var response = 'Mock response to: ' + prompt;
+            // If the prompt asks about math, include the answer
+            if (prompt.toLowerCase().includes('2 + 2') || prompt.toLowerCase().includes('2+2')) {
+              response = 'The answer is 4.';
+            }
+            if (prompt.toLowerCase().includes('count from 1 to 5')) {
+              response = '1\\n2\\n3\\n4\\n5';
+            }
+            assistantMsg.textContent = response;
+            messagesContainer.appendChild(assistantMsg);
+
+            // Hide stop button (streaming completed)
+            stopBtn.style.display = 'none';
+          }, RESPONSE_DELAY);
+        });
+
+        // Handle stop button click
+        stopBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          // Hide stop button immediately (generation stopped)
+          stopBtn.style.display = 'none';
         });
       }
     })();
@@ -214,6 +278,7 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
   </main>
   <script>
     (function() {
+      var RESPONSE_DELAY = ${config.responseDelay};
       var newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
       if (newChatBtn) {
         newChatBtn.addEventListener('click', function(e) {
@@ -225,6 +290,66 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
           var titleEl = document.querySelector('main h1');
           if (titleEl) { titleEl.textContent = 'New chat'; }
           window.history.pushState({}, '', '/chatgpt');
+        });
+      }
+
+      // Handle send button click - simulate streaming
+      var sendBtn = document.getElementById('send-button');
+      var stopBtn = document.getElementById('stop-button');
+      var messagesContainer = document.getElementById('messages');
+      var promptTextarea = document.getElementById('prompt-textarea');
+
+      if (sendBtn && stopBtn && messagesContainer && promptTextarea) {
+        sendBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          var prompt = promptTextarea.value.trim();
+          if (!prompt) return;
+
+          // Add user message
+          var userMsgId = 'user-msg-' + Date.now();
+          var userMsg = document.createElement('div');
+          userMsg.className = 'message';
+          userMsg.setAttribute('data-message-author-role', 'user');
+          userMsg.setAttribute('data-message-id', userMsgId);
+          userMsg.textContent = prompt;
+          messagesContainer.appendChild(userMsg);
+
+          // Clear input
+          promptTextarea.value = '';
+
+          // Show stop button (streaming started)
+          stopBtn.style.display = 'block';
+
+          // Simulate streaming delay, then add assistant response
+          setTimeout(function() {
+            // Add assistant response
+            var assistantMsgId = 'assistant-msg-' + Date.now();
+            var assistantMsg = document.createElement('div');
+            assistantMsg.className = 'message';
+            assistantMsg.setAttribute('data-message-author-role', 'assistant');
+            assistantMsg.setAttribute('data-message-id', assistantMsgId);
+            // Generate a simple response based on the prompt
+            var response = 'Mock response to: ' + prompt;
+            // If the prompt asks about math, include the answer
+            if (prompt.toLowerCase().includes('2 + 2') || prompt.toLowerCase().includes('2+2')) {
+              response = 'The answer is 4.';
+            }
+            if (prompt.toLowerCase().includes('count from 1 to 5')) {
+              response = '1\\n2\\n3\\n4\\n5';
+            }
+            assistantMsg.textContent = response;
+            messagesContainer.appendChild(assistantMsg);
+
+            // Hide stop button (streaming completed)
+            stopBtn.style.display = 'none';
+          }, RESPONSE_DELAY);
+        });
+
+        // Handle stop button click
+        stopBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          // Hide stop button immediately (generation stopped)
+          stopBtn.style.display = 'none';
         });
       }
     })();
@@ -490,46 +615,30 @@ test.describe('ChatGptAdapter - verifyLogin with mock Frame', () => {
   });
 });
 
-test.describe('ChatGptAdapter - Not Implemented Methods', () => {
-  test('submitPrompt throws NotImplemented', async () => {
+test.describe('ChatGptAdapter - Implemented Methods with Mock Frame', () => {
+  // Note: submitPrompt, isStreaming, and stopGeneration are now implemented
+  // Tests with real browser are in the dedicated test describe blocks below
+
+  test('isStreaming returns false when stop button not found', async () => {
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    // Mock frame with no stop button
     const mockFrame = createMockFrame(new Map());
 
-    let thrownError: unknown = null;
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      for await (const _event of adapter.submitPrompt(mockFrame, 'test')) {
-        // Should not reach here
-      }
-      // If we get here, the test should fail
-      throw new Error('Expected NotImplemented error to be thrown');
-    } catch (error) {
-      thrownError = error;
-    }
-
-    expect(thrownError).not.toBeNull();
-    expect(ChatError.isChatError(thrownError)).toBe(true);
-    if (ChatError.isChatError(thrownError)) {
-      expect(thrownError.code).toBe('NotImplemented');
-    }
+    const streaming = await adapter.isStreaming(mockFrame);
+    expect(streaming).toBe(false);
   });
 
-  test('isStreaming throws NotImplemented', async () => {
+  test('stopGeneration does nothing when stop button not found', async () => {
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    // Mock frame with no stop button
     const mockFrame = createMockFrame(new Map());
 
-    await expect(adapter.isStreaming(mockFrame)).rejects.toThrow();
+    // Should not throw
+    await expect(adapter.stopGeneration(mockFrame)).resolves.not.toThrow();
   });
 
-  test('stopGeneration throws NotImplemented', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
-    const mockFrame = createMockFrame(new Map());
-
-    await expect(adapter.stopGeneration(mockFrame)).rejects.toThrow();
-  });
-
-  // Note: newChat is now implemented and no longer throws NotImplemented
-  // See the 'ChatGptAdapter - newChat' test describe block for newChat tests
+  // Note: newChat is implemented and tested in the dedicated test describe block
+  // Note: submitPrompt, isStreaming, stopGeneration are tested with mock server below
 });
 
 test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
@@ -1192,5 +1301,419 @@ test.describe('ChatGptAdapter - newChat', () => {
     expect(session).toBeDefined();
     expect(session.id).toBeTruthy();
     expect(session.messages()).toHaveLength(0);
+  });
+});
+
+test.describe('ChatGptAdapter - submitPrompt', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let baseUrl: string;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    browser = await chromium.launch({ headless: true });
+    baseUrl = `http://localhost:${mockServer.port}`;
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext({ baseURL: baseUrl });
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('submitPrompt yields started event', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const events: import('../types.js').ChatStreamEvent[] = [];
+    for await (const event of adapter.submitPrompt(page.mainFrame(), 'Hello, test!')) {
+      events.push(event);
+    }
+
+    // Check that we received a 'started' event
+    const startedEvents = events.filter(e => e.event === 'started');
+    expect(startedEvents.length).toBe(1);
+    expect(startedEvents[0].event).toBe('started');
+  });
+
+  test('submitPrompt yields text_delta event', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const events: import('../types.js').ChatStreamEvent[] = [];
+    for await (const event of adapter.submitPrompt(page.mainFrame(), 'Hello, test!')) {
+      events.push(event);
+    }
+
+    // Check that we received a 'text_delta' event with content
+    const textDeltaEvents = events.filter(e => e.event === 'text_delta');
+    expect(textDeltaEvents.length).toBe(1);
+    if (textDeltaEvents[0].event === 'text_delta') {
+      expect(textDeltaEvents[0].content).toBeTruthy();
+      expect(textDeltaEvents[0].content.length).toBeGreaterThan(0);
+    }
+  });
+
+  test('submitPrompt yields completed event', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const events: import('../types.js').ChatStreamEvent[] = [];
+    for await (const event of adapter.submitPrompt(page.mainFrame(), 'Hello, test!')) {
+      events.push(event);
+    }
+
+    // Check that we received a 'completed' event
+    const completedEvents = events.filter(e => e.event === 'completed');
+    expect(completedEvents.length).toBe(1);
+    expect(completedEvents[0].event).toBe('completed');
+    if (completedEvents[0].event === 'completed') {
+      expect(completedEvents[0].durationMs).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  test('submitPrompt events are in correct order', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const events: import('../types.js').ChatStreamEvent[] = [];
+    for await (const event of adapter.submitPrompt(page.mainFrame(), 'Test prompt')) {
+      events.push(event);
+    }
+
+    // Events should be in order: started, text_delta, completed
+    expect(events.length).toBe(3);
+    expect(events[0].event).toBe('started');
+    expect(events[1].event).toBe('text_delta');
+    expect(events[2].event).toBe('completed');
+  });
+
+  test('submitPrompt adds user message to DOM', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // Submit a prompt
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    for await (const _event of adapter.submitPrompt(page.mainFrame(), 'User test message')) {
+      // Consume all events
+    }
+
+    // Check that user message was added to DOM
+    const userMessages = await page.$$('[data-message-author-role="user"]');
+    expect(userMessages.length).toBeGreaterThan(0);
+
+    const lastUserMessage = userMessages[userMessages.length - 1];
+    const text = await lastUserMessage.textContent();
+    expect(text).toContain('User test message');
+  });
+
+  test('submitPrompt adds assistant response to DOM', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // Submit a prompt
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    for await (const _event of adapter.submitPrompt(page.mainFrame(), 'Test prompt')) {
+      // Consume all events
+    }
+
+    // Check that assistant message was added to DOM
+    const assistantMessages = await page.$$('[data-message-author-role="assistant"]');
+    expect(assistantMessages.length).toBeGreaterThan(0);
+  });
+});
+
+test.describe('ChatGptAdapter - submitAndWait', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let baseUrl: string;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    browser = await chromium.launch({ headless: true });
+    baseUrl = `http://localhost:${mockServer.port}`;
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext({ baseURL: baseUrl });
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('submitAndWait returns ChatResponse with content', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const response = await adapter.submitAndWait(page.mainFrame(), 'What is 2 + 2?');
+
+    expect(response).toBeDefined();
+    expect(response.content).toBeTruthy();
+    expect(response.content.length).toBeGreaterThan(0);
+  });
+
+  test('submitAndWait response contains expected answer', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const response = await adapter.submitAndWait(page.mainFrame(), 'What is 2 + 2?');
+
+    // Our mock server responds with "The answer is 4." for this type of prompt
+    expect(response.content).toContain('4');
+  });
+
+  test('submitAndWait returns ChatResponse with durationMs', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const response = await adapter.submitAndWait(page.mainFrame(), 'Test prompt');
+
+    expect(response.durationMs).toBeDefined();
+    expect(response.durationMs).toBeGreaterThanOrEqual(0);
+  });
+
+  test('submitAndWait works from ChatSession', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const session = await adapter.newChat(page.mainFrame());
+
+    // Use the session's submitAndWait method
+    const response = await session.submitAndWait('What is 2 + 2?');
+
+    expect(response).toBeDefined();
+    expect(response.content).toBeTruthy();
+    expect(response.content).toContain('4');
+  });
+});
+
+test.describe('ChatGptAdapter - isStreaming', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let baseUrl: string;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    browser = await chromium.launch({ headless: true });
+    baseUrl = `http://localhost:${mockServer.port}`;
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext({ baseURL: baseUrl });
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('isStreaming returns false when not streaming', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Before any prompt is submitted, should not be streaming
+    const streaming = await adapter.isStreaming(page.mainFrame());
+    expect(streaming).toBe(false);
+  });
+
+  test('isStreaming returns true during generation', async () => {
+    // Use a longer response delay so we can check isStreaming during generation
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=500`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // Type the prompt and click send manually to control timing
+    const input = await page.$('[data-testid="prompt-textarea"]');
+    expect(input).not.toBeNull();
+    await input!.fill('Test streaming prompt');
+
+    const sendBtn = await page.$('[data-testid="send-button"]');
+    expect(sendBtn).not.toBeNull();
+    await sendBtn!.click();
+
+    // Immediately check if streaming (stop button should be visible)
+    // Wait a tiny bit to let the click handler run
+    await page.waitForTimeout(50);
+
+    const streaming = await adapter.isStreaming(page.mainFrame());
+    expect(streaming).toBe(true);
+
+    // Wait for streaming to complete
+    await page.waitForTimeout(600);
+
+    // Now should not be streaming
+    const streamingAfter = await adapter.isStreaming(page.mainFrame());
+    expect(streamingAfter).toBe(false);
+  });
+
+  test('isStreaming returns false after generation completes', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // Submit and wait for completion
+    await adapter.submitAndWait(page.mainFrame(), 'Test prompt');
+
+    // After completion, should not be streaming
+    const streaming = await adapter.isStreaming(page.mainFrame());
+    expect(streaming).toBe(false);
+  });
+});
+
+test.describe('ChatGptAdapter - stopGeneration', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let baseUrl: string;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    browser = await chromium.launch({ headless: true });
+    baseUrl = `http://localhost:${mockServer.port}`;
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext({ baseURL: baseUrl });
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('stopGeneration clicks stop button', async () => {
+    // Use a longer response delay so we can test stop during generation
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=2000`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // Type the prompt and click send manually to start generation
+    const input = await page.$('[data-testid="prompt-textarea"]');
+    expect(input).not.toBeNull();
+    await input!.fill('Test stop generation');
+
+    const sendBtn = await page.$('[data-testid="send-button"]');
+    expect(sendBtn).not.toBeNull();
+    await sendBtn!.click();
+
+    // Wait a tiny bit for streaming to start
+    await page.waitForTimeout(50);
+
+    // Verify streaming is happening
+    const streamingBefore = await adapter.isStreaming(page.mainFrame());
+    expect(streamingBefore).toBe(true);
+
+    // Call stopGeneration
+    await adapter.stopGeneration(page.mainFrame());
+
+    // Verify streaming has stopped (stop button should be hidden)
+    const streamingAfter = await adapter.isStreaming(page.mainFrame());
+    expect(streamingAfter).toBe(false);
+  });
+
+  test('stopGeneration does nothing when not streaming', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Should not throw when calling stopGeneration when not streaming
+    await expect(adapter.stopGeneration(page.mainFrame())).resolves.not.toThrow();
+  });
+
+  test('stopGeneration via ChatSession', async () => {
+    // Use a longer response delay
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=2000`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const session = await adapter.newChat(page.mainFrame());
+
+    // Type the prompt and click send manually to start generation
+    const input = await page.$('[data-testid="prompt-textarea"]');
+    expect(input).not.toBeNull();
+    await input!.fill('Test session stop');
+
+    const sendBtn = await page.$('[data-testid="send-button"]');
+    expect(sendBtn).not.toBeNull();
+    await sendBtn!.click();
+
+    // Wait for streaming to start
+    await page.waitForTimeout(50);
+
+    // Stop via session
+    await session.stopGeneration();
+
+    // Verify streaming has stopped
+    const streaming = await session.isStreaming();
+    expect(streaming).toBe(false);
   });
 });

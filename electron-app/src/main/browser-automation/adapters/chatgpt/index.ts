@@ -19,7 +19,6 @@
 
 import type { Frame } from 'playwright';
 import { ChatServiceAdapter, MessageRole, ChatSession } from '../base-adapter.js';
-import { ChatError } from '../errors.js';
 import type { Selector } from '../selector.js';
 import {
   ChatFeature,
@@ -250,35 +249,128 @@ export class ChatGptAdapter extends ChatServiceAdapter {
   }
 
   // ============================================================================
-  // Chat Interface (Not Implemented - Future Milestones)
+  // Chat Interface
   // ============================================================================
 
   /**
    * Submit a prompt and receive streaming events.
-   * Not implemented in M-ChatGPT-0.
+   *
+   * This method:
+   * 1. Types the prompt into the input field
+   * 2. Clicks the send button
+   * 3. Yields a 'started' event
+   * 4. Waits for streaming to complete (stop button disappears)
+   * 5. Gets the response text from the last assistant message
+   * 6. Yields a 'text_delta' event with the full response
+   * 7. Yields a 'completed' event
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @param prompt - The text prompt to submit
+   * @param options - Optional submit options (timeout, features)
+   * @yields ChatStreamEvent objects as the response streams
    */
   async *submitPrompt(
-    _frame: Frame,
-    _prompt: string,
-    _options?: SubmitOptions,
+    frame: Frame,
+    prompt: string,
+    options?: SubmitOptions,
   ): AsyncGenerator<ChatStreamEvent, void, unknown> {
-    throw ChatError.notImplemented('submitPrompt');
+    const startTime = Date.now();
+    const timeout = options?.timeout ?? 120000;
+
+    // Step 1: Type the prompt into the input field
+    await this.typeIntoInput(frame, prompt);
+
+    // Step 2: Click the send button
+    await this.clickSubmit(frame);
+
+    // Step 3: Yield 'started' event
+    const startedEvent: ChatStreamEvent = {
+      event: 'started',
+      timestamp: new Date(),
+    };
+    yield startedEvent;
+
+    // Step 4: Wait for streaming to complete (stop button disappears)
+    // First, wait briefly for the stop button to appear (indicating streaming started)
+    // Then wait for it to disappear (indicating streaming completed)
+    await this.waitForStreamingComplete(frame, timeout);
+
+    // Step 5: Get the response text from the last assistant message
+    const lastMessage = await this.lastResponse(frame);
+    const content = lastMessage?.content ?? '';
+
+    // Calculate duration
+    const durationMs = Date.now() - startTime;
+
+    // Step 6: Yield 'text_delta' event with the full response
+    if (content) {
+      const textDeltaEvent: ChatStreamEvent = {
+        event: 'text_delta',
+        content,
+      };
+      yield textDeltaEvent;
+    }
+
+    // Step 7: Yield 'completed' event
+    const completedEvent: ChatStreamEvent = {
+      event: 'completed',
+      durationMs,
+    };
+    yield completedEvent;
   }
 
   /**
    * Check if a response is currently being generated.
-   * Not implemented in M-ChatGPT-0.
+   *
+   * Checks for the presence of the stop button, which is only visible
+   * during active response generation/streaming.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @returns True if streaming is in progress (stop button visible)
    */
-  async isStreaming(_frame: Frame): Promise<boolean> {
-    throw ChatError.notImplemented('isStreaming');
+  async isStreaming(frame: Frame): Promise<boolean> {
+    const stopSelectorObj = this.stopSelector();
+    if (!stopSelectorObj) {
+      return false;
+    }
+
+    // Cast to SelectorBuilder to access findOn method
+    const builder = stopSelectorObj as import('../selector.js').SelectorBuilder;
+    const stopButton = await builder.findOn(frame);
+
+    if (!stopButton) {
+      return false;
+    }
+
+    // Check if the stop button is visible (not hidden via display:none or similar)
+    const isVisible = await stopButton.isVisible();
+    return isVisible;
   }
 
   /**
    * Stop the current generation.
-   * Not implemented in M-ChatGPT-0.
+   *
+   * Clicks the stop button if it is visible, which cancels the ongoing
+   * response generation.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
    */
-  async stopGeneration(_frame: Frame): Promise<void> {
-    throw ChatError.notImplemented('stopGeneration');
+  async stopGeneration(frame: Frame): Promise<void> {
+    const stopSelectorObj = this.stopSelector();
+    if (!stopSelectorObj) {
+      return;
+    }
+
+    // Cast to SelectorBuilder to access findOn method
+    const builder = stopSelectorObj as import('../selector.js').SelectorBuilder;
+    const stopButton = await builder.findOn(frame);
+
+    if (stopButton) {
+      const isVisible = await stopButton.isVisible();
+      if (isVisible) {
+        await stopButton.click();
+      }
+    }
   }
 
   /**
