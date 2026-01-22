@@ -1,7 +1,7 @@
 ---
 title: Long-Horizon Task Execution
 status: Draft
-last_updated: 2026-01-15
+last_updated: 2026-01-20
 ---
 
 # Long-Horizon Task Execution
@@ -12,11 +12,14 @@ Long-Horizon Task Execution enables Agent Harbor to autonomously drive multi-mil
 
 This specification defines the architecture and behaviors for:
 
-1. **Anti-Halting Detection and Mitigation**: Automatically detect stuck or hanging commands, provide diagnostic feedback, and enable agents to interact with backgrounded processes waiting for input.
-2. **Supervisor Agent Orchestration**: Drive milestone completion by coordinating implementation agents, reviewers, and researchers.
-3. **Automated Code Review**: Deploy specialized review agents at milestone boundaries to validate quality, security, and correctness.
-4. **Research Integration**: Leverage external AI agents and web search to overcome blocking difficulties.
-5. **Session Forking for Research Injection**: Use [Agent Time-Travel](Agent-Time-Travel.md) to inject research findings at optimal points.
+1. **Start-Up Agent**: A meta-agent that analyzes incoming tasks and selects the appropriate execution strategy (one-off, planning, research, or custom loop).
+2. **Task/Session Model**: Tasks are the primary user-facing entity; each task may spawn multiple agent sessions across loop iterations.
+3. **Anti-Halting Detection and Mitigation**: Automatically detect stuck or hanging commands, provide diagnostic feedback, and enable agents to interact with backgrounded processes waiting for input.
+4. **Supervisor Agent Orchestration**: Drive milestone completion by coordinating implementation agents, reviewers, and researchers.
+5. **Automated Code Review**: Deploy specialized review agents at milestone boundaries to validate quality, security, and correctness.
+6. **Research Integration**: Leverage external AI agents and web search to overcome blocking difficulties.
+7. **Session Forking for Research Injection**: Use [Agent Time-Travel](Agent-Time-Travel.md) to inject research findings at optimal points.
+8. **Human Feedback Integration**: Asynchronous feedback mechanism allowing agents to request user input without blocking execution.
 
 ## Goals
 
@@ -32,59 +35,329 @@ This specification defines the architecture and behaviors for:
 - Fully automated deployment to production without human approval.
 - Infinite autonomous operation without periodic human checkpoints.
 
+## Task and Session Model
+
+In long-horizon execution, **Tasks** and **Sessions** are distinct entities:
+
+- **Task**: A user's request that may span multiple loop iterations. A task represents the entire lifecycle of a development effort, from initial prompt through completion. Tasks track:
+  - User's original prompt and configuration
+  - Loop type and execution strategy
+  - Current loop state (phase, iteration)
+  - Feedback queue (pending questions for the user)
+  - Aggregate status across all sessions
+
+- **Session**: A single agent execution within a task. Each loop iteration may spawn multiple sessions (implementation, coordinator, reviewers, supervisor). Sessions belong to exactly one task and are tagged with:
+  - `task_id`: Parent task reference
+  - `role`: The session's role in the loop (startup_agent, implementation, coordinator, reviewer, supervisor)
+  - `iteration`: Which loop iteration this session belongs to
+
+### Task Lifecycle
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  Task Created (status: queued)                                  │
+│  └─> Start-Up Agent session launched                            │
+│      └─> Strategy selected (one-off, planning, research, custom)│
+└─────────────────────────────────────────────────────────────────┘
+                              │
+                              ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  Task Running (status: running)                                 │
+│  └─> Loop iterations execute                                    │
+│      ├─> Iteration 1: impl → coord → reviews → supervisor       │
+│      ├─> Iteration 2: impl → coord → reviews → supervisor       │
+│      └─> ...                                                    │
+└─────────────────────────────────────────────────────────────────┘
+                              │
+                              ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  Task Complete (status: completed | failed | cancelled)         │
+│  └─> All sessions archived                                      │
+│  └─> Final status file reflects completion                      │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### Session Roles
+
+| Role             | Description                                                  |
+| ---------------- | ------------------------------------------------------------ |
+| `startup_agent`  | Meta-agent that analyzes task and selects execution strategy |
+| `planning`       | Creates status.org file for planning strategy                |
+| `research`       | Conducts web research for novel tasks                        |
+| `implementation` | Primary coding agent executing milestone work                |
+| `coordinator`    | Detects abandonment and selects reviewers                    |
+| `reviewer`       | Specialized review agent (security, test integrity, etc.)    |
+| `supervisor`     | Merges fixes, verifies integrity, decides next step          |
+
 ## Architecture Overview
 
 ```
-                    +------------------+
-                    | Development Plan |
-                    | (.status.org)    |
-                    +--------+---------+
-                             |
-                    +--------v---------+
-                    |  Supervisor Agent |
-                    |   (Stateless)    |
-                    +--------+---------+
-                             |
-        +--------------------+--------------------+
-        |                    |                    |
-+-------v-------+   +--------v-------+   +-------v-------+
-| Implementation|   |  Code Review   |   |   Research    |
-|    Agent      |   |    Agents      |   |    Agent      |
-+-------+-------+   +--------+-------+   +-------+-------+
-        |                    |                    |
-(Localized Anti-    (Fixes & Reports)    (Forks Session)
+                         +-------------+
+                         | User Prompt |
+                         +------+------+
+                                |
+                    +-----------v-----------+
+                    |    Start-Up Agent     |
+                    | (Strategy Selection)  |
+                    +-----------+-----------+
+                                |
+           +--------------------+--------------------+
+           |                    |                    |
+  +--------v--------+  +--------v--------+  +--------v--------+
+  | ONE-OFF         |  | PLANNING        |  | RESEARCH        |
+  | (Direct exec)   |  | (Create status) |  | (Web search     |
+  +-----------------+  +--------+--------+  |  then plan)     |
+                                |           +--------+--------+
+                                |                    |
+                    +-----------v--------------------v--------+
+                    |              Development Plan           |
+                    |              (.status.org)              |
+                    +-------------------+---------------------+
+                                        |
+                    +-------------------v---------------------+
+                    |           Main Execution Loop           |
+                    |  ┌──────────────────────────────────┐   |
+                    |  │ Implementation → Coordinator →   │   |
+                    |  │ Reviews → Supervisor (iterate)   │   |
+                    |  └──────────────────────────────────┘   |
+                    +-------------------+---------------------+
+                                        |
+        +-------------------------------+-------------------------------+
+        |                               |                               |
++-------v-------+               +-------v-------+               +-------v-------+
+| Implementation|               |  Code Review  |               |   Research    |
+|    Agent      |               |    Agents     |               |    Agent      |
++-------+-------+               +-------+-------+               +-------+-------+
+        |                               |                               |
+(Localized Anti-                (Fixes & Reports)               (Forks Session)
  Halting Measures)
 ```
 
 ### Component Relationships
 
+- **Start-Up Agent**: A meta-agent launched first when a task is created. It analyzes the user's prompt and selects the appropriate execution strategy. It can also modify the loop driver implementation for task-specific iteration patterns.
 - **Supervisor Agent**: A stateless orchestrator that wakes up to evaluate the state of the workspace (original changes + review improvements). It decides whether to merge changes and trigger the next phase (continue milestone, next milestone, or new reviews), then terminates.
 - **Implementation Agent**: The primary coding agent (e.g., Claude Code, Codex) executing milestone tasks.
-- **Code Review Agents**: Specialized agents launched in isolated workspaces using `ah agent start`. They validate quality and **proactively fix** confirmed issues (e.g., by reproducing bugs in tests and fixing them) before reporting back.
+- **Code Review Agents**: Specialized agents launched in isolated workspaces via the REST API (or `ah acp` for local execution). They validate quality and **proactively fix** confirmed issues (e.g., by reproducing bugs in tests and fixing them) before reporting back.
 - **Research Agent**: Activated if the implementation agent is detected to have abandoned goals due to technical difficulties. It uses web search to find solutions and forks the session from the point of divergence.
 - **Anti-Halting Measures**: A set of localized measures that ensure agents (implementation, review, etc.) do not get stuck, transparent to the supervisor.
 
+## Execution Strategies
+
+The Start-Up Agent selects one of five execution strategies based on task analysis:
+
+### ONE-OFF Strategy
+
+For simple, well-defined tasks that can be completed in a single session without iteration.
+
+**Characteristics:**
+
+- No status.org file created
+- Single implementation session
+- Direct completion or failure
+- No review loop (optional single review pass)
+
+**Example tasks:**
+
+- "Add a logout button to the navbar"
+- "Fix the typo in README.md"
+- "Update the version number in package.json"
+
+### PLANNING Strategy
+
+For complex tasks requiring structured development with milestones and iterative execution.
+
+**Characteristics:**
+
+- Creates a status.org file with milestones, deliverables, and verification criteria
+- Full loop execution (implementation → coordinator → reviews → supervisor)
+- Multiple iterations until all milestones complete
+- Progress tracked via status file updates
+
+**Example tasks:**
+
+- "Implement user authentication with JWT and social login"
+- "Add a real-time notification system"
+- "Refactor the database layer to support multiple backends"
+
+### RESEARCH Strategy
+
+For novel tasks requiring domain research before planning.
+
+**Characteristics:**
+
+- Research session conducts web search first
+- Synthesizes findings into a research report
+- Transitions to PLANNING with research context injected
+- Useful for unfamiliar technologies or complex integrations
+
+**Example tasks:**
+
+- "Build a real-time collaboration feature like Google Docs"
+- "Integrate with the new OpenAI Assistants API"
+- "Add support for WebAuthn passwordless authentication"
+
+### CUSTOM LOOP Strategy
+
+For tasks that benefit from specialized iteration patterns. The Start-Up Agent can modify the loop driver implementation.
+
+**Characteristics:**
+
+- Start-Up Agent reviews example loop driver code
+- Can define custom `shouldContinue` and `onIterationEnd` logic
+- Supports bounded (max iterations) or unbounded loops
+- Useful for exploratory or repetitive tasks
+
+**Example custom loops:**
+
+- **Bug Hunt**: Iterate searching for bugs until none found
+- **Spec Validation**: Iterate checking spec compliance until all pass
+- **Performance Tuning**: Iterate optimizing until benchmark targets met
+
+```typescript
+// Example: Bug Hunt Custom Loop
+interface CustomLoop {
+  maxIterations?: number;
+  shouldContinue(iteration: number, result: IterationResult): Promise<boolean>;
+  getPrompt?(iteration: number, context: LoopContext): Promise<string>;
+}
+
+const bugHuntLoop: CustomLoop = {
+  maxIterations: 10,
+  async shouldContinue(iteration, result) {
+    return result.bugsFound > 0 && result.bugsFixed > 0;
+  },
+  async getPrompt(iteration, context) {
+    return `Iteration ${iteration}: Search for bugs in ${context.targetPath}.
+            Previous iteration found ${context.previousBugs} bugs.`;
+  },
+};
+```
+
+### SPEC_WRITING Strategy
+
+For new products or complex features that require comprehensive specification before implementation. This strategy invokes the automated specification writing process described in [Spec-Writing.md](Spec-Writing.md).
+
+**Characteristics:**
+
+- Triggers the `/quickspec` or `/deepspec` workflow based on project complexity
+- Performs market research and technical research using external AI services (Perplexity, ChatGPT, Gemini)
+- Generates a complete specification suite (PRD, Architecture, API Contracts, etc.)
+- Runs specialized **spec review agents** for critical assessment
+- Multiple error correction iterations (1 for quickspec, 3-5 for deepspec)
+- Upon completion, automatically transitions to PLANNING with the generated spec
+
+**Example tasks:**
+
+- "Build a credential management system for AI agents"
+- "Design a new billing and subscription module"
+- "Create a mobile app for managing agent tasks"
+
+**Spec Writing Sub-Loop:**
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│  SPEC_WRITING: Automated Specification Generation                        │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│  1. Context Gathering                                                    │
+│     - Scan existing specs in specs/Public/                               │
+│     - Identify project scope (new product, subsystem, or feature)        │
+│     - Find related documents and potential conflicts                     │
+│                                                                          │
+│  2. Research Phase (deepspec only)                                       │
+│     - Market research via Perplexity Deep Research                       │
+│     - Technical research via web search                                  │
+│     - Competitive analysis                                               │
+│     - Industry standards identification                                  │
+│                                                                          │
+│  3. Document Generation (iterative)                                      │
+│     - Generate Tier 1-5 documents per Document Taxonomy                  │
+│     - Each document informed by all previously generated documents       │
+│     - Collect human feedback asynchronously (via Feedback API)           │
+│     - Mark all content as [status:proposed]                              │
+│                                                                          │
+│  4. Spec Review Loop                                                     │
+│     - Launch spec review agents (see Spec Review Agents below)           │
+│     - Identify gaps, inconsistencies, infeasible designs                 │
+│     - Generate correction report                                         │
+│     - Apply corrections (repeat 1-5 times based on mode)                 │
+│                                                                          │
+│  5. Finalization                                                         │
+│     - Update document statuses to [status:draft]                         │
+│     - Generate Spec-Index.md with document map                           │
+│     - Create initial .status.org for implementation                      │
+│     - Transition to PLANNING strategy                                    │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Mode Selection:**
+
+| Criterion        | quickspec                  | deepspec                                         |
+| ---------------- | -------------------------- | ------------------------------------------------ |
+| Scope            | Feature or small subsystem | New product or major system                      |
+| Research depth   | Web search only            | Deep research + competitive analysis             |
+| Documents        | Tier 1-2 (5-8 docs)        | Tier 1-5 (15-30+ docs)                           |
+| Error correction | 1 iteration                | 3-5 iterations                                   |
+| Duration         | 15-30 minutes              | 1-4 hours                                        |
+| External AI      | Standard models            | Extended thinking (GPT Pro, Claude max thinking) |
+
+See [Spec-Writing.md](Spec-Writing.md) for the complete specification writing process, document taxonomy, and stage-specific prompts.
+
+**Browser Automation for Deep Research:**
+
+SPEC_WRITING's research phase uses browser automation to access external AI services:
+
+- [Agent Browser Profiles](Agent-Browsers/Agent-Browser-Profiles.md) provide persistent, named browser profiles with authenticated sessions to research platforms (ChatGPT, Perplexity, Gemini, etc.)
+- [Browser Automation](Browser-Automation/README.md) describes Playwright-driven automation running inside Electron, bound to a selected profile
+- When authentication expires, the automation window surfaces for user intervention, then resumes
+
+This enables the research agent to conduct deep research across multiple platforms without repeatedly prompting for credentials.
+
 ## Execution Loop
 
-The long-horizon execution loop is driven by a simple state machine that launches agents via the `ah acp` command. All agents run as **ACP servers** (not just external programs) because the loop driver may need to send **follow-up messages** to agents when they fail to deliver on their goals—for example, when the agent claims tests pass but verification shows they don't, or when output doesn't conform to the required schema.
+The long-horizon execution loop is driven by a simple state machine that launches agents via the REST API (or `ah acp` command for local execution). All agents run as **ACP servers** (not just external programs) because the loop driver may need to send **follow-up messages** to agents when they fail to deliver on their goals—for example, when the agent claims tests pass but verification shows they don't, or when output doesn't conform to the required schema.
 
 ### Loop Structure
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  STEP 1: Launch Implementation Agent (via `ah acp`)                     │
+│  STEP 0: Launch Start-Up Agent (via REST API or `ah acp`)               │
+│                                                                         │
+│  Prompt: "Analyze this task and select the best execution strategy:     │
+│           ONE-OFF, PLANNING, RESEARCH, CUSTOM LOOP, or SPEC_WRITING.    │
+│           Task: <user_prompt>                                           │
+│           You may review and modify the loop driver implementation."    │
+│                                                                         │
+│  → Start-Up Agent analyzes task complexity and characteristics          │
+│  → Outputs strategy selection with reasoning                            │
+│  → For PLANNING/RESEARCH: Creates or instructs on status.org creation   │
+│  → For CUSTOM: Outputs modified loop implementation                     │
+│  → For ONE-OFF: Proceeds directly to implementation                     │
+│  → For SPEC_WRITING: Invokes spec writing sub-loop, then PLANNING       │
+└─────────────────────────────────────────────────────────────────────────┘
+                                    │
+                        (If ONE-OFF, skip to Step 1)
+                        (If RESEARCH, conduct research first, then PLANNING)
+                        (If SPEC_WRITING, run spec sub-loop, then PLANNING)
+                                    │
+                                    ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  STEP 1: Launch Implementation Agent (via REST API or `ah acp`)         │
 │                                                                         │
 │  Prompt: "Read the status file at <path> and implement the next         │
 │           milestone. Update deliverable checkboxes as you complete      │
 │           them. Signal completion by updating the milestone status."    │
 │                                                                         │
-│  → Loop driver monitors ACP session for completion signal               │
+│  → Loop driver monitors session for completion signal (via SSE or ACP)  │
 │  → Anti-halting measures run transparently (stall detection, etc.)      │
+│  → Agent may request feedback via the Human Feedback API                │
 └─────────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  STEP 2: Launch Coordinator Review Agent (via `ah acp`)                 │
+│  STEP 2: Launch Coordinator Review Agent (via REST API or `ah acp`)     │
 │                                                                         │
 │  The coordinator examines the implementation agent's changes and logs   │
 │  to determine:                                                          │
@@ -98,7 +371,7 @@ The long-horizon execution loop is driven by a simple state machine that launche
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  STEP 3: Launch Review Agents (via `ah acp`)                            │
+│  STEP 3: Launch Review Agents (via REST API or `ah acp`)                │
 │                                                                         │
 │  Execution modes:                                                       │
 │    • SEQUENTIAL: Each reviewer runs in the main workspace, seeing       │
@@ -114,17 +387,19 @@ The long-horizon execution loop is driven by a simple state machine that launche
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  STEP 4: Launch Supervisor Agent (via `ah acp`)                         │
+│  STEP 4: Launch Supervisor Agent (via REST API or `ah acp`)             │
 │                                                                         │
 │  The supervisor:                                                        │
 │    1. Merges fixes from review agents (resolving conflicts)             │
 │    2. Runs the project test suite to verify integrity                   │
 │    3. Updates the status file to reflect progress                       │
-│    4. Decides next action:                                              │
+│    4. Checks for pending feedback responses                             │
+│    5. Decides next action:                                              │
 │       - CONTINUE_DEVELOPMENT → loop back to Step 1 (same milestone)     │
 │       - NEW_REVIEW_ROUND → loop back to Step 3 (re-review merged code)  │
 │       - DEVELOPMENT_COMPLETE → exit loop successfully                   │
-│       - NOTIFY_MANAGEMENT → pause for human input                       │
+│       - NOTIFY_MANAGEMENT → pause for human input (blocking feedback)   │
+│       - AWAITING_FEEDBACK → continue other work while waiting           │
 │       - STOP_DEVELOPMENT → exit loop with failure                       │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -201,9 +476,514 @@ The `_ah/branch_create` method (documented in [ACP.extensions.md](../ACP.extensi
 
 Without CoW filesystem support (AgentFS, ZFS, Btrfs), reviews fall back to sequential execution in the shared workspace.
 
+## Human Feedback Integration
+
+Long-horizon tasks need human oversight without blocking agent execution entirely. The Human Feedback API provides an asynchronous mechanism where:
+
+1. **Agents queue questions**: During execution, agents can request user input via the Feedback API
+2. **Users respond at leisure**: Pending feedback requests appear in the UI; users respond when convenient
+3. **Responses are delivered**: Feedback is incorporated into subsequent sessions via shareholder feedback messaging
+
+This differs from the `NOTIFY_MANAGEMENT` decision which pauses the loop entirely. With feedback integration, agents can continue working on other aspects while awaiting responses, or the loop can intelligently pause only the blocked work item.
+
+### Feedback Request Types
+
+| Type           | Description               | Response              |
+| -------------- | ------------------------- | --------------------- |
+| `question`     | Free-form text question   | Text response         |
+| `options`      | Multiple choice selection | Selected option ID(s) |
+| `confirmation` | Yes/no decision           | Boolean               |
+| `information`  | Informational message     | Acknowledgment only   |
+
+### Rich Content via HTML
+
+A picture is worth a thousand words. Feedback requests use **HTML** as the universal rich content format. Agents prepare an HTML document with all necessary resources (images, videos, stylesheets, scripts) in a dedicated feedback directory, and the user views it in their browser.
+
+**Feedback Content Directory Structure:**
+
+```
+.ah/feedback/{task_id}/{feedback_id}/
+├── index.html              # Main feedback content
+├── assets/
+│   ├── sidebar-layout.png  # Screenshots, mockups
+│   ├── topnav-layout.png
+│   ├── comparison-chart.svg
+│   └── demo.mp4            # Screen recordings
+├── previews/               # Optional: live preview builds
+│   ├── sidebar/
+│   └── topnav/
+└── data/
+    └── benchmark.json      # Supporting data files
+```
+
+**Content Serving:**
+
+The REST API serves feedback content via a static file handler:
+
+- `GET /api/v1/tasks/{task_id}/feedback/{feedback_id}/` → serves `index.html`
+- `GET /api/v1/tasks/{task_id}/feedback/{feedback_id}/assets/*` → serves assets
+
+Users open the feedback URL in their browser and see the full rich content.
+
+### Visual Content Preparation Guidelines
+
+Agents requesting feedback should prepare HTML content to maximize clarity:
+
+1. **UI/UX Decisions**: Generate screenshots or mockups of each option
+   - Use browser automation to capture live previews
+   - Create side-by-side comparison images
+   - Embed iframes for live preview deployments
+
+2. **Architecture Decisions**: Generate diagrams
+   - Use Mermaid, PlantUML, or similar tools to create diagrams
+   - Embed as inline SVG or rendered images
+   - Show data flow, component relationships, or sequence diagrams
+
+3. **Implementation Approaches**: Provide code samples with context
+   - Use syntax-highlighted code blocks
+   - Show before/after diffs for refactoring options
+   - Include benchmark results as charts (Chart.js, etc.)
+
+4. **Deployment/Infrastructure**: Spin up temporary environments
+   - Embed iframes to staging/preview URLs
+   - Include screenshots of monitoring dashboards
+
+**Example: Agent-Generated Feedback HTML**
+
+```html
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>Feedback: Dashboard Layout</title>
+    <style>
+      .options {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 2rem;
+      }
+      .option {
+        border: 1px solid #ccc;
+        padding: 1rem;
+        border-radius: 8px;
+      }
+      .option h3 {
+        margin-top: 0;
+      }
+      .preview {
+        width: 100%;
+        border: 1px solid #eee;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Which dashboard layout should we implement?</h1>
+
+    <div class="options">
+      <div class="option" data-option-id="sidebar">
+        <h3>Option A: Sidebar Navigation</h3>
+        <p>Fixed sidebar with collapsible sections</p>
+        <h4>Desktop View</h4>
+        <img src="assets/sidebar-layout.png" alt="Sidebar layout desktop" />
+        <h4>Mobile View</h4>
+        <img src="assets/sidebar-mobile.png" alt="Sidebar layout mobile" />
+        <h4>Live Preview</h4>
+        <iframe src="previews/sidebar/" class="preview" height="400"></iframe>
+      </div>
+
+      <div class="option" data-option-id="topnav">
+        <h3>Option B: Top Navigation</h3>
+        <p>Horizontal nav bar with dropdown menus</p>
+        <h4>Desktop View</h4>
+        <img src="assets/topnav-layout.png" alt="Top nav layout desktop" />
+        <h4>Mobile View</h4>
+        <img src="assets/topnav-mobile.png" alt="Top nav layout mobile" />
+        <h4>Live Preview</h4>
+        <iframe src="previews/topnav/" class="preview" height="400"></iframe>
+      </div>
+    </div>
+
+    <h2>Comparison</h2>
+    <table>
+      <tr>
+        <th>Aspect</th>
+        <th>Sidebar</th>
+        <th>Top Nav</th>
+      </tr>
+      <tr>
+        <td>Screen real estate</td>
+        <td>Less horizontal</td>
+        <td>Less vertical</td>
+      </tr>
+      <tr>
+        <td>Mobile UX</td>
+        <td>Hamburger menu</td>
+        <td>Bottom tabs possible</td>
+      </tr>
+    </table>
+    <img src="assets/comparison-chart.svg" alt="UX metrics comparison" />
+  </body>
+</html>
+```
+
+### Agent Feedback SDK
+
+Agents use a simple SDK to request feedback. The SDK handles creating the feedback directory and registering the request with the loop driver.
+
+```typescript
+interface FeedbackRequest {
+  type: 'question' | 'options' | 'confirmation' | 'information';
+  question: string;
+  // For 'options' type: list of selectable options
+  options?: Array<{ id: string; label: string }>;
+  // Path to HTML content directory (relative to workspace)
+  // If provided, user sees rich content; otherwise just the question text
+  contentDir?: string;
+  // Max wait time before auto-cancelling
+  timeout?: string;
+}
+
+// Blocking style (pauses agent until response)
+const response = await feedback.ask({
+  type: 'options',
+  question: 'Which authentication method should we use?',
+  options: [
+    { id: 'jwt', label: 'JWT Tokens' },
+    { id: 'sessions', label: 'Session Cookies' },
+  ],
+  // Agent has prepared HTML content at this path
+  contentDir: '.ah/feedback/current/auth-method',
+  timeout: '24h',
+});
+
+if (response.selectedOptions.includes('jwt')) {
+  // Implement JWT auth
+}
+
+// Non-blocking style (continues execution)
+const requestId = await feedback.queue({
+  type: 'confirmation',
+  question: 'Proceed with database migration?',
+  contentDir: '.ah/feedback/current/migration-plan',
+});
+
+// Agent continues other work...
+// Check later or let supervisor handle response
+```
+
+**Workflow for preparing feedback content:**
+
+```typescript
+// 1. Create feedback content directory
+const feedbackDir = '.ah/feedback/current/auth-method';
+await fs.mkdir(`${feedbackDir}/assets`, { recursive: true });
+
+// 2. Generate visual assets
+await captureScreenshot('http://localhost:3000/jwt-demo', `${feedbackDir}/assets/jwt-flow.png`);
+await captureScreenshot(
+  'http://localhost:3000/session-demo',
+  `${feedbackDir}/assets/session-flow.png`,
+);
+await renderMermaid(architectureDiagram, `${feedbackDir}/assets/comparison.svg`);
+
+// 3. Write HTML content
+await fs.writeFile(
+  `${feedbackDir}/index.html`,
+  `
+  <!DOCTYPE html>
+  <html>
+  <head><title>Authentication Method</title></head>
+  <body>
+    <h1>Which authentication method should we use?</h1>
+    <div class="options">
+      <div data-option-id="jwt">
+        <h2>JWT Tokens</h2>
+        <img src="assets/jwt-flow.png" alt="JWT auth flow">
+        <p>Stateless, good for APIs and mobile apps.</p>
+      </div>
+      <div data-option-id="sessions">
+        <h2>Session Cookies</h2>
+        <img src="assets/session-flow.png" alt="Session auth flow">
+        <p>Traditional approach, simpler server-side.</p>
+      </div>
+    </div>
+  </body>
+  </html>
+`,
+);
+
+// 4. Request feedback (SDK moves content to permanent location)
+const response = await feedback.ask({
+  type: 'options',
+  question: 'Which authentication method should we use?',
+  options: [
+    { id: 'jwt', label: 'JWT Tokens' },
+    { id: 'sessions', label: 'Session Cookies' },
+  ],
+  contentDir: feedbackDir,
+  timeout: '24h',
+});
+```
+
+### Feedback Recording
+
+Feedback events are recorded in two places to maintain a complete audit trail:
+
+#### 1. Status File Recording
+
+Feedback requests and responses are appended to the task's status file under a dedicated section:
+
+```org
+* Feedback Log
+
+** [2024-01-15 10:23] FEEDBACK_REQUESTED: auth-method-choice
+:PROPERTIES:
+:FEEDBACK_ID: fb-a1b2c3
+:SESSION_ID: sess-xyz789
+:ITERATION: 3
+:TYPE: options
+:STATUS: pending
+:END:
+
+Question: Which authentication method should we use?
+Options:
+- jwt: JWT Tokens
+- sessions: Session Cookies
+
+** [2024-01-15 14:45] FEEDBACK_RESPONDED: auth-method-choice
+:PROPERTIES:
+:FEEDBACK_ID: fb-a1b2c3
+:RESPONDED_BY: user@example.com
+:END:
+
+Response: jwt
+Comment: "JWT is better for our mobile app plans"
+```
+
+This ensures:
+
+- Full audit trail of human decisions during development
+- Context preservation for future sessions reviewing the task history
+- Ability to understand why certain implementation choices were made
+
+#### 2. Session System Messages
+
+When a feedback response is received, it is delivered to relevant sessions as a **system message**:
+
+```typescript
+// System message format delivered to sessions
+interface FeedbackSystemMessage {
+  type: 'feedback_response';
+  feedbackId: string;
+  originalQuestion: string;
+  response: {
+    selectedOptions?: string[];
+    text?: string;
+    confirmed?: boolean;
+  };
+  respondedBy: string;
+  respondedAt: string;
+  userComment?: string; // Optional explanation from the user
+}
+```
+
+The loop driver determines which sessions receive the feedback:
+
+- **Requesting session** (if still active): Receives immediate follow-up message via ACP
+- **Supervisor session**: Always receives feedback for decision-making
+- **Next implementation session**: Receives feedback in initial context if relevant to current milestone
+
+### Feedback Delivery
+
+When a user responds to a feedback request:
+
+1. Response is persisted to the task's feedback queue
+2. **Status file is updated** with the response (see Recording section above)
+3. SSE event is broadcast (`feedback_responded`)
+4. Loop driver detects response
+5. **System message is delivered** to relevant active sessions via ACP
+6. Next relevant session receives response in initial context
+
+The existing shareholder feedback mechanism is extended to handle asynchronous feedback responses. Responses can be incorporated by:
+
+- **Supervisor injection**: Supervisor includes feedback in the next implementation session's context
+- **Session prompt augmentation**: Loop driver appends feedback to the session's initial prompt
+- **Follow-up message**: For active sessions, feedback is sent as a follow-up user message via ACP
+- **System message**: Feedback delivered as a structured system message (see above)
+
+### REST API Endpoints
+
+See [REST-Service/API.md](REST-Service/API.md) for the full API specification. Key endpoints:
+
+- `POST /api/v1/tasks/{id}/feedback` - Agent creates feedback request
+- `GET /api/v1/tasks/{id}/feedback` - List pending feedback requests
+- `POST /api/v1/tasks/{id}/feedback/{fid}/respond` - User submits response
+- `DELETE /api/v1/tasks/{id}/feedback/{fid}` - Agent withdraws request
+- `GET /api/v1/tasks/{id}/feedback/{fid}/` - Serve feedback HTML content (index.html)
+- `GET /api/v1/tasks/{id}/feedback/{fid}/*` - Serve feedback assets (images, videos, etc.)
+
 ## Agent Anti-Halting
 
 Anti-halting is a set of localized measures that allow the task implementation agent (and others) to reach completion without halting. The loop driver (not the supervisor agent) applies these measures transparently to all agent sessions. See [Agent Anti-Halting](Agent-Anti-Halting.md).
+
+## Start-Up Agent (Step 0)
+
+The Start-Up Agent is the first agent launched when a task is created. It analyzes the user's prompt and selects the appropriate execution strategy.
+
+### Role and Responsibilities
+
+1. **Task Analysis**: Evaluate task complexity, scope, and characteristics
+2. **Strategy Selection**: Choose ONE-OFF, PLANNING, RESEARCH, or CUSTOM LOOP
+3. **Loop Customization**: For CUSTOM strategy, modify the loop driver implementation
+4. **Initial Setup**: For PLANNING/RESEARCH, initiate status file creation or research session
+
+### Start-Up Agent Prompt
+
+The Start-Up Agent prompt is structured for **LLM API cache efficiency**. Modern LLM APIs (including Anthropic's) cache prompts from the prefix—if the beginning of a prompt matches a previously seen prompt, those tokens get cache hits at reduced cost. Since every Start-Up Agent session reviews the same framework documentation and loop driver code, we structure the prompt with:
+
+1. **Static content first** (strategy docs, loop driver code) — identical across all sessions, maximizes cache hits
+2. **Task-specific content last** (user prompt, repo context) — varies per session, only these tokens are charged at full price
+
+```text
+# ═══════════════════════════════════════════════════════════════════════════════
+# STATIC SECTION (cached across sessions)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+You are the Start-Up Agent for Agent Harbor's long-horizon task execution system.
+
+## Execution Strategies
+
+Your role is to analyze the user's task and determine the best execution strategy:
+
+### 1. ONE-OFF
+Simple, well-defined tasks that can be completed in a single session.
+- No planning document needed
+- Direct implementation
+- No review loop (optional single review pass)
+
+Example tasks:
+- "Add a logout button to the navbar"
+- "Fix the typo in README.md"
+- "Update the version number in package.json"
+
+### 2. PLANNING
+Complex tasks requiring structured development with milestones.
+- Creates a status.org file with milestones, deliverables, verification criteria
+- Full loop execution (implementation → coordinator → reviews → supervisor)
+- Multiple iterations until all milestones complete
+
+Example tasks:
+- "Implement user authentication with JWT and social login"
+- "Add a real-time notification system"
+- "Refactor the database layer to support multiple backends"
+
+### 3. RESEARCH
+Novel tasks requiring domain research before planning.
+- Research session conducts web search first
+- Synthesizes findings into a research report
+- Transitions to PLANNING with research context injected
+
+Example tasks:
+- "Build a real-time collaboration feature like Google Docs"
+- "Integrate with the new OpenAI Assistants API"
+- "Add support for WebAuthn passwordless authentication"
+
+### 4. CUSTOM LOOP
+Tasks that benefit from specialized iteration patterns.
+- You may review and modify the loop driver implementation below
+- Define custom `shouldContinue` and `onIterationEnd` logic
+- Supports bounded (max iterations) or unbounded loops
+
+Example custom loops:
+- Bug Hunt: Iterate searching for bugs until none found
+- Spec Validation: Iterate checking spec compliance until all pass
+- Performance Tuning: Iterate optimizing until benchmark targets met
+
+### 5. SPEC_WRITING
+New products or complex features requiring comprehensive specification before implementation.
+- Triggers `/quickspec` or `/deepspec` workflow based on project complexity
+- Performs market research and technical research using external AI services
+- Generates complete specification suite (PRD, Architecture, API Contracts, etc.)
+- Runs specialized spec review agents for critical assessment
+- Upon completion, automatically transitions to PLANNING
+
+Example tasks:
+- "Build a credential management system for AI agents"
+- "Design a new billing and subscription module"
+- "Create a mobile app for managing agent tasks"
+
+Triggers for SPEC_WRITING:
+- Task describes a "new product", "new system", or "new module"
+- Task requires significant architectural decisions not covered by existing specs
+- Task involves multiple user types, complex workflows, or compliance requirements
+- No existing specification covers the requested functionality
+
+## Loop Driver Framework
+
+Below is the TypeScript loop driver implementation. For CUSTOM LOOP strategy, you may
+modify this code to implement task-specific iteration patterns.
+
+${loop_driver_code}
+
+## Repository Context
+
+${repo_context}
+
+## Output Format
+
+Analyze the task and respond with JSON in /tmp/startup_decision.json:
+
+{
+  "strategy": "ONE_OFF | PLANNING | RESEARCH | CUSTOM | SPEC_WRITING",
+  "reasoning": "Explanation of why this strategy was selected",
+  "custom_loop": null | { /* Modified loop implementation for CUSTOM strategy */ },
+  "planning_hints": null | {
+    "suggested_milestones": ["M1: ...", "M2: ..."],
+    "estimated_complexity": "low | medium | high",
+    "key_technical_challenges": ["challenge1", "challenge2"]
+  },
+  "research_questions": null | ["question1", "question2"],
+  "spec_writing": null | {
+    "mode": "quickspec | deepspec",
+    "scope": "product | subsystem | feature",
+    "document_tiers": [1, 2] | [1, 2, 3, 4, 5],
+    "research_areas": ["market", "technical", "compliance"]
+  }
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# TASK-SPECIFIC SECTION (not cached, varies per session)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+## User's Task
+
+${task_prompt}
+```
+
+**Variables:**
+
+- `${loop_driver_code}`: Reference loop driver implementation (TypeScript) — **static**, included in cached prefix
+- `${repo_context}`: Summary of repository structure, languages, and patterns — **static per repository**, included in cached prefix
+- `${task_prompt}`: The user's original task description — **dynamic**, not cached
+
+**Caching Note:** The prompt is structured for maximum cache efficiency:
+
+1. Strategy documentation and loop driver code are identical across all sessions
+2. Repository context is identical across all tasks in the same repository
+3. Only the user's task prompt varies per session
+
+This means for multiple tasks in the same repository, only the final task prompt incurs full token costs. The substantial framework code and repo context benefit from prompt caching.
+
+### Strategy Selection Criteria
+
+| Criterion          | ONE-OFF             | PLANNING               | RESEARCH                | CUSTOM                | SPEC_WRITING                  |
+| ------------------ | ------------------- | ---------------------- | ----------------------- | --------------------- | ----------------------------- |
+| Task scope         | Single file/feature | Multiple files/systems | Unknown domain          | Iterative/exploratory | New product/major system      |
+| Estimated time     | < 1 hour            | Hours to days          | Needs research first    | Variable              | Days to weeks                 |
+| Clear requirements | Yes                 | Yes                    | No                      | Partially             | No (to be defined)            |
+| Iteration pattern  | None                | Standard loop          | Standard after research | Custom logic          | Spec review loop → PLANNING   |
+| Status file        | No                  | Yes                    | Yes (after research)    | Optional              | Generated after spec complete |
+| Existing specs     | Cover the task      | Cover the task         | Partial coverage        | Partial coverage      | No coverage                   |
+| Output             | Code changes        | Code + status updates  | Research report → code  | Variable              | Spec suite → code             |
 
 ## Implementation Agent (Step 1)
 
@@ -328,7 +1108,7 @@ If abandonment is detected:
 
 1. **Research Agent** is launched (with web search access).
 2. It investigates the technical challenge.
-3. It creates a **forked session** (`ah agent start --from-snapshot <SNAPSHOT_ID>`) from the "best moment" (the branch point) where the implementation agent took a wrong turn.
+3. It creates a **forked session** via the REST API (using `POST /api/v1/sessions` with `from_snapshot` parameter) from the "best moment" (the branch point) where the implementation agent took a wrong turn.
 4. It injects targeted, helpful instructions to unstuck the agent.
 
 ### Coordinator Decision Flow (Step 2)
@@ -549,6 +1329,31 @@ While the Team Lead orchestrates the process, the system enforces a final integr
 | [Compatibility Policy](Code-Review-Agents/Compatibility-Policy-Reviewer.md)     | Breaking changes             | Warn        | Unnecessary compat layers, undocumented breaks                         |
 | [Corner Cases](Code-Review-Agents/Corner-Cases-Reviewer.md)                     | Real-world assumptions       | Warn        | Time, filesystem, network, encoding assumptions                        |
 | [Accessibility](Code-Review-Agents/Accessibility-Reviewer.md)                   | UI/TUI a11y                  | Warn        | Keyboard nav, screen reader, visual accessibility                      |
+
+### Spec Review Agents (SPEC_WRITING Strategy)
+
+During the SPEC_WRITING strategy, a different set of review agents critically assess the generated specifications. These agents focus on specification quality rather than code quality.
+
+| Agent                 | Focus                    | Blocking | Review Criteria                                                                   |
+| --------------------- | ------------------------ | -------- | --------------------------------------------------------------------------------- |
+| Business Alignment    | Strategic fit            | Yes      | Does the spec align with stated business goals? Are success metrics measurable?   |
+| Technical Feasibility | Implementability         | Yes      | Can the proposed architecture meet requirements? Are there hidden dependencies?   |
+| Completeness          | Coverage                 | Yes      | Are there requirements without acceptance criteria? Components without ownership? |
+| Consistency           | Cross-document coherence | Yes      | Do all documents use consistent terminology? Do references resolve?               |
+| Scope Creep           | Complexity management    | Warn     | Is there unnecessary complexity? Are there features that don't serve the goals?   |
+| Security Posture      | Threat coverage          | Warn     | Does the threat model cover all attack surfaces? Are mitigations adequate?        |
+| User Experience       | UX coherence             | Warn     | Do user flows make sense? Are edge cases handled gracefully?                      |
+| Testability           | Verification coverage    | Warn     | Are acceptance criteria objectively verifiable? Is test strategy adequate?        |
+
+**Spec Review vs Code Review:**
+
+| Aspect            | Spec Review (SPEC_WRITING)         | Code Review (PLANNING/Implementation) |
+| ----------------- | ---------------------------------- | ------------------------------------- |
+| Input             | Generated specification documents  | Implementation code changes           |
+| Output            | Consistency report + corrections   | Review JSON + patches                 |
+| Iterations        | 1-5 passes until issues resolved   | Per-milestone review rounds           |
+| Blocking criteria | High-severity inconsistencies      | Failed tests, security issues         |
+| External research | May consult standards, competitors | Limited to technical references       |
 
 ### Review Agent Configuration
 
@@ -886,11 +1691,27 @@ The `ah long-horizon run` command:
 
 ### Version 1 Limitations
 
-The initial implementation (v1) has the following limitations:
+The initial Rust loop driver POC (v1) has the following limitations:
 
+- **No Start-Up Agent**: Tasks go directly to implementation without strategy selection.
 - **No Research Agent**: The coordinator will detect abandonment but cannot invoke external research. Instead, it will flag the situation for human intervention.
-- **Sequential Reviews Only**: Parallel review execution requires AgentFS integration, which may not be available in v1.
-- **Single Implementation Agent**: Multi-agent collaboration on parallel sub-tasks is planned for future versions.
+- **Sequential Reviews Only**: Parallel review execution requires AgentFS integration.
+- **Single Implementation Agent**: Multi-agent collaboration on parallel sub-tasks is not supported.
+- **No Human Feedback API**: Only synchronous NOTIFY_MANAGEMENT is available.
+- **Direct ACP Only**: Must use local ACP sessions; no REST API integration.
+
+### Planned for Next Iteration (TypeScript Loop Driver)
+
+The next iteration addresses these limitations with a TypeScript-based loop driver:
+
+- **Start-Up Agent**: Meta-agent for strategy selection and loop customization.
+- **REST API-Based**: Full integration with Agent Harbor REST API for session management.
+- **Task/Session Model**: Proper task entity with multiple sessions per task.
+- **Human Feedback API**: Asynchronous feedback during loop execution.
+- **Execution Strategies**: ONE-OFF, PLANNING, RESEARCH, and CUSTOM LOOP modes.
+- **Loop Customization**: Start-Up Agent can modify loop implementation for task-specific patterns.
+
+See [Long-Horizon-Loop-Driver.status.org](Long-Horizon-Loop-Driver.status.org) for the detailed implementation plan.
 
 ## Security Considerations
 
@@ -909,7 +1730,22 @@ The initial implementation (v1) has the following limitations:
 ## Future Work
 
 - **Learning from history**: Train models on successful milestone completions to improve supervisor decisions.
-- **Multi-agent collaboration**: Allow multiple implementation agents to work on parallel sub-tasks.
+- **Multi-agent collaboration**: Allow multiple implementation agents to work on parallel sub-tasks within a single iteration.
 - **Continuous research monitoring**: Background research on trending issues affecting the codebase.
 - **Custom review agents**: User-defined review agents for domain-specific quality criteria.
 - **Integration with issue trackers**: Automatically create/update issues based on review findings.
+- **Feedback analytics**: Track response times and common patterns to improve feedback request design.
+- **Conditional feedback**: Only ask questions if certain conditions are met during execution.
+- **Batch feedback**: Multiple questions in a single feedback request for related decisions.
+
+## References
+
+- [Status-Files.md](Status-Files.md) - Status file format specification for tracking implementation progress
+- [Spec-Writing.md](Spec-Writing.md) - Automated specification writing process for SPEC_WRITING strategy
+- [Implementation-Agent.md](Implementation-Agent.md) - Implementation agent prompt specification
+- [Agent-Anti-Halting.md](Agent-Anti-Halting.md) - Anti-halting measures applied by infrastructure
+- [Code-Review-Agents/](Code-Review-Agents/) - Code review agent specifications
+- [Agent-Browsers/Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md) - Browser profile convention for authenticated research
+- [Browser-Automation/](Browser-Automation/) - Playwright automation for external AI services
+- [Long-Horizon-Loop-Driver.status.org](Long-Horizon-Loop-Driver.status.org) - Implementation status tracking
+- [REST-Service/API.md](REST-Service/API.md) - REST API specification for session management
