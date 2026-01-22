@@ -146,6 +146,13 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
 - **Fleet Testing**: M17-M21 (cross-OS fleet boot, exec all, tag/host filtering, failure aggregation)
 - **CI Integration**: M22-M23 (nightly builds, self-hosted runners from `../infra`)
 
+**Research Analysis** (2026-01-21): Analyzed NixThePlanet and quickemu reference implementations to extract proven patterns for macOS/Windows VM automation. See `vendor/vm-research/ANALYSIS.md` and enhancements in `VM-Recipes-for-Multi-OS-Testing.status.md` (Reference Implementations section) for details on:
+
+- macOS: Tesseract OCR + Expect automation, two-stage boot, QEMU monitor socket, mouse jiggler
+- Windows: VirtIO driver automation, TPM 2.0 emulation, autounattend.xml templates
+- Performance: Virtio devices, snapshot overlays, KVM acceleration (already implemented in M4)
+- Debugging: VNC screenshots, serial console logging, repeatability tests
+
 - **Deliverables**
   - Crate `ah-harness-vm` with profiles for macOS/Windows/Ubuntu followers, host-key and path mapping configs; hybrid client-relay exercised.
   - Nix-based VM builders: `makeLinuxVM`, `makeWindowsVM`, `makeDarwinVM` functions
