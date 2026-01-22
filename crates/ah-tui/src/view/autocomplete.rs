@@ -324,13 +324,16 @@ fn clip_popup(area: Rect, x: u16, y: u16, w: u16, h: u16) -> Rect {
 }
 
 fn make_list_item(match_: &ScoredMatch, theme: &Theme) -> ListItem<'static> {
+    // In filename lookup mode (`@`), show basename first for scanability, then the full relative
+    // path in a dim color: `<filename><whitespace><relative_path>`.
     let display = match_.item.label.clone();
-    let (trigger_span, label_spans) = styled_label(
-        &display,
-        match_.indices.as_slice(),
-        match_.item.context,
-        theme,
-    );
+    let context = match_.item.context;
+    let (trigger_span, label_spans) =
+        if context == MenuContext::Trigger(crate::view_model::autocomplete::Trigger::At) {
+            styled_filename_lookup_label(&display, theme)
+        } else {
+            styled_label(&display, match_.indices.as_slice(), context, theme)
+        };
 
     let mut spans = Vec::new();
     if let Some(trigger_span) = trigger_span {
@@ -349,6 +352,37 @@ fn make_list_item(match_: &ScoredMatch, theme: &Theme) -> ListItem<'static> {
     }
 
     ListItem::new(Line::from(spans))
+}
+
+fn styled_filename_lookup_label(
+    relative_path: &str,
+    theme: &Theme,
+) -> (Option<Span<'static>>, Vec<Span<'static>>) {
+    // Keep the trigger prefix rendering from the standard codepath.
+    let trigger_span = Some(Span::styled("@".to_string(), theme.muted_style()));
+
+    let (mut filename, path_display) = split_filename_and_path(relative_path);
+    if relative_path.ends_with('/') && !filename.ends_with('/') {
+        filename.push('/');
+    }
+    let spans = vec![
+        Span::styled(filename, Style::default().fg(theme.text)),
+        Span::raw(" "),
+        Span::styled(
+            path_display.to_string(),
+            theme.muted_style().add_modifier(Modifier::DIM),
+        ),
+    ];
+
+    (trigger_span, spans)
+}
+
+fn split_filename_and_path(path: &str) -> (String, &str) {
+    // For directory entries ("src/"), treat the directory name as filename (the caller re-adds
+    // the trailing slash for display).
+    let trimmed = path.trim_end_matches('/');
+    let filename = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    (filename.to_string(), path)
 }
 
 fn styled_label(
