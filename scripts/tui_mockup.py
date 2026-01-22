@@ -2,7 +2,10 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
+import argparse
+import json
 import shutil
+import sys
 import textwrap
 import re
 
@@ -1229,5 +1232,32 @@ def main():
     # Footer
     draw_footer()
 
+def dump_colors():
+    """Output the COLORS dict as JSON for cross-language verification.
+
+    This is used by Rust tests to verify that Theme::default() matches
+    the authoritative color definitions in this Python mockup.
+    """
+    # Convert the COLORS dict to a JSON-serializable format with explicit r,g,b keys
+    colors_json = {}
+    for name, (r, g, b) in COLORS.items():
+        colors_json[name] = {"r": r, "g": g, "b": b}
+    print(json.dumps(colors_json, indent=2))
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="TUI mockup renderer for Agent Activity interface"
+    )
+    parser.add_argument(
+        "--dump-colors",
+        action="store_true",
+        help="Output COLORS dict as JSON and exit (for cross-language verification)",
+    )
+    args = parser.parse_args()
+
+    if args.dump_colors:
+        dump_colors()
+        sys.exit(0)
+
     main()
