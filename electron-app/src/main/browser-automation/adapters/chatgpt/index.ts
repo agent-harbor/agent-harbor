@@ -480,10 +480,77 @@ export class ChatGptAdapter extends ChatServiceAdapter {
 
   /**
    * Create a new chat session.
-   * Not implemented in M-ChatGPT-0.
+   *
+   * Creates a new chat by:
+   * 1. Clicking the new chat button in the sidebar
+   * 2. Waiting for the chat interface to reset (URL changes to / or messages clear)
+   * 3. Verifying the input field is empty and ready for typing
+   * 4. Returning a new ChatSession with empty messages
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @returns A new ChatSession with no messages
+   * @throws ChatError with code 'ElementNotFound' if new chat button cannot be found
    */
-  async newChat(_frame: Frame): Promise<ChatSession> {
-    throw ChatError.notImplemented('newChat');
+  async newChat(frame: Frame): Promise<ChatSession> {
+    // Get the new chat selector (SelectorBuilder)
+    const newChatSelectorObj = this.newChatSelector() as import('../selector.js').SelectorBuilder;
+
+    // Click the new chat button - this will navigate to a new chat
+    const newChatButton = await newChatSelectorObj.waitOn(frame, { timeout: 10000 });
+    await newChatButton.click();
+
+    // Wait for the URL to change to / or for the page to load
+    // ChatGPT navigates to the root URL when creating a new chat
+    // Wait a brief moment for navigation to start
+    await frame.page()?.waitForTimeout(500);
+
+    // Wait for the input field to be available - this indicates the chat interface is ready
+    const inputSelectorObj = this.inputSelector() as import('../selector.js').SelectorBuilder;
+    const inputElement = await inputSelectorObj.waitOn(frame, { timeout: 10000 });
+
+    // Verify the input is empty (clear it if needed for a fresh state)
+    // Use string function evaluation to avoid TypeScript DOM type issues
+    // The evaluate function runs in browser context where DOM types are available
+    const inputValue = await inputElement.evaluate(
+      /* istanbul ignore next */
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (el: any) => ('value' in el ? el.value : (el.textContent ?? '')),
+    );
+
+    // If there's content in the input, clear it for a fresh start
+    if (inputValue.trim()) {
+      await inputElement.evaluate(
+        /* istanbul ignore next */
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (el: any) => {
+          if ('value' in el) {
+            el.value = '';
+          } else {
+            el.textContent = '';
+          }
+        },
+      );
+    }
+
+    // Get the current URL
+    const currentUrl = frame.url();
+
+    // Generate a unique ID for the new chat
+    // For a fresh chat, we use a timestamp-based ID since no server-side ID exists yet
+    // The ID will be updated if/when the user sends a message and the server assigns a real ID
+    const newChatId = `new-chat-${Date.now()}`;
+
+    // Create and return a ChatSession with no messages
+    // The session has no messages since it's a fresh chat
+    return new ChatSession(
+      newChatId,
+      null, // No title for a new chat
+      this.serviceId,
+      currentUrl,
+      [], // Empty messages array
+      this,
+      frame,
+    );
   }
 }
 

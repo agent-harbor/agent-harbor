@@ -148,10 +148,26 @@ function chatGptPageHtml(config: ChatGptConfig): string {
       : ''
   }
   <main>
+    <div id="messages" data-testid="response-container"></div>
     <textarea id="prompt-textarea" data-testid="prompt-textarea" placeholder="Message ChatGPT..."></textarea>
     <button id="send-button" data-testid="send-button" aria-label="Send">Send</button>
     <button id="stop-button" data-testid="stop-button" aria-label="Stop" style="display:none">Stop</button>
   </main>
+  <script>
+    (function() {
+      var newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
+      if (newChatBtn) {
+        newChatBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          var messagesContainer = document.getElementById('messages');
+          if (messagesContainer) { messagesContainer.innerHTML = ''; }
+          var promptTextarea = document.getElementById('prompt-textarea');
+          if (promptTextarea) { promptTextarea.value = ''; }
+          window.history.pushState({}, '', '/chatgpt');
+        });
+      }
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -196,6 +212,23 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
     <button id="send-button" data-testid="send-button" aria-label="Send">Send</button>
     <button id="stop-button" data-testid="stop-button" aria-label="Stop" style="display:none">Stop</button>
   </main>
+  <script>
+    (function() {
+      var newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
+      if (newChatBtn) {
+        newChatBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          var messagesContainer = document.getElementById('messages');
+          if (messagesContainer) { messagesContainer.innerHTML = ''; }
+          var promptTextarea = document.getElementById('prompt-textarea');
+          if (promptTextarea) { promptTextarea.value = ''; }
+          var titleEl = document.querySelector('main h1');
+          if (titleEl) { titleEl.textContent = 'New chat'; }
+          window.history.pushState({}, '', '/chatgpt');
+        });
+      }
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -495,12 +528,8 @@ test.describe('ChatGptAdapter - Not Implemented Methods', () => {
     await expect(adapter.stopGeneration(mockFrame)).rejects.toThrow();
   });
 
-  test('newChat throws NotImplemented', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
-    const mockFrame = createMockFrame(new Map());
-
-    await expect(adapter.newChat(mockFrame)).rejects.toThrow();
-  });
+  // Note: newChat is now implemented and no longer throws NotImplemented
+  // See the 'ChatGptAdapter - newChat' test describe block for newChat tests
 });
 
 test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
@@ -999,5 +1028,169 @@ test.describe('ChatGptAdapter - loadChat', () => {
     expect(messages1).not.toBe(messages2);
     // But with same content
     expect(messages1).toEqual(messages2);
+  });
+});
+
+test.describe('ChatGptAdapter - newChat', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let baseUrl: string;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    browser = await chromium.launch({ headless: true });
+    baseUrl = `http://localhost:${mockServer.port}`;
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext({ baseURL: baseUrl });
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('clicks new chat button', async () => {
+    // Navigate to a chat page first (which has messages)
+    await page.goto(`${baseUrl}/c/existing-chat?messages=2`);
+    await page.waitForLoadState('domcontentloaded');
+
+    // Verify we have messages before clicking new chat
+    const messagesBefore = await page.$$('[data-message-author-role]');
+    expect(messagesBefore.length).toBeGreaterThan(0);
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // After newChat, messages should be cleared
+    const messagesAfter = await page.$$('[data-message-author-role]');
+    expect(messagesAfter.length).toBe(0);
+  });
+
+  test('returns ChatSession with no messages', async () => {
+    // Navigate to a chat page with messages
+    await page.goto(`${baseUrl}/c/existing-chat?messages=3`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const session = await adapter.newChat(page.mainFrame());
+
+    // The session should have no messages since it's a new chat
+    const messages = session.messages();
+    expect(messages).toHaveLength(0);
+  });
+
+  test('returns ChatSession with correct serviceId', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const session = await adapter.newChat(page.mainFrame());
+
+    expect(session.serviceId).toBe('chatgpt');
+  });
+
+  test('returns ChatSession with null title for new chat', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const session = await adapter.newChat(page.mainFrame());
+
+    // New chats don't have a title yet
+    expect(session.title).toBeNull();
+  });
+
+  test('input field is available after newChat', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // Verify input is available
+    const input = await page.$('[data-testid="prompt-textarea"]');
+    expect(input).not.toBeNull();
+  });
+
+  test('input field is empty after newChat', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    // Type something in the input first
+    const inputBefore = await page.$('[data-testid="prompt-textarea"]');
+    if (inputBefore) {
+      await inputBefore.fill('Some text that should be cleared');
+    }
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // Verify input is empty after newChat
+    const inputAfter = await page.$('[data-testid="prompt-textarea"]');
+    expect(inputAfter).not.toBeNull();
+    if (inputAfter) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const value = await inputAfter.evaluate((el: any) => el.value);
+      expect(value).toBe('');
+    }
+  });
+
+  test('newChat from a chat page clears messages and resets state', async () => {
+    // Start on a chat page with messages
+    await page.goto(`${baseUrl}/c/test-chat-id?messages=2`);
+    await page.waitForLoadState('domcontentloaded');
+
+    // Verify we're on a chat page with messages
+    const messagesBeforeNewChat = await page.$$('[data-message-author-role]');
+    expect(messagesBeforeNewChat.length).toBeGreaterThan(0);
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const session = await adapter.newChat(page.mainFrame());
+
+    // Session should have no messages
+    expect(session.messages()).toHaveLength(0);
+
+    // DOM should have no messages
+    const messagesAfterNewChat = await page.$$('[data-message-author-role]');
+    expect(messagesAfterNewChat.length).toBe(0);
+  });
+
+  test('newChat generates unique session id', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const session1 = await adapter.newChat(page.mainFrame());
+
+    // Wait a small amount to ensure timestamp differs
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    const session2 = await adapter.newChat(page.mainFrame());
+
+    // Each newChat should generate a unique ID
+    expect(session1.id).not.toBe(session2.id);
+    expect(session1.id).toMatch(/^new-chat-\d+$/);
+    expect(session2.id).toMatch(/^new-chat-\d+$/);
+  });
+
+  test('newChat works when starting from main chatgpt page', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&chats=3`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const session = await adapter.newChat(page.mainFrame());
+
+    expect(session).toBeDefined();
+    expect(session.id).toBeTruthy();
+    expect(session.messages()).toHaveLength(0);
   });
 });
