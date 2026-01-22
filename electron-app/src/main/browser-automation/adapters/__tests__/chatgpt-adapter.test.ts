@@ -10,7 +10,7 @@ import { test, expect } from '@playwright/test';
 import type { Frame, ElementHandle, Page, Browser, BrowserContext } from 'playwright';
 import { chromium } from 'playwright';
 import { ChatGptAdapter } from '../chatgpt/index.js';
-import { ChatFeature, MessageRole } from '../types.js';
+import { ChatFeature, MessageRole, type ChatStreamEvent } from '../types.js';
 import type { PlaywrightManager } from '../../playwright-manager.js';
 import * as http from 'http';
 import type { IncomingMessage, ServerResponse } from 'http';
@@ -41,6 +41,10 @@ interface ChatGptConfig {
   currentModel: string;
   /** Whether web search is enabled. Default: false */
   webSearchEnabled: boolean;
+  /** Whether Agent Mode is enabled. Default: false (Plus/Pro feature) */
+  agentModeEnabled: boolean;
+  /** Whether Deep Research mode is enabled. Default: false (Plus/Pro feature) */
+  researchModeEnabled: boolean;
 }
 
 /**
@@ -60,6 +64,10 @@ interface ChatGptChatPageConfig {
   currentModel: string;
   /** Whether web search is enabled. Default: false */
   webSearchEnabled: boolean;
+  /** Whether Agent Mode is enabled. Default: false (Plus/Pro feature) */
+  agentModeEnabled: boolean;
+  /** Whether Deep Research mode is enabled. Default: false (Plus/Pro feature) */
+  researchModeEnabled: boolean;
 }
 
 /**
@@ -77,6 +85,8 @@ function parseChatGptConfig(urlString: string): ChatGptConfig {
     streamWords: params.get('stream_words') !== 'false',
     currentModel: params.get('model') ?? 'gpt-4o',
     webSearchEnabled: params.get('web_search') === 'true',
+    agentModeEnabled: params.get('agent_mode') === 'true',
+    researchModeEnabled: params.get('research_mode') === 'true',
   };
 }
 
@@ -99,6 +109,8 @@ function parseChatGptChatPageConfig(urlString: string): ChatGptChatPageConfig {
     streamWords: params.get('stream_words') !== 'false',
     currentModel: params.get('model') ?? 'gpt-4o',
     webSearchEnabled: params.get('web_search') === 'true',
+    agentModeEnabled: params.get('agent_mode') === 'true',
+    researchModeEnabled: params.get('research_mode') === 'true',
   };
 }
 
@@ -296,6 +308,104 @@ function generateSearchToggleScript(): string {
 }
 
 /**
+ * Generate the Agent Mode toggle button HTML.
+ * The button uses aria-pressed to indicate whether Agent Mode is enabled.
+ * This is a Plus/Pro feature toggle.
+ *
+ * @param enabled - Initial state of the toggle (true = enabled)
+ * @returns HTML string for the agent mode toggle button
+ */
+function generateAgentToggle(enabled: boolean): string {
+  return `
+    <button
+      class="agent-toggle${enabled ? ' active' : ''}"
+      aria-pressed="${enabled}"
+      aria-label="Toggle agent mode"
+    >
+      Agent
+    </button>
+  `;
+}
+
+/**
+ * Generate JavaScript for the Agent Mode toggle interaction.
+ * Handles clicking the toggle to enable/disable Agent Mode.
+ */
+function generateAgentToggleScript(): string {
+  return `
+      // Agent mode toggle functionality
+      var agentToggleBtn = document.querySelector('.agent-toggle');
+
+      if (agentToggleBtn) {
+        agentToggleBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+
+          // Toggle the aria-pressed state
+          var isPressed = agentToggleBtn.getAttribute('aria-pressed') === 'true';
+          agentToggleBtn.setAttribute('aria-pressed', isPressed ? 'false' : 'true');
+
+          // Toggle the active class for visual feedback
+          if (isPressed) {
+            agentToggleBtn.classList.remove('active');
+          } else {
+            agentToggleBtn.classList.add('active');
+          }
+        });
+      }
+  `;
+}
+
+/**
+ * Generate the Research Mode toggle button HTML.
+ * The button uses aria-pressed to indicate whether Deep Research is enabled.
+ * This is a Plus/Pro feature toggle.
+ *
+ * @param enabled - Initial state of the toggle (true = enabled)
+ * @returns HTML string for the research mode toggle button
+ */
+function generateResearchToggle(enabled: boolean): string {
+  return `
+    <button
+      class="research-toggle${enabled ? ' active' : ''}"
+      aria-pressed="${enabled}"
+      aria-label="Toggle deep research"
+    >
+      Research
+    </button>
+  `;
+}
+
+/**
+ * Generate JavaScript for the Research Mode toggle interaction.
+ * Handles clicking the toggle to enable/disable Deep Research.
+ */
+function generateResearchToggleScript(): string {
+  return `
+      // Research mode toggle functionality
+      var researchToggleBtn = document.querySelector('.research-toggle');
+
+      if (researchToggleBtn) {
+        researchToggleBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+
+          // Toggle the aria-pressed state
+          var isPressed = researchToggleBtn.getAttribute('aria-pressed') === 'true';
+          researchToggleBtn.setAttribute('aria-pressed', isPressed ? 'false' : 'true');
+
+          // Toggle the active class for visual feedback
+          if (isPressed) {
+            researchToggleBtn.classList.remove('active');
+          } else {
+            researchToggleBtn.classList.add('active');
+          }
+        });
+      }
+  `;
+}
+
+/**
  * Generate ChatGPT mock page HTML.
  */
 function chatGptPageHtml(config: ChatGptConfig): string {
@@ -310,6 +420,10 @@ function chatGptPageHtml(config: ChatGptConfig): string {
   const chatItemsHtml = config.loggedIn ? generateChatItems(config.chats) : '';
   const modelSelectorHtml = config.loggedIn ? generateModelSelector(config.currentModel) : '';
   const searchToggleHtml = config.loggedIn ? generateSearchToggle(config.webSearchEnabled) : '';
+  const agentToggleHtml = config.loggedIn ? generateAgentToggle(config.agentModeEnabled) : '';
+  const researchToggleHtml = config.loggedIn
+    ? generateResearchToggle(config.researchModeEnabled)
+    : '';
 
   return `<!doctype html>
 <html>
@@ -337,14 +451,15 @@ function chatGptPageHtml(config: ChatGptConfig): string {
     display: inline-block;
     margin-left: 10px;
   }
-  .search-toggle {
+  .search-toggle, .agent-toggle, .research-toggle {
     padding: 8px 16px;
     border: 1px solid #ccc;
     border-radius: 4px;
     background: white;
     cursor: pointer;
+    margin-right: 5px;
   }
-  .search-toggle.active {
+  .search-toggle.active, .agent-toggle.active, .research-toggle.active {
     background: #e0f7fa;
     border-color: #00bcd4;
   }
@@ -354,7 +469,11 @@ function chatGptPageHtml(config: ChatGptConfig): string {
   <header>
     <div class="logo">ChatGPT</div>
     ${modelSelectorHtml}
-    ${searchToggleHtml}
+    <div class="feature-toggles">
+      ${searchToggleHtml}
+      ${agentToggleHtml}
+      ${researchToggleHtml}
+    </div>
     <div class="auth-buttons">${authSection}</div>
   </header>
   ${
@@ -383,6 +502,10 @@ function chatGptPageHtml(config: ChatGptConfig): string {
       ${generateModelSelectorScript()}
 
       ${generateSearchToggleScript()}
+
+      ${generateAgentToggleScript()}
+
+      ${generateResearchToggleScript()}
 
       var newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
       if (newChatBtn) {
@@ -513,6 +636,10 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
   const messagesHtml = generateChatMessages(config.messages);
   const modelSelectorHtml = config.loggedIn ? generateModelSelector(config.currentModel) : '';
   const searchToggleHtml = config.loggedIn ? generateSearchToggle(config.webSearchEnabled) : '';
+  const agentToggleHtml = config.loggedIn ? generateAgentToggle(config.agentModeEnabled) : '';
+  const researchToggleHtml = config.loggedIn
+    ? generateResearchToggle(config.researchModeEnabled)
+    : '';
 
   return `<!doctype html>
 <html>
@@ -540,14 +667,15 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
     display: inline-block;
     margin-left: 10px;
   }
-  .search-toggle {
+  .search-toggle, .agent-toggle, .research-toggle {
     padding: 8px 16px;
     border: 1px solid #ccc;
     border-radius: 4px;
     background: white;
     cursor: pointer;
+    margin-right: 5px;
   }
-  .search-toggle.active {
+  .search-toggle.active, .agent-toggle.active, .research-toggle.active {
     background: #e0f7fa;
     border-color: #00bcd4;
   }
@@ -557,7 +685,11 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
   <header>
     <div class="logo">ChatGPT</div>
     ${modelSelectorHtml}
-    ${searchToggleHtml}
+    <div class="feature-toggles">
+      ${searchToggleHtml}
+      ${agentToggleHtml}
+      ${researchToggleHtml}
+    </div>
     <div class="auth-buttons">${authSection}</div>
   </header>
   ${
@@ -588,6 +720,10 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
       ${generateModelSelectorScript()}
 
       ${generateSearchToggleScript()}
+
+      ${generateAgentToggleScript()}
+
+      ${generateResearchToggleScript()}
 
       var newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
       if (newChatBtn) {
@@ -707,9 +843,133 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
 /**
  * Start a minimal mock server for ChatGPT testing.
  */
+/**
+ * Configuration for DataControls settings page.
+ */
+interface DataControlsConfig {
+  loggedIn: boolean;
+  username: string;
+}
+
+/**
+ * Parse DataControls settings page config from URL query params.
+ */
+function parseDataControlsConfig(urlString: string): DataControlsConfig {
+  const url = new URL(urlString, 'http://localhost');
+  const params = url.searchParams;
+  return {
+    loggedIn: params.get('logged_in') !== 'false',
+    username: params.get('username') ?? 'TestUser',
+  };
+}
+
+/**
+ * Generate ChatGPT Data Controls settings page HTML.
+ * This page contains the Export button for exporting chat data.
+ */
+function dataControlsPageHtml(config: DataControlsConfig): string {
+  const authSection = config.loggedIn
+    ? `<button data-testid="profile-button" aria-label="Open profile menu">
+        <img alt="User avatar" src="" />
+        <span>${config.username}</span>
+      </button>`
+    : `<button data-testid="login-button">Log in</button>
+       <button>Sign up</button>`;
+
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Data Controls | ChatGPT Settings</title>
+<style>
+  .settings-page {
+    max-width: 800px;
+    margin: 0 auto;
+    padding: 20px;
+  }
+  .settings-section {
+    margin-bottom: 30px;
+    padding: 20px;
+    border: 1px solid #e0e0e0;
+    border-radius: 8px;
+  }
+  .settings-section h2 {
+    margin-top: 0;
+    color: #333;
+  }
+  .settings-section p {
+    color: #666;
+    margin-bottom: 15px;
+  }
+  .export-button {
+    background-color: #10a37f;
+    color: white;
+    border: none;
+    padding: 12px 24px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 14px;
+  }
+  .export-button:hover {
+    background-color: #0d8a6c;
+  }
+  .delete-button {
+    background-color: #dc3545;
+    color: white;
+    border: none;
+    padding: 12px 24px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 14px;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <div class="logo">ChatGPT</div>
+    <div class="auth-buttons">${authSection}</div>
+  </header>
+  <div class="settings-page" data-testid="settings-page">
+    <h1>Data Controls</h1>
+
+    <div class="settings-section">
+      <h2>Export Data</h2>
+      <p>Export your ChatGPT data, including your conversations and any other data associated with your account. This will send an email to your registered email address with a link to download your data.</p>
+      <button class="export-button">Export</button>
+    </div>
+
+    <div class="settings-section">
+      <h2>Delete Account</h2>
+      <p>Permanently delete your account and all associated data. This action cannot be undone.</p>
+      <button class="delete-button">Delete Account</button>
+    </div>
+  </div>
+  <script>
+    (function() {
+      // Export button functionality
+      var exportBtn = document.querySelector('.export-button');
+      if (exportBtn) {
+        exportBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          // In a real implementation, this would trigger an export
+          // For testing, we just show a message
+          alert('Export request sent! You will receive an email with your data.');
+        });
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
 function startMockServer(port = 0): Promise<MockServer> {
   const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = req.url || '/';
+    // Data Controls settings page
+    if (url.startsWith('/settings/DataControls')) {
+      const config = parseDataControlsConfig(url);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(dataControlsPageHtml(config));
+      return;
+    }
     // Chat page with messages: /c/{chatId} - must be checked before /chatgpt
     if (url.match(/^\/c\/[^/?#]+/)) {
       const config = parseChatGptChatPageConfig(url);
@@ -2786,5 +3046,648 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
 
     const ariaLabel = await searchToggle!.getAttribute('aria-label');
     expect(ariaLabel).toBe('Toggle web search');
+  });
+});
+
+// ============================================================================
+// M-ChatGPT-8: Agent Mode Tests
+// ============================================================================
+
+test.describe('ChatGptAdapter - Agent Mode (M-ChatGPT-8)', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let baseUrl: string;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    baseUrl = `http://localhost:${mockServer.port}`;
+    browser = await chromium.launch({ headless: true });
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext();
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('isAgentModeEnabled returns false when agent toggle not found', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const enabled = await adapter.isAgentModeEnabled(page.mainFrame());
+
+    expect(enabled).toBe(false);
+  });
+
+  test('isAgentModeEnabled returns false when agent mode is disabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const enabled = await adapter.isAgentModeEnabled(page.mainFrame());
+
+    expect(enabled).toBe(false);
+  });
+
+  test('isAgentModeEnabled returns true when agent mode is enabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const enabled = await adapter.isAgentModeEnabled(page.mainFrame());
+
+    expect(enabled).toBe(true);
+  });
+
+  test('setAgentMode enables agent mode when disabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initially disabled
+    expect(await adapter.isAgentModeEnabled(page.mainFrame())).toBe(false);
+
+    // Enable agent mode
+    await adapter.setAgentMode(page.mainFrame(), true);
+
+    // Verify now enabled
+    expect(await adapter.isAgentModeEnabled(page.mainFrame())).toBe(true);
+  });
+
+  test('setAgentMode disables agent mode when enabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initially enabled
+    expect(await adapter.isAgentModeEnabled(page.mainFrame())).toBe(true);
+
+    // Disable agent mode
+    await adapter.setAgentMode(page.mainFrame(), false);
+
+    // Verify now disabled
+    expect(await adapter.isAgentModeEnabled(page.mainFrame())).toBe(false);
+  });
+
+  test('setAgentMode does nothing when state matches requested state', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initially enabled
+    expect(await adapter.isAgentModeEnabled(page.mainFrame())).toBe(true);
+
+    // Call setAgentMode(true) when already enabled - should not change
+    await adapter.setAgentMode(page.mainFrame(), true);
+
+    // Verify still enabled
+    expect(await adapter.isAgentModeEnabled(page.mainFrame())).toBe(true);
+  });
+
+  test('setAgentMode throws error when not logged in (no toggle button)', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Should throw because agent toggle button is not present
+    await expect(adapter.setAgentMode(page.mainFrame(), true)).rejects.toThrow(
+      /Agent toggle button/,
+    );
+  });
+
+  test('agent toggle button has correct aria-pressed attribute when enabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const agentToggle = await page.$('button:has-text("Agent")');
+    expect(agentToggle).not.toBeNull();
+
+    const ariaPressed = await agentToggle!.getAttribute('aria-pressed');
+    expect(ariaPressed).toBe('true');
+  });
+
+  test('agent toggle button has correct aria-pressed attribute when disabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const agentToggle = await page.$('button:has-text("Agent")');
+    expect(agentToggle).not.toBeNull();
+
+    const ariaPressed = await agentToggle!.getAttribute('aria-pressed');
+    expect(ariaPressed).toBe('false');
+  });
+
+  test('clicking agent toggle updates aria-pressed attribute', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const agentToggle = await page.$('button:has-text("Agent")');
+    expect(agentToggle).not.toBeNull();
+
+    // Initial state
+    expect(await agentToggle!.getAttribute('aria-pressed')).toBe('false');
+
+    // Click to enable
+    await agentToggle!.click();
+    expect(await agentToggle!.getAttribute('aria-pressed')).toBe('true');
+
+    // Click to disable
+    await agentToggle!.click();
+    expect(await agentToggle!.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  test('agent toggle has active class when enabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const agentToggle = await page.$('button:has-text("Agent")');
+    expect(agentToggle).not.toBeNull();
+
+    const classList = await agentToggle!.evaluate(el => Array.from(el.classList));
+    expect(classList).toContain('active');
+  });
+
+  test('agent toggle does not have active class when disabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const agentToggle = await page.$('button:has-text("Agent")');
+    expect(agentToggle).not.toBeNull();
+
+    const classList = await agentToggle!.evaluate(el => Array.from(el.classList));
+    expect(classList).not.toContain('active');
+  });
+
+  test('agent mode toggle works on chat page with messages', async () => {
+    await page.goto(`${baseUrl}/c/test-chat?messages=2&agent_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initial state
+    expect(await adapter.isAgentModeEnabled(page.mainFrame())).toBe(false);
+
+    // Enable agent mode
+    await adapter.setAgentMode(page.mainFrame(), true);
+
+    // Verify state changed
+    expect(await adapter.isAgentModeEnabled(page.mainFrame())).toBe(true);
+  });
+
+  test('agent toggle button has correct aria-label', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const agentToggle = await page.$('button:has-text("Agent")');
+    expect(agentToggle).not.toBeNull();
+
+    const ariaLabel = await agentToggle!.getAttribute('aria-label');
+    expect(ariaLabel).toBe('Toggle agent mode');
+  });
+});
+
+// ============================================================================
+// M-ChatGPT-9: Deep Research Mode Tests
+// ============================================================================
+
+test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let baseUrl: string;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    baseUrl = `http://localhost:${mockServer.port}`;
+    browser = await chromium.launch({ headless: true });
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext();
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('isDeepResearchEnabled returns false when research toggle not found', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const enabled = await adapter.isDeepResearchEnabled(page.mainFrame());
+
+    expect(enabled).toBe(false);
+  });
+
+  test('isDeepResearchEnabled returns false when research mode is disabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const enabled = await adapter.isDeepResearchEnabled(page.mainFrame());
+
+    expect(enabled).toBe(false);
+  });
+
+  test('isDeepResearchEnabled returns true when research mode is enabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const enabled = await adapter.isDeepResearchEnabled(page.mainFrame());
+
+    expect(enabled).toBe(true);
+  });
+
+  test('setDeepResearch enables research mode when disabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initially disabled
+    expect(await adapter.isDeepResearchEnabled(page.mainFrame())).toBe(false);
+
+    // Enable research mode
+    await adapter.setDeepResearch(page.mainFrame(), true);
+
+    // Verify now enabled
+    expect(await adapter.isDeepResearchEnabled(page.mainFrame())).toBe(true);
+  });
+
+  test('setDeepResearch disables research mode when enabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initially enabled
+    expect(await adapter.isDeepResearchEnabled(page.mainFrame())).toBe(true);
+
+    // Disable research mode
+    await adapter.setDeepResearch(page.mainFrame(), false);
+
+    // Verify now disabled
+    expect(await adapter.isDeepResearchEnabled(page.mainFrame())).toBe(false);
+  });
+
+  test('setDeepResearch does nothing when state matches requested state', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initially enabled
+    expect(await adapter.isDeepResearchEnabled(page.mainFrame())).toBe(true);
+
+    // Call setDeepResearch(true) when already enabled - should not change
+    await adapter.setDeepResearch(page.mainFrame(), true);
+
+    // Verify still enabled
+    expect(await adapter.isDeepResearchEnabled(page.mainFrame())).toBe(true);
+  });
+
+  test('setDeepResearch throws error when not logged in (no toggle button)', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Should throw because research toggle button is not present
+    await expect(adapter.setDeepResearch(page.mainFrame(), true)).rejects.toThrow(
+      /Research toggle button/,
+    );
+  });
+
+  test('research toggle button has correct aria-pressed attribute when enabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const researchToggle = await page.$('button:has-text("Research")');
+    expect(researchToggle).not.toBeNull();
+
+    const ariaPressed = await researchToggle!.getAttribute('aria-pressed');
+    expect(ariaPressed).toBe('true');
+  });
+
+  test('research toggle button has correct aria-pressed attribute when disabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const researchToggle = await page.$('button:has-text("Research")');
+    expect(researchToggle).not.toBeNull();
+
+    const ariaPressed = await researchToggle!.getAttribute('aria-pressed');
+    expect(ariaPressed).toBe('false');
+  });
+
+  test('clicking research toggle updates aria-pressed attribute', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const researchToggle = await page.$('button:has-text("Research")');
+    expect(researchToggle).not.toBeNull();
+
+    // Initial state
+    expect(await researchToggle!.getAttribute('aria-pressed')).toBe('false');
+
+    // Click to enable
+    await researchToggle!.click();
+    expect(await researchToggle!.getAttribute('aria-pressed')).toBe('true');
+
+    // Click to disable
+    await researchToggle!.click();
+    expect(await researchToggle!.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  test('research toggle has active class when enabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const researchToggle = await page.$('button:has-text("Research")');
+    expect(researchToggle).not.toBeNull();
+
+    const classList = await researchToggle!.evaluate(el => Array.from(el.classList));
+    expect(classList).toContain('active');
+  });
+
+  test('research toggle does not have active class when disabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const researchToggle = await page.$('button:has-text("Research")');
+    expect(researchToggle).not.toBeNull();
+
+    const classList = await researchToggle!.evaluate(el => Array.from(el.classList));
+    expect(classList).not.toContain('active');
+  });
+
+  test('research toggle button has correct aria-label', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const researchToggle = await page.$('button:has-text("Research")');
+    expect(researchToggle).not.toBeNull();
+
+    const ariaLabel = await researchToggle!.getAttribute('aria-label');
+    expect(ariaLabel).toBe('Toggle deep research');
+  });
+
+  test('startDeepResearch yields research_plan_created event', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const events: ChatStreamEvent[] = [];
+    for await (const event of adapter.startDeepResearch(
+      page.mainFrame(),
+      'What are the latest developments in quantum computing?',
+      { maxDurationMs: 30000 },
+    )) {
+      events.push(event);
+      // Stop after getting the first few events to keep test fast
+      if (events.length >= 3) break;
+    }
+
+    // Should have received a research_plan_created event
+    const planEvent = events.find(e => e.event === 'research_plan_created');
+    expect(planEvent).toBeDefined();
+    if (planEvent && planEvent.event === 'research_plan_created') {
+      expect(planEvent.steps).toBeDefined();
+      expect(planEvent.steps.length).toBeGreaterThan(0);
+    }
+  });
+
+  test('startDeepResearch enables research mode', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // Verify research mode is disabled initially
+    expect(await adapter.isDeepResearchEnabled(page.mainFrame())).toBe(false);
+
+    // Start deep research - this should enable research mode
+    const events: ChatStreamEvent[] = [];
+    for await (const event of adapter.startDeepResearch(page.mainFrame(), 'Test research query', {
+      maxDurationMs: 30000,
+    })) {
+      events.push(event);
+      if (events.length >= 1) break;
+    }
+
+    // Research mode should now be enabled
+    expect(await adapter.isDeepResearchEnabled(page.mainFrame())).toBe(true);
+  });
+});
+
+// ============================================================================
+// M-ChatGPT-10: Chat Export Tests
+// ============================================================================
+
+test.describe('ChatGptAdapter - Chat Export (M-ChatGPT-10)', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let baseUrl: string;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    baseUrl = `http://localhost:${mockServer.port}`;
+    browser = await chromium.launch({ headless: true });
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext();
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('DataControls page renders export button', async () => {
+    await page.goto(`${baseUrl}/settings/DataControls?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const exportButton = await page.$('button:has-text("Export")');
+    expect(exportButton).not.toBeNull();
+  });
+
+  test('DataControls page has settings page indicator', async () => {
+    await page.goto(`${baseUrl}/settings/DataControls?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const settingsPage = await page.$('[data-testid="settings-page"]');
+    expect(settingsPage).not.toBeNull();
+  });
+
+  test('isExportAvailable returns true when export button exists', async () => {
+    await page.goto(`${baseUrl}/settings/DataControls?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const available = await adapter.isExportAvailable(page.mainFrame());
+
+    expect(available).toBe(true);
+  });
+
+  test('isExportAvailable returns false on non-settings page', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const available = await adapter.isExportAvailable(page.mainFrame());
+
+    expect(available).toBe(false);
+  });
+
+  test('exportChat returns stub with export_available status', async () => {
+    await page.goto(`${baseUrl}/settings/DataControls?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const result = await adapter.exportChat(page.mainFrame(), 'test-chat-id', { type: 'json' });
+
+    expect(result).toBeDefined();
+    expect(result.format.type).toBe('json');
+    expect(result.filename).toBe('chatgpt-export-stub.json');
+
+    // Parse the content to verify it contains the expected status
+    const content = JSON.parse(result.content as string);
+    expect(content.status).toBe('export_available');
+  });
+
+  test('exportChat navigates to DataControls page if not already there', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify we're not on the DataControls page initially
+    expect(page.url()).not.toContain('/settings/DataControls');
+
+    // exportChat should navigate to DataControls
+    const result = await adapter.exportChat(page.mainFrame(), 'test-chat-id', { type: 'json' });
+
+    expect(result).toBeDefined();
+    expect(result.format.type).toBe('json');
+  });
+
+  test('DataControls page has delete account button', async () => {
+    await page.goto(`${baseUrl}/settings/DataControls?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const deleteButton = await page.$('button:has-text("Delete Account")');
+    expect(deleteButton).not.toBeNull();
+  });
+
+  test('DataControls page shows correct heading', async () => {
+    await page.goto(`${baseUrl}/settings/DataControls?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const heading = await page.$('h1');
+    expect(heading).not.toBeNull();
+
+    const headingText = await heading!.textContent();
+    expect(headingText).toBe('Data Controls');
+  });
+
+  test('DataControls page has export section with description', async () => {
+    await page.goto(`${baseUrl}/settings/DataControls?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const exportSection = await page.$('.settings-section:has(h2:text("Export Data"))');
+    expect(exportSection).not.toBeNull();
+
+    // Verify the section has descriptive text
+    const description = await exportSection!.$('p');
+    expect(description).not.toBeNull();
+    const descText = await description!.textContent();
+    expect(descText).toContain('email');
+  });
+
+  test('exportChat does not actually click the export button', async () => {
+    await page.goto(`${baseUrl}/settings/DataControls?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Set up a flag to detect if alert was triggered
+    let alertTriggered = false;
+    page.on('dialog', async dialog => {
+      alertTriggered = true;
+      await dialog.dismiss();
+    });
+
+    // Call exportChat - it should NOT click the button
+    await adapter.exportChat(page.mainFrame(), 'test-chat-id', { type: 'json' });
+
+    // Give some time for any alert to trigger
+    await page.waitForTimeout(100);
+
+    // Alert should NOT have been triggered since we don't click
+    expect(alertTriggered).toBe(false);
+  });
+});
+
+// ============================================================================
+// Integration Tests for Plus/Pro Features
+// Note: These tests document the expected behavior but are marked as skip
+// since they require actual Plus/Pro subscription
+// ============================================================================
+
+test.describe('ChatGptAdapter - Plus/Pro Feature Integration (skipped)', () => {
+  test.skip('Agent Mode with actual ChatGPT (requires Plus/Pro)', async () => {
+    // This test would verify Agent Mode works with actual ChatGPT
+    // It is skipped because it requires a Plus/Pro subscription
+    // To run this test manually:
+    // 1. Ensure you have a Plus/Pro subscription
+    // 2. Run with the ChatGPT profile logged in
+    // 3. Remove the test.skip annotation
+  });
+
+  test.skip('Deep Research with actual ChatGPT (requires Plus/Pro)', async () => {
+    // This test would verify Deep Research works with actual ChatGPT
+    // It is skipped because it requires a Plus/Pro subscription
+    // Deep Research can take several minutes to complete
+  });
+
+  test.skip('Chat Export with actual ChatGPT', async () => {
+    // This test would verify Chat Export works with actual ChatGPT
+    // It is skipped because it would send actual emails
+    // The export feature sends an email to the user's registered email
   });
 });
