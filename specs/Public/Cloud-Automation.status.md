@@ -10,7 +10,7 @@ This document tracks the implementation status of the CLI Cloud Automation funct
 
 **Testing Strategy**: Before targeting live provider UIs, we stand up lightweight mock websites that mirror the required DOM flows. Playwright runs against these mock sites in CI to validate navigation, submission, streaming, and adapter decoding deterministically (no external network, no third-party drift). Once stable, the same flows are exercised against real providers with feature flags. Mock site assets live in `tests/tools/mock-cloud-agent-service`.
 
-**Current Status**: ✅ M0 complete. ✅ M1 complete. 🚧 M2 in progress — provider adapters/streaming bridge implemented, mock driver + mock site working in CI; real provider flows and Electron RPC integration still pending.
+**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ ChatGPT adapter complete (M-ChatGPT-0 through M-ChatGPT-10). 🚧 Claude/Gemini/Grok adapters pending.
 
 **Last Updated**: 2026-01-22
 
@@ -120,9 +120,9 @@ Each milestone is designed so that:
 | M0.MCP    | ✅ Complete | MCP server evaluation and setup                 |
 | M0.L      | 🚧 Pending  | Manual login setup (user action required)       |
 | M0.V      | 🚧 Pending  | Login verification with non-destructive actions |
-| M0.1      | 🚧 Pending  | Generic chat interface abstraction              |
-| M0.2      | 🚧 Pending  | Mock chat service for testing                   |
-| M0.E      | 🚧 Pending  | Electron host RPC integration                   |
+| M0.1      | ✅ Complete | Generic chat interface abstraction              |
+| M0.2      | ✅ Complete | Mock chat service for testing                   |
+| M0.E      | ✅ Complete | Electron host RPC integration                   |
 
 #### Phase 1: Core Automation Engine
 
@@ -145,19 +145,19 @@ Each adapter has incremental milestones with automated tests. See design documen
 
 **ChatGPT Adapter (M2.0.x)**
 
-| Milestone    | Status     | Description                    | Test                              |
-| ------------ | ---------- | ------------------------------ | --------------------------------- |
-| M-ChatGPT-0  | 🚧 Pending | Login verification             | `test_chatgpt_login_verification` |
-| M-ChatGPT-1  | 🚧 Pending | Chat history listing           | `test_chatgpt_list_chats`         |
-| M-ChatGPT-2  | 🚧 Pending | Load chat messages             | `test_chatgpt_load_chat_messages` |
-| M-ChatGPT-3  | 🚧 Pending | New chat creation              | `test_chatgpt_new_chat`           |
-| M-ChatGPT-4  | 🚧 Pending | Prompt submission (non-stream) | `test_chatgpt_submit_prompt`      |
-| M-ChatGPT-5  | 🚧 Pending | Streaming observation          | `test_chatgpt_streaming`          |
-| M-ChatGPT-6  | 🚧 Pending | Model selection                | `test_chatgpt_model_selection`    |
-| M-ChatGPT-7  | 🚧 Pending | Web search toggle              | `test_chatgpt_web_search`         |
-| M-ChatGPT-8  | 🚧 Pending | Agent mode (Plus/Pro)          | `test_chatgpt_agent_mode`         |
-| M-ChatGPT-9  | 🚧 Pending | Deep research (Plus/Pro)       | `test_chatgpt_deep_research`      |
-| M-ChatGPT-10 | 🚧 Pending | Chat export                    | `test_chatgpt_export_trigger`     |
+| Milestone    | Status      | Description                    | Test                              |
+| ------------ | ----------- | ------------------------------ | --------------------------------- |
+| M-ChatGPT-0  | ✅ Complete | Login verification             | `test_chatgpt_login_verification` |
+| M-ChatGPT-1  | ✅ Complete | Chat history listing           | `test_chatgpt_list_chats`         |
+| M-ChatGPT-2  | ✅ Complete | Load chat messages             | `test_chatgpt_load_chat_messages` |
+| M-ChatGPT-3  | ✅ Complete | New chat creation              | `test_chatgpt_new_chat`           |
+| M-ChatGPT-4  | ✅ Complete | Prompt submission (non-stream) | `test_chatgpt_submit_prompt`      |
+| M-ChatGPT-5  | ✅ Complete | Streaming observation          | `test_chatgpt_streaming`          |
+| M-ChatGPT-6  | ✅ Complete | Model selection                | `test_chatgpt_model_selection`    |
+| M-ChatGPT-7  | ✅ Complete | Web search toggle              | `test_chatgpt_web_search`         |
+| M-ChatGPT-8  | ✅ Complete | Agent mode (Plus/Pro)          | `test_chatgpt_agent_mode`         |
+| M-ChatGPT-9  | ✅ Complete | Deep research (Plus/Pro)       | `test_chatgpt_deep_research`      |
+| M-ChatGPT-10 | ✅ Complete | Chat export                    | `test_chatgpt_export_trigger`     |
 
 **Claude.ai Adapter (M2.1.x)**
 
@@ -1000,21 +1000,23 @@ pre-commit run --all-files
 
 ### Status Tracking
 
-| Milestone | Status      | Last Updated          |
-| --------- | ----------- | --------------------- |
-| M0        | ✅ Complete | 2025-12-06            |
-| M0.MCP    | ✅ Complete | 2026-01-21            |
-| M0.L      | 🚧 Pending  | —                     |
-| M0.V      | 🚧 Pending  | —                     |
-| M0.1      | 🚧 Pending  | —                     |
-| M0.2      | 🚧 Pending  | —                     |
-| M0.E      | 🚧 Pending  | —                     |
-| M1        | ✅ Complete | 2025-12-06            |
-| M1.5      | ✅ Complete | 2025-12-06            |
-| M2.0      | 🚧 Pending  | —                     |
-| M2.1–M2.7 | 🚧 Pending  | See per-service files |
-| M3        | 🚧 Pending  | —                     |
-| M4        | 🚧 Pending  | —                     |
+| Milestone      | Status      | Last Updated          |
+| -------------- | ----------- | --------------------- |
+| M0             | ✅ Complete | 2025-12-06            |
+| M0.MCP         | ✅ Complete | 2026-01-21            |
+| M0.L           | 🚧 Pending  | —                     |
+| M0.V           | 🚧 Pending  | —                     |
+| M0.1           | ✅ Complete | 2026-01-22            |
+| M0.2           | ✅ Complete | 2026-01-22            |
+| M0.E           | ✅ Complete | 2026-01-22            |
+| M1             | ✅ Complete | 2025-12-06            |
+| M1.5           | ✅ Complete | 2025-12-06            |
+| M-ChatGPT-0–10 | ✅ Complete | 2026-01-22            |
+| M-Claude-0–11  | 🚧 Pending  | See per-service files |
+| M-Gemini-0–9   | 🚧 Pending  | See per-service files |
+| M-Grok-0–10    | 🚧 Pending  | See per-service files |
+| M3             | 🚧 Pending  | —                     |
+| M4             | 🚧 Pending  | —                     |
 
 ---
 
