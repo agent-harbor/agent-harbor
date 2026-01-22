@@ -126,6 +126,7 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 - The dropdown appears **only after at least 1 character** is typed after `@`.
 - It shows up to **10 suggestions**, rendered as **relative paths**.
 - The dropdown renders **path tokens only**.
+- The suggestions are displayed in the following format: <filename><whitespace><relative_path> where <relative_path> is dim-colored
 - Uses the **Dropdown UI (standard)** rules.
 
 #### Incremental refinement & debounce
