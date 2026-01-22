@@ -39,6 +39,8 @@ interface ChatGptConfig {
   streamWords: boolean;
   /** Currently selected model ID. Default: 'gpt-4o' */
   currentModel: string;
+  /** Whether web search is enabled. Default: false */
+  webSearchEnabled: boolean;
 }
 
 /**
@@ -56,6 +58,8 @@ interface ChatGptChatPageConfig {
   streamWords: boolean;
   /** Currently selected model ID. Default: 'gpt-4o' */
   currentModel: string;
+  /** Whether web search is enabled. Default: false */
+  webSearchEnabled: boolean;
 }
 
 /**
@@ -72,6 +76,7 @@ function parseChatGptConfig(urlString: string): ChatGptConfig {
     wordDelay: parseInt(params.get('word_delay') ?? '20', 10),
     streamWords: params.get('stream_words') !== 'false',
     currentModel: params.get('model') ?? 'gpt-4o',
+    webSearchEnabled: params.get('web_search') === 'true',
   };
 }
 
@@ -93,6 +98,7 @@ function parseChatGptChatPageConfig(urlString: string): ChatGptChatPageConfig {
     wordDelay: parseInt(params.get('word_delay') ?? '20', 10),
     streamWords: params.get('stream_words') !== 'false',
     currentModel: params.get('model') ?? 'gpt-4o',
+    webSearchEnabled: params.get('web_search') === 'true',
   };
 }
 
@@ -240,6 +246,56 @@ function generateModelSelectorScript(): string {
 }
 
 /**
+ * Generate the search toggle button HTML.
+ * The button uses aria-pressed to indicate whether web search is enabled.
+ *
+ * @param enabled - Initial state of the toggle (true = enabled)
+ * @returns HTML string for the search toggle button
+ */
+function generateSearchToggle(enabled: boolean): string {
+  return `
+    <div class="feature-toggles">
+      <button
+        class="search-toggle${enabled ? ' active' : ''}"
+        aria-pressed="${enabled}"
+        aria-label="Toggle web search"
+      >
+        Search
+      </button>
+    </div>
+  `;
+}
+
+/**
+ * Generate JavaScript for the search toggle interaction.
+ * Handles clicking the toggle to enable/disable web search.
+ */
+function generateSearchToggleScript(): string {
+  return `
+      // Search toggle functionality
+      var searchToggleBtn = document.querySelector('.search-toggle');
+
+      if (searchToggleBtn) {
+        searchToggleBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+
+          // Toggle the aria-pressed state
+          var isPressed = searchToggleBtn.getAttribute('aria-pressed') === 'true';
+          searchToggleBtn.setAttribute('aria-pressed', isPressed ? 'false' : 'true');
+
+          // Toggle the active class for visual feedback
+          if (isPressed) {
+            searchToggleBtn.classList.remove('active');
+          } else {
+            searchToggleBtn.classList.add('active');
+          }
+        });
+      }
+  `;
+}
+
+/**
  * Generate ChatGPT mock page HTML.
  */
 function chatGptPageHtml(config: ChatGptConfig): string {
@@ -253,6 +309,7 @@ function chatGptPageHtml(config: ChatGptConfig): string {
 
   const chatItemsHtml = config.loggedIn ? generateChatItems(config.chats) : '';
   const modelSelectorHtml = config.loggedIn ? generateModelSelector(config.currentModel) : '';
+  const searchToggleHtml = config.loggedIn ? generateSearchToggle(config.webSearchEnabled) : '';
 
   return `<!doctype html>
 <html>
@@ -276,12 +333,28 @@ function chatGptPageHtml(config: ChatGptConfig): string {
   .model-option:hover {
     background: #f0f0f0;
   }
+  .feature-toggles {
+    display: inline-block;
+    margin-left: 10px;
+  }
+  .search-toggle {
+    padding: 8px 16px;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    background: white;
+    cursor: pointer;
+  }
+  .search-toggle.active {
+    background: #e0f7fa;
+    border-color: #00bcd4;
+  }
 </style>
 </head>
 <body>
   <header>
     <div class="logo">ChatGPT</div>
     ${modelSelectorHtml}
+    ${searchToggleHtml}
     <div class="auth-buttons">${authSection}</div>
   </header>
   ${
@@ -308,6 +381,8 @@ function chatGptPageHtml(config: ChatGptConfig): string {
       var currentStreamInterval = null;
 
       ${generateModelSelectorScript()}
+
+      ${generateSearchToggleScript()}
 
       var newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
       if (newChatBtn) {
@@ -437,6 +512,7 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
   const chatTitle = `Chat ${config.chatId}`;
   const messagesHtml = generateChatMessages(config.messages);
   const modelSelectorHtml = config.loggedIn ? generateModelSelector(config.currentModel) : '';
+  const searchToggleHtml = config.loggedIn ? generateSearchToggle(config.webSearchEnabled) : '';
 
   return `<!doctype html>
 <html>
@@ -460,12 +536,28 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
   .model-option:hover {
     background: #f0f0f0;
   }
+  .feature-toggles {
+    display: inline-block;
+    margin-left: 10px;
+  }
+  .search-toggle {
+    padding: 8px 16px;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    background: white;
+    cursor: pointer;
+  }
+  .search-toggle.active {
+    background: #e0f7fa;
+    border-color: #00bcd4;
+  }
 </style>
 </head>
 <body>
   <header>
     <div class="logo">ChatGPT</div>
     ${modelSelectorHtml}
+    ${searchToggleHtml}
     <div class="auth-buttons">${authSection}</div>
   </header>
   ${
@@ -494,6 +586,8 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
       var currentStreamInterval = null;
 
       ${generateModelSelectorScript()}
+
+      ${generateSearchToggleScript()}
 
       var newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
       if (newChatBtn) {
@@ -2444,5 +2538,253 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
     // Verify dropdown is closed
     dropdown = await page.$('.model-dropdown');
     expect(await dropdown!.isVisible()).toBe(false);
+  });
+});
+
+test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let baseUrl: string;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    baseUrl = `http://localhost:${mockServer.port}`;
+    browser = await chromium.launch({ headless: true });
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext();
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('isWebSearchEnabled returns false when web search is disabled (default)', async () => {
+    // Navigate to page with default settings (web_search=false)
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const isEnabled = await adapter.isWebSearchEnabled(page.mainFrame());
+
+    expect(isEnabled).toBe(false);
+  });
+
+  test('isWebSearchEnabled returns true when web search is enabled', async () => {
+    // Navigate to page with web_search=true
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const isEnabled = await adapter.isWebSearchEnabled(page.mainFrame());
+
+    expect(isEnabled).toBe(true);
+  });
+
+  test('isWebSearchEnabled returns false when not logged in (no toggle)', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const isEnabled = await adapter.isWebSearchEnabled(page.mainFrame());
+
+    expect(isEnabled).toBe(false);
+  });
+
+  test('setWebSearch(true) enables web search', async () => {
+    // Start with web search disabled
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initial state is disabled
+    expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(false);
+
+    // Enable web search
+    await adapter.setWebSearch(page.mainFrame(), true);
+
+    // Verify web search is now enabled
+    expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(true);
+  });
+
+  test('setWebSearch(false) disables web search', async () => {
+    // Start with web search enabled
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initial state is enabled
+    expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(true);
+
+    // Disable web search
+    await adapter.setWebSearch(page.mainFrame(), false);
+
+    // Verify web search is now disabled
+    expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(false);
+  });
+
+  test('setWebSearch does not toggle if already in desired state (enabled)', async () => {
+    // Start with web search enabled
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initial state is enabled
+    expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(true);
+
+    // Call setWebSearch(true) when already enabled - should not change
+    await adapter.setWebSearch(page.mainFrame(), true);
+
+    // Verify still enabled
+    expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(true);
+  });
+
+  test('setWebSearch does not toggle if already in desired state (disabled)', async () => {
+    // Start with web search disabled
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initial state is disabled
+    expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(false);
+
+    // Call setWebSearch(false) when already disabled - should not change
+    await adapter.setWebSearch(page.mainFrame(), false);
+
+    // Verify still disabled
+    expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(false);
+  });
+
+  test('setWebSearch throws error when not logged in (no toggle button)', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Should throw because search toggle button is not present
+    await expect(adapter.setWebSearch(page.mainFrame(), true)).rejects.toThrow(
+      /Search toggle button/,
+    );
+  });
+
+  test('web search toggle state persists for subsequent prompts', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // Enable web search
+    await adapter.setWebSearch(page.mainFrame(), true);
+    expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(true);
+
+    // Submit a prompt (state should persist)
+    await adapter.submitAndWait(page.mainFrame(), 'Test prompt');
+
+    // Web search should still be enabled after submitting
+    expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(true);
+  });
+
+  test('aria-pressed attribute is correctly set to true when enabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const searchToggle = await page.$('button:has-text("Search")');
+    expect(searchToggle).not.toBeNull();
+
+    const ariaPressed = await searchToggle!.getAttribute('aria-pressed');
+    expect(ariaPressed).toBe('true');
+  });
+
+  test('aria-pressed attribute is correctly set to false when disabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const searchToggle = await page.$('button:has-text("Search")');
+    expect(searchToggle).not.toBeNull();
+
+    const ariaPressed = await searchToggle!.getAttribute('aria-pressed');
+    expect(ariaPressed).toBe('false');
+  });
+
+  test('clicking search toggle updates aria-pressed attribute', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const searchToggle = await page.$('button:has-text("Search")');
+    expect(searchToggle).not.toBeNull();
+
+    // Initial state
+    expect(await searchToggle!.getAttribute('aria-pressed')).toBe('false');
+
+    // Click to enable
+    await searchToggle!.click();
+    expect(await searchToggle!.getAttribute('aria-pressed')).toBe('true');
+
+    // Click to disable
+    await searchToggle!.click();
+    expect(await searchToggle!.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  test('search toggle has active class when enabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const searchToggle = await page.$('button:has-text("Search")');
+    expect(searchToggle).not.toBeNull();
+
+    const classList = await searchToggle!.evaluate(el => Array.from(el.classList));
+    expect(classList).toContain('active');
+  });
+
+  test('search toggle does not have active class when disabled', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const searchToggle = await page.$('button:has-text("Search")');
+    expect(searchToggle).not.toBeNull();
+
+    const classList = await searchToggle!.evaluate(el => Array.from(el.classList));
+    expect(classList).not.toContain('active');
+  });
+
+  test('web search toggle works on chat page with messages', async () => {
+    await page.goto(`${baseUrl}/c/test-chat?messages=2&web_search=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Verify initial state
+    expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(false);
+
+    // Enable web search
+    await adapter.setWebSearch(page.mainFrame(), true);
+
+    // Verify state changed
+    expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(true);
+  });
+
+  test('search toggle button has correct aria-label', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const searchToggle = await page.$('button:has-text("Search")');
+    expect(searchToggle).not.toBeNull();
+
+    const ariaLabel = await searchToggle!.getAttribute('aria-label');
+    expect(ariaLabel).toBe('Toggle web search');
   });
 });
