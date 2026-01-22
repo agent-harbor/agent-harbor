@@ -10,7 +10,7 @@ This document tracks the implementation status of the CLI Cloud Automation funct
 
 **Testing Strategy**: Before targeting live provider UIs, we stand up lightweight mock websites that mirror the required DOM flows. Playwright runs against these mock sites in CI to validate navigation, submission, streaming, and adapter decoding deterministically (no external network, no third-party drift). Once stable, the same flows are exercised against real providers with feature flags. Mock site assets live in `tests/tools/mock-cloud-agent-service`.
 
-**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ All chat service adapters complete (ChatGPT, Claude, Gemini, Grok). 🚧 Coding agent adapters pending.
+**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ All chat service adapters complete (ChatGPT, Claude, Gemini, Grok) with mock-based tests. 🚧 Live integration tests pending (M-Live-\*). 🚧 Coding agent adapters pending.
 
 **Last Updated**: 2026-01-22
 
@@ -216,6 +216,37 @@ Each adapter has incremental milestones with automated tests. See design documen
 | M2.C3     | 🚧 Pending | Google Jules adapter   |
 | M2.C4     | 🚧 Pending | GitHub Copilot adapter |
 | M2.C5     | 🚧 Pending | Cursor Web adapter     |
+
+#### Phase 2.5: Live Integration Testing
+
+**Purpose**: Validate adapters against real third-party websites with authenticated browser profiles. The mock-based unit tests (M-ChatGPT-\*, M-Claude-\*, etc.) test adapter logic in isolation but do not verify that selectors match real DOM structures. These live tests fill that gap.
+
+**Prerequisites**: M0.L (Manual Login Setup) must be completed first to create authenticated browser profiles.
+
+**Execution**: Live tests are skipped in CI and run locally with `--features live-tests`. They require:
+
+- Authenticated browser profiles for each service
+- Network access to third-party websites
+- Manual verification for tests that could trigger rate limits or account flags
+
+| Milestone      | Status     | Description                                       | Test Command               |
+| -------------- | ---------- | ------------------------------------------------- | -------------------------- |
+| M-Live-0       | 🚧 Pending | Live test framework and profile loading           | `just test-live-framework` |
+| M-Live-ChatGPT | 🚧 Pending | Validate ChatGPT adapter against chatgpt.com      | `just test-live-chatgpt`   |
+| M-Live-Claude  | 🚧 Pending | Validate Claude adapter against claude.ai         | `just test-live-claude`    |
+| M-Live-Gemini  | 🚧 Pending | Validate Gemini adapter against gemini.google.com | `just test-live-gemini`    |
+| M-Live-Grok    | 🚧 Pending | Validate Grok adapter against grok.com            | `just test-live-grok`      |
+
+**Live Test Scope** (per adapter):
+
+- [ ] Login state detection (verify selectors find auth indicators)
+- [ ] Chat history listing (verify sidebar selectors work)
+- [ ] New chat creation (verify navigation and input readiness)
+- [ ] Prompt submission (submit simple prompt, verify response received)
+- [ ] Streaming observation (verify MutationObserver captures real streaming)
+- [ ] Model/feature toggles (verify UI controls are found and clickable)
+
+**Note**: Once live tests are stable and passing, the mock-based unit tests may be deprecated or reduced to fast smoke tests for CI.
 
 #### Phase 3: CLI Integration
 
@@ -1016,6 +1047,11 @@ pre-commit run --all-files
 | M-Gemini-0–9   | ✅ Complete | 2026-01-22   |
 | M-Grok-0–10    | ✅ Complete | 2026-01-22   |
 | M2.C1–C5       | 🚧 Pending  | —            |
+| M-Live-0       | 🚧 Pending  | —            |
+| M-Live-ChatGPT | 🚧 Pending  | —            |
+| M-Live-Claude  | 🚧 Pending  | —            |
+| M-Live-Gemini  | 🚧 Pending  | —            |
+| M-Live-Grok    | 🚧 Pending  | —            |
 | M3             | 🚧 Pending  | —            |
 | M4             | 🚧 Pending  | —            |
 
