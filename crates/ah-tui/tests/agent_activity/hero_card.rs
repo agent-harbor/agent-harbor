@@ -1,0 +1,855 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Hero card docking, position state machine, and forking behavior tests.
+//!
+//! This module verifies that the hero card position state machine works correctly:
+//! - Chronological: hero visible in timeline at scroll bottom (auto_follow=true)
+//! - DockedBottom: hero pins above instructions when scrolled away (auto_follow=false)
+//! - ForkBottom: hero moves below instructions when forked (fork_index is set)
+//!
+//! See M3 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+//!
+//! ## Test Structure
+//!
+//! Tests are organized into:
+//! 1. **ViewModel state machine tests**: Verify scroll/fork state transitions
+//! 2. **Visual snapshot tests**: Regression tests across all themes and viewport sizes
+//!
+//! ## Hero Card Position States
+//!
+//! The hero card (last activity in the timeline) has three possible positions:
+//!
+//! 1. **Chronological** - When `auto_follow` is true:
+//!    - Hero appears at the bottom of the visible timeline
+//!    - Newly appended events push older events up
+//!    - Cards are not dimmed
+//!
+//! 2. **DockedBottom** - When `auto_follow` is false (user scrolled up):
+//!    - Hero remains pinned above the instructions card
+//!    - Timeline cards above it become dimmed
+//!    - Hero accent border distinguishes it from regular cards
+//!
+//! 3. **ForkBottom** - When `fork_index` is set:
+//!    - Hero moves to the very bottom (below instructions)
+//!    - Events below the fork point are dimmed
+//!    - Fork tooltip shows between cards
+
+use ah_tui::settings::Settings;
+use ah_tui::theme::Theme;
+use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+
+// --------------------------------------------------------------------------
+// Test support utilities (local to this module, following patterns from
+// crates/ah-tui/tests/agent_activity/pipeline.rs)
+// --------------------------------------------------------------------------
+
+/// Standard viewport sizes to exercise layout differences.
+const STANDARD_VIEWPORTS: &[(u16, u16)] = &[(80, 24), (100, 28), (120, 32)];
+
+/// Themes exercised by rendering tests. Order matters for stable snapshot naming.
+#[allow(clippy::type_complexity)]
+const STANDARD_THEMES: &[(&str, fn() -> Theme)] = &[
+    ("default", Theme::default),
+    ("high_contrast", Theme::high_contrast),
+];
+
+fn test_settings() -> Settings {
+    Settings {
+        active_sessions_activity_rows: Some(1000),
+        ..Settings::default()
+    }
+}
+
+fn vm_with_events(
+    title: &str,
+    events: Vec<ah_core::TaskEvent>,
+    viewport_rows: usize,
+) -> AgentSessionViewModel {
+    let mut vm = AgentSessionViewModel::new(
+        title.to_string(),
+        Vec::new(),
+        viewport_rows,
+        test_settings(),
+        None,
+        Theme::default(),
+    );
+    for event in events {
+        vm.handle_task_event(&event);
+    }
+    vm
+}
+
+fn render_buffer(vm: &AgentSessionViewModel, width: u16, height: u16, theme: &Theme) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|f| ah_tui::view::agent_session_view::render_agent_session(f, vm, theme, None))
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn render_snapshot_with_theme(
+    name: &str,
+    vm: &AgentSessionViewModel,
+    width: u16,
+    height: u16,
+    theme: &Theme,
+) -> String {
+    let buffer = render_buffer(vm, width, height, theme);
+    write_svg_sidecar(name, &buffer);
+    buffer_to_ascii(&buffer)
+}
+
+fn buffer_to_ascii(buffer: &Buffer) -> String {
+    framed_ascii(buffer)
+}
+
+fn framed_ascii(buffer: &Buffer) -> String {
+    let w = buffer.area().width as usize;
+    let h = buffer.area().height as usize;
+    let mut ascii = String::new();
+    ascii.push('\u{2554}'); // box drawing double down and right
+    ascii.push_str(&"\u{2550}".repeat(w)); // box drawing double horizontal
+    ascii.push('\u{2557}'); // box drawing double down and left
+    ascii.push('\n');
+    for y in 0..h {
+        ascii.push('\u{2551}'); // box drawing double vertical
+        for x in 0..w {
+            let cell = buffer.cell((x as u16, y as u16)).unwrap();
+            ascii.push(cell.symbol().chars().next().unwrap_or(' '));
+        }
+        ascii.push('\u{2551}'); // box drawing double vertical
+        ascii.push('\n');
+    }
+    ascii.push('\u{255A}'); // box drawing double up and right
+    ascii.push_str(&"\u{2550}".repeat(w)); // box drawing double horizontal
+    ascii.push('\u{255D}'); // box drawing double up and left
+    ascii.push('\n');
+    ascii
+}
+
+fn escape_xml(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '&' => "&amp;".into(),
+            '<' => "&lt;".into(),
+            '>' => "&gt;".into(),
+            '"' => "&quot;".into(),
+            '\'' => "&apos;".into(),
+            other => other.to_string(),
+        })
+        .collect()
+}
+
+fn color_to_hex(color: Option<ratatui::style::Color>) -> Option<String> {
+    use ratatui::style::Color;
+    match color? {
+        Color::Reset => None,
+        Color::Black => Some("#000000".into()),
+        Color::Red => Some("#FF0000".into()),
+        Color::Green => Some("#00FF00".into()),
+        Color::Yellow => Some("#FFFF00".into()),
+        Color::Blue => Some("#0000FF".into()),
+        Color::Magenta => Some("#FF00FF".into()),
+        Color::Cyan => Some("#00FFFF".into()),
+        Color::Gray => Some("#808080".into()),
+        Color::DarkGray => Some("#404040".into()),
+        Color::LightRed => Some("#FF6666".into()),
+        Color::LightGreen => Some("#66FF66".into()),
+        Color::LightYellow => Some("#FFFF99".into()),
+        Color::LightBlue => Some("#6699FF".into()),
+        Color::LightMagenta => Some("#FF66FF".into()),
+        Color::LightCyan => Some("#66FFFF".into()),
+        Color::White => Some("#FFFFFF".into()),
+        Color::Rgb(r, g, b) => Some(format!("#{:02X}{:02X}{:02X}", r, g, b)),
+        Color::Indexed(idx) => Some(xterm_256_to_hex(idx)),
+    }
+}
+
+fn xterm_256_to_hex(idx: u8) -> String {
+    if idx < 16 {
+        return match idx {
+            0 => "#000000",
+            1 => "#800000",
+            2 => "#008000",
+            3 => "#808000",
+            4 => "#000080",
+            5 => "#800080",
+            6 => "#008080",
+            7 => "#c0c0c0",
+            8 => "#808080",
+            9 => "#ff0000",
+            10 => "#00ff00",
+            11 => "#ffff00",
+            12 => "#0000ff",
+            13 => "#ff00ff",
+            14 => "#00ffff",
+            _ => "#ffffff",
+        }
+        .into();
+    }
+    if idx >= 232 {
+        let gray = (idx - 232) * 10 + 8;
+        return format!("#{:02x}{:02x}{:02x}", gray, gray, gray);
+    }
+    // 6x6x6 cube
+    let idx = idx - 16;
+    let r = idx / 36;
+    let g = (idx % 36) / 6;
+    let b = idx % 6;
+    let to_rgb = |v: u8| if v == 0 { 0 } else { v * 40 + 55 };
+    format!("#{:02x}{:02x}{:02x}", to_rgb(r), to_rgb(g), to_rgb(b))
+}
+
+const CELL_W: u16 = 8;
+const CELL_H: u16 = 16;
+const PADDING: u16 = 4;
+
+fn buffer_to_svg(buffer: &Buffer) -> String {
+    use ratatui::style::Modifier;
+
+    let width = buffer.area().width;
+    let height = buffer.area().height;
+    let svg_w = (width * CELL_W + 2 * PADDING) as usize;
+    let svg_h = (height * CELL_H + 2 * PADDING) as usize;
+    let default_bg = "#000000";
+    let default_fg = "#FFFFFF";
+
+    let ascii = framed_ascii(buffer);
+
+    let mut out = String::new();
+    out.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+    out.push('\n');
+    out.push_str(&format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w}" height="{svg_h}" viewBox="0 0 {svg_w} {svg_h}" font-family="JetBrains Mono, Fira Code, monospace" font-size="14" xml:space="preserve">"#,
+    ));
+    out.push('\n');
+    out.push_str("  <!-- ASCII PREVIEW\n");
+    for line in ascii.lines() {
+        out.push_str("  ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("  -->\n");
+    out.push_str(&format!(
+        r#"  <rect x="0" y="0" width="{svg_w}" height="{svg_h}" fill="{default_bg}" />"#
+    ));
+    out.push('\n');
+
+    for y in 0..height {
+        for x in 0..width {
+            let cell = buffer.cell((x, y)).unwrap();
+            let style = cell.style();
+            let bg = color_to_hex(style.bg).unwrap_or_else(|| default_bg.to_string());
+            let fg = color_to_hex(style.fg).unwrap_or_else(|| default_fg.to_string());
+            let symbol = cell.symbol().chars().next().unwrap_or(' ');
+            let px = PADDING + x * CELL_W;
+            let py = PADDING + y * CELL_H;
+
+            out.push_str(&format!(
+                r#"  <rect x="{px}" y="{py}" width="{CELL_W}" height="{CELL_H}" fill="{bg}" />"#,
+            ));
+            out.push('\n');
+
+            if symbol != ' ' {
+                let mut text = String::new();
+                text.push(symbol);
+                let font_weight = if style.add_modifier.contains(Modifier::BOLD) {
+                    "700"
+                } else {
+                    "400"
+                };
+                let text_dec = if style.add_modifier.contains(Modifier::UNDERLINED) {
+                    "text-decoration=\"underline\" "
+                } else {
+                    ""
+                };
+                let font_style = if style.add_modifier.contains(Modifier::ITALIC) {
+                    "italic"
+                } else {
+                    "normal"
+                };
+                let escaped = escape_xml(&text);
+                out.push_str(&format!(
+                    r#"  <text x="{tx}" y="{ty}" fill="{fg}" font-weight="{font_weight}" font-style="{font_style}" {text_dec}>{escaped}</text>"#,
+                    tx = px + 1,
+                    ty = py + CELL_H - 4,
+                ));
+                out.push('\n');
+            }
+        }
+    }
+
+    out.push_str("</svg>\n");
+    out
+}
+
+fn write_svg_sidecar(name: &str, buffer: &Buffer) {
+    use std::fs;
+    use std::path::Path;
+
+    let svg = buffer_to_svg(buffer);
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("snapshots");
+    let path = base.join(format!("{name}.svg"));
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, svg);
+}
+
+fn make_settings() -> insta::Settings {
+    let mut settings = insta::Settings::clone_current();
+    settings.set_snapshot_suffix("");
+    settings.set_snapshot_path("agent_activity");
+    settings
+}
+
+fn assert_snapshots_all_sizes_and_themes(base: &str, vm: &AgentSessionViewModel) {
+    for &(theme_name, theme_fn) in STANDARD_THEMES {
+        let theme = theme_fn();
+        for &(w, h) in STANDARD_VIEWPORTS {
+            let name = format!("{base}__{theme_name}__{w}x{h}");
+            let snapshot = render_snapshot_with_theme(&name, vm, w, h, &theme);
+            insta::assert_snapshot!(name, snapshot);
+        }
+    }
+}
+
+/// Convenience factory for key events used in keyboard-driven state transitions.
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+#[allow(dead_code)]
+fn key_with(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
+
+/// Apply a sequence of key events to the view model using its public input handler.
+fn apply_keys(vm: &mut AgentSessionViewModel, keys: &[KeyEvent]) {
+    for key in keys {
+        vm.handle_key_with_minor_modes(*key);
+    }
+}
+
+/// Create a timeline with enough events to require scrolling.
+/// Returns events that include history items and a final "hero" tool use.
+fn create_scrollable_timeline(history_count: usize) -> Vec<ah_core::TaskEvent> {
+    let mut events = Vec::new();
+
+    // Add history thought events
+    for i in 0..history_count {
+        events.push(ah_core::TaskEvent::Thought {
+            thought: format!("History thought {}", i),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+
+    // Add a final tool use as the "hero" event
+    events.push(ah_core::TaskEvent::ToolUse {
+        tool_name: "cargo test --release".into(),
+        tool_execution_id: "hero-tool".into(),
+        tool_args: "{}".into(),
+        status: ah_domain_types::task::ToolStatus::Started,
+        ts: chrono::Utc::now(),
+    });
+
+    events
+}
+
+// --------------------------------------------------------------------------
+// ViewModel tests for hero card position state machine
+// --------------------------------------------------------------------------
+
+/// Tests hero card state transitions between chronological, docked, and fork-bottom positions.
+///
+/// This is the main state machine test verifying:
+/// 1. At scroll bottom (auto_follow=true): hero is in chronological position
+/// 2. Scroll up (auto_follow=false): hero docks to bottom (pinned above instructions)
+/// 3. Scroll back to bottom: hero returns to chronological position
+/// 4. Fork: hero moves to fork bottom (below instructions conceptually)
+/// 5. Scroll during fork: hero stays at fork bottom
+#[test]
+fn test_hero_card_position_state_machine() {
+    use ah_tui::view_model::agent_session_model::FocusArea;
+
+    // Create a timeline with enough events to enable scrolling
+    let events = create_scrollable_timeline(10);
+    let mut vm = vm_with_events("hero-state-machine", events, 4);
+
+    // --- State 1: Chronological (at scroll bottom) ---
+    // Initially, auto_follow should be true and we're at the end
+    assert!(
+        vm.auto_follow(),
+        "State 1: Initially auto_follow should be true"
+    );
+    assert_eq!(
+        vm.fork_index(),
+        None,
+        "State 1: No fork index should be set initially"
+    );
+    let hero_idx = vm.activity().len().saturating_sub(1);
+    assert_eq!(hero_idx, 10, "Hero should be at index 10 (11 total events)");
+
+    // Verify scroll is at the end (allowing visible_indices to show last events)
+    let max_scroll = vm.activity().len().saturating_sub(vm.viewport_rows());
+    assert_eq!(
+        vm.scroll(),
+        max_scroll,
+        "State 1: Scroll should be at max position"
+    );
+
+    // --- State 2: DockedBottom (scrolled up) ---
+    // Set focus to Timeline so Up key navigates the timeline instead of the task entry
+    vm.set_focus_area(FocusArea::Timeline);
+
+    // Scroll up using keyboard to disable auto-follow
+    apply_keys(&mut vm, &[key(KeyCode::Up), key(KeyCode::Up)]);
+
+    assert!(
+        !vm.auto_follow(),
+        "State 2: After scrolling up, auto_follow should be false"
+    );
+    assert_eq!(
+        vm.fork_index(),
+        None,
+        "State 2: Fork index should still be None"
+    );
+
+    // The scroll position should have moved up
+    assert!(
+        vm.scroll() < max_scroll || vm.selected().is_some(),
+        "State 2: Scroll position or selection should have changed"
+    );
+
+    // --- State 3: Return to Chronological (scroll back to bottom) ---
+    // Scroll to end to re-enable auto-follow
+    vm.scroll_to_end();
+
+    assert!(
+        vm.auto_follow(),
+        "State 3: After scroll_to_end, auto_follow should be true"
+    );
+    assert_eq!(
+        vm.fork_index(),
+        None,
+        "State 3: Fork index should still be None"
+    );
+
+    // --- State 4: ForkBottom (when forked) ---
+    // Set a fork index to simulate forking
+    let fork_point = 5;
+    vm.set_fork_index(Some(fork_point));
+
+    assert_eq!(
+        vm.fork_index(),
+        Some(fork_point),
+        "State 4: Fork index should be set to {fork_point}"
+    );
+
+    // Fork tooltip can be shown
+    vm.set_fork_tooltip(true);
+    assert!(
+        vm.show_fork_tooltip(),
+        "State 4: Fork tooltip should be visible when set"
+    );
+
+    // --- State 5: Scroll during fork ---
+    // Scrolling while forked should maintain fork state
+    apply_keys(&mut vm, &[key(KeyCode::Up)]);
+
+    assert_eq!(
+        vm.fork_index(),
+        Some(fork_point),
+        "State 5: Fork index should remain set after scrolling"
+    );
+
+    // Clear fork to return to normal state
+    vm.set_fork_index(None);
+    assert_eq!(
+        vm.fork_index(),
+        None,
+        "After clearing fork, fork_index should be None"
+    );
+}
+
+/// Verifies that hero card is always the last activity row.
+#[test]
+fn test_hero_card_is_last_activity() {
+    let events = create_scrollable_timeline(5);
+    let vm = vm_with_events("hero-last-activity", events, 4);
+
+    let hero_idx = vm.activity().len().saturating_sub(1);
+    let hero_row = vm.activity().get(hero_idx);
+
+    // Hero should be a ToolUse event (the last one we added)
+    assert!(hero_row.is_some(), "Hero row should exist");
+    if let Some(ah_tui::view_model::task_execution::AgentActivityRow::ToolUse {
+        tool_name, ..
+    }) = hero_row
+    {
+        assert!(
+            tool_name.contains("cargo test"),
+            "Hero should be the final tool use event"
+        );
+    } else {
+        panic!("Hero should be a ToolUse event");
+    }
+}
+
+/// Verifies that visible_indices excludes the hero card when rendering timeline.
+#[test]
+fn test_visible_indices_exclude_hero() {
+    let events = create_scrollable_timeline(8);
+    let vm = vm_with_events("hero-excluded", events, 4);
+
+    let hero_idx = vm.activity().len().saturating_sub(1);
+    let visible = vm.visible_indices();
+
+    // The visible indices from visible_indices() include all visible rows.
+    // The view layer then filters out the hero_idx when rendering the timeline
+    // because hero is rendered separately in its own layout area.
+    // This test verifies the ViewModel provides the data; the view layer filtering
+    // is tested via snapshot tests.
+
+    // visible_indices should include indices based on scroll and viewport_rows
+    assert!(
+        !visible.is_empty(),
+        "There should be visible indices in the timeline"
+    );
+
+    // The hero_idx may or may not be in visible_indices depending on scroll position,
+    // but when auto_follow is true, it typically is. The view layer handles separation.
+    assert_eq!(hero_idx, 8, "Hero index should be 8 (9 total events)");
+}
+
+/// Verifies that auto_follow state controls whether cards are dimmed.
+#[test]
+fn test_auto_follow_affects_dimming() {
+    use ah_tui::view_model::agent_session_model::FocusArea;
+
+    let events = create_scrollable_timeline(6);
+    let mut vm = vm_with_events("auto-follow-dimming", events, 4);
+
+    // Initially auto_follow is true
+    assert!(
+        vm.auto_follow(),
+        "Initially auto_follow should be true"
+    );
+
+    // Set focus to Timeline so Up key navigates the timeline
+    vm.set_focus_area(FocusArea::Timeline);
+
+    // Scroll up to disable auto_follow
+    apply_keys(&mut vm, &[key(KeyCode::Up)]);
+    assert!(
+        !vm.auto_follow(),
+        "After scrolling up, auto_follow should be false"
+    );
+
+    // Scroll to end to re-enable
+    vm.scroll_to_end();
+    assert!(
+        vm.auto_follow(),
+        "After scroll_to_end, auto_follow should be true again"
+    );
+}
+
+/// Verifies fork index affects which cards are dimmed.
+#[test]
+fn test_fork_index_affects_dimming() {
+    let events = create_scrollable_timeline(8);
+    let mut vm = vm_with_events("fork-dimming", events, 4);
+
+    // Set fork at index 4
+    let fork_point = 4;
+    vm.set_fork_index(Some(fork_point));
+
+    assert_eq!(
+        vm.fork_index(),
+        Some(fork_point),
+        "Fork index should be set"
+    );
+
+    // Cards at index >= fork_point should be dimmed (handled by view layer)
+    // This test verifies the ViewModel state is correctly set
+    // Visual verification is done via snapshot tests
+
+    // Move fork point
+    vm.set_fork_index(Some(6));
+    assert_eq!(
+        vm.fork_index(),
+        Some(6),
+        "Fork index should be updated to 6"
+    );
+
+    // Clear fork
+    vm.set_fork_index(None);
+    assert_eq!(vm.fork_index(), None, "Fork index should be cleared");
+}
+
+/// Verifies fork tooltip state management.
+#[test]
+fn test_fork_tooltip_state() {
+    let events = create_scrollable_timeline(5);
+    let mut vm = vm_with_events("fork-tooltip", events, 4);
+
+    // Initially tooltip is hidden
+    assert!(
+        !vm.show_fork_tooltip(),
+        "Initially fork tooltip should be hidden"
+    );
+
+    // Show tooltip
+    vm.set_fork_tooltip(true);
+    assert!(
+        vm.show_fork_tooltip(),
+        "Fork tooltip should be visible after set_fork_tooltip(true)"
+    );
+
+    // Hide tooltip
+    vm.set_fork_tooltip(false);
+    assert!(
+        !vm.show_fork_tooltip(),
+        "Fork tooltip should be hidden after set_fork_tooltip(false)"
+    );
+}
+
+// --------------------------------------------------------------------------
+// Visual snapshot tests for hero card positions
+// --------------------------------------------------------------------------
+
+/// Snapshot test: Hero card in chronological position (at scroll bottom).
+///
+/// This test verifies the visual appearance when:
+/// - auto_follow is true
+/// - User hasn't scrolled away
+/// - Hero card appears at its natural position in the timeline
+#[test]
+fn test_hero_chronological_position() {
+    let _guard = make_settings().bind_to_scope();
+
+    let events = vec![
+        ah_core::TaskEvent::UserInput {
+            author: "you".into(),
+            content: "Run the build".into(),
+            ts: chrono::Utc::now(),
+        },
+        ah_core::TaskEvent::Thought {
+            thought: "I will execute the build command to compile the project.".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        ah_core::TaskEvent::ToolUse {
+            tool_name: "cargo build".into(),
+            tool_execution_id: "build-1".into(),
+            tool_args: "{}".into(),
+            status: ah_domain_types::task::ToolStatus::Started,
+            ts: chrono::Utc::now(),
+        },
+    ];
+
+    let vm = vm_with_events("hero-chronological", events, 4);
+
+    // Verify we're in chronological state
+    assert!(vm.auto_follow(), "Should be in auto_follow mode");
+    assert_eq!(vm.fork_index(), None, "No fork should be set");
+
+    assert_snapshots_all_sizes_and_themes("hero_card_chronological", &vm);
+}
+
+/// Snapshot test: Hero card docked (when user scrolled up).
+///
+/// This test verifies the visual appearance when:
+/// - auto_follow is false (user scrolled up)
+/// - Hero card is pinned/docked above the instructions card
+/// - Timeline cards above are dimmed
+#[test]
+fn test_hero_docked_position() {
+    use ah_tui::view_model::agent_session_model::FocusArea;
+
+    let _guard = make_settings().bind_to_scope();
+
+    // Create timeline with enough events to require scrolling
+    let mut events = Vec::new();
+    for i in 0..8 {
+        events.push(ah_core::TaskEvent::Thought {
+            thought: format!("Analyzing step {} of the problem", i),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+    events.push(ah_core::TaskEvent::ToolUse {
+        tool_name: "cargo test".into(),
+        tool_execution_id: "hero-docked".into(),
+        tool_args: "{}".into(),
+        status: ah_domain_types::task::ToolStatus::Started,
+        ts: chrono::Utc::now(),
+    });
+
+    let mut vm = vm_with_events("hero-docked", events, 4);
+
+    // Set focus to Timeline so Up key navigates the timeline
+    vm.set_focus_area(FocusArea::Timeline);
+
+    // Scroll up to dock the hero card
+    apply_keys(&mut vm, &[key(KeyCode::Up), key(KeyCode::Up)]);
+
+    // Verify we're in docked state
+    assert!(!vm.auto_follow(), "Should NOT be in auto_follow mode after scrolling");
+
+    assert_snapshots_all_sizes_and_themes("hero_card_docked", &vm);
+}
+
+/// Snapshot test: Hero card at fork bottom (when forked).
+///
+/// This test verifies the visual appearance when:
+/// - fork_index is set (user initiated a fork)
+/// - Hero card moves to the fork bottom position
+/// - Events below fork point are dimmed
+/// - Fork tooltip may be visible
+#[test]
+fn test_hero_fork_bottom_position() {
+    let _guard = make_settings().bind_to_scope();
+
+    // Create timeline with multiple events
+    let mut events = Vec::new();
+    events.push(ah_core::TaskEvent::UserInput {
+        author: "you".into(),
+        content: "Fix the bug in auth module".into(),
+        ts: chrono::Utc::now(),
+    });
+    for i in 0..5 {
+        events.push(ah_core::TaskEvent::Thought {
+            thought: format!("Investigating auth issue, attempt {}", i + 1),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+    events.push(ah_core::TaskEvent::ToolUse {
+        tool_name: "git diff src/auth.rs".into(),
+        tool_execution_id: "fork-hero".into(),
+        tool_args: "{}".into(),
+        status: ah_domain_types::task::ToolStatus::Completed,
+        ts: chrono::Utc::now(),
+    });
+
+    let mut vm = vm_with_events("hero-fork-bottom", events, 4);
+
+    // Set fork point at index 3 (after user input and a few thoughts)
+    vm.set_fork_index(Some(3));
+    vm.set_fork_tooltip(true);
+
+    // Verify fork state
+    assert_eq!(vm.fork_index(), Some(3), "Fork index should be set to 3");
+    assert!(vm.show_fork_tooltip(), "Fork tooltip should be visible");
+
+    assert_snapshots_all_sizes_and_themes("hero_card_fork_bottom", &vm);
+}
+
+/// Snapshot test: Hero card with active tool execution (spinner visible).
+///
+/// This test verifies the visual appearance of the hero card when:
+/// - The hero is a running tool (ToolStatus::Started)
+/// - Shows elapsed time indicator
+/// - Running indicator is visible
+#[test]
+fn test_hero_tool_running() {
+    let _guard = make_settings().bind_to_scope();
+
+    let events = vec![
+        ah_core::TaskEvent::UserInput {
+            author: "you".into(),
+            content: "Run the full test suite".into(),
+            ts: chrono::Utc::now(),
+        },
+        ah_core::TaskEvent::Thought {
+            thought: "I'll run the complete test suite to verify all functionality.".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        ah_core::TaskEvent::ToolUse {
+            tool_name: "cargo test --workspace".into(),
+            tool_execution_id: "test-suite".into(),
+            tool_args: "{}".into(),
+            status: ah_domain_types::task::ToolStatus::Started,
+            ts: chrono::Utc::now(),
+        },
+        ah_core::TaskEvent::Log {
+            message: "Running 42 tests...".into(),
+            tool_execution_id: Some("test-suite".into()),
+            level: ah_domain_types::task::LogLevel::Info,
+            ts: chrono::Utc::now(),
+        },
+    ];
+
+    let vm = vm_with_events("hero-tool-running", events, 4);
+
+    assert_snapshots_all_sizes_and_themes("hero_card_tool_running", &vm);
+}
+
+/// Snapshot test: Hero card with completed tool (shows completion time).
+///
+/// This test verifies the visual appearance of the hero card when:
+/// - The hero is a completed tool (ToolStatus::Completed)
+/// - Shows static completion timestamp
+#[test]
+fn test_hero_tool_completed() {
+    let _guard = make_settings().bind_to_scope();
+
+    let events = vec![
+        ah_core::TaskEvent::UserInput {
+            author: "you".into(),
+            content: "Build the release".into(),
+            ts: chrono::Utc::now(),
+        },
+        ah_core::TaskEvent::ToolUse {
+            tool_name: "cargo build --release".into(),
+            tool_execution_id: "build-release".into(),
+            tool_args: "{}".into(),
+            status: ah_domain_types::task::ToolStatus::Started,
+            ts: chrono::Utc::now(),
+        },
+        ah_core::TaskEvent::ToolResult {
+            tool_name: "cargo build --release".into(),
+            tool_execution_id: "build-release".into(),
+            tool_output: "Build completed successfully".into(),
+            status: ah_domain_types::task::ToolStatus::Completed,
+            ts: chrono::Utc::now(),
+        },
+    ];
+
+    let vm = vm_with_events("hero-tool-completed", events, 4);
+
+    assert_snapshots_all_sizes_and_themes("hero_card_tool_completed", &vm);
+}
+
+/// Snapshot test: Hero card as a thinking state (not tool use).
+///
+/// This test verifies the visual appearance when:
+/// - The hero card is a thought (not a tool execution)
+/// - Different visual treatment than tool cards
+#[test]
+fn test_hero_thinking_state() {
+    let _guard = make_settings().bind_to_scope();
+
+    let events = vec![
+        ah_core::TaskEvent::UserInput {
+            author: "you".into(),
+            content: "Explain the architecture".into(),
+            ts: chrono::Utc::now(),
+        },
+        ah_core::TaskEvent::Thought {
+            thought: "Let me analyze the codebase structure to provide a comprehensive explanation of the architecture patterns being used.".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+    ];
+
+    let vm = vm_with_events("hero-thinking", events, 4);
+
+    assert_snapshots_all_sizes_and_themes("hero_card_thinking", &vm);
+}

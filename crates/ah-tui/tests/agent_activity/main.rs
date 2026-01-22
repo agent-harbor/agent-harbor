@@ -8,5 +8,6 @@
 //!
 //! See `specs/Public/Agent-Activity-TUI-Tests.status.org` for the full test plan.
 
+mod hero_card;
 mod pipeline;
 mod theme;
