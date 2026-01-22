@@ -286,6 +286,7 @@ impl TaskEntryViewModel {
 
                 self.description.move_cursor(CursorMove::Head);
                 if self.description.cursor() != before {
+                    self.autocomplete.suppress_ghost_until_input(needs_redraw);
                     self.autocomplete.after_textarea_change(&self.description, needs_redraw);
                 }
                 KeyboardOperationResult::Handled
@@ -311,6 +312,7 @@ impl TaskEntryViewModel {
 
                 self.description.move_cursor(CursorMove::End);
                 if self.description.cursor() != before {
+                    self.autocomplete.suppress_ghost_until_input(needs_redraw);
                     self.autocomplete.after_textarea_change(&self.description, needs_redraw);
                 }
                 KeyboardOperationResult::Handled
@@ -327,6 +329,7 @@ impl TaskEntryViewModel {
                 self.description.move_cursor(CursorMove::Forward);
 
                 if self.description.cursor() != before {
+                    self.autocomplete.suppress_ghost_until_input(needs_redraw);
                     self.autocomplete.after_textarea_change(&self.description, needs_redraw);
                     *needs_redraw = true;
                 }
@@ -344,6 +347,7 @@ impl TaskEntryViewModel {
                 self.description.move_cursor(CursorMove::Back);
 
                 if self.description.cursor() != before {
+                    self.autocomplete.suppress_ghost_until_input(needs_redraw);
                     self.autocomplete.after_textarea_change(&self.description, needs_redraw);
                     *needs_redraw = true;
                 }
@@ -361,6 +365,7 @@ impl TaskEntryViewModel {
                 self.description.move_cursor(CursorMove::WordForward);
 
                 if self.description.cursor() != before {
+                    self.autocomplete.suppress_ghost_until_input(needs_redraw);
                     self.autocomplete.after_textarea_change(&self.description, needs_redraw);
                 }
                 KeyboardOperationResult::Handled
@@ -377,6 +382,7 @@ impl TaskEntryViewModel {
                 self.description.move_cursor(CursorMove::WordBack);
 
                 if self.description.cursor() != before {
+                    self.autocomplete.suppress_ghost_until_input(needs_redraw);
                     self.autocomplete.after_textarea_change(&self.description, needs_redraw);
                 }
                 KeyboardOperationResult::Handled

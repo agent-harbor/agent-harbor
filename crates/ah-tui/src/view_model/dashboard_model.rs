@@ -2968,12 +2968,16 @@ impl ViewModel {
             }
         }
 
-        if key.code == KeyCode::Right && key.modifiers.is_empty() {
-            if let Some(idx) = self.focused_textarea_index() {
-                if self.handle_autocomplete_accept(idx, AutocompleteAcceptance::FullCompletion) {
-                    return true;
-                }
-            }
+        // Navigation/editing keys (including Right) must not auto-accept ghost text.
+        // Hide ghost inline text and keep it hidden until the user types or changes selection.
+        if key.modifiers.is_empty()
+            && matches!(
+                key.code,
+                KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
+            )
+            && self.focused_textarea_index().is_some()
+        {
+            self.autocomplete.suppress_ghost_until_input(&mut self.needs_redraw);
         }
 
         // Allow quick access to task info when a task card is focused
@@ -4543,6 +4547,10 @@ impl ViewModel {
                 col_index as u16,
             ));
 
+            // Dragging/mouse selection is a navigation/editing action: hide ghost inline text.
+            self.autocomplete.suppress_ghost_until_input(&mut self.needs_redraw);
+            self.needs_redraw = true;
+
             let (final_row, final_col) = card.description.cursor();
             debug!("Selection extended to ({}, {})", final_row, final_col);
         }
@@ -5045,6 +5053,10 @@ impl ViewModel {
         if !matches!(self.focus_element, DashboardFocusState::DraftTask(0)) {
             self.change_focus(DashboardFocusState::DraftTask(0));
         }
+
+        // Mouse caret movement is a navigation/editing action: hide ghost inline text and keep it
+        // hidden until the user types or changes dropdown selection.
+        self.autocomplete.suppress_ghost_until_input(&mut self.needs_redraw);
 
         // Calculate relative position within textarea with padding awareness
         // Account for 1 character padding on left/right edges as per PRD
