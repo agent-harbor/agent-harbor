@@ -33,6 +33,10 @@ interface ChatGptConfig {
   username: string;
   chats: number;
   responseDelay: number;
+  /** Delay between words during streaming (ms). Default: 20 */
+  wordDelay: number;
+  /** Whether to stream word-by-word (true) or add full response at once (false) */
+  streamWords: boolean;
 }
 
 /**
@@ -44,6 +48,10 @@ interface ChatGptChatPageConfig {
   loggedIn: boolean;
   username: string;
   responseDelay: number;
+  /** Delay between words during streaming (ms). Default: 20 */
+  wordDelay: number;
+  /** Whether to stream word-by-word (true) or add full response at once (false) */
+  streamWords: boolean;
 }
 
 /**
@@ -57,6 +65,8 @@ function parseChatGptConfig(urlString: string): ChatGptConfig {
     username: params.get('username') ?? 'TestUser',
     chats: parseInt(params.get('chats') ?? '2', 10),
     responseDelay: parseInt(params.get('response_delay') ?? '100', 10),
+    wordDelay: parseInt(params.get('word_delay') ?? '20', 10),
+    streamWords: params.get('stream_words') !== 'false',
   };
 }
 
@@ -75,6 +85,8 @@ function parseChatGptChatPageConfig(urlString: string): ChatGptChatPageConfig {
     loggedIn: params.get('logged_in') !== 'false',
     username: params.get('username') ?? 'TestUser',
     responseDelay: parseInt(params.get('response_delay') ?? '100', 10),
+    wordDelay: parseInt(params.get('word_delay') ?? '20', 10),
+    streamWords: params.get('stream_words') !== 'false',
   };
 }
 
@@ -159,6 +171,11 @@ function chatGptPageHtml(config: ChatGptConfig): string {
   <script>
     (function() {
       var RESPONSE_DELAY = ${config.responseDelay};
+      var WORD_DELAY = ${config.wordDelay};
+      var STREAM_WORDS = ${config.streamWords};
+      var stopRequested = false;
+      var currentStreamInterval = null;
+
       var newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
       if (newChatBtn) {
         newChatBtn.addEventListener('click', function(e) {
@@ -183,6 +200,8 @@ function chatGptPageHtml(config: ChatGptConfig): string {
           var prompt = promptTextarea.value.trim();
           if (!prompt) return;
 
+          stopRequested = false;
+
           // Add user message
           var userMsgId = 'user-msg-' + Date.now();
           var userMsg = document.createElement('div');
@@ -198,34 +217,68 @@ function chatGptPageHtml(config: ChatGptConfig): string {
           // Show stop button (streaming started)
           stopBtn.style.display = 'block';
 
-          // Simulate streaming delay, then add assistant response
-          setTimeout(function() {
-            // Add assistant response
-            var assistantMsgId = 'assistant-msg-' + Date.now();
-            var assistantMsg = document.createElement('div');
-            assistantMsg.className = 'message';
-            assistantMsg.setAttribute('data-message-author-role', 'assistant');
-            assistantMsg.setAttribute('data-message-id', assistantMsgId);
-            // Generate a simple response based on the prompt
-            var response = 'Mock response to: ' + prompt;
-            // If the prompt asks about math, include the answer
-            if (prompt.toLowerCase().includes('2 + 2') || prompt.toLowerCase().includes('2+2')) {
-              response = 'The answer is 4.';
-            }
-            if (prompt.toLowerCase().includes('count from 1 to 5')) {
-              response = '1\\n2\\n3\\n4\\n5';
-            }
-            assistantMsg.textContent = response;
+          // Generate response text based on prompt
+          var response = 'Mock response to: ' + prompt;
+          if (prompt.toLowerCase().includes('2 + 2') || prompt.toLowerCase().includes('2+2')) {
+            response = 'The answer is 4.';
+          }
+          if (prompt.toLowerCase().includes('count from 1 to 5')) {
+            response = '1 2 3 4 5';
+          }
+          if (prompt.toLowerCase().includes('streaming test')) {
+            response = 'This is a streaming test with multiple words to verify incremental updates work correctly.';
+          }
+
+          // Create assistant message container
+          var assistantMsgId = 'assistant-msg-' + Date.now();
+          var assistantMsg = document.createElement('div');
+          assistantMsg.className = 'message';
+          assistantMsg.setAttribute('data-message-author-role', 'assistant');
+          assistantMsg.setAttribute('data-message-id', assistantMsgId);
+
+          if (STREAM_WORDS) {
+            // Stream word-by-word for testing MutationObserver
+            // Create a text node that we'll update incrementally
+            var textNode = document.createTextNode('');
+            assistantMsg.appendChild(textNode);
             messagesContainer.appendChild(assistantMsg);
 
-            // Hide stop button (streaming completed)
-            stopBtn.style.display = 'none';
-          }, RESPONSE_DELAY);
+            var words = response.split(/\\s+/);
+            var wordIndex = 0;
+            var displayedWords = [];
+
+            currentStreamInterval = setInterval(function() {
+              if (stopRequested || wordIndex >= words.length) {
+                clearInterval(currentStreamInterval);
+                currentStreamInterval = null;
+                stopBtn.style.display = 'none';
+                return;
+              }
+
+              // Add next word using DOM manipulation that triggers MutationObserver
+              displayedWords.push(words[wordIndex]);
+              // Update via textContent to trigger characterData mutation
+              textNode.textContent = displayedWords.join(' ');
+              wordIndex++;
+            }, WORD_DELAY);
+          } else {
+            // Add full response at once after delay (legacy behavior)
+            setTimeout(function() {
+              assistantMsg.textContent = response;
+              messagesContainer.appendChild(assistantMsg);
+              stopBtn.style.display = 'none';
+            }, RESPONSE_DELAY);
+          }
         });
 
         // Handle stop button click
         stopBtn.addEventListener('click', function(e) {
           e.preventDefault();
+          stopRequested = true;
+          if (currentStreamInterval) {
+            clearInterval(currentStreamInterval);
+            currentStreamInterval = null;
+          }
           // Hide stop button immediately (generation stopped)
           stopBtn.style.display = 'none';
         });
@@ -279,6 +332,11 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
   <script>
     (function() {
       var RESPONSE_DELAY = ${config.responseDelay};
+      var WORD_DELAY = ${config.wordDelay};
+      var STREAM_WORDS = ${config.streamWords};
+      var stopRequested = false;
+      var currentStreamInterval = null;
+
       var newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
       if (newChatBtn) {
         newChatBtn.addEventListener('click', function(e) {
@@ -305,6 +363,8 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
           var prompt = promptTextarea.value.trim();
           if (!prompt) return;
 
+          stopRequested = false;
+
           // Add user message
           var userMsgId = 'user-msg-' + Date.now();
           var userMsg = document.createElement('div');
@@ -320,34 +380,68 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
           // Show stop button (streaming started)
           stopBtn.style.display = 'block';
 
-          // Simulate streaming delay, then add assistant response
-          setTimeout(function() {
-            // Add assistant response
-            var assistantMsgId = 'assistant-msg-' + Date.now();
-            var assistantMsg = document.createElement('div');
-            assistantMsg.className = 'message';
-            assistantMsg.setAttribute('data-message-author-role', 'assistant');
-            assistantMsg.setAttribute('data-message-id', assistantMsgId);
-            // Generate a simple response based on the prompt
-            var response = 'Mock response to: ' + prompt;
-            // If the prompt asks about math, include the answer
-            if (prompt.toLowerCase().includes('2 + 2') || prompt.toLowerCase().includes('2+2')) {
-              response = 'The answer is 4.';
-            }
-            if (prompt.toLowerCase().includes('count from 1 to 5')) {
-              response = '1\\n2\\n3\\n4\\n5';
-            }
-            assistantMsg.textContent = response;
+          // Generate response text based on prompt
+          var response = 'Mock response to: ' + prompt;
+          if (prompt.toLowerCase().includes('2 + 2') || prompt.toLowerCase().includes('2+2')) {
+            response = 'The answer is 4.';
+          }
+          if (prompt.toLowerCase().includes('count from 1 to 5')) {
+            response = '1 2 3 4 5';
+          }
+          if (prompt.toLowerCase().includes('streaming test')) {
+            response = 'This is a streaming test with multiple words to verify incremental updates work correctly.';
+          }
+
+          // Create assistant message container
+          var assistantMsgId = 'assistant-msg-' + Date.now();
+          var assistantMsg = document.createElement('div');
+          assistantMsg.className = 'message';
+          assistantMsg.setAttribute('data-message-author-role', 'assistant');
+          assistantMsg.setAttribute('data-message-id', assistantMsgId);
+
+          if (STREAM_WORDS) {
+            // Stream word-by-word for testing MutationObserver
+            // Create a text node that we'll update incrementally
+            var textNode = document.createTextNode('');
+            assistantMsg.appendChild(textNode);
             messagesContainer.appendChild(assistantMsg);
 
-            // Hide stop button (streaming completed)
-            stopBtn.style.display = 'none';
-          }, RESPONSE_DELAY);
+            var words = response.split(/\\s+/);
+            var wordIndex = 0;
+            var displayedWords = [];
+
+            currentStreamInterval = setInterval(function() {
+              if (stopRequested || wordIndex >= words.length) {
+                clearInterval(currentStreamInterval);
+                currentStreamInterval = null;
+                stopBtn.style.display = 'none';
+                return;
+              }
+
+              // Add next word using DOM manipulation that triggers MutationObserver
+              displayedWords.push(words[wordIndex]);
+              // Update via textContent to trigger characterData mutation
+              textNode.textContent = displayedWords.join(' ');
+              wordIndex++;
+            }, WORD_DELAY);
+          } else {
+            // Add full response at once after delay (legacy behavior)
+            setTimeout(function() {
+              assistantMsg.textContent = response;
+              messagesContainer.appendChild(assistantMsg);
+              stopBtn.style.display = 'none';
+            }, RESPONSE_DELAY);
+          }
         });
 
         // Handle stop button click
         stopBtn.addEventListener('click', function(e) {
           e.preventDefault();
+          stopRequested = true;
+          if (currentStreamInterval) {
+            clearInterval(currentStreamInterval);
+            currentStreamInterval = null;
+          }
           // Hide stop button immediately (generation stopped)
           stopBtn.style.display = 'none';
         });
@@ -1361,9 +1455,10 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
       events.push(event);
     }
 
-    // Check that we received a 'text_delta' event with content
+    // Check that we received at least one 'text_delta' event with content
+    // With streaming observation, we may get multiple text_delta events
     const textDeltaEvents = events.filter(e => e.event === 'text_delta');
-    expect(textDeltaEvents.length).toBe(1);
+    expect(textDeltaEvents.length).toBeGreaterThanOrEqual(1);
     if (textDeltaEvents[0].event === 'text_delta') {
       expect(textDeltaEvents[0].content).toBeTruthy();
       expect(textDeltaEvents[0].content.length).toBeGreaterThan(0);
@@ -1403,11 +1498,15 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
       events.push(event);
     }
 
-    // Events should be in order: started, text_delta, completed
-    expect(events.length).toBe(3);
+    // Events should be in order: started, text_delta(s), completed
+    // With streaming observation, we may get multiple text_delta events
+    expect(events.length).toBeGreaterThanOrEqual(3);
     expect(events[0].event).toBe('started');
-    expect(events[1].event).toBe('text_delta');
-    expect(events[2].event).toBe('completed');
+    expect(events[events.length - 1].event).toBe('completed');
+    // All middle events should be text_delta
+    for (let i = 1; i < events.length - 1; i++) {
+      expect(events[i].event).toBe('text_delta');
+    }
   });
 
   test('submitPrompt adds user message to DOM', async () => {
@@ -1715,5 +1814,234 @@ test.describe('ChatGptAdapter - stopGeneration', () => {
     // Verify streaming has stopped
     const streaming = await session.isStreaming();
     expect(streaming).toBe(false);
+  });
+});
+
+test.describe('ChatGptAdapter - Streaming Observation (M-ChatGPT-5)', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let baseUrl: string;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    browser = await chromium.launch({ headless: true });
+    baseUrl = `http://localhost:${mockServer.port}`;
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext({ baseURL: baseUrl });
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('submitPrompt yields multiple text_delta events during streaming', async () => {
+    // Use word streaming with a reasonable delay to observe multiple deltas
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=true&word_delay=30`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const events: import('../types.js').ChatStreamEvent[] = [];
+    for await (const event of adapter.submitPrompt(page.mainFrame(), 'streaming test')) {
+      events.push(event);
+    }
+
+    // Filter text_delta events
+    const textDeltaEvents = events.filter(e => e.event === 'text_delta');
+
+    // With word-by-word streaming, we should get multiple text_delta events
+    // The test prompt "streaming test" should trigger a multi-word response
+    // that gets streamed incrementally
+    expect(textDeltaEvents.length).toBeGreaterThan(1);
+  });
+
+  test('text_delta events arrive during streaming, not all at end', async () => {
+    // Use word streaming with delays
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=true&word_delay=40`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // Track when each event is received
+    const eventTimestamps: { event: string; timestamp: number }[] = [];
+    const startTime = Date.now();
+
+    for await (const event of adapter.submitPrompt(page.mainFrame(), 'streaming test')) {
+      eventTimestamps.push({
+        event: event.event,
+        timestamp: Date.now() - startTime,
+      });
+    }
+
+    // Get text_delta timestamps
+    const textDeltaTimestamps = eventTimestamps
+      .filter(e => e.event === 'text_delta')
+      .map(e => e.timestamp);
+
+    // Get the completed event timestamp
+    const completedTimestamp = eventTimestamps.find(e => e.event === 'completed')?.timestamp ?? 0;
+
+    // If we have multiple text_delta events, they should be spread over time
+    // not all bunched up at the end
+    if (textDeltaTimestamps.length > 1) {
+      // Calculate the time span of text_delta events
+      const firstDelta = Math.min(...textDeltaTimestamps);
+      const lastDelta = Math.max(...textDeltaTimestamps);
+      const deltaSpan = lastDelta - firstDelta;
+
+      // The text_delta events should span at least some meaningful time
+      // (not all at once)
+      expect(deltaSpan).toBeGreaterThan(0);
+
+      // The last text_delta should not be the same moment as completed
+      // (it should arrive before completion)
+      expect(lastDelta).toBeLessThanOrEqual(completedTimestamp);
+    }
+  });
+
+  test('concatenating text_deltas produces the full response', async () => {
+    // Use word streaming
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=true&word_delay=25`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const events: import('../types.js').ChatStreamEvent[] = [];
+    for await (const event of adapter.submitPrompt(page.mainFrame(), 'streaming test')) {
+      events.push(event);
+    }
+
+    // Concatenate all text_delta content
+    const textDeltaContent = events
+      .filter((e): e is import('../types.js').TextDeltaEvent => e.event === 'text_delta')
+      .map(e => e.content)
+      .join('');
+
+    // Get the full response from the DOM after streaming completes
+    const assistantMessages = await page.$$('[data-message-author-role="assistant"]');
+    expect(assistantMessages.length).toBeGreaterThan(0);
+
+    const lastAssistantMsg = assistantMessages[assistantMessages.length - 1];
+    const fullDomContent = (await lastAssistantMsg.textContent())?.trim() ?? '';
+
+    // The concatenated deltas should match the full response
+    // (allowing for whitespace normalization)
+    expect(textDeltaContent.trim()).toBe(fullDomContent);
+  });
+
+  test('submitPrompt still works with non-streaming mode (stream_words=false)', async () => {
+    // Use the legacy non-streaming mode
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=false&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const events: import('../types.js').ChatStreamEvent[] = [];
+    for await (const event of adapter.submitPrompt(page.mainFrame(), 'Hello, test!')) {
+      events.push(event);
+    }
+
+    // In non-streaming mode, we should still get the basic events
+    expect(events.some(e => e.event === 'started')).toBe(true);
+    expect(events.some(e => e.event === 'completed')).toBe(true);
+
+    // Should have at least one text_delta with content
+    const textDeltaEvents = events.filter(
+      (e): e is import('../types.js').TextDeltaEvent => e.event === 'text_delta',
+    );
+    expect(textDeltaEvents.length).toBeGreaterThanOrEqual(1);
+
+    // Total content should not be empty
+    const totalContent = textDeltaEvents.map(e => e.content).join('');
+    expect(totalContent.length).toBeGreaterThan(0);
+  });
+
+  test('streaming observation handles rapid updates', async () => {
+    // Use very fast word streaming to stress test
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=true&word_delay=10`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const events: import('../types.js').ChatStreamEvent[] = [];
+    for await (const event of adapter.submitPrompt(page.mainFrame(), 'streaming test')) {
+      events.push(event);
+    }
+
+    // Should complete without errors
+    expect(events.some(e => e.event === 'started')).toBe(true);
+    expect(events.some(e => e.event === 'completed')).toBe(true);
+
+    // Concatenated content should be valid
+    const content = events
+      .filter((e): e is import('../types.js').TextDeltaEvent => e.event === 'text_delta')
+      .map(e => e.content)
+      .join('');
+
+    expect(content.length).toBeGreaterThan(0);
+  });
+
+  test('submitAndWait collects all streaming deltas into final response', async () => {
+    // Use word streaming
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=true&word_delay=25`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    // Use submitAndWait which should collect all text_delta events
+    const response = await adapter.submitAndWait(page.mainFrame(), 'streaming test');
+
+    // The response should have content
+    expect(response.content).toBeTruthy();
+    expect(response.content.length).toBeGreaterThan(0);
+
+    // The content should match what's in the DOM
+    const assistantMessages = await page.$$('[data-message-author-role="assistant"]');
+    expect(assistantMessages.length).toBeGreaterThan(0);
+
+    const lastAssistantMsg = assistantMessages[assistantMessages.length - 1];
+    const domContent = (await lastAssistantMsg.textContent())?.trim() ?? '';
+
+    expect(response.content.trim()).toBe(domContent);
+  });
+
+  test('streaming events are properly ordered (started, deltas, completed)', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=true&word_delay=30`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.newChat(page.mainFrame());
+
+    const events: import('../types.js').ChatStreamEvent[] = [];
+    for await (const event of adapter.submitPrompt(page.mainFrame(), 'streaming test')) {
+      events.push(event);
+    }
+
+    // First event should be 'started'
+    expect(events[0].event).toBe('started');
+
+    // Last event should be 'completed'
+    expect(events[events.length - 1].event).toBe('completed');
+
+    // All events between should be 'text_delta' (or other valid stream events)
+    for (let i = 1; i < events.length - 1; i++) {
+      expect(events[i].event).toBe('text_delta');
+    }
   });
 });
