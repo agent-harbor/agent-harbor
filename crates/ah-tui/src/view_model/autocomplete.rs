@@ -37,6 +37,7 @@ const FILE_LOOKUP_BASENAME_BONUS: u32 = 32;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Trigger {
     Slash,
+    Tilde,
     At,
 }
 
@@ -44,13 +45,14 @@ impl Trigger {
     pub fn as_char(self) -> char {
         match self {
             Trigger::Slash => '/',
+            Trigger::Tilde => '~',
             Trigger::At => '@',
         }
     }
 
     pub fn display_label(self) -> &'static str {
         match self {
-            Trigger::Slash => "Workflow",
+            Trigger::Slash | Trigger::Tilde => "Path",
             Trigger::At => "File",
         }
     }
@@ -72,7 +74,10 @@ impl MenuContext {
 
     pub fn leading_symbol(self) -> Option<char> {
         match self {
-            MenuContext::Trigger(trigger) => Some(trigger.as_char()),
+            // For absolute-path completion, the completion label already includes `/...` or `~...`.
+            // Showing the trigger as a separate prefix would render as "/ /usr" or "~ ~/foo".
+            MenuContext::Trigger(Trigger::At) => Some('@'),
+            MenuContext::Trigger(Trigger::Slash | Trigger::Tilde) => None,
             MenuContext::WorkspaceTerms => None,
         }
     }
@@ -168,8 +173,6 @@ pub struct InlineAutocomplete {
     // Cached fuzzy matching objects for performance
     matcher: nucleo_matcher::Matcher,
     last_pattern: Option<(String, nucleo_matcher::pattern::Pattern)>,
-    // Incremental search cache
-    last_search_results: Option<(Trigger, Vec<ScoredMatch>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -193,8 +196,7 @@ impl Clone for InlineAutocomplete {
             cache_state: Arc::clone(&self.cache_state),
             ghost: self.ghost.clone(),
             matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
-            last_pattern: None,        // Don't clone pattern cache
-            last_search_results: None, // Don't clone search cache
+            last_pattern: None, // Don't clone pattern cache
         }
     }
 }
@@ -292,7 +294,6 @@ impl InlineAutocomplete {
             ghost: None,
             matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
             last_pattern: None,
-            last_search_results: None,
         }
     }
 
@@ -326,7 +327,6 @@ impl InlineAutocomplete {
             ghost: None,
             matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
             last_pattern: None,
-            last_search_results: None,
         }
     }
 
@@ -384,12 +384,7 @@ impl InlineAutocomplete {
                         (Some(_), Some(last)) => last.elapsed() >= FILE_LOOKUP_REFRESH_INTERVAL,
                     }
                 }
-                Trigger::Slash => {
-                    if state.workflows_refresh_in_progress {
-                        return;
-                    }
-                    state.workflows.is_none()
-                }
+                Trigger::Slash | Trigger::Tilde => false,
             }
         };
 
@@ -397,7 +392,6 @@ impl InlineAutocomplete {
             return;
         }
 
-        let dependencies = Arc::clone(&self.dependencies);
         let cache_state = Arc::clone(&self.cache_state);
 
         match trigger {
@@ -433,38 +427,7 @@ impl InlineAutocomplete {
                     state.files_last_update = Some(Instant::now());
                 }
             }
-            Trigger::Slash => {
-                {
-                    let mut state = cache_state.lock().unwrap();
-                    if state.workflows_refresh_in_progress {
-                        return;
-                    }
-                    state.workflows_refresh_in_progress = true;
-                }
-
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let workflows_result = match dependencies
-                            .workspace_workflows
-                            .enumerate_workflow_commands()
-                            .await
-                        {
-                            Ok(commands) => Some(commands.into_iter().map(|c| c.name).collect()),
-                            Err(_) => Some(Vec::new()),
-                        };
-
-                        let mut state = cache_state.lock().unwrap();
-                        state.workflows = workflows_result;
-                        state.workflows_refresh_in_progress = false;
-                        state.workflows_last_update = Some(Instant::now());
-                    });
-                } else {
-                    let mut state = cache_state.lock().unwrap();
-                    state.workflows = Some(Vec::new());
-                    state.workflows_refresh_in_progress = false;
-                    state.workflows_last_update = Some(Instant::now());
-                }
-            }
+            Trigger::Slash | Trigger::Tilde => {}
         }
     }
 
@@ -583,41 +546,6 @@ impl InlineAutocomplete {
         debounced_search_triggered || cache_updated
     }
 
-    /// Try to perform incremental search using cached results
-    fn try_incremental_search(
-        &mut self,
-        trigger: Trigger,
-        needle: &str,
-    ) -> Option<Vec<ScoredMatch>> {
-        let (last_trigger, last_results) = self.last_search_results.as_ref()?;
-
-        // Only incremental search if same trigger and needle is longer
-        if *last_trigger != trigger || needle.len() <= last_results.len().min(3) {
-            return None;
-        }
-
-        // Check if needle starts with any of our cached results' labels
-        let base_candidate = last_results.iter().find(|result| {
-            result.item.label.starts_with(needle) || needle.starts_with(&result.item.label)
-        })?;
-
-        // If needle is an extension of the base candidate, we can refine
-        if needle.starts_with(&base_candidate.item.label) {
-            // Filter results to only include those that start with the needle
-            let filtered_results: Vec<ScoredMatch> = last_results
-                .iter()
-                .filter(|result| result.item.label.starts_with(needle))
-                .cloned()
-                .collect();
-
-            if !filtered_results.is_empty() {
-                return Some(filtered_results);
-            }
-        }
-
-        None
-    }
-
     fn finalize_search_results(&mut self, previous_selected_id: Option<String>) {
         // Update selection bounds
         if let Some(prev_id) = previous_selected_id {
@@ -645,22 +573,6 @@ impl InlineAutocomplete {
         }
     }
 
-    /// Calculate dynamic result limit based on query characteristics
-    fn calculate_dynamic_limit(&self, needle: &str) -> usize {
-        let base_limit = match needle.len() {
-            0..=2 => 10,      // Very few results for short queries
-            3..=5 => 25,      // Moderate results for medium queries
-            _ => MAX_RESULTS, // Full results for longer queries
-        };
-
-        // Further reduce limit if user is typing quickly (has pending debounced search)
-        if self.vm.pending_search {
-            base_limit.min(15)
-        } else {
-            base_limit
-        }
-    }
-
     /// Check if cache has been updated and refresh search results if needed
     fn check_cache_updates(&mut self) -> bool {
         // For `@` completion, we may be waiting on an async index build; don't require the menu
@@ -672,6 +584,11 @@ impl InlineAutocomplete {
         let Some(MenuContext::Trigger(trigger)) = self.vm.context else {
             return false;
         };
+
+        // Absolute-path completion does not depend on cached indices.
+        if matches!(trigger, Trigger::Slash | Trigger::Tilde) {
+            return false;
+        }
 
         // Keep `@` mode live-updating while the dropdown is open.
         if trigger == Trigger::At {
@@ -687,12 +604,7 @@ impl InlineAutocomplete {
                         .is_some_and(|update_time| update_time.elapsed().as_millis() < 100)
                         && !state.files_refresh_in_progress
                 }
-                Trigger::Slash => {
-                    state
-                        .workflows_last_update
-                        .is_some_and(|update_time| update_time.elapsed().as_millis() < 100)
-                        && !state.workflows_refresh_in_progress
-                }
+                Trigger::Slash | Trigger::Tilde => false,
             }
         };
 
@@ -1053,21 +965,10 @@ impl InlineAutocomplete {
                     self.vm.reset_selection_on_update = true;
                     // Query changed – refresh suggestions immediately.
                     //
-                    // For `@` filename lookup we strongly prefer responsiveness: the index makes
-                    // searches cheap enough to run on every keystroke.
-                    //
-                    // For other triggers we keep the debounce behaviour.
-                    if trigger == Trigger::At {
-                        self.vm.pending_search = false;
-                        self.perform_search_immediate(trigger, query);
-                    } else {
-                        self.vm.last_query_time = Some(Instant::now());
-                        self.vm.pending_search = true;
-                        // For short queries, perform search immediately for responsiveness
-                        if query.len() <= 2 {
-                            self.perform_search_immediate(trigger, query);
-                        }
-                    }
+                    // For `@` filename lookup and absolute path completion, we want
+                    // responsiveness: both are cheap enough to refresh on every keystroke.
+                    self.vm.pending_search = false;
+                    self.perform_search_immediate(trigger, query);
                 } else {
                     // Same query - just keep menu visible
                     self.vm.open = self.vm.open || !self.vm.results.is_empty();
@@ -1139,23 +1040,41 @@ impl InlineAutocomplete {
     }
 
     fn perform_search_immediate(&mut self, trigger: Trigger, needle: String) {
-        // Hide menu if query is empty
-        if needle.is_empty() {
+        // Hide menu when query is empty for `@` (spec: dropdown appears only after at least
+        // 1 character is typed after '@').
+        //
+        // For `/` and `~` absolute-path completion, we *do* show suggestions immediately.
+        if needle.is_empty() && trigger == Trigger::At {
             self.close(&mut false);
             return;
         }
 
-        // Start cache loading if needed (non-blocking)
+        // Start cache loading if needed (non-blocking). `@` uses an index.
         self.start_cache_refresh_for(trigger);
 
-        // Try incremental search first
-        if let Some(results) = self.try_incremental_search(trigger, &needle) {
-            self.vm.results = results;
+        // Absolute-path completion: filesystem-backed, segment-prefix matching.
+        if matches!(trigger, Trigger::Slash | Trigger::Tilde) {
+            let previous_selected_id =
+                self.vm.results.get(self.vm.selected).map(|item| item.item.id.clone());
+
+            self.vm.results = complete_absolute_paths(trigger, needle.as_str())
+                .into_iter()
+                .map(|item| ScoredMatch {
+                    item,
+                    score: 0,
+                    indices: Vec::new(),
+                })
+                .collect();
             self.vm.last_applied_id += 1;
-            self.vm.selected = 0;
-            self.update_menu_ghost();
+
+            if self.vm.reset_selection_on_update {
+                self.vm.selected = 0;
+                self.vm.reset_selection_on_update = false;
+                self.finalize_search_results(None);
+            } else {
+                self.finalize_search_results(previous_selected_id);
+            }
             self.show_or_hide_menu();
-            self.last_search_results = Some((trigger, self.vm.results.clone()));
             return;
         }
 
@@ -1197,99 +1116,7 @@ impl InlineAutocomplete {
                 self.finalize_search_results(previous_selected_id);
             }
             self.show_or_hide_menu();
-            self.last_search_results = Some((trigger, self.vm.results.clone()));
-            return;
         }
-
-        // Fall back to full search for other triggers.
-        let candidates = {
-            let cache_state = self.cache_state.lock().unwrap();
-            cache_state.workflows.as_ref().cloned().unwrap_or_default()
-        };
-
-        // Reuse or create fuzzy matching objects
-        let pattern = if let Some((ref cached_needle, ref cached_pattern)) = self.last_pattern {
-            if cached_needle == &needle {
-                // Reuse existing pattern for same needle
-                cached_pattern.clone()
-            } else {
-                // Create new pattern and cache it
-                let new_pattern = Pattern::new(
-                    needle.as_str(),
-                    nucleo_matcher::pattern::CaseMatching::Ignore,
-                    nucleo_matcher::pattern::Normalization::Smart,
-                    nucleo_matcher::pattern::AtomKind::Fuzzy,
-                );
-                self.last_pattern = Some((needle.clone(), new_pattern.clone()));
-                new_pattern
-            }
-        } else {
-            // Create new pattern and cache it
-            let new_pattern = Pattern::new(
-                needle.as_str(),
-                nucleo_matcher::pattern::CaseMatching::Ignore,
-                nucleo_matcher::pattern::Normalization::Smart,
-                nucleo_matcher::pattern::AtomKind::Fuzzy,
-            );
-            self.last_pattern = Some((needle.clone(), new_pattern.clone()));
-            new_pattern
-        };
-
-        let mut results: Vec<ScoredMatch> = candidates
-            .iter()
-            .filter_map(|candidate| {
-                let haystack = nucleo_matcher::Utf32String::from(candidate.as_str());
-                let full_score = pattern.score(haystack.slice(..), &mut self.matcher)?;
-
-                let score = if trigger == Trigger::At {
-                    // Basename-focused ranking while still matching full relative path.
-                    let base = candidate.trim_end_matches('/');
-                    let basename = base.rsplit('/').next().unwrap_or(base);
-                    let basename_haystack = nucleo_matcher::Utf32String::from(basename);
-                    let basename_score =
-                        pattern.score(basename_haystack.slice(..), &mut self.matcher).unwrap_or(0);
-                    full_score.saturating_add(basename_score.saturating_mul(2))
-                } else {
-                    full_score
-                };
-
-                Some(ScoredMatch {
-                    item: Item {
-                        id: candidate.clone(),
-                        context: MenuContext::Trigger(trigger),
-                        label: candidate.clone(),
-                        detail: None, // Could add more details later
-                        replacement: format!("{}{}", trigger.as_char(), candidate),
-                    },
-                    score,
-                    indices: Vec::new(), // Indices not supported in this version
-                })
-            })
-            .collect();
-
-        // Sort by score (higher is better)
-        results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.item.label.cmp(&b.item.label)));
-
-        // Dynamic result limiting based on query characteristics
-        let dynamic_limit = self.calculate_dynamic_limit(&needle);
-        results.truncate(dynamic_limit);
-
-        let previous_selected_id =
-            self.vm.results.get(self.vm.selected).map(|item| item.item.id.clone());
-
-        // Update results
-        self.vm.results = results;
-        self.vm.last_applied_id += 1;
-
-        if self.vm.reset_selection_on_update {
-            self.vm.selected = 0;
-            self.vm.reset_selection_on_update = false;
-            self.finalize_search_results(None);
-        } else {
-            self.finalize_search_results(previous_selected_id);
-        }
-        self.show_or_hide_menu();
-        self.last_search_results = Some((trigger, self.vm.results.clone()));
     }
 
     pub fn menu_state(&self) -> Option<AutocompleteMenuState<'_>> {
@@ -1320,6 +1147,7 @@ impl InlineAutocomplete {
         }
 
         let mut changed = false;
+        let mut keep_open = false;
 
         if let Some(ref token) = self.vm.token {
             if let Some(result) = self.vm.results.get(self.vm.selected) {
@@ -1364,6 +1192,15 @@ impl InlineAutocomplete {
                                     textarea.insert_char(ch);
                                     changed = true;
                                 }
+
+                                // For absolute-path completion, keep the menu open and refresh
+                                // suggestions for the updated path (classic path completion).
+                                if matches!(
+                                    result.item.context,
+                                    MenuContext::Trigger(Trigger::Slash | Trigger::Tilde)
+                                ) {
+                                    keep_open = true;
+                                }
                             }
                         }
                     }
@@ -1371,11 +1208,18 @@ impl InlineAutocomplete {
             }
         }
 
-        self.close(needs_redraw);
-        // Suspend autocomplete to prevent immediate re-opening after selection
-        // (similar to ESC key behavior)
-        self.suspended = true;
-        changed
+        if keep_open {
+            self.suspended = false;
+            self.after_textarea_change(textarea, needs_redraw);
+            *needs_redraw = true;
+            changed
+        } else {
+            self.close(needs_redraw);
+            // Suspend autocomplete to prevent immediate re-opening after selection
+            // (similar to ESC key behavior)
+            self.suspended = true;
+            changed
+        }
     }
 
     /// Close the autocomplete menu and clear any pending state.
@@ -1443,6 +1287,7 @@ fn extract_token(textarea: &TextArea<'_>) -> Option<(Trigger, TokenPosition, Str
     let (trigger, trigger_byte_idx) = match positions.get(token_start_char_idx) {
         Some((_idx, byte_idx, '@')) => (Trigger::At, *byte_idx),
         Some((_idx, byte_idx, '/')) => (Trigger::Slash, *byte_idx),
+        Some((_idx, byte_idx, '~')) => (Trigger::Tilde, *byte_idx),
         _ => return None,
     };
 
@@ -1466,7 +1311,8 @@ fn extract_token(textarea: &TextArea<'_>) -> Option<(Trigger, TokenPosition, Str
 }
 
 fn is_token_boundary(ch: char) -> bool {
-    ch.is_whitespace()
+    // Treat opening quotes as boundaries so triggers work inside quotes, e.g. `"/usr"` or `'~/x'`.
+    ch.is_whitespace() || matches!(ch, '"' | '\'')
 }
 
 fn extract_plain_prefix(textarea: &TextArea<'_>) -> Option<(TokenPosition, String)> {
@@ -1521,8 +1367,8 @@ fn extract_plain_prefix(textarea: &TextArea<'_>) -> Option<(TokenPosition, Strin
     }
 
     // "Plain arguments" only: do not offer workspace-term completion when the token begins with
-    // a trigger character (`@`, `/`, or '`').
-    if matches!(prefix.chars().next(), Some('@' | '/' | '`')) {
+    // a trigger character (`@`, `/`, `~`, or '`').
+    if matches!(prefix.chars().next(), Some('@' | '/' | '~' | '`')) {
         return None;
     }
 
@@ -1975,4 +1821,181 @@ impl ah_core::WorkspaceTermsEnumerator for EmptyWorkspaceTerms {
         // No refresh timestamp for test stub
         None
     }
+}
+
+// ========================================================================
+// Absolute path completion (`/` and `~`)
+// ========================================================================
+
+#[derive(Debug, Clone)]
+struct PathCandidate {
+    replacement: String,
+    is_dir: bool,
+    name_lower: String,
+}
+
+fn complete_absolute_paths(trigger: Trigger, needle: &str) -> Vec<Item> {
+    // OS absolute paths are only meaningful on Unix-like systems here. On non-unix targets,
+    // return no suggestions.
+    if !cfg!(unix) {
+        return Vec::new();
+    }
+
+    match trigger {
+        Trigger::Slash => complete_slash_paths(needle),
+        Trigger::Tilde => complete_tilde_paths(needle),
+        Trigger::At => Vec::new(),
+    }
+}
+
+fn complete_slash_paths(needle: &str) -> Vec<Item> {
+    // `//` is treated as an invalid token in our UX spec.
+    if needle.starts_with('/') {
+        return Vec::new();
+    }
+    let prefix = if needle.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{needle}")
+    };
+    complete_from_absolute_prefix(Trigger::Slash, &prefix, None)
+}
+
+fn complete_tilde_paths(needle: &str) -> Vec<Item> {
+    let Some(home) = home_dir() else {
+        return Vec::new();
+    };
+
+    // We only support `~` and `~/...` (no `~user` expansion).
+    if !needle.is_empty() && !needle.starts_with('/') {
+        return Vec::new();
+    }
+
+    let expanded = if needle.is_empty() {
+        home.clone()
+    } else {
+        home.join(needle.trim_start_matches('/'))
+    };
+
+    let expanded_str = expanded.to_string_lossy().to_string();
+    complete_from_absolute_prefix(Trigger::Tilde, &expanded_str, Some(&home))
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn complete_from_absolute_prefix(
+    trigger: Trigger,
+    absolute_prefix: &str,
+    home: Option<&Path>,
+) -> Vec<Item> {
+    let absolute_prefix = absolute_prefix.trim();
+    if absolute_prefix.is_empty() {
+        return Vec::new();
+    }
+
+    let (dir, segment_prefix) = split_dir_and_segment(absolute_prefix);
+    if dir.as_os_str().is_empty() {
+        return Vec::new();
+    }
+
+    let segment_prefix_lower = segment_prefix.to_lowercase();
+    let show_hidden = segment_prefix.starts_with('.');
+
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut candidates: Vec<PathCandidate> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.is_empty() {
+            continue;
+        }
+        if !show_hidden && name_str.starts_with('.') {
+            continue;
+        }
+
+        let name_lower = name_str.to_lowercase();
+        if !segment_prefix_lower.is_empty() && !name_lower.starts_with(&segment_prefix_lower) {
+            continue;
+        }
+
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        let is_dir = file_type.is_dir(); // symlinks are not followed (is_dir=false for symlink)
+
+        let abs_candidate = dir.join(name_str.as_ref());
+        let mut replacement = abs_candidate.to_string_lossy().to_string();
+        if is_dir && !replacement.ends_with('/') {
+            replacement.push('/');
+        }
+
+        let replacement = match trigger {
+            Trigger::Slash => replacement,
+            Trigger::Tilde => {
+                let Some(home) = home else {
+                    continue;
+                };
+                let rel = match abs_candidate.strip_prefix(home) {
+                    Ok(rel) => rel,
+                    Err(_) => continue,
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let mut tilde = if rel_str.is_empty() {
+                    "~".to_string()
+                } else {
+                    format!("~/{rel_str}")
+                };
+                if is_dir && !tilde.ends_with('/') {
+                    tilde.push('/');
+                }
+                tilde
+            }
+            Trigger::At => replacement,
+        };
+
+        candidates.push(PathCandidate {
+            replacement,
+            is_dir,
+            name_lower,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        // Directories first, then case-insensitive by name, then by full replacement.
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name_lower.cmp(&b.name_lower))
+            .then_with(|| a.replacement.cmp(&b.replacement))
+    });
+
+    candidates
+        .into_iter()
+        .take(MAX_RESULTS)
+        .map(|cand| Item {
+            id: cand.replacement.clone(),
+            context: MenuContext::Trigger(trigger),
+            label: cand.replacement.clone(),
+            detail: None,
+            replacement: cand.replacement,
+        })
+        .collect()
+}
+
+fn split_dir_and_segment(absolute_prefix: &str) -> (PathBuf, String) {
+    // Preserve a trailing "/" as "complete within this directory".
+    if absolute_prefix.ends_with('/') {
+        return (PathBuf::from(absolute_prefix), String::new());
+    }
+
+    let path = Path::new(absolute_prefix);
+    let dir = path.parent().unwrap_or_else(|| Path::new("/")).to_path_buf();
+    let seg = path.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+    (dir, seg)
 }

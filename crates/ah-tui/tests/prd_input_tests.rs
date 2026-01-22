@@ -2387,13 +2387,13 @@ mod mouse {
             "",
             vec![ah_tui::view_model::autocomplete::ScoredMatch {
                 item: ah_tui::view_model::autocomplete::Item {
-                    id: "test-workflow".to_string(),
+                    id: "/tmp/".to_string(),
                     context: ah_tui::view_model::autocomplete::MenuContext::Trigger(
                         ah_tui::view_model::autocomplete::Trigger::Slash,
                     ),
-                    label: "test-workflow".to_string(),
-                    detail: Some("Test workflow".to_string()),
-                    replacement: "/test-workflow".to_string(),
+                    label: "/tmp/".to_string(),
+                    detail: Some("Test path".to_string()),
+                    replacement: "/tmp/".to_string(),
                 },
                 score: 100,
                 indices: vec![],
@@ -2474,13 +2474,13 @@ mod mouse {
             "t",
             vec![ah_tui::view_model::autocomplete::ScoredMatch {
                 item: ah_tui::view_model::autocomplete::Item {
-                    id: "test-workflow".to_string(),
+                    id: "/tmp/test".to_string(),
                     context: ah_tui::view_model::autocomplete::MenuContext::Trigger(
                         ah_tui::view_model::autocomplete::Trigger::Slash,
                     ),
-                    label: "test-workflow".to_string(),
-                    detail: Some("Test workflow".to_string()),
-                    replacement: "/test-workflow".to_string(),
+                    label: "/tmp/test".to_string(),
+                    detail: Some("Test path".to_string()),
+                    replacement: "/tmp/test".to_string(),
                 },
                 score: 100,
                 indices: vec![],
@@ -2515,13 +2515,13 @@ mod mouse {
             "te",
             vec![ah_tui::view_model::autocomplete::ScoredMatch {
                 item: ah_tui::view_model::autocomplete::Item {
-                    id: "test-workflow".to_string(),
+                    id: "/tmp/test".to_string(),
                     context: ah_tui::view_model::autocomplete::MenuContext::Trigger(
                         ah_tui::view_model::autocomplete::Trigger::Slash,
                     ),
-                    label: "test-workflow".to_string(),
-                    detail: Some("Test workflow".to_string()),
-                    replacement: "/test-workflow".to_string(),
+                    label: "/tmp/test".to_string(),
+                    detail: Some("Test path".to_string()),
+                    replacement: "/tmp/test".to_string(),
                 },
                 score: 100,
                 indices: vec![],
