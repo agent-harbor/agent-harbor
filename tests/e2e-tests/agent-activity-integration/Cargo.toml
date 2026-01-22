@@ -1,0 +1,62 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agent-activity-integration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Test programs for Agent Activity TUI integration tests"
+
+[lib]
+# Library for test utilities and shared code
+
+# Binary targets for test programs
+# These are deterministic helper programs used to verify TUI behavior
+# during integration tests.
+
+[[bin]]
+name = "test-exit"
+path = "programs/test_exit.rs"
+
+[[bin]]
+name = "test-output"
+path = "programs/test_output.rs"
+
+[[bin]]
+name = "test-interleaved"
+path = "programs/test_interleaved.rs"
+
+[[bin]]
+name = "test-binary"
+path = "programs/test_binary.rs"
+
+[[bin]]
+name = "test-long-running"
+path = "programs/test_long_running.rs"
+
+[[bin]]
+name = "test-child-spawner"
+path = "programs/test_child_spawner.rs"
+
+[[bin]]
+name = "test-signal-handler"
+path = "programs/test_signal_handler.rs"
+
+[[bin]]
+name = "test-pipeline-filter"
+path = "programs/test_pipeline_filter.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+# libc for low-level process operations (fork, wait, etc.)
+libc = "0.2"
+# signal-hook for portable signal handling
+signal-hook = "0.3"
+
+[dev-dependencies]
+assert_cmd = "2.0"
+predicates = "3.1"
+tempfile = "3"

@@ -1,0 +1,12 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Clippy configuration for agent-activity-integration test programs
+#
+# These test programs intentionally use println!/eprintln! as their
+# primary means of generating deterministic output for integration tests.
+# The output goes to stdout/stderr by design - this is the functionality
+# being tested by the Agent Activity TUI.
+
+# Override workspace-level disallowed-methods to allow print output
+disallowed-methods = []
