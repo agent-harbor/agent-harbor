@@ -226,9 +226,29 @@ export const claudeFeatureSelectors = {
 
 ```typescript
 import { Frame } from 'playwright';
-import { ChatServiceAdapter, LoginStatus, ChatFeature, ChatSession, MessageRole } from '../base-adapter';
-import { ChatStreamEvent, SubmitOptions, ChatResponse, ListChatsOptions, ChatSummary, ArtifactInfo } from '../types';
-import { claudeSelectors, claudeAuthSelectors, claudeHistorySelectors, claudeThinkingSelectors, claudeArtifactSelectors, claudeFeatureSelectors } from './selectors';
+import {
+  ChatServiceAdapter,
+  LoginStatus,
+  ChatFeature,
+  ChatSession,
+  MessageRole,
+} from '../base-adapter';
+import {
+  ChatStreamEvent,
+  SubmitOptions,
+  ChatResponse,
+  ListChatsOptions,
+  ChatSummary,
+  ArtifactInfo,
+} from '../types';
+import {
+  claudeSelectors,
+  claudeAuthSelectors,
+  claudeHistorySelectors,
+  claudeThinkingSelectors,
+  claudeArtifactSelectors,
+  claudeFeatureSelectors,
+} from './selectors';
 import { ChatError } from '../errors';
 
 export class ClaudeAdapter extends ChatServiceAdapter {
@@ -259,28 +279,62 @@ export class ClaudeAdapter extends ChatServiceAdapter {
 
   availableModels() {
     return [
-      { id: 'opus', displayName: 'Claude Opus', modelFeatures: new Set([ChatFeature.ExtendedThinking]), requiresPaid: true },
-      { id: 'sonnet', displayName: 'Claude Sonnet', modelFeatures: new Set([ChatFeature.ExtendedThinking]), requiresPaid: false },
-      { id: 'haiku', displayName: 'Claude Haiku', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
+      {
+        id: 'opus',
+        displayName: 'Claude Opus',
+        modelFeatures: new Set([ChatFeature.ExtendedThinking]),
+        requiresPaid: true,
+      },
+      {
+        id: 'sonnet',
+        displayName: 'Claude Sonnet',
+        modelFeatures: new Set([ChatFeature.ExtendedThinking]),
+        requiresPaid: false,
+      },
+      {
+        id: 'haiku',
+        displayName: 'Claude Haiku',
+        modelFeatures: new Set<ChatFeature>(),
+        requiresPaid: false,
+      },
     ];
   }
 
   // === Selectors ===
-  inputSelector() { return claudeSelectors.input; }
-  submitSelector() { return claudeSelectors.submit; }
-  stopSelector() { return claudeSelectors.stop; }
-  responseContainerSelector() { return claudeSelectors.responseContainer; }
+  inputSelector() {
+    return claudeSelectors.input;
+  }
+  submitSelector() {
+    return claudeSelectors.submit;
+  }
+  stopSelector() {
+    return claudeSelectors.stop;
+  }
+  responseContainerSelector() {
+    return claudeSelectors.responseContainer;
+  }
   messageSelector(role: MessageRole) {
     switch (role) {
-      case MessageRole.User: return claudeSelectors.userMessage;
-      case MessageRole.Assistant: return claudeSelectors.assistantMessage;
-      case MessageRole.System: return claudeSelectors.systemMessage;
+      case MessageRole.User:
+        return claudeSelectors.userMessage;
+      case MessageRole.Assistant:
+        return claudeSelectors.assistantMessage;
+      case MessageRole.System:
+        return claudeSelectors.systemMessage;
     }
   }
-  streamingIndicatorSelector() { return claudeSelectors.streamingIndicator; }
-  sidebarSelector() { return claudeHistorySelectors.sidebar; }
-  chatItemSelector() { return claudeHistorySelectors.chatItem; }
-  newChatSelector() { return claudeHistorySelectors.newChat; }
+  streamingIndicatorSelector() {
+    return claudeSelectors.streamingIndicator;
+  }
+  sidebarSelector() {
+    return claudeHistorySelectors.sidebar;
+  }
+  chatItemSelector() {
+    return claudeHistorySelectors.chatItem;
+  }
+  newChatSelector() {
+    return claudeHistorySelectors.newChat;
+  }
 
   // === Implementation - see milestones below ===
 }
@@ -858,7 +912,9 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
     for (const container of containers) {
       const id = await container.getAttribute('data-artifact-id');
       const typeAttr = await container.getAttribute('data-artifact-type');
-      const title = await container.$eval('[data-testid="artifact-title"]', el => el.textContent).catch(() => undefined);
+      const title = await container
+        .$eval('[data-testid="artifact-title"]', el => el.textContent)
+        .catch(() => undefined);
 
       if (id && typeAttr) {
         artifacts.push({
@@ -901,14 +957,22 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
 
 function parseArtifactType(typeAttr: string): ArtifactType {
   switch (typeAttr) {
-    case 'code': return { type: 'code', language: 'unknown' };
-    case 'document': return { type: 'document' };
-    case 'html': return { type: 'html' };
-    case 'svg': return { type: 'svg' };
-    case 'mermaid': return { type: 'mermaid' };
-    case 'react': return { type: 'react' };
-    case 'markdown': return { type: 'markdown' };
-    default: return { type: 'other', name: typeAttr };
+    case 'code':
+      return { type: 'code', language: 'unknown' };
+    case 'document':
+      return { type: 'document' };
+    case 'html':
+      return { type: 'html' };
+    case 'svg':
+      return { type: 'svg' };
+    case 'mermaid':
+      return { type: 'mermaid' };
+    case 'react':
+      return { type: 'react' };
+    case 'markdown':
+      return { type: 'markdown' };
+    default:
+      return { type: 'other', name: typeAttr };
   }
 }
 ```

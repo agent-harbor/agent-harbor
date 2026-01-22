@@ -156,8 +156,19 @@ export const chatGptFeatureSelectors = {
 ```typescript
 import { Frame } from 'playwright';
 import { ChatServiceAdapter, LoginStatus, ChatFeature, ChatSession } from '../base-adapter';
-import { ChatStreamEvent, SubmitOptions, ChatResponse, ListChatsOptions, ChatSummary } from '../types';
-import { chatGptSelectors, chatGptAuthSelectors, chatGptHistorySelectors, chatGptFeatureSelectors } from './selectors';
+import {
+  ChatStreamEvent,
+  SubmitOptions,
+  ChatResponse,
+  ListChatsOptions,
+  ChatSummary,
+} from '../types';
+import {
+  chatGptSelectors,
+  chatGptAuthSelectors,
+  chatGptHistorySelectors,
+  chatGptFeatureSelectors,
+} from './selectors';
 import { ChatError } from '../errors';
 
 export class ChatGptAdapter extends ChatServiceAdapter {
@@ -192,29 +203,68 @@ export class ChatGptAdapter extends ChatServiceAdapter {
 
   availableModels() {
     return [
-      { id: 'gpt-4o', displayName: 'GPT-4o', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
-      { id: 'gpt-4o-mini', displayName: 'GPT-4o mini', modelFeatures: new Set<ChatFeature>(), requiresPaid: false },
-      { id: 'o1', displayName: 'o1', modelFeatures: new Set([ChatFeature.ExtendedThinking]), requiresPaid: true },
-      { id: 'o3', displayName: 'o3', modelFeatures: new Set([ChatFeature.ExtendedThinking]), requiresPaid: true },
+      {
+        id: 'gpt-4o',
+        displayName: 'GPT-4o',
+        modelFeatures: new Set<ChatFeature>(),
+        requiresPaid: false,
+      },
+      {
+        id: 'gpt-4o-mini',
+        displayName: 'GPT-4o mini',
+        modelFeatures: new Set<ChatFeature>(),
+        requiresPaid: false,
+      },
+      {
+        id: 'o1',
+        displayName: 'o1',
+        modelFeatures: new Set([ChatFeature.ExtendedThinking]),
+        requiresPaid: true,
+      },
+      {
+        id: 'o3',
+        displayName: 'o3',
+        modelFeatures: new Set([ChatFeature.ExtendedThinking]),
+        requiresPaid: true,
+      },
     ];
   }
 
   // === Selectors ===
-  inputSelector() { return chatGptSelectors.input; }
-  submitSelector() { return chatGptSelectors.submit; }
-  stopSelector() { return chatGptSelectors.stop; }
-  responseContainerSelector() { return chatGptSelectors.responseContainer; }
+  inputSelector() {
+    return chatGptSelectors.input;
+  }
+  submitSelector() {
+    return chatGptSelectors.submit;
+  }
+  stopSelector() {
+    return chatGptSelectors.stop;
+  }
+  responseContainerSelector() {
+    return chatGptSelectors.responseContainer;
+  }
   messageSelector(role: MessageRole) {
     switch (role) {
-      case MessageRole.User: return chatGptSelectors.userMessage;
-      case MessageRole.Assistant: return chatGptSelectors.assistantMessage;
-      case MessageRole.System: return chatGptSelectors.systemMessage;
+      case MessageRole.User:
+        return chatGptSelectors.userMessage;
+      case MessageRole.Assistant:
+        return chatGptSelectors.assistantMessage;
+      case MessageRole.System:
+        return chatGptSelectors.systemMessage;
     }
   }
-  streamingIndicatorSelector() { return chatGptSelectors.streamingIndicator; }
-  sidebarSelector() { return chatGptHistorySelectors.sidebar; }
-  chatItemSelector() { return chatGptHistorySelectors.chatItem; }
-  newChatSelector() { return chatGptHistorySelectors.newChat; }
+  streamingIndicatorSelector() {
+    return chatGptSelectors.streamingIndicator;
+  }
+  sidebarSelector() {
+    return chatGptHistorySelectors.sidebar;
+  }
+  chatItemSelector() {
+    return chatGptHistorySelectors.chatItem;
+  }
+  newChatSelector() {
+    return chatGptHistorySelectors.newChat;
+  }
 
   // === Implementation - see milestones below ===
 }
