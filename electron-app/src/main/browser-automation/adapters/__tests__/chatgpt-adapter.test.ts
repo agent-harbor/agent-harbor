@@ -10,7 +10,7 @@ import { test, expect } from '@playwright/test';
 import type { Frame, ElementHandle, Page, Browser, BrowserContext } from 'playwright';
 import { chromium } from 'playwright';
 import { ChatGptAdapter } from '../chatgpt/index.js';
-import { ChatFeature } from '../types.js';
+import { ChatFeature, MessageRole } from '../types.js';
 import { ChatError } from '../errors.js';
 import type { PlaywrightManager } from '../../playwright-manager.js';
 import * as http from 'http';
@@ -36,6 +36,16 @@ interface ChatGptConfig {
 }
 
 /**
+ * Configuration for ChatGPT chat page with messages.
+ */
+interface ChatGptChatPageConfig {
+  chatId: string;
+  messages: number;
+  loggedIn: boolean;
+  username: string;
+}
+
+/**
  * Parse ChatGPT config from URL query params.
  */
 function parseChatGptConfig(urlString: string): ChatGptConfig {
@@ -45,6 +55,23 @@ function parseChatGptConfig(urlString: string): ChatGptConfig {
     loggedIn: params.get('logged_in') !== 'false',
     username: params.get('username') ?? 'TestUser',
     chats: parseInt(params.get('chats') ?? '2', 10),
+  };
+}
+
+/**
+ * Parse ChatGPT chat page config from URL path and query params.
+ */
+function parseChatGptChatPageConfig(urlString: string): ChatGptChatPageConfig {
+  const url = new URL(urlString, 'http://localhost');
+  const params = url.searchParams;
+  // Extract chat ID from URL path: /c/{chatId}
+  const pathMatch = url.pathname.match(/\/c\/([^/?#]+)/);
+  const chatId = pathMatch ? pathMatch[1] : 'unknown';
+  return {
+    chatId,
+    messages: parseInt(params.get('messages') ?? '2', 10),
+    loggedIn: params.get('logged_in') !== 'false',
+    username: params.get('username') ?? 'TestUser',
   };
 }
 
@@ -64,6 +91,29 @@ function generateChatItems(count: number): string {
     items.push(`<a href="/c/${uuid}" data-testid="conversation-item">${title}</a>`);
   }
   return items.join('\n');
+}
+
+/**
+ * Generate mock chat messages for the chat page.
+ * Creates message pairs (user + assistant) with proper selectors.
+ */
+function generateChatMessages(count: number): string {
+  if (count <= 0) {
+    return '';
+  }
+
+  const messages: string[] = [];
+  for (let i = 1; i <= count; i++) {
+    // User message
+    messages.push(
+      `<div class="message" data-message-author-role="user" data-message-id="user-msg-${i}">User message ${i}: This is a test question.</div>`,
+    );
+    // Assistant message
+    messages.push(
+      `<div class="message" data-message-author-role="assistant" data-message-id="assistant-msg-${i}">Assistant response ${i}: This is a test answer.</div>`,
+    );
+  }
+  return messages.join('\n');
 }
 
 /**
@@ -107,11 +157,62 @@ function chatGptPageHtml(config: ChatGptConfig): string {
 }
 
 /**
+ * Generate ChatGPT chat page HTML with messages.
+ */
+function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
+  const authSection = config.loggedIn
+    ? `<button data-testid="profile-button" aria-label="Open profile menu">
+        <img alt="User avatar" src="" />
+        <span>${config.username}</span>
+      </button>`
+    : `<button data-testid="login-button">Log in</button>
+       <button>Sign up</button>`;
+
+  const chatTitle = `Chat ${config.chatId}`;
+  const messagesHtml = generateChatMessages(config.messages);
+
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>${chatTitle} | ChatGPT</title></head>
+<body>
+  <header>
+    <div class="logo">ChatGPT</div>
+    <div class="auth-buttons">${authSection}</div>
+  </header>
+  ${
+    config.loggedIn
+      ? `
+  <nav aria-label="Chat history" data-testid="chat-history">
+    <button data-testid="new-chat-button">+ New chat</button>
+  </nav>`
+      : ''
+  }
+  <main>
+    <h1>${chatTitle}</h1>
+    <div id="messages" data-testid="response-container">
+      ${messagesHtml}
+    </div>
+    <textarea id="prompt-textarea" data-testid="prompt-textarea" placeholder="Message ChatGPT..."></textarea>
+    <button id="send-button" data-testid="send-button" aria-label="Send">Send</button>
+    <button id="stop-button" data-testid="stop-button" aria-label="Stop" style="display:none">Stop</button>
+  </main>
+</body>
+</html>`;
+}
+
+/**
  * Start a minimal mock server for ChatGPT testing.
  */
 function startMockServer(port = 0): Promise<MockServer> {
   const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = req.url || '/';
+    // Chat page with messages: /c/{chatId} - must be checked before /chatgpt
+    if (url.match(/^\/c\/[^/?#]+/)) {
+      const config = parseChatGptChatPageConfig(url);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(chatGptChatPageHtml(config));
+      return;
+    }
     if (url.startsWith('/chatgpt')) {
       const config = parseChatGptConfig(url);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -392,20 +493,6 @@ test.describe('ChatGptAdapter - Not Implemented Methods', () => {
     const mockFrame = createMockFrame(new Map());
 
     await expect(adapter.stopGeneration(mockFrame)).rejects.toThrow();
-  });
-
-  test('enumerateMessages throws NotImplemented', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
-    const mockFrame = createMockFrame(new Map());
-
-    await expect(adapter.enumerateMessages(mockFrame)).rejects.toThrow();
-  });
-
-  test('loadChat throws NotImplemented', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
-    const mockFrame = createMockFrame(new Map());
-
-    await expect(adapter.loadChat(mockFrame, 'test-id')).rejects.toThrow();
   });
 
   test('newChat throws NotImplemented', async () => {
@@ -696,5 +783,221 @@ test.describe('ChatGptAdapter - listChats', () => {
 
     // Should return only the 2 available chats
     expect(chats).toHaveLength(2);
+  });
+});
+
+test.describe('ChatGptAdapter - enumerateMessages', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    browser = await chromium.launch({ headless: true });
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext();
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('extracts all messages from chat page', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=3`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const messages = await adapter.enumerateMessages(page.mainFrame());
+
+    // 3 message pairs = 6 messages total (3 user + 3 assistant)
+    expect(messages).toHaveLength(6);
+  });
+
+  test('messages have correct roles', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=2`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const messages = await adapter.enumerateMessages(page.mainFrame());
+
+    // Check message roles alternate between User and Assistant
+    expect(messages[0].role).toBe(MessageRole.User);
+    expect(messages[1].role).toBe(MessageRole.Assistant);
+    expect(messages[2].role).toBe(MessageRole.User);
+    expect(messages[3].role).toBe(MessageRole.Assistant);
+  });
+
+  test('messages have non-empty content', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=2`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const messages = await adapter.enumerateMessages(page.mainFrame());
+
+    for (const msg of messages) {
+      expect(msg.content).toBeTruthy();
+      expect(msg.content.length).toBeGreaterThan(0);
+    }
+  });
+
+  test('messages have correct content', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=1`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const messages = await adapter.enumerateMessages(page.mainFrame());
+
+    // Verify specific content from our mock
+    expect(messages[0].content).toContain('User message 1');
+    expect(messages[1].content).toContain('Assistant response 1');
+  });
+
+  test('extracts message IDs when available', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=1`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const messages = await adapter.enumerateMessages(page.mainFrame());
+
+    // Our mock generates data-message-id attributes
+    expect(messages[0].id).toBe('user-msg-1');
+    expect(messages[1].id).toBe('assistant-msg-1');
+  });
+
+  test('returns empty array when no messages present', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/c/empty-chat?messages=0`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const messages = await adapter.enumerateMessages(page.mainFrame());
+
+    expect(messages).toHaveLength(0);
+  });
+
+  test('handles many messages correctly', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/c/long-chat?messages=10`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const messages = await adapter.enumerateMessages(page.mainFrame());
+
+    // 10 message pairs = 20 messages total
+    expect(messages).toHaveLength(20);
+
+    // Verify first and last messages
+    expect(messages[0].role).toBe(MessageRole.User);
+    expect(messages[19].role).toBe(MessageRole.Assistant);
+  });
+});
+
+test.describe('ChatGptAdapter - loadChat', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+  let baseUrl: string;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    browser = await chromium.launch({ headless: true });
+    baseUrl = `http://localhost:${mockServer.port}`;
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext({ baseURL: baseUrl });
+    page = await context.newPage();
+    // Navigate to the base chatgpt page first so relative URLs work
+    await page.goto(`${baseUrl}/chatgpt`);
+    await page.waitForLoadState('domcontentloaded');
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('navigates to correct chat URL', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    await adapter.loadChat(page.mainFrame(), 'my-test-chat');
+
+    // Verify we navigated to the chat URL
+    expect(page.url()).toContain('/c/my-test-chat');
+  });
+
+  test('returns ChatSession with correct chat ID', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const session = await adapter.loadChat(page.mainFrame(), 'test-chat-123');
+
+    expect(session.id).toBe('test-chat-123');
+    expect(session.serviceId).toBe('chatgpt');
+  });
+
+  test('returns ChatSession with messages loaded', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    // The chat page at /c/{id} will have messages based on query param (default 2 pairs)
+    const session = await adapter.loadChat(page.mainFrame(), 'chat-with-messages');
+
+    const messages = session.messages();
+    // Default is 2 message pairs = 4 messages
+    expect(messages.length).toBeGreaterThanOrEqual(4);
+  });
+
+  test('messages in session have correct roles', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const session = await adapter.loadChat(page.mainFrame(), 'chat-roles-test');
+
+    const messages = session.messages();
+    const roles = messages.map(m => m.role);
+
+    expect(roles).toContain(MessageRole.User);
+    expect(roles).toContain(MessageRole.Assistant);
+  });
+
+  test('session URL reflects loaded chat', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const session = await adapter.loadChat(page.mainFrame(), 'url-test-chat');
+
+    expect(session.url).toContain('/c/url-test-chat');
+  });
+
+  test('handles chat with no messages', async () => {
+    // Navigate to a chat URL with messages=0 first
+    await page.goto(`${baseUrl}/c/empty?messages=0`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    // Navigate to a new empty chat
+    const session = await adapter.loadChat(page.mainFrame(), 'new-empty-chat');
+
+    // The loadChat will navigate to /c/new-empty-chat which defaults to 2 message pairs
+    // This tests that the session is created even with the default messages
+    expect(session.id).toBe('new-empty-chat');
+    expect(session.serviceId).toBe('chatgpt');
+  });
+
+  test('session messages method returns copy of messages', async () => {
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const session = await adapter.loadChat(page.mainFrame(), 'copy-test');
+
+    const messages1 = session.messages();
+    const messages2 = session.messages();
+
+    // Should return separate arrays (copies)
+    expect(messages1).not.toBe(messages2);
+    // But with same content
+    expect(messages1).toEqual(messages2);
   });
 });

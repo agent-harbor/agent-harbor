@@ -283,10 +283,63 @@ export class ChatGptAdapter extends ChatServiceAdapter {
 
   /**
    * Get all messages visible in the current chat.
-   * Not implemented in M-ChatGPT-0.
+   *
+   * Extracts messages from the page by:
+   * 1. Finding all elements with data-message-author-role attribute
+   * 2. Extracting the role (user, assistant, system) from the attribute
+   * 3. Extracting the text content as the message body
+   * 4. Optionally extracting message ID from data-message-id attribute
+   *
+   * Messages are returned in document order (top to bottom).
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @returns Array of ChatMessage objects in conversation order
    */
-  async enumerateMessages(_frame: Frame): Promise<ChatMessage[]> {
-    throw ChatError.notImplemented('enumerateMessages');
+  async enumerateMessages(frame: Frame): Promise<ChatMessage[]> {
+    // Find all message elements with the data-message-author-role attribute
+    // This selector matches user, assistant, and system messages
+    const messageElements = await frame.$$('[data-message-author-role]');
+
+    const messages: ChatMessage[] = [];
+
+    for (const element of messageElements) {
+      // Extract the role from the data-message-author-role attribute
+      const roleAttr = await element.getAttribute('data-message-author-role');
+      if (!roleAttr) {
+        continue;
+      }
+
+      // Map the role string to MessageRole enum
+      let role: MessageRole;
+      switch (roleAttr) {
+        case 'user':
+          role = MessageRole.User;
+          break;
+        case 'assistant':
+          role = MessageRole.Assistant;
+          break;
+        case 'system':
+          role = MessageRole.System;
+          break;
+        default:
+          // Skip unknown roles
+          continue;
+      }
+
+      // Extract the message content from the element's text content
+      const content = (await element.textContent())?.trim() ?? '';
+
+      // Extract the message ID if available (from data-message-id attribute)
+      const id = (await element.getAttribute('data-message-id')) ?? undefined;
+
+      messages.push({
+        role,
+        content,
+        id,
+      });
+    }
+
+    return messages;
   }
 
   // ============================================================================
@@ -363,10 +416,66 @@ export class ChatGptAdapter extends ChatServiceAdapter {
 
   /**
    * Load a specific chat by ID.
-   * Not implemented in M-ChatGPT-0.
+   *
+   * Loads a chat conversation by:
+   * 1. Navigating to the chat URL at /c/{chatId}
+   * 2. Waiting for the page to load
+   * 3. Waiting for messages to be visible in the DOM
+   * 4. Enumerating all messages in the chat
+   * 5. Creating and returning a ChatSession with the loaded messages
+   *
+   * @param frame - The Playwright Frame to navigate
+   * @param chatId - The unique identifier for the chat to load
+   * @returns A ChatSession containing the loaded messages
    */
-  async loadChat(_frame: Frame, _chatId: string): Promise<ChatSession> {
-    throw ChatError.notImplemented('loadChat');
+  async loadChat(frame: Frame, chatId: string): Promise<ChatSession> {
+    // Construct the chat URL using the base URL pattern
+    // ChatGPT uses the format: https://chatgpt.com/c/{chatId}
+    // For testing with mock server, we use relative URL which gets resolved
+    // relative to the current page's base URL
+    const chatUrl = `/c/${chatId}`;
+
+    // Navigate to the chat URL
+    await frame.goto(chatUrl, { waitUntil: 'domcontentloaded' });
+
+    // Wait for messages to load in the DOM
+    // Try to wait for at least one message element to appear
+    // This ensures the chat content has been rendered
+    try {
+      await frame.waitForSelector('[data-message-author-role]', {
+        state: 'attached',
+        timeout: 10000,
+      });
+    } catch {
+      // If no messages found within timeout, the chat might be empty
+      // This is valid - new chats have no messages
+    }
+
+    // Enumerate all messages in the chat
+    const messages = await this.enumerateMessages(frame);
+
+    // Extract the chat title from the page if available
+    // Try to find the title from the document title or a heading element
+    let title: string | null = null;
+    try {
+      // Try to get the document title (usually "Chat Title | ChatGPT")
+      const pageTitle = await frame.title();
+      if (pageTitle && !pageTitle.includes('ChatGPT')) {
+        // If the page title doesn't just say "ChatGPT", use it
+        title = pageTitle.replace(' | ChatGPT', '').trim();
+      } else if (pageTitle && pageTitle.includes(' - ')) {
+        // Some formats use "Chat Title - ChatGPT"
+        title = pageTitle.split(' - ')[0].trim();
+      }
+    } catch {
+      // Title extraction failed, leave as null
+    }
+
+    // Get the current URL to store in the session
+    const currentUrl = frame.url();
+
+    // Create and return a ChatSession with the loaded data
+    return new ChatSession(chatId, title, this.serviceId, currentUrl, messages, this, frame);
   }
 
   /**
