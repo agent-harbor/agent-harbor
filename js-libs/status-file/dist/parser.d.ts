@@ -7,7 +7,11 @@
  * Parses .status.org files into structured data following the specification
  * in specs/Public/Status-Files.md.
  *
+ * This parser uses the `orga` package to parse org-mode content into an AST,
+ * then walks the AST to extract our status file structure.
+ *
  * @see specs/Public/Status-Files.md
+ * @see https://github.com/orgapp/orgajs - orga parser documentation
  */
 import type { Milestone, StatusFile } from './types.js';
 /**

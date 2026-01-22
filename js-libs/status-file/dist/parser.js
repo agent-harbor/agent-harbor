@@ -7,10 +7,184 @@
  * Parses .status.org files into structured data following the specification
  * in specs/Public/Status-Files.md.
  *
+ * This parser uses the `orga` package to parse org-mode content into an AST,
+ * then walks the AST to extract our status file structure.
+ *
  * @see specs/Public/Status-Files.md
+ * @see https://github.com/orgapp/orgajs - orga parser documentation
  */
 import * as fs from 'node:fs/promises';
+import { parse } from 'orga';
 import { StatusFileParseError } from './types.js';
+// =============================================================================
+// Type Guards
+// =============================================================================
+function isSection(node) {
+    return node.type === 'section';
+}
+function isHeadline(node) {
+    return node.type === 'headline';
+}
+function isText(node) {
+    return node.type === 'text';
+}
+function isList(node) {
+    return node.type === 'list';
+}
+function isListItem(node) {
+    return node.type === 'list.item';
+}
+function isCheckbox(node) {
+    return node.type === 'list.item.checkbox';
+}
+function isLinkPath(node) {
+    return node.type === 'link.path';
+}
+function isLink(node) {
+    return node.type === 'link';
+}
+function isParagraph(node) {
+    return node.type === 'paragraph';
+}
+// =============================================================================
+// AST Helper Functions
+// =============================================================================
+/**
+ * Gets the text content of a headline node.
+ */
+function getHeadlineText(headline) {
+    const textParts = [];
+    for (const child of headline.children ?? []) {
+        if (isText(child)) {
+            textParts.push(child.value);
+        }
+    }
+    return textParts.join('').trim();
+}
+/**
+ * Finds a child section with a specific headline text.
+ */
+function findSectionByHeadline(sections, headlineText, caseSensitive = false) {
+    for (const node of sections) {
+        if (isSection(node)) {
+            const headline = node.children?.find(isHeadline);
+            if (headline) {
+                const text = getHeadlineText(headline);
+                const matches = caseSensitive
+                    ? text === headlineText
+                    : text.toLowerCase() === headlineText.toLowerCase();
+                if (matches) {
+                    return node;
+                }
+            }
+        }
+    }
+    return undefined;
+}
+/**
+ * Gets all section children of a node.
+ */
+function getSectionChildren(node) {
+    return (node.children ?? []).filter(isSection);
+}
+/**
+ * Finds all lists in a node's children (non-recursive, just immediate content).
+ */
+function findLists(node) {
+    const lists = [];
+    for (const child of node.children ?? []) {
+        if (isList(child)) {
+            lists.push(child);
+        }
+    }
+    return lists;
+}
+/**
+ * Extracts all text content from a node recursively.
+ */
+function extractTextContent(node) {
+    if (isText(node)) {
+        return node.value;
+    }
+    if (!node.children) {
+        return '';
+    }
+    return node.children
+        .map(child => extractTextContent(child))
+        .join('')
+        .trim();
+}
+/**
+ * Extracts text content from list item (excluding checkbox marker).
+ */
+function getListItemText(item) {
+    const textParts = [];
+    for (const child of item.children ?? []) {
+        if (isText(child)) {
+            textParts.push(child.value);
+        }
+        else if (child.type === 'newline') {
+            // Include newlines for multi-line content
+            textParts.push('\n');
+        }
+    }
+    return textParts.join('').trim();
+}
+/**
+ * Checks if a list item has a checkbox and returns its state.
+ * Returns undefined if no checkbox is present.
+ */
+function getCheckboxState(item) {
+    for (const child of item.children ?? []) {
+        if (isCheckbox(child)) {
+            return child.checked;
+        }
+    }
+    return undefined;
+}
+/**
+ * Extracts all paragraph content from a section (for implementation details, etc.).
+ */
+function extractParagraphContent(section) {
+    const paragraphTexts = [];
+    for (const child of section.children ?? []) {
+        if (isParagraph(child)) {
+            paragraphTexts.push(extractTextContent(child));
+        }
+    }
+    return paragraphTexts.join('\n').trim();
+}
+/**
+ * Extracts org-mode links from a text value.
+ * Handles links like [[file:path][name]] or [[path]].
+ */
+function parseOrgLinks(text) {
+    const links = [];
+    const regex = /\[\[([^\]]+)\](?:\[([^\]]+)\])?\]/g;
+    let match;
+    while ((match = regex.exec(text)) !== null) {
+        const target = match[1] ?? '';
+        // Remove file: prefix if present
+        const cleanTarget = target.replace(/^file:/, '');
+        links.push(cleanTarget);
+    }
+    return links;
+}
+/**
+ * Extracts link paths from a node and its children recursively.
+ */
+function extractLinkPaths(node) {
+    const paths = [];
+    if (isLinkPath(node)) {
+        paths.push(node.value);
+    }
+    if (node.children) {
+        for (const child of node.children) {
+            paths.push(...extractLinkPaths(child));
+        }
+    }
+    return paths;
+}
 // =============================================================================
 // Parser Implementation
 // =============================================================================
@@ -29,145 +203,38 @@ import { StatusFileParseError } from './types.js';
  * ```
  */
 export function parseStatusFile(content) {
-    const lines = content.split('\n');
-    let currentLine = 0;
-    // Helper to get current line
-    const getCurrentLine = () => lines[currentLine] ?? '';
-    const hasMoreLines = () => currentLine < lines.length;
-    const advanceLine = () => {
-        currentLine++;
-    };
-    // Parse title
-    const titleMatch = getCurrentLine().match(/^#\+TITLE:\s*(.+)$/i);
-    if (!titleMatch) {
+    // Parse org-mode content into AST using orga
+    const ast = parse(content);
+    // Extract title from document properties (orga extracts #+TITLE automatically)
+    const title = ast.properties?.['title'] ?? '';
+    if (!title) {
         throw new StatusFileParseError('Missing #+TITLE header', 1);
     }
-    const title = titleMatch[1]?.trim() ?? '';
-    advanceLine();
-    // Skip empty lines
-    while (hasMoreLines() && getCurrentLine().trim() === '') {
-        advanceLine();
+    // Get all top-level sections
+    const topLevelSections = getSectionChildren(ast);
+    // Find and parse Document section
+    const documentSection = findSectionByHeadline(topLevelSections, 'Document');
+    if (!documentSection) {
+        throw new StatusFileParseError('Missing * Document section');
     }
-    // Parse Document section
-    if (!getCurrentLine().match(/^\*\s+Document\s*$/i)) {
-        throw new StatusFileParseError('Missing * Document section', currentLine + 1);
-    }
-    advanceLine();
-    const documentProps = parsePropertyDrawer(lines, currentLine);
-    currentLine = documentProps.endLine;
-    const document = {
-        nextSteps: documentProps.props['next_steps'] ?? '',
-        lastUpdated: documentProps.props['last_updated'] ?? '',
-        currentMilestone: documentProps.props['current_milestone'] ?? '',
-    };
-    // Skip to Introduction section
-    while (hasMoreLines() && !getCurrentLine().match(/^\*\s+Introduction\s*$/i)) {
-        advanceLine();
-    }
-    if (!hasMoreLines()) {
+    const document = parseDocumentSection(documentSection);
+    // Find and parse Introduction section
+    const introductionSection = findSectionByHeadline(topLevelSections, 'Introduction');
+    if (!introductionSection) {
         throw new StatusFileParseError('Missing * Introduction section');
     }
-    advanceLine();
-    const introProps = parsePropertyDrawer(lines, currentLine);
-    currentLine = introProps.endLine;
-    // Parse introduction content until next section
-    const introContent = [];
-    while (hasMoreLines() && !getCurrentLine().match(/^\*\s+/)) {
-        introContent.push(getCurrentLine());
-        advanceLine();
-    }
-    const introduction = {
-        initiativeGoals: introProps.props['initiative_goals'] ?? '',
-        relatedSpecs: parseOrgLinks(introProps.props['related_specs'] ?? ''),
-        content: introContent.join('\n').trim(),
-    };
-    // Skip to Milestones section
-    while (hasMoreLines() && !getCurrentLine().match(/^\*\s+Milestones\s*$/i)) {
-        advanceLine();
-    }
-    if (!hasMoreLines()) {
+    const introduction = parseIntroductionSection(introductionSection);
+    // Find and parse Milestones section
+    const milestonesSection = findSectionByHeadline(topLevelSections, 'Milestones');
+    if (!milestonesSection) {
         throw new StatusFileParseError('Missing * Milestones section');
     }
-    advanceLine();
-    // Parse milestones
-    const milestones = [];
-    while (hasMoreLines()) {
-        // Check for milestone header (** M0: Name, ** M1: Name, etc.)
-        const milestoneMatch = getCurrentLine().match(/^\*\*\s+(M\d+):\s*(.+)$/);
-        if (milestoneMatch) {
-            const [, id, name] = milestoneMatch;
-            advanceLine();
-            // Parse milestone properties
-            const milestoneProps = parsePropertyDrawer(lines, currentLine);
-            currentLine = milestoneProps.endLine;
-            const status = milestoneProps.props['status'] ?? 'planned';
-            // Parse milestone subsections
-            let deliverables = [];
-            let verification = [];
-            let implementationDetails = '';
-            let keySourceFiles = [];
-            let outstandingTasks = [];
-            while (hasMoreLines() &&
-                !getCurrentLine().match(/^\*\*\s+M\d+:/) &&
-                !getCurrentLine().match(/^\*\s+References/)) {
-                const subsectionMatch = getCurrentLine().match(/^\*\*\*\s+(.+)$/);
-                if (subsectionMatch) {
-                    const subsectionName = subsectionMatch[1]?.trim() ?? '';
-                    advanceLine();
-                    if (subsectionName.toLowerCase() === 'deliverables') {
-                        deliverables = parseDeliverables(lines, currentLine);
-                        currentLine = skipUntilNextSection(lines, currentLine);
-                    }
-                    else if (subsectionName.toLowerCase() === 'verification') {
-                        verification = parseVerification(lines, currentLine);
-                        currentLine = skipUntilNextSection(lines, currentLine);
-                    }
-                    else if (subsectionName.toLowerCase() === 'implementation details') {
-                        const { content: detailContent, endLine } = parseMultilineContent(lines, currentLine);
-                        implementationDetails = detailContent;
-                        currentLine = endLine;
-                    }
-                    else if (subsectionName.toLowerCase() === 'key source files') {
-                        keySourceFiles = parseSourceFiles(lines, currentLine);
-                        currentLine = skipUntilNextSection(lines, currentLine);
-                    }
-                    else if (subsectionName.toLowerCase() === 'outstanding tasks') {
-                        outstandingTasks = parseCheckboxList(lines, currentLine);
-                        currentLine = skipUntilNextSection(lines, currentLine);
-                    }
-                    else {
-                        // Skip unknown subsections
-                        currentLine = skipUntilNextSection(lines, currentLine);
-                    }
-                }
-                else {
-                    advanceLine();
-                }
-            }
-            milestones.push({
-                id: id ?? '',
-                name: name?.trim() ?? '',
-                status: status,
-                deliverables,
-                verification,
-                implementationDetails,
-                keySourceFiles,
-                outstandingTasks,
-            });
-        }
-        else if (getCurrentLine().match(/^\*\s+References/)) {
-            // Stop at References section
-            break;
-        }
-        else {
-            advanceLine();
-        }
-    }
-    // Parse optional References section
+    const milestones = parseMilestonesSection(milestonesSection);
+    // Find and parse optional References section
+    const referencesSection = findSectionByHeadline(topLevelSections, 'References');
     let references;
-    if (hasMoreLines() && getCurrentLine().match(/^\*\s+References/i)) {
-        advanceLine();
-        references = parseReferences(lines, currentLine);
+    if (referencesSection) {
+        references = parseReferencesSection(referencesSection);
     }
     const result = {
         title,
@@ -182,94 +249,114 @@ export function parseStatusFile(content) {
     return result;
 }
 /**
- * Parses a status file from a file path.
- *
- * @param filePath - Path to the status.org file
- * @returns Parsed status file structure
- *
- * @example
- * ```typescript
- * const statusFile = await parseStatusFileFromPath('./project.status.org');
- * ```
+ * Parses the Document section.
  */
-export async function parseStatusFileFromPath(filePath) {
-    const content = await fs.readFile(filePath, 'utf-8');
-    return parseStatusFile(content);
+function parseDocumentSection(section) {
+    const props = section.properties ?? {};
+    return {
+        nextSteps: props['next_steps'] ?? '',
+        lastUpdated: props['last_updated'] ?? '',
+        currentMilestone: props['current_milestone'] ?? '',
+    };
 }
-// =============================================================================
-// Helper Functions
-// =============================================================================
 /**
- * Parses a :PROPERTIES: drawer block.
+ * Parses the Introduction section.
  */
-function parsePropertyDrawer(lines, startLine) {
-    let currentLine = startLine;
-    const props = {};
-    // Skip empty lines
-    while (currentLine < lines.length && lines[currentLine]?.trim() === '') {
-        currentLine++;
-    }
-    // Check for :PROPERTIES: start
-    if (!lines[currentLine]?.trim().match(/^:PROPERTIES:\s*$/i)) {
-        return { props, endLine: currentLine };
-    }
-    currentLine++;
-    // Parse properties until :END:
-    while (currentLine < lines.length) {
-        const line = lines[currentLine]?.trim() ?? '';
-        if (line.match(/^:END:\s*$/i)) {
-            currentLine++;
-            break;
-        }
-        // Parse property line :name: value
-        const propMatch = line.match(/^:([^:]+):\s*(.*)$/);
-        if (propMatch) {
-            const [, name, value] = propMatch;
-            if (name) {
-                props[name.toLowerCase()] = value?.trim() ?? '';
+function parseIntroductionSection(section) {
+    const props = section.properties ?? {};
+    // Parse related_specs - it may be stored as raw text with links
+    const relatedSpecsRaw = props['related_specs'] ?? '';
+    const relatedSpecs = parseOrgLinks(relatedSpecsRaw);
+    // Extract paragraph content
+    const content = extractParagraphContent(section);
+    return {
+        initiativeGoals: props['initiative_goals'] ?? '',
+        relatedSpecs,
+        content,
+    };
+}
+/**
+ * Parses the Milestones section.
+ */
+function parseMilestonesSection(section) {
+    const milestones = [];
+    const milestoneSections = getSectionChildren(section);
+    for (const milestoneSection of milestoneSections) {
+        const headline = milestoneSection.children?.find(isHeadline);
+        if (!headline)
+            continue;
+        const headlineText = getHeadlineText(headline);
+        // Parse milestone header (M0: Name, M1: Name, etc.)
+        const milestoneMatch = headlineText.match(/^(M\d+):\s*(.+)$/);
+        if (!milestoneMatch)
+            continue;
+        const [, id, name] = milestoneMatch;
+        const props = milestoneSection.properties ?? {};
+        const status = props['status'] ?? 'planned';
+        // Parse milestone subsections
+        const subsections = getSectionChildren(milestoneSection);
+        let deliverables = [];
+        let verification = [];
+        let implementationDetails = '';
+        let keySourceFiles = [];
+        let outstandingTasks = [];
+        for (const subsection of subsections) {
+            const subHeadline = subsection.children?.find(isHeadline);
+            if (!subHeadline)
+                continue;
+            const subsectionName = getHeadlineText(subHeadline).toLowerCase();
+            switch (subsectionName) {
+                case 'deliverables':
+                    deliverables = parseDeliverables(subsection);
+                    break;
+                case 'verification':
+                    verification = parseVerification(subsection);
+                    break;
+                case 'implementation details':
+                    implementationDetails = extractParagraphContent(subsection);
+                    break;
+                case 'key source files':
+                    keySourceFiles = parseSourceFiles(subsection);
+                    break;
+                case 'outstanding tasks':
+                    outstandingTasks = parseOutstandingTasks(subsection);
+                    break;
+                // Unknown subsections are silently ignored
             }
         }
-        currentLine++;
+        milestones.push({
+            id: id ?? '',
+            name: name?.trim() ?? '',
+            status: status,
+            deliverables,
+            verification,
+            implementationDetails,
+            keySourceFiles,
+            outstandingTasks,
+        });
     }
-    return { props, endLine: currentLine };
+    return milestones;
 }
 /**
- * Parses org-mode links like [[file:path][name]] into an array of paths.
+ * Parses deliverables from a Deliverables subsection.
  */
-function parseOrgLinks(text) {
-    const links = [];
-    const regex = /\[\[([^\]]+)\](?:\[([^\]]+)\])?\]/g;
-    let match;
-    while ((match = regex.exec(text)) !== null) {
-        const target = match[1] ?? '';
-        // Remove file: prefix if present
-        const cleanTarget = target.replace(/^file:/, '');
-        links.push(cleanTarget);
-    }
-    return links;
-}
-/**
- * Parses a deliverables list (checkbox items).
- */
-function parseDeliverables(lines, startLine) {
+function parseDeliverables(section) {
     const deliverables = [];
-    let currentLine = startLine;
-    while (currentLine < lines.length) {
-        const line = lines[currentLine]?.trim() ?? '';
-        // Stop at next section
-        if (line.match(/^\*+\s+/)) {
-            break;
+    const lists = findLists(section);
+    for (const list of lists) {
+        for (const child of list.children ?? []) {
+            if (isListItem(child)) {
+                const checked = getCheckboxState(child);
+                // Only include items that have checkboxes
+                if (checked !== undefined) {
+                    const description = getListItemText(child);
+                    deliverables.push({
+                        description,
+                        completed: checked,
+                    });
+                }
+            }
         }
-        // Parse checkbox item: - [ ] or - [x] or - [X]
-        const checkboxMatch = line.match(/^-\s+\[([ xX])\]\s*(.+)$/);
-        if (checkboxMatch) {
-            const [, checked, description] = checkboxMatch;
-            deliverables.push({
-                description: description?.trim() ?? '',
-                completed: checked?.toLowerCase() === 'x',
-            });
-        }
-        currentLine++;
     }
     return deliverables;
 }
@@ -289,161 +376,141 @@ function createVerificationEntry(testName, description, status, file) {
     return entry;
 }
 /**
- * Parses a verification section with YAML-like entries.
+ * Parses verification entries from a Verification subsection.
+ * The format is YAML-like with key: value pairs in list items.
  */
-function parseVerification(lines, startLine) {
+function parseVerification(section) {
     const entries = [];
-    let currentLine = startLine;
-    // Track current entry being built
+    const lists = findLists(section);
+    for (const list of lists) {
+        for (const child of list.children ?? []) {
+            if (isListItem(child)) {
+                const text = getListItemText(child);
+                const entry = parseVerificationEntry(text);
+                if (entry) {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    return entries;
+}
+/**
+ * Parses a single verification entry from YAML-like text.
+ */
+function parseVerificationEntry(text) {
+    const lines = text.split('\n');
     let testName;
     let description;
     let status;
     let file;
-    const saveEntry = () => {
-        if (testName) {
-            entries.push(createVerificationEntry(testName, description ?? '', status ?? 'pending', file));
-        }
-    };
-    while (currentLine < lines.length) {
-        const line = lines[currentLine]?.trim() ?? '';
-        // Stop at next section
-        if (line.match(/^\*+\s+/)) {
-            break;
-        }
-        // Skip comments (lines starting with ;;)
-        if (line.startsWith(';;')) {
-            currentLine++;
+    for (const line of lines) {
+        const trimmed = line.trim();
+        // Skip comments
+        if (trimmed.startsWith(';;'))
             continue;
-        }
         // Parse YAML-like key: value
-        const kvMatch = line.match(/^-?\s*(\w+):\s*(.*)$/);
+        const kvMatch = trimmed.match(/^-?\s*(\w+):\s*(.*)$/);
         if (kvMatch) {
             const [, key, value] = kvMatch;
             const lowerKey = key?.toLowerCase() ?? '';
-            // Start of new entry
-            if (lowerKey === 'test_name') {
-                // Save previous entry if exists
-                saveEntry();
-                // Reset for new entry
-                testName = value?.trim();
-                description = undefined;
-                status = undefined;
-                file = undefined;
-            }
-            else if (lowerKey === 'description') {
-                description = value?.trim();
-            }
-            else if (lowerKey === 'status') {
-                status = value?.trim();
-            }
-            else if (lowerKey === 'file') {
-                file = value?.trim();
+            switch (lowerKey) {
+                case 'test_name':
+                    testName = value?.trim();
+                    break;
+                case 'description':
+                    description = value?.trim();
+                    break;
+                case 'status':
+                    status = value?.trim();
+                    break;
+                case 'file':
+                    file = value?.trim();
+                    break;
             }
         }
-        currentLine++;
     }
-    // Save last entry
-    saveEntry();
-    return entries;
+    if (!testName)
+        return null;
+    return createVerificationEntry(testName, description ?? '', status ?? 'pending', file);
 }
 /**
- * Parses key source files section.
+ * Parses key source files from a Key Source Files subsection.
+ * Format: - path/to/file - Description
  */
-function parseSourceFiles(lines, startLine) {
+function parseSourceFiles(section) {
     const files = [];
-    let currentLine = startLine;
-    while (currentLine < lines.length) {
-        const line = lines[currentLine]?.trim() ?? '';
-        // Stop at next section
-        if (line.match(/^\*+\s+/)) {
-            break;
+    const lists = findLists(section);
+    for (const list of lists) {
+        for (const child of list.children ?? []) {
+            if (isListItem(child)) {
+                const text = getListItemText(child);
+                // Parse: path/to/file - Description
+                const fileMatch = text.match(/^([^\s-]+)\s+-\s+(.+)$/);
+                if (fileMatch) {
+                    const [, path, description] = fileMatch;
+                    files.push({
+                        path: path?.trim() ?? '',
+                        description: description?.trim() ?? '',
+                    });
+                }
+            }
         }
-        // Parse: - path/to/file - Description
-        const fileMatch = line.match(/^-\s+([^\s-]+)\s+-\s+(.+)$/);
-        if (fileMatch) {
-            const [, path, description] = fileMatch;
-            files.push({
-                path: path?.trim() ?? '',
-                description: description?.trim() ?? '',
-            });
-        }
-        currentLine++;
     }
     return files;
 }
 /**
- * Parses a simple checkbox list for outstanding tasks.
+ * Parses outstanding tasks from an Outstanding Tasks subsection.
+ * Only unchecked checkbox items are included.
  */
-function parseCheckboxList(lines, startLine) {
-    const items = [];
-    let currentLine = startLine;
-    while (currentLine < lines.length) {
-        const line = lines[currentLine]?.trim() ?? '';
-        // Stop at next section
-        if (line.match(/^\*+\s+/)) {
-            break;
+function parseOutstandingTasks(section) {
+    const tasks = [];
+    const lists = findLists(section);
+    for (const list of lists) {
+        for (const child of list.children ?? []) {
+            if (isListItem(child)) {
+                const checked = getCheckboxState(child);
+                // Only include unchecked items
+                if (checked === false) {
+                    const description = getListItemText(child);
+                    tasks.push(description);
+                }
+            }
         }
-        // Parse checkbox item (unchecked only for outstanding)
-        const checkboxMatch = line.match(/^-\s+\[\s*\]\s*(.+)$/);
-        if (checkboxMatch) {
-            items.push(checkboxMatch[1]?.trim() ?? '');
-        }
-        currentLine++;
     }
-    return items;
+    return tasks;
 }
 /**
- * Parses multiline content until next section.
+ * Parses the References section.
  */
-function parseMultilineContent(lines, startLine) {
-    const contentLines = [];
-    let currentLine = startLine;
-    while (currentLine < lines.length) {
-        const line = lines[currentLine] ?? '';
-        // Stop at next section
-        if (line.trim().match(/^\*+\s+/)) {
-            break;
-        }
-        contentLines.push(line);
-        currentLine++;
-    }
-    return {
-        content: contentLines.join('\n').trim(),
-        endLine: currentLine,
-    };
-}
-/**
- * Parses references section (list of links).
- */
-function parseReferences(lines, startLine) {
+function parseReferencesSection(section) {
     const refs = [];
-    let currentLine = startLine;
-    while (currentLine < lines.length) {
-        const line = lines[currentLine]?.trim() ?? '';
-        // Stop at next top-level section
-        if (line.match(/^\*\s+/)) {
-            break;
+    const lists = findLists(section);
+    for (const list of lists) {
+        for (const child of list.children ?? []) {
+            if (isListItem(child)) {
+                // Extract link paths from the list item
+                const paths = extractLinkPaths(child);
+                refs.push(...paths);
+            }
         }
-        // Parse org links
-        const links = parseOrgLinks(line);
-        refs.push(...links);
-        currentLine++;
     }
     return refs;
 }
 /**
- * Skips lines until the next section header.
+ * Parses a status file from a file path.
+ *
+ * @param filePath - Path to the status.org file
+ * @returns Parsed status file structure
+ *
+ * @example
+ * ```typescript
+ * const statusFile = await parseStatusFileFromPath('./project.status.org');
+ * ```
  */
-function skipUntilNextSection(lines, startLine) {
-    let currentLine = startLine;
-    while (currentLine < lines.length) {
-        const line = lines[currentLine]?.trim() ?? '';
-        if (line.match(/^\*+\s+/)) {
-            break;
-        }
-        currentLine++;
-    }
-    return currentLine;
+export async function parseStatusFileFromPath(filePath) {
+    const content = await fs.readFile(filePath, 'utf-8');
+    return parseStatusFile(content);
 }
 // =============================================================================
 // Utility Functions
