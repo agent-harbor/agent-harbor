@@ -32,6 +32,7 @@ interface MockServer {
 interface ChatGptConfig {
   loggedIn: boolean;
   username: string;
+  chats: number;
 }
 
 /**
@@ -43,7 +44,26 @@ function parseChatGptConfig(urlString: string): ChatGptConfig {
   return {
     loggedIn: params.get('logged_in') !== 'false',
     username: params.get('username') ?? 'TestUser',
+    chats: parseInt(params.get('chats') ?? '2', 10),
   };
+}
+
+/**
+ * Generate mock chat items for the sidebar.
+ * Creates chat item links with proper selectors and deterministic UUIDs.
+ */
+function generateChatItems(count: number): string {
+  if (count <= 0) {
+    return '';
+  }
+
+  const items: string[] = [];
+  for (let i = 1; i <= count; i++) {
+    const uuid = `chat-uuid-${i}`;
+    const title = `Chat ${i} Title`;
+    items.push(`<a href="/c/${uuid}" data-testid="conversation-item">${title}</a>`);
+  }
+  return items.join('\n');
 }
 
 /**
@@ -58,6 +78,8 @@ function chatGptPageHtml(config: ChatGptConfig): string {
     : `<button data-testid="login-button">Log in</button>
        <button>Sign up</button>`;
 
+  const chatItemsHtml = config.loggedIn ? generateChatItems(config.chats) : '';
+
   return `<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>ChatGPT</title></head>
@@ -71,7 +93,7 @@ function chatGptPageHtml(config: ChatGptConfig): string {
       ? `
   <nav aria-label="Chat history" data-testid="chat-history">
     <button data-testid="new-chat-button">+ New chat</button>
-    <a href="/c/chat-1" data-testid="conversation-item">Previous chat</a>
+    ${chatItemsHtml}
   </nav>`
       : ''
   }
@@ -379,13 +401,6 @@ test.describe('ChatGptAdapter - Not Implemented Methods', () => {
     await expect(adapter.enumerateMessages(mockFrame)).rejects.toThrow();
   });
 
-  test('listChats throws NotImplemented', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
-    const mockFrame = createMockFrame(new Map());
-
-    await expect(adapter.listChats(mockFrame)).rejects.toThrow();
-  });
-
   test('loadChat throws NotImplemented', async () => {
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
     const mockFrame = createMockFrame(new Map());
@@ -538,5 +553,148 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
     const submitSelector = adapter.submitSelector();
     const submit = await page.$(submitSelector.primary);
     expect(submit).not.toBeNull();
+  });
+});
+
+test.describe('ChatGptAdapter - listChats', () => {
+  let mockServer: MockServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let page: Page;
+
+  test.beforeAll(async () => {
+    mockServer = await startMockServer(0);
+    browser = await chromium.launch({ headless: true });
+  });
+
+  test.afterAll(async () => {
+    await browser?.close();
+    await mockServer?.close();
+  });
+
+  test.beforeEach(async () => {
+    context = await browser.newContext();
+    page = await context.newPage();
+  });
+
+  test.afterEach(async () => {
+    await context?.close();
+  });
+
+  test('returns list of chat summaries', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const chats = await adapter.listChats(page.mainFrame());
+
+    expect(chats).toHaveLength(3);
+    for (const chat of chats) {
+      expect(chat.id).toBeTruthy();
+      expect(chat.url).toMatch(/\/c\//);
+    }
+  });
+
+  test('each chat has valid id extracted from URL', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const chats = await adapter.listChats(page.mainFrame());
+
+    expect(chats).toHaveLength(3);
+
+    // Verify each chat has the expected UUID format from our mock
+    expect(chats[0].id).toBe('chat-uuid-1');
+    expect(chats[1].id).toBe('chat-uuid-2');
+    expect(chats[2].id).toBe('chat-uuid-3');
+  });
+
+  test('each chat has title from text content', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const chats = await adapter.listChats(page.mainFrame());
+
+    expect(chats).toHaveLength(3);
+
+    // Verify each chat has the expected title from our mock
+    expect(chats[0].title).toBe('Chat 1 Title');
+    expect(chats[1].title).toBe('Chat 2 Title');
+    expect(chats[2].title).toBe('Chat 3 Title');
+  });
+
+  test('each chat has url matching pattern /c/{id}', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const chats = await adapter.listChats(page.mainFrame());
+
+    expect(chats).toHaveLength(3);
+
+    // Verify each chat URL matches the expected pattern
+    for (let i = 0; i < chats.length; i++) {
+      expect(chats[i].url).toBe(`/c/chat-uuid-${i + 1}`);
+    }
+  });
+
+  test('limit option works', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=5`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Request only 2 chats with limit
+    const chats = await adapter.listChats(page.mainFrame(), { limit: 2 });
+
+    expect(chats).toHaveLength(2);
+    expect(chats[0].id).toBe('chat-uuid-1');
+    expect(chats[1].id).toBe('chat-uuid-2');
+  });
+
+  test('limit of 0 returns empty array', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const chats = await adapter.listChats(page.mainFrame(), { limit: 0 });
+
+    expect(chats).toHaveLength(0);
+  });
+
+  test('handles empty chat history (no chats) returns empty array', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=0`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const chats = await adapter.listChats(page.mainFrame());
+
+    expect(chats).toHaveLength(0);
+  });
+
+  test('returns empty array when logged out (sidebar hidden)', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=false`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const chats = await adapter.listChats(page.mainFrame());
+
+    // When logged out, the sidebar is not rendered, so no chat items are found
+    expect(chats).toHaveLength(0);
+  });
+
+  test('limit larger than available chats returns all available', async () => {
+    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=2`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+
+    // Request more chats than available
+    const chats = await adapter.listChats(page.mainFrame(), { limit: 10 });
+
+    // Should return only the 2 available chats
+    expect(chats).toHaveLength(2);
   });
 });
