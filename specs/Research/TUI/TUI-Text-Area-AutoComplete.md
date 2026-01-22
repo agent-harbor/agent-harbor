@@ -155,12 +155,11 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 
 #### Availability & activation
 
-- Typing `/` at a **token boundary** (start of input or preceded by whitespace) enters **absolute path completion mode**.
-- The trigger **must not activate mid-token** (e.g., `foo/bar` stays literal text).
-- This provider is available for **plain arguments only** and **does not operate inside quotes**.
-- Modes work throughout the whole line: if the cursor is moved to the middle of the line, the user can open `/` mode as long as the cursor is at a **token boundary** (if the cursor is in the middle of a token, it must not activate).
-- In this mode, completions target **OS absolute paths** on **Unix/macOS** only (e.g., `/usr/lo…`).
-- Candidates are sourced from the **filesystem**, and symlinks are **shown and followed**.
+- Typing `/` or `~` at a **token boundary** (start of input or preceded by whitespace) enters **absolute path completion mode**. `~` cannot trigger this mode when it is mid-token.
+- This provider is available for **plain arguments only** and **does operate inside quotes** too.
+- Modes work throughout the whole line: if the cursor is moved to the middle of the line, the user can open `/` mode as long as the cursor is at a **token boundary** (start of input or preceded by whitespace or at mid-token).
+- In this mode, completions target **OS absolute paths** on **Unix/macOS** only (e.g., `/usr/lo...`).
+- Candidates are sourced from the **filesystem**, and symlinks are **shown and not followed**.
 
 #### Candidate set
 
@@ -184,7 +183,7 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 
 #### Insertion
 
-- Accepting a suggestion preserves the leading `/` and inserts the remaining completion text.
+- Accepting a suggestion preserves the leading `/` and inserts the remaining completion text and refreshes the suggestions list for the current path.
 - If a **directory** is accepted, the CLI appends a trailing `/`. (**Do not** append a single trailing space.)
 - If a **file** is accepted, no trailing `/` is appended. (**Do not** append a single trailing space.)
 
