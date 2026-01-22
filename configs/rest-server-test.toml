@@ -1,0 +1,53 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# REST Server Test Configuration
+#
+# This configuration is designed for integration testing with restricted
+# workspace access. It prevents accidental damage to production filesystems
+# by only allowing task execution in designated test directories.
+#
+# Usage: cargo run -p ah-rest-server -- --config configs/rest-server-test.toml
+#   or:  just start-rest-server-test
+
+[server]
+# Server bind address and port
+port = 8080
+bind_addr = "127.0.0.1:8080"
+
+[execution]
+# Safety: only allow workspaces in test filesystem directories.
+# This is a critical safety measure that prevents agents from accidentally
+# modifying production code or sensitive directories.
+#
+# Paths are canonicalized before checking, so symlinks and `../` cannot
+# be used to bypass these restrictions.
+allowed_workspace_prefixes = ["/AH_test_zfs/", "/tmp/"]
+
+# Default agent configuration for test tasks.
+# These can be overridden in the task creation request.
+default_agent = "opencode"
+default_model = "opencode/grok-code"
+
+# Simplest execution mode: no sandbox, no snapshots.
+# The agent executes directly in the workspace directory.
+# This is suitable for development and testing where isolation is not required.
+default_working_copy_mode = "in_place"
+
+# Disable sandbox execution for simpler testing.
+# In production, this should typically be enabled.
+sandbox_enabled = false
+
+# Disable filesystem snapshot support.
+# In production with ZFS/Btrfs, this should typically be enabled.
+fs_snapshots_enabled = false
+
+[acp]
+# Agent Client Protocol (ACP) gateway configuration
+enabled = true
+bind_addr = "127.0.0.1:8081"
+
+[rate_limit]
+# Rate limiting configuration (relaxed for testing)
+requests_per_second = 100
+burst_size = 200

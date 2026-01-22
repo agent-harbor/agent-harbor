@@ -1892,3 +1892,22 @@ stats-test-catalog *args:
 # Usage: just stats-test-catalog-json [--discovery source|rustdoc|auto]
 stats-test-catalog-json *args:
     cargo run --bin cargo-test-catalog -- stats --format json {{args}}
+
+# ============================================================================
+# REST Server Targets
+# ============================================================================
+
+# Start REST server in test mode (restricted to test filesystem)
+#
+# This starts the REST server with the test configuration that restricts
+# workspace paths to /AH_test_zfs/ and /tmp/. This is a safety measure
+# to prevent accidental damage to production filesystems during testing.
+#
+# The server binds to http://127.0.0.1:8080 with ACP gateway on :8081.
+start-rest-server-test:
+    cargo run -p ah-rest-server --bin ah-rest-server -- --config configs/rest-server-test.toml
+
+# Run manual test of M12 basic execution environment
+# See scripts/test-m12-basic-execution.sh for details
+test-m12-basic-execution:
+    ./scripts/test-m12-basic-execution.sh
