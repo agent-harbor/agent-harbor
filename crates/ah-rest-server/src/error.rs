@@ -35,6 +35,9 @@ pub enum ServerError {
     #[error("Task not found: {0}")]
     TaskNotFound(String),
 
+    #[error("Feedback request not found: {0}")]
+    FeedbackNotFound(String),
+
     #[error("Invalid request: {0}")]
     BadRequest(String),
 
@@ -92,6 +95,13 @@ impl ServerError {
                 title: "Task Not Found".to_string(),
                 status: Some(StatusCode::NOT_FOUND.as_u16()),
                 detail: format!("Task with ID '{}' not found", id),
+                errors: Default::default(),
+            },
+            ServerError::FeedbackNotFound(id) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/not-found".to_string(),
+                title: "Feedback Request Not Found".to_string(),
+                status: Some(StatusCode::NOT_FOUND.as_u16()),
+                detail: format!("Feedback request with ID '{}' not found", id),
                 errors: Default::default(),
             },
             ServerError::BadRequest(msg) => ProblemDetails {

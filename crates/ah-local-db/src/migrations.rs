@@ -40,6 +40,9 @@ impl MigrationManager {
         if current_version < 5 {
             Self::apply_migration_5(conn)?;
         }
+        if current_version < 6 {
+            Self::apply_migration_6(conn)?;
+        }
 
         Ok(())
     }
@@ -276,6 +279,61 @@ impl MigrationManager {
 
         // Record the migration
         conn.execute("INSERT INTO schema_migrations (version) VALUES (5)", [])?;
+
+        Ok(())
+    }
+
+    /// Apply migration version 6 - M11: Human Feedback Database & API
+    ///
+    /// This migration adds the feedback_requests table for storing human feedback
+    /// requests during loop execution. Feedback requests may include rich HTML
+    /// content served from a content directory.
+    ///
+    /// See: specs/Public/Long-Horizon-Loop-Driver.status.org M11
+    fn apply_migration_6(conn: &Connection) -> crate::Result<()> {
+        conn.execute_batch(
+            r#"
+            -- Create feedback_requests table for human feedback during loop execution
+            CREATE TABLE IF NOT EXISTS feedback_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                -- Reference to the parent LoopTask
+                loop_task_id INTEGER NOT NULL REFERENCES loop_tasks(id) ON DELETE CASCADE,
+                -- Optional session ID that created this request
+                session_id TEXT,
+                -- Type of feedback: question, options, confirmation, information
+                feedback_type TEXT NOT NULL DEFAULT 'question',
+                -- The question or message to present to the user
+                question TEXT NOT NULL,
+                -- JSON array of options (for feedback_type = 'options')
+                options TEXT,
+                -- Path to directory containing HTML content (relative to .ah/feedback/)
+                content_dir TEXT,
+                -- Status: pending, answered, expired, withdrawn
+                status TEXT NOT NULL DEFAULT 'pending',
+                -- User's response (JSON value)
+                response TEXT,
+                -- Timestamps
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                -- Optional expiration timestamp
+                expires_at TEXT
+            );
+
+            -- Indexes for common query patterns
+            -- Query feedback by loop task
+            CREATE INDEX IF NOT EXISTS idx_feedback_loop_task_id ON feedback_requests(loop_task_id);
+            -- Query pending feedback
+            CREATE INDEX IF NOT EXISTS idx_feedback_status ON feedback_requests(status);
+            -- Query feedback by session
+            CREATE INDEX IF NOT EXISTS idx_feedback_session_id ON feedback_requests(session_id);
+            -- Query expired feedback for cleanup
+            CREATE INDEX IF NOT EXISTS idx_feedback_expires_at ON feedback_requests(expires_at)
+                WHERE status = 'pending' AND expires_at IS NOT NULL;
+            "#,
+        )?;
+
+        // Record the migration
+        conn.execute("INSERT INTO schema_migrations (version) VALUES (6)", [])?;
 
         Ok(())
     }

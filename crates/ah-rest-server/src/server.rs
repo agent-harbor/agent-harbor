@@ -118,6 +118,31 @@ impl Server {
                 "/loop-tasks/:id",
                 delete(handlers::loop_tasks::cancel_loop_task),
             )
+            // Feedback management (M11: Human Feedback Database & API)
+            .route(
+                "/loop-tasks/:id/feedback",
+                post(handlers::feedback::create_feedback),
+            )
+            .route(
+                "/loop-tasks/:id/feedback",
+                get(handlers::feedback::list_feedback),
+            )
+            .route(
+                "/loop-tasks/:id/feedback/:fid",
+                get(handlers::feedback::get_feedback),
+            )
+            .route(
+                "/loop-tasks/:id/feedback/:fid/respond",
+                post(handlers::feedback::respond_to_feedback),
+            )
+            .route(
+                "/loop-tasks/:id/feedback/:fid",
+                delete(handlers::feedback::withdraw_feedback),
+            )
+            .route(
+                "/loop-tasks/:id/feedback/:fid/content/*path",
+                get(handlers::feedback::serve_feedback_content),
+            )
             // Session management
             .route("/sessions", get(handlers::sessions::list_sessions))
             .route("/sessions/:id", get(handlers::sessions::get_session))
