@@ -5,6 +5,7 @@ This guide covers testing terminal programs that we don't control using the `tui
 ## When to Use This Approach
 
 Use tui-testing when:
+
 - Testing programs you don't own or can't modify
 - Verifying end-to-end behavior with real process execution
 - Testing IPC between parent test runner and child TUI
@@ -32,6 +33,7 @@ Use tui-testing when:
 ```
 
 Key files:
+
 - `crates/tui-testing/src/runner.rs` - TestedTerminalProgram, TuiTestRunner
 - `crates/tui-testing/src/client.rs` - TuiTestClient for child processes
 - `crates/tui-testing/src/protocol.rs` - ZeroMQ IPC protocol
@@ -181,25 +183,26 @@ terminal:
 
 timeline:
   - userInput:
-      text: "username"
+      text: 'username'
 
   - screenshot: 'after_username'
 
   - userInput:
-      text: "\t"  # Tab to password field
+      text: "\t" # Tab to password field
 
   - userInput:
-      text: "password123"
+      text: 'password123'
 
   - screenshot: 'after_password'
 
   - userInput:
-      text: "\r"  # Enter to submit
+      text: "\r" # Enter to submit
 
   - screenshot: 'main_menu'
 ```
 
 The scenario format supports:
+
 - `userInput` - Keyboard input sequences
 - `screenshot` - Capture terminal state
 - `assert` - Verify file system state
@@ -227,6 +230,7 @@ For more sophisticated testing, use the test harness abstraction:
 ```
 
 TestEvent provides protocol-agnostic representation:
+
 - `Text` - Assistant text output
 - `ToolUse` - Tool invocation
 - `ToolResult` - Tool completion
@@ -282,12 +286,12 @@ match runner.read_and_parse().await {
 
 ## Comparison: TestBackend vs tui-testing
 
-| Aspect | TestBackend | tui-testing |
-|--------|-------------|-------------|
-| Control | Full (your code) | Limited (external program) |
-| Speed | Fast (no process spawn) | Slower (real process) |
-| Fidelity | Simulated terminal | Real pty |
-| Dependencies | None | ZeroMQ, process spawning |
-| Use case | Unit/integration tests | E2E/acceptance tests |
+| Aspect       | TestBackend             | tui-testing                |
+| ------------ | ----------------------- | -------------------------- |
+| Control      | Full (your code)        | Limited (external program) |
+| Speed        | Fast (no process spawn) | Slower (real process)      |
+| Fidelity     | Simulated terminal      | Real pty                   |
+| Dependencies | None                    | ZeroMQ, process spawning   |
+| Use case     | Unit/integration tests  | E2E/acceptance tests       |
 
 Use **TestBackend** for programs you control, **tui-testing** for external programs or when you need real process execution fidelity.

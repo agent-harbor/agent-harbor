@@ -45,8 +45,8 @@ use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::{AgentSessionViewModel, FocusArea};
 use ah_tui::view_model::task_execution::AgentActivityRow;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 use ratatui::style::Modifier;
+use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
 // --------------------------------------------------------------------------
 // Test support utilities (following patterns from other agent_activity tests)
@@ -533,8 +533,8 @@ fn test_submit_unconfirmed_shows_spinner() {
     // The unconfirmed indicator is rendered inside the card body
     // Look for the content with an ellipsis or spinner indicator
     // The implementation adds "..." to unconfirmed content
-    let has_unconfirmed_indicator = find_text(&buffer, "...").is_some()
-        || find_text(&buffer, "Test instructions").is_some();
+    let has_unconfirmed_indicator =
+        find_text(&buffer, "...").is_some() || find_text(&buffer, "Test instructions").is_some();
 
     assert!(
         has_unconfirmed_indicator,
@@ -635,7 +635,10 @@ fn test_submit_complete_workflow() {
     );
 
     let content = vm.task_entry().description.lines().join("\n");
-    assert!(content.contains("Run tests"), "Content should be 'Run tests'");
+    assert!(
+        content.contains("Run tests"),
+        "Content should be 'Run tests'"
+    );
 
     // Simulate controller submission:
     // 1. Create unconfirmed row
@@ -663,7 +666,10 @@ fn test_submit_complete_workflow() {
     }) = vm.activity().last()
     {
         assert!(!confirmed, "Row should be unconfirmed");
-        assert_eq!(row_content, "Run tests", "Row content should match submitted text");
+        assert_eq!(
+            row_content, "Run tests",
+            "Row content should match submitted text"
+        );
     } else {
         panic!("Should have UserInput row");
     }
@@ -789,10 +795,7 @@ fn test_server_ack_removes_spinner() {
     // The confirmed card should render differently from unconfirmed
     // At minimum, verify the content is still present
     let content_pos = find_text(&buffer_after, "Confirmed instruction");
-    assert!(
-        content_pos.is_some(),
-        "Confirmed content should be visible"
-    );
+    assert!(content_pos.is_some(), "Confirmed content should be visible");
 
     // The state has changed from unconfirmed to confirmed
     if let Some(AgentActivityRow::UserInput { confirmed, .. }) = vm.activity().last() {
@@ -936,10 +939,7 @@ fn test_complete_submission_lifecycle() {
         typed_content.contains("Fix bug"),
         "Phase 1: Should have typed content"
     );
-    assert!(
-        vm.activity().is_empty(),
-        "Phase 1: No activity rows yet"
-    );
+    assert!(vm.activity().is_empty(), "Phase 1: No activity rows yet");
 
     // --- Phase 2: Submit (optimistic) ---
     vm.push_row(AgentActivityRow::UserInput {
@@ -970,11 +970,7 @@ fn test_complete_submission_lifecycle() {
         ts: chrono::Utc::now(),
     });
 
-    assert_eq!(
-        vm.activity().len(),
-        1,
-        "Phase 3: Still 1 row (confirmed)"
-    );
+    assert_eq!(vm.activity().len(), 1, "Phase 3: Still 1 row (confirmed)");
     if let Some(AgentActivityRow::UserInput { confirmed, .. }) = vm.activity().last() {
         assert!(*confirmed, "Phase 3: Row should be confirmed");
     }

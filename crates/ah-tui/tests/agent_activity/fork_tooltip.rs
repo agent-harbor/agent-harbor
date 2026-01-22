@@ -276,9 +276,7 @@ fn write_svg_sidecar(name: &str, buffer: &Buffer) {
     use std::path::Path;
 
     let svg = buffer_to_svg(buffer);
-    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("snapshots");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("snapshots");
     let path = base.join(format!("{name}.svg"));
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -379,11 +377,7 @@ fn test_fork_tooltip_initially_hidden() {
     );
 
     // Fork index should also be None initially
-    assert_eq!(
-        vm.fork_index(),
-        None,
-        "Fork index should be None initially"
-    );
+    assert_eq!(vm.fork_index(), None, "Fork index should be None initially");
 
     // Render and verify tooltip text is not visible
     let buffer = render_buffer(&vm, 80, 24, &Theme::default());
