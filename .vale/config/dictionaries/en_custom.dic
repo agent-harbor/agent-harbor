@@ -1,4 +1,4 @@
-1624
+1629
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -178,6 +178,7 @@ INVAL
 IPBT
 IPPROTO
 Ilib
+Implementability
 Ioctls
 Isearch
 Iseconds
@@ -339,6 +340,7 @@ STACKFRAME
 STARTUPINFO
 SVID
 SVIDs
+SWAYSOCK
 Sandboxed
 Sandboxing
 Schannel
@@ -756,6 +758,7 @@ fopen
 forkpty
 fpath
 fprintf
+framerates
 françois
 fremovexattr
 freopen
@@ -1462,12 +1465,14 @@ timerfd
 timespec
 timeval
 tini
+titlebar
 tlsv
 tmpfs
 tmuxinator
 toml
 toolu
 topk
+topnav
 touchpoints
 tqdm
 tracee
