@@ -9,6 +9,7 @@ import { fileURLToPath } from 'url';
 import Store from 'electron-store';
 import guiCore from '@agent-harbor/gui-core';
 import { automationShell } from './browser-automation/automation-shell';
+import { startAutomationRpcServer } from './automation-rpc';
 const { helloFromRust, getPlatform } = guiCore;
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
@@ -17,8 +18,26 @@ const { helloFromRust, getPlatform } = guiCore;
 // ES module equivalent of __dirname
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-// Initialize electron-store for persistent configuration
-const store = new Store();
+// Check for automation mode flag
+// When --automation-mode is present, the app runs as an RPC server over stdio
+// and does not create the normal GUI window.
+const isAutomationMode = process.argv.includes('--automation-mode');
+
+// Parse profile path from command line for automation mode
+// Format: --profile-path=/path/to/profile
+function getProfilePathFromArgs(): string | null {
+  const profileArg = process.argv.find(arg => arg.startsWith('--profile-path='));
+  if (profileArg) {
+    return profileArg.substring('--profile-path='.length);
+  }
+  return null;
+}
+
+// Initialize electron-store for persistent configuration (skip in automation mode)
+let store: Store | null = null;
+if (!isAutomationMode) {
+  store = new Store();
+}
 
 // Keep a global reference of the window object
 let mainWindow: BrowserWindow | null = null;
@@ -38,6 +57,8 @@ interface WindowState {
 }
 
 function saveWindowState(window: BrowserWindow): void {
+  if (!store) return; // Skip in automation mode
+
   const bounds = window.getBounds();
   const isMaximized = window.isMaximized();
 
@@ -53,6 +74,7 @@ function saveWindowState(window: BrowserWindow): void {
 }
 
 function restoreWindowState(): WindowState | null {
+  if (!store) return null; // Skip in automation mode
   return store.get('windowState') as WindowState | null;
 }
 
@@ -147,14 +169,16 @@ function createMainWindow(): void {
   }
 }
 
-// Test native addon functionality on startup
-console.log('Testing native addon...');
-try {
-  const helloMessage = helloFromRust();
-  const rustPlatform = getPlatform();
-  console.log('Native addon test:', { helloMessage, rustPlatform });
-} catch (error) {
-  console.error('Native addon test failed:', error);
+// Test native addon functionality on startup (skip verbose logging in automation mode)
+if (!isAutomationMode) {
+  console.log('Testing native addon...');
+  try {
+    const helloMessage = helloFromRust();
+    const rustPlatform = getPlatform();
+    console.log('Native addon test:', { helloMessage, rustPlatform });
+  } catch (error) {
+    console.error('Native addon test failed:', error);
+  }
 }
 
 // IPC handlers for renderer process communication
@@ -228,21 +252,42 @@ ipcMain.handle('automation-load', async (_evt, url: string) => {
 ipcMain.handle('automation-id', () => automationShell.id());
 
 // App event handlers
-app.whenReady().then(() => {
-  createMainWindow();
-
-  app.on('activate', () => {
-    // On macOS it's common to re-create a window in the app when the
-    // dock icon is clicked and there are no other windows open
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createMainWindow();
+app.whenReady().then(async () => {
+  if (isAutomationMode) {
+    // Automation mode: set profile path if provided, then start RPC server
+    const profilePath = getProfilePathFromArgs();
+    if (profilePath) {
+      // Set user data path for profile isolation before any windows are created
+      // This ensures all Electron storage (cookies, localStorage, etc.) is isolated
+      app.setPath('userData', profilePath);
     }
-  });
+
+    // Start the JSON-RPC server over stdio
+    try {
+      await startAutomationRpcServer();
+      // Server is now running and listening on stdin
+    } catch (error) {
+      console.error('[Automation Mode] Failed to start RPC server:', error);
+      app.quit();
+    }
+  } else {
+    // Normal mode: create the main window
+    createMainWindow();
+
+    app.on('activate', () => {
+      // On macOS it's common to re-create a window in the app when the
+      // dock icon is clicked and there are no other windows open
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createMainWindow();
+      }
+    });
+  }
 });
 
 // Quit when all windows are closed, except on macOS
+// In automation mode, we stay alive even with no windows (RPC server keeps running)
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (!isAutomationMode && process.platform !== 'darwin') {
     app.quit();
   }
 });

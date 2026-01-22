@@ -1,0 +1,1019 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * JSON-RPC 2.0 server for Electron automation mode.
+ *
+ * This module implements an RPC server that allows external processes (like cloud-worker)
+ * to control the Electron app for browser automation sessions. Communication is done over
+ * stdio using newline-delimited JSON (NDJSON).
+ *
+ * Protocol: JSON-RPC 2.0 (https://www.jsonrpc.org/specification)
+ *
+ * @module automation-rpc
+ */
+
+import { app, BrowserWindow } from 'electron';
+import { createInterface, Interface } from 'readline';
+import { randomUUID } from 'crypto';
+import { AutomationShell, AutomationShellOptions } from './browser-automation/automation-shell';
+
+// ============================================================================
+// JSON-RPC 2.0 Types
+// ============================================================================
+
+/**
+ * JSON-RPC 2.0 request object.
+ * @see https://www.jsonrpc.org/specification#request_object
+ */
+export interface JsonRpcRequest {
+  jsonrpc: '2.0';
+  method: string;
+  params?: unknown;
+  id?: string | number | null;
+}
+
+/**
+ * JSON-RPC 2.0 successful response object.
+ * @see https://www.jsonrpc.org/specification#response_object
+ */
+export interface JsonRpcSuccessResponse {
+  jsonrpc: '2.0';
+  result: unknown;
+  id: string | number | null;
+}
+
+/**
+ * JSON-RPC 2.0 error codes.
+ * @see https://www.jsonrpc.org/specification#error_object
+ */
+export enum JsonRpcErrorCode {
+  /** Invalid JSON was received by the server. */
+  ParseError = -32700,
+  /** The JSON sent is not a valid Request object. */
+  InvalidRequest = -32600,
+  /** The method does not exist or is not available. */
+  MethodNotFound = -32601,
+  /** Invalid method parameter(s). */
+  InvalidParams = -32602,
+  /** Internal JSON-RPC error. */
+  InternalError = -32603,
+  /** Reserved for implementation-defined server-errors: Session not found. */
+  SessionNotFound = -32000,
+  /** Reserved for implementation-defined server-errors: Session error. */
+  SessionError = -32001,
+  /** Reserved for implementation-defined server-errors: Invalid provider. */
+  InvalidProvider = -32002,
+}
+
+/**
+ * JSON-RPC 2.0 error object.
+ */
+export interface JsonRpcError {
+  code: JsonRpcErrorCode | number;
+  message: string;
+  data?: unknown;
+}
+
+/**
+ * JSON-RPC 2.0 error response object.
+ */
+export interface JsonRpcErrorResponse {
+  jsonrpc: '2.0';
+  error: JsonRpcError;
+  id: string | number | null;
+}
+
+export type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse;
+
+// ============================================================================
+// Automation Session Types
+// ============================================================================
+
+/** Supported cloud provider identifiers. */
+export type ProviderType =
+  | 'chatgpt'
+  | 'claude'
+  | 'gemini'
+  | 'grok'
+  | 'copilot'
+  | 'cursor'
+  | 'jules';
+
+/** Provider URL mappings. */
+export const PROVIDER_URLS: Record<ProviderType, string> = {
+  chatgpt: 'https://chat.openai.com',
+  claude: 'https://claude.ai',
+  gemini: 'https://gemini.google.com',
+  grok: 'https://x.com/i/grok',
+  copilot: 'https://copilot.microsoft.com',
+  cursor: 'https://cursor.com',
+  jules: 'https://jules.ai',
+};
+
+/**
+ * Request parameters for starting a new automation session.
+ */
+export interface StartSessionRequest {
+  /** Cloud provider identifier. */
+  provider: ProviderType;
+  /** Path to the browser profile directory for session isolation. */
+  profilePath: string;
+  /** Additional session options. */
+  options?: {
+    /** Whether to run in headless mode (hidden window). Default: true */
+    headless?: boolean;
+    /** Custom start URL (overrides provider default). */
+    startUrl?: string;
+    /** Session timeout in milliseconds. Default: 300000 (5 min) */
+    timeout?: number;
+    /** Window width. Default: 1280 */
+    width?: number;
+    /** Window height. Default: 900 */
+    height?: number;
+  };
+}
+
+/**
+ * State of an automation session.
+ */
+export type SessionState = 'starting' | 'ready' | 'busy' | 'error' | 'closed';
+
+/**
+ * Status information for an automation session.
+ */
+export interface SessionStatus {
+  /** Unique session identifier. */
+  sessionId: string;
+  /** Current state of the session. */
+  state: SessionState;
+  /** Current URL loaded in the session window. */
+  currentUrl?: string;
+  /** Error message if state is 'error'. */
+  error?: string;
+  /** Provider for this session. */
+  provider: ProviderType;
+  /** Whether the window is currently visible. */
+  visible: boolean;
+}
+
+/**
+ * Internal representation of an automation session.
+ */
+interface AutomationSession {
+  id: string;
+  provider: ProviderType;
+  profilePath: string;
+  state: SessionState;
+  error?: string;
+  shell: AutomationShell;
+  window: BrowserWindow | null;
+  startedAt: Date;
+  timeout: number;
+  timeoutHandle?: ReturnType<typeof setTimeout>;
+}
+
+// ============================================================================
+// RPC Method Handler Types
+// ============================================================================
+
+/**
+ * Type for RPC method handlers.
+ */
+type RpcMethodHandler = (params: unknown) => Promise<unknown>;
+
+// ============================================================================
+// AutomationRpcServer Class
+// ============================================================================
+
+/**
+ * JSON-RPC 2.0 server for controlling Electron automation sessions.
+ *
+ * The server communicates over stdio using newline-delimited JSON (NDJSON).
+ * Each line is a complete JSON-RPC 2.0 request or response.
+ *
+ * @example
+ * ```typescript
+ * const server = new AutomationRpcServer();
+ * await server.start();
+ * // Server now listens on stdin and responds on stdout
+ * ```
+ */
+export class AutomationRpcServer {
+  private sessions: Map<string, AutomationSession> = new Map();
+  private readline: Interface | null = null;
+  private isShuttingDown = false;
+  private methods: Map<string, RpcMethodHandler>;
+
+  constructor() {
+    // Register all RPC methods
+    this.methods = new Map<string, RpcMethodHandler>([
+      ['ping', this.handlePing.bind(this)],
+      ['startSession', this.handleStartSession.bind(this)],
+      ['getSessionStatus', this.handleGetSessionStatus.bind(this)],
+      ['sendInput', this.handleSendInput.bind(this)],
+      ['closeSession', this.handleCloseSession.bind(this)],
+      ['showSession', this.handleShowSession.bind(this)],
+      ['hideSession', this.handleHideSession.bind(this)],
+      ['listSessions', this.handleListSessions.bind(this)],
+      ['shutdown', this.handleShutdown.bind(this)],
+    ]);
+  }
+
+  /**
+   * Start the RPC server, listening on stdin for requests.
+   *
+   * The server will:
+   * 1. Read JSON-RPC requests from stdin (one per line)
+   * 2. Process each request and call the appropriate handler
+   * 3. Write JSON-RPC responses to stdout (one per line)
+   */
+  async start(): Promise<void> {
+    // Set up readline interface for stdin
+    this.readline = createInterface({
+      input: process.stdin,
+      output: undefined, // We write to stdout directly
+      terminal: false,
+    });
+
+    // Handle each line as a JSON-RPC request
+    this.readline.on('line', (line: string) => {
+      this.handleLine(line).catch((err: unknown) => {
+        // Log internal errors but don't crash the server
+        console.error('[AutomationRpcServer] Internal error:', err);
+      });
+    });
+
+    // Handle stdin close (parent process died or pipe closed)
+    this.readline.on('close', () => {
+      if (!this.isShuttingDown) {
+        console.error('[AutomationRpcServer] stdin closed, initiating shutdown');
+        this.shutdown().catch((err: unknown) => {
+          console.error('[AutomationRpcServer] Error during shutdown:', err);
+        });
+      }
+    });
+
+    // Signal that the server is ready
+    this.sendNotification('ready', { pid: process.pid });
+  }
+
+  /**
+   * Handle a single line of input (one JSON-RPC request).
+   */
+  private async handleLine(line: string): Promise<void> {
+    const trimmed = line.trim();
+    if (trimmed === '') {
+      return; // Ignore empty lines
+    }
+
+    let request: JsonRpcRequest;
+    let requestId: string | number | null = null;
+
+    try {
+      // Parse JSON
+      const parsed: unknown = JSON.parse(trimmed);
+
+      // Validate JSON-RPC 2.0 structure
+      if (!this.isValidRequest(parsed)) {
+        this.sendError(null, JsonRpcErrorCode.InvalidRequest, 'Invalid Request');
+        return;
+      }
+
+      request = parsed;
+      requestId = request.id ?? null;
+
+      // Handle the request
+      const result = await this.dispatchMethod(request.method, request.params);
+
+      // Send response (only if id is present - notifications don't get responses)
+      if (request.id !== undefined) {
+        this.sendResult(requestId, result);
+      }
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        this.sendError(null, JsonRpcErrorCode.ParseError, 'Parse error');
+      } else if (error instanceof RpcError) {
+        this.sendError(requestId, error.code, error.message, error.data);
+      } else {
+        const message = error instanceof Error ? error.message : 'Internal error';
+        this.sendError(requestId, JsonRpcErrorCode.InternalError, message);
+      }
+    }
+  }
+
+  /**
+   * Validate that parsed JSON is a valid JSON-RPC 2.0 request.
+   */
+  private isValidRequest(parsed: unknown): parsed is JsonRpcRequest {
+    if (typeof parsed !== 'object' || parsed === null) {
+      return false;
+    }
+
+    const obj = parsed as Record<string, unknown>;
+
+    // Must have jsonrpc: "2.0"
+    if (obj.jsonrpc !== '2.0') {
+      return false;
+    }
+
+    // Must have method as string
+    if (typeof obj.method !== 'string') {
+      return false;
+    }
+
+    // params, if present, must be object or array
+    if (obj.params !== undefined) {
+      if (typeof obj.params !== 'object') {
+        return false;
+      }
+    }
+
+    // id, if present, must be string, number, or null
+    if (obj.id !== undefined && obj.id !== null) {
+      if (typeof obj.id !== 'string' && typeof obj.id !== 'number') {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /**
+   * Dispatch a method call to the appropriate handler.
+   */
+  private async dispatchMethod(method: string, params: unknown): Promise<unknown> {
+    const handler = this.methods.get(method);
+    if (!handler) {
+      throw new RpcError(JsonRpcErrorCode.MethodNotFound, `Method not found: ${method}`);
+    }
+
+    return handler(params);
+  }
+
+  /**
+   * Send a successful result response.
+   */
+  private sendResult(id: string | number | null, result: unknown): void {
+    const response: JsonRpcSuccessResponse = {
+      jsonrpc: '2.0',
+      result,
+      id,
+    };
+    this.sendResponse(response);
+  }
+
+  /**
+   * Send an error response.
+   */
+  private sendError(
+    id: string | number | null,
+    code: JsonRpcErrorCode | number,
+    message: string,
+    data?: unknown,
+  ): void {
+    const error: JsonRpcError = { code, message };
+    if (data !== undefined) {
+      error.data = data;
+    }
+
+    const response: JsonRpcErrorResponse = {
+      jsonrpc: '2.0',
+      error,
+      id,
+    };
+    this.sendResponse(response);
+  }
+
+  /**
+   * Send a notification (request without id, no response expected).
+   */
+  private sendNotification(method: string, params?: unknown): void {
+    const notification = {
+      jsonrpc: '2.0' as const,
+      method,
+      params,
+    };
+    process.stdout.write(JSON.stringify(notification) + '\n');
+  }
+
+  /**
+   * Write a response to stdout.
+   */
+  private sendResponse(response: JsonRpcResponse): void {
+    process.stdout.write(JSON.stringify(response) + '\n');
+  }
+
+  // ==========================================================================
+  // RPC Method Handlers
+  // ==========================================================================
+
+  /**
+   * Health check method.
+   * @returns 'pong'
+   */
+  private async handlePing(_params: unknown): Promise<string> {
+    return 'pong';
+  }
+
+  /**
+   * Start a new automation session.
+   */
+  private async handleStartSession(params: unknown): Promise<{ sessionId: string }> {
+    const request = this.validateStartSessionRequest(params);
+
+    // Validate provider
+    if (!isValidProvider(request.provider)) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidProvider,
+        `Invalid provider: ${request.provider}. Valid providers: ${Object.keys(PROVIDER_URLS).join(', ')}`,
+      );
+    }
+
+    // Generate session ID
+    const sessionId = randomUUID();
+
+    // Determine start URL
+    const startUrl = request.options?.startUrl ?? PROVIDER_URLS[request.provider];
+
+    // Create automation shell for this session
+    const shell = new AutomationShell();
+
+    // Create session record
+    const session: AutomationSession = {
+      id: sessionId,
+      provider: request.provider,
+      profilePath: request.profilePath,
+      state: 'starting',
+      shell,
+      window: null,
+      startedAt: new Date(),
+      timeout: request.options?.timeout ?? 300000,
+    };
+
+    this.sessions.set(sessionId, session);
+
+    // Set up session timeout
+    session.timeoutHandle = setTimeout(() => {
+      this.handleSessionTimeout(sessionId);
+    }, session.timeout);
+
+    try {
+      // Set user data path for profile isolation
+      // Note: This must be done before any windows are created
+      // In automation mode, we set this on app startup based on the first session
+      // For subsequent sessions with different profiles, we rely on webview partitions
+
+      // Create the window
+      const windowOpts: AutomationShellOptions = {
+        show: request.options?.headless === false,
+        width: request.options?.width ?? 1280,
+        height: request.options?.height ?? 900,
+      };
+
+      const window = await shell.ensureWindow(windowOpts);
+      session.window = window;
+
+      // Load the target URL
+      await shell.loadTarget(startUrl);
+
+      // Update session state
+      session.state = 'ready';
+
+      // Notify that session is ready
+      this.sendNotification('sessionReady', { sessionId, provider: request.provider });
+
+      return { sessionId };
+    } catch (error) {
+      // Handle errors during session creation
+      session.state = 'error';
+      session.error =
+        error instanceof Error ? error.message : 'Unknown error during session creation';
+
+      // Clean up timeout
+      if (session.timeoutHandle) {
+        clearTimeout(session.timeoutHandle);
+      }
+
+      throw new RpcError(JsonRpcErrorCode.SessionError, session.error);
+    }
+  }
+
+  /**
+   * Validate StartSessionRequest parameters.
+   */
+  private validateStartSessionRequest(params: unknown): StartSessionRequest {
+    if (typeof params !== 'object' || params === null) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'params must be an object');
+    }
+
+    const obj = params as Record<string, unknown>;
+
+    if (typeof obj.provider !== 'string') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'provider must be a string');
+    }
+
+    if (typeof obj.profilePath !== 'string') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'profilePath must be a string');
+    }
+
+    // Validate options if present
+    if (obj.options !== undefined) {
+      if (typeof obj.options !== 'object' || obj.options === null) {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options must be an object');
+      }
+
+      const options = obj.options as Record<string, unknown>;
+
+      if (options.headless !== undefined && typeof options.headless !== 'boolean') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.headless must be a boolean');
+      }
+
+      if (options.startUrl !== undefined && typeof options.startUrl !== 'string') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.startUrl must be a string');
+      }
+
+      if (options.timeout !== undefined && typeof options.timeout !== 'number') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.timeout must be a number');
+      }
+
+      if (options.width !== undefined && typeof options.width !== 'number') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.width must be a number');
+      }
+
+      if (options.height !== undefined && typeof options.height !== 'number') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.height must be a number');
+      }
+    }
+
+    return params as StartSessionRequest;
+  }
+
+  /**
+   * Get the status of a session.
+   */
+  private async handleGetSessionStatus(params: unknown): Promise<SessionStatus> {
+    const { sessionId } = this.validateSessionIdParam(params);
+    const session = this.getSession(sessionId);
+
+    // Get current URL if window is available
+    let currentUrl: string | undefined;
+    if (session.window && !session.window.isDestroyed()) {
+      currentUrl = session.shell.url() ?? undefined;
+    }
+
+    // Check if window is visible
+    const visible = session.window?.isVisible() ?? false;
+
+    return {
+      sessionId: session.id,
+      state: session.state,
+      currentUrl,
+      error: session.error,
+      provider: session.provider,
+      visible,
+    };
+  }
+
+  /**
+   * Send input event to a session.
+   *
+   * This method forwards input events (keyboard, mouse) to the session's window.
+   * The event format follows web standard InputEvent/KeyboardEvent/MouseEvent structures.
+   */
+  private async handleSendInput(params: unknown): Promise<void> {
+    const { sessionId, event } = this.validateSendInputParams(params);
+    const session = this.getSession(sessionId);
+
+    if (session.state !== 'ready') {
+      throw new RpcError(
+        JsonRpcErrorCode.SessionError,
+        `Session is not ready. Current state: ${session.state}`,
+      );
+    }
+
+    if (!session.window || session.window.isDestroyed()) {
+      throw new RpcError(JsonRpcErrorCode.SessionError, 'Session window is not available');
+    }
+
+    // Mark session as busy while processing input
+    session.state = 'busy';
+
+    try {
+      // Forward input event to the webContents
+      const webContents = session.window.webContents;
+
+      // Handle different event types
+      if (isKeyboardEvent(event)) {
+        if (event.type === 'keydown' || event.type === 'keyDown') {
+          webContents.sendInputEvent({
+            type: 'keyDown',
+            keyCode: event.key,
+            modifiers: getModifiers(event),
+          });
+        } else if (event.type === 'keyup' || event.type === 'keyUp') {
+          webContents.sendInputEvent({
+            type: 'keyUp',
+            keyCode: event.key,
+            modifiers: getModifiers(event),
+          });
+        } else if (event.type === 'char') {
+          webContents.sendInputEvent({
+            type: 'char',
+            keyCode: event.key,
+            modifiers: getModifiers(event),
+          });
+        }
+      } else if (isMouseEvent(event)) {
+        if (event.type === 'click' || event.type === 'mousedown' || event.type === 'mouseDown') {
+          webContents.sendInputEvent({
+            type: 'mouseDown',
+            x: event.x,
+            y: event.y,
+            button: event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'left',
+            clickCount: event.clickCount ?? 1,
+          });
+        } else if (event.type === 'mouseup' || event.type === 'mouseUp') {
+          webContents.sendInputEvent({
+            type: 'mouseUp',
+            x: event.x,
+            y: event.y,
+            button: event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'left',
+          });
+        } else if (event.type === 'mousemove' || event.type === 'mouseMove') {
+          webContents.sendInputEvent({
+            type: 'mouseMove',
+            x: event.x,
+            y: event.y,
+          });
+        }
+      } else if (isTextInputEvent(event)) {
+        // For text input, we simulate typing each character
+        await webContents.insertText(event.text);
+      }
+    } finally {
+      // Restore session state
+      session.state = 'ready';
+    }
+  }
+
+  /**
+   * Validate sendInput parameters.
+   */
+  private validateSendInputParams(params: unknown): { sessionId: string; event: InputEventData } {
+    if (typeof params !== 'object' || params === null) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'params must be an object');
+    }
+
+    const obj = params as Record<string, unknown>;
+
+    if (typeof obj.sessionId !== 'string') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'sessionId must be a string');
+    }
+
+    if (typeof obj.event !== 'object' || obj.event === null) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'event must be an object');
+    }
+
+    return { sessionId: obj.sessionId, event: obj.event as InputEventData };
+  }
+
+  /**
+   * Close an automation session.
+   */
+  private async handleCloseSession(params: unknown): Promise<void> {
+    const { sessionId } = this.validateSessionIdParam(params);
+    await this.closeSessionById(sessionId);
+  }
+
+  /**
+   * Show a session's window (make it visible).
+   */
+  private async handleShowSession(params: unknown): Promise<void> {
+    const { sessionId } = this.validateSessionIdParam(params);
+    const session = this.getSession(sessionId);
+
+    session.shell.show();
+  }
+
+  /**
+   * Hide a session's window.
+   */
+  private async handleHideSession(params: unknown): Promise<void> {
+    const { sessionId } = this.validateSessionIdParam(params);
+    const session = this.getSession(sessionId);
+
+    session.shell.hide();
+  }
+
+  /**
+   * List all active sessions.
+   */
+  private async handleListSessions(_params: unknown): Promise<SessionStatus[]> {
+    const statuses: SessionStatus[] = [];
+
+    // Use Array.from to convert Map values to array for iteration compatibility
+    const sessionsArray = Array.from(this.sessions.values());
+    for (const session of sessionsArray) {
+      const currentUrl = session.shell.url() ?? undefined;
+      const visible = session.window?.isVisible() ?? false;
+
+      statuses.push({
+        sessionId: session.id,
+        state: session.state,
+        currentUrl,
+        error: session.error,
+        provider: session.provider,
+        visible,
+      });
+    }
+
+    return statuses;
+  }
+
+  /**
+   * Graceful shutdown of all sessions and the server.
+   */
+  private async handleShutdown(_params: unknown): Promise<void> {
+    await this.shutdown();
+  }
+
+  // ==========================================================================
+  // Helper Methods
+  // ==========================================================================
+
+  /**
+   * Validate sessionId parameter.
+   */
+  private validateSessionIdParam(params: unknown): { sessionId: string } {
+    if (typeof params !== 'object' || params === null) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'params must be an object');
+    }
+
+    const obj = params as Record<string, unknown>;
+
+    if (typeof obj.sessionId !== 'string') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'sessionId must be a string');
+    }
+
+    return { sessionId: obj.sessionId };
+  }
+
+  /**
+   * Get a session by ID, throwing if not found.
+   */
+  private getSession(sessionId: string): AutomationSession {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      throw new RpcError(JsonRpcErrorCode.SessionNotFound, `Session not found: ${sessionId}`);
+    }
+    return session;
+  }
+
+  /**
+   * Close a session by ID.
+   */
+  private async closeSessionById(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      // Session doesn't exist - that's fine, treat as success
+      return;
+    }
+
+    // Clear timeout
+    if (session.timeoutHandle) {
+      clearTimeout(session.timeoutHandle);
+    }
+
+    // Update state
+    session.state = 'closed';
+
+    // Close the window if it exists
+    if (session.window && !session.window.isDestroyed()) {
+      session.window.close();
+    }
+
+    // Remove from sessions map
+    this.sessions.delete(sessionId);
+
+    // Notify about session closure
+    this.sendNotification('sessionClosed', { sessionId });
+  }
+
+  /**
+   * Handle session timeout.
+   */
+  private handleSessionTimeout(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return;
+    }
+
+    console.error(`[AutomationRpcServer] Session ${sessionId} timed out`);
+
+    session.state = 'error';
+    session.error = 'Session timed out';
+
+    // Notify about timeout
+    this.sendNotification('sessionTimeout', { sessionId });
+
+    // Close the session
+    this.closeSessionById(sessionId).catch((err: unknown) => {
+      console.error(`[AutomationRpcServer] Error closing timed-out session:`, err);
+    });
+  }
+
+  /**
+   * Shutdown the RPC server and all sessions.
+   */
+  async shutdown(): Promise<void> {
+    if (this.isShuttingDown) {
+      return;
+    }
+
+    this.isShuttingDown = true;
+
+    // Close readline interface
+    if (this.readline) {
+      this.readline.close();
+      this.readline = null;
+    }
+
+    // Close all sessions
+    const sessionIds = Array.from(this.sessions.keys());
+    for (const sessionId of sessionIds) {
+      try {
+        await this.closeSessionById(sessionId);
+      } catch (error) {
+        console.error(`[AutomationRpcServer] Error closing session ${sessionId}:`, error);
+      }
+    }
+
+    // Notify about shutdown
+    this.sendNotification('shutdown', {});
+
+    // Quit the app
+    app.quit();
+  }
+
+  // ==========================================================================
+  // Test Helpers (exposed for unit testing)
+  // ==========================================================================
+
+  /**
+   * Parse a JSON-RPC request (exposed for testing).
+   */
+  parseRequest(line: string): JsonRpcRequest | null {
+    try {
+      const parsed: unknown = JSON.parse(line.trim());
+      if (this.isValidRequest(parsed)) {
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Get the number of active sessions (exposed for testing).
+   */
+  getSessionCount(): number {
+    return this.sessions.size;
+  }
+
+  /**
+   * Check if a session exists (exposed for testing).
+   */
+  hasSession(sessionId: string): boolean {
+    return this.sessions.has(sessionId);
+  }
+}
+
+// ============================================================================
+// Input Event Types
+// ============================================================================
+
+interface KeyboardEventData {
+  type: 'keydown' | 'keyup' | 'char' | 'keyDown' | 'keyUp';
+  key: string;
+  code?: string;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+}
+
+interface MouseEventData {
+  type: 'click' | 'mousedown' | 'mouseup' | 'mousemove' | 'mouseDown' | 'mouseUp' | 'mouseMove';
+  x: number;
+  y: number;
+  button?: number;
+  clickCount?: number;
+}
+
+interface TextInputEventData {
+  type: 'text';
+  text: string;
+}
+
+type InputEventData = KeyboardEventData | MouseEventData | TextInputEventData;
+
+function isKeyboardEvent(event: InputEventData): event is KeyboardEventData {
+  return ['keydown', 'keyup', 'char', 'keyDown', 'keyUp'].includes(event.type);
+}
+
+function isMouseEvent(event: InputEventData): event is MouseEventData {
+  return [
+    'click',
+    'mousedown',
+    'mouseup',
+    'mousemove',
+    'mouseDown',
+    'mouseUp',
+    'mouseMove',
+  ].includes(event.type);
+}
+
+function isTextInputEvent(event: InputEventData): event is TextInputEventData {
+  return event.type === 'text';
+}
+
+/**
+ * Electron input event modifier type.
+ * @see https://www.electronjs.org/docs/latest/api/structures/input-event
+ */
+type InputModifier =
+  | 'shift'
+  | 'control'
+  | 'ctrl'
+  | 'alt'
+  | 'meta'
+  | 'command'
+  | 'cmd'
+  | 'isKeypad'
+  | 'isAutoRepeat'
+  | 'leftButtonDown'
+  | 'middleButtonDown'
+  | 'rightButtonDown'
+  | 'capsLock'
+  | 'numLock'
+  | 'left'
+  | 'right';
+
+function getModifiers(event: KeyboardEventData): InputModifier[] {
+  const modifiers: InputModifier[] = [];
+  if (event.ctrlKey) modifiers.push('ctrl');
+  if (event.shiftKey) modifiers.push('shift');
+  if (event.altKey) modifiers.push('alt');
+  if (event.metaKey) modifiers.push('meta');
+  return modifiers;
+}
+
+// ============================================================================
+// Helper Functions
+// ============================================================================
+
+/**
+ * Check if a provider string is valid.
+ */
+function isValidProvider(provider: string): provider is ProviderType {
+  return provider in PROVIDER_URLS;
+}
+
+// ============================================================================
+// RpcError Class
+// ============================================================================
+
+/**
+ * Custom error class for RPC errors with code and optional data.
+ */
+export class RpcError extends Error {
+  code: JsonRpcErrorCode | number;
+  data?: unknown;
+
+  constructor(code: JsonRpcErrorCode | number, message: string, data?: unknown) {
+    super(message);
+    this.name = 'RpcError';
+    this.code = code;
+    this.data = data;
+
+    // Maintain proper prototype chain
+    Object.setPrototypeOf(this, RpcError.prototype);
+  }
+}
+
+// ============================================================================
+// Module Exports
+// ============================================================================
+
+/**
+ * Create and start an AutomationRpcServer instance.
+ *
+ * This is the main entry point for automation mode.
+ */
+export async function startAutomationRpcServer(): Promise<AutomationRpcServer> {
+  const server = new AutomationRpcServer();
+  await server.start();
+  return server;
+}
