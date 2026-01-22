@@ -74,9 +74,11 @@ async fn test_user_inputs_via_local_harness() -> Result<()> {
         return Ok(());
     }
 
+    // Use 30-second timeout to account for process startup variability
+    // (mock-agent → ah agent record → ah agent start → ACP connection)
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .await?;
 
@@ -172,9 +174,11 @@ async fn test_user_cancel_via_local_harness() -> Result<()> {
         return Ok(());
     }
 
+    // Use 30-second timeout to account for process startup variability
+    // (mock-agent → ah agent record → ah agent start → ACP connection)
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .await?;
 
