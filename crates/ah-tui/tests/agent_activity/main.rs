@@ -11,6 +11,7 @@
 mod command_syntax;
 mod diff;
 mod dimmed;
+mod footer;
 mod fork_tooltip;
 mod hero_card;
 mod output_modal;
