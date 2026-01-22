@@ -27,6 +27,36 @@ interface ChatConfig {
   timeout: number;
 }
 
+/**
+ * Configuration parameters for ChatGPT mock page, parsed from query string.
+ */
+interface ChatGptConfig {
+  /** Whether the user is logged in. Default: true */
+  loggedIn: boolean;
+  /** Username to display when logged in. Default: 'TestUser' */
+  username: string;
+}
+
+/**
+ * Parse ChatGPT configuration from URL query parameters.
+ *
+ * Supported parameters:
+ * - logged_in: Whether user is logged in (default: true)
+ * - username: Username to display when logged in (default: 'TestUser')
+ *
+ * @param urlString - The URL string with query parameters
+ * @returns Parsed ChatGPT configuration
+ */
+function parseChatGptConfig(urlString: string): ChatGptConfig {
+  const url = new URL(urlString, 'http://localhost');
+  const params = url.searchParams;
+
+  return {
+    loggedIn: params.get('logged_in') !== 'false',
+    username: params.get('username') ?? 'TestUser',
+  };
+}
+
 export function startMockServer(port = 0): Promise<MockServer> {
   const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = req.url || '/';
@@ -41,6 +71,14 @@ export function startMockServer(port = 0): Promise<MockServer> {
     }
     if (url.startsWith('/jules')) {
       return html(res, julesPage('Jules'));
+    }
+    if (url.startsWith('/chatgpt/settings')) {
+      const config = parseChatGptConfig(url);
+      return html(res, chatGptSettingsPage(config));
+    }
+    if (url.startsWith('/chatgpt')) {
+      const config = parseChatGptConfig(url);
+      return html(res, chatGptPage(config));
     }
     if (url.startsWith('/chat')) {
       const config = parseChatConfig(url);
@@ -80,6 +118,9 @@ function landingPage(): string {
     <li><a href="/cursor">Cursor</a></li>
     <li><a href="/jules">Jules</a></li>
     <li><a href="/chat">Chat (Generic)</a></li>
+    <li><a href="/chatgpt">ChatGPT (Logged In)</a></li>
+    <li><a href="/chatgpt?logged_in=false">ChatGPT (Logged Out)</a></li>
+    <li><a href="/chatgpt/settings">ChatGPT Settings</a></li>
   </ul>
 </body></html>`;
 }
@@ -519,6 +560,387 @@ function providerTemplate(opts: {
       }, 40);
     }
   </script>
+</body>
+</html>`;
+}
+
+/**
+ * Generate mock ChatGPT main page.
+ *
+ * This page simulates the ChatGPT interface with login state detection.
+ * Uses the same selectors as the real ChatGPT interface for testing:
+ * - Logged in: [data-testid="profile-button"], img[alt*="User"]
+ * - Logged out: [data-testid="login-button"], button:has-text("Log in")
+ * - Input: [data-testid="prompt-textarea"]
+ * - Submit: [data-testid="send-button"]
+ *
+ * @param config - ChatGPT configuration from query params
+ * @returns HTML string
+ */
+function chatGptPage(config: ChatGptConfig): string {
+  const authSection = config.loggedIn
+    ? `
+      <button data-testid="profile-button" aria-label="Open profile menu">
+        <img alt="User avatar" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%2310a37f'/%3E%3C/svg%3E" />
+        <span>${config.username}</span>
+      </button>`
+    : `
+      <button data-testid="login-button">Log in</button>
+      <button>Sign up</button>`;
+
+  return `
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>ChatGPT</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      margin: 0;
+      padding: 0;
+      background: #343541;
+      color: white;
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 12px 16px;
+      border-bottom: 1px solid #565869;
+    }
+    .logo { font-weight: bold; font-size: 18px; }
+    .auth-buttons { display: flex; gap: 8px; align-items: center; }
+    .auth-buttons button {
+      padding: 8px 16px;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    .auth-buttons button[data-testid="profile-button"] {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: transparent;
+      color: white;
+    }
+    .auth-buttons button[data-testid="profile-button"] img {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+    }
+    .auth-buttons button[data-testid="login-button"] {
+      background: #10a37f;
+      color: white;
+    }
+    main {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 40px 20px;
+    }
+    nav[aria-label="Chat history"] {
+      position: fixed;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 260px;
+      background: #202123;
+      padding: 16px;
+      display: ${config.loggedIn ? 'block' : 'none'};
+    }
+    .new-chat-btn {
+      width: 100%;
+      padding: 12px;
+      background: transparent;
+      border: 1px solid #565869;
+      border-radius: 6px;
+      color: white;
+      cursor: pointer;
+      margin-bottom: 16px;
+    }
+    .conversation-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .conversation-item {
+      padding: 10px;
+      border-radius: 6px;
+      color: #ececf1;
+      text-decoration: none;
+    }
+    .conversation-item:hover {
+      background: #343541;
+    }
+    .chat-container {
+      max-width: 768px;
+      width: 100%;
+      margin-left: ${config.loggedIn ? '260px' : '0'};
+    }
+    #messages {
+      margin-bottom: 20px;
+    }
+    .message {
+      margin-bottom: 16px;
+      padding: 16px;
+      border-radius: 8px;
+    }
+    .message[data-message-author-role="user"] {
+      background: #343541;
+    }
+    .message[data-message-author-role="assistant"] {
+      background: #444654;
+    }
+    #input-area {
+      display: flex;
+      gap: 12px;
+      align-items: flex-end;
+    }
+    #prompt-textarea {
+      flex: 1;
+      padding: 12px 16px;
+      background: #40414f;
+      border: 1px solid #565869;
+      border-radius: 12px;
+      color: white;
+      font-size: 16px;
+      resize: none;
+      min-height: 52px;
+    }
+    #prompt-textarea:focus {
+      outline: none;
+      border-color: #10a37f;
+    }
+    #send-button {
+      padding: 12px 16px;
+      background: #10a37f;
+      border: none;
+      border-radius: 8px;
+      color: white;
+      cursor: pointer;
+    }
+    #send-button:disabled {
+      background: #565869;
+      cursor: not-allowed;
+    }
+    #stop-button {
+      display: none;
+      padding: 12px 16px;
+      background: #dc3545;
+      border: none;
+      border-radius: 8px;
+      color: white;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="logo">ChatGPT</div>
+    <div class="auth-buttons">
+      ${authSection}
+    </div>
+  </header>
+
+  ${
+    config.loggedIn
+      ? `
+  <nav aria-label="Chat history" data-testid="chat-history">
+    <button class="new-chat-btn" data-testid="new-chat-button">+ New chat</button>
+    <div class="conversation-list">
+      <a href="/c/chat-1" class="conversation-item" data-testid="conversation-item">Previous chat 1</a>
+      <a href="/c/chat-2" class="conversation-item" data-testid="conversation-item">Previous chat 2</a>
+    </div>
+  </nav>
+  `
+      : ''
+  }
+
+  <main>
+    <div class="chat-container">
+      <div id="messages" data-testid="response-container">
+        <!-- Messages appear here -->
+      </div>
+      <div id="input-area">
+        <textarea
+          id="prompt-textarea"
+          data-testid="prompt-textarea"
+          placeholder="Message ChatGPT..."
+          rows="1"
+        ></textarea>
+        <button id="send-button" data-testid="send-button" type="button" aria-label="Send">Send</button>
+        <button id="stop-button" data-testid="stop-button" type="button" aria-label="Stop">Stop</button>
+      </div>
+    </div>
+  </main>
+</body>
+</html>`;
+}
+
+/**
+ * Generate mock ChatGPT settings page.
+ *
+ * This page simulates the ChatGPT settings interface for login verification.
+ * Uses selectors:
+ * - [data-testid="settings-page"] - Settings page indicator
+ * - [data-testid="profile-button"] - Profile button when logged in
+ * - [data-testid="login-button"] - Login button when logged out
+ *
+ * @param config - ChatGPT configuration from query params
+ * @returns HTML string
+ */
+function chatGptSettingsPage(config: ChatGptConfig): string {
+  const authSection = config.loggedIn
+    ? `
+      <button data-testid="profile-button" aria-label="Open profile menu">
+        <img alt="User avatar" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%2310a37f'/%3E%3C/svg%3E" />
+        <span>${config.username}</span>
+      </button>`
+    : `
+      <button data-testid="login-button">Log in</button>
+      <button>Sign up</button>`;
+
+  const settingsContent = config.loggedIn
+    ? `
+      <div class="settings-section">
+        <h2>Account</h2>
+        <div class="setting-item">
+          <span>Email</span>
+          <span>${config.username}@example.com</span>
+        </div>
+        <div class="setting-item">
+          <span>Name</span>
+          <span>${config.username}</span>
+        </div>
+      </div>
+      <div class="settings-section">
+        <h2>Data Controls</h2>
+        <button>Export data</button>
+        <button>Delete account</button>
+      </div>`
+    : `
+      <div class="login-prompt">
+        <h2>Please log in</h2>
+        <p>You need to be logged in to access settings.</p>
+        <button data-testid="login-button">Log in</button>
+      </div>`;
+
+  return `
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Settings - ChatGPT</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      margin: 0;
+      padding: 0;
+      background: #343541;
+      color: white;
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 12px 16px;
+      border-bottom: 1px solid #565869;
+    }
+    .logo { font-weight: bold; font-size: 18px; }
+    .auth-buttons { display: flex; gap: 8px; align-items: center; }
+    .auth-buttons button {
+      padding: 8px 16px;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    .auth-buttons button[data-testid="profile-button"] {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: transparent;
+      color: white;
+    }
+    .auth-buttons button[data-testid="profile-button"] img {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+    }
+    .auth-buttons button[data-testid="login-button"] {
+      background: #10a37f;
+      color: white;
+    }
+    main {
+      max-width: 800px;
+      margin: 0 auto;
+      padding: 40px 20px;
+    }
+    h1 { margin-top: 0; }
+    .settings-section {
+      background: #40414f;
+      border-radius: 8px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    .settings-section h2 {
+      margin-top: 0;
+      font-size: 18px;
+      border-bottom: 1px solid #565869;
+      padding-bottom: 12px;
+    }
+    .setting-item {
+      display: flex;
+      justify-content: space-between;
+      padding: 12px 0;
+      border-bottom: 1px solid #565869;
+    }
+    .setting-item:last-child {
+      border-bottom: none;
+    }
+    .settings-section button {
+      padding: 10px 20px;
+      background: #10a37f;
+      border: none;
+      border-radius: 6px;
+      color: white;
+      cursor: pointer;
+      margin-right: 10px;
+      margin-top: 10px;
+    }
+    .login-prompt {
+      text-align: center;
+      padding: 60px 20px;
+    }
+    .login-prompt button {
+      padding: 12px 32px;
+      background: #10a37f;
+      border: none;
+      border-radius: 6px;
+      color: white;
+      cursor: pointer;
+      font-size: 16px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="logo">ChatGPT</div>
+    <div class="auth-buttons">
+      ${authSection}
+    </div>
+  </header>
+
+  <main data-testid="settings-page">
+    <h1>Settings</h1>
+    ${settingsContent}
+  </main>
 </body>
 </html>`;
 }

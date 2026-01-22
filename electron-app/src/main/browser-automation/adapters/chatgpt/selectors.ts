@@ -1,0 +1,203 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * ChatGPT-specific DOM selectors for browser automation.
+ * These selectors target the ChatGPT web interface elements using
+ * data-testid attributes where available, with fallbacks for stability.
+ *
+ * @see ChatGPT.status.md for the full selector specification
+ */
+
+import { selector } from '../selector.js';
+
+/**
+ * Core selectors for ChatGPT chat interface.
+ * These target the main input, buttons, and message containers.
+ */
+export const chatGptSelectors = {
+  /**
+   * Main prompt input textarea.
+   * ChatGPT uses a data-testid for the primary input.
+   */
+  input: selector('[data-testid="prompt-textarea"]')
+    .withFallback('#prompt-textarea')
+    .withFallback('textarea[placeholder*="Message"]')
+    .withDescription('Main prompt input textarea'),
+
+  /**
+   * Send message button.
+   * Appears when text is entered in the input.
+   */
+  submit: selector('[data-testid="send-button"]')
+    .withFallback('button[aria-label="Send"]')
+    .withFallback('button[data-testid="send-button"]')
+    .withDescription('Send message button'),
+
+  /**
+   * Stop generation button.
+   * Visible only during response streaming.
+   */
+  stop: selector('[data-testid="stop-button"]')
+    .withFallback('button[aria-label="Stop"]')
+    .withFallback('button:has-text("Stop")')
+    .withDescription('Stop generation button'),
+
+  /**
+   * Assistant message container.
+   * Contains the response content from ChatGPT.
+   */
+  responseContainer: selector('[data-message-author-role="assistant"]')
+    .withFallback('.agent-turn')
+    .withDescription('Assistant message container'),
+
+  /**
+   * User message element.
+   * Contains messages sent by the user.
+   */
+  userMessage: selector('[data-message-author-role="user"]').withDescription('User message'),
+
+  /**
+   * Assistant message element.
+   * Contains responses from the AI assistant.
+   */
+  assistantMessage: selector('[data-message-author-role="assistant"]').withDescription(
+    'Assistant message',
+  ),
+
+  /**
+   * System message element.
+   * Contains system-level messages (rare in ChatGPT UI).
+   */
+  systemMessage: selector('[data-message-author-role="system"]').withDescription('System message'),
+
+  /**
+   * Streaming indicator.
+   * The stop button's visibility indicates active streaming.
+   */
+  streamingIndicator: selector('[data-testid="stop-button"]').withDescription(
+    'Stop button visible = streaming',
+  ),
+};
+
+/**
+ * Authentication-related selectors for ChatGPT.
+ * Used to detect login state and user profile information.
+ */
+export const chatGptAuthSelectors = {
+  /**
+   * Selectors that indicate the user is logged in.
+   * Presence of any of these indicates authenticated state.
+   */
+  loggedIn: [
+    '[data-testid="profile-button"]',
+    'img[alt*="User"]',
+    'button[aria-label="Open profile menu"]',
+  ],
+
+  /**
+   * Selectors that indicate the user is NOT logged in.
+   * Presence of any of these indicates unauthenticated state.
+   */
+  loggedOut: [
+    '[data-testid="login-button"]',
+    'a[href*="auth"]',
+    'button:has-text("Log in")',
+    'button:has-text("Sign up")',
+  ],
+
+  /**
+   * URL for the settings/profile page.
+   * Used for login verification.
+   */
+  profileUrl: 'https://chatgpt.com/settings',
+
+  /**
+   * Indicator that the settings page has loaded.
+   */
+  profileIndicator: '[data-testid="settings-page"]',
+};
+
+/**
+ * Chat history sidebar selectors for ChatGPT.
+ * Used to navigate and manage conversation history.
+ */
+export const chatGptHistorySelectors = {
+  /**
+   * The chat history sidebar container.
+   */
+  sidebar: selector('nav[aria-label="Chat history"]')
+    .withFallback('.conversation-list')
+    .withFallback('[data-testid="chat-history"]')
+    .withDescription('Chat history sidebar'),
+
+  /**
+   * Individual chat item in the sidebar.
+   * Each represents a conversation.
+   */
+  chatItem: selector('a[href^="/c/"]')
+    .withFallback('[data-testid="conversation-item"]')
+    .withDescription('Individual chat item in sidebar'),
+
+  /**
+   * New chat button.
+   * Creates a fresh conversation.
+   */
+  newChat: selector('[data-testid="new-chat-button"]')
+    .withFallback('a[href="/"]')
+    .withDescription('New chat button'),
+};
+
+/**
+ * Feature toggle and model selection selectors for ChatGPT.
+ * Used to enable/disable features and select AI models.
+ */
+export const chatGptFeatureSelectors = {
+  /**
+   * Model selector dropdown button.
+   * Opens the model selection menu.
+   */
+  modelSelectorButton: '[data-testid="model-switcher-dropdown-button"]',
+
+  /**
+   * Prefix for model option elements.
+   * Full selector is this prefix + model ID.
+   */
+  modelOptionPrefix: '[data-testid="model-option-"]',
+
+  /**
+   * Web search toggle button.
+   * Enables/disables web search for responses.
+   */
+  searchToggle: 'button:has-text("Search")',
+
+  /**
+   * Deep research mode toggle button.
+   * Enables comprehensive research mode.
+   */
+  researchToggle: 'button:has-text("Research")',
+
+  /**
+   * Agent mode toggle button.
+   * Enables autonomous task execution.
+   */
+  agentToggle: 'button:has-text("Agent")',
+
+  /**
+   * Canvas feature button.
+   * Opens the collaborative editing canvas.
+   */
+  canvasButton: 'button:has-text("Canvas")',
+
+  /**
+   * File attachment button.
+   * Opens file upload dialog.
+   */
+  attachButton: 'button[aria-label="Attach"]',
+
+  /**
+   * File input element for uploads.
+   * Hidden input triggered by attach button.
+   */
+  fileInput: 'input[type="file"]',
+};
