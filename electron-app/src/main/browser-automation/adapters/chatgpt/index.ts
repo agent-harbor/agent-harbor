@@ -30,7 +30,13 @@ import {
   type ChatSummary,
   type LoginStatus,
 } from '../types.js';
-import { chatGptSelectors, chatGptAuthSelectors, chatGptHistorySelectors } from './selectors.js';
+import {
+  chatGptSelectors,
+  chatGptAuthSelectors,
+  chatGptHistorySelectors,
+  chatGptFeatureSelectors,
+} from './selectors.js';
+import { ChatError } from '../errors.js';
 
 /**
  * ChatGPT adapter for browser automation.
@@ -876,6 +882,178 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       this,
       frame,
     );
+  }
+
+  // ============================================================================
+  // Model Selection (M-ChatGPT-6)
+  // ============================================================================
+
+  /**
+   * Default timeout for model selection operations (ms).
+   */
+  private static readonly MODEL_SELECTION_TIMEOUT_MS = 10000;
+
+  /**
+   * Get the currently selected model.
+   *
+   * Extracts the current model from the model selector button.
+   * The button displays the model name, which is mapped back to the model ID.
+   *
+   * ChatGPT's model selector button typically contains:
+   * - The current model name as text content (e.g., "GPT-4o", "GPT-4o mini")
+   * - A data attribute indicating the model ID
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @returns The model ID (e.g., 'gpt-4o', 'gpt-4o-mini') or null if not determinable
+   */
+  async currentModel(frame: Frame): Promise<string | null> {
+    // Find the model selector button using the feature selector
+    const modelSelectorButton = await frame.$(chatGptFeatureSelectors.modelSelectorButton);
+
+    if (!modelSelectorButton) {
+      // Model selector not found - might be on a page without it
+      return null;
+    }
+
+    // Try to get the model ID from a data attribute first (most reliable)
+    // ChatGPT might use data-testid="model-option-gpt-4o" or similar on the selected option
+    const dataModel = await modelSelectorButton.getAttribute('data-current-model');
+    if (dataModel) {
+      return dataModel;
+    }
+
+    // Fall back to extracting from text content and mapping to model ID
+    const textContent = await modelSelectorButton.textContent();
+    if (!textContent) {
+      return null;
+    }
+
+    // Normalize the display name and map to model ID
+    const displayName = textContent.trim().toLowerCase();
+
+    // Map display names to model IDs
+    // This mapping should match the availableModels() definitions
+    const displayNameToId: Record<string, string> = {
+      'gpt-4o': 'gpt-4o',
+      'gpt-4o mini': 'gpt-4o-mini',
+      'gpt-4o-mini': 'gpt-4o-mini',
+      o1: 'o1',
+      o3: 'o3',
+    };
+
+    // Try exact match first
+    if (displayNameToId[displayName]) {
+      return displayNameToId[displayName];
+    }
+
+    // Try partial match (button might contain extra text like icons)
+    for (const [name, id] of Object.entries(displayNameToId)) {
+      if (displayName.includes(name)) {
+        return id;
+      }
+    }
+
+    // Could not determine the current model
+    return null;
+  }
+
+  /**
+   * Select a specific model by clicking the model selector dropdown and choosing the option.
+   *
+   * This method:
+   * 1. Clicks the model selector button to open the dropdown
+   * 2. Waits for the dropdown to appear
+   * 3. Clicks the model option matching the requested modelId
+   * 4. Waits for the dropdown to close (model selection applied)
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @param modelId - The ID of the model to select (e.g., 'gpt-4o', 'gpt-4o-mini', 'o1', 'o3')
+   * @throws ChatError with code 'ElementNotFound' if model selector or option not found
+   * @throws ChatError with code 'Timeout' if dropdown doesn't appear or close in time
+   */
+  async selectModel(frame: Frame, modelId: string): Promise<void> {
+    // Verify the model is valid
+    const validModels = this.availableModels();
+    const targetModel = validModels.find(m => m.id === modelId);
+    if (!targetModel) {
+      throw new ChatError(
+        'ServiceError',
+        `Invalid model ID: ${modelId}. Valid models: ${validModels.map(m => m.id).join(', ')}`,
+        { modelId, validModels: validModels.map(m => m.id) },
+      );
+    }
+
+    // Step 1: Click the model selector button to open the dropdown
+    const modelSelectorButton = await frame.$(chatGptFeatureSelectors.modelSelectorButton);
+    if (!modelSelectorButton) {
+      throw ChatError.elementNotFound(
+        'Model selector button',
+        chatGptFeatureSelectors.modelSelectorButton,
+      );
+    }
+
+    await modelSelectorButton.click();
+
+    // Step 2: Wait for the dropdown to appear
+    // The model options are identified by data-testid="model-option-{modelId}"
+    // The modelOptionPrefix is '[data-testid="model-option-"]', so we need to insert the modelId
+    // before the closing bracket
+    const modelOptionSelector = `[data-testid="model-option-${modelId}"]`;
+
+    try {
+      await frame.waitForSelector(modelOptionSelector, {
+        state: 'visible',
+        timeout: ChatGptAdapter.MODEL_SELECTION_TIMEOUT_MS,
+      });
+    } catch {
+      // Dropdown didn't appear or model option not found
+      // Try to close any open dropdown and throw error
+      const page = frame.page();
+      if (page) {
+        await page.keyboard.press('Escape');
+      }
+      throw ChatError.elementNotFound(`Model option for ${modelId}`, modelOptionSelector);
+    }
+
+    // Step 3: Click the model option
+    const modelOption = await frame.$(modelOptionSelector);
+    if (!modelOption) {
+      // Should not happen since we waited for it, but handle defensively
+      const page = frame.page();
+      if (page) {
+        await page.keyboard.press('Escape');
+      }
+      throw ChatError.elementNotFound(`Model option for ${modelId}`, modelOptionSelector);
+    }
+
+    await modelOption.click();
+
+    // Step 4: Wait for the dropdown to close
+    // The dropdown should close automatically after selection
+    // We verify by checking that the model option is no longer visible
+    try {
+      await frame.waitForSelector(modelOptionSelector, {
+        state: 'hidden',
+        timeout: ChatGptAdapter.MODEL_SELECTION_TIMEOUT_MS,
+      });
+    } catch {
+      // Dropdown didn't close - this might be okay if the selection still worked
+      // Log a warning but don't fail
+      console.warn('Model selection dropdown may not have closed properly');
+    }
+
+    // Verify the selection was applied by checking currentModel
+    // Wait a brief moment for the UI to update
+    await frame.page()?.waitForTimeout(100);
+
+    const selectedModel = await this.currentModel(frame);
+    if (selectedModel !== modelId) {
+      // Selection might not have been applied correctly
+      // Log a warning but don't fail (UI might show different format)
+      console.warn(
+        `Model selection may not have applied. Expected: ${modelId}, Got: ${selectedModel}`,
+      );
+    }
   }
 }
 
