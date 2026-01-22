@@ -217,7 +217,7 @@ test-rust-shard shard total *args: build-rust-test-binaries
 # Usage: just test-rust-archive-shard <shard> <total>
 # Example: just test-rust-archive-shard 1 2  (runs shard 1 of 2 from archive)
 test-rust-archive-shard shard total *args: build-rust-test-binaries
-    ./scripts/test-archive-shard.sh {{shard}} {{total}} {{args}}
+    ./scripts/test-archive-shard.sh {{shard}} {{total}} --create --clean-target {{args}}
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:

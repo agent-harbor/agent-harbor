@@ -301,15 +301,7 @@ jobs:
         run: |
           if [ "${{ matrix.name }}" = "x86_64-linux" ]; then
             # Use the nextest archive for Linux (downloaded from R2)
-            # --workspace-remap maps the build machine's workspace path to current directory
-            # --extract-to . extracts binaries to target/debug/ where tests expect them
-            # --extract-overwrite allows extraction even if target/ exists from prior steps
-            cargo nextest run \
-              --archive-file tests.tar.zst \
-              --workspace-remap "$PWD" \
-              --extract-to . \
-              --extract-overwrite \
-              --partition hash:${{ matrix.shard }}/${{ matrix.total }}
+            ./scripts/test-archive-shard.sh ${{ matrix.shard }} ${{ matrix.total }} --archive tests.tar.zst
           else
             # Fall back to building and running tests for other platforms (macOS)
             just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
