@@ -25,8 +25,8 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
-import { ApiClient, type SessionEvent } from './api/client.js';
-import { SSEClient } from './api/sse.js';
+import { ApiClient, type SessionEvent } from '@agent-harbor/rest-client';
+import { SSEClient } from '@agent-harbor/sse-client';
 import { DumpRecorder, createDumpPath } from './dump/recorder.js';
 import { generateSummary } from './dump/summary.js';
 import { StartupAgent } from './phases/startup.js';

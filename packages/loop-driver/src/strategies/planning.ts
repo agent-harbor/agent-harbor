@@ -26,16 +26,20 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { collectSessionEvents } from '../api/sse.js';
-import { parseStatusFileFromPath, getCurrentMilestone } from '../status-file/parser.js';
-import { writeStatusFileToPath, advanceToNextMilestone } from '../status-file/writer.js';
+import { collectSessionEvents } from '@agent-harbor/sse-client';
+import {
+  parseStatusFileFromPath,
+  getCurrentMilestone,
+  writeStatusFileToPath,
+  advanceToNextMilestone,
+  type StatusFile,
+  type Milestone,
+} from '@agent-harbor/status-file';
 import { buildPlanningPrompt } from '../prompts/planning-prompt.js';
 import type {
   ExecutionStrategy,
   StrategyExecutionContext,
   StrategyResult,
-  StatusFile,
-  Milestone,
   SupervisorDecision,
   SessionRole,
   CreateTaskRequest,

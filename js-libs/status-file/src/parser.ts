@@ -17,7 +17,9 @@ import type {
   SourceFileEntry,
   StatusFile,
   VerificationEntry,
-} from '../types.js';
+  VerificationStatus,
+} from './types.js';
+import { StatusFileParseError } from './types.js';
 
 // =============================================================================
 // Types
@@ -30,30 +32,23 @@ interface PropertyDrawer {
   [key: string]: string;
 }
 
-/**
- * Error thrown when parsing fails.
- */
-export class StatusFileParseError extends Error {
-  constructor(
-    message: string,
-    public readonly line?: number,
-    public readonly context?: string,
-  ) {
-    super(line ? `Line ${line}: ${message}` : message);
-    this.name = 'StatusFileParseError';
-  }
-}
-
 // =============================================================================
 // Parser Implementation
 // =============================================================================
 
 /**
- * Parses a status.org file into structured data.
+ * Parses a status.org file content into structured data.
  *
  * @param content - Raw content of the status file
  * @returns Parsed status file structure
  * @throws StatusFileParseError if parsing fails
+ *
+ * @example
+ * ```typescript
+ * const content = await fs.readFile('project.status.org', 'utf-8');
+ * const statusFile = parseStatusFile(content);
+ * console.log(statusFile.milestones);
+ * ```
  */
 export function parseStatusFile(content: string): StatusFile {
   const lines = content.split('\n');
@@ -171,8 +166,8 @@ export function parseStatusFile(content: string): StatusFile {
             verification = parseVerification(lines, currentLine);
             currentLine = skipUntilNextSection(lines, currentLine);
           } else if (subsectionName.toLowerCase() === 'implementation details') {
-            const { content, endLine } = parseMultilineContent(lines, currentLine);
-            implementationDetails = content;
+            const { content: detailContent, endLine } = parseMultilineContent(lines, currentLine);
+            implementationDetails = detailContent;
             currentLine = endLine;
           } else if (subsectionName.toLowerCase() === 'key source files') {
             keySourceFiles = parseSourceFiles(lines, currentLine);
@@ -234,6 +229,11 @@ export function parseStatusFile(content: string): StatusFile {
  *
  * @param filePath - Path to the status.org file
  * @returns Parsed status file structure
+ *
+ * @example
+ * ```typescript
+ * const statusFile = await parseStatusFileFromPath('./project.status.org');
+ * ```
  */
 export async function parseStatusFileFromPath(filePath: string): Promise<StatusFile> {
   const content = await fs.readFile(filePath, 'utf-8');
@@ -339,16 +339,13 @@ function parseDeliverables(lines: string[], startLine: number): Deliverable[] {
 }
 
 /**
- * Parses a verification section with YAML-like entries.
- */
-/**
  * Creates a VerificationEntry handling the optional file field correctly
  * for exactOptionalPropertyTypes mode.
  */
 function createVerificationEntry(
   testName: string,
   description: string,
-  status: VerificationEntry['status'],
+  status: VerificationStatus,
   file: string | undefined,
 ): VerificationEntry {
   const entry: VerificationEntry = {
@@ -362,6 +359,9 @@ function createVerificationEntry(
   return entry;
 }
 
+/**
+ * Parses a verification section with YAML-like entries.
+ */
 function parseVerification(lines: string[], startLine: number): VerificationEntry[] {
   const entries: VerificationEntry[] = [];
   let currentLine = startLine;
@@ -369,7 +369,7 @@ function parseVerification(lines: string[], startLine: number): VerificationEntr
   // Track current entry being built
   let testName: string | undefined;
   let description: string | undefined;
-  let status: VerificationEntry['status'] | undefined;
+  let status: VerificationStatus | undefined;
   let file: string | undefined;
 
   const saveEntry = () => {
@@ -410,7 +410,7 @@ function parseVerification(lines: string[], startLine: number): VerificationEntr
       } else if (lowerKey === 'description') {
         description = value?.trim();
       } else if (lowerKey === 'status') {
-        status = value?.trim() as VerificationEntry['status'];
+        status = value?.trim() as VerificationStatus;
       } else if (lowerKey === 'file') {
         file = value?.trim();
       }

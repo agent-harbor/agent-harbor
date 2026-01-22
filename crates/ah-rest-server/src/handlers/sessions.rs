@@ -2,9 +2,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Session management endpoints
+//!
+//! A **Session** is a single agent execution, optionally within a **Task**.
+//! Sessions can be:
+//! - Standalone: Created without a task_id for simple, one-off executions
+//! - Task-bound: Created with a task_id for multi-session long-horizon tasks
+//!
+//! The POST /api/v1/sessions endpoint allows the loop driver to create sessions
+//! for each phase of the loop (implementation, coordinator, reviewer, supervisor).
 
 use crate::ServerResult;
 use crate::error::ServerError;
+use crate::handlers::tasks::validate_workspace_path;
 use crate::state::AppState;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_rest_api_contract::*;
@@ -25,6 +34,140 @@ use tracing::warn;
 
 /// Maximum prompt size; mirrors ACP limits for parity with session/prompt.
 const MAX_CONTEXT_CHARS: usize = 16_000;
+
+/// Create a new session within a task
+///
+/// POST /api/v1/sessions
+///
+/// This endpoint allows creating sessions for each phase of a long-horizon task.
+/// Sessions can be:
+/// - Standalone: Created without a task_id for simple, one-off executions
+/// - Task-bound: Created with a task_id for multi-session long-horizon tasks
+///
+/// When task_id is provided, the session inherits workspace settings from the task
+/// unless explicitly overridden. The role field identifies the session's function
+/// in the loop (implementation, coordinator, reviewer, supervisor).
+#[utoipa::path(
+    post,
+    path = "/api/v1/sessions",
+    request_body = CreateSessionRequest,
+    responses(
+        (status = 201, description = "Session created successfully", body = CreateSessionResponse),
+        (status = 400, description = "Invalid request"),
+        (status = 404, description = "Task not found (if task_id provided)"),
+        (status = 500, description = "Internal server error")
+    )
+)]
+pub async fn create_session(
+    State(state): State<AppState>,
+    Json(request): Json<CreateSessionRequest>,
+) -> ServerResult<Json<CreateSessionResponse>> {
+    use ah_local_db::models::{
+        LoopTaskId, LoopTaskStore, SessionRecord, SessionStore as DbSessionStore,
+    };
+
+    // Validate prompt is not empty
+    if request.prompt.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "Prompt cannot be empty".to_string(),
+        ));
+    }
+
+    // Determine workspace path - either from request or inherited from task
+    let workspace_path = if let Some(ref task_id_str) = request.task_id {
+        let task_id: i64 = task_id_str
+            .parse()
+            .map_err(|_| ServerError::BadRequest(format!("Invalid task ID: {}", task_id_str)))?;
+
+        let conn = state.db.connection().lock().map_err(|e| {
+            ServerError::Internal(format!("Failed to get database connection: {}", e))
+        })?;
+
+        let task_store = LoopTaskStore::new(&conn);
+        let task = task_store
+            .get(LoopTaskId(task_id))
+            .map_err(|e| {
+                tracing::error!(error = %e, task_id = task_id, "Failed to get task");
+                ServerError::Internal(format!("Failed to get task: {}", e))
+            })?
+            .ok_or_else(|| ServerError::TaskNotFound(task_id_str.clone()))?;
+
+        // Use request workspace_path if provided, otherwise inherit from task
+        request.workspace_path.clone().or(task.workspace_path)
+    } else {
+        request.workspace_path.clone()
+    };
+
+    // Validate workspace path if provided
+    if let Some(ref ws_path) = workspace_path {
+        validate_workspace_path(ws_path, &state.config.execution).map_err(|e| {
+            tracing::warn!(
+                workspace_path = %ws_path,
+                error = %e,
+                "Workspace path validation failed - rejecting session creation"
+            );
+            ServerError::BadRequest(e)
+        })?;
+    }
+
+    // Generate a session ID
+    let session_id = uuid::Uuid::new_v4().to_string();
+
+    // Create the session record
+    let conn =
+        state.db.connection().lock().map_err(|e| {
+            ServerError::Internal(format!("Failed to get database connection: {}", e))
+        })?;
+
+    let session_store = DbSessionStore::new(&conn);
+
+    let session_record = SessionRecord {
+        id: session_id.clone(),
+        repo_id: None,
+        workspace_id: None,
+        agent_id: None,
+        runtime_id: None,
+        multiplexer_kind: None,
+        mux_session: None,
+        mux_window: None,
+        pane_left: None,
+        pane_right: None,
+        pid_agent: None,
+        status: "queued".to_string(),
+        log_path: None,
+        workspace_path: workspace_path.clone(),
+        started_at: chrono::Utc::now().to_rfc3339(),
+        ended_at: None,
+        agent_config: request.agent.as_ref().map(|a| serde_json::to_string(a).unwrap_or_default()),
+        runtime_config: None,
+        loop_task_id: request.task_id.as_ref().and_then(|id| id.parse().ok()),
+        session_role: request.role.clone(),
+        session_iteration: None, // Could be populated from task's current iteration
+    };
+
+    session_store.insert(&session_record).map_err(|e| {
+        tracing::error!(error = %e, session_id = %session_id, "Failed to create session");
+        ServerError::Internal(format!("Failed to create session: {}", e))
+    })?;
+
+    tracing::info!(
+        session_id = %session_id,
+        task_id = ?request.task_id,
+        role = ?request.role,
+        "Created session"
+    );
+
+    Ok(Json(CreateSessionResponse {
+        session_id: session_id.clone(),
+        task_id: request.task_id,
+        status: SessionStatus::Queued,
+        links: SessionLinks {
+            self_link: format!("/api/v1/sessions/{}", session_id),
+            events: format!("/api/v1/sessions/{}/events", session_id),
+            logs: format!("/api/v1/sessions/{}/logs", session_id),
+        },
+    }))
+}
 
 /// List sessions with optional filtering
 pub async fn list_sessions(

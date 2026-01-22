@@ -1,0 +1,38 @@
+{
+  "name": "@agent-harbor/rest-client",
+  "version": "0.1.0",
+  "description": "Shared REST API client for Agent Harbor",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc --watch",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "keywords": [
+    "agent-harbor",
+    "rest-client",
+    "api-client"
+  ],
+  "author": "Schelling Point Labs Inc",
+  "license": "AGPL-3.0-only",
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

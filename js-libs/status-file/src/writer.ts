@@ -17,7 +17,7 @@ import type {
   SourceFileEntry,
   StatusFile,
   VerificationEntry,
-} from '../types.js';
+} from './types.js';
 
 // =============================================================================
 // Writer Implementation
@@ -28,6 +28,12 @@ import type {
  *
  * @param statusFile - Structured status file data
  * @returns Org-mode formatted string
+ *
+ * @example
+ * ```typescript
+ * const content = writeStatusFile(statusFile);
+ * await fs.writeFile('project.status.org', content);
+ * ```
  */
 export function writeStatusFile(statusFile: StatusFile): string {
   const lines: string[] = [];
@@ -88,6 +94,11 @@ export function writeStatusFile(statusFile: StatusFile): string {
  *
  * @param filePath - Path to write the file
  * @param statusFile - Structured status file data
+ *
+ * @example
+ * ```typescript
+ * await writeStatusFileToPath('./project.status.org', statusFile);
+ * ```
  */
 export async function writeStatusFileToPath(
   filePath: string,
@@ -272,7 +283,7 @@ export function updateMilestone(
  *
  * @param statusFile - Status file to update
  * @param milestoneId - ID of milestone containing the deliverable
- * @param deliverableIndex - Index of the deliverable
+ * @param deliverableIndex - Index of the deliverable (0-based)
  * @returns Updated status file (new instance)
  */
 export function markDeliverableCompleted(
@@ -383,7 +394,7 @@ export function addOutstandingTask(
  *
  * @param statusFile - Status file to update
  * @param milestoneId - ID of milestone
- * @param taskIndex - Index of task to remove
+ * @param taskIndex - Index of task to remove (0-based)
  * @returns Updated status file (new instance)
  */
 export function removeOutstandingTask(
@@ -467,4 +478,54 @@ export function appendImplementationDetails(
     : additionalDetails;
 
   return updateImplementationDetails(statusFile, milestoneId, newDetails);
+}
+
+/**
+ * Adds a new deliverable to a milestone.
+ *
+ * @param statusFile - Status file to update
+ * @param milestoneId - ID of milestone
+ * @param description - Deliverable description
+ * @returns Updated status file (new instance)
+ */
+export function addDeliverable(
+  statusFile: StatusFile,
+  milestoneId: string,
+  description: string,
+): StatusFile {
+  return {
+    ...statusFile,
+    milestones: statusFile.milestones.map(m => {
+      if (m.id !== milestoneId) return m;
+      return {
+        ...m,
+        deliverables: [...m.deliverables, { description, completed: false }],
+      };
+    }),
+  };
+}
+
+/**
+ * Adds a new verification entry to a milestone.
+ *
+ * @param statusFile - Status file to update
+ * @param milestoneId - ID of milestone
+ * @param entry - Verification entry (without file initially)
+ * @returns Updated status file (new instance)
+ */
+export function addVerificationEntry(
+  statusFile: StatusFile,
+  milestoneId: string,
+  entry: Omit<VerificationEntry, 'file'>,
+): StatusFile {
+  return {
+    ...statusFile,
+    milestones: statusFile.milestones.map(m => {
+      if (m.id !== milestoneId) return m;
+      return {
+        ...m,
+        verification: [...m.verification, entry],
+      };
+    }),
+  };
 }

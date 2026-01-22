@@ -96,54 +96,59 @@ impl Server {
             .route("/healthz", get(handlers::health::health_check))
             .route("/readyz", get(handlers::health::readiness_check))
             .route("/version", get(handlers::health::version))
-            // Task management (legacy single-session tasks)
+            // Task management
+            // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
             .route("/tasks", post(handlers::tasks::create_task))
-            // Loop Task management (M10: multi-session loop tasks)
-            .route("/loop-tasks", post(handlers::loop_tasks::create_loop_task))
-            .route("/loop-tasks", get(handlers::loop_tasks::list_loop_tasks))
-            .route("/loop-tasks/:id", get(handlers::loop_tasks::get_loop_task))
+            // GET /tasks - list tasks with optional filtering
+            .route("/tasks", get(handlers::tasks::list_tasks))
+            // GET /tasks/{id} - get task details
+            .route("/tasks/:id", get(handlers::tasks::get_task))
+            // GET /tasks/{id}/sessions - list sessions for a task
             .route(
-                "/loop-tasks/:id/sessions",
-                get(handlers::loop_tasks::get_loop_task_sessions),
+                "/tasks/:id/sessions",
+                get(handlers::tasks::get_task_sessions),
             )
-            .route(
-                "/loop-tasks/:id/pause",
-                post(handlers::loop_tasks::pause_loop_task),
-            )
-            .route(
-                "/loop-tasks/:id/resume",
-                post(handlers::loop_tasks::resume_loop_task),
-            )
-            .route(
-                "/loop-tasks/:id",
-                delete(handlers::loop_tasks::cancel_loop_task),
-            )
+            // POST /tasks/{id}/pause - pause a task
+            .route("/tasks/:id/pause", post(handlers::tasks::pause_task))
+            // POST /tasks/{id}/resume - resume a paused task
+            .route("/tasks/:id/resume", post(handlers::tasks::resume_task))
+            // DELETE /tasks/{id} - cancel a task
+            .route("/tasks/:id", delete(handlers::tasks::cancel_task))
             // Feedback management (M11: Human Feedback Database & API)
+            // POST /tasks/{id}/feedback - create feedback request
             .route(
-                "/loop-tasks/:id/feedback",
+                "/tasks/:id/feedback",
                 post(handlers::feedback::create_feedback),
             )
+            // GET /tasks/{id}/feedback - list feedback requests
             .route(
-                "/loop-tasks/:id/feedback",
+                "/tasks/:id/feedback",
                 get(handlers::feedback::list_feedback),
             )
+            // GET /tasks/{id}/feedback/{fid} - get feedback request details
             .route(
-                "/loop-tasks/:id/feedback/:fid",
+                "/tasks/:id/feedback/:fid",
                 get(handlers::feedback::get_feedback),
             )
+            // POST /tasks/{id}/feedback/{fid}/respond - submit response
             .route(
-                "/loop-tasks/:id/feedback/:fid/respond",
+                "/tasks/:id/feedback/:fid/respond",
                 post(handlers::feedback::respond_to_feedback),
             )
+            // DELETE /tasks/{id}/feedback/{fid} - withdraw request
             .route(
-                "/loop-tasks/:id/feedback/:fid",
+                "/tasks/:id/feedback/:fid",
                 delete(handlers::feedback::withdraw_feedback),
             )
+            // GET /tasks/{id}/feedback/{fid}/content/* - serve feedback HTML content
             .route(
-                "/loop-tasks/:id/feedback/:fid/content/*path",
+                "/tasks/:id/feedback/:fid/content/*path",
                 get(handlers::feedback::serve_feedback_content),
             )
             // Session management
+            // POST /sessions - create a new session within a task
+            .route("/sessions", post(handlers::sessions::create_session))
+            // GET /sessions - list sessions
             .route("/sessions", get(handlers::sessions::list_sessions))
             .route("/sessions/:id", get(handlers::sessions::get_session))
             .route("/sessions/:id", put(handlers::sessions::update_session))

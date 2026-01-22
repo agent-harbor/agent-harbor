@@ -17,6 +17,42 @@
 
 import { z } from 'zod';
 
+// Re-export types from shared packages for convenience
+import type {
+  StatusFile,
+  Milestone,
+  Deliverable,
+  VerificationEntry,
+  SourceFileEntry,
+} from '@agent-harbor/status-file';
+
+import type {
+  Repository,
+  Runtime,
+  Agent as AgentConfig,
+  Delivery,
+  OutputConfig,
+  CreateTaskRequest,
+  CreateTaskResponse,
+} from '@agent-harbor/rest-client';
+
+// Re-export for backwards compatibility
+export type {
+  StatusFile,
+  Milestone,
+  Deliverable,
+  VerificationEntry,
+  SourceFileEntry,
+  Repository,
+  Delivery,
+  OutputConfig,
+  CreateTaskRequest,
+  CreateTaskResponse,
+};
+
+export type { AgentConfig };
+export type { Runtime };
+
 // =============================================================================
 // Strategy Types
 // =============================================================================
@@ -466,106 +502,9 @@ export const StartupDecisionSchema = z.object({
 });
 
 // =============================================================================
-// Status File Types
+// Status File Types (re-exported from @agent-harbor/status-file)
 // =============================================================================
-
-/**
- * Structured representation of a status.org file.
- *
- * @see specs/Public/Status-Files.md
- */
-export interface StatusFile {
-  /** Title from #+TITLE header */
-  title: string;
-
-  /** Document-level properties */
-  document: {
-    nextSteps: string;
-    lastUpdated: string;
-    currentMilestone: string;
-  };
-
-  /** Introduction section */
-  introduction: {
-    initiativeGoals: string;
-    relatedSpecs: string[];
-    content: string;
-  };
-
-  /** Milestones array */
-  milestones: Milestone[];
-
-  /** Optional references section */
-  references?: string[];
-}
-
-/**
- * A milestone in the status file.
- */
-export interface Milestone {
-  /** Milestone ID (e.g., 'M0', 'M1') */
-  id: string;
-
-  /** Milestone name */
-  name: string;
-
-  /** Milestone status */
-  status: 'planned' | 'in_progress' | 'completed' | 'blocked';
-
-  /** Deliverables with completion status */
-  deliverables: Deliverable[];
-
-  /** Verification entries */
-  verification: VerificationEntry[];
-
-  /** Implementation details (may be empty for planned milestones) */
-  implementationDetails: string;
-
-  /** Key source files */
-  keySourceFiles: SourceFileEntry[];
-
-  /** Outstanding tasks */
-  outstandingTasks: string[];
-}
-
-/**
- * A deliverable item in a milestone.
- */
-export interface Deliverable {
-  /** Deliverable description */
-  description: string;
-
-  /** Whether the deliverable is completed */
-  completed: boolean;
-}
-
-/**
- * A verification entry in a milestone.
- */
-export interface VerificationEntry {
-  /** Test name (must be greppable) */
-  testName: string;
-
-  /** Human-readable description */
-  description: string;
-
-  /** Test status */
-  status: 'pending' | 'passing' | 'failing';
-
-  /** Path to file containing the test (required when not pending) */
-  file?: string;
-}
-
-/**
- * A key source file entry.
- */
-export interface SourceFileEntry {
-  /** Path to the source file */
-  path: string;
-
-  /** Description of what the file does */
-  description: string;
-}
+// See types imported at top of file
 
 // =============================================================================
 // Event Types (for SSE)
@@ -814,37 +753,8 @@ export interface StrategySession {
   status: string;
 }
 
-/**
- * Create task request type for strategies.
- */
-export interface CreateTaskRequest {
-  prompt: string;
-  repo: Repository;
-  runtime: Runtime;
-  agent: AgentConfig;
-  workspace_path?: string;
-  working_copy_mode?: string;
-  delivery?: Delivery;
-  output: OutputConfig;
-  labels?: Record<string, string>;
-  webhooks?: Array<{
-    event: string;
-    url: string;
-  }>;
-}
-
-/**
- * Create task response type for strategies.
- */
-export interface CreateTaskResponse {
-  session_ids: string[];
-  status: string;
-  links: {
-    self: string;
-    events: string;
-    logs: string;
-  };
-}
+// CreateTaskRequest and CreateTaskResponse are imported from @agent-harbor/rest-client
+// and re-exported at the top of this file.
 
 /**
  * Dump recorder interface for strategies.
@@ -901,64 +811,6 @@ export interface StrategyResult {
 }
 
 // =============================================================================
-// API Response Types (reused from webui/app/src/lib/api.ts)
+// API Response Types (re-exported from @agent-harbor/rest-client)
 // =============================================================================
-
-/**
- * Repository configuration for task creation.
- */
-export interface Repository {
-  mode: 'git' | 'upload' | 'none';
-  url?: string;
-  branch?: string;
-  commit?: string;
-}
-
-/**
- * Runtime configuration for task creation.
- */
-export interface Runtime {
-  type: 'devcontainer' | 'local' | 'disabled';
-  devcontainerPath?: string;
-  resources?: {
-    cpu?: number;
-    memoryMiB?: number;
-  };
-}
-
-/**
- * Agent configuration for task creation.
- */
-export interface AgentConfig {
-  type: string;
-  version: string;
-  settings?: Record<string, unknown>;
-}
-
-/**
- * Delivery configuration for task creation.
- */
-export interface Delivery {
-  mode: 'pr' | 'branch' | 'patch';
-  targetBranch?: string;
-}
-
-/**
- * Output configuration for task creation.
- */
-export interface OutputConfig {
-  format: 'text' | 'basic-text' | 'json' | 'stream-json';
-  flavor: 'native' | 'ah';
-  nonInteractive?: boolean;
-}
-
-/**
- * API error response.
- */
-export interface ApiError {
-  type: string;
-  title: string;
-  status: number;
-  detail: string;
-  errors?: Record<string, string[]>;
-}
+// See types imported at top of file

@@ -37,6 +37,13 @@ export default defineConfig(
         projectService: {
           noWarnOnMultipleProjects: true,
           defaultProject: 'tsconfig.eslint.json',
+          // Allow test files and config files that are not in any tsconfig.json
+          allowDefaultProject: [
+            'packages/loop-driver/tests/*.ts',
+            'packages/loop-driver/vitest.config.ts',
+            'js-libs/*/tests/*.ts',
+            'js-libs/*/vitest.config.ts',
+          ],
         },
       },
     },
@@ -48,17 +55,6 @@ export default defineConfig(
         projectService: {
           noWarnOnMultipleProjects: true,
           defaultProject: 'webui/e2e-tests/tsconfig.json',
-        },
-      },
-    },
-  },
-  {
-    files: ['packages/loop-driver/**/*.{ts,tsx}'],
-    languageOptions: {
-      parserOptions: {
-        projectService: {
-          noWarnOnMultipleProjects: true,
-          allowDefaultProject: ['packages/loop-driver/tests/*.ts', 'packages/loop-driver/*.ts'],
         },
       },
     },

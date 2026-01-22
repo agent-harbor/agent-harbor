@@ -54,6 +54,8 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@agent-harbor/rest-client": "workspace:*",
+    "@agent-harbor/sse-client": "workspace:*",
     "@livestore/livestore": "^0.3.0",
     "@livestore/solid": "^0.3.0",
     "@solidjs/meta": "^0.29.4",

@@ -62,6 +62,9 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@agent-harbor/loop-driver@workspace:packages/loop-driver"
   dependencies:
+    "@agent-harbor/rest-client": "workspace:*"
+    "@agent-harbor/sse-client": "workspace:*"
+    "@agent-harbor/status-file": "workspace:*"
     "@types/eventsource": "npm:^1.1.15"
     "@types/node": "npm:^24.10.1"
     commander: "npm:^13.1.0"
@@ -100,6 +103,41 @@ __metadata:
     vite: "npm:^7.1.9"
     wrangler: "npm:^4.49.1"
     zod: "npm:^4.1.13"
+  languageName: unknown
+  linkType: soft
+
+"@agent-harbor/rest-client@workspace:*, @agent-harbor/rest-client@workspace:js-libs/rest-client":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/rest-client@workspace:js-libs/rest-client"
+  dependencies:
+    "@types/node": "npm:^24.10.1"
+    typescript: "npm:5.9.3"
+  languageName: unknown
+  linkType: soft
+
+"@agent-harbor/sse-client@workspace:*, @agent-harbor/sse-client@workspace:js-libs/sse-client":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/sse-client@workspace:js-libs/sse-client"
+  dependencies:
+    "@types/eventsource": "npm:^1.1.15"
+    "@types/node": "npm:^24.10.1"
+    eventsource: "npm:^3.0.6"
+    typescript: "npm:5.9.3"
+  peerDependencies:
+    "@agent-harbor/rest-client": ^0.1.0
+  peerDependenciesMeta:
+    "@agent-harbor/rest-client":
+      optional: true
+  languageName: unknown
+  linkType: soft
+
+"@agent-harbor/status-file@workspace:*, @agent-harbor/status-file@workspace:js-libs/status-file":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/status-file@workspace:js-libs/status-file"
+  dependencies:
+    "@types/node": "npm:^24.10.1"
+    typescript: "npm:5.9.3"
+    vitest: "npm:^3.1.4"
   languageName: unknown
   linkType: soft
 
@@ -5897,6 +5935,8 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "ah-webui-ssr-sidecar@workspace:webui/app"
   dependencies:
+    "@agent-harbor/rest-client": "workspace:*"
+    "@agent-harbor/sse-client": "workspace:*"
     "@eslint/js": "npm:^9.37.0"
     "@livestore/livestore": "npm:^0.3.0"
     "@livestore/solid": "npm:^0.3.0"

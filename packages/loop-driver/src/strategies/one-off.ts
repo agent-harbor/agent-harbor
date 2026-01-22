@@ -21,7 +21,7 @@
  * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M15 milestone
  */
 
-import { collectSessionEvents } from '../api/sse.js';
+import { collectSessionEvents } from '@agent-harbor/sse-client';
 import type { ExecutionStrategy, StrategyExecutionContext, StrategyResult } from '../types.js';
 
 // =============================================================================
