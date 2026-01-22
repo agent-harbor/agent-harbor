@@ -132,3 +132,18 @@ export {
   chatGptHistorySelectors,
   chatGptFeatureSelectors,
 } from './chatgpt/index.js';
+
+// Re-export Claude adapter and selectors
+export {
+  ClaudeAdapter,
+  claudeSelectors,
+  claudeAuthSelectors,
+  claudeHistorySelectors,
+  claudeThinkingSelectors,
+  claudeArtifactSelectors,
+  claudeFeatureSelectors,
+  claudeExportSelectors,
+  type ProjectInfo,
+  type McpServerInfo,
+  type ClaudeService,
+} from './claude/index.js';

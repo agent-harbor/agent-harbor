@@ -1,0 +1,313 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Claude.ai-specific DOM selectors for browser automation.
+ * These selectors target the Claude web interface elements using
+ * data-testid attributes where available, with fallbacks for stability.
+ *
+ * Key differences from ChatGPT:
+ * - Input is contenteditable (ProseMirror) rather than textarea
+ * - Extended thinking with visible thinking section
+ * - Artifacts panel for code/documents/React previews
+ * - Projects feature for Pro/Max users
+ *
+ * @see Claude.status.md for the full selector specification
+ */
+
+import { selector } from '../selector.js';
+
+/**
+ * Core selectors for Claude chat interface.
+ * These target the main input, buttons, and message containers.
+ */
+export const claudeSelectors = {
+  /**
+   * Main prompt input.
+   * Claude uses ProseMirror/contenteditable for the input field.
+   */
+  input: selector('[data-testid="prompt-textarea"]')
+    .withFallback('div[contenteditable="true"]')
+    .withFallback('.ProseMirror')
+    .withDescription('Main prompt input (contenteditable)'),
+
+  /**
+   * Send message button.
+   * Appears when text is entered in the input.
+   */
+  submit: selector('[data-testid="send-button"]')
+    .withFallback('button[aria-label="Send"]')
+    .withFallback('button:has-text("Send")')
+    .withDescription('Send message button'),
+
+  /**
+   * Stop generation button.
+   * Visible only during response streaming.
+   */
+  stop: selector('[data-testid="stop-button"]')
+    .withFallback('button[aria-label="Stop"]')
+    .withDescription('Stop generation button'),
+
+  /**
+   * Assistant message container.
+   * Contains the response content from Claude.
+   */
+  responseContainer: selector('[data-message-role="assistant"]')
+    .withFallback('[data-testid="assistant-message"]')
+    .withDescription('Assistant message container'),
+
+  /**
+   * User message element.
+   * Contains messages sent by the user.
+   */
+  userMessage: selector('[data-message-role="user"]')
+    .withFallback('[data-testid="user-message"]')
+    .withDescription('User message'),
+
+  /**
+   * Assistant message element.
+   * Contains responses from Claude.
+   */
+  assistantMessage: selector('[data-message-role="assistant"]')
+    .withFallback('[data-testid="assistant-message"]')
+    .withDescription('Assistant message'),
+
+  /**
+   * System message element.
+   * Contains system-level messages.
+   */
+  systemMessage: selector('[data-message-role="system"]').withDescription('System message'),
+
+  /**
+   * Streaming indicator.
+   * The stop button's visibility indicates active streaming.
+   */
+  streamingIndicator: selector('[data-testid="stop-button"]')
+    .withFallback('[data-streaming="true"]')
+    .withDescription('Streaming indicator (stop button visible = streaming)'),
+};
+
+/**
+ * Authentication-related selectors for Claude.
+ * Used to detect login state and user profile information.
+ */
+export const claudeAuthSelectors = {
+  /**
+   * Selectors that indicate the user is logged in.
+   * Presence of any of these indicates authenticated state.
+   */
+  loggedIn: ['[data-testid="user-menu"]', '.user-avatar', '[data-testid="account-menu"]'],
+
+  /**
+   * Selectors that indicate the user is NOT logged in.
+   * Presence of any of these indicates unauthenticated state.
+   */
+  loggedOut: [
+    '[data-testid="login-with-google"]',
+    '[data-testid="email"]',
+    '[data-testid="continue"]',
+    'button:has-text("Log in")',
+    'button:has-text("Sign up")',
+  ],
+
+  /**
+   * URL for the settings page.
+   * Used for login verification.
+   */
+  settingsUrl: 'https://claude.ai/settings',
+
+  /**
+   * URL for usage statistics.
+   */
+  usageUrl: 'https://claude.ai/settings/usage',
+};
+
+/**
+ * Chat history sidebar selectors for Claude.
+ * Used to navigate and manage conversation history.
+ */
+export const claudeHistorySelectors = {
+  /**
+   * The chat history sidebar container.
+   */
+  sidebar: selector('[data-testid="conversation-list"]')
+    .withFallback('.conversation-sidebar')
+    .withFallback('nav.conversation-list')
+    .withDescription('Conversation history sidebar'),
+
+  /**
+   * Individual chat item in the sidebar.
+   * Each represents a conversation.
+   * Claude uses /chat/{uuid} URLs.
+   */
+  chatItem: selector('[data-testid="conversation-item"]')
+    .withFallback('a[href^="/chat/"]')
+    .withDescription('Individual chat item in sidebar'),
+
+  /**
+   * New chat button.
+   * Creates a fresh conversation.
+   */
+  newChat: selector('[data-testid="new-chat-button"]')
+    .withFallback('a[href="/new"]')
+    .withFallback('button:has-text("New chat")')
+    .withDescription('New chat button'),
+};
+
+/**
+ * Extended thinking selectors for Claude.
+ * Used to enable, configure, and observe thinking content.
+ * This is a Pro/Max feature.
+ */
+export const claudeThinkingSelectors = {
+  /**
+   * Thinking mode toggle button.
+   */
+  thinkingToggle: '[data-testid="thinking-toggle"]',
+
+  /**
+   * Thinking configuration dropdown.
+   */
+  thinkingDropdown: '[data-testid="thinking-dropdown"]',
+
+  /**
+   * Thinking content container.
+   * Shows the model's reasoning when thinking is enabled.
+   */
+  thinkingContent: '[data-testid="thinking-content"]',
+
+  /**
+   * Thinking section expand button.
+   * Collapses/expands the thinking section.
+   */
+  thinkingExpandButton: 'button:has-text("Thinking")',
+
+  /**
+   * Thinking container element.
+   */
+  thinkingContainer: '.thinking-container',
+
+  /**
+   * Budget input for thinking tokens.
+   */
+  thinkingBudgetInput: '[data-testid="thinking-budget-input"]',
+};
+
+/**
+ * Artifact selectors for Claude.
+ * Artifacts are standalone content pieces (code, documents, React components).
+ */
+export const claudeArtifactSelectors = {
+  /**
+   * Artifact panel (right-side panel for viewing artifacts).
+   */
+  panel: '[data-testid="artifact-panel"]',
+
+  /**
+   * Individual artifact container.
+   */
+  container: '[data-testid="artifact-container"]',
+
+  /**
+   * Artifact content area.
+   */
+  content: '[data-testid="artifact-content"]',
+
+  /**
+   * Artifact title element.
+   */
+  title: '[data-testid="artifact-title"]',
+
+  /**
+   * Run button for executable artifacts (React, HTML).
+   */
+  runButton: '[data-testid="artifact-run"]',
+
+  /**
+   * Copy button for artifact content.
+   */
+  copyButton: '[data-testid="artifact-copy"]',
+
+  /**
+   * Download button for artifacts.
+   */
+  downloadButton: '[data-testid="artifact-download"]',
+};
+
+/**
+ * Feature toggle and model selection selectors for Claude.
+ * Used to enable/disable features and select AI models.
+ */
+export const claudeFeatureSelectors = {
+  /**
+   * Model selector dropdown button.
+   * Opens the model selection menu.
+   */
+  modelSelector: '[data-testid="model-selector"]',
+
+  /**
+   * Model option for Claude Opus.
+   */
+  modelOptionOpus: '[data-testid="model-option-opus"]',
+
+  /**
+   * Model option for Claude Sonnet.
+   */
+  modelOptionSonnet: '[data-testid="model-option-sonnet"]',
+
+  /**
+   * Model option for Claude Haiku.
+   */
+  modelOptionHaiku: '[data-testid="model-option-haiku"]',
+
+  /**
+   * File upload button.
+   */
+  uploadButton: '[data-testid="upload-button"]',
+
+  /**
+   * File input element for uploads.
+   */
+  fileInput: 'input[type="file"]',
+
+  /**
+   * Project selector dropdown button.
+   * Used to select which project the conversation belongs to.
+   */
+  projectSelector: '[data-testid="project-selector"]',
+
+  /**
+   * Project list container.
+   */
+  projectList: '[data-testid="project-list"]',
+
+  /**
+   * Individual project item in the project list.
+   */
+  projectItem: '[data-testid="project-item"]',
+
+  /**
+   * Web search toggle button.
+   */
+  webSearchToggle: 'button:has-text("Web")',
+};
+
+/**
+ * Export/privacy settings selectors for Claude.
+ */
+export const claudeExportSelectors = {
+  /**
+   * Export button on the privacy settings page.
+   */
+  exportButton: 'button:has-text("Export")',
+
+  /**
+   * Request export button.
+   */
+  requestExportButton: '[data-testid="request-export-button"]',
+
+  /**
+   * Export settings page indicator.
+   */
+  exportSettingsPage: '[data-testid="privacy-settings"]',
+};
