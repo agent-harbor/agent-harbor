@@ -1,0 +1,11 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Integration tests for Agent Activity TUI functionality.
+//!
+//! This test crate verifies the Agent Activity TUI implementation matches
+//! its specifications and reference implementations.
+//!
+//! See `specs/Public/Agent-Activity-TUI-Tests.status.org` for the full test plan.
+
+mod theme;
