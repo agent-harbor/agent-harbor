@@ -1055,6 +1055,88 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       );
     }
   }
+
+  // ============================================================================
+  // Web Search Toggle (M-ChatGPT-7)
+  // ============================================================================
+
+  /**
+   * Check if web search is currently enabled.
+   *
+   * The web search toggle button uses aria-pressed to indicate its state:
+   * - aria-pressed="true" means web search is enabled
+   * - aria-pressed="false" means web search is disabled
+   *
+   * If the toggle doesn't have aria-pressed, we fall back to checking
+   * for CSS classes that might indicate active state (e.g., 'active', 'enabled').
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @returns True if web search is enabled, false otherwise
+   */
+  async isWebSearchEnabled(frame: Frame): Promise<boolean> {
+    // Find the search toggle button using the feature selector
+    const searchToggle = await frame.$(chatGptFeatureSelectors.searchToggle);
+
+    if (!searchToggle) {
+      // Toggle not found - web search is not available/enabled
+      return false;
+    }
+
+    // Check aria-pressed attribute (primary method)
+    const ariaPressed = await searchToggle.getAttribute('aria-pressed');
+    if (ariaPressed !== null) {
+      return ariaPressed === 'true';
+    }
+
+    // Fallback: check for active CSS class
+    const classList = await searchToggle.evaluate(el => Array.from(el.classList));
+    const activeClasses = ['active', 'enabled', 'selected', 'toggled', 'on'];
+    return activeClasses.some(cls => classList.includes(cls));
+  }
+
+  /**
+   * Enable or disable web search for responses.
+   *
+   * This method toggles the web search feature by:
+   * 1. Finding the search toggle button using the searchToggle selector
+   * 2. Checking the current state via aria-pressed attribute
+   * 3. Clicking the toggle if the current state differs from the desired state
+   *
+   * The toggle state persists for subsequent prompts until explicitly changed
+   * or the page is refreshed.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @param enabled - True to enable web search, false to disable
+   * @throws ChatError with code 'ElementNotFound' if search toggle is not found
+   */
+  async setWebSearch(frame: Frame, enabled: boolean): Promise<void> {
+    // Step 1: Find the search toggle button
+    const searchToggle = await frame.$(chatGptFeatureSelectors.searchToggle);
+
+    if (!searchToggle) {
+      throw ChatError.elementNotFound('Search toggle button', chatGptFeatureSelectors.searchToggle);
+    }
+
+    // Step 2: Check current state
+    const currentlyEnabled = await this.isWebSearchEnabled(frame);
+
+    // Step 3: Click if state differs from desired
+    if (currentlyEnabled !== enabled) {
+      await searchToggle.click();
+
+      // Wait a brief moment for the toggle state to update
+      await frame.page()?.waitForTimeout(100);
+
+      // Verify the toggle state changed
+      const newState = await this.isWebSearchEnabled(frame);
+      if (newState !== enabled) {
+        // State didn't change - this might indicate a UI issue
+        console.warn(
+          `Web search toggle may not have changed. Expected: ${enabled}, Got: ${newState}`,
+        );
+      }
+    }
+  }
 }
 
 // Re-export selectors for direct access
