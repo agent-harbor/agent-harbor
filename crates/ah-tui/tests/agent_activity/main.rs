@@ -13,5 +13,6 @@ mod diff;
 mod dimmed;
 mod fork_tooltip;
 mod hero_card;
+mod output_modal;
 mod pipeline;
 mod theme;
