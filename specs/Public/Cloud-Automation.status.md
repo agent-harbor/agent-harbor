@@ -1015,6 +1015,7 @@ pre-commit run --all-files
 | M-Claude-0–11  | ✅ Complete | 2026-01-22   |
 | M-Gemini-0–9   | ✅ Complete | 2026-01-22   |
 | M-Grok-0–10    | ✅ Complete | 2026-01-22   |
+| M2.C1–C5       | 🚧 Pending  | —            |
 | M3             | 🚧 Pending  | —            |
 | M4             | 🚧 Pending  | —            |
 
