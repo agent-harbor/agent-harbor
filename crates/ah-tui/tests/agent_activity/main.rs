@@ -15,6 +15,7 @@ mod dimmed;
 mod footer;
 mod fork_tooltip;
 mod hero_card;
+mod instructions_card;
 mod output_modal;
 mod pipeline;
 mod theme;

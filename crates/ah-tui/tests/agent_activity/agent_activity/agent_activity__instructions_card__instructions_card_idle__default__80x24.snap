@@ -1,0 +1,30 @@
+---
+source: crates/ah-tui/tests/agent_activity/instructions_card.rs
+expression: snapshot
+---
+╔════════════════════════════════════════════════════════════════════════════════╗
+║ Agent Activity  instructions-snap-idle                                         ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45% ║
+╚════════════════════════════════════════════════════════════════════════════════╝
