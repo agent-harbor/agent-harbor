@@ -29,6 +29,7 @@
 
 use ah_harness_vm::{VMConfig, VMInstance};
 use std::fs::{self, OpenOptions};
+use std::io::{Write, stderr};
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing::{Level, info};
@@ -210,8 +211,16 @@ async fn ubuntu_lifecycle() {
 
     // Print minimal output on success (as per CLAUDE.md guidelines).
     // The log file contains the full detailed output for debugging if needed.
-    eprintln!("ubuntu_lifecycle test passed. Log: {}, size: {} bytes",
-              log_file.display(), fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0));
+    let log_size = fs::metadata(&log_file).map(|metadata| metadata.len()).unwrap_or(0);
+    let mut stderr = stderr().lock();
+    if let Err(err) = writeln!(
+        stderr,
+        "ubuntu_lifecycle test passed. Log: {}, size: {} bytes",
+        log_file.display(),
+        log_size
+    ) {
+        info!("Failed to write success message to stderr: {err}");
+    }
 }
 
 /// Test that verifies VMConfig can be created with various configurations.
