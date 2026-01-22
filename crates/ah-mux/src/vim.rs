@@ -154,9 +154,14 @@ impl Multiplexer for VimMultiplexer {
                     let version_str = String::from_utf8_lossy(&output.stdout);
                     // Extract version from first line like "VIM - Vi IMproved 9.0"
                     version_str.lines().next().and_then(|line| {
-                        line.split_whitespace()
-                            .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
-                            .map(|s| s.to_string())
+                        line.split_whitespace().find_map(|token| {
+                            let trimmed = token.trim_start_matches(['v', 'V']);
+                            trimmed
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_numeric())
+                                .then(|| trimmed.to_string())
+                        })
                     })
                 } else {
                     None

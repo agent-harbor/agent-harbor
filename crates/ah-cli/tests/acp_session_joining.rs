@@ -869,15 +869,39 @@ async fn run_session_creator(
                 debug!("Session creator: prompt complete");
 
                 // Wait for scenario to complete
+                // Log progress while waiting so slow scenarios are diagnosable.
                 let deadline = Instant::now() + Duration::from_secs(10);
+                let mut last_status_log = Instant::now();
                 while Instant::now() < deadline {
                     sleep(Duration::from_millis(50)).await;
-                    if client_clone.tool_call_count() >= 3
-                        && client_clone.has_plan()
-                        && client_clone.has_completed_tool()
-                    {
+
+                    let tool_calls = client_clone.tool_call_count();
+                    let has_plan = client_clone.has_plan();
+                    let has_completed = client_clone.has_completed_tool();
+
+                    if last_status_log.elapsed() > Duration::from_secs(2) {
+                        debug!(
+                            "Session creator waiting: tool_calls={}/3, plan={}, completed={}",
+                            tool_calls, has_plan, has_completed
+                        );
+                        last_status_log = Instant::now();
+                    }
+
+                    if tool_calls >= 3 && has_plan && has_completed {
                         break;
                     }
+                }
+
+                if client_clone.tool_call_count() < 3
+                    || !client_clone.has_plan()
+                    || !client_clone.has_completed_tool()
+                {
+                    debug!(
+                        "Session creator timed out waiting for updates: tool_calls={}, plan={}, completed={}",
+                        client_clone.tool_call_count(),
+                        client_clone.has_plan(),
+                        client_clone.has_completed_tool()
+                    );
                 }
             }
 
@@ -949,15 +973,34 @@ async fn run_session_joiner(
 
             if wait_for_updates {
                 // Wait a bit to receive backlog and any live updates
+                // Emit periodic status during backlog waits to highlight stalls.
                 let deadline = Instant::now() + Duration::from_secs(5);
+                let mut last_status_log = Instant::now();
                 while Instant::now() < deadline {
                     sleep(Duration::from_millis(100)).await;
+                    let notification_count = client_clone.notification_count();
+
+                    if last_status_log.elapsed() > Duration::from_secs(2) {
+                        debug!(
+                            "Session joiner waiting: notifications={}",
+                            notification_count
+                        );
+                        last_status_log = Instant::now();
+                    }
+
                     // Stop early if we've received substantial backlog
-                    if client_clone.notification_count() >= 3 {
+                    if notification_count >= 3 {
                         // Give a moment for any remaining messages
                         sleep(Duration::from_millis(200)).await;
                         break;
                     }
+                }
+
+                if client_clone.notification_count() < 3 {
+                    debug!(
+                        "Session joiner timed out waiting for backlog: notifications={}",
+                        client_clone.notification_count()
+                    );
                 }
             }
 

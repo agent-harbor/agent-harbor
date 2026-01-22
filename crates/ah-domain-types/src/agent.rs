@@ -516,7 +516,7 @@ impl AcpLaunchCommand {
     ///
     /// This uses `shell-words` for basic tokenization so callers can pass
     /// full commands such as `mock-agent --scenario foo.yaml` or
-    /// `opencode acp`.
+    /// `opencode-local acp`.
     pub fn from_command_string(cmd: &str) -> Result<Self, String> {
         let mut parts = shell_words::split(cmd)
             .map_err(|e| format!("failed to parse ACP command \"{cmd}\": {e}"))?;

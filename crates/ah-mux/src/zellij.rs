@@ -7,7 +7,8 @@
 //! management and can optionally consume KDL layout files for defining
 //! complex pane arrangements.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use ah_mux_core::*;
 use tracing::{debug, error, info, instrument, warn};
@@ -60,6 +61,64 @@ impl ZellijMultiplexer {
 
         info!("Zellij multiplexer initialized successfully");
         Ok(Self)
+    }
+
+    /// Ensure a Zellij session exists before issuing action commands.
+    #[instrument(
+        skip(self),
+        fields(component = "ah-mux", operation = "zellij_ensure_session", session = %session_name)
+    )]
+    fn ensure_session(&self, session_name: &str) -> Result<(), MuxError> {
+        if self.session_exists(session_name) {
+            return Ok(());
+        }
+
+        debug!("Starting missing zellij session for action command");
+
+        let mut cmd = Command::new("zellij");
+        cmd.arg("--session")
+            .arg(session_name)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            error!(
+                component = "ah-mux",
+                operation = "zellij_ensure_session",
+                error = %e,
+                "Failed to start zellij session"
+            );
+            MuxError::Other(format!("Failed to start zellij session: {}", e))
+        })?;
+
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(300));
+            if self.session_exists(session_name) {
+                return Ok(());
+            }
+        }
+
+        let _ = child.try_wait();
+        Err(MuxError::CommandFailed(format!(
+            "zellij session creation failed for '{}'",
+            session_name
+        )))
+    }
+
+    fn session_exists(&self, session_name: &str) -> bool {
+        match self.list_windows(Some(session_name)) {
+            Ok(windows) => windows.iter().any(|window| window == session_name),
+            Err(error) => {
+                warn!(
+                    component = "ah-mux",
+                    operation = "zellij_session_exists",
+                    error = %error,
+                    "Failed to check zellij sessions"
+                );
+                false
+            }
+        }
     }
 }
 
@@ -326,6 +385,8 @@ impl Multiplexer for ZellijMultiplexer {
         let session_name =
             session_name_env.as_deref().unwrap_or_else(|| pane_to_session_name(pane));
 
+        self.ensure_session(session_name)?;
+
         // First, send the command text to the focused pane
         let mut write_chars_cmd = Command::new("zellij");
         write_chars_cmd
@@ -418,6 +479,8 @@ impl Multiplexer for ZellijMultiplexer {
         let session_name =
             session_name_env.as_deref().unwrap_or_else(|| pane_to_session_name(pane));
 
+        self.ensure_session(session_name)?;
+
         let output = Command::new("zellij")
             .arg("--session")
             .arg(session_name)
@@ -496,19 +559,23 @@ impl Multiplexer for ZellijMultiplexer {
         fields(component = "ah-mux", operation = "zellij_list_windows", title_substr = ?title_substr)
     )]
     fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-        let output = Command::new("zellij").arg("list-sessions").output().map_err(|e| {
-            error!(
-                component = "ah-mux",
-                operation = "zellij_list_windows",
-                error = %e,
-                "Failed to run zellij list-sessions"
-            );
-            if e.kind() == std::io::ErrorKind::NotFound {
-                MuxError::NotAvailable("zellij")
-            } else {
-                MuxError::Io(e)
-            }
-        })?;
+        let output =
+            Command::new("zellij")
+                .args(["list-sessions", "--short"])
+                .output()
+                .map_err(|e| {
+                    error!(
+                        component = "ah-mux",
+                        operation = "zellij_list_windows",
+                        error = %e,
+                        "Failed to run zellij list-sessions"
+                    );
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        MuxError::NotAvailable("zellij")
+                    } else {
+                        MuxError::Io(e)
+                    }
+                })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -522,16 +589,16 @@ impl Multiplexer for ZellijMultiplexer {
         let mut sessions = Vec::new();
 
         for line in stdout.lines() {
-            // Output lines typically look like: "session_name EXITED|ATTACHED|DETACHED".
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if let Some(session_name) = parts.first() {
-                if let Some(substr) = title_substr {
-                    if session_name.contains(substr) {
-                        sessions.push(session_name.to_string());
-                    }
-                } else {
+            let session_name = line.trim();
+            if session_name.is_empty() {
+                continue;
+            }
+            if let Some(substr) = title_substr {
+                if session_name.contains(substr) {
                     sessions.push(session_name.to_string());
                 }
+            } else {
+                sessions.push(session_name.to_string());
             }
         }
 

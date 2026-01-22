@@ -453,15 +453,16 @@ impl RemoteAgentCatalog {
                 default_model: "gemini-2.5-pro".to_string(),
                 acp_stdio_launch_command: None,
             },
-            // OpenCode - native ACP agent (launches as `opencode acp`)
+            // OpenCode - native ACP agent (launches as `opencode-local acp`)
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::Opencode,
                     version: "latest".to_string(),
                 },
                 display_name: "OpenCode".to_string(),
-                description: "OpenCode agent with native ACP support (launches as `opencode acp`)."
-                    .to_string(),
+                description:
+                    "OpenCode agent with native ACP support (launches as `opencode-local acp`)."
+                        .to_string(),
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
                     supported_models: vec!["default".to_string()],
@@ -475,7 +476,7 @@ impl RemoteAgentCatalog {
                 },
                 default_model: "default".to_string(),
                 acp_stdio_launch_command: Some(AcpLaunchCommand {
-                    binary: "opencode".into(),
+                    binary: "opencode-local".into(),
                     args: vec!["acp".to_string()],
                 }),
             },
