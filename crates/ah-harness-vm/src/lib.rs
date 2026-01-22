@@ -64,7 +64,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
@@ -130,7 +130,10 @@ pub struct VMConfig {
     pub vm_package: String,
 
     /// SSH port on the host that forwards to port 22 in the guest.
-    /// Default is 2224 for Ubuntu VMs.
+    ///
+    /// This is passed to the VM run script via the `AH_VM_SSH_PORT` environment
+    /// variable, allowing tests to avoid port collisions. The default for the
+    /// Ubuntu recipes is 2224 when the environment override is not set.
     pub ssh_port: u16,
 
     /// Username for SSH connections (typically "agent" for our VMs).
@@ -302,6 +305,7 @@ impl VMInstance {
         // We capture stdout/stderr for debugging purposes.
         let mut child = Command::new(&run_vm_script)
             .arg("-daemonize")
+            .env("AH_VM_SSH_PORT", self.config.ssh_port.to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -578,6 +582,9 @@ impl VMInstance {
     /// - `VMError::ProcessNotRunning` if the VM is not running
     /// - `VMError::IoError` if SSH execution fails
     ///
+    /// Transient SSH connection failures are retried a few times within the
+    /// provided timeout to avoid flakiness during VM boot.
+    ///
     /// # Example
     ///
     /// ```no_run
@@ -609,66 +616,102 @@ impl VMInstance {
             return Err(VMError::ProcessNotRunning);
         }
 
-        // Construct the SSH command with the user's command passed as arguments.
-        // We use the same SSH options as test_ssh_connection() for consistency.
-        // The command is passed as a single argument to preserve quoting and escaping.
-        let ssh_future = Command::new("ssh")
-            .args([
-                "-p",
-                &self.config.ssh_port.to_string(),
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-o",
-                "PasswordAuthentication=no",
-                "-o",
-                "ConnectTimeout=5",
-                "-i",
-                &self.config.ssh_key_path.display().to_string(),
-                &format!("{}@localhost", self.config.ssh_username),
-                command,
-            ])
-            .output();
+        let deadline = Instant::now() + timeout_duration;
+        let mut attempt = 0;
+        let max_attempts = 3;
 
-        // Apply timeout to the SSH command execution.
-        // This ensures long-running or hung commands don't block indefinitely.
-        let output = match timeout(timeout_duration, ssh_future).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(e)) => {
-                // SSH command failed to execute (e.g., ssh binary not found, permission denied).
-                return Err(VMError::IoError(e));
-            }
-            Err(_) => {
-                // Timeout elapsed before command completed.
+        loop {
+            attempt += 1;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(VMError::CommandTimeout(timeout_duration));
             }
-        };
 
-        // Check the exit status of the command.
-        // Non-zero exit codes indicate command failure.
-        if !output.status.success() {
-            let exit_code = output.status.code().unwrap_or(-1);
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            // Construct the SSH command with the user's command passed as arguments.
+            // We use the same SSH options as test_ssh_connection() for consistency.
+            // The command is passed as a single argument to preserve quoting and escaping.
+            let ssh_future = Command::new("ssh")
+                .args([
+                    "-p",
+                    &self.config.ssh_port.to_string(),
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    "UserKnownHostsFile=/dev/null",
+                    "-o",
+                    "PasswordAuthentication=no",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "-i",
+                    &self.config.ssh_key_path.display().to_string(),
+                    &format!("{}@localhost", self.config.ssh_username),
+                    command,
+                ])
+                .output();
+
+            // Apply timeout to the SSH command execution.
+            // This ensures long-running or hung commands don't block indefinitely.
+            let output = match timeout(remaining, ssh_future).await {
+                Ok(Ok(output)) => output,
+                Ok(Err(e)) => {
+                    // SSH command failed to execute (e.g., ssh binary not found, permission denied).
+                    return Err(VMError::IoError(e));
+                }
+                Err(_) => {
+                    // Timeout elapsed before command completed.
+                    return Err(VMError::CommandTimeout(timeout_duration));
+                }
+            };
+
+            // Check the exit status of the command.
+            // Non-zero exit codes indicate command failure.
+            if !output.status.success() {
+                let exit_code = output.status.code().unwrap_or(-1);
+                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+                if exit_code == 255
+                    && attempt < max_attempts
+                    && Self::is_transient_ssh_error(&stderr)
+                {
+                    debug!(
+                        "Transient SSH failure (attempt {}/{}), retrying: {}",
+                        attempt, max_attempts, stderr
+                    );
+                    sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+
+                debug!("Command failed with exit code {}: {}", exit_code, stderr);
+
+                return Err(VMError::CommandFailed { exit_code, stderr });
+            }
+
+            // Command succeeded, return stdout.
+            // We preserve the output as-is (including trailing newlines) for maximum fidelity.
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
 
             debug!(
-                "Command failed with exit code {}: {}",
-                exit_code, stderr
+                "Command completed successfully, output length: {} bytes",
+                stdout.len()
             );
 
-            return Err(VMError::CommandFailed { exit_code, stderr });
+            return Ok(stdout);
         }
+    }
 
-        // Command succeeded, return stdout.
-        // We preserve the output as-is (including trailing newlines) for maximum fidelity.
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-
-        debug!(
-            "Command completed successfully, output length: {} bytes",
-            stdout.len()
-        );
-
-        Ok(stdout)
+    fn is_transient_ssh_error(stderr: &str) -> bool {
+        let stderr = stderr.to_lowercase();
+        [
+            "connection timed out",
+            "connection refused",
+            "connection closed",
+            "connection reset",
+            "no route to host",
+            "kex_exchange_identification",
+            "broken pipe",
+        ]
+        .iter()
+        .any(|pattern| stderr.contains(pattern))
     }
 
     /// Stop the VM cleanly.
@@ -806,16 +849,26 @@ impl VMInstance {
         kill(Pid::from_raw(pid), None).is_ok()
     }
 
-    /// Check if there are any orphan QEMU processes running.
+    /// Check if there are any orphan QEMU processes running for this VM.
     ///
-    /// This method searches for any qemu-system-x86_64 processes that might
-    /// have been left behind. It's used to verify clean shutdown.
+    /// This method searches for qemu-system-x86_64 processes that reference
+    /// this VM's result path. It avoids flagging other concurrently running
+    /// VMs as orphans.
     async fn has_orphan_qemu_processes(&self) -> bool {
-        let output = Command::new("pgrep").args(["-f", "qemu-system-x86_64"]).output().await;
+        let vm_path = std::fs::canonicalize(&self.vm_result_path)
+            .unwrap_or_else(|_| self.vm_result_path.clone());
+        let vm_path_str = vm_path.to_string_lossy();
+
+        let output = Command::new("ps").args(["-eo", "pid,args"]).output().await;
 
         match output {
-            Ok(output) => output.status.success(),
-            Err(_) => false,
+            Ok(output) if output.status.success() => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                stdout.lines().skip(1).any(|line| {
+                    line.contains("qemu-system-x86_64") && line.contains(vm_path_str.as_ref())
+                })
+            }
+            _ => false,
         }
     }
 
