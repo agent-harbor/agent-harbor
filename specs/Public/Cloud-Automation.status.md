@@ -246,7 +246,13 @@ Each adapter has incremental milestones with automated tests. See design documen
 - [ ] Streaming observation (verify MutationObserver captures real streaming)
 - [ ] Model/feature toggles (verify UI controls are found and clickable)
 
-**Note**: Once live tests are stable and passing, the mock-based unit tests may be deprecated or reduced to fast smoke tests for CI.
+**Cleanup**: Once live tests are stable and passing, the following should be removed:
+
+- Mock-based adapter unit tests (`electron-app/src/main/browser-automation/adapters/__tests__/*-adapter.test.ts`)
+- Mock server code that mimics third-party service DOM structures (embedded in test files)
+- Any standalone mock server endpoints for chat services in `tests/tools/mock-cloud-agent-service/`
+
+The mock infrastructure adds maintenance burden without providing meaningful validation that selectors work against real services.
 
 #### Phase 3: CLI Integration
 
