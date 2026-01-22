@@ -40,6 +40,20 @@ interface ChatGptConfig {
 }
 
 /**
+ * Configuration parameters for ChatGPT chat page with messages.
+ */
+interface ChatGptChatPageConfig {
+  /** The chat ID from the URL path */
+  chatId: string;
+  /** Number of message pairs (user + assistant) to display. Default: 2 */
+  messages: number;
+  /** Whether the user is logged in. Default: true */
+  loggedIn: boolean;
+  /** Username to display when logged in. Default: 'TestUser' */
+  username: string;
+}
+
+/**
  * Parse ChatGPT configuration from URL query parameters.
  *
  * Supported parameters:
@@ -61,6 +75,33 @@ function parseChatGptConfig(urlString: string): ChatGptConfig {
   };
 }
 
+/**
+ * Parse ChatGPT chat page configuration from URL path and query parameters.
+ *
+ * Supported parameters:
+ * - messages: Number of message pairs to display (default: 2)
+ * - logged_in: Whether user is logged in (default: true)
+ * - username: Username to display when logged in (default: 'TestUser')
+ *
+ * @param urlString - The URL string with path and query parameters
+ * @returns Parsed ChatGPT chat page configuration
+ */
+function parseChatGptChatPageConfig(urlString: string): ChatGptChatPageConfig {
+  const url = new URL(urlString, 'http://localhost');
+  const params = url.searchParams;
+
+  // Extract chat ID from URL path: /c/{chatId}
+  const pathMatch = url.pathname.match(/\/c\/([^/?#]+)/);
+  const chatId = pathMatch ? pathMatch[1] : 'unknown';
+
+  return {
+    chatId,
+    messages: parseInt(params.get('messages') ?? '2', 10),
+    loggedIn: params.get('logged_in') !== 'false',
+    username: params.get('username') ?? 'TestUser',
+  };
+}
+
 export function startMockServer(port = 0): Promise<MockServer> {
   const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = req.url || '/';
@@ -79,6 +120,11 @@ export function startMockServer(port = 0): Promise<MockServer> {
     if (url.startsWith('/chatgpt/settings')) {
       const config = parseChatGptConfig(url);
       return html(res, chatGptSettingsPage(config));
+    }
+    // Chat page with messages: /c/{chatId} - must be checked before /chatgpt
+    if (url.match(/^\/c\/[^/?#]+/)) {
+      const config = parseChatGptChatPageConfig(url);
+      return html(res, chatGptChatPage(config));
     }
     if (url.startsWith('/chatgpt')) {
       const config = parseChatGptConfig(url);
@@ -125,6 +171,7 @@ function landingPage(): string {
     <li><a href="/chatgpt">ChatGPT (Logged In)</a></li>
     <li><a href="/chatgpt?logged_in=false">ChatGPT (Logged Out)</a></li>
     <li><a href="/chatgpt/settings">ChatGPT Settings</a></li>
+    <li><a href="/c/test-chat-id?messages=3">ChatGPT Chat Page (3 messages)</a></li>
   </ul>
 </body></html>`;
 }
@@ -810,6 +857,31 @@ function chatGptPage(config: ChatGptConfig): string {
       </div>
     </div>
   </main>
+
+  <script>
+    (function() {
+      // Handle new chat button click
+      const newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
+      if (newChatBtn) {
+        newChatBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          // Clear messages
+          const messagesContainer = document.getElementById('messages');
+          if (messagesContainer) {
+            messagesContainer.innerHTML = '';
+          }
+          // Clear input
+          const promptTextarea = document.getElementById('prompt-textarea');
+          if (promptTextarea) {
+            promptTextarea.value = '';
+          }
+          // Update URL to root (simulating new chat navigation)
+          // Use replaceState to update URL without page reload
+          window.history.pushState({}, '', '/chatgpt');
+        });
+      }
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -974,6 +1046,279 @@ function chatGptSettingsPage(config: ChatGptConfig): string {
     <h1>Settings</h1>
     ${settingsContent}
   </main>
+</body>
+</html>`;
+}
+
+/**
+ * Generate mock chat messages for the chat page.
+ *
+ * Creates a specified number of message pairs (user + assistant) with:
+ * - User messages: data-message-author-role="user"
+ * - Assistant messages: data-message-author-role="assistant"
+ * - Optional data-message-id attributes for each message
+ *
+ * Messages are generated with deterministic content for testing.
+ *
+ * @param count - Number of message pairs to generate (each pair = 1 user + 1 assistant)
+ * @returns HTML string containing all message elements
+ */
+function generateChatMessages(count: number): string {
+  if (count <= 0) {
+    return '';
+  }
+
+  const messages: string[] = [];
+  for (let i = 1; i <= count; i++) {
+    // User message
+    messages.push(
+      `<div class="message" data-message-author-role="user" data-message-id="user-msg-${i}">User message ${i}: This is a test question.</div>`,
+    );
+    // Assistant message
+    messages.push(
+      `<div class="message" data-message-author-role="assistant" data-message-id="assistant-msg-${i}">Assistant response ${i}: This is a test answer with some **markdown** content and \`code\`.</div>`,
+    );
+  }
+  return messages.join('\n        ');
+}
+
+/**
+ * Generate mock ChatGPT chat page with messages.
+ *
+ * This page simulates a loaded ChatGPT conversation with messages.
+ * Uses the same selectors as the real ChatGPT interface:
+ * - Messages: [data-message-author-role="user|assistant|system"]
+ * - Message ID: [data-message-id="..."]
+ *
+ * Query parameters:
+ * - messages: Number of message pairs (user + assistant) to display (default: 2)
+ * - logged_in: Whether user is logged in (default: true)
+ * - username: Username to display when logged in (default: 'TestUser')
+ *
+ * @param config - Chat page configuration from URL
+ * @returns HTML string
+ */
+function chatGptChatPage(config: ChatGptChatPageConfig): string {
+  const authSection = config.loggedIn
+    ? `
+      <button data-testid="profile-button" aria-label="Open profile menu">
+        <img alt="User avatar" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%2310a37f'/%3E%3C/svg%3E" />
+        <span>${config.username}</span>
+      </button>`
+    : `
+      <button data-testid="login-button">Log in</button>
+      <button>Sign up</button>`;
+
+  const chatTitle = `Chat ${config.chatId}`;
+  const messagesHtml = generateChatMessages(config.messages);
+
+  return `
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>${chatTitle} | ChatGPT</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      margin: 0;
+      padding: 0;
+      background: #343541;
+      color: white;
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 12px 16px;
+      border-bottom: 1px solid #565869;
+    }
+    .logo { font-weight: bold; font-size: 18px; }
+    .auth-buttons { display: flex; gap: 8px; align-items: center; }
+    .auth-buttons button {
+      padding: 8px 16px;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    .auth-buttons button[data-testid="profile-button"] {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: transparent;
+      color: white;
+    }
+    .auth-buttons button[data-testid="profile-button"] img {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+    }
+    .auth-buttons button[data-testid="login-button"] {
+      background: #10a37f;
+      color: white;
+    }
+    nav[aria-label="Chat history"] {
+      position: fixed;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 260px;
+      background: #202123;
+      padding: 16px;
+      display: ${config.loggedIn ? 'block' : 'none'};
+    }
+    .new-chat-btn {
+      width: 100%;
+      padding: 12px;
+      background: transparent;
+      border: 1px solid #565869;
+      border-radius: 6px;
+      color: white;
+      cursor: pointer;
+      margin-bottom: 16px;
+    }
+    main {
+      max-width: 768px;
+      margin: 0 auto;
+      padding: 40px 20px;
+      margin-left: ${config.loggedIn ? '260px' : '0'};
+    }
+    h1 {
+      margin-top: 0;
+      font-size: 24px;
+      color: #ececf1;
+    }
+    #messages {
+      margin-bottom: 20px;
+    }
+    .message {
+      margin-bottom: 16px;
+      padding: 16px;
+      border-radius: 8px;
+      line-height: 1.6;
+    }
+    .message[data-message-author-role="user"] {
+      background: #343541;
+      border: 1px solid #565869;
+    }
+    .message[data-message-author-role="assistant"] {
+      background: #444654;
+    }
+    .message[data-message-author-role="system"] {
+      background: #565869;
+      font-style: italic;
+    }
+    #input-area {
+      display: flex;
+      gap: 12px;
+      align-items: flex-end;
+      margin-top: 20px;
+    }
+    #prompt-textarea {
+      flex: 1;
+      padding: 12px 16px;
+      background: #40414f;
+      border: 1px solid #565869;
+      border-radius: 12px;
+      color: white;
+      font-size: 16px;
+      resize: none;
+      min-height: 52px;
+    }
+    #prompt-textarea:focus {
+      outline: none;
+      border-color: #10a37f;
+    }
+    #send-button {
+      padding: 12px 16px;
+      background: #10a37f;
+      border: none;
+      border-radius: 8px;
+      color: white;
+      cursor: pointer;
+    }
+    #send-button:disabled {
+      background: #565869;
+      cursor: not-allowed;
+    }
+    #stop-button {
+      display: none;
+      padding: 12px 16px;
+      background: #dc3545;
+      border: none;
+      border-radius: 8px;
+      color: white;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="logo">ChatGPT</div>
+    <div class="auth-buttons">
+      ${authSection}
+    </div>
+  </header>
+
+  ${
+    config.loggedIn
+      ? `
+  <nav aria-label="Chat history" data-testid="chat-history">
+    <button class="new-chat-btn" data-testid="new-chat-button">+ New chat</button>
+  </nav>
+  `
+      : ''
+  }
+
+  <main>
+    <h1>${chatTitle}</h1>
+    <div id="messages" data-testid="response-container">
+        ${messagesHtml}
+    </div>
+    <div id="input-area">
+      <textarea
+        id="prompt-textarea"
+        data-testid="prompt-textarea"
+        placeholder="Message ChatGPT..."
+        rows="1"
+      ></textarea>
+      <button id="send-button" data-testid="send-button" type="button" aria-label="Send">Send</button>
+      <button id="stop-button" data-testid="stop-button" type="button" aria-label="Stop">Stop</button>
+    </div>
+  </main>
+
+  <script>
+    (function() {
+      // Handle new chat button click
+      const newChatBtn = document.querySelector('[data-testid="new-chat-button"]');
+      if (newChatBtn) {
+        newChatBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          // Clear messages
+          const messagesContainer = document.getElementById('messages');
+          if (messagesContainer) {
+            messagesContainer.innerHTML = '';
+          }
+          // Clear input
+          const promptTextarea = document.getElementById('prompt-textarea');
+          if (promptTextarea) {
+            promptTextarea.value = '';
+          }
+          // Clear the title
+          const titleEl = document.querySelector('main h1');
+          if (titleEl) {
+            titleEl.textContent = 'New chat';
+          }
+          // Update URL to root (simulating new chat navigation)
+          // Use pushState to update URL without page reload
+          window.history.pushState({}, '', '/chatgpt');
+        });
+      }
+    })();
+  </script>
 </body>
 </html>`;
 }
