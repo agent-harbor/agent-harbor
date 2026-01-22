@@ -43,7 +43,7 @@ use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
@@ -67,6 +67,9 @@ pub struct LocalTaskHarness {
 
     /// Timeout for operations
     timeout: Duration,
+
+    /// Idle timeout after the last observed event
+    idle_timeout: Duration,
 
     /// LocalTaskManager instance (created when needed)
     task_manager: Option<GenericLocalTaskManager<MockMultiplexer>>,
@@ -99,12 +102,14 @@ impl LocalTaskHarness {
         scenario_path: PathBuf,
         working_dir: PathBuf,
         timeout: Duration,
+        idle_timeout: Duration,
     ) -> Self {
         Self {
             scenario,
             scenario_path,
             working_dir,
             timeout,
+            idle_timeout,
             task_manager: None,
             session_id: None,
             all_events: Vec::new(),
@@ -119,6 +124,8 @@ impl LocalTaskHarness {
             return Ok(());
         }
 
+        // Track end-to-end launch timing so test logs show where stalls occur.
+        let launch_start = Instant::now();
         info!("Creating LocalTaskManager with mock multiplexer");
 
         // Create mock multiplexer (doesn't require actual terminal)
@@ -131,9 +138,13 @@ impl LocalTaskHarness {
             mcp_config_path: None,
         };
 
-        // Create LocalTaskManager
+        // Create LocalTaskManager so we can measure setup time separately from launch.
         let task_manager = GenericLocalTaskManager::new(config, multiplexer)
             .context("Failed to create LocalTaskManager")?;
+        info!(
+            elapsed_ms = launch_start.elapsed().as_millis(),
+            "LocalTaskManager created"
+        );
 
         // Build the agent launch command for mock-agent
         // The mock-agent binary reads scenarios and replays ACP responses.
@@ -192,7 +203,7 @@ impl LocalTaskHarness {
 
         info!("Launching task with ID: {}", task_id);
 
-        // Launch the task
+        // Launch the task and capture timing to highlight slow agent startup.
         let result = task_manager.launch_task(params).await;
 
         match result {
@@ -206,6 +217,11 @@ impl LocalTaskHarness {
 
                 self.session_id = Some(session_id);
                 self.task_manager = Some(task_manager);
+
+                info!(
+                    total_elapsed_ms = launch_start.elapsed().as_millis(),
+                    "Task launch complete"
+                );
 
                 Ok(())
             }
@@ -228,16 +244,57 @@ impl LocalTaskHarness {
 
         let mut events = Vec::new();
         let timeout_duration = self.timeout;
+        let idle_timeout = self.idle_timeout;
+        // Track elapsed time between events to spot long idle gaps in logs.
+        let start = Instant::now();
+        let mut last_event_at = start;
+        let mut saw_event = false;
 
         info!("Collecting events with timeout: {:?}", timeout_duration);
 
         // Collect events until we hit a terminal state or timeout
+        let overall_deadline = start + timeout_duration;
+
         loop {
-            let event_result = tokio::time::timeout(timeout_duration, rx.recv()).await;
+            let now = Instant::now();
+            let idle_deadline = if saw_event {
+                last_event_at + idle_timeout
+            } else {
+                overall_deadline
+            };
+            let next_deadline = std::cmp::min(overall_deadline, idle_deadline);
+
+            if now >= next_deadline {
+                if now >= overall_deadline {
+                    warn!(
+                        total_elapsed_ms = start.elapsed().as_millis(),
+                        "Overall timeout reached while collecting events"
+                    );
+                } else {
+                    info!(
+                        elapsed_since_last_ms = last_event_at.elapsed().as_millis(),
+                        total_elapsed_ms = start.elapsed().as_millis(),
+                        "Idle timeout reached after last event"
+                    );
+                }
+                break;
+            }
+
+            let wait_duration = next_deadline.saturating_duration_since(now);
+            let event_result = tokio::time::timeout(wait_duration, rx.recv()).await;
 
             match event_result {
                 Ok(Ok(task_event)) => {
-                    debug!("Received task event: {:?}", task_event);
+                    // Log time since the last event so we can spot stalls.
+                    let now = Instant::now();
+                    debug!(
+                        elapsed_since_last_ms = now.duration_since(last_event_at).as_millis(),
+                        total_elapsed_ms = now.duration_since(start).as_millis(),
+                        "Received task event: {:?}",
+                        task_event
+                    );
+                    last_event_at = now;
+                    saw_event = true;
 
                     // Convert TaskEvent to TestEvent
                     if let Some(test_event) = self.convert_task_event(task_event) {
@@ -253,16 +310,26 @@ impl LocalTaskHarness {
                     }
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
-                    warn!("Event receiver lagged, skipped {} events", skipped);
+                    // Include elapsed time to understand if lagging correlates with long waits.
+                    warn!(
+                        skipped,
+                        elapsed_since_last_ms = last_event_at.elapsed().as_millis(),
+                        total_elapsed_ms = start.elapsed().as_millis(),
+                        "Event receiver lagged"
+                    );
                     continue;
                 }
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    info!("Event receiver closed");
+                    // The stream closed early, so log how long we waited overall.
+                    info!(
+                        total_elapsed_ms = start.elapsed().as_millis(),
+                        "Event receiver closed"
+                    );
                     break;
                 }
                 Err(_) => {
-                    warn!("Timeout waiting for events");
-                    break;
+                    // Timeout hit our per-iteration deadline, so loop to evaluate idle/overall.
+                    continue;
                 }
             }
         }
@@ -443,6 +510,7 @@ pub struct LocalTaskHarnessBuilder {
     scenario_path: PathBuf,
     working_dir: Option<PathBuf>,
     timeout: Duration,
+    idle_timeout: Duration,
 }
 
 impl LocalTaskHarnessBuilder {
@@ -452,6 +520,7 @@ impl LocalTaskHarnessBuilder {
             scenario_path,
             working_dir: None,
             timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(2),
         }
     }
 
@@ -464,6 +533,12 @@ impl LocalTaskHarnessBuilder {
     /// Set the timeout
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Set the idle timeout after the last observed event
+    pub fn idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
         self
     }
 
@@ -483,6 +558,7 @@ impl LocalTaskHarnessBuilder {
             self.scenario_path,
             working_dir,
             self.timeout,
+            self.idle_timeout,
         ))
     }
 }
@@ -508,6 +584,7 @@ mod tests {
         let harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
             .working_dir(temp_dir.path().to_path_buf())
             .timeout(Duration::from_secs(10))
+            .idle_timeout(Duration::from_secs(2))
             .build()
             .await?;
 

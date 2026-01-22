@@ -52,7 +52,7 @@ pub fn config_paths() -> Vec<PathBuf> {
 /// OpenCode uses XDG directories, so when `$HOME` is set to the session home, it will
 /// automatically look for config in `$HOME/.local/share/opencode/`.
 ///
-/// This is used by `AcpAgent` when launching `opencode acp`.
+/// This is used by `AcpAgent` when launching `opencode-local acp`.
 ///
 /// # Arguments
 /// * `session_home` - The session's HOME directory (e.g., `~/.agent-harbor/agents/opencode/`)

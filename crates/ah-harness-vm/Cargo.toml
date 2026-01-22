@@ -11,6 +11,8 @@ publish = false
 [dependencies]
 # Error handling
 anyhow.workspace = true
+libc.workspace = true
+nix = { workspace = true, features = ["signal", "process"] }
 thiserror.workspace = true
 
 # Logging and tracing
@@ -18,13 +20,7 @@ tracing.workspace = true
 
 # Serialization
 serde.workspace = true
-
-# Async runtime
 tokio = { workspace = true, features = ["process", "time", "net", "io-util"] }
-
-# System interfaces for process management
-nix = { workspace = true, features = ["signal", "process"] }
-libc.workspace = true
 
 # Temporary directories for test artifacts
 tempfile.workspace = true

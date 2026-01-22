@@ -5,7 +5,7 @@
 //! Unix-domain socket to a freshly spawned ACP-capable agent process.
 //! The agent command can be supplied multiple times via `--acp-agent-cmd`.
 //! When `--acp-standard-agents` is enabled (default), the access point will
-//! auto-discover well-known ACP agents (`opencode`, `goose`) and add them to
+//! auto-discover well-known ACP agents (`opencode-local`, `goose`) and add them to
 //! the launch list if found on PATH.
 //!
 //! Usage example:
@@ -21,7 +21,7 @@ use ah_agents::session_entry::UnifiedSessionEntry;
 use ah_agents::shared_process::SharedAgentProcess;
 use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_create_with_handler};
 use ah_core::task_manager::TaskEvent;
-use ah_domain_types::{AcpLaunchCommand, SessionState};
+use ah_domain_types::{AcpLaunchCommand, AgentSoftware, SessionState};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use clap::Args;
@@ -710,7 +710,7 @@ pub struct AccessPointArgs {
     #[arg(long = "acp-agent-cmd", value_name = "CMD", action = clap::ArgAction::Append)]
     pub acp_agent_cmd: Vec<String>,
 
-    /// Auto-discover standard ACP agents (opencode, goose) when present on PATH.
+    /// Auto-discover standard ACP agents (opencode-local, goose) when present on PATH.
     #[arg(
         long = "acp-standard-agents",
         default_value_t = true,
@@ -788,18 +788,11 @@ fn build_agent_commands(args: &AccessPointArgs) -> Result<Vec<AcpLaunchCommand>>
     }
 
     if args.acp_standard_agents {
-        if which::which("opencode").is_ok() {
-            tracing::debug!("discovered standard agent on PATH: opencode");
-            commands.push(
-                AcpLaunchCommand::from_command_string("opencode acp")
-                    .expect("static string parses"),
-            );
+        if let Some(cmd) = standard_agent_command(AgentSoftware::Opencode) {
+            commands.push(cmd);
         }
-        if which::which("goose").is_ok() {
-            tracing::debug!("discovered standard agent on PATH: goose");
-            commands.push(
-                AcpLaunchCommand::from_command_string("goose acp").expect("static string parses"),
-            );
+        if let Some(cmd) = standard_agent_command(AgentSoftware::Goose) {
+            commands.push(cmd);
         }
     }
 
@@ -811,6 +804,23 @@ fn build_agent_commands(args: &AccessPointArgs) -> Result<Vec<AcpLaunchCommand>>
     }
 
     Ok(commands)
+}
+
+/// Build a standard-agent launch command when the expected ACP binary is available.
+///
+/// This keeps discovery aligned with `AgentSoftware` so we pick the ACP-specific
+/// binary name (for example `opencode-local`) instead of a non-ACP CLI.
+fn standard_agent_command(software: AgentSoftware) -> Option<AcpLaunchCommand> {
+    let binary = software.acp_binary_name();
+    if which::which(binary).is_ok() {
+        tracing::debug!(binary = %binary, "discovered standard agent on PATH");
+        Some(AcpLaunchCommand {
+            binary: binary.into(),
+            args: software.acp_args().iter().map(|arg| (*arg).to_string()).collect(),
+        })
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]

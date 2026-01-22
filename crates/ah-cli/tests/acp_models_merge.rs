@@ -7,7 +7,7 @@
 //! Layout:
 //! - Launch `ah agent access-point` with two upstreams:
 //!     1) mock-agent with a scenario that advertises two models.
-//!     2) opencode acp (requires `opencode` on PATH); test is skipped if missing.
+//!     2) opencode-local acp (requires `opencode-local` on PATH); test is skipped if missing.
 //! - Launch `ah acp --uds <socket> --daemonize disabled` and speak ACP over its stdio.
 //! - Call initialize + session/new, then assert the merged model list contains
 //!   prefixed entries from both upstreams (at least 2 from opencode).
@@ -21,7 +21,6 @@ use agent_client_protocol::{
 };
 use scopeguard::defer;
 use tokio::{fs, process::Command, task::LocalSet};
-use tracing::warn;
 
 fn which(bin: &str) -> bool {
     which::which(bin).is_ok()
@@ -30,14 +29,8 @@ fn which(bin: &str) -> bool {
 /// Tests access-point merges models from multiple agents with prefixes.
 #[tokio::test]
 async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
-    //TODO:(zah): Fix this test
-    if std::env::var("CI").is_ok() {
-        warn!("Skipping test in CI environment");
-        return Result::Ok(());
-    }
-
-    if !which("opencode") {
-        tracing::info!("skipping: opencode not on PATH");
+    if !which("opencode-local") {
+        tracing::info!("skipping: opencode-local not on PATH");
         return Ok(());
     }
     if !which("ah") || !which("mock-agent") {
@@ -75,7 +68,7 @@ timeline: []
         .arg("--acp-agent-cmd")
         .arg(format!("mock-agent --scenario {}", scenario_path.display()))
         .arg("--acp-agent-cmd")
-        .arg("opencode acp")
+        .arg("opencode-local acp")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
@@ -135,10 +128,7 @@ timeline: []
                 })
                 .await?;
 
-            assert_eq!(
-                init_resp.protocol_version,
-                agent_client_protocol::VERSION
-            );
+            assert_eq!(init_resp.protocol_version, agent_client_protocol::VERSION);
 
             let session = client
                 .new_session(NewSessionRequest {
@@ -161,10 +151,14 @@ timeline: []
                 .filter(|m| m.model_id.0.to_lowercase().starts_with("opencode/"))
                 .count();
 
-            assert!(has_mock, "expected mock models in merged list");
+            assert!(
+                has_mock,
+                "mock models missing from merged list: {:?}",
+                models
+            );
             assert!(
                 opencode_count >= 2,
-                "expected at least 2 opencode-prefixed models (case-insensitive), got {}. models: {:?}",
+                "opencode models missing from merged list (count: {}). models: {:?}",
                 opencode_count,
                 models
             );
