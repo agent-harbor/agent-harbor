@@ -1,0 +1,215 @@
+# ah-command-trace-server
+
+A Tokio-based server library for the Agent Harbor command tracing subsystem. This crate provides the server-side infrastructure for receiving and processing command trace events from injected shims running in traced processes.
+
+## Overview
+
+The command-execution tracing subsystem provides end-to-end visibility into every process launched within an Agent Harbor session. This crate implements the recorder service that:
+
+- Accepts Unix domain socket connections from command trace shims
+- Handles the SSZ-based protocol handshake
+- Receives `CommandStart` and `CommandChunk` events from traced processes
+- Provides a simple, high-level API for building custom recorders
+
+The server is designed to be embedded in higher-level components (such as `ah-recorder`) that need to capture subprocess activity.
+
+## Architecture
+
+```
+                    ┌─────────────────────┐
+                    │   ah-recorder       │
+                    │   (or other host)   │
+                    └──────────┬──────────┘
+                               │ uses
+                               ▼
+┌─────────────────────────────────────────────────────────┐
+│              ah-command-trace-server                     │
+│  ┌──────────────────┐    ┌───────────────────────────┐  │
+│  │ CommandTraceServer│    │      test_utils           │  │
+│  │                  │    │  ┌─────────────┐          │  │
+│  │ - Unix socket    │    │  │ TestServer  │          │  │
+│  │ - SSZ decode     │    │  │ - collect   │          │  │
+│  │ - Handler loop   │    │  │   requests  │          │  │
+│  └────────┬─────────┘    │  │ - auto-ack  │          │  │
+│           │              │  └─────────────┘          │  │
+└───────────┼──────────────┴───────────────────────────┘  │
+            │                                              │
+            │ Unix socket (length-prefixed SSZ)            │
+            ▼                                              │
+┌─────────────────────────────────────────────────────────┐
+│           ah-command-trace-shim                          │
+│  (LD_PRELOAD/DYLD_INSERT_LIBRARIES)                      │
+│  - Self-reports process metadata                         │
+│  - Captures stdout/stderr writes                         │
+│  - Streams CommandChunk events                           │
+└─────────────────────────────────────────────────────────┘
+```
+
+### Related Crates
+
+| Crate | Description |
+|-------|-------------|
+| [`ah-command-trace-proto`](../ah-command-trace-proto) | SSZ protocol message types (`Request`, `Response`, `CommandStart`, `CommandChunk`, etc.) |
+| [`ah-command-trace-shim`](../ah-command-trace-shim) | The preloadable shim library injected into traced processes |
+| [`ah-command-trace-client`](../ah-command-trace-client) | Client library used by the shim to connect to the server |
+| [`ah-command-trace-e2e-tests`](../ah-command-trace-e2e-tests) | End-to-end integration tests for the tracing subsystem |
+
+## Key Types
+
+### `CommandTraceServer`
+
+The main server type that listens on a Unix domain socket and dispatches incoming requests to a user-provided handler function.
+
+```rust
+use ah_command_trace_server::CommandTraceServer;
+use ah_command_trace_proto::{Request, Response, HandshakeResponse};
+use tokio::sync::oneshot;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let socket_path = "/tmp/trace.sock";
+    let mut server = CommandTraceServer::new(socket_path);
+
+    // Create shutdown channel
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+    // Define request handler
+    let handler = |request: Request| async move {
+        match request {
+            Request::Handshake(msg) => {
+                println!("Handshake from PID {}", msg.pid);
+                Some(Response::Handshake(HandshakeResponse {
+                    success: true,
+                    error_message: None,
+                }))
+            }
+            Request::CommandStart(cmd) => {
+                println!("Command started: {:?}", String::from_utf8_lossy(&cmd.executable));
+                None // One-way message, no response
+            }
+            Request::CommandChunk(chunk) => {
+                println!("Output chunk: {} bytes", chunk.data.len());
+                None // One-way message, no response
+            }
+        }
+    };
+
+    server.run(handler, shutdown_rx).await?;
+    Ok(())
+}
+```
+
+### `test_utils::TestServer`
+
+A convenience wrapper for testing that automatically collects all received requests and responds appropriately to handshakes.
+
+```rust
+use ah_command_trace_server::test_utils::TestServer;
+use tempfile::TempDir;
+
+#[tokio::test]
+async fn test_shim_integration() {
+    let temp_dir = TempDir::new().unwrap();
+    let socket_path = temp_dir.path().join("test.sock");
+
+    let server = TestServer::new(&socket_path);
+
+    // Run server with timeout (automatically handles shutdown)
+    let server_future = server.run();
+
+    // ... spawn traced process pointing at socket_path ...
+
+    // After test completes, inspect collected requests
+    let requests = server.get_requests().await;
+    assert!(!requests.is_empty());
+}
+```
+
+### `ServerError`
+
+Error type for server operations:
+
+- `ServerError::Io` - I/O errors (socket binding, read/write failures)
+- `ServerError::SszDecode` - SSZ protocol decoding errors
+- `ServerError::Shutdown` - Server shutdown was requested
+
+## Protocol
+
+The server uses a length-prefixed SSZ binary protocol:
+
+1. **Message framing**: Each message is prefixed with a 4-byte little-endian length
+2. **Serialization**: Message payloads use SSZ (Simple Serialize) encoding
+3. **Request types**:
+   - `Handshake` - Initial connection handshake (requires response)
+   - `CommandStart` - Process execution started (one-way)
+   - `CommandChunk` - stdout/stderr output captured (one-way)
+
+See [`ah-command-trace-proto`](../ah-command-trace-proto) for complete message definitions.
+
+## Configuration
+
+The server is configured primarily through the socket path provided at construction time. The shim connects using environment variables:
+
+| Environment Variable | Description |
+|---------------------|-------------|
+| `AH_CMDTRACE_SOCKET` | Path to the Unix domain socket |
+| `AH_CMDTRACE_DISABLED` | Set to `1` to disable shim connection attempts |
+| `AH_CMDTRACE_LOG` | Enable shim-side logging for debugging |
+
+## Usage in Tests
+
+The `TestServer` is designed for integration testing:
+
+```rust
+use ah_command_trace_server::test_utils::TestServer;
+use ah_command_trace_proto::Request;
+use tempfile::TempDir;
+
+#[tokio::test]
+async fn verify_output_capture() {
+    let temp_dir = TempDir::new().unwrap();
+    let socket_path = temp_dir.path().join("trace.sock");
+    let server = TestServer::new(&socket_path);
+
+    let server_future = server.run();
+    let test_future = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Execute traced process here...
+    };
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        async { tokio::join!(server_future, test_future) }
+    ).await;
+
+    // Inspect captured events
+    let requests = server.get_requests().await;
+    let chunks: Vec<_> = requests.iter()
+        .filter_map(|r| match r {
+            Request::CommandChunk(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+
+    assert!(!chunks.is_empty(), "Expected output chunks");
+}
+```
+
+## Design Decisions
+
+### Self-Reporting Shim Initialization
+
+The shim self-reports immediately after connecting, gathering PID, PPID, argv, environment, cwd, and executable path from the already-exec'd process image. This eliminates the need for instrumenting `exec*`/`clone`/`vfork`, keeping the code async-signal-safe.
+
+### Fail-Open Connection Strategy
+
+The shim lazily connects and attempts a single handshake. If it fails, the shim downgrades to a no-op state, ensuring the developer's workload continues even if the recorder socket is unavailable.
+
+### Graceful Shutdown
+
+The server supports graceful shutdown via a `oneshot::Receiver<()>`. When the shutdown signal is received (or the sender is dropped), the server completes the current accept loop iteration and exits cleanly.
+
+## References
+
+- [Command Execution Tracing Design Rationale](../../specs/Public/Command-Execution-Tracing.md) - Design spec with detailed rationale
+- [Repository Layout](../../specs/Public/Repository-Layout.md) - Crate organization and relationships
