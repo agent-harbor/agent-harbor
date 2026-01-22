@@ -253,16 +253,27 @@ export class ChatGptAdapter extends ChatServiceAdapter {
   // ============================================================================
 
   /**
+   * Default polling interval for streaming observation (ms).
+   * Controls how often we check for new DOM mutations during streaming.
+   */
+  private static readonly STREAMING_POLL_INTERVAL_MS = 50;
+
+  /**
    * Submit a prompt and receive streaming events.
    *
    * This method:
    * 1. Types the prompt into the input field
    * 2. Clicks the send button
    * 3. Yields a 'started' event
-   * 4. Waits for streaming to complete (stop button disappears)
-   * 5. Gets the response text from the last assistant message
-   * 6. Yields a 'text_delta' event with the full response
-   * 7. Yields a 'completed' event
+   * 4. Sets up MutationObserver on the response container
+   * 5. While streaming:
+   *    - Yields 'text_delta' for each DOM mutation that adds text
+   * 6. Yields 'completed' when stop button disappears
+   *
+   * The streaming observation uses a MutationObserver in the page context to
+   * capture text changes as they appear in the assistant's response container.
+   * This enables yielding incremental text_delta events during streaming rather
+   * than waiting for the entire response to complete.
    *
    * @param frame - The Playwright Frame containing the ChatGPT UI
    * @param prompt - The text prompt to submit
@@ -277,6 +288,9 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     const startTime = Date.now();
     const timeout = options?.timeout ?? 120000;
 
+    // Generate a unique observer ID for this streaming session
+    const observerId = `observer_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+
     // Step 1: Type the prompt into the input field
     await this.typeIntoInput(frame, prompt);
 
@@ -290,33 +304,252 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     };
     yield startedEvent;
 
-    // Step 4: Wait for streaming to complete (stop button disappears)
-    // First, wait briefly for the stop button to appear (indicating streaming started)
-    // Then wait for it to disappear (indicating streaming completed)
-    await this.waitForStreamingComplete(frame, timeout);
+    // Step 4: Set up MutationObserver on the response container
+    // We need to observe the parent container that holds all messages,
+    // not the assistant message selector itself (which selects message elements)
+    // Try common container selectors used by ChatGPT-like interfaces
+    const containerSelector =
+      '[data-testid="response-container"], #messages, .conversation-main, [role="presentation"]';
 
-    // Step 5: Get the response text from the last assistant message
-    const lastMessage = await this.lastResponse(frame);
-    const content = lastMessage?.content ?? '';
+    // Inject the MutationObserver script into the page
+    await this.setupStreamingObserver(frame, containerSelector, observerId);
+
+    // Step 5: Poll for streaming events and yield text_delta events
+    // Track the accumulated content to calculate deltas correctly
+    let lastContent = '';
+
+    // Loop while streaming is active, checking for new mutations
+    while (Date.now() - startTime < timeout) {
+      // Check if streaming has completed (stop button is gone)
+      const isCurrentlyStreaming = await this.isStreaming(frame);
+
+      // Poll for new text from the MutationObserver
+      const newText = await this.pollStreamingObserver(frame, observerId);
+
+      // Yield text_delta events for any new content
+      for (const text of newText) {
+        // Skip empty text and duplicate content
+        // The observer may capture the same text multiple times during updates
+        if (text && text !== lastContent) {
+          // Calculate the delta (new content that wasn't in the last update)
+          // For characterData mutations, we get the full current text, so we need to find what's new
+          let delta = text;
+          if (text.startsWith(lastContent)) {
+            // The new text extends the previous content, extract only the new part
+            delta = text.substring(lastContent.length);
+          }
+
+          // Only yield if there's actual new content
+          if (delta.trim() || delta.includes(' ')) {
+            const textDeltaEvent: ChatStreamEvent = {
+              event: 'text_delta',
+              content: delta,
+            };
+            yield textDeltaEvent;
+          }
+
+          lastContent = text;
+        }
+      }
+
+      // If streaming has stopped, do one final poll and exit
+      if (!isCurrentlyStreaming) {
+        // Final poll to capture any remaining content
+        const finalText = await this.pollStreamingObserver(frame, observerId);
+        for (const text of finalText) {
+          if (text && text !== lastContent) {
+            let delta = text;
+            if (text.startsWith(lastContent)) {
+              delta = text.substring(lastContent.length);
+            }
+            if (delta.trim() || delta.includes(' ')) {
+              const textDeltaEvent: ChatStreamEvent = {
+                event: 'text_delta',
+                content: delta,
+              };
+              yield textDeltaEvent;
+            }
+            lastContent = text;
+          }
+        }
+        break;
+      }
+
+      // Wait before next poll
+      await new Promise(resolve => setTimeout(resolve, ChatGptAdapter.STREAMING_POLL_INTERVAL_MS));
+    }
+
+    // Clean up the observer
+    await this.cleanupStreamingObserver(frame, observerId);
 
     // Calculate duration
     const durationMs = Date.now() - startTime;
 
-    // Step 6: Yield 'text_delta' event with the full response
-    if (content) {
-      const textDeltaEvent: ChatStreamEvent = {
-        event: 'text_delta',
-        content,
-      };
-      yield textDeltaEvent;
-    }
-
-    // Step 7: Yield 'completed' event
+    // Step 6: Yield 'completed' event
     const completedEvent: ChatStreamEvent = {
       event: 'completed',
       durationMs,
     };
     yield completedEvent;
+  }
+
+  /**
+   * Set up a MutationObserver in the page to capture streaming text changes.
+   *
+   * The observer watches the response container for:
+   * - childList changes (new nodes added)
+   * - characterData changes (text content modifications)
+   * - subtree changes (changes in any descendant nodes)
+   *
+   * Captured text is stored in a window-scoped array that can be polled
+   * via pollStreamingObserver().
+   *
+   * @param frame - The Playwright Frame to inject the observer into
+   * @param containerSelector - CSS selector for the response container
+   * @param observerId - Unique identifier for this observer instance
+   */
+  private async setupStreamingObserver(
+    frame: Frame,
+    containerSelector: string,
+    observerId: string,
+  ): Promise<void> {
+    await frame.evaluate(
+      ({ selector, id }) => {
+        // Type for our window-stored observer data
+        // Using a record to store observer state in a type-safe way
+        type ObserverStore = Record<string, string[] | (() => void) | undefined>;
+        const win = window as unknown as { __observerStore?: ObserverStore };
+        if (!win.__observerStore) {
+          win.__observerStore = {};
+        }
+        const store = win.__observerStore;
+
+        // Find the container to observe
+        const container = document.querySelector(selector);
+        if (!container) {
+          // If container not found, create empty arrays to avoid errors
+          store[id] = [];
+          store[`${id}_stop`] = () => {};
+          return;
+        }
+
+        // Array to collect text updates
+        const events: string[] = [];
+        store[id] = events;
+
+        // Create the MutationObserver
+        const observer = new MutationObserver(mutations => {
+          for (const mutation of mutations) {
+            if (mutation.type === 'childList') {
+              // Check for new assistant message containers
+              for (const node of mutation.addedNodes) {
+                if (node.nodeType === Node.ELEMENT_NODE) {
+                  const element = node as Element;
+                  // Check if this is an assistant message container
+                  if (element.getAttribute('data-message-author-role') === 'assistant') {
+                    // Get initial text content
+                    const text = element.textContent || '';
+                    if (text) {
+                      events.push(text);
+                    }
+                  }
+                  // Check if it contains an assistant message
+                  const assistantMsg = element.querySelector?.(
+                    '[data-message-author-role="assistant"]',
+                  );
+                  if (assistantMsg) {
+                    const text = assistantMsg.textContent || '';
+                    if (text) {
+                      events.push(text);
+                    }
+                  }
+                }
+                // Handle text nodes added directly
+                if (node.nodeType === Node.TEXT_NODE) {
+                  const text = node.textContent || '';
+                  if (text) {
+                    events.push(text);
+                  }
+                }
+              }
+            } else if (mutation.type === 'characterData') {
+              // Text content was modified - capture the new value
+              const text = mutation.target.textContent || '';
+              if (text) {
+                events.push(text);
+              }
+            }
+          }
+        });
+
+        // Observe the container with all relevant mutation types
+        observer.observe(container, {
+          childList: true, // Watch for new child elements
+          subtree: true, // Watch all descendants
+          characterData: true, // Watch text content changes
+        });
+
+        // Store the stop function for cleanup
+        store[`${id}_stop`] = () => observer.disconnect();
+      },
+      { selector: containerSelector, id: observerId },
+    );
+  }
+
+  /**
+   * Poll the streaming observer for new text content.
+   *
+   * Retrieves any text that has been captured by the MutationObserver since
+   * the last poll, and clears the capture array.
+   *
+   * @param frame - The Playwright Frame containing the observer
+   * @param observerId - Unique identifier for the observer instance
+   * @returns Array of text strings captured since last poll
+   */
+  private async pollStreamingObserver(frame: Frame, observerId: string): Promise<string[]> {
+    return await frame.evaluate(id => {
+      // Type for our window-stored observer data
+      type ObserverStore = Record<string, string[] | (() => void) | undefined>;
+      const win = window as unknown as { __observerStore?: ObserverStore };
+      const store = win.__observerStore;
+      if (!store) {
+        return [];
+      }
+      const arr = store[id] as string[] | undefined;
+      if (!arr) {
+        return [];
+      }
+      // Copy and clear the array
+      const result = [...arr];
+      arr.length = 0;
+      return result;
+    }, observerId);
+  }
+
+  /**
+   * Clean up the streaming observer by disconnecting it and removing references.
+   *
+   * @param frame - The Playwright Frame containing the observer
+   * @param observerId - Unique identifier for the observer instance
+   */
+  private async cleanupStreamingObserver(frame: Frame, observerId: string): Promise<void> {
+    await frame.evaluate(id => {
+      // Type for our window-stored observer data
+      type ObserverStore = Record<string, string[] | (() => void) | undefined>;
+      const win = window as unknown as { __observerStore?: ObserverStore };
+      const store = win.__observerStore;
+      if (!store) {
+        return;
+      }
+      // Call the stop function to disconnect the observer
+      const stopFn = store[`${id}_stop`] as (() => void) | undefined;
+      if (stopFn) {
+        stopFn();
+      }
+      // Clean up references by setting to undefined (safer than delete)
+      store[id] = undefined;
+      store[`${id}_stop`] = undefined;
+    }, observerId);
   }
 
   /**
