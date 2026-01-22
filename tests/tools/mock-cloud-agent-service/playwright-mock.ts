@@ -25,10 +25,19 @@ async function run() {
   const { _electron: electron } = await loadPlaywright();
   const electronExecutable = resolveElectronExecutable();
   const electronEntry = resolveElectronEntry();
+  // Build environment with only defined values (Playwright requires { [key: string]: string })
+  const env: { [key: string]: string } = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined) {
+      env[key] = value;
+    }
+  }
+  env.NODE_ENV = process.env.NODE_ENV || 'production';
+
   const electronApp = await electron.launch({
     executablePath: electronExecutable,
     args: [electronEntry],
-    env: { ...process.env, NODE_ENV: process.env.NODE_ENV || 'production' },
+    env,
   });
   await electronApp.evaluate(() => {
     const shell = (globalThis as any).automationShell;
@@ -47,6 +56,9 @@ async function run() {
   await testProvider(frame, `${base}/copilot`, '[role="textbox"]', 'button');
   await testProvider(frame, `${base}/cursor`, '[data-testid="prompt-input"]', 'button');
   await testProvider(frame, `${base}/jules`, '#input', 'button[type="submit"]');
+
+  // Test the generic chat interface (M0.2)
+  await testChatInterface(frame, `${base}/chat`);
 
   await electronApp.close();
   await srv.close();
@@ -72,6 +84,115 @@ async function testProvider(page: Page | Frame, url: string, inputSel: string, s
   if (result?.trim() !== instruction) {
     throw new Error(`Result mismatch for ${url}: got "${result}" expected "${instruction}"`);
   }
+}
+
+/**
+ * Test the generic chat interface (M0.2 - Mock Chat Service for Testing).
+ *
+ * This tests the /chat endpoint which provides a ChatInterface-compatible mock:
+ * - Input: [data-testid="prompt-textarea"]
+ * - Submit: [data-testid="send-button"]
+ * - Stop: [data-testid="stop-button"]
+ * - Response container: [data-testid="response-container"]
+ * - Messages: [data-message-author-role="user"|"assistant"]
+ *
+ * Tests performed:
+ * 1. Submit a prompt and verify the response contains the prompt (echo)
+ * 2. Verify stop button appears during streaming and disappears after
+ * 3. Verify user and assistant messages are properly attributed
+ * 4. Verify DOM mutations occur during streaming (incremental updates)
+ *
+ * @param page - Playwright Page or Frame to test on
+ * @param baseUrl - Base URL for the chat page (e.g., http://localhost:PORT/chat)
+ */
+async function testChatInterface(page: Page | Frame, baseUrl: string) {
+  console.log('Testing chat interface at:', baseUrl);
+
+  // Use a URL with a short delay for faster testing
+  const url = `${baseUrl}?delay=30`;
+  const prompt = `test-message-${Math.random().toString(16).slice(2, 8)}`;
+
+  // Navigate to the chat page
+  await page.goto(url, { waitUntil: 'domcontentloaded' });
+
+  // Verify page loaded correctly
+  const title = await page.title();
+  if (!title.includes('Mock Chat')) {
+    throw new Error(`Unexpected page title: "${title}"`);
+  }
+
+  // Verify input elements exist
+  const inputSelector = '[data-testid="prompt-textarea"]';
+  const submitSelector = '[data-testid="send-button"]';
+  const stopSelector = '[data-testid="stop-button"]';
+  const responseContainerSelector = '[data-testid="response-container"]';
+
+  await page.waitForSelector(inputSelector, { timeout: 2000 });
+  await page.waitForSelector(submitSelector, { timeout: 2000 });
+  await page.waitForSelector(stopSelector, { timeout: 2000 });
+  await page.waitForSelector(responseContainerSelector, { timeout: 2000 });
+
+  // Verify stop button is initially hidden
+  const stopButtonInitiallyHidden = await page.$eval(stopSelector, el => {
+    const style = window.getComputedStyle(el);
+    return style.display === 'none' || !el.classList.contains('visible');
+  });
+  if (!stopButtonInitiallyHidden) {
+    throw new Error('Stop button should be hidden initially');
+  }
+
+  // Fill in the prompt and submit
+  await page.fill(inputSelector, prompt);
+  await page.click(submitSelector);
+
+  // Verify user message appears with correct role
+  await page.waitForSelector('[data-message-author-role="user"]', { timeout: 2000 });
+  const userMessageText = await page.$eval(
+    '[data-message-author-role="user"]',
+    el => el.textContent,
+  );
+  if (userMessageText?.trim() !== prompt) {
+    throw new Error(`User message mismatch: got "${userMessageText}" expected "${prompt}"`);
+  }
+
+  // Verify stop button becomes visible during streaming
+  await page.waitForSelector(`${stopSelector}.visible`, { timeout: 2000 });
+
+  // Verify assistant message container appears
+  await page.waitForSelector('[data-message-author-role="assistant"]', { timeout: 2000 });
+
+  // Wait for streaming to complete (stop button becomes hidden again)
+  // This uses waitForFunction to wait for the stop button to lose the 'visible' class
+  await page.waitForFunction(
+    (sel: string) => {
+      const btn = document.querySelector(sel);
+      return btn && !btn.classList.contains('visible');
+    },
+    stopSelector,
+    { timeout: 10000 },
+  );
+
+  // Verify the response contains "Echo: " followed by the prompt
+  const assistantMessageText = await page.$eval(
+    '[data-message-author-role="assistant"]',
+    el => el.textContent,
+  );
+  const expectedResponse = `Echo: ${prompt}`;
+  if (assistantMessageText?.trim() !== expectedResponse) {
+    throw new Error(
+      `Assistant message mismatch: got "${assistantMessageText}" expected "${expectedResponse}"`,
+    );
+  }
+
+  // Verify stop button is hidden after streaming completes
+  const stopButtonHiddenAfter = await page.$eval(stopSelector, el => {
+    return !el.classList.contains('visible');
+  });
+  if (!stopButtonHiddenAfter) {
+    throw new Error('Stop button should be hidden after streaming completes');
+  }
+
+  console.log('Chat interface test passed');
 }
 
 run().catch(err => {

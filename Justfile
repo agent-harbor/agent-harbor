@@ -234,6 +234,12 @@ test-cloud-automation-playwright-mock:
     cd electron-app && yarn tsc -p ../tests/tools/mock-cloud-agent-service/tsconfig.json
     cd electron-app && node ../tests/tools/mock-cloud-agent-service/dist/playwright-mock.js
 
+# Run mock chat interface tests (M0.2 - standalone, no Electron required)
+# Uses headless Chromium via Playwright to test the /chat endpoint
+test-cloud-automation-chat-mock:
+    cd electron-app && yarn tsc -p ../tests/tools/mock-cloud-agent-service/tsconfig.json
+    ./scripts/xvfb-run-test.sh node tests/tools/mock-cloud-agent-service/dist/chat-test.js
+
 # Build mock TUI dashboard binary
 build-mock-tui-dashboard:
     cd tests/tools/mock-tui-dashboard && cargo build --bin mock-tui-dashboard
