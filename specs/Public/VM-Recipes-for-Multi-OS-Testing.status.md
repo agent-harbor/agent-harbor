@@ -422,7 +422,75 @@ nix build .#windows-11-iso
 
 - `builders/windows/unattended.nix` generates valid autounattend.xml
 - XML includes user account creation, SSH install, partition setup
+- **VirtIO driver integration** (download from Fedora virtio-win stable repo)
+- **TPM 2.0 + SecureBoot configuration** for Windows 11
+- **Separate templates** for Windows 10, 11, Server 2019, Server 2022
 - Nix package: `packages.x86_64-linux.windows-autounattend-xml`
+- Nix package: `packages.x86_64-linux.virtio-win-drivers`
+
+### Implementation Notes
+
+**VirtIO Driver Automation** (reference: quickemu pattern):
+
+```bash
+# Download VirtIO drivers from Fedora stable repository
+# https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso
+# This ISO contains drivers for all Windows versions (7/8/10/11/Server)
+# Mount as separate CD-ROM drive during installation
+```
+
+**TPM 2.0 for Windows 11** (reference: quickemu):
+
+- Windows 11 requires TPM 2.0 + SecureBoot (strict enforcement)
+- QEMU flags: `-tpmdev emulator,id=tpm0 -device tpm-tis,tpmdev=tpm0`
+- Use OVMF firmware with SecureBoot variables
+- autounattend.xml must skip TPM check or system will refuse installation
+
+**autounattend.xml Template Structure**:
+
+```xml
+<!-- Partition setup (GPT for UEFI) -->
+<DiskConfiguration>
+  <Disk wcm:action="add">
+    <CreatePartitions>
+      <CreatePartition wcm:action="add">
+        <Type>EFI</Type> <!-- UEFI boot partition -->
+        <Size>100</Size>
+      </CreatePartition>
+      <!-- ... system partition ... -->
+    </CreatePartitions>
+  </Disk>
+</DiskConfiguration>
+
+<!-- VirtIO driver injection during installation -->
+<DriverPaths>
+  <PathAndCredentials wcm:action="add">
+    <Path>E:\viostor\w11\amd64</Path> <!-- Storage driver -->
+  </PathAndCredentials>
+  <PathAndCredentials wcm:action="add">
+    <Path>E:\NetKVM\w11\amd64</Path> <!-- Network driver -->
+  </PathAndCredentials>
+</DriverPaths>
+
+<!-- Post-install: OpenSSH Server -->
+<RunSynchronous>
+  <RunSynchronousCommand wcm:action="add">
+    <Order>1</Order>
+    <Path>powershell -Command "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0"</Path>
+  </RunSynchronousCommand>
+  <RunSynchronousCommand wcm:action="add">
+    <Order>2</Order>
+    <Path>powershell -Command "Start-Service sshd; Set-Service -Name sshd -StartupType 'Automatic'"</Path>
+  </RunSynchronousCommand>
+</RunSynchronous>
+```
+
+**Windows Version Differences**:
+
+- **Windows 10**: No TPM 2.0 requirement, uses `w10` driver paths
+- **Windows 11**: TPM 2.0 + SecureBoot mandatory, uses `w11` driver paths
+- **Server 2019**: Uses `2k19` driver paths, no TPM requirement
+- **Server 2022**: Uses `2k22` driver paths, similar to Windows 11
 
 ### Verification
 
@@ -432,10 +500,21 @@ nix build .#windows-autounattend-xml
 xmllint --schema autounattend.xsd ./result  # Validate XML syntax
 grep "OpenSSH.Server" ./result  # Verify SSH install command present
 grep "<ComputerName>win11-follower</ComputerName>" ./result
-# Success: XML valid, contains expected elements
+
+# NEW: Verify VirtIO driver paths
+grep "viostor\\\\w11\\\\amd64" ./result  # Storage driver path
+grep "NetKVM\\\\w11\\\\amd64" ./result   # Network driver path
+
+# NEW: Verify TPM/UEFI configuration for Windows 11
+grep -i "EFI" ./result  # EFI partition present
+# Note: TPM bypass registry key may be needed for some systems
+
+# Test VirtIO driver download
+nix build .#virtio-win-drivers
+file ./result  # Should be ISO 9660 CD-ROM filesystem image
 ```
 
-**Acceptance**: XML is well-formed and contains required Windows setup commands.
+**Acceptance**: XML is well-formed, contains required Windows setup commands, VirtIO driver paths correct for target Windows version, TPM configuration present for Windows 11.
 
 ---
 
@@ -451,6 +530,82 @@ grep "<ComputerName>win11-follower</ComputerName>" ./result
 - `builders/windows/default.nix` with `makeWindowsVM` function
 - QEMU started with Win11 ISO, VirtIO drivers, autounattend.xml
 - Nix package: `packages.x86_64-linux.windows-11-vm`
+- **TPM 2.0 emulation** for Windows 11
+- **OVMF firmware** with SecureBoot support
+
+### Implementation Notes
+
+**QEMU Configuration** (reference: quickemu approach):
+
+```bash
+# Core QEMU setup for Windows 11
+qemu-system-x86_64 \
+  -machine q35,accel=kvm \
+  -cpu host \
+  -smp cores=4,threads=1,sockets=1 \
+  -m 8192 \
+  # OVMF firmware for UEFI + SecureBoot
+  -drive if=pflash,format=raw,readonly=on,file=${OVMF_CODE} \
+  -drive if=pflash,format=raw,file=${OVMF_VARS} \
+  # TPM 2.0 emulation (required for Windows 11)
+  -tpmdev emulator,id=tpm0,chardev=chrtpm \
+  -chardev socket,id=chrtpm,path=/tmp/swtpm-sock \
+  -device tpm-tis,tpmdev=tpm0 \
+  # Windows installation ISO
+  -drive file=${WIN11_ISO},media=cdrom,index=0 \
+  # autounattend.xml ISO (Floppy or CD-ROM)
+  -drive file=${AUTOUNATTEND_ISO},media=cdrom,index=1 \
+  # VirtIO drivers ISO
+  -drive file=${VIRTIO_WIN_ISO},media=cdrom,index=2 \
+  # Target disk (VirtIO for performance)
+  -drive file=windows.qcow2,if=virtio,cache=writeback,discard=unmap \
+  # Network (VirtIO)
+  -netdev user,id=net0,hostfwd=tcp::2223-:22 \
+  -device virtio-net-pci,netdev=net0 \
+  # Graphics
+  -vga qxl \
+  -display sdl
+```
+
+**Fixed-Output Derivation Pattern**:
+
+```nix
+makeWindowsVM = { diskSizeBytes ? 50000000000, windowsVersion ? "11" }:
+runCommand "windows-${windowsVersion}-vm" {
+  # Mark as impure for manual verification build
+  __impure = true;  # Remove after first successful build
+
+  # For cached builds after manual verification:
+  # outputHashAlgo = "sha256";
+  # outputHash = "sha256-...";  # Fill in after first build
+  # outputHashMode = "recursive";
+} ''
+  # Installation happens here
+  # Result: windows.qcow2 with SSH enabled
+'';
+```
+
+**Installation Monitoring**:
+
+- First build: Use VNC (`-vnc :1`) to watch progress
+- Monitor autounattend.xml execution via Windows Setup logs
+- Typical timeline:
+  - 0-5 min: Partition creation, driver loading
+  - 5-20 min: File copying, installation
+  - 20-25 min: OOBE (Out-of-Box Experience) - autounattend.xml automation
+  - 25-30 min: SSH service installation and startup
+
+**swtpm Setup** (TPM emulator):
+
+```bash
+# Start TPM emulator before QEMU
+mkdir -p /tmp/swtpm
+swtpm socket \
+  --tpmstate dir=/tmp/swtpm \
+  --ctrl type=unixio,path=/tmp/swtpm-sock \
+  --tpm2 \
+  --log level=20 &
+```
 
 ### Verification
 
@@ -460,12 +615,44 @@ export AGENT_HARBOR_WIN11_ISO=/path/to/Win11.iso
 nix build .#windows-11-vm --option sandbox false
 # Expected: Build runs for ~30 minutes
 # Expected: Installation proceeds through OOBE automatically
+# Expected: autounattend.xml skips user account creation prompts
+# Expected: VirtIO drivers auto-install from E:\ drive
 # Expected: SSH server starts on port 2223
+
+# Verify SSH access
 ssh -p 2223 agent@localhost "echo ready"
 # Success: prints "ready"
+
+# Verify VirtIO drivers loaded
+ssh -p 2223 agent@localhost "powershell Get-PnpDevice | Where-Object {$_.FriendlyName -like '*VirtIO*'}"
+# Success: Lists VirtIO storage, network, balloon, serial devices
+
+# Verify TPM 2.0 present
+ssh -p 2223 agent@localhost "powershell Get-Tpm"
+# Success: TpmPresent: True, TpmReady: True
 ```
 
-**Acceptance**: Windows installs without user interaction, SSH available post-install. **Result cached in Cachix for future use.**
+**Acceptance**: Windows installs without user interaction, SSH available post-install, VirtIO drivers loaded, TPM 2.0 functional. **Result cached in Cachix for future use.**
+
+### Troubleshooting
+
+**Common Issues**:
+
+1. **"This PC can't run Windows 11"**: TPM 2.0 not detected
+   - Solution: Verify swtpm is running before QEMU starts
+   - Alternative: Add TPM bypass registry key to autounattend.xml
+
+2. **VirtIO drivers not found during installation**: Wrong driver path in XML
+   - Solution: Check `viostor\w11\amd64` path matches Windows version
+   - Windows 11 uses `w11`, Windows 10 uses `w10`
+
+3. **Installation hangs at "Getting ready"**: Insufficient RAM or CPU
+   - Solution: Increase `-m 8192` (8GB minimum for Windows 11)
+   - Solution: Ensure KVM acceleration enabled
+
+4. **SSH not accessible after install**: OpenSSH service failed to start
+   - Solution: Check autounattend.xml RunSynchronous commands executed
+   - Solution: Verify firewall rule created for port 22
 
 ---
 
@@ -563,19 +750,241 @@ nix build .#macos-ventura-basesystem
 
 - `builders/darwin/expect-automation.nix` with installer interaction scripts
 - `builders/darwin/tesseract-ocr.nix` for screen text detection
+- **QEMU monitor socket automation** (socat + sendkeys script)
+- **Mouse jiggler script** for screensaver prevention
+- **Two-stage boot wrapper** scripts (OpenCore-Boot.sh + OpenCore-Boot2.sh)
+- **Board ID management** documentation and pinning strategy
 - Nix package: `packages.x86_64-linux.macos-installer-automation`
+
+### Implementation Notes
+
+**Reference Implementation**: NixThePlanet provides a proven pattern for macOS GUI automation
+
+- Source: `vendor/vm-research/NixThePlanet/makeDarwinImage/default.nix`
+- Expect script: lines 95-213
+- Helper scripts: sendkeys, tesseractScript, qemuSendMouse, mouseJiggler, powerOffWrapper
+
+**Tesseract OCR Continuous Monitoring** (adapt from NixThePlanet:31-47):
+
+```bash
+tesseractScript = writeShellScript "tesseract-monitor" ''
+  export OMP_THREAD_LIMIT=1
+  cd $(mktemp -d)
+  chmod -R 0755 $(pwd)
+  TEXT=""
+  while true; do
+    sleep 10
+    # Capture VNC screen via vncdo
+    ${vncdo}/bin/vncdo -s 127.0.0.1::5900 rcapture cap.png 0 0 1920 1080
+    NEW_TEXT="$(${tesseract}/bin/tesseract cap.png stdout 2>/dev/null)"
+    # Only output when text changes (reduces log noise)
+    if [ "$TEXT" != "$NEW_TEXT" ]; then
+      echo "$NEW_TEXT"
+      TEXT="$NEW_TEXT"
+    fi
+    # Save screenshot for debugging (optional)
+    cp cap.png cap-$(date +%Y-%m-%dT%H:%M:%S).png
+  done
+''
+```
+
+**QEMU Monitor Socket Automation** (adapt from NixThePlanet:50-63):
+
+```bash
+# More reliable than VNC for keyboard/mouse control
+# Uses QEMU monitor socket directly via socat
+
+qemuSendKeys = writeScript "qemu-sendkeys" ''
+  input="$1"
+  cleaned_input=$(echo "$input" | sed 's/\\//g')
+  echo "Sending QEMU inputs for \"$cleaned_input\"" >> qemu-sendkeys.log
+  sleep 10
+  # Convert human-readable keys to QEMU monitor commands
+  # Reference: vendor/vm-research/NixThePlanet/makeDarwinImage/sendkeys (Ruby script)
+  ${ruby}/bin/ruby ${./sendkeys} "$cleaned_input" | \
+    ${socat}/bin/socat - unix-connect:qemu-monitor-socket
+''
+
+qemuSendMouse = writeScript "qemu-sendmouse" ''
+  echo "Sending mouse click to $1 $2"
+  sleep 10
+  echo "mouse_move $1 $2" | ${socat}/bin/socat - unix-connect:qemu-monitor-socket
+  echo "mouse_button 1" | ${socat}/bin/socat - unix-connect:qemu-monitor-socket
+  echo "mouse_button 0" | ${socat}/bin/socat - unix-connect:qemu-monitor-socket
+''
+```
+
+**sendkeys Script** (Ruby, from NixThePlanet):
+
+```ruby
+# vendor/vm-research/NixThePlanet/makeDarwinImage/sendkeys
+# Converts human-readable key sequences to QEMU monitor commands
+# Examples:
+#   "hello" -> "sendkey h e l l o"
+#   "<tab>" -> "sendkey tab"
+#   "<shift-tab>" -> "sendkey shift-tab"
+#   "<kp_enter>" -> "sendkey kp_enter"
+#   "<delay>" -> "sleep 2"
+
+# Can be adapted to shell/Nix or reused as-is
+```
+
+**Mouse Jiggler** (prevent screensaver timeout, NixThePlanet:83-91):
+
+```bash
+mouseJiggler = writeScript "mouse-jiggler" ''
+  while true; do
+    # Random interval: 120-240 seconds
+    sleep $((RANDOM % (240 - 120 + 1) + 120))
+    # Random position in bottom-right corner (off-screen interference)
+    randomX=$((RANDOM % (1920 - 1910 + 1) + 1910))
+    randomY=$((RANDOM % (1080 - 1070 + 1) + 1070))
+    echo "mouse_move $randomX $randomY" | \
+      ${socat}/bin/socat - unix-connect:qemu-monitor-socket
+  done
+''
+```
+
+**TCL Expect Script Structure** (adapt from NixThePlanet:95-213):
+
+```tcl
+#!${expect}/bin/expect -f
+set debug 2
+set log_user 1
+set timeout -1
+exp_internal 0
+
+# Spawn Tesseract OCR monitoring in background
+spawn ${tesseractScript}
+
+# Wait for installer to boot
+expect "Continue"
+# Open Terminal via keyboard shortcut
+exec ${qemuSendKeys} "\\<shift-meta_l-t>"
+expect "Terminal"
+expect "80x24"
+# Run offline installation script
+exec ${qemuSendKeys} "sh /Volumes/run_offline/run_offline.sh<kp_enter>"
+
+# Country selection
+expect "Select Your Country or Region"
+exec ${qemuSendKeys} "united states<delay><shift-tab><delay><spc>"
+
+# Language
+expect "Written and Spoken Languages"
+exec ${qemuSendKeys} "\\<shift-tab><delay><spc>"
+
+# Accessibility (skip)
+expect "Accessibility"
+exec ${qemuSendKeys} "\\<shift-tab><delay><spc>"
+
+# Network (skip - offline install)
+expect "How Do You Connect?"
+exec ${qemuSendMouse} 815 480
+exec sleep 10
+exec ${qemuSendMouse} 1330 820
+
+# ... continue through all installer screens ...
+
+# Account creation (critical - detect failures)
+expect "Create a Computer Account"
+exec ${qemuSendKeys} "\\<delay>admin<delay><tab><delay>admin<delay><tab><delay>admin<delay><tab><delay>admin<delay><tab><delay><tab><delay><tab><delay><spc>"
+
+expect {
+  "Enable Location Services" {}
+  "account creation failed" {
+    puts "###############################################################"
+    puts "            ACCOUNT CREATION FAILED IN macOS VM"
+    puts "            VM too slow - retry build"
+    puts "###############################################################"
+    exit 1
+  }
+}
+
+# ... finish setup screens ...
+
+# SSH setup (via Terminal)
+expect "Finder"
+exec ${qemuSendMouse} 400 1035  # Click Spotlight
+expect "App Store"
+exec ${qemuSendKeys} "terminal"
+expect "Terminal"
+exec ${qemuSendKeys} "\\<kp_enter>"
+expect "80x24"
+exec ${qemuSendKeys} "sudo sh -ec 'launchctl load -w /System/Library/LaunchDaemons/ssh.plist; while ! ssh-keyscan 127.0.0.1; do echo SSH Not Ready; done'<kp_enter>"
+expect "Password"
+exec ${qemuSendKeys} "admin<kp_enter>"
+
+expect "SSH Ready"
+exit 0
+```
+
+**Two-Stage Boot Pattern** (NixThePlanet approach):
+
+```bash
+# Stage 1: Install from InstallAssistant to hard drive
+# Uses OpenCore-Boot.sh with InstallAssistant attached
+sh ./OpenCore-Boot.sh &
+openCoreBootPID=$!
+${expectScript} &  # Runs in parallel
+${mouseJiggler} &  # Prevents screensaver
+wait $openCoreBootPID
+
+# Stage 2: Continue installation without InstallAssistant
+# Necessary because OpenCore boot ordering fails with Virtio when installer attached
+# Uses OpenCore-Boot2.sh without InstallAssistant drive
+sh ./OpenCore-Boot2.sh &
+openCoreBootPID=$!
+wait $expectPID  # Wait for expect script to complete
+${powerOffWrapper}  # Graceful shutdown via SSH
+wait $openCoreBootPID
+```
+
+**Board ID Pinning** (prevent fetch-macOS-v2.py volatility):
+
+```nix
+# Apple changes OS/board compatibility frequently
+# Pin board ID to ensure consistent downloads
+# Reference: https://github.com/kholia/OSX-KVM/commit/aae332207fde2aaab209a63c3467ec94c3b32090
+
+BOARD_ID = "Mac-7BA5B2D9E42DDD94";  # macOS Ventura compatible
+MLB = "00000000000000000";  # Serial number (can be zeros for VM)
+
+# Update quarterly or when Apple changes compatibility
+```
 
 ### Verification
 
 ```bash
 # Unit test (no actual VM, just script generation)
 nix build .#macos-installer-automation
+
+# Verify Tesseract OCR monitor script
+test -f ./result/bin/tesseract-monitor
+grep "tesseract.*stdout" ./result/bin/tesseract-monitor
+
+# Verify QEMU sendkeys script
+test -f ./result/bin/qemu-sendkeys
+grep "socat.*unix-connect:qemu-monitor-socket" ./result/bin/qemu-sendkeys
+
+# Verify mouse jiggler
+test -f ./result/bin/mouse-jiggler
+grep "RANDOM" ./result/bin/mouse-jiggler
+
+# Verify expect script structure
 grep "expect \"Continue\"" ./result/bin/install-macos
 grep "qemuSendKeys" ./result/bin/install-macos
-# Success: expect script contains required automation steps
+grep "account creation failed" ./result/bin/install-macos  # Error detection
+
+# Verify two-stage boot approach
+grep "OpenCore-Boot2.sh" ./result/bin/install-macos
+
+# Verify board ID is pinned
+grep "BOARD_ID" ./result/bin/install-macos
+grep "Mac-7BA5B2D9E42DDD94" ./result/bin/install-macos  # Ventura board
 ```
 
-**Acceptance**: Expect script is well-formed and includes all installer stages.
+**Acceptance**: Expect script is well-formed, includes all installer stages, QEMU monitor socket automation present, mouse jiggler implemented, two-stage boot pattern, board ID pinned.
 
 ---
 
@@ -590,7 +999,178 @@ grep "qemuSendKeys" ./result/bin/install-macos
 
 - `builders/darwin/default.nix` with `makeDarwinVM` function
 - OpenCore bootloader integration
+- **VNC screenshot capture** on failure (save to build log directory)
+- **Serial console logging** configuration
+- **Repeatability test mode** (`repeatabilityTest ? false` parameter)
 - Nix package: `packages.x86_64-linux.macos-ventura-vm`
+
+### Implementation Notes
+
+**Reference Implementation**: NixThePlanet demonstrates full macOS installation automation
+
+- Source: `vendor/vm-research/NixThePlanet/makeDarwinImage/default.nix`
+- Complete two-stage installation process (lines 215-256)
+
+**QEMU Configuration**:
+
+```bash
+# Stage 1: Install from InstallAssistant to hard drive
+qemu-system-x86_64 \
+  -machine q35,accel=kvm \
+  -cpu Penryn,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on \
+  -smp 1,cores=1,threads=1,sockets=1 \  # Single-core for determinism
+  -m 4096 \
+  # OpenCore bootloader (handles macOS boot)
+  -drive file=${OPENCORE_IMG},format=qcow2,if=virtio \
+  # BaseSystem (installer)
+  -drive file=${BASESYSTEM_IMG},format=raw,if=virtio \
+  # InstallAssistant ISO
+  -drive file=${INSTALLASSISTANT_ISO},format=raw,media=cdrom \
+  # run_offline script ISO (partitions disk)
+  -drive file=${RUN_OFFLINE_ISO},format=raw,media=cdrom \
+  # Target disk
+  -drive file=mac_hdd_ng.qcow2,format=qcow2,if=virtio \
+  # Network (virtio)
+  -netdev user,id=net0 \
+  -device virtio-net-pci,netdev=net0 \
+  # Graphics (virtio-vga-gl for better performance)
+  -device virtio-vga-gl \
+  -display sdl,gl=on \
+  # USB devices (keyboard, mouse)
+  -device qemu-xhci,id=xhci \
+  -device usb-kbd,bus=xhci.0 \
+  -device usb-tablet,bus=xhci.0 \
+  # QEMU monitor socket (for automation)
+  -monitor unix:qemu-monitor-socket,server,nowait \
+  # VNC (for debugging)
+  -vnc :0
+```
+
+**Two-Stage Boot Strategy** (NixThePlanet:238-252):
+
+```nix
+runInVm = runCommand "mac_hdd_ng.qcow2" {
+  passthru = rec {
+    makeRunScript = callPackage ./run.nix;
+    runScript = makeRunScript {};
+  };
+  buildInputs = [ qemu_kvm xorriso ];
+  # __impure = true; # Uncomment for VNC debugging during first build
+} ''
+  # Create overlay images (base images remain read-only)
+  qemu-img create -f qcow2 -b ${baseSystem-img} -F raw ./BaseSystem.qcow2
+  qemu-img create -f qcow2 -b ${installAssistant-iso} -F raw ./InstallAssistant.qcow2
+  qemu-img create -f qcow2 ./mac_hdd_ng.qcow2 ${toString diskSize}
+
+  # Stage 1: Install from InstallAssistant to hard drive
+  sh ./OpenCore-Boot.sh &
+  openCoreBootPID=$!
+  ${expectScript} &  # Tesseract + Expect automation
+  expectPID=$!
+  ${mouseJiggler} &  # Prevent screensaver
+  wait $openCoreBootPID
+
+  # Stage 2: Continue installation without InstallAssistant attached
+  # OpenCore boot ordering issue: Virtio devices prioritized over installer
+  # Remove InstallAssistant drive to force boot from hard drive
+  sh ./OpenCore-Boot2.sh &
+  openCoreBootPID=$!
+  wait $expectPID  # Wait for expect script to complete all setup screens
+  ${powerOffWrapper}  # Graceful shutdown via SSH (ignores exit 255)
+  wait $openCoreBootPID
+
+  ${lib.optionalString repeatabilityTest "echo makeDarwinImage succeeded > $out; exit 0"}
+  mv mac_hdd_ng.qcow2 $out
+''
+```
+
+**powerOffWrapper** (graceful shutdown, NixThePlanet:69-82):
+
+```bash
+powerOffWrapper = writeScript "poweroff-macos" ''
+  # Wait for SSH to become available
+  while ! ${openssh}/bin/ssh-keyscan -p 2222 127.0.0.1
+  do
+    sleep 3
+    echo "SSH Not Ready"
+  done
+
+  # Graceful shutdown via SSH
+  # Kill Terminal/KeyboardSetupAssistant to avoid hanging
+  ${sshpass}/bin/sshpass -p admin ${openssh}/bin/ssh \
+    -o StrictHostKeyChecking=no -p 2222 admin@127.0.0.1 \
+    'set -e; \
+     killall -9 Terminal KeyboardSetupAssistant; \
+     while pgrep Terminal KeyboardSetupAssistant; do \
+       echo "Waiting for Terminal/KeyboardAssistant to die"; \
+     done; \
+     sleep 10; \
+     echo "admin" | sudo -S shutdown -h now'
+
+  ssh_exit_code=$?
+  # macOS disconnects uncleanly during shutdown (exit code 255)
+  if [ "$ssh_exit_code" == 255 ]; then
+    echo "macOS terminated SSH connection uncleanly on shutdown, ignoring..."
+    exit 0
+  fi
+''
+```
+
+**Fixed-Output Derivation**:
+
+```nix
+makeDarwinVM = { diskSizeBytes ? 50000000000, repeatabilityTest ? false }:
+runCommand "macos-ventura-vm" {
+  # First build: Mark as impure, use VNC to debug
+  __impure = true;  # Remove after first successful build
+
+  # After manual verification, add output hash for caching:
+  # outputHashAlgo = "sha256";
+  # outputHash = "sha256-...";  # Fill in after first build completes
+  # outputHashMode = "recursive";
+} ''
+  # Installation happens here (40-60 minutes first time)
+  # Result: mac_hdd_ng.qcow2 with macOS installed, SSH enabled
+'';
+```
+
+**Repeatability Test Mode** (NixThePlanet:254):
+
+- Set `repeatabilityTest = true` to validate expect scripts without full installation
+- Exits after expect script loads but before time-consuming installation steps
+- Useful for testing expect script changes without 40+ minute rebuild
+
+### Known Issues
+
+**From NixThePlanet Production Experience**:
+
+1. **CPU Timer Compatibility**: Some AMD CPUs (e.g., Ryzen 2700U) experience boot failures with multiple cores due to missing macOS drivers for host CPU timers.
+   - **Mitigation**: Use `-smp 1` during installation. Multi-core can be enabled for runtime (after installation completes).
+   - **Reference**: NixThePlanet issue reports, Twitter thread <https://twitter.com/MatthewCroughan/status/1722665023338672230>
+
+2. **Installation Race Conditions**: macOS installer may hang if VM is too slow, causing non-deterministic behavior in account creation and setup screens.
+   - **Mitigation**: Automatic retry once (build derivation again). Increase disk I/O if persistent.
+   - **Detection**: Expect script will timeout with "account creation failed" message (NixThePlanet:162-170).
+   - **Cause**: macOS account creation has timing dependencies - if form fields don't populate fast enough, it fails.
+
+3. **Board ID Volatility**: Apple routinely updates which macOS versions are compatible with specific board IDs, causing fetch-macOS-v2.py to download different versions over time.
+   - **Mitigation**: Pin board ID in fetch-macOS-v2.py (`Mac-7BA5B2D9E42DDD94` for Ventura); document update strategy (quarterly review).
+   - **Reference**: <https://github.com/kholia/OSX-KVM/commit/aae332207fde2aaab209a63c3467ec94c3b32090>
+   - **Impact**: Hash mismatches in fixed-output derivations when Apple changes CDN content.
+
+4. **Unclean SSH Shutdown**: macOS terminates SSH connections with exit code 255 during shutdown.
+   - **Mitigation**: Ignore exit code 255 in poweroff wrapper (expected behavior, not an error).
+   - **Reference**: NixThePlanet powerOffWrapper (vendor/vm-research/NixThePlanet/makeDarwinImage/default.nix:69-82)
+   - **Cause**: macOS kills sshd before connection can close gracefully.
+
+5. **Screen Capture Timestamps**: Tesseract OCR screenshots accumulate in temp directory during build.
+   - **Mitigation**: Save to `$out/screenshots/` for post-build debugging (optional).
+   - **Cleanup**: Use `lib.optionalString debug "cp *.png $out/screenshots/"` pattern.
+
+6. **Network Disabled During Install**: Offline installation prevents iCloud prompts and telemetry.
+   - **Benefit**: Faster, more deterministic installation.
+   - **Trade-off**: Cannot download updates during install.
+   - **Reference**: NixThePlanet uses offline mode (vendor/vm-research/NixThePlanet/makeDarwinImage/default.nix:254)
 
 ### Verification
 
@@ -598,13 +1178,59 @@ grep "qemuSendKeys" ./result/bin/install-macos
 # Manual verification (one-time, then cached)
 nix build .#macos-ventura-vm --option sandbox false --timeout 3600
 # Expected: Build runs for 40-60 minutes
+# Expected: Tesseract OCR outputs screen text changes:
+#   "Continue" → "Terminal" → "Select Your Country" → ... → "Enable SSH"
 # Expected: Expect script logs show progression (Continue → Terminal → Account → Done)
 # Expected: SSH available on port 2222
 ssh -o StrictHostKeyChecking=no -p 2222 admin@localhost "sw_vers"
 # Success: prints macOS version (Ventura 13.x)
+
+# Verify account creation
+ssh -o StrictHostKeyChecking=no -p 2222 admin@localhost "whoami"
+# Success: prints "admin"
+
+# Verify SSH daemon running
+ssh -o StrictHostKeyChecking=no -p 2222 admin@localhost "launchctl list | grep ssh"
+# Success: shows com.openssh.sshd loaded
+
+# NEW: Repeatability test (fast, no actual installation)
+nix build .#macos-ventura-vm --arg repeatabilityTest true
+# Success: Expect scripts execute without errors
+# Success: Exits before time-consuming installation (< 5 min)
+# Success: Validates OCR + expect automation without full build
+
+# NEW: Debug build with VNC access
+# Uncomment __impure = true in makeDarwinVM
+nix build .#macos-ventura-vm --option sandbox false
+# Connect via VNC: vncviewer localhost:5900
+# Watch installation progress in real-time
 ```
 
-**Acceptance**: macOS installs without user interaction, SSH available, admin account created. **Result cached in Cachix.**
+**Acceptance**: macOS installs without user interaction, SSH available, admin account created, Tesseract OCR + Expect automation works reliably. **Result cached in Cachix for future use.**
+
+### Troubleshooting
+
+**Common Issues**:
+
+1. **Build hangs at "Select Your Country"**: Expect script not finding text
+   - Solution: Check VNC output - is screen visible? Tesseract working?
+   - Solution: Increase sleep delays in expect script (some systems slower)
+
+2. **"account creation failed" error**: macOS setup too slow for timing
+   - Solution: Retry build (usually succeeds on second attempt)
+   - Solution: Check if KVM acceleration enabled (`-enable-kvm` flag)
+
+3. **SSH not available after install**: launchctl failed to load sshd
+   - Solution: Check expect script reached "SSH Ready" confirmation
+   - Solution: Manually verify via VNC that Terminal commands executed
+
+4. **Hash mismatch on rebuild**: Apple changed CDN content for board ID
+   - Solution: Update board ID pin (check latest fetch-macOS-v2.py)
+   - Solution: Rebuild BaseSystem with new hash (M12)
+
+5. **VNC shows blank screen**: Graphics driver issue
+   - Solution: Try `-device VGA` instead of `-device virtio-vga-gl`
+   - Solution: Check QEMU version supports virtio-vga-gl
 
 ---
 
@@ -676,6 +1302,117 @@ cargo test -p ah-harness-vm macos_lifecycle
 - Test: `crates/ah-harness-vm/tests/cross_os_fleet.rs`
 - Starts Ubuntu + Windows + macOS in parallel
 - All 3 VMs enroll with mock access point
+- **Port allocation scheme** documented and enforced in VMConfig
+
+### Implementation Notes
+
+**Port Allocation Strategy**:
+To avoid conflicts when running multiple VMs simultaneously, use consistent port assignments:
+
+| OS Type | SSH Port | VNC Port | QEMU Monitor Socket    | Notes                                       |
+| ------- | -------- | -------- | ---------------------- | ------------------------------------------- |
+| macOS   | 2222     | 5900     | `qemu-monitor-macos`   | Lowest port (first in boot order)           |
+| Windows | 2223     | 5901     | `qemu-monitor-windows` | Middle port                                 |
+| Ubuntu  | 2224     | 5902     | `qemu-monitor-ubuntu`  | Highest port (already implemented in M1-M4) |
+
+**VMConfig Validation** (add to `crates/ah-harness-vm/src/lib.rs`):
+
+```rust
+/// Port allocation for different VM types
+impl VMConfig {
+    /// Get the default SSH port for this OS type
+    pub fn default_ssh_port(&self) -> u16 {
+        match self.os_type {
+            OSType::MacOS => 2222,
+            OSType::Windows => 2223,
+            OSType::Linux => 2224,
+        }
+    }
+
+    /// Get the default VNC port for this OS type
+    pub fn default_vnc_port(&self) -> u16 {
+        match self.os_type {
+            OSType::MacOS => 5900,
+            OSType::Windows => 5901,
+            OSType::Linux => 5902,
+        }
+    }
+
+    /// Validate that ports don't conflict with other VMs
+    pub fn validate_ports(&self, other_vms: &[VMConfig]) -> Result<(), VMError> {
+        for other in other_vms {
+            if self.ssh_port == other.ssh_port && self.id != other.id {
+                return Err(VMError::PortConflict {
+                    port: self.ssh_port,
+                    vm1: self.id.clone(),
+                    vm2: other.id.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+```
+
+**Test Implementation Pattern**:
+
+```rust
+#[test]
+fn cross_os_fleet() -> Result<(), Box<dyn Error>> {
+    let temp_dir = TempDir::new()?;
+    let log_file = create_test_log_file("cross_os_fleet")?;
+
+    // Start mock access point
+    let ap = MockAccessPoint::start(8080)?;
+
+    // Configure 3 VMs with correct ports
+    let macos_vm = VMInstance::new(VMConfig {
+        os_type: OSType::MacOS,
+        ssh_port: 2222,  // Default for macOS
+        vnc_port: Some(5900),
+        monitor_socket: Some("qemu-monitor-macos".into()),
+        ..Default::default()
+    })?;
+
+    let windows_vm = VMInstance::new(VMConfig {
+        os_type: OSType::Windows,
+        ssh_port: 2223,  // Default for Windows
+        vnc_port: Some(5901),
+        monitor_socket: Some("qemu-monitor-windows".into()),
+        ..Default::default()
+    })?;
+
+    let ubuntu_vm = VMInstance::new(VMConfig {
+        os_type: OSType::Linux,
+        ssh_port: 2224,  // Default for Ubuntu (already used in M1-M4)
+        vnc_port: Some(5902),
+        monitor_socket: Some("qemu-monitor-ubuntu".into()),
+        ..Default::default()
+    })?;
+
+    // Validate no port conflicts
+    let vms = vec![&macos_vm.config, &windows_vm.config, &ubuntu_vm.config];
+    for vm in &vms {
+        vm.validate_ports(&vms.iter().map(|v| (*v).clone()).collect::<Vec<_>>())?;
+    }
+
+    // Start all VMs in parallel
+    let mut handles = vec![];
+    handles.push(std::thread::spawn(move || macos_vm.start()));
+    handles.push(std::thread::spawn(move || windows_vm.start()));
+    handles.push(std::thread::spawn(move || ubuntu_vm.start()));
+
+    // Wait for all to boot
+    for handle in handles {
+        handle.join().unwrap()?;
+    }
+
+    // Enroll all VMs
+    // ... enrollment logic ...
+
+    Ok(())
+}
+```
 
 ### Verification
 
@@ -685,14 +1422,31 @@ cargo test -p ah-harness-vm cross_os_fleet
 # Test does:
 # 1. Start mock ah-access-pointd
 # 2. Start 3 VMs in parallel (different ports: 2222, 2223, 2224)
-# 3. Each VM enrolls successfully
-# 4. Query access point: verify 3 followers present
-# 5. Stop all VMs cleanly
+# 3. Validate no port conflicts via VMConfig::validate_ports()
+# 4. Each VM enrolls successfully
+# 5. Query access point: verify 3 followers present
+# 6. Stop all VMs cleanly
 # Success: all 3 VMs boot, enroll, no crashes
 # Success: test completes in <5 minutes
+
+# Verify port allocation in VMConfig
+cargo test -p ah-harness-vm test_default_ports
+# Test does:
+# 1. Create VMConfig for each OS type
+# 2. Verify macOS → 2222, Windows → 2223, Ubuntu → 2224
+# 3. Verify VNC ports: macOS → 5900, Windows → 5901, Ubuntu → 5902
+# Success: all assertions pass
+
+# Verify port conflict detection
+cargo test -p ah-harness-vm test_port_conflict_detection
+# Test does:
+# 1. Create two VMs with same SSH port
+# 2. Call validate_ports()
+# 3. Verify VMError::PortConflict returned
+# Success: conflict detected correctly
 ```
 
-**Acceptance**: 3 VMs boot simultaneously, all enroll, no port conflicts, clean shutdown.
+**Acceptance**: 3 VMs boot simultaneously, all enroll, no port conflicts (validated at config level), clean shutdown, port allocation scheme documented in code.
 
 ---
 
@@ -985,3 +1739,199 @@ This implementation provides infrastructure for:
 - Purpose: Isolated fleet testing
 
 Runner configurations managed in `../infra` repo and deployed via `cachix-deploy`.
+
+---
+
+## Reference Implementations
+
+**Research completed**: 2026-01-21
+
+This project has analyzed two production-ready Nix-based VM building projects to inform implementation:
+
+1. **NixThePlanet** (<https://github.com/MatthewCroughan/NixThePlanet>)
+   - Automated macOS Ventura installation using Tesseract OCR + TCL Expect
+   - Two-stage boot process (OpenCore + Virtio workaround)
+   - Fixed-output derivations for reproducibility
+   - QEMU monitor socket automation for keyboard/mouse
+   - Mouse jiggler to prevent screensaver timeout
+   - Known issues documented (CPU timer compatibility, race conditions)
+
+2. **quickemu** (<https://github.com/quickemu-project/quickemu>)
+   - Simple "does the right thing" wrapper for ~1000 OS editions
+   - Automatic VirtIO driver download for Windows
+   - Hardware enumeration and optimization
+   - VirtIO-9p/webdavd file sharing
+   - TPM 2.0 + SecureBoot support for Windows 11
+
+**Analysis document**: `vendor/vm-research/ANALYSIS.md` contains detailed findings and recommendations.
+
+### Key Learnings Applied
+
+#### For macOS (M12-M16)
+
+- **Two-stage boot approach**: Solves OpenCore + Virtio boot ordering issues (NixThePlanet pattern)
+- **QEMU monitor socket**: More reliable than VNC for automation (socat + sendkeys)
+- **Mouse jiggler**: Prevents screensaver from blocking installation progress
+- **Single-core installation**: Avoid race conditions in macOS installer (multi-core for runtime)
+- **Board ID management**: Apple changes OS/board compatibility frequently - pin in fetch-macOS-v2.py
+- **Repeatability tests**: Separate from functional tests to validate determinism
+
+#### For Windows (M7-M11)
+
+- **VirtIO driver automation**: Download from Fedora stable repo (<https://fedorapeople.org/groups/virt/virtio-win/>)
+- **TPM 2.0 emulation**: Required for Windows 11 (QEMU `-tpmdev` + OVMF firmware)
+- **Multiple Windows editions**: Templates for Win10/11, Server 2019/2022
+- **Autounattend.xml variations**: Different versions require different XML structure
+
+#### For Performance (All Milestones)
+
+- **Virtio devices**: virtio-blk-pci (disk), virtio-net-pci (network), virtio-vga-gl (graphics)
+- **QEMU snapshot mode**: QCOW2 overlays preserve base images (already implemented in M1)
+- **KVM acceleration**: Already implemented in crates/ah-harness-vm/src/lib.rs:412
+- **CPU topology**: Single-core for deterministic installation, multi-core for runtime
+
+#### For Debugging (All Milestones)
+
+- **VNC screenshots on failure**: Save to `$out` when expect scripts fail
+- **Serial console logging**: `-serial` flag supplements VNC output
+- **\_\_impure = true flag**: Enables VNC access during Nix sandbox builds for debugging
+
+### Recommended Milestone Enhancements
+
+#### M8 — Windows Unattended Install Config Generated
+
+**Additional Deliverables**:
+
+- VirtIO driver ISO attachment configuration
+- TPM 2.0 + SecureBoot settings for Windows 11
+- Separate templates for Windows 10, 11, Server 2019, Server 2022
+
+**Enhanced Verification**:
+
+```bash
+nix build .#windows-autounattend-xml
+xmllint --schema autounattend.xsd ./result
+grep "OpenSSH.Server" ./result
+grep "<ComputerName>win11-follower</ComputerName>" ./result
+# NEW: Verify VirtIO driver paths
+grep "virtio-win" ./result
+# NEW: Verify TPM 2.0 settings for Win11
+grep -i "tpm" ./result || echo "TPM not required for this version"
+```
+
+#### M13 — macOS Expect Automation Scripts
+
+**Additional Deliverables**:
+
+- QEMU monitor socket automation (socat + sendkeys script based on NixThePlanet)
+- Mouse jiggler script for screensaver prevention
+- Two-stage boot wrapper scripts (OpenCore-Boot.sh + OpenCore-Boot2.sh pattern)
+- Board ID management documentation and pinning strategy
+
+**Enhanced Verification**:
+
+```bash
+nix build .#macos-installer-automation
+# Verify mouse jiggler prevents screensaver
+test -f ./result/bin/mouse-jiggler
+# Verify QEMU sendkeys script exists
+test -f ./result/bin/qemu-sendkeys
+# Verify two-stage boot approach
+grep "OpenCore-Boot2.sh" ./result/bin/install-macos
+# Verify board ID is pinned
+grep "BOARD_ID" ./result/bin/install-macos
+```
+
+**Implementation Notes**:
+
+- Adapt NixThePlanet's sendkeys Ruby script (vendor/vm-research/NixThePlanet/makeDarwinImage/sendkeys)
+- Use QEMU monitor socket instead of VNC for reliability
+- Document CPU core limitation (single-core during install for determinism)
+- Reference NixThePlanet's proven expect script patterns (vendor/vm-research/NixThePlanet/makeDarwinImage/default.nix:95-213)
+
+#### M14 — macOS VM Installs (Manual Verification Only)
+
+**Additional Deliverables**:
+
+- VNC screenshot capture on failure (save to build log directory)
+- Serial console logging configuration
+- Repeatability test mode (`repeatabilityTest ? false` parameter like NixThePlanet)
+
+**Known Issues Section**:
+
+```markdown
+### Known Issues (from NixThePlanet experience)
+
+1. **CPU Timer Compatibility**: Some AMD CPUs (e.g., Ryzen 2700U) experience boot failures
+   with multiple cores due to missing macOS drivers for host CPU timers.
+   - **Mitigation**: Use `-smp 1` during installation. Multi-core can be enabled for runtime.
+
+2. **Installation Race Conditions**: macOS installer may hang if VM is too slow, causing
+   non-deterministic behavior in account creation and setup screens.
+   - **Mitigation**: Automatic retry once (build derivation again). Increase disk I/O if persistent.
+   - **Detection**: Expect script will timeout with "account creation failed" message.
+
+3. **Board ID Volatility**: Apple routinely updates which macOS versions are compatible with
+   specific board IDs, causing fetch-macOS-v2.py to download different versions over time.
+   - **Mitigation**: Pin board ID in fetch-macOS-v2.py; document update strategy (quarterly review).
+   - **Reference**: https://github.com/kholia/OSX-KVM/commit/aae332207fde2aaab209a63c3467ec94c3b32090
+
+4. **Unclean SSH Shutdown**: macOS terminates SSH connections with exit code 255 during shutdown.
+   - **Mitigation**: Ignore exit code 255 in poweroff wrapper (expected behavior, not an error).
+   - **Reference**: NixThePlanet powerOffWrapper (vendor/vm-research/NixThePlanet/makeDarwinImage/default.nix:69-82)
+```
+
+**Enhanced Verification**:
+
+```bash
+# Manual verification (one-time, then cached)
+nix build .#macos-ventura-vm --option sandbox false --timeout 3600
+# Expected: Build runs for 40-60 minutes
+# Expected: Expect script logs show progression (Continue → Terminal → Account → Done)
+# Expected: SSH available on port 2222
+ssh -o StrictHostKeyChecking=no -p 2222 admin@localhost "sw_vers"
+# Success: prints macOS version (Ventura 13.x)
+
+# NEW: Repeatability test (fast, no actual installation)
+nix build .#macos-ventura-vm --arg repeatabilityTest true
+# Success: Expect scripts execute without errors, exits before full installation
+```
+
+### Port Allocation Scheme (for M17)
+
+To avoid conflicts when running multiple VMs simultaneously:
+
+| OS Type | SSH Port | VNC Port | QEMU Monitor         | Notes                                |
+| ------- | -------- | -------- | -------------------- | ------------------------------------ |
+| macOS   | 2222     | 5900     | qemu-monitor-macos   | Lowest port (first in boot order)    |
+| Windows | 2223     | 5901     | qemu-monitor-windows | Middle port                          |
+| Ubuntu  | 2224     | 5902     | qemu-monitor-ubuntu  | Highest port (currently implemented) |
+
+**Implementation**: Document in crates/ah-harness-vm/src/lib.rs and enforce in VMConfig validation.
+
+---
+
+## Next Steps Based on Research
+
+### Immediate Actions (Before M5)
+
+1. ✅ Review vendor research projects (COMPLETED 2026-01-21)
+2. ✅ Update M13-M14 milestones with NixThePlanet patterns (COMPLETED 2026-01-21)
+3. ✅ Update M8-M9 milestones with VirtIO driver automation (COMPLETED 2026-01-21)
+4. ✅ Document port allocation scheme in M17 (COMPLETED 2026-01-21)
+
+### Priority Enhancements
+
+| Enhancement                    | Milestone | Complexity | Impact | Priority |
+| ------------------------------ | --------- | ---------- | ------ | -------- |
+| VirtIO driver automation       | M8        | Low        | High   | P0       |
+| QEMU monitor socket automation | M13       | Medium     | High   | P0       |
+| Two-stage macOS boot           | M14       | Medium     | High   | P0       |
+| Port allocation scheme         | M17       | Low        | High   | P0       |
+| Mouse jiggler implementation   | M13       | Low        | Medium | P1       |
+| VNC screenshot on failure      | M14       | Low        | Medium | P1       |
+| Repeatability tests            | M14       | Medium     | Medium | P2       |
+
+**P0** = Must-have for milestone completion
+**P1** = Should-have for production quality
+**P2** = Nice-to-have for completeness
