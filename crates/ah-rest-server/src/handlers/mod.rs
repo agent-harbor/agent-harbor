@@ -6,6 +6,7 @@
 pub mod capabilities;
 pub mod drafts;
 pub mod health;
+pub mod loop_tasks;
 pub mod openapi;
 pub mod projects;
 pub mod repositories;

@@ -96,8 +96,28 @@ impl Server {
             .route("/healthz", get(handlers::health::health_check))
             .route("/readyz", get(handlers::health::readiness_check))
             .route("/version", get(handlers::health::version))
-            // Task management
+            // Task management (legacy single-session tasks)
             .route("/tasks", post(handlers::tasks::create_task))
+            // Loop Task management (M10: multi-session loop tasks)
+            .route("/loop-tasks", post(handlers::loop_tasks::create_loop_task))
+            .route("/loop-tasks", get(handlers::loop_tasks::list_loop_tasks))
+            .route("/loop-tasks/:id", get(handlers::loop_tasks::get_loop_task))
+            .route(
+                "/loop-tasks/:id/sessions",
+                get(handlers::loop_tasks::get_loop_task_sessions),
+            )
+            .route(
+                "/loop-tasks/:id/pause",
+                post(handlers::loop_tasks::pause_loop_task),
+            )
+            .route(
+                "/loop-tasks/:id/resume",
+                post(handlers::loop_tasks::resume_loop_task),
+            )
+            .route(
+                "/loop-tasks/:id",
+                delete(handlers::loop_tasks::cancel_loop_task),
+            )
             // Session management
             .route("/sessions", get(handlers::sessions::list_sessions))
             .route("/sessions/:id", get(handlers::sessions::get_session))

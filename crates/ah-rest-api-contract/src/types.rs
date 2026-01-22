@@ -1064,3 +1064,299 @@ pub struct LogQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct IdempotencyKey(pub String);
+
+// =============================================================================
+// Loop Task API Types (M10: Task REST API Endpoints)
+// =============================================================================
+// These types support the long-horizon loop driver's Task management endpoints.
+// See: specs/Public/Long-Horizon-Loop-Driver.status.org M10
+
+/// Loop execution type that determines the execution strategy.
+///
+/// The Start-Up Agent analyzes the task and selects one of these strategies
+/// based on task complexity, repository state, and user prompt.
+///
+/// See: specs/Public/Long-Horizon-Task-Execution.md for detailed strategy descriptions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LoopType {
+    /// Single-shot execution for simple, self-contained tasks.
+    /// No status file created, just Implementation Agent -> Done.
+    #[default]
+    OneOff,
+    /// Multi-milestone execution following a status.org file.
+    /// Start-Up Agent creates status file with milestones, then main loop executes.
+    Planning,
+    /// Research-oriented execution that may involve external API knowledge gathering.
+    /// Used when task requires understanding external systems or specifications.
+    Research,
+    /// Custom loop behavior defined by the Start-Up Agent.
+    /// Allows for specialized execution patterns not covered by standard strategies.
+    Custom,
+    /// Specification writing mode for creating detailed specs before implementation.
+    /// Used for greenfield projects that need design documentation first.
+    SpecWriting,
+}
+
+impl std::fmt::Display for LoopType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoopType::OneOff => write!(f, "ONE_OFF"),
+            LoopType::Planning => write!(f, "PLANNING"),
+            LoopType::Research => write!(f, "RESEARCH"),
+            LoopType::Custom => write!(f, "CUSTOM"),
+            LoopType::SpecWriting => write!(f, "SPEC_WRITING"),
+        }
+    }
+}
+
+/// Status of a loop task in its lifecycle.
+///
+/// Tracks the overall state of a long-horizon task execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum LoopTaskStatus {
+    /// Task has been created but not started
+    #[default]
+    Pending,
+    /// Task is currently executing (sessions are running)
+    Running,
+    /// Task is paused, waiting for human feedback or intervention
+    Paused,
+    /// Task completed successfully (all milestones done or ONE_OFF finished)
+    Completed,
+    /// Task failed due to unrecoverable error
+    Failed,
+    /// Task was cancelled by user
+    Cancelled,
+}
+
+impl std::fmt::Display for LoopTaskStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoopTaskStatus::Pending => write!(f, "pending"),
+            LoopTaskStatus::Running => write!(f, "running"),
+            LoopTaskStatus::Paused => write!(f, "paused"),
+            LoopTaskStatus::Completed => write!(f, "completed"),
+            LoopTaskStatus::Failed => write!(f, "failed"),
+            LoopTaskStatus::Cancelled => write!(f, "cancelled"),
+        }
+    }
+}
+
+/// Request body for creating a new loop task.
+///
+/// POST /api/v1/loop-tasks
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateLoopTaskRequest {
+    /// User's task prompt/description - the main instruction for the agent
+    #[validate(length(min = 1, message = "Prompt cannot be empty"))]
+    pub prompt: String,
+
+    /// Execution strategy for the task.
+    /// If not provided, defaults to ONE_OFF for simple tasks.
+    /// Can be overridden by Start-Up Agent analysis.
+    #[serde(rename = "loop_type", default)]
+    pub loop_type: LoopType,
+
+    /// Path to the workspace directory for this task.
+    /// All sessions for this task will operate within this workspace.
+    /// Must be within allowed workspace prefixes if configured.
+    #[serde(rename = "workspace_path", skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+
+    /// Initial loop state as arbitrary JSON.
+    /// Used for advanced customization of loop behavior.
+    #[serde(rename = "loop_state", skip_serializing_if = "Option::is_none")]
+    pub loop_state: Option<serde_json::Value>,
+
+    /// Agent configuration for task execution
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<AgentChoice>>,
+
+    /// Labels for task categorization and filtering
+    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    pub labels: HashMap<String, String>,
+}
+
+/// Response body for loop task creation.
+///
+/// POST /api/v1/loop-tasks response
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateLoopTaskResponse {
+    /// Unique identifier for the created task
+    pub id: String,
+    /// Current status of the task (initially "pending")
+    pub status: LoopTaskStatus,
+    /// Links to related resources
+    pub links: LoopTaskLinks,
+}
+
+/// Links for loop task resources
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoopTaskLinks {
+    /// Link to this task resource
+    #[serde(rename = "self")]
+    pub self_link: String,
+    /// Link to task's sessions list
+    pub sessions: String,
+    /// Link to task's event stream
+    pub events: String,
+}
+
+/// Loop task details response.
+///
+/// GET /api/v1/loop-tasks/{id} response
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoopTaskResponse {
+    /// Unique identifier for this loop task
+    pub id: String,
+    /// User's original task prompt/description
+    pub prompt: String,
+    /// Execution strategy for this task
+    #[serde(rename = "loop_type")]
+    pub loop_type: LoopType,
+    /// Arbitrary state data for the loop driver (JSON serialized)
+    #[serde(rename = "loop_state")]
+    pub loop_state: serde_json::Value,
+    /// Current iteration of the main loop (0-indexed)
+    pub iteration: i32,
+    /// Current status of this loop task
+    pub status: LoopTaskStatus,
+    /// Path to the workspace directory for this task
+    #[serde(rename = "workspace_path", skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    /// Total number of sessions created for this task
+    #[serde(rename = "session_count")]
+    pub session_count: i64,
+    /// Timestamp when this task was created (ISO 8601 format)
+    #[serde(rename = "created_at")]
+    pub created_at: String,
+    /// Timestamp when this task was last updated (ISO 8601 format)
+    #[serde(rename = "updated_at")]
+    pub updated_at: String,
+    /// Links to related resources
+    pub links: LoopTaskLinks,
+}
+
+/// Response body for listing loop tasks.
+///
+/// GET /api/v1/loop-tasks response
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoopTaskListResponse {
+    /// List of loop tasks matching the query
+    pub tasks: Vec<LoopTaskResponse>,
+    /// Total number of tasks matching the filter (before pagination)
+    pub total: i64,
+    /// Link to the next page of results, if available
+    #[serde(rename = "next_page", skip_serializing_if = "Option::is_none")]
+    pub next_page: Option<String>,
+}
+
+/// Query parameters for filtering loop tasks.
+///
+/// GET /api/v1/loop-tasks query parameters
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoopTaskFilterQuery {
+    /// Filter by task status
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+
+    /// Filter by loop type
+    #[serde(rename = "loop_type", skip_serializing_if = "Option::is_none")]
+    pub loop_type: Option<String>,
+
+    /// Filter by workspace path prefix
+    #[serde(rename = "workspace_path", skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+
+    /// Maximum number of results to return (pagination)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+
+    /// Number of results to skip (pagination)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i64>,
+}
+
+/// Response for listing sessions belonging to a loop task.
+///
+/// GET /api/v1/loop-tasks/{id}/sessions response
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoopTaskSessionsResponse {
+    /// Task ID that owns these sessions
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+    /// List of sessions for this task
+    pub sessions: Vec<LoopTaskSessionInfo>,
+    /// Total number of sessions
+    pub total: i64,
+}
+
+/// Session information within a loop task context.
+///
+/// Includes role and iteration information specific to loop task execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoopTaskSessionInfo {
+    /// Session ID
+    pub id: String,
+    /// Role of this session in the loop (startup, implementation, coordinator, reviewer, supervisor)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Iteration number when this session was created
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iteration: Option<i32>,
+    /// Current status of the session
+    pub status: String,
+    /// When the session started
+    #[serde(rename = "started_at")]
+    pub started_at: String,
+    /// When the session ended (if completed)
+    #[serde(rename = "ended_at", skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+}
+
+/// Request body for pausing a loop task.
+///
+/// POST /api/v1/loop-tasks/{id}/pause
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct PauseLoopTaskRequest {
+    /// Optional reason for pausing
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Request body for resuming a loop task.
+///
+/// POST /api/v1/loop-tasks/{id}/resume
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ResumeLoopTaskRequest {
+    /// Optional message to send to the agent when resuming
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Response for pause/resume operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoopTaskControlResponse {
+    /// Task ID
+    pub id: String,
+    /// New status after the operation
+    pub status: LoopTaskStatus,
+    /// Human-readable message about the operation result
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
