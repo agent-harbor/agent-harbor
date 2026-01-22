@@ -10,6 +10,7 @@
 
 mod command_syntax;
 mod diff;
+mod fork_tooltip;
 mod hero_card;
 mod pipeline;
 mod theme;
