@@ -158,10 +158,20 @@ impl Renderable for ControlBox {
 }
 
 // ContentArea Component - Multi-line content with borders
+//
+// ContentLine supports two modes:
+// 1. Single-style mode: entire line has one optional style (default behavior)
+// 2. Multi-span mode: line contains multiple styled segments for complex formatting
+//    (e.g., diff summary with "+N" in green and "-N" in red)
 #[derive(Debug, Clone)]
 pub struct ContentLine {
+    /// Plain text content (used when spans is empty)
     pub text: String,
+    /// Single style for the entire line (used when spans is empty)
     pub style: Option<Style>,
+    /// Multiple styled segments for complex line formatting.
+    /// When non-empty, `text` and `style` are ignored in favor of spans.
+    pub spans: Vec<(String, Option<Style>)>,
 }
 
 impl ContentLine {
@@ -169,6 +179,7 @@ impl ContentLine {
         Self {
             text: text.into(),
             style: None,
+            spans: Vec::new(),
         }
     }
 
@@ -176,7 +187,25 @@ impl ContentLine {
         Self {
             text: text.into(),
             style: Some(style),
+            spans: Vec::new(),
         }
+    }
+
+    /// Create a content line with multiple styled spans.
+    ///
+    /// Use this for lines that need different colors for different parts,
+    /// such as diff summary headers: "file.rs +3 -1" where "+3" is green and "-1" is red.
+    pub fn with_spans(spans: Vec<(String, Option<Style>)>) -> Self {
+        Self {
+            text: String::new(),
+            style: None,
+            spans,
+        }
+    }
+
+    /// Returns true if this line uses multi-span mode.
+    fn has_spans(&self) -> bool {
+        !self.spans.is_empty()
     }
 }
 
@@ -211,34 +240,51 @@ impl Renderable for ContentArea {
             let content_x = area.x + 2;
             let max_content_width = area.width.saturating_sub(4); // borders and padding
 
-            let truncated = if line.text.len() > max_content_width as usize {
-                format!(
-                    "{}...",
-                    &line.text[..max_content_width.saturating_sub(3) as usize]
-                )
+            // Render content differently based on whether we have spans or plain text
+            let content_len = if line.has_spans() {
+                // Multi-span mode: render each span with its own style
+                let mut x_offset: u16 = 0;
+                for (span_text, span_style) in &line.spans {
+                    let style =
+                        span_style.unwrap_or_else(|| Style::default().fg(theme.text).bg(theme.bg));
+                    for ch in span_text.chars() {
+                        if x_offset >= max_content_width {
+                            break;
+                        }
+                        if let Some(cell) = frame.buffer_mut().cell_mut((content_x + x_offset, y)) {
+                            cell.set_char(ch);
+                            cell.set_style(style);
+                        }
+                        x_offset += 1;
+                    }
+                }
+                x_offset as usize
             } else {
-                line.text.clone()
+                // Single-style mode: render plain text with optional style
+                let truncated = if line.text.len() > max_content_width as usize {
+                    format!(
+                        "{}...",
+                        &line.text[..max_content_width.saturating_sub(3) as usize]
+                    )
+                } else {
+                    line.text.clone()
+                };
+
+                let line_style =
+                    line.style.unwrap_or_else(|| Style::default().fg(theme.text).bg(theme.bg));
+                for (idx, ch) in truncated.chars().enumerate() {
+                    if let Some(cell) = frame.buffer_mut().cell_mut((content_x + idx as u16, y)) {
+                        cell.set_char(ch);
+                        cell.set_style(line_style);
+                    }
+                }
+                truncated.len()
             };
 
-            let line_style =
-                line.style.unwrap_or_else(|| Style::default().fg(theme.text).bg(theme.bg));
-            for (idx, ch) in truncated.chars().enumerate() {
-                if let Some(cell) = frame.buffer_mut().cell_mut((content_x + idx as u16, y)) {
-                    cell.set_char(ch);
-                    cell.set_style(line_style);
-                }
-            }
-
             // Fill remaining space
-            let remaining = max_content_width.saturating_sub(truncated.len() as u16);
+            let remaining = max_content_width.saturating_sub(content_len as u16);
             for j in 0..remaining {
-                draw_char_at(
-                    frame,
-                    content_x + truncated.len() as u16 + j,
-                    y,
-                    ' ',
-                    theme.bg,
-                );
+                draw_char_at(frame, content_x + content_len as u16 + j, y, ' ', theme.bg);
             }
 
             // Right border
@@ -606,15 +652,37 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
             lines_removed,
             description,
         } => {
-            let mut content_lines = vec![ContentLine::plain(format!(
-                "{} +{} -{}",
-                file_path, lines_added, lines_removed
-            ))];
+            // Create the summary header line with semantic colors:
+            // - File path: default text color
+            // - "+N": accent color (green) for added lines
+            // - "-N": error color (red) for removed lines
+            let summary_line = ContentLine::with_spans(vec![
+                (format!("{} ", file_path), None),
+                (
+                    format!("+{}", lines_added),
+                    Some(Style::default().fg(theme.accent)),
+                ),
+                (" ".to_string(), None),
+                (
+                    format!("-{}", lines_removed),
+                    Some(Style::default().fg(theme.error)),
+                ),
+            ]);
+            let mut content_lines = vec![summary_line];
+
             if let Some(desc) = description {
                 for line in desc.lines() {
-                    let style = if line.trim_start().starts_with('+') {
+                    // Determine the style based on the line prefix:
+                    // - Lines starting with '+': accent color (added lines)
+                    // - Lines starting with '-': error color (removed lines)
+                    // - Lines starting with '@@': muted color (hunk headers)
+                    // - Other lines: no special styling (context lines)
+                    let trimmed = line.trim_start();
+                    let style = if trimmed.starts_with("@@") {
+                        Some(Style::default().fg(theme.muted))
+                    } else if trimmed.starts_with('+') {
                         Some(Style::default().fg(theme.accent))
-                    } else if line.trim_start().starts_with('-') {
+                    } else if trimmed.starts_with('-') {
                         Some(Style::default().fg(theme.error))
                     } else {
                         None
@@ -622,6 +690,7 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
                     content_lines.push(ContentLine {
                         text: line.to_string(),
                         style,
+                        spans: Vec::new(),
                     });
                 }
             }
@@ -642,15 +711,9 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
         AgentActivityRow::AgentRead { file_path, range } => {
             let mut content_lines = vec![ContentLine::plain(file_path.clone())];
             if let Some(r) = range {
-                let dim = Some(Style::default().fg(theme.dim_text));
-                content_lines.push(ContentLine {
-                    text: format!("({})", r),
-                    style: dim,
-                });
-                content_lines.push(ContentLine {
-                    text: format!("lines {}", r),
-                    style: dim,
-                });
+                let dim_style = Style::default().fg(theme.dim_text);
+                content_lines.push(ContentLine::styled(format!("({})", r), dim_style));
+                content_lines.push(ContentLine::styled(format!("lines {}", r), dim_style));
             }
 
             Card {
