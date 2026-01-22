@@ -192,3 +192,6 @@ out/
 
 # Packages for third-party agent evals
 .venv-evals
+
+# Screenshots and other files created by the Playwright MCP server
+.playwright-mcp/
