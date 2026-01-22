@@ -263,7 +263,15 @@ fn test_snapshot_provider_selection() {
         .current_dir(workspace)
         .output();
     let _ = std::process::Command::new("git")
-        .args(["commit", "-m", "initial"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-m",
+            "initial",
+        ])
         .current_dir(workspace)
         .output();
 
@@ -361,7 +369,15 @@ async fn test_snapshot_creation_with_git_provider() {
         .current_dir(&workspace)
         .output();
     let commit_result = std::process::Command::new("git")
-        .args(["commit", "-m", "initial"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-m",
+            "initial",
+        ])
         .current_dir(&workspace)
         .output();
 
@@ -453,7 +469,15 @@ async fn test_snapshot_rate_limiting() {
         .current_dir(&workspace)
         .output();
     let _ = std::process::Command::new("git")
-        .args(["commit", "-m", "initial"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-m",
+            "initial",
+        ])
         .current_dir(&workspace)
         .output();
 
@@ -536,7 +560,15 @@ async fn e2e_snapshot_restore_after_failure() {
         .current_dir(&workspace)
         .output();
     let _ = std::process::Command::new("git")
-        .args(["commit", "-m", "initial"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-m",
+            "initial",
+        ])
         .current_dir(&workspace)
         .output();
 

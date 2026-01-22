@@ -1651,7 +1651,7 @@ repomix-anti-halting-specs *args:
 # Inspect AHR recording files
 # Usage: just inspect-ahr <path/to/recording.ahr>
 run-raw-acp-client-opencode:
-    RAW_ACP_UPSTREAM_CMD="opencode acp" yarn tsx scripts/raw-acp-client.ts
+    RAW_ACP_UPSTREAM_CMD="opencode-local acp" yarn tsx scripts/raw-acp-client.ts
 
 run-raw-acp-client-goose:
     RAW_ACP_UPSTREAM_CMD="goose acp" yarn tsx scripts/raw-acp-client.ts
@@ -1660,7 +1660,7 @@ run-raw-acp-client-mock:
     RAW_ACP_UPSTREAM_CMD="mock-agent --scenario tests/scenarios/session/acp_round_trip.yaml" yarn tsx scripts/raw-acp-client.ts
 
 run-raw-acp-client-opencode-cwd:
-    RAW_ACP_UPSTREAM_CMD="opencode acp" RAW_ACP_CWD="../acp" yarn tsx scripts/raw-acp-client.ts
+    RAW_ACP_UPSTREAM_CMD="opencode-local acp" RAW_ACP_CWD="../acp" yarn tsx scripts/raw-acp-client.ts
 
 inspect-ahr *args:
     @cargo build --quiet --bin inspect_ahr --package ah-recorder --message-format=json \

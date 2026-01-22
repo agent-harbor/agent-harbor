@@ -2358,7 +2358,15 @@ Ensure MFA is enforced
             .output()?;
 
         std::process::Command::new("git")
-            .args(["commit", "-m", "initial"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-m",
+                "initial",
+            ])
             .current_dir(repo_path)
             .output()?;
 
@@ -2487,7 +2495,15 @@ Ensure MFA is enforced
             .output()?;
 
         std::process::Command::new("git")
-            .args(["commit", "-m", "initial"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-m",
+                "initial",
+            ])
             .current_dir(repo_path)
             .output()?;
 

@@ -89,7 +89,7 @@ pub struct AgentStartArgs {
     pub cwd: Option<PathBuf>,
 
     /// Command to launch an external ACP-compliant agent (used when --agent acp)
-    /// Examples: `mock-agent --scenario path.yaml`, `opencode acp`
+    /// Examples: `mock-agent --scenario path.yaml`, `opencode-local acp`
     #[arg(long = "acp-agent-cmd", value_name = "CMD", env = "AH_ACP_AGENT_CMD")]
     pub acp_agent_cmd: Option<String>,
 

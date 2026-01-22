@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use tokio::process::Command;
+use tokio::time::{Duration, timeout};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::warn;
 
@@ -24,6 +25,9 @@ pub async fn probe_agent_models(
     cmd: &AcpLaunchCommand,
     prefix: &str,
 ) -> Result<(Vec<ModelInfo>, Option<String>)> {
+    const INIT_TIMEOUT: Duration = Duration::from_secs(5);
+    const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+
     let mut child = Command::new(&cmd.binary);
     child
         .args(&cmd.args)
@@ -44,11 +48,17 @@ pub async fn probe_agent_models(
 
     let stdin = match child.stdin.take() {
         Some(s) => s,
-        None => return Ok((Vec::new(), None)),
+        None => {
+            shutdown_probe_child(&mut child).await;
+            return Ok((Vec::new(), None));
+        }
     };
     let stdout = match child.stdout.take() {
         Some(s) => s,
-        None => return Ok((Vec::new(), None)),
+        None => {
+            shutdown_probe_child(&mut child).await;
+            return Ok((Vec::new(), None));
+        }
     };
 
     let mut writer = FramedWrite::new(stdin, LinesCodec::new());
@@ -69,22 +79,44 @@ pub async fn probe_agent_models(
     });
     if writer.send(init.to_string()).await.is_err() {
         tracing::warn!(%prefix, "failed to write initialize request to agent");
+        shutdown_probe_child(&mut child).await;
         return Ok((Vec::new(), None));
     }
     tracing::debug!(%prefix, "sent initialize request");
 
     // capture initialize response for agentInfo
     let mut agent_name: Option<String> = None;
-    if let Some(Ok(line)) = reader.next().await {
-        if let Ok(val) = serde_json::from_str::<Value>(&line) {
-            if let Some(result) = val.get("result") {
-                if let Some(info) = result.get("agentInfo").or_else(|| result.get("agent_info")) {
-                    agent_name =
-                        info.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(
-                            || info.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                        );
+    match timeout(INIT_TIMEOUT, reader.next()).await {
+        Ok(Some(Ok(line))) => {
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                if let Some(result) = val.get("result") {
+                    if let Some(info) = result.get("agentInfo").or_else(|| result.get("agent_info"))
+                    {
+                        agent_name = info
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .or_else(|| {
+                                info.get("title").and_then(|v| v.as_str()).map(|s| s.to_string())
+                            });
+                    }
                 }
             }
+        }
+        Ok(Some(Err(err))) => {
+            warn!(?err, %prefix, "failed reading initialize response from agent");
+            shutdown_probe_child(&mut child).await;
+            return Ok((Vec::new(), None));
+        }
+        Ok(None) => {
+            warn!(%prefix, "agent closed stdout before initialize response");
+            shutdown_probe_child(&mut child).await;
+            return Ok((Vec::new(), None));
+        }
+        Err(_) => {
+            warn!(%prefix, "timed out waiting for initialize response");
+            shutdown_probe_child(&mut child).await;
+            return Ok((Vec::new(), None));
         }
     }
 
@@ -105,58 +137,90 @@ pub async fn probe_agent_models(
 
     if writer.send(new_req.to_string()).await.is_err() {
         tracing::warn!(%prefix, "failed to write session/new request to agent");
+        shutdown_probe_child(&mut child).await;
         return Ok((Vec::new(), agent_name));
     }
     tracing::debug!(%prefix, "sent session/new request");
 
-    let mut models: Vec<ModelInfo> = Vec::new();
+    let models = match timeout(SESSION_TIMEOUT, async {
+        let mut models: Vec<ModelInfo> = Vec::new();
 
-    // Consume messages until we get the response to id: 2
-    while let Some(Ok(line)) = reader.next().await {
-        if let Ok(val) = serde_json::from_str::<Value>(&line) {
-            // Check if this is the response to our request
-            if val.get("id") == Some(&json!(2)) {
-                if let Some(result) = val.get("result") {
-                    if let Some(models_block) = result.get("models") {
-                        if let Some(arr) =
-                            models_block.get("availableModels").and_then(|v| v.as_array())
-                        {
-                            for m in arr {
-                                if let Some(model_id) = m.get("modelId").and_then(|v| v.as_str()) {
-                                    let name = m
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or(model_id)
-                                        .to_string();
-                                    let description = m
-                                        .get("description")
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| s.to_string());
-                                    models.push(ModelInfo {
-                                        model_id: model_id.to_string(),
-                                        name,
-                                        description,
-                                    });
+        // Consume messages until we get the response to id: 2
+        while let Some(line_result) = reader.next().await {
+            let line = match line_result {
+                Ok(line) => line,
+                Err(err) => {
+                    warn!(?err, %prefix, "failed reading session/new response from agent");
+                    break;
+                }
+            };
+
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                // Check if this is the response to our request
+                if val.get("id") == Some(&json!(2)) {
+                    if let Some(result) = val.get("result") {
+                        if let Some(models_block) = result.get("models") {
+                            if let Some(arr) =
+                                models_block.get("availableModels").and_then(|v| v.as_array())
+                            {
+                                for m in arr {
+                                    if let Some(model_id) =
+                                        m.get("modelId").and_then(|v| v.as_str())
+                                    {
+                                        let name = m
+                                            .get("name")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or(model_id)
+                                            .to_string();
+                                        let description = m
+                                            .get("description")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s.to_string());
+                                        models.push(ModelInfo {
+                                            model_id: model_id.to_string(),
+                                            name,
+                                            description,
+                                        });
+                                    }
                                 }
+                            } else {
+                                tracing::warn!(
+                                    %prefix,
+                                    ?models_block,
+                                    "models.availableModels missing or not array"
+                                );
                             }
                         } else {
-                            tracing::warn!(%prefix, ?models_block, "models.availableModels missing or not array");
+                            tracing::warn!(%prefix, "models field missing in session/new result");
                         }
                     } else {
-                        tracing::warn!(%prefix, "models field missing in session/new result");
+                        tracing::warn!(%prefix, ?val, "result field missing in session/new response");
                     }
-                } else {
-                    tracing::warn!(%prefix, ?val, "result field missing in session/new response");
+                    break; // Found our response
                 }
-                break; // Found our response
+                // Ignore other messages (notifications, etc.)
             }
-            // Ignore other messages (notifications, etc.)
         }
-    }
 
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+        models
+    })
+    .await
+    {
+        Ok(models) => models,
+        Err(_) => {
+            warn!(%prefix, "timed out waiting for session/new response");
+            Vec::new()
+        }
+    };
+
+    shutdown_probe_child(&mut child).await;
 
     tracing::info!(count = models.len(), %prefix, agent = ?agent_name, "probed models from agent");
     Ok((models, agent_name))
+}
+
+/// Ensure the probe child process is terminated before returning.
+async fn shutdown_probe_child(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
