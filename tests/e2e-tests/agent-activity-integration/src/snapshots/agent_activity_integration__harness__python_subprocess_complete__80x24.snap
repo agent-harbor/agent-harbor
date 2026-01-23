@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s14_python_subprocess
+
+
+
+
+
+
+     ╭────────────────╮                                   ╭───┬───┬───────╮
+   ╭─┤ RAN cmd[20101] ├───────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰────────────────╯                                   ╰───┴───┴───────╯ │
+   │ $ cmd[20101]                                                           │
+   │ child-via-subprocess-run                                               │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%

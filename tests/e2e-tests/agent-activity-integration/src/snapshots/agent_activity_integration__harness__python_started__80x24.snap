@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s14_python_start
+
+
+
+
+
+
+     ╭──────────────────╮                                 ╭───┬───┬───────╮
+   ╭─┤ RAN cmd[20000] ■ ├─────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰──────────────────╯                                 ╰───┴───┴───────╯ │
+   │ $ cmd[20000]                                                           │
+   │ ! [python:20000] script_start: Python version 3.11                     │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%

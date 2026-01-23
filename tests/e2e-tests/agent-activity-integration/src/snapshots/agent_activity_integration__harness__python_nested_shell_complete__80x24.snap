@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s14_python_nested_shell
+
+
+
+
+
+
+     ╭────────────────╮                                   ╭───┬───┬───────╮
+   ╭─┤ RAN cmd[20201] ├───────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰────────────────╯                                   ╰───┴───┴───────╯ │
+   │ $ cmd[20201]                                                           │
+   │ shell-completed                                                        │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%

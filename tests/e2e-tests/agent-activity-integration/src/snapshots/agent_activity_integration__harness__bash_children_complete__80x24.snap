@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s14_bash_children
+
+
+
+
+
+
+     ╭────────────────╮                                   ╭───┬───┬───────╮
+   ╭─┤ RAN cmd[30102] ├───────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰────────────────╯                                   ╰───┴───┴───────╯ │
+   │ $ cmd[30102]                                                           │
+   │ true                                                                   │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%
