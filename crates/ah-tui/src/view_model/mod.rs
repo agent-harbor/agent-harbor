@@ -60,6 +60,7 @@ pub mod agents_selector_model;
 pub mod autocomplete;
 pub mod dashboard_model;
 pub mod input;
+pub mod pr_creation;
 pub mod session_viewer_model;
 pub mod settings_dialog;
 pub mod task_entry;
@@ -73,6 +74,10 @@ pub use agents_selector_model::{
     TaskCardTypeEnum, TaskItem, ViewModel, create_draft_card_from_task,
 };
 pub use autocomplete::{AutocompleteKeyResult, InlineAutocomplete, Item, MenuContext, Trigger};
+pub use pr_creation::{
+    PrCreationError, PrCreationResult, PrCreationStatus, create_pr_for_task,
+    create_pr_for_task_simple, format_pr_body, format_pr_title,
+};
 pub use session_viewer_model::{
     DisplayItem, GutterConfig, GutterPosition, SessionViewerFocusState as RecorderFocusState,
     SessionViewerMode, SessionViewerMouseAction, SessionViewerMsg as RecorderMsg,
