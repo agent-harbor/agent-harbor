@@ -16,9 +16,18 @@
 { lib, inputs, ... }:
 {
   perSystem =
-    { pkgs, config, ... }:
+    {
+      pkgs,
+      config,
+      inputs',
+      ...
+    }:
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
+
+      # YAML automation engine from nixos-modules (Linux-only)
+      yaml-automation-runner =
+        if isLinux then inputs'.nixos-modules.packages.yaml-automation-runner else null;
 
       # VM image fetchers for multi-OS testing
       isoFetchers = import ./lib/iso-fetchers.nix {
@@ -68,6 +77,19 @@
             url = "https://swcdn.apple.com/content/downloads/08/22/072-83845-A_XJNKWES8K3/95bsibbbgdt0eyfr278z60061tw15x7g40/InstallAssistant.pkg";
             sha256 = "sha256-iw7unRm3iKcwVbpJbQ740Fsg6rVAR88fDGXuB01zS9g=";
             version = "13.7.4";
+          }
+        else
+          null;
+
+      # macOS VM builders for multi-OS testing (Linux only - requires KVM)
+      # Uses OpenCore bootloader and YAML automation for OOBE
+      darwinVMBuilder =
+        if isLinux then
+          import ./builders/darwin {
+            inherit pkgs;
+            lib = pkgs.lib;
+            inherit (inputs) osx-kvm;
+            inherit yaml-automation-runner;
           }
         else
           null;
@@ -135,6 +157,26 @@
         ahFollowerdPath = "${config.legacyPackages.ah-followerd}/bin/ah-followerd";
       };
 
+      # macOS Ventura VM with automated OOBE setup
+      # This VM boots macOS Ventura with SSH enabled on port 2225
+      # User: admin / admin
+      # Build time: ~30-60 minutes (includes macOS installation)
+      macos-ventura-vm =
+        if isLinux && darwinVMBuilder != null then
+          darwinVMBuilder.makeDarwinVM {
+            name = "macos-ventura-vm";
+            baseSystemImg = macos-ventura-basesystem;
+            installAssistantIso = macos-ventura-installassistant;
+            automationConfig = ./configs/macos/unattended-ventura.yml;
+            diskSizeBytes = 50000000000; # 50 GB
+            memoryMB = 4096;
+            sshPort = 2225;
+            username = "admin";
+            password = "admin";
+          }
+        else
+          null;
+
     in
     {
       packages = {
@@ -144,6 +186,7 @@
         inherit
           macos-ventura-basesystem
           macos-ventura-installassistant
+          macos-ventura-vm
           ubuntu-2404-vm
           ubuntu-2404-vm-with-nix
           ubuntu-2404-vm-with-followerd
