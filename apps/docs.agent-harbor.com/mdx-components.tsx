@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { useMDXComponents as getThemeComponents } from 'nextra-theme-docs'; // nextra-theme-blog or your custom theme
+import { useMDXComponents as getThemeComponents } from 'nextra-theme-docs';
 import { MDXComponents } from 'nextra/mdx-components';
+import { Callout, Cards, Steps, Tabs } from 'nextra/components';
 
 // Get the default MDX components
 const themeComponents = getThemeComponents();
@@ -13,6 +14,10 @@ const themeComponents = getThemeComponents();
 export function useMDXComponents(components: MDXComponents) {
   return {
     ...themeComponents,
+    Callout,
+    Cards,
+    Steps,
+    Tabs,
     ...components,
   };
 }
