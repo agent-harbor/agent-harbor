@@ -1,0 +1,361 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Live test utilities for browser automation adapters.
+ * Provides shared functionality for testing adapters against real third-party websites.
+ *
+ * These utilities handle:
+ * - Browser profile loading from ~/.local/share/agent-browser-profiles/
+ * - Anti-detection configuration to bypass Cloudflare CAPTCHA
+ * - Graceful test skipping when profiles are missing or in CI environments
+ *
+ * @see docs/Browser-Automation-Development-Guide.md for development workflow
+ * @see specs/Public/Cloud-Automation.status.md for milestone details (M-Live-*)
+ */
+
+import { chromium, type BrowserContext, type Page } from 'playwright';
+import * as path from 'path';
+import * as os from 'os';
+import * as fs from 'fs';
+import { execSync } from 'child_process';
+
+/**
+ * Context object returned by createLiveTestContext.
+ * Contains the browser context, page, and profile path for a live test session.
+ */
+export interface LiveTestContext {
+  /** Playwright browser context with loaded profile */
+  browser: BrowserContext;
+  /** Default page in the browser context */
+  page: Page;
+  /** Absolute path to the chromium profile directory */
+  profilePath: string;
+}
+
+/**
+ * Options for creating a live test context.
+ */
+export interface LiveTestContextOptions {
+  /**
+   * Whether to run in headless mode.
+   * Default: false (visible mode is recommended for development as it triggers less bot detection)
+   */
+  headless?: boolean;
+  /**
+   * Navigation timeout in milliseconds.
+   * Default: 30000 (30 seconds)
+   */
+  timeout?: number;
+  /**
+   * Custom profile name to use instead of dev-all-services.
+   * Default: 'dev-all-services'
+   */
+  profileName?: string;
+}
+
+/**
+ * Base directory for agent browser profiles.
+ * Platform-specific:
+ * - Linux: ~/.local/share/agent-browser-profiles
+ * - macOS: ~/Library/Application Support/agent-browser-profiles
+ * - Windows: %APPDATA%/agent-browser-profiles
+ */
+const PROFILES_BASE = getProfilesBaseDir();
+
+/**
+ * Default profile name for consolidated development profile.
+ * Contains authenticated sessions for all services (ChatGPT, Claude, Gemini, Grok, GitHub).
+ */
+const DEFAULT_PROFILE_NAME = 'dev-all-services';
+
+/**
+ * Environment variable to skip live tests (useful for CI).
+ */
+const SKIP_LIVE_TESTS_ENV = 'SKIP_LIVE_TESTS';
+
+/**
+ * Environment variable to force headless mode.
+ */
+const HEADLESS_ENV = 'LIVE_TESTS_HEADLESS';
+
+/**
+ * Anti-detection arguments for Chromium.
+ * These flags help bypass Cloudflare bot detection.
+ *
+ * @see https://github.com/nickvdyck/playwright-extra/issues/68
+ * @see docs/Browser-Automation-Development-Guide.md
+ */
+const ANTI_DETECTION_ARGS = [
+  // Disable automation-related Blink features
+  '--disable-blink-features=AutomationControlled',
+  // Disable automation-related Chrome features
+  '--disable-features=AutomationControlled',
+  // Skip first-run dialogs
+  '--no-first-run',
+  // Hide "Chrome is being controlled by automated test software" infobar
+  '--disable-infobars',
+];
+
+/**
+ * Default arguments that Playwright adds which should be removed for anti-detection.
+ */
+const IGNORED_DEFAULT_ARGS = ['--enable-automation'];
+
+/**
+ * Get the base directory for agent browser profiles based on platform.
+ *
+ * @returns Absolute path to the profiles base directory
+ */
+function getProfilesBaseDir(): string {
+  const platform = os.platform();
+  const home = os.homedir();
+
+  if (platform === 'darwin') {
+    return path.join(home, 'Library', 'Application Support', 'agent-browser-profiles');
+  } else if (platform === 'win32') {
+    return path.join(
+      process.env.APPDATA || path.join(home, 'AppData', 'Roaming'),
+      'agent-browser-profiles',
+    );
+  } else {
+    // Linux and other Unix-like systems
+    return path.join(
+      process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'),
+      'agent-browser-profiles',
+    );
+  }
+}
+
+/**
+ * Get the path to the Chromium executable.
+ * Uses CHROMIUM_PATH environment variable if set, otherwise falls back to `which chromium`.
+ *
+ * This ensures we use the system Chromium (from Nix or system package) rather than
+ * Playwright's bundled browser, which may have different fingerprints.
+ *
+ * @returns Absolute path to the Chromium executable
+ * @throws Error if Chromium is not found
+ */
+function getChromiumPath(): string {
+  if (process.env.CHROMIUM_PATH) {
+    return process.env.CHROMIUM_PATH;
+  }
+
+  try {
+    return execSync('which chromium', { encoding: 'utf-8' }).trim();
+  } catch (error) {
+    // Try 'chromium-browser' as fallback (common on Debian/Ubuntu)
+    try {
+      return execSync('which chromium-browser', { encoding: 'utf-8' }).trim();
+    } catch {
+      throw new Error(
+        'Chromium not found. Set CHROMIUM_PATH environment variable or ensure chromium is in PATH.',
+      );
+    }
+  }
+}
+
+/**
+ * Get the profile path for the dev-all-services consolidated profile.
+ *
+ * @param profileName - Profile name (default: 'dev-all-services')
+ * @returns Absolute path to the chromium profile directory
+ */
+export function getLiveTestProfilePath(profileName: string = DEFAULT_PROFILE_NAME): string {
+  return path.join(PROFILES_BASE, profileName, 'browsers', 'chromium');
+}
+
+/**
+ * Check if live tests should run.
+ * Tests should be skipped if:
+ * - SKIP_LIVE_TESTS environment variable is set
+ * - CI environment is detected (CI=true)
+ * - Profile directory does not exist
+ *
+ * @param profileName - Profile name to check (default: 'dev-all-services')
+ * @returns true if live tests should run, false if they should be skipped
+ */
+export function shouldRunLiveTests(profileName: string = DEFAULT_PROFILE_NAME): boolean {
+  // Check environment variables
+  if (process.env[SKIP_LIVE_TESTS_ENV] === 'true' || process.env[SKIP_LIVE_TESTS_ENV] === '1') {
+    return false;
+  }
+
+  // Check for CI environment
+  if (process.env.CI === 'true' || process.env.CI === '1') {
+    return false;
+  }
+
+  // Check if profile exists
+  const profilePath = getLiveTestProfilePath(profileName);
+  return fs.existsSync(profilePath);
+}
+
+/**
+ * Get the reason why live tests are being skipped.
+ * Useful for providing informative skip messages in tests.
+ *
+ * @param profileName - Profile name to check (default: 'dev-all-services')
+ * @returns Reason string or null if tests should run
+ */
+export function getLiveTestSkipReason(profileName: string = DEFAULT_PROFILE_NAME): string | null {
+  if (process.env[SKIP_LIVE_TESTS_ENV] === 'true' || process.env[SKIP_LIVE_TESTS_ENV] === '1') {
+    return `${SKIP_LIVE_TESTS_ENV} environment variable is set`;
+  }
+
+  if (process.env.CI === 'true' || process.env.CI === '1') {
+    return 'CI environment detected (CI=true)';
+  }
+
+  const profilePath = getLiveTestProfilePath(profileName);
+  if (!fs.existsSync(profilePath)) {
+    return `Profile directory not found: ${profilePath}`;
+  }
+
+  return null;
+}
+
+/**
+ * Launch a browser with an authenticated profile and anti-detection flags.
+ * Creates a persistent browser context that uses cookies and localStorage from the profile.
+ *
+ * @param options - Configuration options
+ * @returns LiveTestContext with browser, page, and profile path
+ * @throws Error if profile doesn't exist or browser fails to launch
+ *
+ * @example
+ * ```typescript
+ * const ctx = await createLiveTestContext({ headless: false });
+ * await ctx.page.goto('https://chatgpt.com');
+ * // ... run tests
+ * await closeLiveTestContext(ctx);
+ * ```
+ */
+export async function createLiveTestContext(
+  options?: LiveTestContextOptions,
+): Promise<LiveTestContext> {
+  const profileName = options?.profileName ?? DEFAULT_PROFILE_NAME;
+  const profilePath = getLiveTestProfilePath(profileName);
+
+  // Verify profile exists
+  if (!fs.existsSync(profilePath)) {
+    throw new Error(`Profile directory not found: ${profilePath}. Run the login setup first.`);
+  }
+
+  // Determine headless mode
+  // Default to visible (false) unless explicitly set or LIVE_TESTS_HEADLESS is set
+  let headless = options?.headless ?? false;
+  if (process.env[HEADLESS_ENV] === 'true' || process.env[HEADLESS_ENV] === '1') {
+    headless = true;
+  }
+
+  // Get system chromium path
+  const chromiumPath = getChromiumPath();
+
+  // Launch persistent context with anti-detection flags
+  const browser = await chromium.launchPersistentContext(profilePath, {
+    headless,
+    executablePath: chromiumPath,
+    timeout: options?.timeout ?? 30000,
+    // Anti-detection flags to bypass Cloudflare CAPTCHA
+    args: ANTI_DETECTION_ARGS,
+    ignoreDefaultArgs: IGNORED_DEFAULT_ARGS,
+    // Additional options for stability
+    viewport: { width: 1280, height: 720 },
+    locale: 'en-US',
+  });
+
+  // Get the default page or create a new one
+  const pages = browser.pages();
+  const page = pages.length > 0 ? pages[0] : await browser.newPage();
+
+  return {
+    browser,
+    page,
+    profilePath,
+  };
+}
+
+/**
+ * Close a live test context and clean up resources.
+ * Should be called in afterEach or test cleanup to ensure browser is properly closed.
+ *
+ * @param ctx - The live test context to close
+ */
+export async function closeLiveTestContext(ctx: LiveTestContext): Promise<void> {
+  try {
+    await ctx.browser.close();
+  } catch (error) {
+    // Log but don't throw - cleanup should be best-effort
+    console.warn('Warning: Failed to close browser context:', error);
+  }
+}
+
+/**
+ * Wait for the page to be fully loaded and hydrated.
+ * Waits for DOMContentLoaded, then additional time for JavaScript frameworks to hydrate.
+ *
+ * @param page - Playwright page to wait on
+ * @param hydrationMs - Additional time to wait for JS hydration (default: 5000ms)
+ */
+export async function waitForPageReady(page: Page, hydrationMs: number = 5000): Promise<void> {
+  // Wait for initial load
+  await page.waitForLoadState('domcontentloaded');
+
+  // Wait for JavaScript to hydrate (SPA frameworks need time)
+  await page.waitForTimeout(hydrationMs);
+}
+
+/**
+ * Check if a profile has valid cookies for a given origin.
+ * This is a lightweight check that doesn't require launching the browser.
+ *
+ * @param profileName - Profile name to check
+ * @param origin - Origin to check cookies for (e.g., 'https://chatgpt.com')
+ * @returns true if cookies exist for the origin
+ */
+export function profileHasCookiesForOrigin(profileName: string, origin: string): boolean {
+  const profilePath = getLiveTestProfilePath(profileName);
+  const cookiesPath = path.join(profilePath, 'Default', 'Cookies');
+
+  // Check if cookies file exists and has non-zero size
+  if (!fs.existsSync(cookiesPath)) {
+    return false;
+  }
+
+  const stats = fs.statSync(cookiesPath);
+  // A fresh profile has a ~4KB cookies file, authenticated profiles are larger
+  // This is a heuristic - actual cookie inspection would require SQLite parsing
+  return stats.size > 10 * 1024; // > 10KB suggests authenticated cookies
+}
+
+/**
+ * Get metadata about a profile.
+ * Reads the metadata.json file if it exists.
+ *
+ * @param profileName - Profile name to get metadata for
+ * @returns Parsed metadata object or null if not found
+ */
+export function getProfileMetadata(profileName: string): Record<string, unknown> | null {
+  const metadataPath = path.join(PROFILES_BASE, profileName, 'metadata.json');
+
+  if (!fs.existsSync(metadataPath)) {
+    return null;
+  }
+
+  try {
+    const content = fs.readFileSync(metadataPath, 'utf-8');
+    return JSON.parse(content) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Type guard to check if running in a test environment.
+ * Useful for conditional logging in utilities.
+ */
+export function isTestEnvironment(): boolean {
+  return process.env.NODE_ENV === 'test' || process.env.PLAYWRIGHT_TEST === '1';
+}
