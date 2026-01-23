@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: All milestones M1-M14 implemented; maintain tests as features evolve
   :last_updated: 2026-01-22
-  :current_milestone: Complete
+  :current_milestone: M14
   :END:
 
 * Introduction
@@ -43,15 +43,17 @@
    | =instructions_card.rs= | Submission lifecycle, optimistic UI, STOP button | 300 |
    | =code_block.rs= | Code block header/body backgrounds, syntax highlighting | 300 |
 
-   *Directory:* =tests/ah-agent-activity-e2e/=
+   *Directory:* =tests/e2e-tests/agent-activity-integration/=
 
    E2E integration tests for command tracing → TUI rendering:
 
    | File | Purpose |
    |------+---------|
-   | =command_lifecycle.rs= | CommandStart → Chunks → End → card rendering |
-   | =pipeline_scenarios.rs= | Pipeline failure modes with shim events |
-   | =interleaved_output.rs= | Stdout/stderr ordering preservation |
+   | =command_scenarios.rs= | Scenario-driven command execution + rendering |
+   | =footer_instructions_scenarios.rs= | Footer + instructions card scenarios |
+   | =hero_fork_scenarios.rs= | Hero card docking and fork behavior |
+   | =process_tracing_scenarios.rs= | Process tracing and child process capture |
+   | =screenshot_harness_tests.rs= | Screenshot harness and normalization checks |
 
    *Directory:* =crates/ah-tui/tests/support/agent_activity/=
 
@@ -68,7 +70,7 @@
 
 ** M1: Theme colors match tui_mockup.py reference
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/theme.rs
    :END:
 
@@ -82,6 +84,7 @@
 
 *** Verification
     - test_name: test_theme_colors_match_mockup_reference
+      file: crates/ah-tui/tests/agent_activity/theme.rs
       description: Verifies Theme::default() RGB values match tui_mockup.py COLORS dict
       status: passing
 
@@ -97,7 +100,7 @@
 
 ** M2: Pipeline command rendering with exit status coloring
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/pipeline.rs
    :END:
 
@@ -112,8 +115,19 @@
     - [X] ViewModel tests for pipeline segment state tracking
 
 *** Verification
-    - test_name: test_pipeline_segment_coloring_scenarios
-      description: Snapshot tests for all pipeline exit code combinations
+    - test_name: test_pipeline_all_succeed
+      file: crates/ah-tui/tests/agent_activity/pipeline.rs
+      description: Snapshot test for pipeline where all commands succeed
+      status: passing
+
+    - test_name: test_pipeline_first_fails
+      file: crates/ah-tui/tests/agent_activity/pipeline.rs
+      description: Snapshot test for pipeline where the first command fails
+      status: passing
+
+    - test_name: test_pipeline_middle_fails
+      file: crates/ah-tui/tests/agent_activity/pipeline.rs
+      description: Snapshot test for pipeline where a middle command fails
       status: passing
 
 *** Implementation Details
@@ -136,7 +150,7 @@
 
 ** M3: Hero card docking and forking position behavior
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/hero_card.rs
    :END:
 
@@ -152,6 +166,7 @@
 
 *** Verification
     - test_name: test_hero_card_position_state_machine
+      file: crates/ah-tui/tests/agent_activity/hero_card.rs
       description: Tests hero card transitions between chronological, docked, and fork-bottom states
       status: passing
 
@@ -172,7 +187,7 @@
 
 ** M4: Hero card elapsed time vs static timestamp
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/hero_card.rs
    :END:
 
@@ -186,8 +201,19 @@
     - [X] Test transition from elapsed to static time on completion
 
 *** Verification
-    - test_name: test_hero_time_indicator_formats
-      description: Verifies MM:SS format while active, HH:MM format when complete
+    - test_name: test_hero_time_indicator_elapsed_format
+      file: crates/ah-tui/tests/agent_activity/hero_card.rs
+      description: Verifies MM:SS format while tool is running
+      status: passing
+
+    - test_name: test_hero_time_indicator_static_format
+      file: crates/ah-tui/tests/agent_activity/hero_card.rs
+      description: Verifies HH:MM format after tool completes
+      status: passing
+
+    - test_name: test_hero_time_transition
+      file: crates/ah-tui/tests/agent_activity/hero_card.rs
+      description: Verifies transition from elapsed to static timestamp
       status: passing
 
 *** Implementation Details
@@ -206,7 +232,7 @@
 
 ** M5: Diff rendering with hunk headers and line coloring
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/diff.rs
    :END:
 
@@ -218,8 +244,9 @@
     - [X] Color verification for +/- lines and hunk headers
 
 *** Verification
-    - test_name: test_diff_rendering_visual
-      description: Visual snapshot of diff with context, added, removed lines, and hunk headers
+    - test_name: test_diff_with_hunk_headers_snapshot
+      file: crates/ah-tui/tests/agent_activity/diff.rs
+      description: Snapshot of diff with context, added/removed lines, and hunk headers
       status: passing
 
 *** Implementation Details
@@ -241,7 +268,7 @@
 
 ** M6: Command syntax highlighting
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/command_syntax.rs
    :END:
 
@@ -256,8 +283,24 @@
     - [X] Visual snapshot of highlighted commands
 
 *** Verification
-    - test_name: test_command_syntax_highlighting
-      description: Verifies command, operator, flag, and argument colors
+    - test_name: test_command_name_primary_color
+      file: crates/ah-tui/tests/agent_activity/command_syntax.rs
+      description: Verifies command names use primary color
+      status: passing
+
+    - test_name: test_flags_accent_color
+      file: crates/ah-tui/tests/agent_activity/command_syntax.rs
+      description: Verifies flags are highlighted with accent color
+      status: passing
+
+    - test_name: test_operators_warning_color
+      file: crates/ah-tui/tests/agent_activity/command_syntax.rs
+      description: Verifies operators use warning color
+      status: passing
+
+    - test_name: test_arguments_text_color
+      file: crates/ah-tui/tests/agent_activity/command_syntax.rs
+      description: Verifies arguments use normal text color
       status: passing
 
 *** Implementation Details
@@ -282,7 +325,7 @@
 
 ** M7: Fork tooltip display and interaction
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/fork_tooltip.rs
    :END:
 
@@ -299,8 +342,19 @@
     - [X] Test for click-to-fork behavior
 
 *** Verification
-    - test_name: test_fork_tooltip_lifecycle
-      description: Tests tooltip show/hide timing and click behavior
+    - test_name: test_fork_tooltip_show_on_hover
+      file: crates/ah-tui/tests/agent_activity/fork_tooltip.rs
+      description: Verifies tooltip becomes visible on hover
+      status: passing
+
+    - test_name: test_fork_tooltip_5s_expiration
+      file: crates/ah-tui/tests/agent_activity/fork_tooltip.rs
+      description: Verifies tooltip expires after inactivity
+      status: passing
+
+    - test_name: test_fork_tooltip_click_to_fork
+      file: crates/ah-tui/tests/agent_activity/fork_tooltip.rs
+      description: Verifies click-to-fork behavior updates fork point
       status: passing
 
 *** Implementation Details
@@ -324,7 +378,7 @@
 
 ** M8: Dimmed events after fork point
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/dimmed.rs
    :END:
 
@@ -339,7 +393,8 @@
     - [X] Color verification for dimmed state
 
 *** Verification
-    - test_name: test_dimmed_events_after_fork
+    - test_name: test_cards_dimmed_at_and_below_fork_point
+      file: crates/ah-tui/tests/agent_activity/dimmed.rs
       description: Verifies cards below fork point use dim colors
       status: passing
 
@@ -364,7 +419,7 @@
 
 ** M9: Output modal with stderr gutter
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/output_modal.rs
    :END:
 
@@ -381,7 +436,8 @@
     - [X] Test stderr gutter coloring
 
 *** Verification
-    - test_name: test_output_modal_stderr_gutter
+    - test_name: test_render_output_modal_stderr_body_style
+      file: crates/ah-tui/tests/agent_activity/output_modal.rs
       description: Verifies stderr lines have colored gutter indicator
       status: passing
 
@@ -415,7 +471,7 @@
 
 ** M10: Footer context-sensitive shortcuts and context percentage
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/footer.rs
    :END:
 
@@ -430,8 +486,9 @@
     - [X] Test context percentage color thresholds
 
 *** Verification
-    - test_name: test_footer_context_sensitive_shortcuts
-      description: Verifies footer shortcuts change based on current mode
+    - test_name: test_footer_displays_shortcuts
+      file: crates/ah-tui/tests/agent_activity/footer.rs
+      description: Verifies footer shows the expected shortcuts
       status: passing
 
     - test_name: test_render_footer_context_critical
@@ -454,7 +511,7 @@
 
 ** M11: Card navigation off-screen behavior
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/card_navigation.rs
    :END:
 
@@ -468,7 +525,8 @@
     - [X] ViewModel test for selection re-entry from off-screen
 
 *** Verification
-    - test_name: test_selection_reentry_from_offscreen
+    - test_name: test_multiple_navigation_from_offscreen
+      file: crates/ah-tui/tests/agent_activity/card_navigation.rs
       description: Tests selection jumps to visible card edge when current selection off-screen
       status: passing
 
@@ -487,7 +545,7 @@
 
 ** M12: Instructions card submission lifecycle
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/instructions_card.rs
    :END:
 
@@ -502,7 +560,8 @@
     - [X] Test complete submission lifecycle
 
 *** Verification
-    - test_name: test_instructions_submission_lifecycle
+    - test_name: test_complete_submission_lifecycle
+      file: crates/ah-tui/tests/agent_activity/instructions_card.rs
       description: Tests optimistic card creation, text clear, and button state changes
       status: passing
 
@@ -524,7 +583,7 @@
 
 ** M13: Code block rendering with header and syntax highlighting
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: crates/ah-tui/tests/agent_activity/code_block.rs
    :END:
 
@@ -540,7 +599,8 @@
     - [X] Test syntax highlighting for different languages
 
 *** Verification
-    - test_name: test_code_block_layout
+    - test_name: test_code_block_rust_snapshot
+      file: crates/ah-tui/tests/agent_activity/code_block.rs
       description: Verifies code block header, body backgrounds, and padding
       status: passing
 
@@ -559,7 +619,7 @@
 
 ** M14: E2E command trace to TUI integration
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :test_file: tests/ah-agent-activity-e2e/tests/command_lifecycle.rs
    :END:
 
@@ -572,8 +632,9 @@
     - [X] Test interleaved stdout/stderr ordering
 
 *** Verification
-    - test_name: e2e_command_trace_to_tui_card
-      description: Full integration test from shim events to TUI card rendering
+    - test_name: test_s1_simple_command_success
+      file: tests/e2e-tests/agent-activity-integration/tests/command_scenarios.rs
+      description: E2E scenario for simple command success and TUI rendering
       status: passing
 
 *** Implementation Details

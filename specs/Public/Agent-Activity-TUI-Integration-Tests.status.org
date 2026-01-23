@@ -290,7 +290,7 @@
 
 ** M1: Test programs and build infrastructure
    :PROPERTIES:
-   :status: implemented
+   :status: in_progress
    :END:
 
    Build all test programs (P1-P8) and scripts (P9).
@@ -306,7 +306,7 @@
       description: All test programs build successfully and produce expected output
       status: pending
 
-*** Outstanding
+*** Outstanding Tasks
     - Programs are built but not used in any tests
     - Need harness to locate and execute programs under shim
 
@@ -319,11 +319,11 @@
 *** Key Source Files
     - crates/ah-command-trace-e2e-tests/Cargo.toml - Pattern for test binary definitions
     - crates/ah-command-trace-e2e-tests/src/bin/ - Existing test helper programs
-    - justfile:195 - =build-rust-test-binaries= target
+    - Justfile:195 - =build-rust-test-binaries= target
 
 ** M2: Integrate trace events into SessionEvent
    :PROPERTIES:
-   :status: partial
+   :status: in_progress
    :END:
 
    Add command tracing events to the core =TaskEvent= type (to be renamed =SessionEvent=).
@@ -339,7 +339,7 @@
       description: SessionEvent receives CommandStart/Chunk/End from traced commands
       status: pending
 
-*** Outstanding
+*** Outstanding Tasks
     The critical deliverable "Wire ah-command-trace-server to emit SessionEvent through
     TaskManager" was NOT implemented. The event types exist but the production pipeline
     does not emit them from real command tracing.
@@ -380,7 +380,7 @@
 
 ** M3: Screenshot test harness
    :PROPERTIES:
-   :status: partial
+   :status: in_progress
    :END:
 
    Create infrastructure for scenario-driven screenshot tests.
@@ -401,7 +401,7 @@
       description: Screenshots captured and normalized across resolutions
       status: pending
 
-*** Outstanding
+*** Outstanding Tasks
     The harness captures screenshots correctly but uses **synthetic event injection**
     instead of real scenario playback with command execution.
 
@@ -461,7 +461,18 @@
     - [ ] Implement real execution versions of S1-S14 scenarios
     - [ ] Verify complete pipeline: execution → shim → server → SessionEvent → TUI
 
-*** Tasks
+*** Verification
+    - test_name: test_trace_events_reach_tui
+      description: Trace events emitted by real command execution reach the TUI
+      status: pending
+    - test_name: test_exit_code_colors_from_real_execution
+      description: Real command execution renders correct exit code colors
+      status: pending
+    - test_name: test_pipeline_failure_propagation
+      description: Failed pipeline execution renders failure states correctly
+      status: pending
+
+*** Outstanding Tasks
 
 **** T1: Wire CommandTraceServer to SessionEvent
      Connect the existing command trace infrastructure to the SessionEvent channel.
@@ -516,7 +527,7 @@
     - crates/ah-command-trace-e2e-tests/tests/agent_capture.rs - Real shim test pattern
     - crates/ah-command-trace-e2e-tests/src/lib.rs - =find_shim_path()=, utilities
     - crates/ah-command-trace-e2e-tests/src/platform.rs - =inject_shim_and_run()=
-    - crates/ah-command-trace-server/src/test_utils.rs - =TestServer=
+    - crates/ah-command-trace-server/src/lib.rs - =TestServer=
     - crates/ah-agents/src/acp_session.rs - Where to wire SessionEvent emission
 
 * Test Scenarios

@@ -50,7 +50,7 @@ The server is designed to be embedded in higher-level components (such as `ah-re
 | Crate                                                         | Description                                                                              |
 | ------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | [`ah-command-trace-proto`](../ah-command-trace-proto)         | SSZ protocol message types (`Request`, `Response`, `CommandStart`, `CommandChunk`, etc.) |
-| [`ah-command-trace-shim`](../ah-command-trace-shim)           | The preloadable shim library injected into traced processes                              |
+| [`ah-command-trace-shim`](../ah-command-trace-shim)           | The preload shim library injected into traced processes                                  |
 | [`ah-command-trace-client`](../ah-command-trace-client)       | Client library used by the shim to connect to the server                                 |
 | [`ah-command-trace-e2e-tests`](../ah-command-trace-e2e-tests) | End-to-end integration tests for the tracing subsystem                                   |
 

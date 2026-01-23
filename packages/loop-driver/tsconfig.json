@@ -3,6 +3,12 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "baseUrl": ".",
+    "paths": {
+      "@agent-harbor/sse-client": ["../../js-libs/sse-client/src/index.ts"],
+      "@agent-harbor/status-file": ["../../js-libs/status-file/src/index.ts"],
+      "@agent-harbor/rest-client": ["../../js-libs/rest-client/src/index.ts"]
+    },
     "declaration": true,
     "declarationMap": true,
     "sourceMap": true,

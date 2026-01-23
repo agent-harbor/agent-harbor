@@ -10,14 +10,11 @@ import { flatConfigs as importConfigs } from 'eslint-plugin-import-x';
 export default defineConfig(
   globalIgnores([
     '**/out',
-    '**/dist',
     '**/build',
     '**/*.md',
     '**/.vinxi',
     '**/.output',
     '**/.next',
-    '**/next-env.d.ts',
-    '**/.storybook',
     '.yarn/**',
     '.pnp.cjs',
     '.pnp.loader.mjs',
@@ -25,8 +22,6 @@ export default defineConfig(
     'vendor',
     '.obsidian',
     'electron-app',
-    // Standalone scripts using external SDKs that aren't resolved by the project's tsconfig
-    'scripts',
   ]),
   {
     files: ['**/*.{js,mjs,cjs,ts,mts,cts,jsx,tsx}'],
@@ -43,6 +38,10 @@ export default defineConfig(
             'packages/loop-driver/vitest.config.ts',
             'js-libs/*/tests/*.ts',
             'js-libs/*/vitest.config.ts',
+            'js-libs/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
+            'packages/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
+            'webui/app/.storybook/*.{js,jsx,ts,tsx}',
+            'scripts/*.ts',
           ],
         },
       },
@@ -71,7 +70,13 @@ export default defineConfig(
       'import-x/resolver-next': [
         createTypeScriptImportResolver({
           alwaysTryTypes: true,
-          project: ['docs/*/tsconfig*.json', 'webui/**/tsconfig*.json', 'apps/**/tsconfig*.json'],
+          project: [
+            'docs/*/tsconfig*.json',
+            'webui/**/tsconfig*.json',
+            'apps/**/tsconfig*.json',
+            'packages/**/tsconfig*.json',
+            'js-libs/**/tsconfig*.json',
+          ],
         }),
       ],
     },
@@ -87,6 +92,19 @@ export default defineConfig(
       '@typescript-eslint/no-explicit-any': 'off',
       '@typescript-eslint/no-non-null-assertion': 'off',
       'import-x/no-named-as-default-member': 'off',
+    },
+  },
+  {
+    files: ['**/next-env.d.ts'],
+    rules: {
+      'import-x/no-unresolved': 'off',
+    },
+  },
+  {
+    files: ['js-libs/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}'],
+    rules: {
+      'import-x/no-unresolved': 'off',
+      '@typescript-eslint/no-unused-vars': 'off',
     },
   },
 );

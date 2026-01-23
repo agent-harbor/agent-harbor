@@ -70,7 +70,8 @@ impl TestMacroConfig {
     /// Returns the canonical name of the matching macro if found.
     pub fn find_matching_macro(&self, attr_str: &str) -> Option<&str> {
         for macro_name in &self.macros {
-            if attr_str.contains(macro_name.as_str()) && is_exact_macro_match(attr_str, macro_name) {
+            if attr_str.contains(macro_name.as_str()) && is_exact_macro_match(attr_str, macro_name)
+            {
                 return Some(macro_name.as_str());
             }
         }
