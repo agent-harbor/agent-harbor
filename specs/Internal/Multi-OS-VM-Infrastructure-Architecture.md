@@ -371,17 +371,20 @@ metacraft-labs/nixos-modules/
             └── macos-ventura.yml
 ```
 
-**Intermediate Structure** (during M7-M9 development in fleets/):
+**✅ Completed Structure** (M7-M9 extraction complete):
 
 ```
-fleets/nix/vm-recipes/builders/
-└── yaml-automation/           # Develop here first, then extract
-    ├── default.nix           # Builder that wraps automation_engine.py
-    ├── automation_engine.py  # Python script (~500 lines)
-    └── configs/              # Example YAML configs
-        ├── windows-11.yml
-        ├── macos-sequoia.yml
-        └── macos-ventura.yml
+metacraft-labs/nixos-modules/
+├── packages/vm-automation/    # YAML automation engine (EXTRACTED)
+│   ├── default.nix           # Builder that wraps automation_engine.py
+│   ├── automation_engine.py  # Python script (684 lines)
+│   └── configs/              # Example YAML configs
+│       ├── windows-11.yml
+│       ├── macos-sequoia.yml
+│       └── README.md
+└── vm-images/ubuntu/          # Ubuntu VM builders (EXTRACTED)
+    ├── default.nix           # makeLinuxVM function
+    └── cloud-init.nix        # Cloud-init generator
 ```
 
 **API Contract**:
@@ -618,46 +621,60 @@ snapshotMode = false;  # Direct disk, manual snapshots via libvirt
 
 ## Migration Path from Current Implementation
 
-### Phase 1: Extract Image Builders (M7-M9)
+### Phase 1: Extract Image Builders (M7-M9) ✅ COMPLETED
 
 **Goal**: Move Ubuntu image building from `fleets/nix/vm-recipes/` to `metacraft-labs/nixos-modules/vm-images/ubuntu/`.
 
-**Current location**: `fleets/nix/vm-recipes/builders/linux/default.nix`
+**Status**: COMPLETED (2026-01-23)
 
-**Tasks**:
+**Completed Tasks**:
 
-1. Extract `makeLinuxVM` function from `nix/vm-recipes/builders/linux/default.nix`
-2. Parameterize builder function (disk size, packages, cloud-init config)
-3. Publish to `metacraft-labs/nixos-modules` as Flake output
-4. Update `fleets/flake.nix` to consume from `nixos-modules` input
+1. ✅ Extracted `makeLinuxVM` function to `nixos-modules/vm-images/ubuntu/default.nix`
+2. ✅ Extracted cloud-init generator to `nixos-modules/vm-images/ubuntu/cloud-init.nix`
+3. ✅ Published YAML automation engine to `nixos-modules/packages/vm-automation/`
+4. ✅ Updated `fleets/flake.nix` to consume from `nixos-modules` input
+5. ✅ Fixed lib.fileset evaluation issues (used pkgs.lib instead of flake-parts lib)
+6. ✅ Removed local copies from `fleets/nix/vm-recipes/builders/linux/`
+7. ✅ All tests passing: `ubuntu_lifecycle` (17s)
 
-**File Operations**:
+**File Structure**:
 
 ```bash
-# In fleets/ directory
-cd /home/zahary/blocksense/agent-harbor/fleets
+# nixos-modules (shared infrastructure)
+metacraft-labs/nixos-modules/
+├── packages/vm-automation/          # YAML automation engine
+│   ├── default.nix                 # Package builder
+│   ├── automation_engine.py        # Python implementation (684 lines)
+│   └── configs/                    # Example YAML configs
+│       ├── windows-11.yml
+│       ├── macos-sequoia.yml
+│       └── README.md
+└── vm-images/ubuntu/               # Ubuntu VM builders
+    ├── default.nix                 # makeLinuxVM function
+    └── cloud-init.nix              # Cloud-init generator
 
-# Current files to extract
-ls nix/vm-recipes/builders/linux/
-# - default.nix          # makeLinuxVM function
-# - cloud-init.nix       # Cloud-init templates
-
-# Target location in nixos-modules
-# metacraft-labs/nixos-modules/vm-images/ubuntu/
-#   - builder.nix        # Renamed from default.nix
-#   - cloud-init.nix     # Same
-
-# Test current implementation first
-nix develop --command nix build .#ubuntu-2404-vm
-nix develop --command just test-rust-single ubuntu_lifecycle
+# fleets (consumer)
+agent-harbor/fleets/
+└── flake.nix                       # Imports from nixos-modules
 ```
 
-**Example**:
+**Actual Implementation**:
 
 ```nix
-# Before (in fleets/flake.nix)
+# In fleets/flake.nix (AFTER migration)
+inputs.nixos-modules.url = "github:metacraft-labs/nixos-modules";
+
+# Import Ubuntu builders from nixos-modules
 linuxVMBuilder = if hostIsLinux
-  then import ./nix/vm-recipes/builders/linux { inherit pkgs lib; }
+  then import (inputs.nixos-modules + /vm-images/ubuntu) {
+    pkgs = pkgs;
+    lib = pkgs.lib;
+  }
+  else null;
+
+# Use yaml-automation from nixos-modules packages
+yaml-automation-runner = if hostIsLinux
+  then inputs.nixos-modules.packages.${system}.yaml-automation-runner
   else null;
 
 ubuntu-2404-vm = if hostIsLinux
@@ -672,37 +689,49 @@ ubuntu-2404-vm = if hostIsLinux
     diskSize = "20G";
   }
   else null;
-
-# After (in fleets/flake.nix)
-inputs.nixos-modules.url = "github:metacraft-labs/nixos-modules";
-
-# Use the builder from nixos-modules
-ubuntu-2404-vm = if hostIsLinux
-  then inputs.nixos-modules.lib.vm-images.makeUbuntuVM {
-    name = "ubuntu-2404-vm";
-    version = "24.04";
-    hostname = "ubuntu-follower";
-    username = "agent";
-    sshPort = 2224;
-    memory = 2048;
-    cpus = 2;
-    diskSize = "20G";
-  }
-  else null;
 ```
 
-**Testing after extraction**:
+**Verification (all passing)**:
 
 ```bash
-# In fleets/ with updated flake input
-nix flake lock --update-input nixos-modules
-nix develop --command nix build .#ubuntu-2404-vm
-nix develop --command just test-rust-single ubuntu_lifecycle
+# Build both shared packages
+$ nix build .#yaml-automation-runner .#ubuntu-2404-vm
+✓ Both packages built successfully
 
-# Verify VM still boots and SSH works
-./result/run-vm.sh
-ssh -i ./result/ssh-key/id_ed25519 -p 2224 agent@localhost
+# Test yaml-automation-runner
+$ ./result/bin/yaml-automation-runner --help
+WARNING: vncdotool not available, VNC functionality disabled
+usage: automation_engine.py [-h] --config CONFIG [--vnc-host VNC_HOST]
+                            [--vnc-port VNC_PORT] [--vm-ip VM_IP] [--debug]
+✓ Binary works correctly
+
+# Test ubuntu-2404-vm
+$ ls -lh result/
+total 25K
+dr-xr-xr-x 2 root root    3 Jan  1  1970 bin
+-r--r--r-- 1 root root 193K Jan  1  1970 disk.qcow2
+-r--r--r-- 1 root root  758 Jan  1  1970 README.txt
+-r--r--r-- 1 root root 366K Jan  1  1970 seed.iso
+dr-xr-xr-x 2 root root    4 Jan  1  1970 ssh-key
+✓ VM package structure correct
+
+# Test VM lifecycle
+$ just test-rust-single ubuntu_lifecycle
+test ubuntu_lifecycle ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 16.98s
+✓ Full lifecycle test passed
 ```
+
+**Key Technical Fixes**:
+
+1. **lib.fileset issue**: Changed from `lib.fileset` (flake-parts) to `pkgs.lib.fileset` (nixpkgs-unstable) in fleets/flake.nix:258
+2. **Path imports**: Used `inputs.nixos-modules + /vm-images/ubuntu` instead of trying to export as package
+3. **Flake lock**: Updated with local override during development, tested with --override-input flag
+
+**Branches**:
+
+- nixos-modules: `vm-automation-engine` (commits: 0437351, 4cbb720, df4e69a)
+- fleets: `multi-os-fleets-plans-2` (commits: f0e18b12, c1edc6cb, c0dadabf, be1bc99c)
 
 ---
 
@@ -1372,31 +1401,34 @@ This architecture provides a **comprehensive, modular, and orthogonal** VM infra
 
 ### Project Structure
 
+**Note**: As of M7-M9 completion (2026-01-23), Ubuntu VM builders and YAML automation have been extracted to `metacraft-labs/nixos-modules` for reusability. See Phase 1 section for details.
+
 ```
+metacraft-labs/nixos-modules/               # Shared VM infrastructure (M7-M9)
+├── packages/vm-automation/                # YAML automation engine
+│   ├── default.nix                       # Package builder
+│   ├── automation_engine.py              # Python implementation (684 lines)
+│   └── configs/                          # Example YAML configs
+│       ├── windows-11.yml
+│       ├── macos-sequoia.yml
+│       └── README.md
+└── vm-images/ubuntu/                      # Ubuntu VM builders
+    ├── default.nix                       # makeLinuxVM function
+    └── cloud-init.nix                    # Cloud-init generator
+
 agent-harbor/fleets/
-├── flake.nix                              # Root Nix flake (imports vm-recipes)
+├── flake.nix                              # Root Nix flake (imports from nixos-modules)
 ├── nix/
-│   ├── vm-recipes/                         # VM image builders and utilities
+│   ├── vm-recipes/                         # VM-related utilities
 │   │   ├── lib/
-│   │   │   ├── iso-fetchers.nix           # ISO/cloud image fetchers
-│   │   │   └── cloud-init.nix             # Cloud-init generators (future)
+│   │   │   └── iso-fetchers.nix           # ISO/cloud image fetchers
 │   │   └── builders/
-│   │       ├── linux/                      # Linux VM builders (Ubuntu, etc.)
-│   │       │   ├── default.nix            # makeLinuxVM function
-│   │       │   └── cloud-init.nix         # Cloud-init user-data templates
 │   │       ├── windows/                    # Windows VM builders (future - M10-M15)
 │   │       │   ├── default.nix            # makeWindowsVM function
 │   │       │   └── autounattend.nix       # Autounattend.xml generator
-│   │       ├── macos/                      # macOS VM builders (future - M16-M19)
-│   │       │   ├── default.nix            # makeMacOSVM function
-│   │       │   └── yaml-automation.nix    # YAML automation runner
-│   │       └── yaml-automation/            # Cross-platform YAML automation (M7-M9)
-│   │           ├── default.nix            # Automation runner builder
-│   │           ├── automation_engine.py   # Python implementation (~500 lines)
-│   │           └── configs/               # YAML config templates
-│   │               ├── windows-11.yml
-│   │               ├── macos-sequoia.yml
-│   │               └── macos-ventura.yml
+│   │       └── macos/                      # macOS VM builders (future - M16-M19)
+│   │           ├── default.nix            # makeMacOSVM function
+│   │           └── yaml-automation.nix    # YAML automation runner
 │   ├── pre-commit.nix                      # Pre-commit hooks
 │   ├── rust-toolchain.nix                  # Rust toolchain config
 │   └── ah-status-lint.nix                  # Status file linter
