@@ -100,6 +100,17 @@ const MODE_ENV = 'LIVE_TESTS_MODE';
 const READONLY_ENV = 'LIVE_TESTS_READONLY';
 
 /**
+ * Environment variable set when running under a managed compositor.
+ * Set by live-test-compositor.sh to indicate the compositor is externally managed.
+ */
+const COMPOSITOR_MANAGED_ENV = 'LIVE_TESTS_COMPOSITOR_MANAGED';
+
+/**
+ * State directory name for persistent compositor (relative to git worktree root).
+ */
+const COMPOSITOR_STATE_DIR = '.live-test-compositor';
+
+/**
  * Anti-detection arguments for Chromium.
  * These flags help bypass Cloudflare bot detection.
  *
@@ -174,6 +185,100 @@ function getChromiumPath(): string {
       );
     }
   }
+}
+
+/**
+ * Get the git worktree root directory.
+ * Used for workspace-specific compositor detection.
+ *
+ * @returns Absolute path to git worktree root, or current directory if not in a git repo
+ */
+function getGitWorktreeRoot(): string {
+  try {
+    return execSync('git rev-parse --show-toplevel', { encoding: 'utf-8' }).trim();
+  } catch {
+    return process.cwd();
+  }
+}
+
+/**
+ * Get the compositor state directory for this workspace.
+ *
+ * @returns Absolute path to .live-test-compositor directory
+ */
+function getCompositorStateDir(): string {
+  return path.join(getGitWorktreeRoot(), COMPOSITOR_STATE_DIR);
+}
+
+/**
+ * Check if a persistent compositor is running for this workspace.
+ * Reads the PID file and verifies the process is still alive.
+ *
+ * @returns true if compositor is running, false otherwise
+ */
+export function isPersistentCompositorRunning(): boolean {
+  const pidFile = path.join(getCompositorStateDir(), 'compositor.pid');
+
+  if (!fs.existsSync(pidFile)) {
+    return false;
+  }
+
+  try {
+    const pid = parseInt(fs.readFileSync(pidFile, 'utf-8').trim(), 10);
+    // Check if process exists (kill with signal 0 doesn't actually kill)
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Get the WAYLAND_DISPLAY for the persistent compositor.
+ * Returns the socket name if compositor is running, null otherwise.
+ *
+ * @returns Socket name (e.g., 'wayland-0') or null
+ */
+export function getPersistentCompositorSocket(): string | null {
+  if (!isPersistentCompositorRunning()) {
+    return null;
+  }
+
+  const socketFile = path.join(getCompositorStateDir(), 'socket');
+  if (!fs.existsSync(socketFile)) {
+    return null;
+  }
+
+  try {
+    return fs.readFileSync(socketFile, 'utf-8').trim();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Configure the environment to use the persistent compositor if available.
+ * This should be called before creating browser contexts.
+ *
+ * Sets WAYLAND_DISPLAY and LIVE_TESTS_MODE if a compositor is detected.
+ *
+ * @returns true if compositor was detected and configured, false otherwise
+ */
+export function configurePersistentCompositor(): boolean {
+  // Already configured externally (e.g., via eval "$(./scripts/live-test-compositor.sh env)")
+  if (process.env[COMPOSITOR_MANAGED_ENV] === '1') {
+    return true;
+  }
+
+  const socket = getPersistentCompositorSocket();
+  if (socket) {
+    process.env.WAYLAND_DISPLAY = socket;
+    process.env[MODE_ENV] = 'nested';
+    console.log(`[live-test] Auto-detected persistent compositor: ${socket}`);
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -255,6 +360,9 @@ export function getLiveTestSkipReason(profileName: string = DEFAULT_PROFILE_NAME
 export async function createLiveTestContext(
   options?: LiveTestContextOptions,
 ): Promise<LiveTestContext> {
+  // Auto-detect and configure persistent compositor if running
+  configurePersistentCompositor();
+
   const profileName = options?.profileName ?? DEFAULT_PROFILE_NAME;
   const profilePath = getLiveTestProfilePath(profileName);
 

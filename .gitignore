@@ -195,3 +195,6 @@ out/
 
 # Screenshots and other files created by the Playwright MCP server
 .playwright-mcp/
+
+# Persistent compositor state for live tests
+.live-test-compositor/

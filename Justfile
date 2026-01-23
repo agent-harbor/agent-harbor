@@ -349,6 +349,68 @@ test-live-xvfb-record:
 test-live-xvfb-stream:
     LIVE_TESTS_MODE=nested ./scripts/xvfb-run-test.sh --stream just test-live-all
 
+# Persistent Compositor for Development
+# =====================================
+# These targets manage a long-running compositor for iterative test development.
+# Start the compositor once, then run tests multiple times without restarting.
+# Each git worktree gets its own isolated compositor instance.
+
+# Start a persistent compositor (headless - invisible)
+# The compositor stays running in background. Tests auto-detect it.
+test-live-compositor-start:
+    ./scripts/live-test-compositor.sh start
+    @echo ""
+    @echo "To use in this shell, run:"
+    @echo '    eval "$$(./scripts/live-test-compositor.sh env)"'
+
+# Start a persistent compositor (windowed - visible on desktop)
+# The Sway compositor appears as a window where you can watch browser automation.
+test-live-compositor-start-window:
+    ./scripts/live-test-compositor.sh start --window
+    @echo ""
+    @echo "To use in this shell, run:"
+    @echo '    eval "$$(./scripts/live-test-compositor.sh env)"'
+
+# Stop the persistent compositor
+test-live-compositor-stop:
+    ./scripts/live-test-compositor.sh stop
+
+# Check compositor status
+test-live-compositor-status:
+    ./scripts/live-test-compositor.sh status
+
+# Start video recording (compositor must be running)
+# Recording continues until you run test-live-compositor-record-stop
+test-live-compositor-record-start:
+    ./scripts/live-test-compositor.sh record start
+
+# Stop video recording
+test-live-compositor-record-stop:
+    ./scripts/live-test-compositor.sh record stop
+
+# Run live tests with automatic compositor detection
+# If a persistent compositor is running, tests use it automatically.
+# Otherwise, tests run with their default display mode.
+test-live-dev:
+    @if ./scripts/live-test-compositor.sh status 2>/dev/null | grep -q "Running"; then \
+        echo "Using persistent compositor..."; \
+        eval "$$(./scripts/live-test-compositor.sh env)" && just test-live-all; \
+    else \
+        echo "No persistent compositor found. Starting one-shot nested session..."; \
+        just test-live-nested; \
+    fi
+
+# Run a single service test with automatic compositor detection
+# Usage: just test-live-dev-service claude
+test-live-dev-service service:
+    @if ./scripts/live-test-compositor.sh status 2>/dev/null | grep -q "Running"; then \
+        echo "Using persistent compositor..."; \
+        eval "$$(./scripts/live-test-compositor.sh env)" && just test-live-{{service}}; \
+    else \
+        echo "No persistent compositor. Run: just test-live-compositor-start"; \
+        exit 1; \
+    fi
+
 # Build mock TUI dashboard binary
 build-mock-tui-dashboard:
     cd tests/tools/mock-tui-dashboard && cargo build --bin mock-tui-dashboard
