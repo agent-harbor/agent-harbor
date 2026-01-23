@@ -104,6 +104,8 @@
         ++ [
           # Use Chromium on Linux for mermaid-cli's Puppeteer
           pkgs.chromium
+          # OCR engine for YAML automation
+          pkgs.tesseract
           # Linux-only filesystem utilities for snapshot functionality
           pkgs.btrfs-progs # Btrfs utilities for subvolume snapshots
           # System monitoring tools for performance tests

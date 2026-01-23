@@ -26,6 +26,10 @@
         ps.pytest
         ps.pyzmq
         codetracer-python-recorder
+        # YAML automation engine dependencies
+        ps.pytesseract # OCR wrapper for Tesseract
+        ps.pillow # Image processing for OCR
+        ps.paramiko # SSH client for health checks
       ]);
 
     in

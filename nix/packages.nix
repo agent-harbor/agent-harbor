@@ -164,6 +164,11 @@
         };
       };
 
+      # YAML automation runner for GUI automation via VNC + OCR.
+      # Linux-only for now because it depends on Tesseract OCR.
+      yaml-automation-runner =
+        if isLinux then pkgs.callPackage ./vm-recipes/builders/yaml-automation { } else null;
+
       # Build ah-followerd binary from the workspace
       # This is the follower daemon for multi-OS fleet testing
       # We wrap it with patchelf to make it use the system dynamic linker
@@ -240,6 +245,9 @@
         pjdfstest = pjdfstest;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
         default = ah-binary;
+      }
+      // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
+        yaml-automation-runner = yaml-automation-runner;
       };
     };
 }
