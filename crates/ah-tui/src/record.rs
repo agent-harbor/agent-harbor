@@ -746,7 +746,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Set up task manager socket for event streaming and coordination
     if let Some(task_manager_socket) = args.task_manager_socket.as_ref() {
-        // Allow child processes (e.g., acp-client) to stream structured TaskEvents directly to
+        // Allow child processes (e.g., acp-client) to stream structured SessionEvents directly to
         // the task manager socket without relying on PTY heuristics. This keeps the
         // Agent Activity UI/recordings aligned with ACP-native events.
         pty_config
@@ -1243,7 +1243,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
                         // Mirror PTY output to stdout in headless mode so callers like
                         // the ACP recorder smoke test can consume the child process output
-                        // (json-normalized TaskEvents) directly.
+                        // (json-normalized SessionEvents) directly.
                         if args.headless {
                             if let PtyEvent::Data(data) = &pty_event {
                                 let _ = std::io::stdout().write_all(data);

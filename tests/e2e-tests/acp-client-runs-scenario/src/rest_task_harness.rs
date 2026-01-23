@@ -33,7 +33,7 @@
 //! - REST server manages agent lifecycle internally
 //! - Agent is specified via CreateTaskRequest.agents[].acp_stdio_launch_command
 //! - Network-based communication (localhost HTTP)
-//! - Events are SessionEvent → TaskEvent → TestEvent
+//! - Events are SessionEvent → SessionEvent → TestEvent
 //!
 //! # Event Flow
 //!
@@ -523,8 +523,8 @@ impl RestTaskHarness {
                 Ok(Ok(task_event)) => {
                     debug!("Received task event: {:?}", task_event);
 
-                    // Convert TaskEvent to TestEvent
-                    if let Some(test_event) = self.convert_task_event(task_event) {
+                    // Convert SessionEvent to TestEvent
+                    if let Some(test_event) = self.convert_session_event(task_event) {
                         events.push(test_event.clone());
 
                         // Check if this is a terminal status event
@@ -556,15 +556,15 @@ impl RestTaskHarness {
         Ok(events)
     }
 
-    /// Convert a TaskEvent to a TestEvent
+    /// Convert a SessionEvent to a TestEvent
     ///
     /// This method reuses the same conversion logic as LocalTaskHarness since both
-    /// receive TaskEvent from their respective channels (Unix socket vs SSE).
-    fn convert_task_event(&mut self, event: ah_core::task_manager::TaskEvent) -> Option<TestEvent> {
-        use ah_core::task_manager::TaskEvent;
+    /// receive SessionEvent from their respective channels (Unix socket vs SSE).
+    fn convert_session_event(&mut self, event: ah_core::task_manager::SessionEvent) -> Option<TestEvent> {
+        use ah_core::task_manager::SessionEvent;
 
         match event {
-            TaskEvent::Status { status, ts } => {
+            SessionEvent::Status { status, ts } => {
                 let state = match status {
                     ah_domain_types::TaskState::Draft => TestState::Pending,
                     ah_domain_types::TaskState::Queued => TestState::Pending,
@@ -584,7 +584,7 @@ impl RestTaskHarness {
                 Some(TestEvent::Status { state, ts })
             }
 
-            TaskEvent::Log {
+            SessionEvent::Log {
                 level: _,
                 message,
                 tool_execution_id: _,
@@ -597,7 +597,7 @@ impl RestTaskHarness {
                 })
             }
 
-            TaskEvent::Thought {
+            SessionEvent::Thought {
                 thought,
                 reasoning: _,
                 ts,
@@ -606,7 +606,7 @@ impl RestTaskHarness {
                 ts,
             }),
 
-            TaskEvent::ToolUse {
+            SessionEvent::ToolUse {
                 tool_name,
                 tool_args,
                 tool_execution_id,
@@ -619,7 +619,7 @@ impl RestTaskHarness {
                 ts,
             }),
 
-            TaskEvent::ToolResult {
+            SessionEvent::ToolResult {
                 tool_name,
                 tool_output,
                 tool_execution_id,
@@ -632,7 +632,7 @@ impl RestTaskHarness {
                 ts,
             }),
 
-            TaskEvent::FileEdit {
+            SessionEvent::FileEdit {
                 file_path,
                 lines_added: _,
                 lines_removed: _,
@@ -644,16 +644,20 @@ impl RestTaskHarness {
                 ts,
             }),
 
-            TaskEvent::FileRead { file_path, ts } => Some(TestEvent::FileRead {
+            SessionEvent::FileRead { file_path, ts } => Some(TestEvent::FileRead {
                 path: file_path,
                 ts,
             }),
 
-            // Additional TaskEvent variants that we don't map to TestEvent
-            TaskEvent::UserInput { .. } => None,
-            TaskEvent::SandboxCommandStarted { .. } => None,
-            TaskEvent::SandboxCommandCompleted { .. } => None,
-            TaskEvent::RawAcpMessage { .. } => None,
+            // Additional SessionEvent variants that we don't map to TestEvent
+            SessionEvent::UserInput { .. } => None,
+            SessionEvent::SandboxCommandStarted { .. } => None,
+            SessionEvent::SandboxCommandCompleted { .. } => None,
+            SessionEvent::RawAcpMessage { .. } => None,
+            // Fine-grained command trace events
+            SessionEvent::CommandStart { .. } => None,
+            SessionEvent::CommandChunk { .. } => None,
+            SessionEvent::CommandEnd { .. } => None,
         }
     }
 }

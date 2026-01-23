@@ -29,7 +29,7 @@ use tempfile::TempDir;
 use cargo_test_catalog::catalog::{CatalogEntry, Origin, TestAttrs};
 use cargo_test_catalog::export::{ExportConfig, execute_export};
 use cargo_test_catalog::filter::{FilterConfig, TargetFilter, apply_filters, parse_origin};
-use cargo_test_catalog::list::{ListConfig, OutputFormat, execute_list};
+use cargo_test_catalog::list::{DiscoveryMethod, ListConfig, OutputFormat, execute_list};
 
 // =============================================================================
 // Test Logging Utilities
@@ -1063,8 +1063,14 @@ fn test_list_command_with_tag_filter() -> Result<()> {
         ..Default::default()
     };
 
-    let config =
-        ListConfig::new_with_filters(Some(workspace), OutputFormat::Table, false, filter_config);
+    let config = ListConfig::new_with_discovery(
+        Some(workspace),
+        OutputFormat::Table,
+        false,
+        filter_config,
+        None,
+        DiscoveryMethod::Rustdoc,
+    );
 
     let result = execute_list(&config)?;
 
@@ -1111,12 +1117,14 @@ fn test_export_command_with_tag_filter() -> Result<()> {
         ..Default::default()
     };
 
-    let config = ExportConfig::new_with_filters(
+    let config = ExportConfig::new_with_discovery(
         Some(workspace),
         Some(output_path.clone()),
         "json".to_string(),
         None,
         filter_config,
+        None,
+        DiscoveryMethod::Rustdoc,
     );
 
     let result = execute_export(&config)?;
@@ -1176,8 +1184,14 @@ fn test_list_command_with_multiple_tags_and() -> Result<()> {
         ..Default::default()
     };
 
-    let config =
-        ListConfig::new_with_filters(Some(workspace), OutputFormat::Table, false, filter_config);
+    let config = ListConfig::new_with_discovery(
+        Some(workspace),
+        OutputFormat::Table,
+        false,
+        filter_config,
+        None,
+        DiscoveryMethod::Rustdoc,
+    );
 
     let result = execute_list(&config)?;
 
@@ -1282,12 +1296,14 @@ fn test_export_command_with_package_filter() -> Result<()> {
         ..Default::default()
     };
 
-    let config = ExportConfig::new_with_filters(
+    let config = ExportConfig::new_with_discovery(
         Some(workspace),
         Some(output_path.clone()),
         "json".to_string(),
         None,
         filter_config,
+        None,
+        DiscoveryMethod::Rustdoc,
     );
 
     let result = execute_export(&config)?;

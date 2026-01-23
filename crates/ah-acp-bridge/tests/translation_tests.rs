@@ -4,13 +4,13 @@
 use agent_client_protocol::{
     ContentBlock, SessionId, SessionNotification, SessionUpdate, TextContent,
 };
-use ah_acp_bridge::{AcpMessage, acp_message_to_task_events, task_event_to_notification};
-use ah_core::task_manager::{OutputStats, PipelineSegmentStatus, TaskEvent};
+use ah_acp_bridge::{AcpMessage, acp_message_to_session_events, task_event_to_notification};
+use ah_core::task_manager::{OutputStats, PipelineSegmentStatus, SessionEvent};
 use ah_domain_types::task::LogLevel;
 use chrono::Utc;
 use std::path::PathBuf;
 
-/// Verifies that AgentThoughtChunk translates to Thought TaskEvent.
+/// Verifies that AgentThoughtChunk translates to Thought SessionEvent.
 #[test]
 fn test_translate_thought_chunk() {
     let notification = SessionNotification {
@@ -26,11 +26,11 @@ fn test_translate_thought_chunk() {
     };
 
     let msg = AcpMessage::SessionUpdate(notification);
-    let events = acp_message_to_task_events(&msg);
+    let events = acp_message_to_session_events(&msg);
 
     assert_eq!(events.len(), 1);
     match &events[0] {
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought, reasoning, ..
         } => {
             assert_eq!(thought, "Analyzing the problem...");
@@ -40,7 +40,7 @@ fn test_translate_thought_chunk() {
     }
 }
 
-/// Verifies that AgentMessageChunk translates to Log TaskEvent.
+/// Verifies that AgentMessageChunk translates to Log SessionEvent.
 #[test]
 fn test_translate_message_chunk() {
     let notification = SessionNotification {
@@ -56,11 +56,11 @@ fn test_translate_message_chunk() {
     };
 
     let msg = AcpMessage::SessionUpdate(notification);
-    let events = acp_message_to_task_events(&msg);
+    let events = acp_message_to_session_events(&msg);
 
     assert_eq!(events.len(), 1);
     match &events[0] {
-        TaskEvent::Log { level, message, .. } => {
+        SessionEvent::Log { level, message, .. } => {
             assert_eq!(level, &LogLevel::Info);
             assert_eq!(message, "Processing your request...");
         }
@@ -72,7 +72,7 @@ fn test_translate_message_chunk() {
 #[test]
 fn test_sandbox_command_started_translation() {
     // Test that SandboxCommandStarted events are correctly translated to SessionNotifications
-    let event = TaskEvent::SandboxCommandStarted {
+    let event = SessionEvent::SandboxCommandStarted {
         execution_id: "exec-1".to_string(),
         command: "ls -la".to_string(),
         cwd: Some(PathBuf::from("/tmp")),
@@ -119,7 +119,7 @@ fn test_sandbox_command_started_translation() {
 #[test]
 fn test_sandbox_command_started_without_optional_fields() {
     // Test that SandboxCommandStarted works without optional fields
-    let event = TaskEvent::SandboxCommandStarted {
+    let event = SessionEvent::SandboxCommandStarted {
         execution_id: "exec-2".to_string(),
         command: "pwd".to_string(),
         cwd: None,
@@ -148,7 +148,7 @@ fn test_sandbox_command_started_without_optional_fields() {
 #[test]
 fn test_sandbox_command_completed_translation() {
     // Test that SandboxCommandCompleted events are correctly translated
-    let event = TaskEvent::SandboxCommandCompleted {
+    let event = SessionEvent::SandboxCommandCompleted {
         execution_id: "exec-1".to_string(),
         exit_code: Some(0),
         signal: None,
@@ -241,7 +241,7 @@ fn test_sandbox_command_completed_translation() {
 #[test]
 fn test_sandbox_command_completed_with_signal() {
     // Test that SandboxCommandCompleted handles signal termination
-    let event = TaskEvent::SandboxCommandCompleted {
+    let event = SessionEvent::SandboxCommandCompleted {
         execution_id: "exec-3".to_string(),
         exit_code: None,
         signal: Some(9), // SIGKILL

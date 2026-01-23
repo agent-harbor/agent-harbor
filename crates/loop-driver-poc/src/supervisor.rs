@@ -23,7 +23,7 @@ use crate::evidence::EvidenceCollector;
 use crate::review_runner::ReviewResults;
 use crate::status_file::{Milestone, StatusFile};
 use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -671,9 +671,9 @@ async fn monitor_supervisor_session(
 
 /// Process a supervisor event and record it in evidence.
 /// Returns true if session completion was detected (stopReason in ACP message).
-fn process_supervisor_event(event: &TaskEvent, evidence: &mut EvidenceCollector) -> bool {
+fn process_supervisor_event(event: &SessionEvent, evidence: &mut EvidenceCollector) -> bool {
     match event {
-        TaskEvent::RawAcpMessage { raw_json, .. } => {
+        SessionEvent::RawAcpMessage { raw_json, .. } => {
             // Record ACP messages in supervisor transcript
             evidence.record_supervisor_acp_message(raw_json);
             // Check for completion response (stopReason: "end_turn")
@@ -685,7 +685,7 @@ fn process_supervisor_event(event: &TaskEvent, evidence: &mut EvidenceCollector)
             }
             false
         }
-        TaskEvent::Log { message, .. } => {
+        SessionEvent::Log { message, .. } => {
             evidence.record_supervisor_acp_message(&format!("LOG: {}", message));
             false
         }

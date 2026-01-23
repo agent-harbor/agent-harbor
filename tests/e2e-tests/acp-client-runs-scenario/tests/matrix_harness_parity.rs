@@ -23,7 +23,7 @@
 //! - Same final stop reason
 //! - **Same filesystem side-effects** (M5): Files created, contents written
 //!
-//! This ensures that the event pipeline (ACP → TaskEvent → TestEvent) works
+//! This ensures that the event pipeline (ACP → SessionEvent → TestEvent) works
 //! correctly for all delivery mechanisms AND that tool execution produces
 //! identical filesystem state.
 //!

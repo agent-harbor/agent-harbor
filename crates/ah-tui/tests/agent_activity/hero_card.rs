@@ -65,7 +65,7 @@ fn test_settings() -> Settings {
 
 fn vm_with_events(
     title: &str,
-    events: Vec<ah_core::TaskEvent>,
+    events: Vec<ah_core::SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -77,7 +77,7 @@ fn vm_with_events(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -336,12 +336,12 @@ fn apply_keys(vm: &mut AgentSessionViewModel, keys: &[KeyEvent]) {
 
 /// Create a timeline with enough events to require scrolling.
 /// Returns events that include history items and a final "hero" tool use.
-fn create_scrollable_timeline(history_count: usize) -> Vec<ah_core::TaskEvent> {
+fn create_scrollable_timeline(history_count: usize) -> Vec<ah_core::SessionEvent> {
     let mut events = Vec::new();
 
     // Add history thought events
     for i in 0..history_count {
-        events.push(ah_core::TaskEvent::Thought {
+        events.push(ah_core::SessionEvent::Thought {
             thought: format!("History thought {}", i),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -349,7 +349,7 @@ fn create_scrollable_timeline(history_count: usize) -> Vec<ah_core::TaskEvent> {
     }
 
     // Add a final tool use as the "hero" event
-    events.push(ah_core::TaskEvent::ToolUse {
+    events.push(ah_core::SessionEvent::ToolUse {
         tool_name: "cargo test --release".into(),
         tool_execution_id: "hero-tool".into(),
         tool_args: "{}".into(),
@@ -630,17 +630,17 @@ fn test_hero_chronological_position() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Run the build".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "I will execute the build command to compile the project.".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo build".into(),
             tool_execution_id: "build-1".into(),
             tool_args: "{}".into(),
@@ -673,13 +673,13 @@ fn test_hero_docked_position() {
     // Create timeline with enough events to require scrolling
     let mut events = Vec::new();
     for i in 0..8 {
-        events.push(ah_core::TaskEvent::Thought {
+        events.push(ah_core::SessionEvent::Thought {
             thought: format!("Analyzing step {} of the problem", i),
             reasoning: None,
             ts: chrono::Utc::now(),
         });
     }
-    events.push(ah_core::TaskEvent::ToolUse {
+    events.push(ah_core::SessionEvent::ToolUse {
         tool_name: "cargo test".into(),
         tool_execution_id: "hero-docked".into(),
         tool_args: "{}".into(),
@@ -717,19 +717,19 @@ fn test_hero_fork_bottom_position() {
 
     // Create timeline with multiple events
     let mut events = Vec::new();
-    events.push(ah_core::TaskEvent::UserInput {
+    events.push(ah_core::SessionEvent::UserInput {
         author: "you".into(),
         content: "Fix the bug in auth module".into(),
         ts: chrono::Utc::now(),
     });
     for i in 0..5 {
-        events.push(ah_core::TaskEvent::Thought {
+        events.push(ah_core::SessionEvent::Thought {
             thought: format!("Investigating auth issue, attempt {}", i + 1),
             reasoning: None,
             ts: chrono::Utc::now(),
         });
     }
-    events.push(ah_core::TaskEvent::ToolUse {
+    events.push(ah_core::SessionEvent::ToolUse {
         tool_name: "git diff src/auth.rs".into(),
         tool_execution_id: "fork-hero".into(),
         tool_args: "{}".into(),
@@ -761,24 +761,24 @@ fn test_hero_tool_running() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Run the full test suite".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "I'll run the complete test suite to verify all functionality.".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo test --workspace".into(),
             tool_execution_id: "test-suite".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Log {
+        ah_core::SessionEvent::Log {
             message: "Running 42 tests...".into(),
             tool_execution_id: Some("test-suite".into()),
             level: ah_domain_types::task::LogLevel::Info,
@@ -801,19 +801,19 @@ fn test_hero_tool_completed() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Build the release".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo build --release".into(),
             tool_execution_id: "build-release".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolResult {
+        ah_core::SessionEvent::ToolResult {
             tool_name: "cargo build --release".into(),
             tool_execution_id: "build-release".into(),
             tool_output: "Build completed successfully".into(),
@@ -837,12 +837,12 @@ fn test_hero_thinking_state() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Explain the architecture".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "Let me analyze the codebase structure to provide a comprehensive explanation of the architecture patterns being used.".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -870,12 +870,12 @@ fn test_hero_thinking_state() {
 #[test]
 fn test_hero_time_indicator_elapsed_format() {
     let events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Run the tests".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo test".into(),
             tool_execution_id: "test-elapsed".into(),
             tool_args: "{}".into(),
@@ -911,19 +911,19 @@ fn test_hero_time_indicator_elapsed_format() {
 #[test]
 fn test_hero_time_indicator_static_format() {
     let events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Build the project".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo build".into(),
             tool_execution_id: "build-static".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolResult {
+        ah_core::SessionEvent::ToolResult {
             tool_name: "cargo build".into(),
             tool_execution_id: "build-static".into(),
             tool_output: "Build completed successfully".into(),
@@ -971,12 +971,12 @@ fn test_hero_time_indicator_static_format() {
 fn test_hero_time_transition() {
     // Phase 1: Tool started - should show elapsed time format
     let started_events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Run tests".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo test --workspace".into(),
             tool_execution_id: "test-transition".into(),
             tool_args: "{}".into(),
@@ -997,19 +997,19 @@ fn test_hero_time_transition() {
 
     // Phase 2: Tool completed - check for time format change
     let completed_events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Run tests".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo test --workspace".into(),
             tool_execution_id: "test-transition".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolResult {
+        ah_core::SessionEvent::ToolResult {
             tool_name: "cargo test --workspace".into(),
             tool_execution_id: "test-transition".into(),
             tool_output: "All tests passed".into(),

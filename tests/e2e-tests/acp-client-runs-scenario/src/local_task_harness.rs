@@ -296,8 +296,8 @@ impl LocalTaskHarness {
                     last_event_at = now;
                     saw_event = true;
 
-                    // Convert TaskEvent to TestEvent
-                    if let Some(test_event) = self.convert_task_event(task_event) {
+                    // Convert SessionEvent to TestEvent
+                    if let Some(test_event) = self.convert_session_event(task_event) {
                         events.push(test_event.clone());
 
                         // Check if this is a terminal status event
@@ -339,12 +339,12 @@ impl LocalTaskHarness {
         Ok(events)
     }
 
-    /// Convert a TaskEvent to a TestEvent
-    fn convert_task_event(&mut self, event: ah_core::task_manager::TaskEvent) -> Option<TestEvent> {
-        use ah_core::task_manager::TaskEvent;
+    /// Convert a SessionEvent to a TestEvent
+    fn convert_session_event(&mut self, event: ah_core::task_manager::SessionEvent) -> Option<TestEvent> {
+        use ah_core::task_manager::SessionEvent;
 
         match event {
-            TaskEvent::Status { status, ts } => {
+            SessionEvent::Status { status, ts } => {
                 let state = match status {
                     ah_domain_types::TaskState::Draft => TestState::Pending,
                     ah_domain_types::TaskState::Queued => TestState::Pending,
@@ -364,7 +364,7 @@ impl LocalTaskHarness {
                 Some(TestEvent::Status { state, ts })
             }
 
-            TaskEvent::Log {
+            SessionEvent::Log {
                 level: _,
                 message,
                 tool_execution_id: _,
@@ -377,7 +377,7 @@ impl LocalTaskHarness {
                 })
             }
 
-            TaskEvent::Thought {
+            SessionEvent::Thought {
                 thought,
                 reasoning: _,
                 ts,
@@ -386,7 +386,7 @@ impl LocalTaskHarness {
                 ts,
             }),
 
-            TaskEvent::ToolUse {
+            SessionEvent::ToolUse {
                 tool_name,
                 tool_args,
                 tool_execution_id,
@@ -399,7 +399,7 @@ impl LocalTaskHarness {
                 ts,
             }),
 
-            TaskEvent::ToolResult {
+            SessionEvent::ToolResult {
                 tool_name,
                 tool_output,
                 tool_execution_id,
@@ -412,7 +412,7 @@ impl LocalTaskHarness {
                 ts,
             }),
 
-            TaskEvent::FileEdit {
+            SessionEvent::FileEdit {
                 file_path,
                 lines_added: _,
                 lines_removed: _,
@@ -424,16 +424,20 @@ impl LocalTaskHarness {
                 ts,
             }),
 
-            TaskEvent::FileRead { file_path, ts } => Some(TestEvent::FileRead {
+            SessionEvent::FileRead { file_path, ts } => Some(TestEvent::FileRead {
                 path: file_path,
                 ts,
             }),
 
-            // Additional TaskEvent variants that we don't map to TestEvent
-            TaskEvent::UserInput { .. } => None,
-            TaskEvent::SandboxCommandStarted { .. } => None,
-            TaskEvent::SandboxCommandCompleted { .. } => None,
-            TaskEvent::RawAcpMessage { .. } => None,
+            // Additional SessionEvent variants that we don't map to TestEvent
+            SessionEvent::UserInput { .. } => None,
+            SessionEvent::SandboxCommandStarted { .. } => None,
+            SessionEvent::SandboxCommandCompleted { .. } => None,
+            SessionEvent::RawAcpMessage { .. } => None,
+            // Fine-grained command trace events
+            SessionEvent::CommandStart { .. } => None,
+            SessionEvent::CommandChunk { .. } => None,
+            SessionEvent::CommandEnd { .. } => None,
         }
     }
 }

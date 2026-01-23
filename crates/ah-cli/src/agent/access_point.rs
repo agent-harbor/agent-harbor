@@ -20,7 +20,7 @@ use ah_agents::message_router::{MessageRoutingContext, spawn_message_router_task
 use ah_agents::session_entry::UnifiedSessionEntry;
 use ah_agents::shared_process::SharedAgentProcess;
 use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_create_with_handler};
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware, SessionState};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -674,7 +674,7 @@ impl SessionEntry {
     }
 
     async fn add_to_backlog(&self, message: String) {
-        // Use the unified helper to store raw JSON and translate to TaskEvents
+        // Use the unified helper to store raw JSON and translate to SessionEvents
         // This handles backlog addition, parsing, translation, and event caching
         self.entry.add_message_with_translation(&message).await;
     }
@@ -683,7 +683,7 @@ impl SessionEntry {
         self.entry.get_backlog().await
     }
 
-    /// Get translated TaskEvent representations of backlog messages for semantic querying
+    /// Get translated SessionEvent representations of backlog messages for semantic querying
     ///
     /// This method returns the translated events that have been parsed from the
     /// raw JSON backlog messages. These events can be filtered, queried, and analyzed
@@ -695,7 +695,7 @@ impl SessionEntry {
     /// - Extract semantic information (e.g., all file edits)
     /// - Build session statistics and summaries
     #[allow(dead_code)]
-    async fn get_translated_events(&self) -> Vec<TaskEvent> {
+    async fn get_translated_events(&self) -> Vec<SessionEvent> {
         self.entry.get_events().await
     }
 }

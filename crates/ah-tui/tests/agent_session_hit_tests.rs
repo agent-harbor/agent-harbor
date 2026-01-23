@@ -10,12 +10,12 @@ use support::{render_hits, render_snapshot, vm_with_events};
 #[test]
 fn registers_copy_and_expand_hit_zones() {
     let events = vec![
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "first".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "second".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -43,12 +43,12 @@ fn registers_copy_and_expand_hit_zones() {
 #[test]
 fn fork_hit_zone_targets_last_visible_index() {
     let events = vec![
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "top".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "mid".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -74,12 +74,12 @@ fn fork_hit_zone_targets_last_visible_index() {
 #[test]
 fn fork_tooltip_renders_near_target_card() {
     let events = vec![
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "top".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "bottom".into(),
             reasoning: None,
             ts: chrono::Utc::now(),

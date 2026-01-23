@@ -15,18 +15,18 @@ pub mod translation;
 pub use parsing::{
     AcpMessage, AcpParseError, extract_session_id, is_terminal_create, parse_acp_message,
 };
-pub use translation::acp_message_to_task_events;
+pub use translation::acp_message_to_session_events;
 
 use agent_client_protocol::{
     ContentBlock, SessionId, SessionNotification, SessionUpdate, TextContent, ToolCall, ToolCallId,
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent as CoreSessionEvent;
 use ah_domain_types::task::ToolStatus as DomainToolStatus;
 use ah_rest_api_contract::{
-    Session, SessionDiffEvent, SessionEvent, SessionFileEditEvent, SessionLogEvent, SessionStatus,
-    SessionStatusEvent, SessionThoughtEvent, SessionToolResultEvent, SessionToolStatus,
-    SessionToolUseEvent,
+    Session, SessionDiffEvent, SessionEvent as ApiSessionEvent, SessionFileEditEvent,
+    SessionLogEvent, SessionStatus, SessionStatusEvent, SessionThoughtEvent,
+    SessionToolResultEvent, SessionToolStatus, SessionToolUseEvent,
 };
 use serde_json::{Value, json};
 use std::{
@@ -37,21 +37,21 @@ use std::{
 /// Convert a REST `SessionEvent` into an ACP `SessionNotification`.
 pub fn session_event_to_notification(
     session_id: &str,
-    event: &SessionEvent,
+    event: &ApiSessionEvent,
 ) -> SessionNotification {
     let meta = Some(session_event_meta(event));
     let update = match event {
-        SessionEvent::Status(evt) => status_update(evt),
-        SessionEvent::Log(evt) => log_update(evt),
-        SessionEvent::Error(evt) => {
+        ApiSessionEvent::Status(evt) => status_update(evt),
+        ApiSessionEvent::Log(evt) => log_update(evt),
+        ApiSessionEvent::Error(evt) => {
             agent_chunk(&format!("ERROR: {}", bytes_to_string(&evt.message)))
         }
-        SessionEvent::Thought(evt) => thought_update(evt),
-        SessionEvent::ToolUse(evt) => tool_use_update(evt),
-        SessionEvent::ToolResult(evt) => tool_result_update(evt),
-        SessionEvent::FileEdit(evt) => file_edit_update(evt),
-        SessionEvent::FileRead(evt) => file_read_update(evt),
-        SessionEvent::Diff(evt) => diff_update(evt),
+        ApiSessionEvent::Thought(evt) => thought_update(evt),
+        ApiSessionEvent::ToolUse(evt) => tool_use_update(evt),
+        ApiSessionEvent::ToolResult(evt) => tool_result_update(evt),
+        ApiSessionEvent::FileEdit(evt) => file_edit_update(evt),
+        ApiSessionEvent::FileRead(evt) => file_read_update(evt),
+        ApiSessionEvent::Diff(evt) => diff_update(evt),
     };
 
     SessionNotification {
@@ -61,12 +61,12 @@ pub fn session_event_to_notification(
     }
 }
 
-/// Convert a TaskManager `TaskEvent` (used by the TUI and mock task managers)
+/// Convert a TaskManager `CoreSessionEvent` (used by the TUI and mock task managers)
 /// into an ACP notification. The mapping mirrors `session_event_to_notification`
 /// but operates on higher-level string-based events.
-pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> SessionNotification {
+pub fn task_event_to_notification(session_id: &str, event: &CoreSessionEvent) -> SessionNotification {
     let (update, meta) = match event {
-        TaskEvent::Status { status, ts } => (
+        CoreSessionEvent::Status { status, ts } => (
             agent_chunk(&status.to_string()),
             json!({
                 "type": "status",
@@ -74,7 +74,7 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
-        TaskEvent::Log {
+        CoreSessionEvent::Log {
             level,
             message,
             tool_execution_id,
@@ -89,7 +89,7 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
-        TaskEvent::Thought {
+        CoreSessionEvent::Thought {
             thought,
             reasoning,
             ts,
@@ -111,7 +111,7 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
-        TaskEvent::ToolUse {
+        CoreSessionEvent::ToolUse {
             tool_name,
             tool_args,
             tool_execution_id,
@@ -138,7 +138,7 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
-        TaskEvent::ToolResult {
+        CoreSessionEvent::ToolResult {
             tool_name: _,
             tool_output,
             tool_execution_id,
@@ -166,7 +166,7 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
-        TaskEvent::FileEdit {
+        CoreSessionEvent::FileEdit {
             file_path,
             lines_added,
             lines_removed,
@@ -186,7 +186,7 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
-        TaskEvent::FileRead { file_path, ts } => (
+        CoreSessionEvent::FileRead { file_path, ts } => (
             agent_chunk(&format!("[file_read] {}", file_path)),
             json!({
                 "type": "file_read",
@@ -194,7 +194,7 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
-        TaskEvent::UserInput {
+        CoreSessionEvent::UserInput {
             author,
             content,
             ts,
@@ -207,7 +207,7 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
-        TaskEvent::SandboxCommandStarted {
+        CoreSessionEvent::SandboxCommandStarted {
             execution_id,
             command,
             cwd,
@@ -224,7 +224,7 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
-        TaskEvent::SandboxCommandCompleted {
+        CoreSessionEvent::SandboxCommandCompleted {
             execution_id,
             exit_code,
             signal,
@@ -257,7 +257,7 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
-        TaskEvent::RawAcpMessage {
+        CoreSessionEvent::RawAcpMessage {
             raw_json,
             method,
             session_id: msg_session_id,
@@ -275,6 +275,62 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        // Fine-grained command trace events from the shim
+        CoreSessionEvent::CommandStart {
+            execution_id,
+            executable,
+            args,
+            pid,
+            ts,
+            ..
+        } => (
+            agent_chunk(&format!("[cmd:{}] {} {}", pid, executable, args.join(" "))),
+            json!({
+                "type": "command_start",
+                "executionId": execution_id,
+                "executable": executable,
+                "args": args,
+                "pid": pid,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
+        CoreSessionEvent::CommandChunk {
+            execution_id,
+            data,
+            is_stderr,
+            ts,
+        } => {
+            let output = String::from_utf8_lossy(data);
+            let stream = if *is_stderr { "stderr" } else { "stdout" };
+            (
+                agent_chunk(&format!("[{}:{}] {}", stream, execution_id, output.trim())),
+                json!({
+                    "type": "command_chunk",
+                    "executionId": execution_id,
+                    "isStderr": is_stderr,
+                    "dataLen": data.len(),
+                    "timestamp": ts.timestamp_millis(),
+                }),
+            )
+        }
+        CoreSessionEvent::CommandEnd {
+            execution_id,
+            exit_code,
+            signal,
+            ts,
+        } => (
+            agent_chunk(&format!(
+                "[end:{}] exit={:?} signal={:?}",
+                execution_id, exit_code, signal
+            )),
+            json!({
+                "type": "command_end",
+                "executionId": execution_id,
+                "exitCode": exit_code,
+                "signal": signal,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {
@@ -286,13 +342,13 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
 
 /// Attempt to convert the metadata attached to a `SessionNotification` back
 /// into a structured REST `SessionEvent`. This is primarily used by test
-/// harnesses and TUI bridges that need to fan TaskEvents into components that
+/// harnesses and TUI bridges that need to fan CoreSessionEvents into components that
 /// still consume `SessionEvent` types.
-pub fn notification_to_session_event(notification: &SessionNotification) -> Option<SessionEvent> {
+pub fn notification_to_session_event(notification: &SessionNotification) -> Option<ApiSessionEvent> {
     notification
         .meta
         .as_ref()
-        .and_then(|meta| serde_json::from_value::<SessionEvent>(meta.clone()).ok())
+        .and_then(|meta| serde_json::from_value::<ApiSessionEvent>(meta.clone()).ok())
 }
 
 /// Build an ACP notification that communicates the current session status and
@@ -324,7 +380,7 @@ pub fn value_to_session_notification(params: &Value) -> Option<SessionNotificati
         return None;
     }
 
-    if let Ok(event) = serde_json::from_value::<SessionEvent>(
+    if let Ok(event) = serde_json::from_value::<ApiSessionEvent>(
         params.get("event").cloned().unwrap_or_else(|| params.clone()),
     ) {
         return Some(session_event_to_notification(&session_id, &event));
@@ -533,32 +589,32 @@ fn agent_chunk(text: &str) -> SessionUpdate {
     }
 }
 
-fn session_event_meta(event: &SessionEvent) -> Value {
+fn session_event_meta(event: &ApiSessionEvent) -> Value {
     match event {
-        SessionEvent::Status(evt) => json!({
+        ApiSessionEvent::Status(evt) => json!({
             "type": "status",
             "status": evt.status,
             "timestamp": evt.timestamp,
         }),
-        SessionEvent::Log(evt) => json!({
+        ApiSessionEvent::Log(evt) => json!({
             "type": "log",
             "level": evt.level,
             "message": bytes_to_string(&evt.message),
             "toolExecutionId": evt.tool_execution_id.as_ref().map(|id| bytes_to_string(id)),
             "timestamp": evt.timestamp,
         }),
-        SessionEvent::Error(evt) => json!({
+        ApiSessionEvent::Error(evt) => json!({
             "type": "error",
             "message": bytes_to_string(&evt.message),
             "timestamp": evt.timestamp,
         }),
-        SessionEvent::Thought(evt) => json!({
+        ApiSessionEvent::Thought(evt) => json!({
             "type": "thought",
             "text": bytes_to_string(&evt.thought),
             "reasoning": evt.reasoning.as_ref().map(|r| bytes_to_string(r)),
             "timestamp": evt.timestamp,
         }),
-        SessionEvent::ToolUse(evt) => json!({
+        ApiSessionEvent::ToolUse(evt) => json!({
             "type": "tool_use",
             "toolName": bytes_to_string(&evt.tool_name),
             "args": parse_json_or_string(&bytes_to_string(&evt.tool_args)),
@@ -566,14 +622,14 @@ fn session_event_meta(event: &SessionEvent) -> Value {
             "status": status_string(&evt.status),
             "timestamp": evt.timestamp,
         }),
-        SessionEvent::ToolResult(evt) => json!({
+        ApiSessionEvent::ToolResult(evt) => json!({
             "type": "tool_result",
             "executionId": bytes_to_string(&evt.tool_execution_id),
             "status": status_string(&evt.status),
             "output": parse_json_or_string(&bytes_to_string(&evt.tool_output)),
             "timestamp": evt.timestamp,
         }),
-        SessionEvent::FileEdit(evt) => json!({
+        ApiSessionEvent::FileEdit(evt) => json!({
             "type": "file_edit",
             "path": bytes_to_string(&evt.file_path),
             "added": evt.lines_added,
@@ -581,12 +637,12 @@ fn session_event_meta(event: &SessionEvent) -> Value {
             "description": evt.description.as_ref().map(|d| bytes_to_string(d)),
             "timestamp": evt.timestamp,
         }),
-        SessionEvent::FileRead(evt) => json!({
+        ApiSessionEvent::FileRead(evt) => json!({
             "type": "file_read",
             "path": bytes_to_string(&evt.file_path),
             "timestamp": evt.timestamp,
         }),
-        SessionEvent::Diff(evt) => json!({
+        ApiSessionEvent::Diff(evt) => json!({
             "type": "diff",
             "path": bytes_to_string(&evt.path),
             "toolExecutionId": evt.tool_execution_id.as_ref().map(|id| bytes_to_string(id)),
@@ -700,7 +756,7 @@ mod tests {
     /// Verifies that tool use events include execution ID in notification meta.
     #[test]
     fn tool_use_translation_includes_meta() {
-        let event = SessionEvent::tool_use(
+        let event = ApiSessionEvent::tool_use(
             "ls".into(),
             "--color=auto".into(),
             "exec-1".into(),
@@ -720,7 +776,7 @@ mod tests {
     /// Verifies that notification_envelope produces valid JSON-RPC structure.
     #[test]
     fn notification_envelope_wraps_jsonrpc() {
-        let event = SessionEvent::status(SessionStatus::Running, 0);
+        let event = ApiSessionEvent::status(SessionStatus::Running, 0);
         let notif = session_event_to_notification("abc", &event);
         let envelope = notification_envelope(&notif);
         assert_eq!(
@@ -732,17 +788,17 @@ mod tests {
     /// Verifies that notification meta can be parsed back into SessionEvent.
     #[test]
     fn notification_meta_roundtrips_to_session_event() {
-        let task_evt = TaskEvent::Status {
+        let task_evt = CoreSessionEvent::Status {
             status: TaskState::Running,
             ts: chrono::Utc::now(),
         };
         let notif = task_event_to_notification("sess-1", &task_evt);
         let meta = notif.meta.clone().expect("meta expected");
-        let parsed: SessionEvent = serde_json::from_value(meta.clone())
+        let parsed: ApiSessionEvent = serde_json::from_value(meta.clone())
             .unwrap_or_else(|_| panic!("meta did not parse: {meta}"));
         assert!(notification_to_session_event(&notif).is_some());
         match parsed {
-            SessionEvent::Status(ev) => {
+            ApiSessionEvent::Status(ev) => {
                 assert_eq!(ev.status, SessionStatus::Running);
             }
             _ => panic!("expected status event"),

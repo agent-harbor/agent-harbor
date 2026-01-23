@@ -13,7 +13,7 @@ use crate::view_model::TaskEntryViewModel;
 use crate::view_model::input::{InputState, minor_modes};
 
 use crate::view_model::task_execution::{AgentActivityRow, process_activity_event};
-use ah_core::TaskEvent;
+use ah_core::SessionEvent;
 
 /// Messages emitted by the Agent Activity view model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,8 +187,8 @@ impl AgentSessionViewModel {
         }
     }
 
-    /// Process a raw TaskEvent (from ACP/SSE) and update the view model.
-    pub fn handle_task_event(&mut self, event: &TaskEvent) -> bool {
+    /// Process a raw SessionEvent (from ACP/SSE) and update the view model.
+    pub fn handle_session_event(&mut self, event: &SessionEvent) -> bool {
         if process_activity_event(&mut self.activity, event, self.settings.activity_rows()) {
             if self.auto_follow {
                 self.scroll_to_end();

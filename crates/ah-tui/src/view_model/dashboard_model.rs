@@ -71,7 +71,7 @@ use crate::view_model::{
 use ah_core::branches_enumerator::BranchesEnumerator;
 use ah_core::repositories_enumerator::RepositoriesEnumerator;
 use ah_core::task_manager::SaveDraftResult;
-use ah_core::task_manager::{TaskEvent, TaskLaunchParams, TaskManager};
+use ah_core::task_manager::{SessionEvent, TaskLaunchParams, TaskManager};
 use ah_core::{WorkspaceFilesEnumerator, WorkspaceTermsEnumerator};
 use ah_domain_types::{
     AgentChoice, AgentSoftware, AgentSoftwareBuild, DeliveryStatus, DraftTask, TaskExecution,
@@ -5649,8 +5649,8 @@ impl ViewModel {
     }
 
     /// Handle launch task operation and return domain messages
-    /// Process a TaskEvent and update the corresponding task card's activity entries
-    pub fn process_task_event(&mut self, task_id: &str, event: TaskEvent) {
+    /// Process a SessionEvent and update the corresponding task card's activity entries
+    pub fn process_task_event(&mut self, task_id: &str, event: SessionEvent) {
         debug!("Processing task event for task {}: {:?}", task_id, event);
         // Find the card info for this task_id
         if let Some(card_info) = self.find_task_card_info(task_id) {

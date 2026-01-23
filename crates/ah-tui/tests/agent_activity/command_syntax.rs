@@ -82,7 +82,7 @@ fn test_settings() -> Settings {
 
 fn vm_with_events(
     title: &str,
-    events: Vec<ah_core::TaskEvent>,
+    events: Vec<ah_core::SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -94,7 +94,7 @@ fn vm_with_events(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -387,7 +387,7 @@ fn test_command_name_primary_color() {
     let theme = Theme::default();
 
     // Create a ToolUse event with a simple command
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "cargo test".into(),
         tool_execution_id: "cmd-primary".into(),
         tool_args: "{}".into(),
@@ -444,7 +444,7 @@ fn test_flags_accent_color() {
     let theme = Theme::default();
 
     // Create a ToolUse event with flags
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "cargo test --release -j4".into(),
         tool_execution_id: "cmd-flags".into(),
         tool_args: "{}".into(),
@@ -516,7 +516,7 @@ fn test_operators_warning_color() {
     let theme = Theme::default();
 
     // Create a ToolUse event with a pipeline
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "cat file.txt | grep pattern | wc -l".into(),
         tool_execution_id: "cmd-operators".into(),
         tool_args: "{}".into(),
@@ -570,7 +570,7 @@ fn test_chained_commands() {
     let theme = Theme::default();
 
     // Create a ToolUse event with chained commands
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "make clean && make build".into(),
         tool_execution_id: "cmd-chained".into(),
         tool_args: "{}".into(),
@@ -624,7 +624,7 @@ fn test_dollar_prefix() {
     let theme = Theme::default();
 
     // Create a ToolUse event
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "echo hello".into(),
         tool_execution_id: "cmd-dollar".into(),
         tool_args: "{}".into(),
@@ -670,7 +670,7 @@ fn test_arguments_text_color() {
     let theme = Theme::default();
 
     // Create a ToolUse event with arguments
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "git clone https://github.com/example/repo".into(),
         tool_execution_id: "cmd-args".into(),
         tool_args: "{}".into(),
@@ -704,7 +704,7 @@ fn test_arguments_text_color() {
 fn test_command_simple_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "cargo test".into(),
         tool_execution_id: "simple-cmd".into(),
         tool_args: "{}".into(),
@@ -727,7 +727,7 @@ fn test_command_simple_snapshot() {
 fn test_command_with_flags_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "cargo build --release --verbose -j4".into(),
         tool_execution_id: "flags-cmd".into(),
         tool_args: "{}".into(),
@@ -753,7 +753,7 @@ fn test_command_with_flags_snapshot() {
 fn test_command_pipeline_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "cat file.txt | grep pattern | wc -l".into(),
         tool_execution_id: "pipeline-cmd".into(),
         tool_args: "{}".into(),
@@ -774,7 +774,7 @@ fn test_command_pipeline_snapshot() {
 fn test_command_chained_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "make clean && make build".into(),
         tool_execution_id: "chained-cmd".into(),
         tool_args: "{}".into(),
@@ -795,7 +795,7 @@ fn test_command_chained_snapshot() {
 fn test_command_complex_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "find . -name '*.rs' -type f | xargs grep -n TODO > todos.txt".into(),
         tool_execution_id: "complex-cmd".into(),
         tool_args: "{}".into(),
@@ -816,7 +816,7 @@ fn test_command_complex_snapshot() {
 fn test_command_long_wrapping_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "find . -type f -name '*.rs' -print0 | xargs -0 -n1 sed -n '1,120p' | grep -E '^(use|mod|pub|fn|struct|enum|impl)' | sort | uniq -c | sort -rn".into(),
         tool_execution_id: "long-cmd".into(),
         tool_args: "{}".into(),
@@ -837,7 +837,7 @@ fn test_command_long_wrapping_snapshot() {
 fn test_command_running_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![ah_core::TaskEvent::ToolUse {
+    let events = vec![ah_core::SessionEvent::ToolUse {
         tool_name: "cargo test --workspace".into(),
         tool_execution_id: "running-cmd".into(),
         tool_args: "{}".into(),
@@ -859,20 +859,20 @@ fn test_command_with_output_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "ls -la".into(),
             tool_execution_id: "ls-cmd".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Log {
+        ah_core::SessionEvent::Log {
             message: "total 128\ndrwxr-xr-x  12 user  group   384 Jan 15 10:30 .\ndrwxr-xr-x   8 user  group   256 Jan 10 09:15 ..".into(),
             tool_execution_id: Some("ls-cmd".into()),
             level: ah_domain_types::task::LogLevel::Info,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolResult {
+        ah_core::SessionEvent::ToolResult {
             tool_name: "ls -la".into(),
             tool_execution_id: "ls-cmd".into(),
             tool_output: "completed".into(),
@@ -895,21 +895,21 @@ fn test_command_sequence_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "git status".into(),
             tool_execution_id: "git-status".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Completed,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "git add .".into(),
             tool_execution_id: "git-add".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Completed,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "git commit -m 'Update feature'".into(),
             tool_execution_id: "git-commit".into(),
             tool_args: "{}".into(),

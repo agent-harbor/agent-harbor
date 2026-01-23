@@ -9,11 +9,11 @@
 //!
 //! ## Architecture
 //!
-//! The TaskManagerSink implements `AgentActivitySink<TaskEvent>` and forwards events
+//! The TaskManagerSink implements `AgentActivitySink<SessionEvent>` and forwards events
 //! to a TaskManager via its broadcast channels. This enables the event flow:
 //!
 //! ```text
-//! AcpAgentSession → TaskEvents → TaskManagerSink → TaskManager → REST SSE / TUI
+//! AcpAgentSession → SessionEvents → TaskManagerSink → TaskManager → REST SSE / TUI
 //! ```
 //!
 //! ## Usage
@@ -30,13 +30,13 @@
 //! session.attach_sink(Box::new(sink));
 //! ```
 
-use ah_core::TaskEvent;
+use ah_core::SessionEvent;
 use ah_domain_types::AgentActivitySink;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
-/// Adapter that forwards TaskEvents from an AgentActivitySource to a TaskManager.
+/// Adapter that forwards SessionEvents from an AgentActivitySource to a TaskManager.
 ///
 /// This bridges the AgentActivitySource/Sink model with the existing TaskManager
 /// infrastructure. Events received via `on_event()` are broadcast to all subscribers
@@ -47,7 +47,7 @@ use tracing::{debug, warn};
 /// The TaskManagerSink enables the following event flow:
 ///
 /// ```text
-/// AcpAgentSession → TaskEvents → TaskManagerSink → TaskManager → Subscribers
+/// AcpAgentSession → SessionEvents → TaskManagerSink → TaskManager → Subscribers
 ///                                                         ↓
 ///                                                   REST SSE / TUI / Dashboard
 /// ```
@@ -56,12 +56,12 @@ use tracing::{debug, warn};
 ///
 /// ```rust,ignore
 /// use ah_agents::TaskManagerSink;
-/// use ah_core::TaskEvent;
+/// use ah_core::SessionEvent;
 /// use std::sync::Arc;
 /// use tokio::sync::broadcast;
 ///
 /// // In the TaskManager implementation, get the event sender for a task
-/// let (event_sender, _receiver) = broadcast::channel::<TaskEvent>(100);
+/// let (event_sender, _receiver) = broadcast::channel::<SessionEvent>(100);
 /// let event_sender = Arc::new(event_sender);
 ///
 /// // Create a sink for the task
@@ -73,7 +73,7 @@ use tracing::{debug, warn};
 /// // Attach the sink to an ACP session
 /// session.attach_sink(Box::new(sink));
 ///
-/// // Now all TaskEvents from the session will be forwarded to subscribers
+/// // Now all SessionEvents from the session will be forwarded to subscribers
 /// // via the TaskManager's broadcast channel
 /// ```
 ///
@@ -85,7 +85,7 @@ pub struct TaskManagerSink {
     /// The task ID that this sink is associated with
     task_id: String,
     /// Broadcast sender for forwarding events to task manager subscribers
-    event_sender: Arc<broadcast::Sender<TaskEvent>>,
+    event_sender: Arc<broadcast::Sender<SessionEvent>>,
 }
 
 impl TaskManagerSink {
@@ -100,7 +100,7 @@ impl TaskManagerSink {
     ///
     /// The task_id should match the task being executed. Events will be broadcast
     /// to all subscribers of the event_sender channel.
-    pub fn new(event_sender: Arc<broadcast::Sender<TaskEvent>>, task_id: String) -> Self {
+    pub fn new(event_sender: Arc<broadcast::Sender<SessionEvent>>, task_id: String) -> Self {
         debug!(task_id = %task_id, "Creating TaskManagerSink");
         Self {
             task_id,
@@ -114,19 +114,19 @@ impl TaskManagerSink {
     }
 }
 
-impl AgentActivitySink<TaskEvent> for TaskManagerSink {
+impl AgentActivitySink<SessionEvent> for TaskManagerSink {
     /// Process an agent activity event by broadcasting it to task manager subscribers.
     ///
     /// # Parameters
     ///
     /// * `session_id` - The session ID that produced the event (for logging)
-    /// * `event` - The TaskEvent to forward
+    /// * `event` - The SessionEvent to forward
     ///
     /// # Returns
     ///
     /// Always returns `true` to continue receiving events. If broadcasting fails
     /// (no receivers), a warning is logged but the sink remains attached.
-    fn on_event(&mut self, session_id: &str, event: &TaskEvent) -> bool {
+    fn on_event(&mut self, session_id: &str, event: &SessionEvent) -> bool {
         debug!(
             task_id = %self.task_id,
             session_id = %session_id,
@@ -211,7 +211,7 @@ mod tests {
         let mut sink = TaskManagerSink::new(sender, task_id);
 
         // Create a test event
-        let event = TaskEvent::Status {
+        let event = SessionEvent::Status {
             status: TaskState::Running,
             ts: Utc::now(),
         };
@@ -237,7 +237,7 @@ mod tests {
         let mut sink = TaskManagerSink::new(sender, task_id);
 
         // Create a test event
-        let event = TaskEvent::Status {
+        let event = SessionEvent::Status {
             status: TaskState::Running,
             ts: Utc::now(),
         };

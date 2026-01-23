@@ -8,7 +8,7 @@
 //! - Creates a RestTaskManager
 //! - Launches tasks via REST API
 //! - Receives events via SSE streaming
-//! - Converts TaskEvent → TestEvent
+//! - Converts SessionEvent → TestEvent
 
 use acp_client_runs_scenario::rest_task_harness::RestTaskHarnessBuilder;
 use acp_client_runs_scenario::test_harness::TestHarness;

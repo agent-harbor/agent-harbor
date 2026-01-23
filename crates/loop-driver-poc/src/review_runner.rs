@@ -15,7 +15,7 @@
 use crate::coordinator::ReviewerInfo;
 use crate::evidence::EvidenceCollector;
 use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -570,12 +570,12 @@ async fn monitor_reviewer_session(
 /// Process a reviewer event and record it in evidence.
 /// Returns true if session completion was detected (stopReason in ACP message).
 fn process_reviewer_event(
-    event: &TaskEvent,
+    event: &SessionEvent,
     evidence: &mut EvidenceCollector,
     reviewer_index: usize,
 ) -> bool {
     match event {
-        TaskEvent::RawAcpMessage { raw_json, .. } => {
+        SessionEvent::RawAcpMessage { raw_json, .. } => {
             // Record ACP messages in reviewer transcript
             evidence.record_reviewer_acp_message(reviewer_index, raw_json);
             // Check for completion response (stopReason: "end_turn")
@@ -587,7 +587,7 @@ fn process_reviewer_event(
             }
             false
         }
-        TaskEvent::Log { message, .. } => {
+        SessionEvent::Log { message, .. } => {
             evidence.record_reviewer_acp_message(reviewer_index, &format!("LOG: {}", message));
             false
         }

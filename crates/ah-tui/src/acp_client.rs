@@ -38,7 +38,8 @@ use crate::{
     viewer::ViewerConfig,
 };
 use ah_core::task_manager::{
-    SaveDraftResult, TaskEvent, TaskLaunchParams, TaskLaunchResult, TaskManager,
+    SaveDraftResult, SessionEvent as CoreSessionEvent, TaskLaunchParams, TaskLaunchResult,
+    TaskManager,
 };
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::task::{TaskInfo, ToolStatus};
@@ -209,21 +210,21 @@ impl BasicTextWriter {
     }
 }
 
-/// Format a TaskEvent as human-readable text for basic-text output mode.
+/// Format a CoreSessionEvent as human-readable text for basic-text output mode.
 ///
-/// This function formats non-thought TaskEvents. Thought events should be handled
+/// This function formats non-thought CoreSessionEvents. Thought events should be handled
 /// by the `BasicTextAccumulator` to properly buffer streaming chunks.
 ///
 /// Returns the formatted line if there is output to emit, or None for events that
 /// should be skipped (e.g., debug-level events, raw ACP messages).
-fn format_task_event_as_text(event: &TaskEvent) -> Option<String> {
+fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
     match event {
-        TaskEvent::Thought { .. } => {
+        CoreSessionEvent::Thought { .. } => {
             // Thoughts are handled by BasicTextAccumulator
             None
         }
-        TaskEvent::Status { status, .. } => Some(format!("[status] {}", status)),
-        TaskEvent::Log {
+        CoreSessionEvent::Status { status, .. } => Some(format!("[status] {}", status)),
+        CoreSessionEvent::Log {
             level,
             message,
             tool_execution_id,
@@ -247,7 +248,7 @@ fn format_task_event_as_text(event: &TaskEvent) -> Option<String> {
                 }
             }
         }
-        TaskEvent::ToolUse {
+        CoreSessionEvent::ToolUse {
             tool_name,
             tool_args,
             status,
@@ -280,7 +281,7 @@ fn format_task_event_as_text(event: &TaskEvent) -> Option<String> {
                 tool_name, status, args_preview
             ))
         }
-        TaskEvent::ToolResult {
+        CoreSessionEvent::ToolResult {
             tool_name,
             tool_output,
             status,
@@ -297,7 +298,7 @@ fn format_task_event_as_text(event: &TaskEvent) -> Option<String> {
                 tool_name, status, output_preview
             ))
         }
-        TaskEvent::FileEdit {
+        CoreSessionEvent::FileEdit {
             file_path,
             lines_added,
             lines_removed,
@@ -310,11 +311,11 @@ fn format_task_event_as_text(event: &TaskEvent) -> Option<String> {
                 file_path, lines_added, lines_removed, desc
             ))
         }
-        TaskEvent::FileRead { file_path, .. } => Some(format!("[read] {}", file_path)),
-        TaskEvent::UserInput {
+        CoreSessionEvent::FileRead { file_path, .. } => Some(format!("[read] {}", file_path)),
+        CoreSessionEvent::UserInput {
             author, content, ..
         } => Some(format!("[{}] {}", author, content)),
-        TaskEvent::SandboxCommandStarted {
+        CoreSessionEvent::SandboxCommandStarted {
             command,
             cwd,
             execution_id,
@@ -324,7 +325,7 @@ fn format_task_event_as_text(event: &TaskEvent) -> Option<String> {
                 cwd.as_ref().map(|p| format!(" (in {})", p.display())).unwrap_or_default();
             Some(format!("[run] [{}] {}{}", execution_id, command, cwd_str))
         }
-        TaskEvent::SandboxCommandCompleted {
+        CoreSessionEvent::SandboxCommandCompleted {
             execution_id,
             exit_code,
             signal,
@@ -337,10 +338,52 @@ fn format_task_event_as_text(event: &TaskEvent) -> Option<String> {
             };
             Some(format!("[done] [{}] {}", execution_id, status))
         }
-        TaskEvent::RawAcpMessage { .. } => {
+        CoreSessionEvent::RawAcpMessage { .. } => {
             // Raw ACP messages are typically only relevant for debugging/passthrough
             // Skip in basic-text mode
             None
+        }
+        CoreSessionEvent::CommandStart {
+            executable,
+            args,
+            pid,
+            ..
+        } => {
+            let cmd = if args.is_empty() {
+                executable.clone()
+            } else {
+                format!("{} {}", executable, args.join(" "))
+            };
+            Some(format!("[cmd:{}] {}", pid, cmd))
+        }
+        CoreSessionEvent::CommandChunk {
+            execution_id,
+            data,
+            is_stderr,
+            ..
+        } => {
+            let output = String::from_utf8_lossy(data);
+            let prefix = if *is_stderr { "err" } else { "out" };
+            // Only show non-empty output
+            if output.trim().is_empty() {
+                None
+            } else {
+                Some(format!("[{}:{}] {}", prefix, execution_id, output.trim()))
+            }
+        }
+        CoreSessionEvent::CommandEnd {
+            execution_id,
+            exit_code,
+            signal,
+            ..
+        } => {
+            let status = match (exit_code, signal) {
+                (Some(0), _) => "ok".to_string(),
+                (Some(code), _) => format!("exit {}", code),
+                (None, Some(sig)) => format!("signal {}", sig),
+                (None, None) => "unknown".to_string(),
+            };
+            Some(format!("[end:{}] {}", execution_id, status))
         }
     }
 }
@@ -372,14 +415,14 @@ pub struct AcpClientConfig {
     /// This policy is documented in specs/Public/Credentials-Management.md.
     pub session_home: Option<PathBuf>,
     /// Optional path to task manager socket for direct event forwarding.
-    /// When specified, TaskEvents will be forwarded to this socket for
+    /// When specified, CoreSessionEvents will be forwarded to this socket for
     /// integration with LocalTaskManager or RestTaskManager.
     pub task_manager_socket: Option<PathBuf>,
 }
 
 /// Very small TaskManager stub to satisfy the Agent Activity loop.
 struct NullTaskManager {
-    tx: tokio::sync::broadcast::Sender<TaskEvent>,
+    tx: tokio::sync::broadcast::Sender<CoreSessionEvent>,
 }
 
 impl NullTaskManager {
@@ -401,7 +444,7 @@ impl TaskManager for NullTaskManager {
         }
     }
 
-    fn task_events_receiver(&self, _task_id: &str) -> tokio::sync::broadcast::Receiver<TaskEvent> {
+    fn task_events_receiver(&self, _task_id: &str) -> tokio::sync::broadcast::Receiver<CoreSessionEvent> {
         self.tx.subscribe()
     }
 
@@ -427,10 +470,10 @@ impl TaskManager for NullTaskManager {
     }
 }
 
-/// Translate TaskEvent from TuiAcpSession into AgentActivityRow for TUI display.
+/// Translate CoreSessionEvent from TuiAcpSession into AgentActivityRow for TUI display.
 ///
-/// This function bridges the gap between the session event system (TaskEvent)
-/// and the TUI rendering system (AgentActivityRow). Not all TaskEvent variants
+/// This function bridges the gap between the session event system (CoreSessionEvent)
+/// and the TUI rendering system (AgentActivityRow). Not all CoreSessionEvent variants
 /// have corresponding AgentActivityRow variants - some are handled differently:
 ///
 /// - Status/Log events: Not rendered as activity rows (handled separately)
@@ -439,7 +482,7 @@ impl TaskManager for NullTaskManager {
 ///
 /// # Arguments
 ///
-/// * `event` - The TaskEvent to translate
+/// * `event` - The CoreSessionEvent to translate
 /// * `tool_registry` - A mutable map tracking tool execution state for correlating
 ///   ToolUse and ToolResult events into a single AgentActivityRow
 ///
@@ -447,15 +490,15 @@ impl TaskManager for NullTaskManager {
 ///
 /// An optional AgentActivityRow. Returns None for events that don't map to activity rows.
 fn task_event_to_activity_row(
-    event: &TaskEvent,
+    event: &CoreSessionEvent,
     tool_registry: &mut HashMap<String, AgentActivityRow>,
 ) -> Option<AgentActivityRow> {
     match event {
-        TaskEvent::Thought { thought, .. } => Some(AgentActivityRow::AgentThought {
+        CoreSessionEvent::Thought { thought, .. } => Some(AgentActivityRow::AgentThought {
             thought: thought.clone(),
         }),
 
-        TaskEvent::FileEdit {
+        CoreSessionEvent::FileEdit {
             file_path,
             lines_added,
             lines_removed,
@@ -468,7 +511,7 @@ fn task_event_to_activity_row(
             description: description.clone(),
         }),
 
-        TaskEvent::UserInput {
+        CoreSessionEvent::UserInput {
             author, content, ..
         } => Some(AgentActivityRow::UserInput {
             author: author.clone(),
@@ -477,7 +520,7 @@ fn task_event_to_activity_row(
             timestamp: Instant::now(),
         }),
 
-        TaskEvent::ToolUse {
+        CoreSessionEvent::ToolUse {
             tool_name,
             tool_execution_id,
             status,
@@ -496,7 +539,7 @@ fn task_event_to_activity_row(
             Some(row)
         }
 
-        TaskEvent::ToolResult {
+        CoreSessionEvent::ToolResult {
             tool_name,
             tool_execution_id,
             tool_output,
@@ -530,7 +573,7 @@ fn task_event_to_activity_row(
             })
         }
 
-        TaskEvent::SandboxCommandStarted {
+        CoreSessionEvent::SandboxCommandStarted {
             execution_id,
             command,
             ..
@@ -548,7 +591,7 @@ fn task_event_to_activity_row(
             Some(row)
         }
 
-        TaskEvent::SandboxCommandCompleted {
+        CoreSessionEvent::SandboxCommandCompleted {
             execution_id,
             exit_code,
             pipeline_status,
@@ -618,16 +661,48 @@ fn task_event_to_activity_row(
         }
 
         // Status, Log, FileRead, and RawAcpMessage events don't map to activity rows
-        TaskEvent::Status { .. }
-        | TaskEvent::Log { .. }
-        | TaskEvent::FileRead { .. }
-        | TaskEvent::RawAcpMessage { .. } => None,
+        CoreSessionEvent::Status { .. }
+        | CoreSessionEvent::Log { .. }
+        | CoreSessionEvent::FileRead { .. }
+        | CoreSessionEvent::RawAcpMessage { .. } => None,
+        // Fine-grained command trace events are mapped to activity rows
+        CoreSessionEvent::CommandStart {
+            execution_id,
+            executable,
+            args,
+            pid,
+            ..
+        } => {
+            let command_str = if args.is_empty() {
+                executable.clone()
+            } else {
+                format!("{} {}", executable, args.join(" "))
+            };
+            Some(AgentActivityRow::ToolUse {
+                tool_name: format!("cmd[{}]", pid),
+                tool_execution_id: execution_id.clone(),
+                last_line: Some(command_str),
+                completed: false,
+                status: ToolStatus::Started,
+                pipeline: None,
+            })
+        }
+        CoreSessionEvent::CommandChunk { .. } => {
+            // CommandChunk events update existing entries rather than creating new ones
+            // This is handled by process_activity_event
+            None
+        }
+        CoreSessionEvent::CommandEnd { .. } => {
+            // CommandEnd events update existing entries rather than creating new ones
+            // This is handled by process_activity_event
+            None
+        }
     }
 }
 
-fn task_event_to_session_event(_session_id: &str, event: &TaskEvent) -> Option<SessionEvent> {
+fn task_event_to_session_event(_session_id: &str, event: &CoreSessionEvent) -> Option<SessionEvent> {
     match event {
-        TaskEvent::Thought {
+        CoreSessionEvent::Thought {
             thought,
             reasoning,
             ts,
@@ -636,11 +711,11 @@ fn task_event_to_session_event(_session_id: &str, event: &TaskEvent) -> Option<S
             reasoning.clone(),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::Status { status, ts } => Some(SessionEvent::status(
+        CoreSessionEvent::Status { status, ts } => Some(SessionEvent::status(
             map_task_state(status),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::Log {
+        CoreSessionEvent::Log {
             level,
             message,
             tool_execution_id,
@@ -651,7 +726,7 @@ fn task_event_to_session_event(_session_id: &str, event: &TaskEvent) -> Option<S
             tool_execution_id.clone(),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::ToolUse {
+        CoreSessionEvent::ToolUse {
             tool_name,
             tool_args,
             tool_execution_id,
@@ -664,7 +739,7 @@ fn task_event_to_session_event(_session_id: &str, event: &TaskEvent) -> Option<S
             map_tool_status(status),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::ToolResult {
+        CoreSessionEvent::ToolResult {
             tool_name,
             tool_output,
             tool_execution_id,
@@ -677,7 +752,7 @@ fn task_event_to_session_event(_session_id: &str, event: &TaskEvent) -> Option<S
             map_tool_status(status),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::FileEdit {
+        CoreSessionEvent::FileEdit {
             file_path,
             lines_added,
             lines_removed,
@@ -690,12 +765,12 @@ fn task_event_to_session_event(_session_id: &str, event: &TaskEvent) -> Option<S
             description.clone(),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::FileRead { file_path, ts } => Some(SessionEvent::file_read(
+        CoreSessionEvent::FileRead { file_path, ts } => Some(SessionEvent::file_read(
             file_path.clone(),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::UserInput { .. } => None,
-        TaskEvent::SandboxCommandStarted {
+        CoreSessionEvent::UserInput { .. } => None,
+        CoreSessionEvent::SandboxCommandStarted {
             execution_id,
             command,
             ts,
@@ -706,7 +781,7 @@ fn task_event_to_session_event(_session_id: &str, event: &TaskEvent) -> Option<S
             Some(execution_id.clone()),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::SandboxCommandCompleted {
+        CoreSessionEvent::SandboxCommandCompleted {
             execution_id,
             exit_code,
             ts,
@@ -720,7 +795,12 @@ fn task_event_to_session_event(_session_id: &str, event: &TaskEvent) -> Option<S
             Some(execution_id.clone()),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::RawAcpMessage { .. } => None,
+        CoreSessionEvent::RawAcpMessage { .. } => None,
+        // Fine-grained command trace events are not mapped to REST SessionEvents
+        // They are internal events for local display only
+        CoreSessionEvent::CommandStart { .. }
+        | CoreSessionEvent::CommandChunk { .. }
+        | CoreSessionEvent::CommandEnd { .. } => None,
     }
 }
 
@@ -763,8 +843,8 @@ fn map_tool_status(status: &ToolStatus) -> SessionToolStatus {
 async fn spawn_task_event_forwarder(
     socket_path: String,
     session_id: String,
-) -> Option<tokio::sync::mpsc::UnboundedSender<TaskEvent>> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TaskEvent>();
+) -> Option<tokio::sync::mpsc::UnboundedSender<CoreSessionEvent>> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CoreSessionEvent>();
 
     tokio::spawn(async move {
         match UnixStream::connect(&socket_path).await {
@@ -986,7 +1066,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Tool registry for correlating ToolUse/ToolResult events
     let mut tool_registry = HashMap::<String, AgentActivityRow>::new();
 
-    // Optional: forward TaskEvents to the task-manager socket when recording.
+    // Optional: forward CoreSessionEvents to the task-manager socket when recording.
     // The socket path is passed through configuration, not environment variables.
     let socket_session_id = std::env::var("AH_SESSION_ID").unwrap_or_else(|_| session_id.clone());
     let socket_forwarder = if let Some(socket_path) = &config.task_manager_socket {
@@ -1006,7 +1086,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Event processing loop
     // This loop handles:
     // 1. Polling events from TuiAcpSession
-    // 2. Translating TaskEvent to AgentActivityRow
+    // 2. Translating CoreSessionEvent to AgentActivityRow
     // 3. Forwarding events based on output format
     // 4. Handling interactive mode prompt forwarding
     loop {
@@ -1025,7 +1105,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                         let _ = tx.send(event.clone());
                     }
 
-                    // Translate TaskEvent to AgentActivityRow and emit to TUI
+                    // Translate CoreSessionEvent to AgentActivityRow and emit to TUI
                     if let Some(row) = task_event_to_activity_row(&event, &mut tool_registry) {
                         let _ = activity_tx.send(row);
                     }
@@ -1042,7 +1122,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                         ah_domain_types::OutputFormat::BasicText => {
                             // Basic text: stream thoughts inline, write events on lines
                             match &event {
-                                TaskEvent::Thought { thought, .. } => {
+                                CoreSessionEvent::Thought { thought, .. } => {
                                     basic_text_writer.write_thought(thought);
                                 }
                                 _ => {
@@ -1064,7 +1144,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                     }
 
                     // Track tool completion for non-interactive mode
-                    if matches!(event, TaskEvent::ToolResult { .. }) {
+                    if matches!(event, CoreSessionEvent::ToolResult { .. }) {
                         tool_completed = true;
                     }
                 }
@@ -1163,7 +1243,7 @@ mod tests {
         assert_eq!(String::from_utf8(id_buf).unwrap(), "sess-42");
 
         sender
-            .send(TaskEvent::Thought {
+            .send(CoreSessionEvent::Thought {
                 thought: "hello".into(),
                 reasoning: None,
                 ts: Utc::now(),

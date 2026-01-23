@@ -12,7 +12,7 @@
 //! The `TuiAcpSession` wraps `AcpAgentSession` and provides:
 //! - Simple lifecycle management (new, start, send_prompt, poll_events, stop)
 //! - TUI-specific configuration (PTY dimensions, workspace directory)
-//! - Direct access to TaskEvents for TUI rendering
+//! - Direct access to SessionEvents for TUI rendering
 //!
 //! # Usage Example
 //!
@@ -34,7 +34,7 @@
 //! // Event loop
 //! while session.wait_for_events().await {
 //!     while let Some(event) = session.poll_event() {
-//!         // Process TaskEvent
+//!         // Process SessionEvent
 //!         println!("Event: {:?}", event);
 //!     }
 //! }
@@ -45,7 +45,7 @@
 //! ```
 
 use crate::acp_session::{AcpAgentSession, AcpSessionConfig};
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -222,7 +222,7 @@ impl TuiSessionConfigBuilder {
 ///
 /// while session.wait_for_events().await {
 ///     while let Some(event) = session.poll_event() {
-///         // Handle TaskEvent
+///         // Handle SessionEvent
 ///     }
 /// }
 /// # Ok(())
@@ -292,7 +292,7 @@ impl TuiAcpSession {
 
     /// Poll for the next event from the session.
     ///
-    /// This is a non-blocking call that returns the next available `TaskEvent`
+    /// This is a non-blocking call that returns the next available `SessionEvent`
     /// from the event buffer, or `None` if no events are available.
     ///
     /// # Usage Pattern
@@ -302,9 +302,9 @@ impl TuiAcpSession {
     ///
     /// # Returns
     ///
-    /// - `Some(TaskEvent)` - The next event in the buffer
+    /// - `Some(SessionEvent)` - The next event in the buffer
     /// - `None` - No events available
-    pub fn poll_event(&mut self) -> Option<TaskEvent> {
+    pub fn poll_event(&mut self) -> Option<SessionEvent> {
         self.inner.poll_event()
     }
 

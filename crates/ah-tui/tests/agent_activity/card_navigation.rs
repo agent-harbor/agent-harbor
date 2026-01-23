@@ -59,7 +59,7 @@ fn test_settings() -> Settings {
 /// Create a view model with the given events and viewport size.
 fn vm_with_events(
     title: &str,
-    events: Vec<ah_core::TaskEvent>,
+    events: Vec<ah_core::SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -71,7 +71,7 @@ fn vm_with_events(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -81,7 +81,7 @@ fn vm_with_events(
 /// explicit scroll/selection state control.
 fn vm_with_timeline_focus(
     title: &str,
-    events: Vec<ah_core::TaskEvent>,
+    events: Vec<ah_core::SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = vm_with_events(title, events, viewport_rows);
@@ -108,11 +108,11 @@ fn key_with(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
 ///
 /// Creates a mix of user input and thought events to simulate a realistic
 /// agent activity timeline with enough events to require scrolling.
-fn create_scrollable_timeline(event_count: usize) -> Vec<ah_core::TaskEvent> {
+fn create_scrollable_timeline(event_count: usize) -> Vec<ah_core::SessionEvent> {
     let mut events = Vec::new();
 
     // Start with a user input
-    events.push(ah_core::TaskEvent::UserInput {
+    events.push(ah_core::SessionEvent::UserInput {
         author: "you".into(),
         content: "Fix the authentication bug".into(),
         ts: chrono::Utc::now(),
@@ -120,7 +120,7 @@ fn create_scrollable_timeline(event_count: usize) -> Vec<ah_core::TaskEvent> {
 
     // Add thoughts in the middle
     for i in 0..event_count.saturating_sub(2) {
-        events.push(ah_core::TaskEvent::Thought {
+        events.push(ah_core::SessionEvent::Thought {
             thought: format!("Analyzing step {} of the fix", i + 1),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -129,7 +129,7 @@ fn create_scrollable_timeline(event_count: usize) -> Vec<ah_core::TaskEvent> {
 
     // End with a tool use
     if event_count >= 2 {
-        events.push(ah_core::TaskEvent::ToolUse {
+        events.push(ah_core::SessionEvent::ToolUse {
             tool_name: "cargo test".into(),
             tool_execution_id: format!("test-tool-{}", event_count),
             tool_args: "{}".into(),

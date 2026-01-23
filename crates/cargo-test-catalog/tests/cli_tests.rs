@@ -167,7 +167,7 @@ fn test_subcommand_help_is_accessible() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
 
     let subcommands_with_descriptions = [
-        ("build", "scan"),
+        ("build", "rustdoc"),
         ("list", "filter"),
         ("export", "format"),
         ("lint", "best practices"),

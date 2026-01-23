@@ -47,7 +47,7 @@ fn test_settings() -> Settings {
 
 fn vm_with_events(
     title: &str,
-    events: Vec<ah_core::TaskEvent>,
+    events: Vec<ah_core::SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -59,7 +59,7 @@ fn vm_with_events(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -345,7 +345,7 @@ fn test_diff_line_semantic_colors() {
     let theme = Theme::default();
 
     // Create a FileEdit event with diff content containing added and removed lines
-    let events = vec![ah_core::TaskEvent::FileEdit {
+    let events = vec![ah_core::SessionEvent::FileEdit {
         file_path: "src/main.rs".into(),
         lines_added: 3,
         lines_removed: 1,
@@ -389,7 +389,7 @@ fn test_diff_hunk_header_muted() {
     let theme = Theme::default();
 
     // Create a FileEdit event with a hunk header in the description
-    let events = vec![ah_core::TaskEvent::FileEdit {
+    let events = vec![ah_core::SessionEvent::FileEdit {
         file_path: "src/lib.rs".into(),
         lines_added: 2,
         lines_removed: 1,
@@ -424,7 +424,7 @@ fn test_diff_summary_header_colors() {
     let theme = Theme::default();
 
     // Create a FileEdit event to verify header summary colors
-    let events = vec![ah_core::TaskEvent::FileEdit {
+    let events = vec![ah_core::SessionEvent::FileEdit {
         file_path: "src/config.rs".into(),
         lines_added: 5,
         lines_removed: 2,
@@ -464,7 +464,7 @@ fn test_diff_context_lines_default_color() {
     let theme = Theme::default();
 
     // Create a FileEdit event with context lines in the description
-    let events = vec![ah_core::TaskEvent::FileEdit {
+    let events = vec![ah_core::SessionEvent::FileEdit {
         file_path: "src/utils.rs".into(),
         lines_added: 1,
         lines_removed: 0,
@@ -500,7 +500,7 @@ fn test_diff_context_lines_default_color() {
 fn test_diff_colors_high_contrast_theme() {
     let theme = Theme::high_contrast();
 
-    let events = vec![ah_core::TaskEvent::FileEdit {
+    let events = vec![ah_core::SessionEvent::FileEdit {
         file_path: "src/main.rs".into(),
         lines_added: 2,
         lines_removed: 1,
@@ -542,7 +542,7 @@ fn test_diff_colors_high_contrast_theme() {
 fn test_diff_basic_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![ah_core::TaskEvent::FileEdit {
+    let events = vec![ah_core::SessionEvent::FileEdit {
         file_path: "src/main.rs".into(),
         lines_added: 3,
         lines_removed: 1,
@@ -563,7 +563,7 @@ fn test_diff_basic_snapshot() {
 fn test_diff_with_hunk_headers_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![ah_core::TaskEvent::FileEdit {
+    let events = vec![ah_core::SessionEvent::FileEdit {
         file_path: "src/lib.rs".into(),
         lines_added: 4,
         lines_removed: 2,
@@ -598,7 +598,7 @@ fn test_diff_large_snapshot() {
     diff_content.push_str(" context line\n");
     diff_content.push_str("+ final addition\n");
 
-    let events = vec![ah_core::TaskEvent::FileEdit {
+    let events = vec![ah_core::SessionEvent::FileEdit {
         file_path: "src/complex_module.rs".into(),
         lines_added: 6,
         lines_removed: 3,
@@ -620,21 +620,21 @@ fn test_diff_multiple_files_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::FileEdit {
+        ah_core::SessionEvent::FileEdit {
             file_path: "src/main.rs".into(),
             lines_added: 2,
             lines_removed: 1,
             description: Some("+ use crate::new_module;\n- use crate::old_module;".into()),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::FileEdit {
+        ah_core::SessionEvent::FileEdit {
             file_path: "src/lib.rs".into(),
             lines_added: 5,
             lines_removed: 0,
             description: Some("+ pub mod new_module;\n+ \n+ impl NewFeature {\n+     pub fn new() -> Self {\n+         Self {}".into()),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::FileEdit {
+        ah_core::SessionEvent::FileEdit {
             file_path: "Cargo.toml".into(),
             lines_added: 1,
             lines_removed: 0,

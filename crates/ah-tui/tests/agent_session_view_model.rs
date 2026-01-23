@@ -3,7 +3,7 @@
 
 mod support;
 
-use ah_core::TaskEvent;
+use ah_core::SessionEvent;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::OutputModalKind;
 use ah_tui::view_model::agent_session_model::{
@@ -47,7 +47,7 @@ fn test_settings() -> ah_tui::settings::Settings {
 
 fn vm_with_events_and_settings(
     title: &str,
-    events: Vec<TaskEvent>,
+    events: Vec<SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -59,7 +59,7 @@ fn vm_with_events_and_settings(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -69,7 +69,7 @@ fn vm_with_events_and_settings(
 /// tests that need to verify scroll/navigation behavior should use this helper.
 fn vm_with_timeline_focus(
     title: &str,
-    events: Vec<TaskEvent>,
+    events: Vec<SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = vm_with_events_and_settings(title, events, viewport_rows);
@@ -85,26 +85,26 @@ fn test_auto_follow_toggle() {
     let mut vm = vm_with_timeline_focus("test", vec![], 3);
 
     // Auto-follow should keep the newest rows in view.
-    vm.handle_task_event(&TaskEvent::Thought {
+    vm.handle_session_event(&SessionEvent::Thought {
         thought: "a".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
     });
-    vm.handle_task_event(&TaskEvent::Thought {
+    vm.handle_session_event(&SessionEvent::Thought {
         thought: "b".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
     });
     assert_eq!(vm.scroll(), 0);
 
-    vm.handle_task_event(&TaskEvent::Thought {
+    vm.handle_session_event(&SessionEvent::Thought {
         thought: "c".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
     });
     assert_eq!(vm.scroll(), 0); // still auto-follow with small list
 
-    vm.handle_task_event(&TaskEvent::Thought {
+    vm.handle_session_event(&SessionEvent::Thought {
         thought: "d".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -116,7 +116,7 @@ fn test_auto_follow_toggle() {
     assert!(!vm.auto_follow());
     let before = vm.scroll();
 
-    vm.handle_task_event(&TaskEvent::Thought {
+    vm.handle_session_event(&SessionEvent::Thought {
         thought: "e".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -129,7 +129,7 @@ fn test_auto_follow_toggle() {
 fn test_scroll_behavior() {
     let mut events = Vec::new();
     for i in 0..5 {
-        events.push(TaskEvent::Thought {
+        events.push(SessionEvent::Thought {
             thought: format!("row-{i}"),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -151,12 +151,12 @@ fn test_scroll_behavior() {
 #[test]
 fn test_cycle_control_box() {
     let events = vec![
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "a".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "b".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -192,17 +192,17 @@ fn test_cycle_control_box() {
 #[test]
 fn test_move_instruction_card() {
     let events = vec![
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "top".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "mid".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "bottom".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -229,12 +229,12 @@ fn test_move_instruction_card() {
 #[test]
 fn test_navigate_cards_boundary() {
     let events = vec![
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "first".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "second".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -256,7 +256,7 @@ fn test_navigate_cards_boundary() {
 /// Verifies Shift+Tab returns focus from control box to timeline.
 #[test]
 fn test_leave_control_box() {
-    let events = vec![TaskEvent::Thought {
+    let events = vec![SessionEvent::Thought {
         thought: "x".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -275,17 +275,17 @@ fn test_leave_control_box() {
 #[test]
 fn test_navigate_cards_vertical() {
     let events = vec![
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "a".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "b".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "c".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -307,7 +307,7 @@ fn test_navigate_cards_vertical() {
 fn test_scroll_to_extremes() {
     let mut events = Vec::new();
     for i in 0..5 {
-        events.push(TaskEvent::Thought {
+        events.push(SessionEvent::Thought {
             thought: format!("row-{i}"),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -328,7 +328,7 @@ fn test_scroll_to_extremes() {
 /// Verifies Tab cycles focus: Timeline -> Copy -> Expand -> Instructions.
 #[test]
 fn test_focus_control_box() {
-    let events = vec![TaskEvent::Thought {
+    let events = vec![SessionEvent::Thought {
         thought: "only".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -358,7 +358,7 @@ fn test_focus_control_box() {
 /// Verifies default focus starts on Instructions for immediate typing.
 #[test]
 fn test_draft_mode_entry() {
-    let events = vec![TaskEvent::Thought {
+    let events = vec![SessionEvent::Thought {
         thought: "context".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -378,17 +378,17 @@ fn test_draft_mode_entry() {
 #[test]
 fn test_fork_point_selection() {
     let events = vec![
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "one".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "two".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "three".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -419,17 +419,17 @@ fn test_fork_point_selection() {
 #[test]
 fn test_enter_search_mode() {
     let events = vec![
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "History one".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "Other".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "Second history".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -448,17 +448,17 @@ fn test_enter_search_mode() {
 #[test]
 fn test_search_navigation() {
     let events = vec![
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "match one".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "nope".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "match two".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -481,17 +481,17 @@ fn test_search_navigation() {
 #[test]
 fn test_search_selection_moves_to_first_match() {
     let events = vec![
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "alpha match".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "beta other".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "alpha second match".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -522,7 +522,7 @@ fn test_search_selection_moves_to_first_match() {
 /// Verifies Esc exits search mode and clears matches.
 #[test]
 fn test_exit_search() {
-    let events = vec![TaskEvent::Thought {
+    let events = vec![SessionEvent::Thought {
         thought: "search target".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -541,7 +541,7 @@ fn test_exit_search() {
 /// Verifies output modal opens and closes via Esc key.
 #[test]
 fn test_modal_open_and_close_via_escape() {
-    let events = vec![TaskEvent::Thought {
+    let events = vec![SessionEvent::Thought {
         thought: "row".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -559,7 +559,7 @@ fn test_modal_open_and_close_via_escape() {
 /// Verifies first Esc closes modal, second Esc requests quit.
 #[test]
 fn test_modal_overlay_state_closes_before_quit() {
-    let events = vec![TaskEvent::Thought {
+    let events = vec![SessionEvent::Thought {
         thought: "row".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -582,7 +582,7 @@ fn test_modal_overlay_state_closes_before_quit() {
 /// Verifies open_output_modal stores modal with correct title and body.
 #[test]
 fn test_open_output_modal_sets_overlay() {
-    let events = vec![TaskEvent::Thought {
+    let events = vec![SessionEvent::Thought {
         thought: "context".into(),
         reasoning: None,
         ts: chrono::Utc::now(),

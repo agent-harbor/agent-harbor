@@ -8,7 +8,7 @@
 //! It's designed for testing the TUI and other components with realistic
 //! behavior and configurable delays.
 
-use ah_core::{SplitMode, TaskEvent, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskState};
+use ah_core::{SplitMode, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskState};
 use ah_domain_types::{
     AgentChoice, AgentSoftware, AgentSoftwareBuild, DeliveryStatus, TaskExecution, TaskInfo,
 };
@@ -144,7 +144,7 @@ impl MockRestClient {
     }
 
     /// Create realistic event stream for a task
-    fn create_event_stream(&self, task_id: &str) -> Pin<Box<dyn Stream<Item = TaskEvent> + Send>> {
+    fn create_event_stream(&self, task_id: &str) -> Pin<Box<dyn Stream<Item = SessionEvent> + Send>> {
         let task_id = task_id.to_string();
         let delay_ms = self.delay_ms;
 
@@ -222,7 +222,7 @@ impl TaskManager for MockRestClient {
         }
     }
 
-    fn task_events_receiver(&self, task_id: &str) -> broadcast::Receiver<TaskEvent> {
+    fn task_events_receiver(&self, task_id: &str) -> broadcast::Receiver<SessionEvent> {
         // For the mock client, we'll create a broadcast channel and spawn a task to forward events
         let (tx, rx) = broadcast::channel(100);
         let stream = self.create_event_stream(task_id);
@@ -457,33 +457,36 @@ impl ah_core::RestApiClient for MockRestClient {
         >,
         Box<dyn std::error::Error + Send + Sync>,
     > {
-        // Get the TaskEvent receiver and convert to SessionEvent stream
+        // Get the SessionEvent receiver and convert to SessionEvent stream
         let task_receiver = self.task_events_receiver(session_id);
 
         let converted_stream = futures::stream::unfold(task_receiver, |mut receiver| async move {
             match receiver.recv().await {
                 Ok(task_event) => {
-                    // Convert TaskEvent to SessionEvent
+                    // Convert SessionEvent to SessionEvent
                     let timestamp = match &task_event {
-                        ah_core::TaskEvent::Status { ts, .. } => ts.timestamp() as u64,
-                        ah_core::TaskEvent::Log { ts, .. } => ts.timestamp() as u64,
-                        ah_core::TaskEvent::Thought { ts, .. } => ts.timestamp() as u64,
-                        ah_core::TaskEvent::ToolUse { ts, .. } => ts.timestamp() as u64,
-                        ah_core::TaskEvent::ToolResult { ts, .. } => ts.timestamp() as u64,
-                        ah_core::TaskEvent::FileEdit { ts, .. } => ts.timestamp() as u64,
-                        ah_core::TaskEvent::FileRead { ts, .. } => ts.timestamp() as u64,
-                        ah_core::TaskEvent::UserInput { ts, .. } => ts.timestamp() as u64,
-                        ah_core::TaskEvent::SandboxCommandStarted { ts, .. } => {
+                        ah_core::SessionEvent::Status { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::Log { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::Thought { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::ToolUse { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::ToolResult { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::FileEdit { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::FileRead { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::UserInput { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::SandboxCommandStarted { ts, .. } => {
                             ts.timestamp() as u64
                         }
-                        ah_core::TaskEvent::SandboxCommandCompleted { ts, .. } => {
+                        ah_core::SessionEvent::SandboxCommandCompleted { ts, .. } => {
                             ts.timestamp() as u64
                         }
-                        ah_core::TaskEvent::RawAcpMessage { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::RawAcpMessage { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::CommandStart { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::CommandChunk { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::CommandEnd { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
-                        ah_core::TaskEvent::Status { status, .. } => {
+                        ah_core::SessionEvent::Status { status, .. } => {
                             let session_status = match status {
                                 TaskState::Queued => ah_rest_api_contract::SessionStatus::Queued,
                                 TaskState::Provisioning => {
@@ -516,7 +519,7 @@ impl ah_core::RestApiClient for MockRestClient {
                                 },
                             )
                         }
-                        ah_core::TaskEvent::Log {
+                        ah_core::SessionEvent::Log {
                             message,
                             level,
                             tool_execution_id,
@@ -539,7 +542,7 @@ impl ah_core::RestApiClient for MockRestClient {
                                 },
                             )
                         }
-                        ah_core::TaskEvent::Thought { thought, .. } => {
+                        ah_core::SessionEvent::Thought { thought, .. } => {
                             ah_rest_api_contract::SessionEvent::Log(
                                 ah_rest_api_contract::SessionLogEvent {
                                     message: thought.into_bytes(),
@@ -549,7 +552,7 @@ impl ah_core::RestApiClient for MockRestClient {
                                 },
                             )
                         }
-                        ah_core::TaskEvent::ToolUse {
+                        ah_core::SessionEvent::ToolUse {
                             tool_name,
                             tool_args,
                             tool_execution_id,
@@ -579,7 +582,7 @@ impl ah_core::RestApiClient for MockRestClient {
                                 },
                             )
                         }
-                        ah_core::TaskEvent::ToolResult {
+                        ah_core::SessionEvent::ToolResult {
                             tool_name,
                             tool_output,
                             tool_execution_id,
@@ -607,7 +610,7 @@ impl ah_core::RestApiClient for MockRestClient {
                                 },
                             )
                         }
-                        ah_core::TaskEvent::FileEdit {
+                        ah_core::SessionEvent::FileEdit {
                             file_path,
                             lines_added,
                             lines_removed,
@@ -623,7 +626,7 @@ impl ah_core::RestApiClient for MockRestClient {
                             },
                         ),
 
-                        ah_core::TaskEvent::FileRead { file_path, .. } => {
+                        ah_core::SessionEvent::FileRead { file_path, .. } => {
                             ah_rest_api_contract::SessionEvent::FileRead(
                                 ah_rest_api_contract::SessionFileReadEvent {
                                     file_path: file_path.into_bytes(),
@@ -632,7 +635,7 @@ impl ah_core::RestApiClient for MockRestClient {
                             )
                         }
 
-                        ah_core::TaskEvent::UserInput {
+                        ah_core::SessionEvent::UserInput {
                             author,
                             content,
                             ts: _, // Use the timestamp from the outer scope if needed, or ignore
@@ -645,7 +648,7 @@ impl ah_core::RestApiClient for MockRestClient {
                                 timestamp,
                             },
                         ),
-                        ah_core::TaskEvent::SandboxCommandStarted {
+                        ah_core::SessionEvent::SandboxCommandStarted {
                             execution_id,
                             command,
                             ..
@@ -661,7 +664,7 @@ impl ah_core::RestApiClient for MockRestClient {
                                 timestamp,
                             },
                         ),
-                        ah_core::TaskEvent::SandboxCommandCompleted {
+                        ah_core::SessionEvent::SandboxCommandCompleted {
                             execution_id,
                             exit_code,
                             ..
@@ -677,7 +680,7 @@ impl ah_core::RestApiClient for MockRestClient {
                                 timestamp,
                             },
                         ),
-                        ah_core::TaskEvent::RawAcpMessage { method, .. } => {
+                        ah_core::SessionEvent::RawAcpMessage { method, .. } => {
                             ah_rest_api_contract::SessionEvent::Log(
                                 ah_rest_api_contract::SessionLogEvent {
                                     message: format!(
@@ -691,6 +694,42 @@ impl ah_core::RestApiClient for MockRestClient {
                                 },
                             )
                         }
+                        // Fine-grained command trace events
+                        ah_core::SessionEvent::CommandStart {
+                            execution_id,
+                            executable,
+                            pid,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::Log(
+                            ah_rest_api_contract::SessionLogEvent {
+                                message: format!("[cmd:{}] {}", pid, executable).into_bytes(),
+                                level: ah_rest_api_contract::SessionLogLevel::Info,
+                                tool_execution_id: Some(execution_id.into_bytes()),
+                                timestamp,
+                            },
+                        ),
+                        ah_core::SessionEvent::CommandChunk { execution_id, .. } => {
+                            ah_rest_api_contract::SessionEvent::Log(
+                                ah_rest_api_contract::SessionLogEvent {
+                                    message: "[chunk]".to_string().into_bytes(),
+                                    level: ah_rest_api_contract::SessionLogLevel::Debug,
+                                    tool_execution_id: Some(execution_id.into_bytes()),
+                                    timestamp,
+                                },
+                            )
+                        }
+                        ah_core::SessionEvent::CommandEnd {
+                            execution_id,
+                            exit_code,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::Log(
+                            ah_rest_api_contract::SessionLogEvent {
+                                message: format!("[end] exit={:?}", exit_code).into_bytes(),
+                                level: ah_rest_api_contract::SessionLogLevel::Info,
+                                tool_execution_id: Some(execution_id.into_bytes()),
+                                timestamp,
+                            },
+                        ),
                     };
 
                     Some((Ok(session_event), receiver))
@@ -994,47 +1033,47 @@ impl MockEventState {
         id
     }
 
-    fn next_event(&mut self) -> Option<(TaskEvent, Self)> {
+    fn next_event(&mut self) -> Option<(SessionEvent, Self)> {
         let ts = self.start_time + chrono::Duration::milliseconds((self.event_index as i64) * 500);
 
         let event = match self.event_index {
-            0 => TaskEvent::Status {
+            0 => SessionEvent::Status {
                 status: TaskState::Queued,
                 ts,
             },
-            1 => TaskEvent::Log {
+            1 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Task queued for execution".to_string(),
                 tool_execution_id: None,
                 ts,
             },
-            2 => TaskEvent::Status {
+            2 => SessionEvent::Status {
                 status: TaskState::Provisioning,
                 ts,
             },
-            3 => TaskEvent::Log {
+            3 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Provisioning workspace...".to_string(),
                 tool_execution_id: None,
                 ts,
             },
-            4 => TaskEvent::Log {
+            4 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Cloning repository...".to_string(),
                 tool_execution_id: None,
                 ts,
             },
-            5 => TaskEvent::Log {
+            5 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Setting up development environment...".to_string(),
                 tool_execution_id: None,
                 ts,
             },
-            6 => TaskEvent::Status {
+            6 => SessionEvent::Status {
                 status: TaskState::Running,
                 ts,
             },
-            7 => TaskEvent::Log {
+            7 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Starting agent execution".to_string(),
                 tool_execution_id: None,
@@ -1042,12 +1081,12 @@ impl MockEventState {
             },
 
             // Initial thoughts
-            8 => TaskEvent::Thought {
+            8 => SessionEvent::Thought {
                 thought: "Analyzing the user's request to understand requirements".to_string(),
                 reasoning: Some("Need to understand what needs to be implemented".to_string()),
                 ts,
             },
-            9 => TaskEvent::Thought {
+            9 => SessionEvent::Thought {
                 thought: "Examining the codebase structure and existing patterns".to_string(),
                 reasoning: Some(
                     "Looking for similar implementations to follow conventions".to_string(),
@@ -1058,7 +1097,7 @@ impl MockEventState {
             // Tool usage: cargo check
             10 => {
                 let tool_execution_id = self.get_or_create_tool_execution_id(10);
-                TaskEvent::ToolUse {
+                SessionEvent::ToolUse {
                     tool_name: "cargo".to_string(),
                     tool_args: serde_json::json!(["check"]),
                     tool_execution_id,
@@ -1066,25 +1105,25 @@ impl MockEventState {
                     ts,
                 }
             }
-            11 => TaskEvent::Log {
+            11 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Running cargo check...".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(10)),
                 ts,
             },
-            12 => TaskEvent::Log {
+            12 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Checking agent-harbor v0.1.0 (/workspace)".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(10)),
                 ts,
             },
-            13 => TaskEvent::Log {
+            13 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Finished dev [unoptimized + debuginfo] target(s) in 8.45s".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(10)),
                 ts,
             },
-            14 => TaskEvent::ToolResult {
+            14 => SessionEvent::ToolResult {
                 tool_name: "cargo".to_string(),
                 tool_output: "Finished dev [unoptimized + debuginfo] target(s) in 8.45s"
                     .to_string(),
@@ -1094,12 +1133,12 @@ impl MockEventState {
             },
 
             // File edits
-            15 => TaskEvent::Thought {
+            15 => SessionEvent::Thought {
                 thought: "Implementing the core functionality in main.rs".to_string(),
                 reasoning: Some("Starting with the main entry point".to_string()),
                 ts,
             },
-            16 => TaskEvent::FileEdit {
+            16 => SessionEvent::FileEdit {
                 file_path: "src/main.rs".to_string(),
                 lines_added: 25,
                 lines_removed: 5,
@@ -1108,14 +1147,14 @@ impl MockEventState {
             },
 
             // More tool usage: cargo build
-            17 => TaskEvent::Thought {
+            17 => SessionEvent::Thought {
                 thought: "Running tests to ensure changes work correctly".to_string(),
                 reasoning: Some("Need to verify the implementation before proceeding".to_string()),
                 ts,
             },
             18 => {
                 let tool_execution_id = self.get_or_create_tool_execution_id(18);
-                TaskEvent::ToolUse {
+                SessionEvent::ToolUse {
                     tool_name: "cargo".to_string(),
                     tool_args: serde_json::json!(["build"]),
                     tool_execution_id,
@@ -1123,79 +1162,79 @@ impl MockEventState {
                     ts,
                 }
             }
-            19 => TaskEvent::Log {
+            19 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Compiling agent-harbor v0.1.0 (/workspace)".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(18)),
                 ts,
             },
-            20 => TaskEvent::Log {
+            20 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Compiling serde v1.0.193".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(18)),
                 ts,
             },
-            21 => TaskEvent::Log {
+            21 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Compiling tokio v1.35.1".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(18)),
                 ts,
             },
-            22 => TaskEvent::Log {
+            22 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Compiling ratatui v0.26.0".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(18)),
                 ts,
             },
-            23 => TaskEvent::Log {
+            23 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Compiling crossterm v0.27.0".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(18)),
                 ts,
             },
-            24 => TaskEvent::Log {
+            24 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Compiling reqwest v0.11.22".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(18)),
                 ts,
             },
-            25 => TaskEvent::Log {
+            25 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Compiling sqlx v0.7.3".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(18)),
                 ts,
             },
-            26 => TaskEvent::Log {
+            26 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Compiling clap v4.4.18".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(18)),
                 ts,
             },
-            27 => TaskEvent::Log {
+            27 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Compiling tracing v0.1.40".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(18)),
                 ts,
             },
-            28 => TaskEvent::Log {
+            28 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Compiling thiserror v1.0.50".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(18)),
                 ts,
             },
-            29 => TaskEvent::Log {
+            29 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Compiling agent-harbor v0.1.0 (/workspace)".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(18)),
                 ts,
             },
-            30 => TaskEvent::Log {
+            30 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Finished dev [unoptimized + debuginfo] target(s) in 45.23s".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(18)),
                 ts,
             },
-            31 => TaskEvent::ToolResult {
+            31 => SessionEvent::ToolResult {
                 tool_name: "cargo".to_string(),
                 tool_output: "Finished dev [unoptimized + debuginfo] target(s) in 45.23s"
                     .to_string(),
@@ -1205,14 +1244,14 @@ impl MockEventState {
             },
 
             // More thoughts and file edits
-            32 => TaskEvent::Thought {
+            32 => SessionEvent::Thought {
                 thought: "Optimizing database queries for better performance".to_string(),
                 reasoning: Some(
                     "Analyzing current query patterns and identifying bottlenecks".to_string(),
                 ),
                 ts,
             },
-            33 => TaskEvent::FileEdit {
+            33 => SessionEvent::FileEdit {
                 file_path: "src/database.rs".to_string(),
                 lines_added: 15,
                 lines_removed: 8,
@@ -1221,14 +1260,14 @@ impl MockEventState {
             },
 
             // Tool usage: cargo test
-            34 => TaskEvent::Thought {
+            34 => SessionEvent::Thought {
                 thought: "Running comprehensive test suite to ensure everything works".to_string(),
                 reasoning: Some("Need to validate all changes before completion".to_string()),
                 ts,
             },
             35 => {
                 let tool_execution_id = self.get_or_create_tool_execution_id(35);
-                TaskEvent::ToolUse {
+                SessionEvent::ToolUse {
                     tool_name: "cargo".to_string(),
                     tool_args: serde_json::json!(["test"]),
                     tool_execution_id,
@@ -1236,91 +1275,91 @@ impl MockEventState {
                     ts,
                 }
             }
-            36 => TaskEvent::Log {
+            36 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "running 12 tests".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            37 => TaskEvent::Log {
+            37 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test auth::login::test_valid_credentials ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            38 => TaskEvent::Log {
+            38 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test auth::login::test_invalid_credentials ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            39 => TaskEvent::Log {
+            39 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test api::users::test_create_user ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            40 => TaskEvent::Log {
+            40 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test api::users::test_get_user ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            41 => TaskEvent::Log {
+            41 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test api::projects::test_create_project ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            42 => TaskEvent::Log {
+            42 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test api::projects::test_list_projects ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            43 => TaskEvent::Log {
+            43 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test database::queries::test_optimization ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            44 => TaskEvent::Log {
+            44 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test database::queries::test_performance ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            45 => TaskEvent::Log {
+            45 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test api::middleware::test_auth_middleware ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            46 => TaskEvent::Log {
+            46 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test utils::validation::test_input_sanitization ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            47 => TaskEvent::Log {
+            47 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test config::loading::test_env_vars ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            48 => TaskEvent::Log {
+            48 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test config::loading::test_file_config ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            49 => TaskEvent::Log {
+            49 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "test utils::logging::test_structured_logs ... ok".to_string(),
                 tool_execution_id: Some(self.get_or_create_tool_execution_id(35)),
                 ts,
             },
-            50 => TaskEvent::ToolResult {
+            50 => SessionEvent::ToolResult {
                 tool_name: "cargo".to_string(),
                 tool_output:
                     "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
@@ -1331,23 +1370,23 @@ impl MockEventState {
             },
 
             // Final thoughts and completion
-            51 => TaskEvent::Thought {
+            51 => SessionEvent::Thought {
                 thought: "All tests passing, implementation is complete".to_string(),
                 reasoning: Some("Successfully implemented all requested features".to_string()),
                 ts,
             },
-            52 => TaskEvent::FileEdit {
+            52 => SessionEvent::FileEdit {
                 file_path: "README.md".to_string(),
                 lines_added: 10,
                 lines_removed: 2,
                 description: Some("Updated documentation with new features".to_string()),
                 ts,
             },
-            53 => TaskEvent::Status {
+            53 => SessionEvent::Status {
                 status: TaskState::Completed,
                 ts,
             },
-            54 => TaskEvent::Log {
+            54 => SessionEvent::Log {
                 level: LogLevel::Info,
                 message: "Task completed successfully".to_string(),
                 tool_execution_id: None,

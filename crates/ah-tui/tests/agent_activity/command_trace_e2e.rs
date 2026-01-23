@@ -4,7 +4,7 @@
 //! E2E Command Trace to TUI Integration Tests
 //!
 //! This module verifies that command tracing shim events are correctly rendered in the TUI.
-//! It tests the complete lifecycle from command trace events (TaskEvent) to TUI card rendering.
+//! It tests the complete lifecycle from command trace events (SessionEvent) to TUI card rendering.
 //!
 //! ## Test Coverage
 //!
@@ -21,15 +21,15 @@
 //! ## Architecture Notes
 //!
 //! These tests operate at the ViewModel level, simulating the event-to-rendering path:
-//! - Create TaskEvent::ToolUse events that simulate command execution lifecycle
-//! - Simulate command start, output chunks, and completion via TaskEvent::Log and ToolResult
+//! - Create SessionEvent::ToolUse events that simulate command execution lifecycle
+//! - Simulate command start, output chunks, and completion via SessionEvent::Log and ToolResult
 //! - Verify TUI renders correct status (Started -> Succeeded/Failed)
 //! - Verify command output is displayed correctly
 //! - Verify exit code appears in rendered output
 //!
 //! Reference: `specs/Public/Command-Execution-Tracing.md` for the tracing architecture.
 
-use ah_core::TaskEvent;
+use ah_core::SessionEvent;
 use ah_domain_types::task::{LogLevel, ToolStatus};
 use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
@@ -63,7 +63,7 @@ fn test_settings() -> Settings {
 
 fn vm_with_events(
     title: &str,
-    events: Vec<TaskEvent>,
+    events: Vec<SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -75,7 +75,7 @@ fn vm_with_events(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -357,13 +357,13 @@ fn test_command_lifecycle_single_success() {
 
     let events = vec![
         // User input initiates the command
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "List the files".into(),
             ts: base_time,
         },
         // Command starts
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "echo hello && echo world".into(),
             tool_execution_id: exec_id.into(),
             tool_args: serde_json::json!({"command": "echo hello && echo world"}),
@@ -371,21 +371,21 @@ fn test_command_lifecycle_single_success() {
             ts: base_time + Duration::milliseconds(100),
         },
         // Output chunk 1 - stdout
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "hello".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Info,
             ts: base_time + Duration::milliseconds(200),
         },
         // Output chunk 2 - more stdout
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "world".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Info,
             ts: base_time + Duration::milliseconds(300),
         },
         // Command completes successfully
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "echo hello && echo world".into(),
             tool_execution_id: exec_id.into(),
             tool_output: "hello\nworld".into(),
@@ -465,13 +465,13 @@ fn test_command_lifecycle_running_state() {
     let exec_id = "exec-running-1";
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "Run a long build".into(),
             ts: base_time,
         },
         // Command starts but never completes
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "cargo build --release".into(),
             tool_execution_id: exec_id.into(),
             tool_args: serde_json::json!({"command": "cargo build --release"}),
@@ -479,7 +479,7 @@ fn test_command_lifecycle_running_state() {
             ts: base_time + Duration::milliseconds(100),
         },
         // Some output during execution
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "Compiling crate v1.0.0".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Info,
@@ -555,13 +555,13 @@ fn test_command_lifecycle_failed() {
     let exec_id = "exec-cmd-failed-1";
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "Try to access non-existent file".into(),
             ts: base_time,
         },
         // Command starts
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "cat /nonexistent/file.txt".into(),
             tool_execution_id: exec_id.into(),
             tool_args: serde_json::json!({"command": "cat /nonexistent/file.txt"}),
@@ -569,14 +569,14 @@ fn test_command_lifecycle_failed() {
             ts: base_time + Duration::milliseconds(100),
         },
         // Error output (stderr)
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "cat: /nonexistent/file.txt: No such file or directory".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Error,
             ts: base_time + Duration::milliseconds(150),
         },
         // Command fails with non-zero exit code
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "cat /nonexistent/file.txt".into(),
             tool_execution_id: exec_id.into(),
             tool_output: "cat: /nonexistent/file.txt: No such file or directory".into(),
@@ -638,20 +638,20 @@ fn test_command_lifecycle_multiple_failures() {
     let base_time = Utc::now();
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "Run some failing commands".into(),
             ts: base_time,
         },
         // First failing command
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "false".into(),
             tool_execution_id: "exec-fail-1".into(),
             tool_args: serde_json::json!({"command": "false"}),
             status: ToolStatus::Started,
             ts: base_time + Duration::milliseconds(100),
         },
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "false".into(),
             tool_execution_id: "exec-fail-1".into(),
             tool_output: "".into(),
@@ -659,14 +659,14 @@ fn test_command_lifecycle_multiple_failures() {
             ts: base_time + Duration::milliseconds(150),
         },
         // Second failing command
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "exit 2".into(),
             tool_execution_id: "exec-fail-2".into(),
             tool_args: serde_json::json!({"command": "exit 2"}),
             status: ToolStatus::Started,
             ts: base_time + Duration::milliseconds(200),
         },
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "exit 2".into(),
             tool_execution_id: "exec-fail-2".into(),
             tool_output: "".into(),
@@ -720,13 +720,13 @@ fn test_command_interleaved_output_ordering() {
     let exec_id = "exec-interleaved-1";
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "Run command with mixed output".into(),
             ts: base_time,
         },
         // Command starts
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "sh -c 'echo stdout1; echo stderr1 >&2; echo stdout2'".into(),
             tool_execution_id: exec_id.into(),
             tool_args: serde_json::json!({"command": "sh -c 'echo stdout1; echo stderr1 >&2; echo stdout2'"}),
@@ -734,26 +734,26 @@ fn test_command_interleaved_output_ordering() {
             ts: base_time + Duration::milliseconds(100),
         },
         // Output chunks in order: stdout1, stderr1, stdout2
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "stdout1".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Info,
             ts: base_time + Duration::milliseconds(200),
         },
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "stderr1".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Error, // stderr uses Error level
             ts: base_time + Duration::milliseconds(300),
         },
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "stdout2".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Info,
             ts: base_time + Duration::milliseconds(400),
         },
         // Command completes
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "sh -c 'echo stdout1; echo stderr1 >&2; echo stdout2'".into(),
             tool_execution_id: exec_id.into(),
             tool_output: "stdout1\nstderr1\nstdout2".into(),
@@ -800,12 +800,12 @@ fn test_command_stderr_before_stdout() {
     let exec_id = "exec-stderr-first-1";
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "Run command with stderr first".into(),
             ts: base_time,
         },
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "sh -c 'echo error >&2; echo success'".into(),
             tool_execution_id: exec_id.into(),
             tool_args: serde_json::json!({"command": "sh -c 'echo error >&2; echo success'"}),
@@ -813,20 +813,20 @@ fn test_command_stderr_before_stdout() {
             ts: base_time + Duration::milliseconds(100),
         },
         // stderr comes first
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "error".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Error,
             ts: base_time + Duration::milliseconds(200),
         },
         // Then stdout
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "success".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Info,
             ts: base_time + Duration::milliseconds(300),
         },
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "sh -c 'echo error >&2; echo success'".into(),
             tool_execution_id: exec_id.into(),
             tool_output: "error\nsuccess".into(),
@@ -873,26 +873,26 @@ fn test_command_sequence() {
     let base_time = Utc::now();
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "Run git commands".into(),
             ts: base_time,
         },
         // First command: git status
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "git status".into(),
             tool_execution_id: "exec-git-1".into(),
             tool_args: serde_json::json!({"command": "git status"}),
             status: ToolStatus::Started,
             ts: base_time + Duration::milliseconds(100),
         },
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "On branch main".into(),
             tool_execution_id: Some("exec-git-1".into()),
             level: LogLevel::Info,
             ts: base_time + Duration::milliseconds(150),
         },
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "git status".into(),
             tool_execution_id: "exec-git-1".into(),
             tool_output: "On branch main\nnothing to commit".into(),
@@ -900,20 +900,20 @@ fn test_command_sequence() {
             ts: base_time + Duration::milliseconds(200),
         },
         // Second command: git log
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "git log --oneline -3".into(),
             tool_execution_id: "exec-git-2".into(),
             tool_args: serde_json::json!({"command": "git log --oneline -3"}),
             status: ToolStatus::Started,
             ts: base_time + Duration::milliseconds(300),
         },
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "abc1234 Initial commit".into(),
             tool_execution_id: Some("exec-git-2".into()),
             level: LogLevel::Info,
             ts: base_time + Duration::milliseconds(350),
         },
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "git log --oneline -3".into(),
             tool_execution_id: "exec-git-2".into(),
             tool_output: "abc1234 Initial commit\ndef5678 Add features\nghi9012 Fix bugs".into(),
@@ -921,14 +921,14 @@ fn test_command_sequence() {
             ts: base_time + Duration::milliseconds(400),
         },
         // Third command: git diff
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "git diff --stat".into(),
             tool_execution_id: "exec-git-3".into(),
             tool_args: serde_json::json!({"command": "git diff --stat"}),
             status: ToolStatus::Started,
             ts: base_time + Duration::milliseconds(500),
         },
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "git diff --stat".into(),
             tool_execution_id: "exec-git-3".into(),
             tool_output: "".into(), // No changes
@@ -995,7 +995,7 @@ fn test_pipeline_partial_failure() {
         ],
     };
 
-    let events = vec![TaskEvent::UserInput {
+    let events = vec![SessionEvent::UserInput {
         author: "you".into(),
         content: "Run a failing pipeline".into(),
         ts: Utc::now(),
@@ -1042,7 +1042,7 @@ fn test_pipeline_first_fails_rest_skipped() {
         ],
     };
 
-    let events = vec![TaskEvent::UserInput {
+    let events = vec![SessionEvent::UserInput {
         author: "you".into(),
         content: "Run a pipeline that fails early".into(),
         ts: Utc::now(),
@@ -1081,7 +1081,7 @@ fn test_pipeline_all_succeed() {
         ],
     };
 
-    let events = vec![TaskEvent::UserInput {
+    let events = vec![SessionEvent::UserInput {
         author: "you".into(),
         content: "Process the log file".into(),
         ts: Utc::now(),
@@ -1132,12 +1132,12 @@ fn test_long_running_command_status() {
     let exec_id = "exec-long-running";
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "Run full test suite".into(),
             ts: base_time,
         },
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "cargo test --workspace --all-features".into(),
             tool_execution_id: exec_id.into(),
             tool_args: serde_json::json!({"command": "cargo test --workspace --all-features"}),
@@ -1145,19 +1145,19 @@ fn test_long_running_command_status() {
             ts: base_time + Duration::milliseconds(100),
         },
         // Simulate periodic output during long execution
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "Running 156 tests...".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Info,
             ts: base_time + Duration::seconds(5),
         },
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "test auth::login ... ok".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Info,
             ts: base_time + Duration::seconds(10),
         },
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "test auth::logout ... ok".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Info,
@@ -1218,12 +1218,12 @@ fn test_command_large_output_truncation() {
 
     // Start with command initiation
     let mut events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "List all files".into(),
             ts: base_time,
         },
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "find . -type f".into(),
             tool_execution_id: exec_id.into(),
             tool_args: serde_json::json!({"command": "find . -type f"}),
@@ -1234,7 +1234,7 @@ fn test_command_large_output_truncation() {
 
     // Generate many log messages to simulate large output
     for i in 0..100 {
-        events.push(TaskEvent::Log {
+        events.push(SessionEvent::Log {
             message: format!("./src/file_{}.rs", i),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Info,
@@ -1243,7 +1243,7 @@ fn test_command_large_output_truncation() {
     }
 
     // Complete the command
-    events.push(TaskEvent::ToolResult {
+    events.push(SessionEvent::ToolResult {
         tool_name: "find . -type f".into(),
         tool_execution_id: exec_id.into(),
         tool_output: "100 files found".into(),
@@ -1302,25 +1302,25 @@ fn test_command_long_command_line() {
     );
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "Find all TODOs".into(),
             ts: base_time,
         },
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: long_command.clone(),
             tool_execution_id: exec_id.into(),
             tool_args: serde_json::json!({"command": long_command.clone()}),
             status: ToolStatus::Started,
             ts: base_time + Duration::milliseconds(100),
         },
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "src/main.rs:42: // TODO: implement".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Info,
             ts: base_time + Duration::milliseconds(500),
         },
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: long_command,
             tool_execution_id: exec_id.into(),
             tool_output: "Found 15 TODOs".into(),
@@ -1356,12 +1356,12 @@ fn test_command_empty_output() {
     let exec_id = "exec-empty-output";
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "Run true command".into(),
             ts: base_time,
         },
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "true".into(),
             tool_execution_id: exec_id.into(),
             tool_args: serde_json::json!({"command": "true"}),
@@ -1369,7 +1369,7 @@ fn test_command_empty_output() {
             ts: base_time + Duration::milliseconds(100),
         },
         // No log messages - command produces no output
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "true".into(),
             tool_execution_id: exec_id.into(),
             tool_output: "".into(),
@@ -1415,25 +1415,25 @@ fn test_command_special_characters() {
     let exec_id = "exec-special-chars";
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "Echo special characters".into(),
             ts: base_time,
         },
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "echo".into(),
             tool_execution_id: exec_id.into(),
             tool_args: serde_json::json!({"command": "echo 'Hello <World> & \"Friends\"'"}),
             status: ToolStatus::Started,
             ts: base_time + Duration::milliseconds(100),
         },
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "Hello <World> & \"Friends\"".into(),
             tool_execution_id: Some(exec_id.into()),
             level: LogLevel::Info,
             ts: base_time + Duration::milliseconds(200),
         },
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "echo".into(),
             tool_execution_id: exec_id.into(),
             tool_output: "Hello <World> & \"Friends\"".into(),
@@ -1468,7 +1468,7 @@ fn test_rapid_command_execution() {
 
     let base_time = Utc::now();
 
-    let mut events = vec![TaskEvent::UserInput {
+    let mut events = vec![SessionEvent::UserInput {
         author: "you".into(),
         content: "Run multiple quick commands".into(),
         ts: base_time,
@@ -1479,7 +1479,7 @@ fn test_rapid_command_execution() {
         let exec_id = format!("exec-rapid-{}", i);
         let offset = i as i64 * 50; // 50ms apart
 
-        events.push(TaskEvent::ToolUse {
+        events.push(SessionEvent::ToolUse {
             tool_name: format!("echo {}", i),
             tool_execution_id: exec_id.clone(),
             tool_args: serde_json::json!({"command": format!("echo {}", i)}),
@@ -1487,14 +1487,14 @@ fn test_rapid_command_execution() {
             ts: base_time + Duration::milliseconds(100 + offset),
         });
 
-        events.push(TaskEvent::Log {
+        events.push(SessionEvent::Log {
             message: i.to_string(),
             tool_execution_id: Some(exec_id.clone()),
             level: LogLevel::Info,
             ts: base_time + Duration::milliseconds(110 + offset),
         });
 
-        events.push(TaskEvent::ToolResult {
+        events.push(SessionEvent::ToolResult {
             tool_name: format!("echo {}", i),
             tool_execution_id: exec_id,
             tool_output: i.to_string(),

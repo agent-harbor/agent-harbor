@@ -33,6 +33,7 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 
 # Date/time handling for catalog timestamps
+cargo_metadata = { workspace = true }
 chrono = { workspace = true }
 
 # File path pattern matching for YAML discovery

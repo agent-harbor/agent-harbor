@@ -39,7 +39,7 @@
 //!    - All tool calls completed
 //!    - GO/OPTIONS available for next instruction
 
-use ah_core::TaskEvent;
+use ah_core::SessionEvent;
 use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::{AgentSessionViewModel, FocusArea};
@@ -71,7 +71,7 @@ fn test_settings() -> Settings {
 
 fn vm_with_events(
     title: &str,
-    events: Vec<TaskEvent>,
+    events: Vec<SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -83,7 +83,7 @@ fn vm_with_events(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -706,13 +706,13 @@ fn test_server_ack_confirms_user_input() {
         assert!(!confirmed, "Should be unconfirmed before server ack");
     }
 
-    // Simulate server ack via TaskEvent::UserInput
-    let server_event = TaskEvent::UserInput {
+    // Simulate server ack via SessionEvent::UserInput
+    let server_event = SessionEvent::UserInput {
         author: "You".into(),
         content: "Fix the bug".into(),
         ts: chrono::Utc::now(),
     };
-    vm.handle_task_event(&server_event);
+    vm.handle_session_event(&server_event);
 
     // Verify it's now confirmed (and row count unchanged - no duplicate added)
     assert_eq!(
@@ -745,12 +745,12 @@ fn test_server_ack_fuzzy_matching() {
     });
 
     // Server might send slightly different content (e.g., normalized whitespace)
-    let server_event = TaskEvent::UserInput {
+    let server_event = SessionEvent::UserInput {
         author: "you".into(), // Different casing
         content: "Fix the authentication bug".into(),
         ts: chrono::Utc::now(),
     };
-    vm.handle_task_event(&server_event);
+    vm.handle_session_event(&server_event);
 
     // Should still match and confirm
     assert_eq!(
@@ -783,7 +783,7 @@ fn test_server_ack_removes_spinner() {
     let _has_pending_indicator_before = find_text(&buffer_before, "...").is_some();
 
     // Confirm via server event
-    vm.handle_task_event(&TaskEvent::UserInput {
+    vm.handle_session_event(&SessionEvent::UserInput {
         author: "You".into(),
         content: "Confirmed instruction".into(),
         ts: chrono::Utc::now(),
@@ -817,24 +817,24 @@ fn test_turn_complete_go_options_visible() {
 
     // Simulate a complete turn: user input -> agent processing -> completion
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "You".into(),
             content: "Run the tests".into(),
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "I'll run the test suite.".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "cargo test".into(),
             tool_execution_id: "test-1".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "cargo test".into(),
             tool_execution_id: "test-1".into(),
             tool_output: "All tests passed!".into(),
@@ -871,12 +871,12 @@ fn test_running_tool_shows_indicator() {
 
     // Create a running tool
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "You".into(),
             content: "Build the project".into(),
             ts: chrono::Utc::now(),
         },
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "cargo build".into(),
             tool_execution_id: "build-1".into(),
             tool_args: "{}".into(),
@@ -964,7 +964,7 @@ fn test_complete_submission_lifecycle() {
     );
 
     // --- Phase 3: Server ack (confirm) ---
-    vm.handle_task_event(&TaskEvent::UserInput {
+    vm.handle_session_event(&SessionEvent::UserInput {
         author: "You".into(),
         content: typed_content,
         ts: chrono::Utc::now(),
@@ -976,12 +976,12 @@ fn test_complete_submission_lifecycle() {
     }
 
     // --- Phase 4: Agent processing ---
-    vm.handle_task_event(&TaskEvent::Thought {
+    vm.handle_session_event(&SessionEvent::Thought {
         thought: "I'll fix the bug.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
     });
-    vm.handle_task_event(&TaskEvent::ToolUse {
+    vm.handle_session_event(&SessionEvent::ToolUse {
         tool_name: "git diff".into(),
         tool_execution_id: "diff-1".into(),
         tool_args: "{}".into(),
@@ -996,7 +996,7 @@ fn test_complete_submission_lifecycle() {
     );
 
     // --- Phase 5: Turn complete ---
-    vm.handle_task_event(&TaskEvent::ToolResult {
+    vm.handle_session_event(&SessionEvent::ToolResult {
         tool_name: "git diff".into(),
         tool_execution_id: "diff-1".into(),
         tool_output: "No changes".into(),
@@ -1034,14 +1034,14 @@ fn test_multiple_sequential_submissions() {
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
-    vm.handle_task_event(&TaskEvent::UserInput {
+    vm.handle_session_event(&SessionEvent::UserInput {
         author: "You".into(),
         content: "First instruction".into(),
         ts: chrono::Utc::now(),
     });
 
     // Agent response to first
-    vm.handle_task_event(&TaskEvent::Thought {
+    vm.handle_session_event(&SessionEvent::Thought {
         thought: "Working on first task.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -1054,14 +1054,14 @@ fn test_multiple_sequential_submissions() {
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
-    vm.handle_task_event(&TaskEvent::UserInput {
+    vm.handle_session_event(&SessionEvent::UserInput {
         author: "You".into(),
         content: "Second instruction".into(),
         ts: chrono::Utc::now(),
     });
 
     // Agent response to second
-    vm.handle_task_event(&TaskEvent::Thought {
+    vm.handle_session_event(&SessionEvent::Thought {
         thought: "Working on second task.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -1155,12 +1155,12 @@ fn test_instructions_running_tool_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "You".into(),
             content: "Run the build".into(),
             ts: chrono::Utc::now(),
         },
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "cargo build --release".into(),
             tool_execution_id: "build-snap".into(),
             tool_args: "{}".into(),
@@ -1180,24 +1180,24 @@ fn test_instructions_turn_complete_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "You".into(),
             content: "Check the status".into(),
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Thought {
+        SessionEvent::Thought {
             thought: "Checking the current status.".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "git status".into(),
             tool_execution_id: "status-snap".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "git status".into(),
             tool_execution_id: "status-snap".into(),
             tool_output: "On branch main, nothing to commit".into(),

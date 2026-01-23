@@ -32,7 +32,7 @@
 //! 4. **Syntax highlighting tests**: Verify different languages are highlighted
 //! 5. **Visual snapshot tests**: Regression tests across all themes and viewport sizes
 
-use ah_core::TaskEvent;
+use ah_core::SessionEvent;
 use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
@@ -62,7 +62,7 @@ fn test_settings() -> Settings {
 
 fn vm_with_events(
     title: &str,
-    events: Vec<TaskEvent>,
+    events: Vec<SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -74,7 +74,7 @@ fn vm_with_events(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -355,8 +355,8 @@ fn has_modifier(buffer: &Buffer, x: u16, y: u16, modifier: Modifier) -> bool {
 // --------------------------------------------------------------------------
 
 /// Creates a thought event with a Rust code block.
-fn thought_with_rust_code() -> TaskEvent {
-    TaskEvent::Thought {
+fn thought_with_rust_code() -> SessionEvent {
+    SessionEvent::Thought {
         thought: "Here's the Rust implementation:\n\n```rust\nfn main() {\n    let x = 42;\n    println!(\"The answer is {}\", x);\n}\n```\n\nThis demonstrates basic variable binding.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -364,8 +364,8 @@ fn thought_with_rust_code() -> TaskEvent {
 }
 
 /// Creates a thought event with a Python code block.
-fn thought_with_python_code() -> TaskEvent {
-    TaskEvent::Thought {
+fn thought_with_python_code() -> SessionEvent {
+    SessionEvent::Thought {
         thought: "Here's the Python version:\n\n```python\ndef greet(name):\n    return f\"Hello, {name}!\"\n\nprint(greet(\"World\"))\n```\n\nSimple and elegant.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -373,8 +373,8 @@ fn thought_with_python_code() -> TaskEvent {
 }
 
 /// Creates a thought event with a JavaScript code block.
-fn thought_with_javascript_code() -> TaskEvent {
-    TaskEvent::Thought {
+fn thought_with_javascript_code() -> SessionEvent {
+    SessionEvent::Thought {
         thought: "The JavaScript implementation:\n\n```javascript\nconst add = (a, b) => a + b;\nconsole.log(add(2, 3)); // 5\n```\n\nUsing arrow function syntax.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -382,8 +382,8 @@ fn thought_with_javascript_code() -> TaskEvent {
 }
 
 /// Creates a thought event with a Bash/shell code block.
-fn thought_with_bash_code() -> TaskEvent {
-    TaskEvent::Thought {
+fn thought_with_bash_code() -> SessionEvent {
+    SessionEvent::Thought {
         thought: "Run this command:\n\n```bash\n#!/bin/bash\nfor f in *.txt; do\n    echo \"Processing $f\"\ndone\n```\n\nThis iterates over text files.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -391,8 +391,8 @@ fn thought_with_bash_code() -> TaskEvent {
 }
 
 /// Creates a thought event with multiple code blocks in different languages.
-fn thought_with_multiple_code_blocks() -> TaskEvent {
-    TaskEvent::Thought {
+fn thought_with_multiple_code_blocks() -> SessionEvent {
+    SessionEvent::Thought {
         thought: "Here are examples in multiple languages:\n\n```rust\nlet x: i32 = 5;\n```\n\nAnd in Python:\n\n```python\nx = 5\n```\n\nBoth assign the value 5 to a variable.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -400,8 +400,8 @@ fn thought_with_multiple_code_blocks() -> TaskEvent {
 }
 
 /// Creates a thought event with a code block without language specification.
-fn thought_with_plain_code() -> TaskEvent {
-    TaskEvent::Thought {
+fn thought_with_plain_code() -> SessionEvent {
+    SessionEvent::Thought {
         thought: "Here's some code:\n\n```\nno_language_specified();\n```\n\nNo syntax highlighting for this one.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -409,8 +409,8 @@ fn thought_with_plain_code() -> TaskEvent {
 }
 
 /// Creates a thought event with a long code block to test vertical padding.
-fn thought_with_long_code_block() -> TaskEvent {
-    TaskEvent::Thought {
+fn thought_with_long_code_block() -> SessionEvent {
+    SessionEvent::Thought {
         thought: "A longer example:\n\n```rust\nuse std::collections::HashMap;\n\nfn main() {\n    let mut map = HashMap::new();\n    map.insert(\"key1\", \"value1\");\n    map.insert(\"key2\", \"value2\");\n    \n    for (k, v) in &map {\n        println!(\"{}: {}\", k, v);\n    }\n}\n```\n\nDemonstrating HashMap usage.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -896,26 +896,26 @@ fn test_code_block_in_conversation() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "Show me how to implement a hello world in Rust".into(),
             ts: chrono::Utc::now(),
         },
         thought_with_rust_code(),
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name: "cargo run".into(),
             tool_execution_id: "run-1".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::Log {
+        SessionEvent::Log {
             message: "Compiling hello_world v0.1.0".into(),
             tool_execution_id: Some("run-1".into()),
             level: ah_domain_types::task::LogLevel::Info,
             ts: chrono::Utc::now(),
         },
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: "cargo run".into(),
             tool_execution_id: "run-1".into(),
             tool_output: "The answer is 42".into(),
@@ -938,7 +938,7 @@ fn test_code_blocks_multiple_languages_sequence() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author: "you".into(),
             content: "Show me examples in different languages".into(),
             ts: chrono::Utc::now(),
@@ -960,7 +960,7 @@ fn test_code_blocks_multiple_languages_sequence() {
 fn test_code_block_special_characters() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![TaskEvent::Thought {
+    let events = vec![SessionEvent::Thought {
         thought: "Code with special chars:\n\n```rust\nfn special() {\n    let s = \"<>&\\\"'\";\n    let n = 42 < 100 && 50 > 10;\n    println!(\"{}\", s);\n}\n```\n\nHandles HTML entities.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -977,7 +977,7 @@ fn test_code_block_special_characters() {
 #[test]
 fn test_code_block_empty() {
     let theme = Theme::default();
-    let events = vec![TaskEvent::Thought {
+    let events = vec![SessionEvent::Thought {
         thought: "Empty code block:\n\n```rust\n```\n\nNothing inside.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -1001,7 +1001,7 @@ fn test_code_block_empty() {
 fn test_code_block_indentation() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![TaskEvent::Thought {
+    let events = vec![SessionEvent::Thought {
         thought: "Nested code:\n\n```rust\nfn outer() {\n    fn inner() {\n        println!(\"deeply nested\");\n    }\n    inner();\n}\n```\n\nPreserves indentation.".into(),
         reasoning: None,
         ts: chrono::Utc::now(),

@@ -25,7 +25,7 @@
 //! This reduces code duplication by ~300 LOC while maintaining architectural flexibility.
 
 use ah_config_types::sandbox::SandboxConfig;
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent;
 use ah_domain_types::SessionState;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -74,9 +74,9 @@ pub struct UnifiedSessionEntry {
     max_backlog_messages: usize,
 
     /// Translated events cache for semantic querying
-    /// Each message in the backlog can be optionally translated to TaskEvent(s)
+    /// Each message in the backlog can be optionally translated to SessionEvent(s)
     /// for richer querying capabilities
-    translated_events: Arc<Mutex<Vec<TaskEvent>>>,
+    translated_events: Arc<Mutex<Vec<SessionEvent>>>,
 
     /// Maximum number of translated events to cache
     max_translated_events: usize,
@@ -166,7 +166,7 @@ impl UnifiedSessionEntry {
     }
 
     /// Get a reference to the translated events Arc for background tasks.
-    pub fn events_handle(&self) -> Arc<Mutex<Vec<TaskEvent>>> {
+    pub fn events_handle(&self) -> Arc<Mutex<Vec<SessionEvent>>> {
         self.translated_events.clone()
     }
 
@@ -211,8 +211,8 @@ impl UnifiedSessionEntry {
     ///
     /// # Arguments
     ///
-    /// * `event` - TaskEvent to add to the cache
-    pub async fn add_event(&self, event: TaskEvent) {
+    /// * `event` - SessionEvent to add to the cache
+    pub async fn add_event(&self, event: SessionEvent) {
         if self.max_translated_events == 0 {
             return;
         }
@@ -229,8 +229,8 @@ impl UnifiedSessionEntry {
 
     /// Get a copy of the translated events cache.
     ///
-    /// Returns all TaskEvents currently in the cache in chronological order.
-    pub async fn get_events(&self) -> Vec<TaskEvent> {
+    /// Returns all SessionEvents currently in the cache in chronological order.
+    pub async fn get_events(&self) -> Vec<SessionEvent> {
         self.translated_events.lock().await.clone()
     }
 
@@ -314,27 +314,27 @@ impl UnifiedSessionEntry {
         self.max_translated_events
     }
 
-    /// Adds a raw ACP message to the backlog and translates it to TaskEvents.
+    /// Adds a raw ACP message to the backlog and translates it to SessionEvents.
     ///
     /// This is a convenience method that:
     /// 1. Adds the raw JSON string to the message backlog
     /// 2. Parses it as an ACP message
-    /// 3. Translates to TaskEvent(s)
-    /// 4. Adds each TaskEvent to the translated events cache
+    /// 3. Translates to SessionEvent(s)
+    /// 4. Adds each SessionEvent to the translated events cache
     ///
     /// # Arguments
     /// * `raw_json` - The raw JSON-RPC message string from the agent
     ///
     /// # Returns
-    /// The list of TaskEvents that were extracted (may be empty if parsing failed)
-    pub async fn add_message_with_translation(&self, raw_json: &str) -> Vec<TaskEvent> {
+    /// The list of SessionEvents that were extracted (may be empty if parsing failed)
+    pub async fn add_message_with_translation(&self, raw_json: &str) -> Vec<SessionEvent> {
         // Add to backlog first
         self.add_to_backlog(raw_json.to_string()).await;
 
         // Try to parse and translate
         let events = if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) {
             if let Ok(acp_msg) = ah_acp_bridge::parsing::parse_acp_message(&val) {
-                ah_acp_bridge::acp_message_to_task_events(&acp_msg)
+                ah_acp_bridge::acp_message_to_session_events(&acp_msg)
             } else {
                 Vec::new()
             }
@@ -688,7 +688,7 @@ mod tests {
 
         // Verify it's a RawAcpMessage event
         match &events[0] {
-            TaskEvent::RawAcpMessage { .. } => {
+            SessionEvent::RawAcpMessage { .. } => {
                 // Expected
             }
             other => panic!("Expected RawAcpMessage, got {:?}", other),

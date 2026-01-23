@@ -72,7 +72,7 @@ pub struct AgentLaunchConfig {
     pub output_config: AgentOutputConfig,
 
     /// Optional path to task manager socket for direct event forwarding
-    /// When specified, ACP agents will forward TaskEvents to this socket
+    /// When specified, ACP agents will forward SessionEvents to this socket
     pub task_manager_socket: Option<PathBuf>,
 }
 

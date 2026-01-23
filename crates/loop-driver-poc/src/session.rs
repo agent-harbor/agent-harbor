@@ -11,7 +11,7 @@ use crate::status_file::StatusFile;
 use crate::verification::{self, VerificationResults};
 use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
 use ah_config_types::sandbox::SandboxConfig;
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
 use ah_fs_snapshots_traits::SnapshotProviderKind;
 use anyhow::{Context, Result};
@@ -379,9 +379,9 @@ impl SessionRunner {
     /// execution (SandboxCommandStarted event) to enable time-travel debugging.
     ///
     /// Returns true if session completion was detected (stopReason in ACP message).
-    async fn process_event(&mut self, event: &TaskEvent) -> bool {
+    async fn process_event(&mut self, event: &SessionEvent) -> bool {
         match event {
-            TaskEvent::RawAcpMessage { raw_json, .. } => {
+            SessionEvent::RawAcpMessage { raw_json, .. } => {
                 // Record all ACP messages
                 self.evidence.record_acp_message(raw_json);
                 // Check for completion response (stopReason: "end_turn")
@@ -394,12 +394,12 @@ impl SessionRunner {
                 }
                 false
             }
-            TaskEvent::Log { message, .. } => {
+            SessionEvent::Log { message, .. } => {
                 // Record as stdout
                 self.evidence.record_stdout(message);
                 false
             }
-            TaskEvent::SandboxCommandStarted {
+            SessionEvent::SandboxCommandStarted {
                 execution_id,
                 command,
                 ..
@@ -440,7 +440,7 @@ impl SessionRunner {
                 self.evidence.record_stdout(&format!(">>> Command started: {}\n", command));
                 false
             }
-            TaskEvent::SandboxCommandCompleted {
+            SessionEvent::SandboxCommandCompleted {
                 execution_id,
                 exit_code,
                 ..
@@ -452,7 +452,7 @@ impl SessionRunner {
                 ));
                 false
             }
-            TaskEvent::Status { status, .. } => {
+            SessionEvent::Status { status, .. } => {
                 debug!(status = ?status, "Status update");
                 false
             }

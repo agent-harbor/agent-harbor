@@ -12,7 +12,7 @@
 
 use crate::db::DatabaseManager;
 use crate::task_manager::{
-    SaveDraftResult, TaskEvent, TaskLaunchParams, TaskLaunchResult, TaskManager,
+    SaveDraftResult, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager,
 };
 use crate::task_manager_wire::{TaskManagerMessage, task_manager_socket_path};
 use ah_domain_types::{AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus};
@@ -40,7 +40,7 @@ pub struct GenericLocalTaskManager<M: Multiplexer + Send + Sync + 'static> {
     /// Single shared socket listener for all recording tasks
     shared_listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
     /// Broadcast channels for distributing events to task subscribers
-    event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<TaskEvent>>>>,
+    event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
     /// Channels for sending control/input messages back to recorders
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     /// Flag to track if the accept loop is running
@@ -150,7 +150,7 @@ where
     /// Run the accept loop that handles all incoming recorder connections
     async fn run_accept_loop(
         shared_listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
-        event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<TaskEvent>>>>,
+        event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
         accept_loop_running: Arc<Mutex<bool>>,
     ) {
@@ -231,7 +231,7 @@ where
     /// Handle a single recorder connection
     async fn handle_recorder_connection(
         mut stream: UnixStream,
-        event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<TaskEvent>>>>,
+        event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     ) {
         // First, read the session ID (length-prefixed)
@@ -343,7 +343,7 @@ where
                         session_id,
                         event_description
                     );
-                    if let Some(task_event) = session_event_to_task_event(session_event) {
+                    if let Some(task_event) = convert_api_session_event(session_event) {
                         let _ = sender.send(task_event);
                     }
                 }
@@ -376,7 +376,7 @@ where
                         &buf,
                     ) {
                         Ok(session_event) => {
-                            if let Some(task_event) = session_event_to_task_event(session_event) {
+                            if let Some(task_event) = convert_api_session_event(session_event) {
                                 let _ = sender.send(task_event);
                             }
                         }
@@ -618,7 +618,7 @@ where
         }
     }
 
-    fn task_events_receiver(&self, task_id: &str) -> broadcast::Receiver<TaskEvent> {
+    fn task_events_receiver(&self, task_id: &str) -> broadcast::Receiver<SessionEvent> {
         let event_senders = Arc::clone(&self.event_senders);
         let task_id = task_id.to_string();
 
@@ -716,18 +716,18 @@ where
     }
 }
 
-/// Convert a SessionEvent from the REST API contract to a TaskEvent
-fn session_event_to_task_event(
-    session_event: ah_rest_api_contract::types::SessionEvent,
-) -> Option<TaskEvent> {
-    use ah_rest_api_contract::types::SessionEvent;
+/// Convert a SessionEvent from the REST API contract to a core SessionEvent
+fn convert_api_session_event(
+    api_event: ah_rest_api_contract::types::SessionEvent,
+) -> Option<SessionEvent> {
+    use ah_rest_api_contract::types::SessionEvent as ApiSessionEvent;
 
     // Convert u64 timestamp to DateTime<Utc)
-    let datetime_ts = chrono::DateTime::from_timestamp(session_event.timestamp() as i64, 0)
+    let datetime_ts = chrono::DateTime::from_timestamp(api_event.timestamp() as i64, 0)
         .unwrap_or_else(chrono::Utc::now);
 
-    match session_event {
-        SessionEvent::Status(event) => {
+    match api_event {
+        ApiSessionEvent::Status(event) => {
             let status = match event.status {
                 ah_rest_api_contract::SessionStatus::Queued => TaskState::Queued,
                 ah_rest_api_contract::SessionStatus::Provisioning => TaskState::Provisioning,
@@ -741,12 +741,12 @@ fn session_event_to_task_event(
                 ah_rest_api_contract::SessionStatus::Failed => TaskState::Failed,
                 ah_rest_api_contract::SessionStatus::Cancelled => TaskState::Cancelled,
             };
-            Some(TaskEvent::Status {
+            Some(SessionEvent::Status {
                 status,
                 ts: datetime_ts,
             })
         }
-        SessionEvent::Log(event) => {
+        ApiSessionEvent::Log(event) => {
             let level = match event.level {
                 ah_rest_api_contract::SessionLogLevel::Debug => LogLevel::Debug,
                 ah_rest_api_contract::SessionLogLevel::Info => LogLevel::Info,
@@ -758,33 +758,33 @@ fn session_event_to_task_event(
                 .tool_execution_id
                 .as_ref()
                 .map(|bytes| String::from_utf8_lossy(bytes).to_string());
-            Some(TaskEvent::Log {
+            Some(SessionEvent::Log {
                 level,
                 message,
                 tool_execution_id,
                 ts: datetime_ts,
             })
         }
-        SessionEvent::Error(event) => {
+        ApiSessionEvent::Error(event) => {
             let message = String::from_utf8_lossy(&event.message).to_string();
-            Some(TaskEvent::Log {
+            Some(SessionEvent::Log {
                 level: LogLevel::Error,
                 message,
                 tool_execution_id: None, // Agent errors don't have tool execution IDs
                 ts: datetime_ts,
             })
         }
-        SessionEvent::Thought(event) => {
+        ApiSessionEvent::Thought(event) => {
             let thought = String::from_utf8_lossy(&event.thought).to_string();
             let reasoning =
                 event.reasoning.as_ref().map(|bytes| String::from_utf8_lossy(bytes).to_string());
-            Some(TaskEvent::Thought {
+            Some(SessionEvent::Thought {
                 thought,
                 reasoning,
                 ts: datetime_ts,
             })
         }
-        SessionEvent::ToolUse(event) => {
+        ApiSessionEvent::ToolUse(event) => {
             let tool_name = String::from_utf8_lossy(&event.tool_name).to_string();
             let tool_args_str = String::from_utf8_lossy(&event.tool_args).to_string();
             let tool_args = serde_json::from_str(&tool_args_str).unwrap_or(serde_json::Value::Null);
@@ -794,7 +794,7 @@ fn session_event_to_task_event(
                 ah_rest_api_contract::SessionToolStatus::Completed => ToolStatus::Completed,
                 ah_rest_api_contract::SessionToolStatus::Failed => ToolStatus::Failed,
             };
-            Some(TaskEvent::ToolUse {
+            Some(SessionEvent::ToolUse {
                 tool_name,
                 tool_args,
                 tool_execution_id,
@@ -802,7 +802,7 @@ fn session_event_to_task_event(
                 ts: datetime_ts,
             })
         }
-        SessionEvent::ToolResult(event) => {
+        ApiSessionEvent::ToolResult(event) => {
             let tool_name = String::from_utf8_lossy(&event.tool_name).to_string();
             let tool_output = String::from_utf8_lossy(&event.tool_output).to_string();
             let tool_execution_id = String::from_utf8_lossy(&event.tool_execution_id).to_string();
@@ -811,7 +811,7 @@ fn session_event_to_task_event(
                 ah_rest_api_contract::SessionToolStatus::Completed => ToolStatus::Completed,
                 ah_rest_api_contract::SessionToolStatus::Failed => ToolStatus::Failed,
             };
-            Some(TaskEvent::ToolResult {
+            Some(SessionEvent::ToolResult {
                 tool_name,
                 tool_output,
                 tool_execution_id,
@@ -819,13 +819,13 @@ fn session_event_to_task_event(
                 ts: datetime_ts,
             })
         }
-        SessionEvent::FileEdit(event) => {
+        ApiSessionEvent::FileEdit(event) => {
             let file_path = String::from_utf8_lossy(&event.file_path).to_string();
             let description = event
                 .description
                 .as_ref()
                 .map(|bytes| String::from_utf8_lossy(bytes).to_string());
-            Some(TaskEvent::FileEdit {
+            Some(SessionEvent::FileEdit {
                 file_path,
                 lines_added: event.lines_added,
                 lines_removed: event.lines_removed,
@@ -833,18 +833,18 @@ fn session_event_to_task_event(
                 ts: datetime_ts,
             })
         }
-        SessionEvent::FileRead(event) => {
+        ApiSessionEvent::FileRead(event) => {
             let file_path = String::from_utf8_lossy(&event.file_path).to_string();
-            Some(TaskEvent::FileRead {
+            Some(SessionEvent::FileRead {
                 file_path,
                 ts: datetime_ts,
             })
         }
-        SessionEvent::Diff(event) => {
+        ApiSessionEvent::Diff(event) => {
             let message = format!("[diff] {}", String::from_utf8_lossy(&event.path));
             let tool_execution_id =
                 event.tool_execution_id.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
-            Some(TaskEvent::Log {
+            Some(SessionEvent::Log {
                 level: LogLevel::Info,
                 message,
                 tool_execution_id,
