@@ -18,7 +18,7 @@ use super::dialogs::{
     render_settings_dialog,
 };
 use crate::view_model::agents_selector_model::FilteredOption;
-use crate::view_model::{ModalState, ViewModel};
+use crate::view_model::{KeepConfirmationModalState, ModalState, ViewModel};
 
 /// Render active modal dialogs
 pub fn render_modals(
@@ -123,6 +123,12 @@ pub fn render_modals(
                     }
                     _ => {}
                 }
+            }
+        }
+        ModalState::KeepConfirmation => {
+            // Render Keep Confirmation modal for PR creation
+            if let Some(keep_modal) = &view_model.keep_confirmation_modal {
+                render_keep_confirmation_modal(frame, keep_modal, area, theme, hit_registry);
             }
         }
     }
@@ -317,4 +323,298 @@ fn render_enum_selection_modal(
 
         frame.render_widget(Paragraph::new(option.clone()).style(style), row_area);
     }
+}
+
+/// Render Keep Confirmation modal for PR creation
+///
+/// This modal is shown when the user clicks the "Keep" button on a task card.
+/// It displays the repository, working directory, branch name, and base branch,
+/// and asks for confirmation before creating a PR.
+fn render_keep_confirmation_modal(
+    frame: &mut Frame,
+    modal: &KeepConfirmationModalState,
+    area: Rect,
+    theme: &Theme,
+    hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
+) {
+    // Extract just the project name from the repository path
+    // e.g., "/home/user/code/repos/org/project" -> "org/project"
+    let repo_display = {
+        let repo = &modal.repository;
+        let parts: Vec<&str> = repo.trim_end_matches('/').rsplit('/').take(2).collect();
+        if parts.len() >= 2 {
+            format!("{}/{}", parts[1], parts[0])
+        } else if !parts.is_empty() {
+            parts[0].to_string()
+        } else {
+            repo.clone()
+        }
+    };
+
+    // Convert PathBuf to string for display, replacing home dir with ~
+    let path_str = {
+        let path = modal.working_dir.display().to_string();
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_str = home.to_string_lossy();
+            if path.starts_with(home_str.as_ref()) {
+                format!("~{}", &path[home_str.len()..])
+            } else {
+                path
+            }
+        } else {
+            path
+        }
+    };
+
+    // Modal dimensions
+    let modal_width = 65.min(area.width.saturating_sub(4));
+    let modal_height = 21.min(area.height.saturating_sub(4));
+
+    let modal_area = Rect {
+        x: (area.width.saturating_sub(modal_width)) / 2,
+        y: (area.height.saturating_sub(modal_height)) / 2,
+        width: modal_width,
+        height: modal_height,
+    };
+
+    // Shadow effect
+    let mut shadow_area = modal_area;
+    shadow_area.x += 1;
+    shadow_area.y += 1;
+    let shadow = Block::default().style(Style::default().bg(theme.shadow));
+    frame.render_widget(Clear, shadow_area);
+    frame.render_widget(shadow, shadow_area);
+
+    // Main modal with centered title
+    let title_line = Line::from(vec![Span::styled(
+        "Keep Agent Session?",
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+    )]);
+
+    let modal_block = Block::default()
+        .title(title_line)
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border_focused))
+        .padding(Padding::new(3, 3, 1, 1))
+        .style(Style::default().bg(theme.surface));
+
+    frame.render_widget(Clear, modal_area);
+    let inner_area = modal_block.inner(modal_area);
+    frame.render_widget(modal_block, modal_area);
+
+    let mut current_y = inner_area.y;
+
+    // Intro text
+    let intro = Line::from(vec![Span::styled(
+        "You are about to keep this agent session result.",
+        Style::default().fg(theme.muted),
+    )]);
+    frame.render_widget(
+        Paragraph::new(intro),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: inner_area.width,
+            height: 1,
+        },
+    );
+    current_y += 2; // Blank line
+
+    // Repo section
+    let repo_label = Line::from(vec![
+        Span::styled("📦 ", Style::default().fg(theme.primary)),
+        Span::styled("Repo:", Style::default().fg(theme.text)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(repo_label),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: inner_area.width,
+            height: 1,
+        },
+    );
+    current_y += 1;
+
+    // Repo value (indented) - same muted color as directory path
+    let repo_value = Line::from(vec![Span::styled(
+        format!("   github:{}", repo_display),
+        Style::default().fg(theme.muted),
+    )]);
+    frame.render_widget(
+        Paragraph::new(repo_value),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: inner_area.width,
+            height: 1,
+        },
+    );
+    current_y += 2; // Blank line
+
+    // Working Directory section
+    let dir_label = Line::from(vec![
+        Span::styled("📁 ", Style::default().fg(theme.primary)),
+        Span::styled("Working Directory:", Style::default().fg(theme.text)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(dir_label),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: inner_area.width,
+            height: 1,
+        },
+    );
+    current_y += 1;
+
+    // Directory path (indented)
+    let dir_path = Line::from(vec![Span::styled(
+        format!("   {}", path_str),
+        Style::default().fg(theme.muted),
+    )]);
+    frame.render_widget(
+        Paragraph::new(dir_path),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: inner_area.width,
+            height: 1,
+        },
+    );
+    current_y += 2; // Blank line
+
+    // Branch to Create section
+    let branch_label = Line::from(vec![
+        Span::styled("🌿 ", Style::default().fg(theme.success)),
+        Span::styled("Branch to Create:", Style::default().fg(theme.text)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(branch_label),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: inner_area.width,
+            height: 1,
+        },
+    );
+    current_y += 1;
+
+    // Branch name (indented)
+    let branch_value = Line::from(vec![Span::styled(
+        format!("   {}", modal.task_id),
+        Style::default().fg(theme.muted),
+    )]);
+    frame.render_widget(
+        Paragraph::new(branch_value),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: inner_area.width,
+            height: 1,
+        },
+    );
+    current_y += 2; // Blank line
+
+    // Base Branch section
+    let base_label = Line::from(vec![
+        Span::styled("📌 ", Style::default().fg(theme.warning)),
+        Span::styled("Base Branch:", Style::default().fg(theme.text)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(base_label),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: inner_area.width,
+            height: 1,
+        },
+    );
+    current_y += 1;
+
+    // Base branch value (indented)
+    let base_value = Line::from(vec![Span::styled(
+        format!("   {}", modal.base_branch),
+        Style::default().fg(theme.muted),
+    )]);
+    frame.render_widget(
+        Paragraph::new(base_value),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: inner_area.width,
+            height: 1,
+        },
+    );
+    current_y += 2; // Blank line
+
+    // Ship It explanation
+    let explanation = Line::from(vec![Span::styled(
+        "Pressing 🚀 Ship It will create a Pull Request on GitHub.",
+        Style::default().fg(theme.muted),
+    )]);
+    frame.render_widget(
+        Paragraph::new(explanation),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: inner_area.width,
+            height: 1,
+        },
+    );
+    current_y += 2; // Blank line before buttons
+
+    // Buttons area
+    let button_y = current_y;
+    let cancel_text = "Cancel";
+    let ship_it_text = "🚀 Ship It";
+
+    // Calculate button positions (centered with spacing)
+    let total_button_width = cancel_text.chars().count() + 10 + ship_it_text.chars().count();
+    let button_start_x =
+        inner_area.x + (inner_area.width.saturating_sub(total_button_width as u16)) / 2;
+
+    // Cancel button
+    let cancel_style = if modal.is_cancel_focused() {
+        Style::default().fg(theme.surface).bg(theme.muted).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.muted).bg(theme.surface)
+    };
+    let cancel_area = Rect {
+        x: button_start_x,
+        y: button_y,
+        width: cancel_text.chars().count() as u16,
+        height: 1,
+    };
+    frame.render_widget(Paragraph::new(cancel_text).style(cancel_style), cancel_area);
+    hit_registry.register(
+        cancel_area,
+        crate::view_model::MouseAction::KeepConfirmationCancel,
+    );
+
+    // Ship It button with emoji
+    let ship_it_style = if modal.is_ship_it_focused() {
+        Style::default()
+            .fg(theme.surface)
+            .bg(theme.primary)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.primary).bg(theme.surface)
+    };
+    let ship_it_area = Rect {
+        x: button_start_x + cancel_text.chars().count() as u16 + 10,
+        y: button_y,
+        width: ship_it_text.chars().count() as u16,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new(ship_it_text).style(ship_it_style),
+        ship_it_area,
+    );
+    hit_registry.register(
+        ship_it_area,
+        crate::view_model::MouseAction::KeepConfirmationShipIt,
+    );
 }

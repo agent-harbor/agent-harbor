@@ -97,6 +97,7 @@ pub use task_execution::{
 
 // External dependencies
 use ratatui::style::Color;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModalState {
@@ -106,6 +107,66 @@ pub enum ModalState {
     ModelSearch,
     Settings,
     LaunchOptions,
+    KeepConfirmation,
+}
+
+/// State for the Keep confirmation modal
+///
+/// This modal is shown when the user clicks the "Keep" button on a task card.
+/// It displays task info and asks for confirmation before creating a PR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeepConfirmationModalState {
+    /// Index of the task card being kept
+    pub task_index: usize,
+    /// Task ID (will be used as branch name)
+    pub task_id: String,
+    /// Repository name (e.g., "owner/repo")
+    pub repository: String,
+    /// Working directory path
+    pub working_dir: PathBuf,
+    /// Original branch name (base for PR)
+    pub base_branch: String,
+    /// Task description (for context)
+    pub description: Option<String>,
+    /// Currently focused button (0 = Cancel, 1 = Ship It)
+    pub focused_button: usize,
+}
+
+impl KeepConfirmationModalState {
+    /// Create a new Keep confirmation modal state
+    pub fn new(
+        task_index: usize,
+        task_id: String,
+        repository: String,
+        working_dir: PathBuf,
+        base_branch: String,
+        description: Option<String>,
+    ) -> Self {
+        Self {
+            task_index,
+            task_id,
+            repository,
+            working_dir,
+            base_branch,
+            description,
+            focused_button: 1, // Default focus on "Ship It" button
+        }
+    }
+
+    /// Toggle focus between Cancel (0) and Ship It (1) buttons
+    pub fn toggle_focus(&mut self) {
+        self.focused_button = 1 - self.focused_button;
+    }
+
+    /// Check if Cancel button is focused
+    pub fn is_cancel_focused(&self) -> bool {
+        self.focused_button == 0
+    }
+
+    /// Check if Ship It button is focused
+    pub fn is_ship_it_focused(&self) -> bool {
+        self.focused_button == 1
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

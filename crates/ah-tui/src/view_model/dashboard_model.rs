@@ -7018,6 +7018,11 @@ fn create_modal_view_model(
                 modal_type: ModalType::Settings { fields },
             })
         }
+        ModalState::KeepConfirmation => {
+            // KeepConfirmation modal uses its own dedicated state,
+            // not the generic ModalViewModel system
+            None
+        }
     }
 }
 

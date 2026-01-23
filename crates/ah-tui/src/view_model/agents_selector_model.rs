@@ -2203,6 +2203,9 @@ pub enum MouseAction {
     SettingsSelectField(usize),
     SettingsSave,
     SettingsCancel,
+    // Keep Confirmation Modal actions
+    KeepConfirmationShipIt,
+    KeepConfirmationCancel,
 }
 
 /// Footer action types for keyboard shortcuts
@@ -2631,6 +2634,9 @@ pub struct ViewModel {
     // PR creation state - tracks in-progress PR creation
     pub pending_pr_creation: Option<PendingPrCreation>,
 
+    // Keep confirmation modal state
+    pub keep_confirmation_modal: Option<crate::view_model::KeepConfirmationModalState>,
+
     _pending_bubbled_operation: Option<KeyboardOperation>, // underscore: reserved for future bubbling chain handling
     _bubbled_operation_consumed: bool, // underscore: reserved for future bubbling chain handling
 }
@@ -2933,6 +2939,7 @@ impl ViewModel {
             needs_full_clear: false,
             temp_launch_options: None,
             pending_pr_creation: None,
+            keep_confirmation_modal: None,
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
         };
@@ -4070,6 +4077,52 @@ impl ViewModel {
                     let handled = settings_state.handle_key_event(&key, &self.settings);
                     if handled {
                         self.needs_redraw = true;
+                        return true;
+                    }
+                }
+            }
+
+            // KeepConfirmation modal has its own input handling
+            if self.modal_state == ModalState::KeepConfirmation
+                && self.keep_confirmation_modal.is_some()
+            {
+                match key.code {
+                    // Tab toggles focus between Cancel and Ship It buttons
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        if let Some(modal) = self.keep_confirmation_modal.as_mut() {
+                            modal.toggle_focus();
+                            self.needs_redraw = true;
+                        }
+                        return true;
+                    }
+                    // Enter activates the focused button
+                    KeyCode::Enter => {
+                        let is_ship_it = self
+                            .keep_confirmation_modal
+                            .as_ref()
+                            .is_some_and(|m| m.is_ship_it_focused());
+                        if is_ship_it {
+                            self.handle_keep_confirmed();
+                        } else {
+                            self.handle_keep_cancelled();
+                        }
+                        return true;
+                    }
+                    // Escape cancels
+                    KeyCode::Esc => {
+                        self.handle_keep_cancelled();
+                        return true;
+                    }
+                    // Left/Right arrows can also toggle focus
+                    KeyCode::Left | KeyCode::Right => {
+                        if let Some(modal) = self.keep_confirmation_modal.as_mut() {
+                            modal.toggle_focus();
+                            self.needs_redraw = true;
+                        }
+                        return true;
+                    }
+                    _ => {
+                        // Ignore other keys in this modal
                         return true;
                     }
                 }
@@ -6818,6 +6871,16 @@ impl ViewModel {
                 // Just close the settings dialog without saving
                 let _ = self.handle_dismiss_overlay();
             }
+            MouseAction::KeepConfirmationShipIt => {
+                // User clicked "Ship It" button in Keep confirmation modal
+                debug!("KeepConfirmationShipIt mouse action triggered");
+                self.handle_keep_confirmed();
+            }
+            MouseAction::KeepConfirmationCancel => {
+                // User clicked "Cancel" button in Keep confirmation modal
+                debug!("KeepConfirmationCancel mouse action triggered");
+                self.handle_keep_cancelled();
+            }
             MouseAction::CopyTaskInfo(index) => {
                 debug!(
                     "CopyTaskInfo action triggered for task_cards index: {}",
@@ -6911,15 +6974,10 @@ impl ViewModel {
         Ok(())
     }
 
-    /// Handle the "Keep" action by removing all other task cards except the specified one.
+    /// Handle the "Keep" action by showing a confirmation modal.
     ///
-    /// This allows the user to focus on a single task by dismissing all other active tasks.
-    /// The kept task becomes the only task card visible in the dashboard.
-    ///
-    /// Additionally, this triggers PR creation for the kept task:
-    /// 1. Creates a branch named after the task ID
-    /// 2. Pushes the branch to the remote
-    /// 3. Creates a PR using the `gh` CLI
+    /// This allows the user to confirm they want to keep the task and create a PR.
+    /// The modal shows task details and has "Ship It" and "Cancel" buttons.
     fn handle_keep_task(&mut self, task_index: usize) {
         debug!("Handling keep task at index: {}", task_index);
 
@@ -6938,27 +6996,75 @@ impl ViewModel {
             return;
         }
 
-        // Extract task info before modifying the collection
-        let (task_id, task_info) = {
+        // Extract task info to populate the modal
+        let task_info = {
             let card_arc = self.task_cards.get(task_index);
             if let Some(arc) = card_arc {
                 if let Ok(card) = arc.lock() {
-                    (
-                        Some(card.task.id.clone()),
-                        Some((
-                            card.task.id.clone(),
-                            card.task.working_dir.clone(),
-                            card.task.branch.clone(),
-                            card.description.clone(),
-                        )),
-                    )
+                    Some((
+                        card.task.id.clone(),
+                        card.task.repository.clone(),
+                        card.task.working_dir.clone(),
+                        card.task.branch.clone(),
+                        card.description.clone(),
+                    ))
                 } else {
-                    (None, None)
+                    None
                 }
             } else {
-                (None, None)
+                None
             }
         };
+
+        // Show the confirmation modal if we have the necessary info
+        if let Some((task_id, repository, working_dir, base_branch, description)) = task_info {
+            if let Some(working_dir) = working_dir {
+                debug!(
+                    task_id = %task_id,
+                    repository = %repository,
+                    working_dir = %working_dir.display(),
+                    base_branch = %base_branch,
+                    "Showing Keep confirmation modal"
+                );
+
+                // Create and show the confirmation modal
+                self.keep_confirmation_modal =
+                    Some(crate::view_model::KeepConfirmationModalState::new(
+                        task_index,
+                        task_id,
+                        repository,
+                        working_dir,
+                        base_branch,
+                        description,
+                    ));
+                self.modal_state = ModalState::KeepConfirmation;
+                self.needs_redraw = true;
+            } else {
+                // No working directory - just keep the task without PR creation
+                debug!(task_id = %task_id, "No working directory available for task, keeping without PR creation");
+                self.execute_keep_task(task_index);
+                self.status_bar.status_message = Some(format!(
+                    "Task {} kept (no working directory for PR)",
+                    task_id
+                ));
+            }
+        } else {
+            // Could not get task info - just keep the task
+            self.execute_keep_task(task_index);
+        }
+    }
+
+    /// Execute the actual keep task operation (called after modal confirmation or when no modal needed)
+    fn execute_keep_task(&mut self, task_index: usize) {
+        if task_index >= self.task_cards.len() {
+            return;
+        }
+
+        // Extract task ID for logging before modifying the collection
+        let task_id = self
+            .task_cards
+            .get(task_index)
+            .and_then(|card_arc| card_arc.lock().ok().map(|card| card.task.id.clone()));
 
         // Keep only the selected task card, removing all others
         let kept_card = self.task_cards.remove(task_index);
@@ -6968,8 +7074,7 @@ impl ViewModel {
         // Update focus to the kept card (which is now at index 0)
         self.focus_element = DashboardFocusState::ExistingTask(0);
 
-        // Update status bar to show user what happened
-        if let Some(ref id) = task_id {
+        if let Some(id) = task_id {
             self.status_bar.status_message = Some(format!("Keeping task: {}", id));
             debug!("Successfully kept task: {}", id);
         } else {
@@ -6977,65 +7082,83 @@ impl ViewModel {
             debug!("Successfully kept task at index {}", task_index);
         }
 
-        // Trigger PR creation if we have the necessary info
-        if let Some((task_id, working_dir, base_branch, description)) = task_info {
-            if let Some(working_dir) = working_dir {
-                debug!(
-                    task_id = %task_id,
-                    working_dir = %working_dir.display(),
-                    base_branch = %base_branch,
-                    "Triggering PR creation for kept task"
-                );
+        self.needs_redraw = true;
+    }
 
-                // Set pending PR creation state
-                self.pending_pr_creation = Some(PendingPrCreation {
-                    task_id: task_id.clone(),
-                    status: crate::view_model::pr_creation::PrCreationStatus::Starting,
-                });
+    /// Handle confirmation of the Keep action (Ship It button pressed)
+    fn handle_keep_confirmed(&mut self) {
+        let Some(modal_state) = self.keep_confirmation_modal.take() else {
+            return;
+        };
 
-                self.status_bar.status_message =
-                    Some(format!("Creating PR for task {}...", task_id));
+        debug!(
+            task_id = %modal_state.task_id,
+            "Keep confirmed, executing keep and starting PR creation"
+        );
 
-                // Clone what we need for the async task
-                let ui_tx = self.ui_tx.clone();
-                let task_id_clone = task_id.clone();
-                let description =
-                    description.unwrap_or_else(|| "Task completed by Agent Harbor".to_string());
+        // Close the modal
+        self.modal_state = ModalState::None;
+        self.needs_full_clear = true;
 
-                // Spawn async task to create PR
-                tokio::spawn(async move {
-                    use crate::view_model::pr_creation::create_pr_for_task;
+        // Execute the keep task operation
+        self.execute_keep_task(modal_state.task_index);
 
-                    let result = create_pr_for_task(
-                        &working_dir,
-                        &task_id_clone,
-                        &base_branch,
-                        &description,
-                        |status| {
-                            // Send status updates to the UI
-                            let _ = ui_tx.send(Msg::PrCreationStatusUpdate {
-                                task_id: task_id_clone.clone(),
-                                status,
-                            });
-                        },
-                    )
-                    .await;
+        // Start PR creation
+        let task_id = modal_state.task_id.clone();
+        let working_dir = modal_state.working_dir.clone();
+        let base_branch = modal_state.base_branch.clone();
+        let description = modal_state
+            .description
+            .clone()
+            .unwrap_or_else(|| "Task completed by Agent Harbor".to_string());
 
-                    // Send completion message
-                    let _ = ui_tx.send(Msg::PrCreationCompleted {
-                        task_id: task_id_clone,
-                        result,
+        // Set pending PR creation state
+        self.pending_pr_creation = Some(PendingPrCreation {
+            task_id: task_id.clone(),
+            status: crate::view_model::pr_creation::PrCreationStatus::Starting,
+        });
+
+        self.status_bar.status_message = Some(format!("Creating PR for task {}...", task_id));
+
+        // Clone what we need for the async task
+        let ui_tx = self.ui_tx.clone();
+        let task_id_clone = task_id.clone();
+
+        // Spawn async task to create PR
+        tokio::spawn(async move {
+            use crate::view_model::pr_creation::create_pr_for_task;
+
+            let result = create_pr_for_task(
+                &working_dir,
+                &task_id_clone,
+                &base_branch,
+                &description,
+                |status| {
+                    // Send status updates to the UI
+                    let _ = ui_tx.send(Msg::PrCreationStatusUpdate {
+                        task_id: task_id_clone.clone(),
+                        status,
                     });
-                });
-            } else {
-                debug!(task_id = %task_id, "No working directory available for task, skipping PR creation");
-                self.status_bar.status_message = Some(format!(
-                    "Task {} kept (no working directory for PR)",
-                    task_id
-                ));
-            }
-        }
+                },
+            )
+            .await;
 
+            // Send completion message
+            let _ = ui_tx.send(Msg::PrCreationCompleted {
+                task_id: task_id_clone,
+                result,
+            });
+        });
+
+        self.needs_redraw = true;
+    }
+
+    /// Handle cancellation of the Keep action (Cancel button pressed or Esc)
+    fn handle_keep_cancelled(&mut self) {
+        debug!("Keep confirmation cancelled");
+        self.keep_confirmation_modal = None;
+        self.modal_state = ModalState::None;
+        self.needs_full_clear = true;
         self.needs_redraw = true;
     }
 
@@ -8483,6 +8606,11 @@ fn create_modal_view_model(
                 selected_index: 0,
                 modal_type: ModalType::Settings { fields },
             })
+        }
+        ModalState::KeepConfirmation => {
+            // KeepConfirmation modal uses its own dedicated state (keep_confirmation_modal),
+            // not the generic ModalViewModel system
+            None
         }
     }
 }
