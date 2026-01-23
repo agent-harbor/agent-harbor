@@ -1,12 +1,24 @@
 {
   description = "Agent Harbor";
 
-  nixConfig = {
-    extra-substituters = [ "https://agent-harbor.cachix.org" ];
-    extra-trusted-public-keys = [
-      "agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA="
-    ];
-  };
+  outputs =
+    inputs@{ flake-parts, ... }:
+    flake-parts.lib.mkFlake { inherit inputs; } {
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "x86_64-darwin"
+        "aarch64-darwin"
+      ];
+
+      imports = [
+        ./nix/pre-commit.nix
+        ./nix/ah-status-lint.nix
+        ./nix/package-sets
+        ./nix/packages.nix
+        ./nix/devshell.nix
+      ];
+    };
 
   # IMPORTANT: Do NOT use `git+file:./vendor/<submodule>` style URLs for flake inputs!
   # Submodule-based subflakes cause `narHash` mismatch errors in CI because the hash
@@ -62,22 +74,10 @@
     };
   };
 
-  outputs =
-    inputs@{ flake-parts, ... }:
-    flake-parts.lib.mkFlake { inherit inputs; } {
-      systems = [
-        "x86_64-linux"
-        "aarch64-linux"
-        "x86_64-darwin"
-        "aarch64-darwin"
-      ];
-
-      imports = [
-        ./nix/pre-commit.nix
-        ./nix/ah-status-lint.nix
-        ./nix/package-sets
-        ./nix/packages.nix
-        ./nix/devshell.nix
-      ];
-    };
+  nixConfig = {
+    extra-substituters = [ "https://agent-harbor.cachix.org" ];
+    extra-trusted-public-keys = [
+      "agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA="
+    ];
+  };
 }
