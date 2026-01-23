@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s6_syntax_simple
+
+
+
+
+
+
+     ╭─────────────────╮                                  ╭───┬───┬───────╮
+   ╭─┤ RAN test-output ├──────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰─────────────────╯                                  ╰───┴───┴───────╯ │
+   │ $ test-output --stdout "hello"                                         │
+   │ hello                                                                  │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%

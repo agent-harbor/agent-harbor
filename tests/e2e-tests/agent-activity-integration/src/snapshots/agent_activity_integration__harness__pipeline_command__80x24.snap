@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s6_syntax_pipeline
+
+
+
+
+
+
+     ╭─────────────────╮                                  ╭───┬───┬───────╮
+   ╭─┤ RAN test-output ├──────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰─────────────────╯                                  ╰───┴───┴───────╯ │
+   │ $ test-output | test-pipeline-filter | test-pipeline-filter            │
+   │ Processed output                                                       │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%
