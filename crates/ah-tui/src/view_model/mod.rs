@@ -89,7 +89,7 @@ pub use settings_dialog::{
 };
 pub use task_entry::{TaskEntryControlsViewModel, TaskEntryViewModel};
 pub use task_execution::{
-    AgentActivityRow, TaskCardType, TaskExecutionFocusState, TaskExecutionInfoViewModel,
+    AgentActivityRow, PrInfo, TaskCardType, TaskExecutionFocusState, TaskExecutionInfoViewModel,
     TaskExecutionViewModel, TaskMetadataViewModel,
 };
 

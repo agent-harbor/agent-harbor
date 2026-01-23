@@ -166,6 +166,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         last_thought_update: now,
         created_at: now,
         last_relative_time_update: now,
+        pr_info: None,
     }
 }
 
@@ -222,6 +223,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         last_thought_update: now,
         created_at: now,
         last_relative_time_update: now,
+        pr_info: None,
     }
 }
 
