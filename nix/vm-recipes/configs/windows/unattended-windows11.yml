@@ -1,0 +1,334 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Windows 11 Unattended Installation Automation Configuration
+#
+# This YAML config provides post-installation automation and health checks for
+# Windows 11 VMs created with autounattend.xml. It handles any remaining manual
+# steps that may occur despite the unattended configuration.
+#
+# Usage:
+#   yaml-automation-runner --config unattended-windows11.yml --vnc localhost:5902
+#
+# Prerequisites:
+#   - Windows 11 ISO (user-provided)
+#   - VirtIO drivers ISO (from M7 virtio-win-drivers)
+#   - autounattend.xml (from M8 generateAutounattendXml)
+#   - QEMU VM with UEFI/OVMF firmware
+#
+# Expected behavior with autounattend.xml:
+#   The autounattend.xml should handle most of the installation automatically.
+#   This YAML config primarily serves as a safety net for any edge cases and
+#   provides SSH health check verification.
+#
+# Account credentials (default):
+#   - Username: admin
+#   - Password: admin
+#
+# References:
+#   - macOS config: nix/vm-recipes/configs/macos/unattended-ventura.yml
+#   - VirtIO drivers: flake.nix (#virtio-win-drivers)
+#   - autounattend.xml: nix/vm-recipes/configs/windows/autounattend.xml
+
+# =============================================================================
+# BOOT AND INSTALLATION TIMING
+# =============================================================================
+
+# Seconds to wait after VM boots before starting automation
+# Windows installation from ISO can take considerable time, especially on slower
+# systems or when VirtIO drivers need to be loaded. The autounattend.xml should
+# handle most of the installation automatically.
+boot_wait: 180
+
+# Maximum time to wait for installation to complete (in seconds)
+# Windows 11 installation typically takes 15-30 minutes depending on hardware
+# and whether updates are being applied.
+max_install_time: 2400
+
+# =============================================================================
+# BOOT COMMANDS (Fallback for non-automated scenarios)
+# =============================================================================
+
+# These boot commands are intended as fallback automation if autounattend.xml
+# doesn't fully automate the installation. With a properly configured
+# autounattend.xml, most of these should not be needed.
+
+boot_commands:
+  # ============================================
+  # Stage 1: Windows PE Boot
+  # ============================================
+
+  # Wait for Windows Setup to start (may show "Press any key to boot from CD")
+  # The autounattend.xml should bypass this, but we handle it as fallback
+  - '<delay 30>'
+
+  # If "Press any key" appears, press Enter
+  # This is a common prompt when booting from CD/DVD
+  - '<enter>'
+  - '<delay 5>'
+
+  # ============================================
+  # Stage 2: Windows Setup (if autounattend fails)
+  # ============================================
+
+  # Wait for any potential Windows Setup screens
+  # With autounattend.xml, these should be skipped automatically
+  - "<wait 'Windows Setup', timeout=120>"
+
+  # If Windows Setup appears, the autounattend.xml may not have been found
+  # This typically happens if the floppy/ISO wasn't properly mounted
+  # Log a warning but continue waiting (installation may still proceed)
+  - '<delay 10>'
+
+  # ============================================
+  # Stage 3: VirtIO Driver Loading (if needed)
+  # ============================================
+
+  # If "Where do you want to install Windows?" appears with no disks visible,
+  # VirtIO drivers may need to be loaded manually. The autounattend.xml includes
+  # driver paths, but this is a fallback.
+
+  - "<wait 'Load driver', timeout=60>"
+
+  # If the disk selection screen appears, wait for it to populate
+  # The VirtIO disk should appear after drivers are loaded
+  - '<delay 15>'
+
+  # ============================================
+  # Stage 4: Installation Progress
+  # ============================================
+
+  # Wait for "Installing Windows" progress screen
+  # This indicates the automated installation has started
+  - "<wait 'Installing Windows', timeout=300>"
+
+  # Windows installation progress - this takes a while
+  # The VM will reboot automatically when done
+  - '<delay 600>'
+
+  # ============================================
+  # Stage 5: First Boot / OOBE
+  # ============================================
+
+  # After reboot, Windows may show additional setup screens
+  # The autounattend.xml should skip these, but we handle them as fallback
+
+  # Wait for potential OOBE screens (should be skipped by autounattend)
+  - "<wait 'your region', timeout=300>"
+
+  # If region screen appears, autounattend didn't fully work
+  # Try keyboard navigation to continue
+  - '<delay 5>'
+  - '<tab>'
+  - '<tab>'
+  - '<enter>'
+  - '<delay 10>'
+
+  # ============================================
+  # Stage 6: Desktop Ready
+  # ============================================
+
+  # Wait for the Windows desktop to appear
+  # This indicates successful installation and login
+  - "<wait 'Recycle Bin', timeout=600>"
+  - '<delay 30>'
+
+  # ============================================
+  # Stage 7: Post-Installation Verification
+  # ============================================
+
+  # At this point, Windows should be fully installed and logged in
+  # The FirstLogonCommands from autounattend.xml should have:
+  # - Installed OpenSSH Server
+  # - Started sshd service
+  # - Created firewall rules for SSH (port 22) and RDP (port 3389)
+
+  # Wait additional time for FirstLogonCommands to complete
+  # These run asynchronously after first login
+  - '<delay 60>'
+
+  # ============================================
+  # Setup Complete
+  # ============================================
+  # The VM should now be accessible via:
+  # - SSH on port 2223 (default)
+  # - RDP on port 3389
+  # - VNC on port 5902 (default)
+  #
+  # Credentials:
+  # - Username: admin
+  # - Password: admin
+
+# =============================================================================
+# HEALTH CHECK CONFIGURATION
+# =============================================================================
+
+# SSH health check to verify the Windows installation was successful
+# This runs after the boot_commands complete and verifies SSH connectivity
+
+health_check:
+  # Health check type: SSH connection test
+  type: ssh
+
+  # SSH connection parameters
+  host: 127.0.0.1
+  port: 2223 # Default Windows SSH port forwarding
+  user: admin
+  password: admin
+
+  # Connection timeout in seconds
+  timeout: 30
+
+  # Number of retry attempts
+  # Windows may take time after first login for SSH service to start
+  retries: 20
+
+  # Delay between retries in seconds
+  retry_delay: 15
+
+  # Command to run for health verification
+  # This PowerShell command returns the OS version string
+  command: 'powershell -Command "[System.Environment]::OSVersion.VersionString"'
+
+  # Expected output pattern (regex)
+  # Should match "Microsoft Windows NT 10.0.*" for Windows 10/11
+  expected_pattern: 'Windows'
+
+# =============================================================================
+# ADDITIONAL HEALTH CHECKS (Optional)
+# =============================================================================
+
+# These additional checks verify specific components of the Windows installation
+
+additional_checks:
+  # Verify OpenSSH Server is running
+  - name: 'OpenSSH Server Status'
+    command: 'powershell -Command "Get-Service sshd | Select-Object -ExpandProperty Status"'
+    expected_pattern: 'Running'
+
+  # Verify Remote Desktop is enabled
+  - name: 'Remote Desktop Status'
+    command: 'powershell -Command "(Get-ItemProperty \"HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\").fDenyTSConnections"'
+    expected_pattern: '0'
+
+  # Verify VirtIO drivers are loaded
+  - name: 'VirtIO Network Driver'
+    command: 'powershell -Command "Get-NetAdapter | Where-Object {$_.InterfaceDescription -like \"*VirtIO*\"} | Select-Object -ExpandProperty Status"'
+    expected_pattern: 'Up'
+
+  # Verify disk is VirtIO
+  - name: 'VirtIO Storage Driver'
+    command: 'powershell -Command "Get-Disk | Where-Object {$_.FriendlyName -like \"*QEMU*\" -or $_.FriendlyName -like \"*VirtIO*\"} | Measure-Object | Select-Object -ExpandProperty Count"'
+    expected_pattern: '[1-9]'
+
+  # Verify Windows activation status (optional, may fail without product key)
+  - name: 'Windows Activation'
+    command: 'powershell -Command "(Get-CimInstance -ClassName SoftwareLicensingProduct | Where-Object {$_.PartialProductKey}).LicenseStatus"'
+    expected_pattern: '[0-5]'
+    optional: true
+
+# =============================================================================
+# POST-INSTALLATION TASKS (Optional)
+# =============================================================================
+
+# These tasks can be run after the health check passes
+# They are optional and can be skipped if not needed
+
+post_install_tasks:
+  # Install QEMU Guest Agent (if not already installed by autounattend)
+  - name: 'Install QEMU Guest Agent'
+    condition: 'not_installed'
+    command: |
+      $virtioPath = Get-Volume | Where-Object {$_.FileSystemLabel -like '*VIRTIO*'} | Select-Object -ExpandProperty DriveLetter
+      if ($virtioPath) {
+        $msiPath = "${virtioPath}:\guest-agent\qemu-ga-x86_64.msi"
+        if (Test-Path $msiPath) {
+          Start-Process msiexec.exe -ArgumentList "/i `"$msiPath`" /qn" -Wait
+        }
+      }
+
+  # Disable Windows Defender real-time protection (for testing VMs)
+  - name: 'Disable Windows Defender'
+    condition: 'optional'
+    command: |
+      Set-MpPreference -DisableRealtimeMonitoring $true
+      Set-MpPreference -DisableBehaviorMonitoring $true
+      Set-MpPreference -DisableBlockAtFirstSeen $true
+      Set-MpPreference -DisableIOAVProtection $true
+      Set-MpPreference -DisableScriptScanning $true
+
+  # Configure Windows for testing (disable UAC, etc.)
+  - name: 'Configure for Testing'
+    condition: 'optional'
+    command: |
+      # Disable UAC
+      Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'EnableLUA' -Value 0
+      # Disable Windows Update
+      Stop-Service wuauserv
+      Set-Service wuauserv -StartupType Disabled
+
+# =============================================================================
+# SHUTDOWN CONFIGURATION
+# =============================================================================
+
+# Configuration for graceful VM shutdown after installation
+shutdown:
+  # Method: 'ssh' for graceful shutdown via SSH, 'poweroff' for ACPI
+  method: ssh
+
+  # SSH shutdown command
+  command: 'shutdown /s /t 0'
+
+  # Timeout waiting for shutdown (seconds)
+  timeout: 60
+# =============================================================================
+# NOTES
+# =============================================================================
+#
+# Windows 11 Installation with Autounattend.xml
+# =============================================
+#
+# The autounattend.xml file at nix/vm-recipes/configs/windows/autounattend.xml
+# is designed to fully automate the Windows 11 installation process. When
+# properly deployed, it:
+#
+# 1. Partitions the disk (UEFI/GPT layout with EFI, MSR, and Windows partitions)
+# 2. Loads VirtIO drivers during Windows PE
+# 3. Selects the Windows edition and installs it
+# 4. Skips all OOBE screens
+# 5. Creates a local administrator account
+# 6. Installs and enables OpenSSH Server
+# 7. Enables Remote Desktop
+# 8. Configures firewall rules
+# 9. Disables hibernation and fast startup
+# 10. Applies VM-friendly power settings
+#
+# This YAML automation config serves as:
+# - A fallback for edge cases where autounattend doesn't fully work
+# - An SSH health check verification system
+# - Documentation of the expected installation behavior
+#
+# Troubleshooting
+# ===============
+#
+# If autounattend.xml is not being detected:
+# 1. Verify the floppy/ISO is properly mounted in QEMU
+# 2. Check that the file is named exactly "Autounattend.xml" (case-insensitive)
+# 3. Ensure the floppy/ISO is accessible during Windows PE
+#
+# If VirtIO disk is not visible:
+# 1. Verify VirtIO drivers ISO is mounted as second CD-ROM (E:)
+# 2. Check driver paths in autounattend.xml match VirtIO ISO structure
+# 3. Try Windows 10 drivers as fallback (w10 instead of w11)
+#
+# If SSH doesn't work after installation:
+# 1. Check Windows Event Viewer for OpenSSH installation errors
+# 2. Verify firewall rules: `Get-NetFirewallRule -Name 'OpenSSH*'`
+# 3. Check sshd service status: `Get-Service sshd`
+# 4. Verify port forwarding in QEMU: `-hostfwd=tcp:127.0.0.1:2223-:22`
+#
+# References
+# ==========
+# - Microsoft Unattend Reference: https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/
+# - OpenSSH on Windows: https://learn.microsoft.com/en-us/windows-server/administration/openssh/
+# - VirtIO Drivers: https://fedorapeople.org/groups/virt/virtio-win/
