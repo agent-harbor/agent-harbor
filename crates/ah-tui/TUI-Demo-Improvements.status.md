@@ -262,6 +262,40 @@ fn shorten_repository_path(full_path: &str) -> String {
 - [x] Handle keyboard navigation (Tab between buttons, Enter to confirm, Esc to cancel)
 - [x] Move PR creation logic to execute after "Ship It" confirmation
 
+#### 4.5 Task Completion with PR Info Display
+
+After the user confirms "Ship It" in the Keep modal, the task card should update to show
+that a PR was created and display the PR URL.
+
+- [x] Add `PrInfo` struct to store PR number, URL, and branch name
+- [x] Add `pr_info: Option<PrInfo>` field to `TaskExecutionViewModel`
+- [x] Update `handle_pr_creation_completed` to:
+  - [x] Store PR info in the task card's `pr_info` field
+  - [x] Mark task state as `Completed`
+  - [x] Change card type to `TaskCardType::Completed`
+- [x] Update task card rendering to display PR URL when available:
+  - [x] Show "🔗 PR #N: <url>" line below metadata
+  - [x] URL is underlined and uses primary color
+  - [x] Increase card height when PR info is present
+
+##### Completed Task Card with PR Info
+
+```
+╭───────────────────────────────────────────────────────────────────────────────╮
+│ ✓ Fix login form validation                                                   │
+├───────────────────────────────────────────────────────────────────────────────┤
+│ github:owner/repo • main • Claude (x1) • 2m ago • ⇄                           │
+│ 🔗 PR #42: https://github.com/owner/repo/pull/42                              │
+╰───────────────────────────────────────────────────────────────────────────────╯
+```
+
+##### Files Modified
+
+- [src/view_model/task_execution.rs](src/view_model/task_execution.rs) - Add `PrInfo` struct
+- [src/view_model/mod.rs](src/view_model/mod.rs) - Export `PrInfo` type
+- [src/view_model/agents_selector_model.rs](src/view_model/agents_selector_model.rs) - Update PR completion handler
+- [src/view/dashboard_view.rs](src/view/dashboard_view.rs) - Render PR info in completed cards
+
 ### Modal Design
 
 ```
