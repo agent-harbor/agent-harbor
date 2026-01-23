@@ -102,6 +102,9 @@ pub mod screenshot;
 // Test harness for scenario-driven screenshot tests
 pub mod harness;
 
+// E2E test harness with real command tracing
+pub mod e2e_harness;
+
 // Event sequence assertion helpers
 pub mod event_assertions;
 
