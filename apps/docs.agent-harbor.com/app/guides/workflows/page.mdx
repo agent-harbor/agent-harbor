@@ -1,0 +1,62 @@
+# Workflows
+
+Advanced workflows for getting the most out of Agent Harbor.
+
+## Overview
+
+Agent Harbor supports sophisticated workflows for complex development tasks:
+
+| Workflow                                                   | Description                                                                                   |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| [Long-Horizon Tasks](/guides/workflows/long-horizon-tasks) | Multi-day autonomous development with status files, code review, and supervisor orchestration |
+| [Parallel Agents](/guides/workflows/parallel-agents)       | Run multiple agents simultaneously to explore different approaches                            |
+| [Multi-OS Testing](/guides/workflows/multi-os-testing)     | Validate builds and tests across Linux, macOS, and Windows                                    |
+| [Delegated Tasking](/guides/workflows/delegated-tasking)   | Break down complex tasks with supervisor-worker patterns and automated code review            |
+
+## Quick Examples
+
+### Long-Horizon Task Execution
+
+Use status files to define milestones and let agents work autonomously:
+
+```bash
+ah task create --agent claude --long-horizon --status-file ./feature.status.org
+```
+
+[Learn more about Long-Horizon Tasks](/guides/workflows/long-horizon-tasks)
+
+### Parallel Agent Execution
+
+Launch multiple agents on the same task:
+
+```bash
+ah task create --agent claude --agent codex --prompt "Implement caching layer"
+```
+
+Or multiple instances of the same agent:
+
+```bash
+ah task create --agent claude --instances 3 --prompt "Find security issues"
+```
+
+[Learn more about Parallel Agents](/guides/workflows/parallel-agents)
+
+### Multi-OS Testing
+
+Run tests across all platforms:
+
+```bash
+ah task create --agent claude --fleet cross-platform --prompt "Add feature and verify on all OS"
+```
+
+[Learn more about Multi-OS Testing](/guides/workflows/multi-os-testing)
+
+### Delegated Tasking
+
+Enable automated code review:
+
+```bash
+ah task create --agent claude --allow-delegation --prompt "Build REST API with proper security"
+```
+
+[Learn more about Delegated Tasking](/guides/workflows/delegated-tasking)
