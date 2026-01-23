@@ -1,0 +1,58 @@
+# ah health
+
+Perform diagnostic health checks.
+
+```bash
+ah health [OPTIONS]
+```
+
+## Options
+
+| Option                              | Description               | Default |
+| ----------------------------------- | ------------------------- | ------- |
+| `--json`                            | Output in JSON format     | false   |
+| `--skip-fs`                         | Skip filesystem detection | false   |
+| `--check-agent-credentials <LEVEL>` | skip, check, debug        | check   |
+| `--path <PATH>`                     | Path for filesystem check | —       |
+| `--supported-agents <AGENTS>`       | Filter to specific agents | all     |
+
+## Examples
+
+Basic health check:
+
+```bash
+ah health
+```
+
+JSON output:
+
+```bash
+ah health --json
+```
+
+Skip filesystem detection:
+
+```bash
+ah health --skip-fs
+```
+
+Debug credential issues:
+
+```bash
+ah health --check-agent-credentials debug
+```
+
+Check specific path:
+
+```bash
+ah health --path /path/to/repo
+```
+
+## Output
+
+The health check displays:
+
+- Detected terminal multiplexers
+- Available agents and credential status
+- Filesystem snapshot provider support
+- System configuration

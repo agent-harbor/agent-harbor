@@ -1,0 +1,49 @@
+# ah agent replay
+
+Replay a recorded agent session.
+
+```bash
+ah agent replay [OPTIONS] <SESSION>
+```
+
+## Arguments
+
+| Argument    | Description                               |
+| ----------- | ----------------------------------------- |
+| `<SESSION>` | Path to .ahr recording file or session ID |
+
+## Options
+
+| Option           | Description                                   | Default |
+| ---------------- | --------------------------------------------- | ------- |
+| `--fast`         | Fast-forward: show final terminal state       | false   |
+| `--viewer`       | Interactive viewer mode                       | false   |
+| `--no-colors`    | Don't emit ANSI color codes                   | false   |
+| `--print-meta`   | Print metadata and stats instead of rendering | false   |
+| `--gutter <POS>` | Snapshot gutter position: right, left, none   | right   |
+
+## Examples
+
+Replay a session:
+
+```bash
+ah agent replay session.ahr
+```
+
+Fast-forward to final state:
+
+```bash
+ah agent replay --fast session.ahr
+```
+
+Interactive viewer mode:
+
+```bash
+ah agent replay --viewer session.ahr
+```
+
+Print metadata only:
+
+```bash
+ah agent replay --print-meta session.ahr
+```

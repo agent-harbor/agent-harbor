@@ -1,0 +1,51 @@
+# ah agent branch-points
+
+Extract branch points from a recorded session.
+
+```bash
+ah agent branch-points [OPTIONS] <SESSION>
+```
+
+## Arguments
+
+| Argument    | Description                               |
+| ----------- | ----------------------------------------- |
+| `<SESSION>` | Path to .ahr recording file or session ID |
+
+## Options
+
+| Option                       | Description                      | Default |
+| ---------------------------- | -------------------------------- | ------- |
+| `-f, --format <FMT>`         | Output format: json, md, csv     | json    |
+| `--include-lines <BOOL>`     | Include terminal lines in output | true    |
+| `--include-snapshots <BOOL>` | Include snapshot metadata        | true    |
+
+## Description
+
+Branch points are moments in a recorded session where you can create a new branch and continue from that point with different instructions.
+
+## Examples
+
+Extract branch points (JSON):
+
+```bash
+ah agent branch-points session.ahr
+```
+
+Markdown output:
+
+```bash
+ah agent branch-points --format md session.ahr
+```
+
+CSV output:
+
+```bash
+ah agent branch-points --format csv session.ahr
+```
+
+Without terminal lines:
+
+```bash
+ah agent branch-points --include-lines false session.ahr
+```
