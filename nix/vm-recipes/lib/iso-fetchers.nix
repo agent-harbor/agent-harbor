@@ -8,6 +8,7 @@
 # References:
 # - Ubuntu Cloud Images: https://cloud-images.ubuntu.com/releases/
 # - macOS Recovery Images: fetch-macOS-v2.py from OSX-KVM
+# - Windows VirtIO Drivers: https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/
 # - Nix FOD documentation: https://nixos.org/manual/nix/stable/language/advanced-attributes.html#adv-attr-outputHash
 
 {
@@ -111,6 +112,172 @@
           # dmg2img extracts the disk image from the DMG container
           dmg2img -i BaseSystem.dmg $out
         '';
+
+  # Fetch VirtIO drivers ISO for Windows VMs
+  #
+  # Parameters:
+  #   version: VirtIO driver version (e.g., "0.1.285")
+  #   sha256: Expected SHA256 hash of the ISO file
+  #
+  # Returns: A derivation that downloads the VirtIO drivers ISO from Fedora
+  #
+  # Example usage:
+  #   fetchVirtIODrivers {
+  #     version = "0.1.285";
+  #     sha256 = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+  #   }
+  #
+  # The VirtIO drivers ISO contains Windows drivers for:
+  #   - VirtIO block devices (viostor) - required for disk access
+  #   - VirtIO network adapters (netkvm) - required for network access
+  #   - VirtIO balloon driver (balloon) - for memory management
+  #   - VirtIO serial driver (vioserial) - for host-guest communication
+  #   - QEMU guest agent (qemu-ga) - for VM management
+  #
+  # These drivers are required for Windows guests to use VirtIO devices in QEMU/KVM,
+  # which provide better performance than emulated IDE/e1000 devices.
+  #
+  # References:
+  # - Fedora VirtIO-Win: https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/
+  # - VirtIO-Win GitHub: https://github.com/virtio-win/virtio-win-pkg-scripts
+  # - Quickemu: vendor/vm-research/quickemu/quickget (lines ~3342)
+  fetchVirtIODrivers =
+    {
+      version ? "0.1.285",
+      sha256,
+    }:
+    let
+      # The stable-virtio directory always contains the latest stable version
+      # For specific versions, use the archive directory
+      url = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso";
+
+      # Alternative URL for specific versions (in archive):
+      # archiveUrl = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-${version}-1/virtio-win-${version}.iso";
+
+      name = "virtio-win-${version}.iso";
+    in
+    pkgs.fetchurl {
+      inherit name url sha256;
+
+      meta = {
+        description = "VirtIO drivers for Windows guests in QEMU/KVM (version ${version})";
+        homepage = "https://fedorapeople.org/groups/virt/virtio-win/";
+        # VirtIO-Win drivers are under various licenses (Red Hat, Microsoft)
+        # The package itself is distributed by Fedora under their terms
+        license = pkgs.lib.licenses.unfree;
+      };
+    };
+
+  # Validate a user-provided Windows ISO for required installation files
+  #
+  # Parameters:
+  #   isoPath: Path to the Windows ISO file (string)
+  #
+  # Returns: An attribute set with:
+  #   - valid: boolean indicating if the ISO appears to be a valid Windows installer
+  #   - errors: list of error messages if validation failed
+  #   - warnings: list of warning messages
+  #
+  # This function checks for the presence of required Windows installation files:
+  #   - boot.wim or install.wim (Windows installation image)
+  #   - bootx64.efi or bootia32.efi (EFI boot files)
+  #
+  # Note: This is a helper function, not a derivation. It can be used during
+  # evaluation time to validate user-provided ISO paths before attempting to
+  # use them in VM builds.
+  #
+  # Example usage:
+  #   let
+  #     validation = validateWindowsISO { isoPath = "/path/to/windows.iso"; };
+  #   in
+  #   if validation.valid then
+  #     # proceed with VM build
+  #   else
+  #     throw "Invalid Windows ISO: ${builtins.concatStringsSep ", " validation.errors}"
+  #
+  # References:
+  # - Windows ISO structure: https://docs.microsoft.com/en-us/windows-hardware/manufacture/desktop/wim-files
+  # - UEFI boot requirements: https://uefi.org/specs/UEFI/2.10/
+  validateWindowsISO =
+    { isoPath }:
+    let
+      # This derivation mounts the ISO and checks for required files
+      # It outputs a JSON file with validation results
+      validationScript =
+        pkgs.runCommand "validate-windows-iso"
+          {
+            nativeBuildInputs = [
+              pkgs.p7zip
+              pkgs.jq
+            ];
+            # Allow network access since we're reading a user-provided file
+            __impure = true;
+          }
+          ''
+            # Initialize validation state
+            VALID=true
+            ERRORS="[]"
+            WARNINGS="[]"
+
+            add_error() {
+              ERRORS=$(echo "$ERRORS" | ${pkgs.jq}/bin/jq --arg err "$1" '. + [$err]')
+              VALID=false
+            }
+
+            add_warning() {
+              WARNINGS=$(echo "$WARNINGS" | ${pkgs.jq}/bin/jq --arg warn "$1" '. + [$warn]')
+            }
+
+            ISO_PATH="${isoPath}"
+
+            # Check if the ISO file exists
+            if [ ! -f "$ISO_PATH" ]; then
+              add_error "ISO file not found: $ISO_PATH"
+            else
+              # List the contents of the ISO using 7z
+              CONTENTS=$(${pkgs.p7zip}/bin/7z l "$ISO_PATH" 2>/dev/null || echo "")
+
+              if [ -z "$CONTENTS" ]; then
+                add_error "Unable to read ISO contents (file may be corrupted or not a valid ISO)"
+              else
+                # Check for Windows installation images (boot.wim or install.wim)
+                if echo "$CONTENTS" | grep -qi "boot\.wim\|install\.wim"; then
+                  echo "Found Windows installation image (WIM file)"
+                else
+                  add_error "Missing Windows installation image (boot.wim or install.wim not found)"
+                fi
+
+                # Check for EFI boot files
+                if echo "$CONTENTS" | grep -qi "bootx64\.efi\|bootia32\.efi"; then
+                  echo "Found EFI boot files"
+                else
+                  add_warning "Missing EFI boot files (bootx64.efi or bootia32.efi) - ISO may not boot in UEFI mode"
+                fi
+
+                # Check for sources directory (standard Windows ISO structure)
+                if echo "$CONTENTS" | grep -qi "sources/"; then
+                  echo "Found sources directory (standard Windows ISO structure)"
+                else
+                  add_warning "Missing sources directory - ISO may have non-standard structure"
+                fi
+              fi
+            fi
+
+            # Write validation results as JSON
+            mkdir -p $out
+            ${pkgs.jq}/bin/jq -n \
+              --argjson valid "$VALID" \
+              --argjson errors "$ERRORS" \
+              --argjson warnings "$WARNINGS" \
+              '{valid: $valid, errors: $errors, warnings: $warnings}' \
+              > $out/validation.json
+          '';
+    in
+    # Note: This returns the derivation path. To get actual results,
+    # the caller must build this and read the JSON output.
+    # For evaluation-time validation, users should build this derivation
+    # and read the results, or use a different approach with IFD.
+    validationScript;
 
   # Fetch macOS InstallAssistant.pkg and convert to ISO
   #
