@@ -4,7 +4,7 @@
 //! YAML schema types for external test definitions.
 //!
 //! This module provides types for parsing external test definitions from YAML files.
-//! External tests are tests that are not discovered through rustdoc, but are defined
+//! External tests are tests that are not discovered through source parsing, but are defined
 //! in YAML files alongside the codebase. This allows teams to define integration tests,
 //! end-to-end tests, or any command-based tests in a declarative format.
 //!
@@ -60,7 +60,7 @@
 //!
 //! External test IDs in the catalog follow the format: `ext/<id>`
 //!
-//! This distinguishes them from rustdoc-discovered tests which use the format:
+//! This distinguishes them from source-discovered tests which use the format:
 //! `{package}/{target_kind}:{target_name}::{path}`
 //!
 //! # Timeout Format

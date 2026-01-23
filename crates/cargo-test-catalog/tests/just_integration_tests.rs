@@ -7,7 +7,7 @@
 //! They are marked `#[ignore]` because they require:
 //!
 //! 1. The full workspace environment with just installed
-//! 2. Nightly Rust toolchain for rustdoc JSON generation
+//! 2. Rust toolchain available for workspace commands
 //! 3. Running from the workspace root directory
 //!
 //! # Running These Tests
@@ -184,7 +184,7 @@ fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
     )?;
 
     // Check if the failure is due to missing nightly toolchain
-    // (The lint command may invoke cargo rustdoc which requires nightly)
+    // (Older configurations required nightly for JSON generation)
     if !check_nightly_available(&output) {
         append_to_log(&log, "SKIP: Nightly Rust toolchain not available")?;
         eprintln!("SKIP: Nightly Rust toolchain not available");
@@ -228,7 +228,7 @@ fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
 /// This E2E test validates:
 /// - The build-test-catalog target is defined in the Justfile
 /// - The target can be invoked without errors
-/// - The build produces rustdoc JSON files
+/// - The build produces catalog output files
 ///
 /// # Prerequisites
 ///

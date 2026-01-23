@@ -63,10 +63,6 @@ fn test_cli_help_exits_success() -> anyhow::Result<()> {
         "help should mention 'test catalog', got: {stdout}"
     );
     assert!(
-        predicate::str::contains("build").eval(&stdout),
-        "help should mention 'build' subcommand, got: {stdout}"
-    );
-    assert!(
         predicate::str::contains("list").eval(&stdout),
         "help should mention 'list' subcommand, got: {stdout}"
     );
@@ -155,8 +151,7 @@ fn test_cli_unknown_command_exits_error() -> anyhow::Result<()> {
 }
 
 // Note: The test_subcommands_print_not_implemented test was removed because
-// all subcommands (build, list, export, lint) are now fully implemented.
-// - `build` subcommand is tested in `build_tests.rs`
+// all subcommands are now fully implemented and covered by dedicated tests.
 // - `export` subcommand is tested in `export_tests.rs`
 // - `list` subcommand is tested in `list_tests.rs`
 // - `lint` subcommand is tested in `lint_cli_tests.rs`
@@ -167,10 +162,12 @@ fn test_subcommand_help_is_accessible() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
 
     let subcommands_with_descriptions = [
-        ("build", "rustdoc"),
         ("list", "filter"),
         ("export", "format"),
         ("lint", "best practices"),
+        ("stats", "statistics"),
+        ("nextest-filter", "nextest"),
+        ("results", "results"),
     ];
 
     for (subcmd, expected_content) in subcommands_with_descriptions {

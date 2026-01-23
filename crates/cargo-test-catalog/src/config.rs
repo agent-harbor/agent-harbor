@@ -15,9 +15,8 @@
 //!
 //! # Configuration Sections
 //!
-//! The configuration file supports four sections:
+//! The configuration file supports three sections:
 //!
-//! - `[toolchain]` - Rust toolchain settings (e.g., nightly channel)
 //! - `[paths]` - Directory and pattern settings for YAML test discovery
 //! - `[defaults]` - Default values for command-line options
 //! - `[taxonomy]` - Tag taxonomy settings for validation
@@ -26,9 +25,6 @@
 //!
 //! ```toml
 //! # test_catalog.toml
-//!
-//! [toolchain]
-//! channel = "nightly-2024-01-01"
 //!
 //! [paths]
 //! yaml_tests = "tests/catalog"
@@ -73,10 +69,6 @@ pub const DEFAULT_YAML_PATTERNS: &[&str] = &["**/*.yml", "**/*.yaml"];
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TestCatalogConfig {
-    /// Toolchain configuration for rustdoc generation.
-    #[serde(default)]
-    pub toolchain: ToolchainConfig,
-
     /// Path configuration for YAML test discovery.
     #[serde(default)]
     pub paths: PathsConfig,
@@ -88,32 +80,6 @@ pub struct TestCatalogConfig {
     /// Taxonomy configuration for tag validation.
     #[serde(default)]
     pub taxonomy: TaxonomyConfig,
-}
-
-/// Toolchain configuration section.
-///
-/// Controls which Rust toolchain is used for generating rustdoc JSON.
-/// This is particularly useful for ensuring reproducible builds by pinning
-/// to a specific nightly version.
-///
-/// # Example
-///
-/// ```toml
-/// [toolchain]
-/// channel = "nightly-2024-01-01"
-/// ```
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ToolchainConfig {
-    /// Rust toolchain channel to use for rustdoc generation.
-    ///
-    /// This corresponds to the `+<channel>` argument passed to cargo.
-    /// Common values:
-    /// - `"nightly"` - Use the latest nightly
-    /// - `"nightly-2024-01-01"` - Use a specific nightly date
-    ///
-    /// If not specified, the tool will auto-detect an available nightly.
-    pub channel: Option<String>,
 }
 
 /// Path configuration section.
@@ -264,13 +230,6 @@ impl TestCatalogConfig {
     /// Returns the configured value or the default (false) if not specified.
     pub fn warnings_as_errors(&self) -> bool {
         self.defaults.warnings_as_errors.unwrap_or(false)
-    }
-
-    /// Get the configured toolchain channel.
-    ///
-    /// Returns None if not specified (auto-detect nightly).
-    pub fn toolchain_channel(&self) -> Option<&str> {
-        self.toolchain.channel.as_deref()
     }
 
     /// Get the effective require_known_tags setting.
@@ -460,7 +419,6 @@ mod tests {
     #[test]
     fn test_default_config_is_empty() {
         let config = TestCatalogConfig::default();
-        assert!(config.toolchain.channel.is_none());
         assert!(config.paths.yaml_tests.is_none());
         assert!(config.paths.yaml_patterns.is_none());
         assert!(config.defaults.warnings_as_errors.is_none());
@@ -477,25 +435,21 @@ mod tests {
         assert_eq!(config, TestCatalogConfig::default());
     }
 
-    /// Verifies parsing minimal config with only toolchain.channel.
+    /// Verifies parsing minimal config with only paths section.
     #[test]
     fn test_parse_minimal_config() {
         let toml = r#"
-[toolchain]
-channel = "nightly"
+[paths]
+yaml_tests = "tests/catalog"
 "#;
         let config = TestCatalogConfig::from_toml(toml).unwrap();
-        assert_eq!(config.toolchain.channel, Some("nightly".to_string()));
-        assert!(config.paths.yaml_tests.is_none());
+        assert_eq!(config.paths.yaml_tests, Some("tests/catalog".to_string()));
     }
 
     /// Verifies parsing full config with all sections.
     #[test]
     fn test_parse_full_config() {
         let toml = r#"
-[toolchain]
-channel = "nightly-2024-01-01"
-
 [paths]
 yaml_tests = "tests/catalog"
 yaml_patterns = ["**/*.yml", "**/*.yaml"]
@@ -505,10 +459,6 @@ warnings_as_errors = false
 output_format = "table"
 "#;
         let config = TestCatalogConfig::from_toml(toml).unwrap();
-        assert_eq!(
-            config.toolchain.channel,
-            Some("nightly-2024-01-01".to_string())
-        );
         assert_eq!(config.paths.yaml_tests, Some("tests/catalog".to_string()));
         assert_eq!(
             config.paths.yaml_patterns,
@@ -522,8 +472,7 @@ output_format = "table"
     #[test]
     fn test_unknown_field_rejected() {
         let toml = r#"
-[toolchain]
-channel = "nightly"
+[paths]
 unknown_field = "value"
 "#;
         let result = TestCatalogConfig::from_toml(toml);
@@ -597,28 +546,10 @@ key = "value"
         assert!(config.warnings_as_errors());
     }
 
-    /// Verifies toolchain_channel defaults to None.
-    #[test]
-    fn test_toolchain_channel_none_by_default() {
-        let config = TestCatalogConfig::default();
-        assert!(config.toolchain_channel().is_none());
-    }
-
-    /// Verifies toolchain_channel uses configured channel.
-    #[test]
-    fn test_toolchain_channel_configured() {
-        let mut config = TestCatalogConfig::default();
-        config.toolchain.channel = Some("nightly-2024-06-01".to_string());
-        assert_eq!(config.toolchain_channel(), Some("nightly-2024-06-01"));
-    }
-
     /// Verifies config serializes and deserializes correctly.
     #[test]
     fn test_to_toml_roundtrip() {
         let toml = r#"
-[toolchain]
-channel = "nightly-2024-01-01"
-
 [paths]
 yaml_tests = "tests/catalog"
 yaml_patterns = ["**/*.yml", "**/*.yaml"]
@@ -719,9 +650,6 @@ tags = []
     #[test]
     fn test_parse_full_config_with_taxonomy() {
         let toml = r#"
-[toolchain]
-channel = "nightly-2024-01-01"
-
 [paths]
 yaml_tests = "tests/catalog"
 yaml_patterns = ["**/*.yml"]
@@ -736,11 +664,6 @@ require_tags = true
 tags = ["unit", "integration", "smoke"]
 "#;
         let config = TestCatalogConfig::from_toml(toml).unwrap();
-
-        assert_eq!(
-            config.toolchain.channel,
-            Some("nightly-2024-01-01".to_string())
-        );
         assert_eq!(config.defaults.require_known_tags, Some(true));
         assert_eq!(config.defaults.require_tags, Some(true));
         assert_eq!(config.taxonomy.tags, vec!["unit", "integration", "smoke"]);
@@ -765,9 +688,6 @@ unknown_field = "value"
     #[test]
     fn test_to_toml_roundtrip_with_taxonomy() {
         let toml = r#"
-[toolchain]
-channel = "nightly-2024-01-01"
-
 [defaults]
 require_known_tags = true
 require_tags = true

@@ -5,7 +5,7 @@
 //!
 //! These tests verify that the export command correctly:
 //! - Produces valid JSON output matching the Catalog schema
-//! - Discovers and exports all tests from rustdoc JSON fixtures
+//! - Discovers and exports all tests from source fixtures
 //! - Includes required metadata fields (version, generated_at)
 //!
 //! # Test Guidelines
@@ -25,7 +25,6 @@ use tempfile::TempDir;
 use cargo_test_catalog::catalog::{Catalog, ToolchainInfo};
 use cargo_test_catalog::export::{ExportConfig, execute_export};
 use cargo_test_catalog::filter::FilterConfig;
-use cargo_test_catalog::list::DiscoveryMethod;
 
 // =============================================================================
 // Test Logging Utilities
@@ -53,198 +52,65 @@ fn panic_with_log(prefix: &str, log: &Path) -> ! {
 // Fixture Creation Helpers
 // =============================================================================
 
-/// Create a rustdoc JSON fixture with multiple test functions.
+/// Create a source fixture with multiple test functions.
 ///
 /// This fixture contains:
-/// - A crate root module
 /// - Three test functions with various attributes and documentation
-fn create_rustdoc_json_with_multiple_tests() -> String {
-    serde_json::json!({
-        "root": 0,
-        "crate_version": "0.1.0",
-        "includes_private": true,
-        "index": {
-            "0": {
-                "id": 0,
-                "crate_id": 0,
-                "name": "my_test_crate",
-                "span": null,
-                "visibility": "public",
-                "docs": "A test crate for export testing.",
-                "links": {},
-                "attrs": [],
-                "deprecation": null,
-                "inner": {
-                    "module": {
-                        "is_crate": true,
-                        "items": [1, 2, 3],
-                        "is_stripped": false
-                    }
-                }
-            },
-            "1": {
-                "id": 1,
-                "crate_id": 0,
-                "name": "test_basic_functionality",
-                "span": {
-                    "filename": "src/lib.rs",
-                    "begin": [10, 1],
-                    "end": [15, 2]
-                },
-                "visibility": "default",
-                "docs": "Test basic functionality.\n@tag smoke\n@tag regression\n\nThis test verifies basic behavior.",
-                "links": {},
-                "attrs": [{"other": "#[test]"}],
-                "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": {
-                            "inputs": [],
-                            "output": null,
-                            "is_c_variadic": false
-                        },
-                        "generics": {
-                            "params": [],
-                            "where_predicates": []
-                        },
-                        "header": {
-                            "is_const": false,
-                            "is_unsafe": false,
-                            "is_async": false,
-                            "abi": "Rust"
-                        },
-                        "has_body": true
-                    }
-                }
-            },
-            "2": {
-                "id": 2,
-                "crate_id": 0,
-                "name": "test_ignored_feature",
-                "span": {
-                    "filename": "src/lib.rs",
-                    "begin": [20, 1],
-                    "end": [25, 2]
-                },
-                "visibility": "default",
-                "docs": "Test an ignored feature.\n@owner platform-team\n@ticket JIRA-123\n@timeout 30s",
-                "links": {},
-                "attrs": [{"other": "#[test]"}, {"other": "#[ignore]"}],
-                "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": {
-                            "inputs": [],
-                            "output": null,
-                            "is_c_variadic": false
-                        },
-                        "generics": {
-                            "params": [],
-                            "where_predicates": []
-                        },
-                        "header": {
-                            "is_const": false,
-                            "is_unsafe": false,
-                            "is_async": false,
-                            "abi": "Rust"
-                        },
-                        "has_body": true
-                    }
-                }
-            },
-            "3": {
-                "id": 3,
-                "crate_id": 0,
-                "name": "test_should_panic_case",
-                "span": {
-                    "filename": "src/lib.rs",
-                    "begin": [30, 1],
-                    "end": [35, 2]
-                },
-                "visibility": "default",
-                "docs": "Test that should panic.\n\nVerifies error handling.",
-                "links": {},
-                "attrs": [{"other": "#[test]"}, {"other": "#[should_panic]"}],
-                "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": {
-                            "inputs": [],
-                            "output": null,
-                            "is_c_variadic": false
-                        },
-                        "generics": {
-                            "params": [],
-                            "where_predicates": []
-                        },
-                        "header": {
-                            "is_const": false,
-                            "is_unsafe": false,
-                            "is_async": false,
-                            "abi": "Rust"
-                        },
-                        "has_body": true
-                    }
-                }
-            }
-        },
-        "paths": {
-            "0": { "crate_id": 0, "path": ["my_test_crate"], "kind": "module" },
-            "1": { "crate_id": 0, "path": ["my_test_crate", "test_basic_functionality"], "kind": "function" },
-            "2": { "crate_id": 0, "path": ["my_test_crate", "test_ignored_feature"], "kind": "function" },
-            "3": { "crate_id": 0, "path": ["my_test_crate", "test_should_panic_case"], "kind": "function" }
-        },
-        "external_crates": {},
-        "target": { "triple": "x86_64-unknown-linux-gnu", "target_features": [] },
-        "format_version": 36
-    })
+fn create_source_with_multiple_tests() -> String {
+    r#"/// Test basic functionality.
+/// @tag smoke
+/// @tag regression
+///
+/// This test verifies basic behavior.
+#[test]
+fn test_basic_functionality() {}
+
+/// Test an ignored feature.
+/// @owner platform-team
+/// @ticket JIRA-123
+/// @timeout 30s
+#[test]
+#[ignore]
+fn test_ignored_feature() {}
+
+/// Test that should panic.
+///
+/// Verifies error handling.
+#[test]
+#[should_panic]
+fn test_should_panic_case() {}
+"#
     .to_string()
 }
 
-/// Create a minimal rustdoc JSON fixture with no tests.
-fn create_rustdoc_json_no_tests() -> String {
-    serde_json::json!({
-        "root": 0,
-        "crate_version": "0.1.0",
-        "includes_private": true,
-        "index": {
-            "0": {
-                "id": 0,
-                "crate_id": 0,
-                "name": "empty_crate",
-                "span": null,
-                "visibility": "public",
-                "docs": "An empty crate with no tests.",
-                "links": {},
-                "attrs": [],
-                "deprecation": null,
-                "inner": {
-                    "module": {
-                        "is_crate": true,
-                        "items": [],
-                        "is_stripped": false
-                    }
-                }
-            }
-        },
-        "paths": {
-            "0": { "crate_id": 0, "path": ["empty_crate"], "kind": "module" }
-        },
-        "external_crates": {},
-        "target": { "triple": "x86_64-unknown-linux-gnu", "target_features": [] },
-        "format_version": 36
-    })
-    .to_string()
+/// Create a minimal source fixture with no tests.
+fn create_source_no_tests() -> String {
+    "pub fn helper() {}".to_string()
 }
 
-/// Set up a workspace with rustdoc JSON fixtures in target/doc/.
-fn setup_workspace_with_fixtures(tmp: &TempDir, fixtures: &[(&str, &str)]) -> Result<PathBuf> {
+/// Set up a Cargo workspace with one or more crates.
+fn setup_workspace_with_crates(tmp: &TempDir, crates: &[(&str, &str)]) -> Result<PathBuf> {
     let workspace = tmp.path().to_path_buf();
-    let doc_dir = workspace.join("target").join("doc");
-    fs::create_dir_all(&doc_dir)?;
+    let crates_root = workspace.join("crates");
+    fs::create_dir_all(&crates_root)?;
 
-    for (name, content) in fixtures {
-        fs::write(doc_dir.join(name), content)?;
+    let members = crates
+        .iter()
+        .map(|(name, _)| format!("\"crates/{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let workspace_toml = format!("[workspace]\nmembers = [{members}]\n");
+    fs::write(workspace.join("Cargo.toml"), workspace_toml)?;
+
+    for (name, source) in crates {
+        let crate_dir = crates_root.join(name);
+        let src_dir = crate_dir.join("src");
+        fs::create_dir_all(&src_dir)?;
+        let manifest = format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n"
+        );
+        fs::write(crate_dir.join("Cargo.toml"), manifest)?;
+        fs::write(src_dir.join("lib.rs"), source)?;
     }
 
     Ok(workspace)
@@ -268,8 +134,8 @@ fn test_export_produces_valid_json() -> Result<()> {
     append_to_log(&log, "Setting up workspace with test fixtures...")?;
 
     // Create fixtures
-    let json_content = create_rustdoc_json_with_multiple_tests();
-    let workspace = setup_workspace_with_fixtures(&tmp, &[("my_test_crate.json", &json_content)])?;
+    let source = create_source_with_multiple_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("my_test_crate", &source)])?;
 
     let output_path = tmp.path().join("catalog.json");
 
@@ -284,7 +150,6 @@ fn test_export_produces_valid_json() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
-        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let result = match execute_export(&config) {
@@ -371,8 +236,8 @@ fn test_export_includes_all_tests() -> Result<()> {
     append_to_log(&log, "Setting up workspace with multiple tests...")?;
 
     // Create fixtures
-    let json_content = create_rustdoc_json_with_multiple_tests();
-    let workspace = setup_workspace_with_fixtures(&tmp, &[("my_test_crate.json", &json_content)])?;
+    let source = create_source_with_multiple_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("my_test_crate", &source)])?;
 
     let output_path = tmp.path().join("catalog.json");
 
@@ -384,7 +249,6 @@ fn test_export_includes_all_tests() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
-        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let result = execute_export(&config)?;
@@ -495,8 +359,8 @@ fn test_export_includes_metadata() -> Result<()> {
     append_to_log(&log, "Testing export metadata fields...")?;
 
     // Create a minimal fixture
-    let json_content = create_rustdoc_json_no_tests();
-    let workspace = setup_workspace_with_fixtures(&tmp, &[("empty_crate.json", &json_content)])?;
+    let source = create_source_no_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("empty_crate", &source)])?;
 
     let output_path = tmp.path().join("catalog.json");
 
@@ -513,7 +377,6 @@ fn test_export_includes_metadata() -> Result<()> {
         toolchain: Some(toolchain.clone()),
         filter_config: FilterConfig::default(),
         yaml_path: None,
-        discovery: DiscoveryMethod::Rustdoc,
     };
 
     execute_export(&config)?;
@@ -596,8 +459,8 @@ fn test_export_without_toolchain() -> Result<()> {
 
     append_to_log(&log, "Testing export without toolchain...")?;
 
-    let json_content = create_rustdoc_json_no_tests();
-    let workspace = setup_workspace_with_fixtures(&tmp, &[("empty_crate.json", &json_content)])?;
+    let source = create_source_no_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("empty_crate", &source)])?;
 
     let output_path = tmp.path().join("catalog.json");
 
@@ -608,7 +471,6 @@ fn test_export_without_toolchain() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
-        discovery: DiscoveryMethod::Rustdoc,
     };
 
     execute_export(&config)?;
@@ -639,92 +501,11 @@ fn test_export_multiple_crates() -> Result<()> {
 
     append_to_log(&log, "Testing export with multiple crates...")?;
 
-    // Create two different crate fixtures
-    let crate_a = serde_json::json!({
-        "root": 0,
-        "crate_version": "0.1.0",
-        "includes_private": true,
-        "index": {
-            "0": {
-                "id": 0, "crate_id": 0, "name": "crate_a",
-                "span": null, "visibility": "public", "docs": null,
-                "links": {}, "attrs": [], "deprecation": null,
-                "inner": { "module": { "is_crate": true, "items": [1], "is_stripped": false } }
-            },
-            "1": {
-                "id": 1, "crate_id": 0, "name": "test_a",
-                "span": null, "visibility": "default", "docs": "Test in crate A",
-                "links": {}, "attrs": [{"other": "#[test]"}], "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            }
-        },
-        "paths": {
-            "0": { "crate_id": 0, "path": ["crate_a"], "kind": "module" },
-            "1": { "crate_id": 0, "path": ["crate_a", "test_a"], "kind": "function" }
-        },
-        "external_crates": {},
-        "target": { "triple": "x86_64-unknown-linux-gnu", "target_features": [] },
-        "format_version": 36
-    }).to_string();
-
-    let crate_b = serde_json::json!({
-        "root": 0,
-        "crate_version": "0.2.0",
-        "includes_private": true,
-        "index": {
-            "0": {
-                "id": 0, "crate_id": 0, "name": "crate_b",
-                "span": null, "visibility": "public", "docs": null,
-                "links": {}, "attrs": [], "deprecation": null,
-                "inner": { "module": { "is_crate": true, "items": [1, 2], "is_stripped": false } }
-            },
-            "1": {
-                "id": 1, "crate_id": 0, "name": "test_b1",
-                "span": null, "visibility": "default", "docs": "Test B1",
-                "links": {}, "attrs": [{"other": "#[test]"}], "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            },
-            "2": {
-                "id": 2, "crate_id": 0, "name": "test_b2",
-                "span": null, "visibility": "default", "docs": "Test B2",
-                "links": {}, "attrs": [{"other": "#[test]"}], "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            }
-        },
-        "paths": {
-            "0": { "crate_id": 0, "path": ["crate_b"], "kind": "module" },
-            "1": { "crate_id": 0, "path": ["crate_b", "test_b1"], "kind": "function" },
-            "2": { "crate_id": 0, "path": ["crate_b", "test_b2"], "kind": "function" }
-        },
-        "external_crates": {},
-        "target": { "triple": "x86_64-unknown-linux-gnu", "target_features": [] },
-        "format_version": 36
-    }).to_string();
-
-    let workspace = setup_workspace_with_fixtures(
+    let crate_a = "/// Test in crate A.\n#[test]\nfn test_a() {}";
+    let crate_b = "/// Test B1.\n#[test]\nfn test_b1() {}\n\n/// Test B2.\n#[test]\nfn test_b2() {}";
+    let workspace = setup_workspace_with_crates(
         &tmp,
-        &[("crate_a.json", &crate_a), ("crate_b.json", &crate_b)],
+        &[("crate_a", crate_a), ("crate_b", crate_b)],
     )?;
 
     let output_path = tmp.path().join("catalog.json");
@@ -736,7 +517,6 @@ fn test_export_multiple_crates() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
-        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let result = execute_export(&config)?;
@@ -776,7 +556,7 @@ fn test_export_multiple_crates() -> Result<()> {
 // Test: Export Empty Workspace
 // =============================================================================
 
-/// Test that export handles empty workspace (no JSON files) gracefully.
+/// Test that export handles empty workspace (no tests) gracefully.
 #[test]
 fn test_export_empty_workspace() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -784,9 +564,8 @@ fn test_export_empty_workspace() -> Result<()> {
 
     append_to_log(&log, "Testing export with empty workspace...")?;
 
-    // Create workspace with empty target/doc directory
-    let workspace = tmp.path().to_path_buf();
-    fs::create_dir_all(workspace.join("target").join("doc"))?;
+    let source = create_source_no_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("empty_crate", &source)])?;
 
     let output_path = tmp.path().join("catalog.json");
 
@@ -797,7 +576,6 @@ fn test_export_empty_workspace() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
-        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let result = execute_export(&config)?;
@@ -829,8 +607,8 @@ fn test_export_output_determinism() -> Result<()> {
 
     append_to_log(&log, "Testing export determinism...")?;
 
-    let json_content = create_rustdoc_json_with_multiple_tests();
-    let workspace = setup_workspace_with_fixtures(&tmp, &[("my_test_crate.json", &json_content)])?;
+    let source = create_source_with_multiple_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("my_test_crate", &source)])?;
 
     // Run export twice
     let output_path_1 = tmp.path().join("catalog_1.json");
@@ -843,7 +621,6 @@ fn test_export_output_determinism() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
-        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let config_2 = ExportConfig {
@@ -853,7 +630,6 @@ fn test_export_output_determinism() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
-        discovery: DiscoveryMethod::Rustdoc,
     };
 
     execute_export(&config_1)?;
@@ -903,8 +679,8 @@ fn test_export_unsupported_format() -> Result<()> {
 
     append_to_log(&log, "Testing export with unsupported format...")?;
 
-    let workspace = tmp.path().to_path_buf();
-    fs::create_dir_all(workspace.join("target").join("doc"))?;
+    let source = create_source_no_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("empty_crate", &source)])?;
 
     let config = ExportConfig {
         workspace_path: Some(workspace),
@@ -913,7 +689,6 @@ fn test_export_unsupported_format() -> Result<()> {
         toolchain: None,
         filter_config: FilterConfig::default(),
         yaml_path: None,
-        discovery: DiscoveryMethod::Rustdoc,
     };
 
     let result = execute_export(&config);

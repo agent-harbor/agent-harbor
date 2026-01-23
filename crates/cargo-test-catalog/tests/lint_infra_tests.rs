@@ -72,7 +72,7 @@ fn create_test_entry(id: &str, owner: Option<&str>, tags: Vec<&str>) -> CatalogE
         timeout: None,
         attrs: TestAttrs::default(),
         source: None,
-        origin: Origin::Rustdoc,
+        origin: Origin::Source,
         origin_ref: None,
     }
 }
@@ -102,7 +102,7 @@ fn create_test_entry_with_source(
             file: PathBuf::from(file),
             line,
         }),
-        origin: Origin::Rustdoc,
+        origin: Origin::Source,
         origin_ref: None,
     }
 }

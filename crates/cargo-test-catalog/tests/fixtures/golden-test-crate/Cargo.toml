@@ -17,5 +17,5 @@ publish = false
 [workspace]
 
 [lib]
-# Enable building test harness to generate rustdoc JSON with test functions
+# Disable doctests to keep the fixture focused on catalog discovery.
 doctest = false

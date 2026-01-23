@@ -25,9 +25,8 @@ use anyhow::Result;
 use tempfile::TempDir;
 
 use cargo_test_catalog::filter::FilterConfig;
-use cargo_test_catalog::list::{
-    DiscoveryMethod, ListConfig, OutputFormat, execute_list, format_output, truncate_with_ellipsis,
-};
+use cargo_test_catalog::list::{ListConfig, OutputFormat, execute_list, format_output, truncate_with_ellipsis};
+use cargo_test_catalog::rust_discovery::discover_catalog_entries_from_source;
 
 // =============================================================================
 // Test Logging Utilities
@@ -55,126 +54,60 @@ fn panic_with_log(prefix: &str, log: &Path) -> ! {
 // Fixture Creation Helpers
 // =============================================================================
 
-/// Create a rustdoc JSON fixture with multiple test functions for list testing.
+/// Create a source fixture with multiple test functions for list testing.
 ///
 /// This fixture contains:
-/// - A crate root module
 /// - Three test functions with various attributes and documentation
-fn create_rustdoc_json_with_tests() -> String {
-    serde_json::json!({
-        "root": 0,
-        "crate_version": "0.1.0",
-        "includes_private": true,
-        "index": {
-            "0": {
-                "id": 0,
-                "crate_id": 0,
-                "name": "test_crate",
-                "span": null,
-                "visibility": "public",
-                "docs": "A test crate for list testing.",
-                "links": {},
-                "attrs": [],
-                "deprecation": null,
-                "inner": {
-                    "module": {
-                        "is_crate": true,
-                        "items": [1, 2, 3],
-                        "is_stripped": false
-                    }
-                }
-            },
-            "1": {
-                "id": 1,
-                "crate_id": 0,
-                "name": "test_with_short_summary",
-                "span": {
-                    "filename": "src/lib.rs",
-                    "begin": [10, 1],
-                    "end": [15, 2]
-                },
-                "visibility": "default",
-                "docs": "Short summary.\n@tag smoke\n@tag unit",
-                "links": {},
-                "attrs": [{"other": "#[test]"}],
-                "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            },
-            "2": {
-                "id": 2,
-                "crate_id": 0,
-                "name": "test_with_long_summary",
-                "span": {
-                    "filename": "src/lib.rs",
-                    "begin": [20, 1],
-                    "end": [25, 2]
-                },
-                "visibility": "default",
-                "docs": "This is a very long summary that should be truncated when displayed in table format because it exceeds the maximum width allowed for the summary column.\n@tag integration\n\nThis is additional detail that should only appear in long mode.",
-                "links": {},
-                "attrs": [{"other": "#[test]"}],
-                "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            },
-            "3": {
-                "id": 3,
-                "crate_id": 0,
-                "name": "test_with_special_chars",
-                "span": {
-                    "filename": "src/lib.rs",
-                    "begin": [30, 1],
-                    "end": [35, 2]
-                },
-                "visibility": "default",
-                "docs": "Test with | pipe and other special chars.\n@owner team|special",
-                "links": {},
-                "attrs": [{"other": "#[test]"}],
-                "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            }
-        },
-        "paths": {
-            "0": { "crate_id": 0, "path": ["test_crate"], "kind": "module" },
-            "1": { "crate_id": 0, "path": ["test_crate", "test_with_short_summary"], "kind": "function" },
-            "2": { "crate_id": 0, "path": ["test_crate", "test_with_long_summary"], "kind": "function" },
-            "3": { "crate_id": 0, "path": ["test_crate", "test_with_special_chars"], "kind": "function" }
-        },
-        "external_crates": {},
-        "target": { "triple": "x86_64-unknown-linux-gnu", "target_features": [] },
-        "format_version": 36
-    })
+/// - Tag, owner, and details metadata encoded in doc comments
+fn create_source_with_tests() -> String {
+    r#"/// Short summary.
+/// @tag smoke
+/// @tag unit
+#[test]
+fn test_with_short_summary() {}
+
+/// This is a very long summary that should be truncated when displayed in table format because it
+/// exceeds the maximum width allowed for the summary column.
+/// @tag integration
+///
+/// This is additional detail that should only appear in long mode.
+#[test]
+fn test_with_long_summary() {}
+
+/// Test with | pipe and other special chars.
+/// @owner team|special
+#[test]
+fn test_with_special_chars() {}
+"#
     .to_string()
 }
 
-/// Set up a workspace with rustdoc JSON fixtures in target/doc/.
-fn setup_workspace_with_fixtures(tmp: &TempDir, fixtures: &[(&str, &str)]) -> Result<PathBuf> {
+/// Set up a Cargo workspace with one or more crates.
+///
+/// Each crate gets a minimal `Cargo.toml` plus a `src/lib.rs` containing the
+/// provided source code.
+fn setup_workspace_with_crates(tmp: &TempDir, crates: &[(&str, &str)]) -> Result<PathBuf> {
     let workspace = tmp.path().to_path_buf();
-    let doc_dir = workspace.join("target").join("doc");
-    fs::create_dir_all(&doc_dir)?;
+    let crates_root = workspace.join("crates");
+    fs::create_dir_all(&crates_root)?;
 
-    for (name, content) in fixtures {
-        fs::write(doc_dir.join(name), content)?;
+    let members = crates
+        .iter()
+        .map(|(name, _)| format!("\"crates/{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let workspace_toml = format!("[workspace]\nmembers = [{members}]\n");
+    fs::write(workspace.join("Cargo.toml"), workspace_toml)?;
+
+    for (name, source) in crates {
+        let crate_dir = crates_root.join(name);
+        let src_dir = crate_dir.join("src");
+        fs::create_dir_all(&src_dir)?;
+        let manifest = format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n"
+        );
+        fs::write(crate_dir.join("Cargo.toml"), manifest)?;
+        fs::write(src_dir.join("lib.rs"), source)?;
     }
 
     Ok(workspace)
@@ -198,25 +131,22 @@ fn test_table_format_has_expected_columns() -> Result<()> {
 
     append_to_log(&log, "Setting up workspace with test fixtures...")?;
 
-    let json_content = create_rustdoc_json_with_tests();
-    let workspace = setup_workspace_with_fixtures(&tmp, &[("test_crate.json", &json_content)])?;
+    let source = create_source_with_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("test_crate", &source)])?;
 
     append_to_log(&log, &format!("Workspace: {}", workspace.display()))?;
 
-    let config = ListConfig::new_with_discovery(
-        Some(workspace),
+    let config = ListConfig::new_with_yaml(
+        Some(workspace.clone()),
         OutputFormat::Table,
         false,
         FilterConfig::default(),
         None,
-        DiscoveryMethod::Rustdoc,
     );
 
     // We need to call execute_list but capture stdout
     // For simplicity, we'll use format_output directly with extracted entries
-    let parsed_crates =
-        cargo_test_catalog::parse::parse_all_workspace_json(&config.effective_workspace_path()?)?;
-    let entries = cargo_test_catalog::export::extract_catalog_entries(&parsed_crates)?;
+    let entries = discover_catalog_entries_from_source(&workspace)?;
 
     append_to_log(&log, &format!("Extracted {} entries", entries.len()))?;
 
@@ -280,14 +210,12 @@ fn test_json_format_produces_valid_array() -> Result<()> {
 
     append_to_log(&log, "Setting up workspace with test fixtures...")?;
 
-    let json_content = create_rustdoc_json_with_tests();
-    let workspace = setup_workspace_with_fixtures(&tmp, &[("test_crate.json", &json_content)])?;
+    let source = create_source_with_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("test_crate", &source)])?;
 
     let config = ListConfig::new(Some(workspace.clone()), OutputFormat::Json, false);
 
-    let parsed_crates =
-        cargo_test_catalog::parse::parse_all_workspace_json(&config.effective_workspace_path()?)?;
-    let entries = cargo_test_catalog::export::extract_catalog_entries(&parsed_crates)?;
+    let entries = discover_catalog_entries_from_source(&workspace)?;
 
     let output = format_output(&entries, &config)?;
 
@@ -357,14 +285,12 @@ fn test_markdown_format_produces_valid_table() -> Result<()> {
 
     append_to_log(&log, "Setting up workspace with test fixtures...")?;
 
-    let json_content = create_rustdoc_json_with_tests();
-    let workspace = setup_workspace_with_fixtures(&tmp, &[("test_crate.json", &json_content)])?;
+    let source = create_source_with_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("test_crate", &source)])?;
 
     let config = ListConfig::new(Some(workspace.clone()), OutputFormat::Markdown, false);
 
-    let parsed_crates =
-        cargo_test_catalog::parse::parse_all_workspace_json(&config.effective_workspace_path()?)?;
-    let entries = cargo_test_catalog::export::extract_catalog_entries(&parsed_crates)?;
+    let entries = discover_catalog_entries_from_source(&workspace)?;
 
     let output = format_output(&entries, &config)?;
 
@@ -416,17 +342,14 @@ fn test_long_mode_includes_details() -> Result<()> {
 
     append_to_log(&log, "Setting up workspace with test fixtures...")?;
 
-    let json_content = create_rustdoc_json_with_tests();
-    let workspace = setup_workspace_with_fixtures(&tmp, &[("test_crate.json", &json_content)])?;
+    let source = create_source_with_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("test_crate", &source)])?;
 
     // Set up configurations for short and long modes
     let config_short = ListConfig::new(Some(workspace.clone()), OutputFormat::Json, false);
     let config_long = ListConfig::new(Some(workspace.clone()), OutputFormat::Json, true);
 
-    let parsed_crates_result = cargo_test_catalog::parse::parse_all_workspace_json(
-        &config_short.effective_workspace_path()?,
-    )?;
-    let entries = cargo_test_catalog::export::extract_catalog_entries(&parsed_crates_result)?;
+    let entries = discover_catalog_entries_from_source(&workspace)?;
 
     // Test JSON format
     let output_short = format_output(&entries, &config_short)?;
@@ -538,13 +461,11 @@ fn test_summary_truncation_with_ellipsis() -> Result<()> {
     }
 
     // Test very long summary in table format
-    let json_content = create_rustdoc_json_with_tests();
-    let workspace = setup_workspace_with_fixtures(&tmp, &[("test_crate.json", &json_content)])?;
+    let source = create_source_with_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("test_crate", &source)])?;
 
     let config = ListConfig::new(Some(workspace.clone()), OutputFormat::Table, false);
-    let parsed_crates =
-        cargo_test_catalog::parse::parse_all_workspace_json(&config.effective_workspace_path()?)?;
-    let entries = cargo_test_catalog::export::extract_catalog_entries(&parsed_crates)?;
+    let entries = discover_catalog_entries_from_source(&workspace)?;
 
     let output = format_output(&entries, &config)?;
 
@@ -583,16 +504,15 @@ fn test_execute_list_returns_correct_counts() -> Result<()> {
 
     append_to_log(&log, "Setting up workspace...")?;
 
-    let json_content = create_rustdoc_json_with_tests();
-    let workspace = setup_workspace_with_fixtures(&tmp, &[("test_crate.json", &json_content)])?;
+    let source = create_source_with_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("test_crate", &source)])?;
 
-    let config = ListConfig::new_with_discovery(
-        Some(workspace),
+    let config = ListConfig::new_with_yaml(
+        Some(workspace.clone()),
         OutputFormat::Table,
         false,
         FilterConfig::default(),
         None,
-        DiscoveryMethod::Rustdoc,
     );
 
     // Note: execute_list writes to stdout, so we mainly check the result
@@ -631,7 +551,7 @@ fn test_execute_list_returns_correct_counts() -> Result<()> {
 // Test: Empty Workspace Handling
 // =============================================================================
 
-/// Test that list handles empty workspace (no JSON files) gracefully.
+/// Test that list handles a workspace without tests gracefully.
 #[test]
 fn test_list_empty_workspace() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -639,17 +559,14 @@ fn test_list_empty_workspace() -> Result<()> {
 
     append_to_log(&log, "Setting up empty workspace...")?;
 
-    // Create workspace with empty target/doc directory
-    let workspace = tmp.path().to_path_buf();
-    fs::create_dir_all(workspace.join("target").join("doc"))?;
+    let workspace = setup_workspace_with_crates(&tmp, &[("empty_crate", "pub fn helper() {}")])?;
 
-    let config = ListConfig::new_with_discovery(
+    let config = ListConfig::new_with_yaml(
         Some(workspace),
         OutputFormat::Table,
         false,
         FilterConfig::default(),
         None,
-        DiscoveryMethod::Rustdoc,
     );
 
     let result = execute_list(&config)?;
@@ -733,101 +650,19 @@ fn test_list_multiple_crates() -> Result<()> {
 
     append_to_log(&log, "Setting up workspace with multiple crates...")?;
 
-    // Create two different crate fixtures
-    let crate_a = serde_json::json!({
-        "root": 0,
-        "crate_version": "0.1.0",
-        "includes_private": true,
-        "index": {
-            "0": {
-                "id": 0, "crate_id": 0, "name": "crate_a",
-                "span": null, "visibility": "public", "docs": null,
-                "links": {}, "attrs": [], "deprecation": null,
-                "inner": { "module": { "is_crate": true, "items": [1], "is_stripped": false } }
-            },
-            "1": {
-                "id": 1, "crate_id": 0, "name": "test_a",
-                "span": null, "visibility": "default", "docs": "Test A",
-                "links": {}, "attrs": [{"other": "#[test]"}], "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            }
-        },
-        "paths": {
-            "0": { "crate_id": 0, "path": ["crate_a"], "kind": "module" },
-            "1": { "crate_id": 0, "path": ["crate_a", "test_a"], "kind": "function" }
-        },
-        "external_crates": {},
-        "target": { "triple": "x86_64-unknown-linux-gnu", "target_features": [] },
-        "format_version": 36
-    }).to_string();
-
-    let crate_b = serde_json::json!({
-        "root": 0,
-        "crate_version": "0.2.0",
-        "includes_private": true,
-        "index": {
-            "0": {
-                "id": 0, "crate_id": 0, "name": "crate_b",
-                "span": null, "visibility": "public", "docs": null,
-                "links": {}, "attrs": [], "deprecation": null,
-                "inner": { "module": { "is_crate": true, "items": [1, 2], "is_stripped": false } }
-            },
-            "1": {
-                "id": 1, "crate_id": 0, "name": "test_b1",
-                "span": null, "visibility": "default", "docs": "Test B1\n@tag b-tag",
-                "links": {}, "attrs": [{"other": "#[test]"}], "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            },
-            "2": {
-                "id": 2, "crate_id": 0, "name": "test_b2",
-                "span": null, "visibility": "default", "docs": "Test B2",
-                "links": {}, "attrs": [{"other": "#[test]"}], "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            }
-        },
-        "paths": {
-            "0": { "crate_id": 0, "path": ["crate_b"], "kind": "module" },
-            "1": { "crate_id": 0, "path": ["crate_b", "test_b1"], "kind": "function" },
-            "2": { "crate_id": 0, "path": ["crate_b", "test_b2"], "kind": "function" }
-        },
-        "external_crates": {},
-        "target": { "triple": "x86_64-unknown-linux-gnu", "target_features": [] },
-        "format_version": 36
-    }).to_string();
-
-    let workspace = setup_workspace_with_fixtures(
+    let crate_a = "/// Test A.\n#[test]\nfn test_a() {}";
+    let crate_b = "/// Test B1.\n/// @tag b-tag\n#[test]\nfn test_b1() {}\n\n/// Test B2.\n#[test]\nfn test_b2() {}";
+    let workspace = setup_workspace_with_crates(
         &tmp,
-        &[("crate_a.json", &crate_a), ("crate_b.json", &crate_b)],
+        &[("crate_a", crate_a), ("crate_b", crate_b)],
     )?;
 
-    let config = ListConfig::new_with_discovery(
+    let config = ListConfig::new_with_yaml(
         Some(workspace),
         OutputFormat::Table,
         false,
         FilterConfig::default(),
         None,
-        DiscoveryMethod::Rustdoc,
     );
     let result = execute_list(&config)?;
 

@@ -10,7 +10,7 @@ use std::fs;
 
 use cargo_test_catalog::config::{
     self, CONFIG_FILE_NAME, DEFAULT_YAML_PATTERNS, DEFAULT_YAML_TESTS_DIR, DefaultsConfig,
-    PathsConfig, TaxonomyConfig, TestCatalogConfig, ToolchainConfig,
+    PathsConfig, TaxonomyConfig, TestCatalogConfig,
 };
 use tempfile::TempDir;
 
@@ -25,17 +25,16 @@ fn test_config_parsing_empty() {
     assert_eq!(config, TestCatalogConfig::default());
 }
 
-/// Test parsing a minimal configuration with only the toolchain section.
+/// Test parsing a minimal configuration with only the paths section.
 #[test]
 fn test_config_parsing_minimal() {
     let toml = r#"
-[toolchain]
-channel = "nightly"
+[paths]
+yaml_tests = "tests/catalog"
 "#;
     let config = TestCatalogConfig::from_toml(toml).unwrap();
 
-    assert_eq!(config.toolchain.channel, Some("nightly".to_string()));
-    assert!(config.paths.yaml_tests.is_none());
+    assert_eq!(config.paths.yaml_tests, Some("tests/catalog".to_string()));
     assert!(config.paths.yaml_patterns.is_none());
     assert!(config.defaults.warnings_as_errors.is_none());
     assert!(config.defaults.output_format.is_none());
@@ -45,9 +44,6 @@ channel = "nightly"
 #[test]
 fn test_config_parsing_full() {
     let toml = r#"
-[toolchain]
-channel = "nightly-2024-01-01"
-
 [paths]
 yaml_tests = "tests/catalog"
 yaml_patterns = ["**/*.yml", "**/*.yaml"]
@@ -57,13 +53,6 @@ warnings_as_errors = false
 output_format = "table"
 "#;
     let config = TestCatalogConfig::from_toml(toml).unwrap();
-
-    // Verify toolchain section
-    assert_eq!(
-        config.toolchain.channel,
-        Some("nightly-2024-01-01".to_string())
-    );
-
     // Verify paths section
     assert_eq!(config.paths.yaml_tests, Some("tests/catalog".to_string()));
     assert_eq!(
@@ -74,28 +63,6 @@ output_format = "table"
     // Verify defaults section
     assert_eq!(config.defaults.warnings_as_errors, Some(false));
     assert_eq!(config.defaults.output_format, Some("table".to_string()));
-}
-
-/// Test that unknown fields in the toolchain section are rejected.
-#[test]
-fn test_config_rejects_unknown_toolchain_field() {
-    let toml = r#"
-[toolchain]
-channel = "nightly"
-unknown_field = "value"
-"#;
-    let result = TestCatalogConfig::from_toml(toml);
-    assert!(result.is_err());
-
-    // The error message should indicate the problem - check the full error chain
-    let err = result.unwrap_err();
-    let full_err = format!("{:?}", err);
-    // toml crate returns "unknown field `unknown_field`" in the error chain
-    assert!(
-        full_err.contains("unknown field") || full_err.contains("unknown_field"),
-        "Expected unknown field error in: {}",
-        full_err
-    );
 }
 
 /// Test that unknown fields in the paths section are rejected.
@@ -164,7 +131,6 @@ yaml_patterns = ["*.yml"]
 
     assert_eq!(config.paths.yaml_tests, Some("custom/tests".to_string()));
     assert_eq!(config.paths.yaml_patterns, Some(vec!["*.yml".to_string()]));
-    assert!(config.toolchain.channel.is_none());
 }
 
 /// Test parsing only the defaults section.
@@ -179,7 +145,6 @@ output_format = "json"
 
     assert_eq!(config.defaults.warnings_as_errors, Some(true));
     assert_eq!(config.defaults.output_format, Some("json".to_string()));
-    assert!(config.toolchain.channel.is_none());
 }
 
 // ============================================================================
@@ -258,21 +223,6 @@ fn test_output_format_configured() {
     assert_eq!(config.output_format(), Some("json"));
 }
 
-/// Test that toolchain_channel returns None by default.
-#[test]
-fn test_toolchain_channel_default() {
-    let config = TestCatalogConfig::default();
-    assert!(config.toolchain_channel().is_none());
-}
-
-/// Test that toolchain_channel returns the configured value.
-#[test]
-fn test_toolchain_channel_configured() {
-    let mut config = TestCatalogConfig::default();
-    config.toolchain.channel = Some("nightly-2024-06-15".to_string());
-    assert_eq!(config.toolchain_channel(), Some("nightly-2024-06-15"));
-}
-
 // ============================================================================
 // Serialization Tests
 // ============================================================================
@@ -281,9 +231,6 @@ fn test_toolchain_channel_configured() {
 #[test]
 fn test_config_to_toml() {
     let config = TestCatalogConfig {
-        toolchain: ToolchainConfig {
-            channel: Some("nightly".to_string()),
-        },
         paths: PathsConfig {
             yaml_tests: Some("tests".to_string()),
             yaml_patterns: None,
@@ -300,7 +247,6 @@ fn test_config_to_toml() {
     let toml = config.to_toml().unwrap();
 
     // Verify the TOML contains expected content
-    assert!(toml.contains("channel = \"nightly\""));
     assert!(toml.contains("yaml_tests = \"tests\""));
     assert!(toml.contains("warnings_as_errors = true"));
     assert!(toml.contains("output_format = \"json\""));
@@ -310,9 +256,6 @@ fn test_config_to_toml() {
 #[test]
 fn test_config_toml_roundtrip() {
     let original = TestCatalogConfig {
-        toolchain: ToolchainConfig {
-            channel: Some("nightly-2024-01-01".to_string()),
-        },
         paths: PathsConfig {
             yaml_tests: Some("tests/catalog".to_string()),
             yaml_patterns: Some(vec!["**/*.yml".to_string(), "**/*.yaml".to_string()]),
@@ -342,7 +285,7 @@ fn test_config_discovery_finds_file() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = temp_dir.path().join(CONFIG_FILE_NAME);
 
-    fs::write(&config_path, "[toolchain]\nchannel = \"nightly\"").unwrap();
+    fs::write(&config_path, "[paths]\nyaml_tests = \"tests/catalog\"").unwrap();
 
     let found = config::find_config_file(temp_dir.path());
     assert!(found.is_some());
@@ -382,8 +325,8 @@ fn test_config_load_from_workspace() {
     let config_path = temp_dir.path().join(CONFIG_FILE_NAME);
 
     let config_content = r#"
-[toolchain]
-channel = "nightly-2024-03-15"
+[paths]
+yaml_tests = "tests/catalog"
 
 [defaults]
 output_format = "json"
@@ -392,10 +335,7 @@ output_format = "json"
 
     let loaded = config::load_config(temp_dir.path(), None).unwrap();
 
-    assert_eq!(
-        loaded.toolchain.channel,
-        Some("nightly-2024-03-15".to_string())
-    );
+    assert_eq!(loaded.paths.yaml_tests, Some("tests/catalog".to_string()));
     assert_eq!(loaded.defaults.output_format, Some("json".to_string()));
 }
 
@@ -417,14 +357,14 @@ fn test_config_override_path() {
     // Create config in a non-standard location
     let custom_config = temp_dir.path().join("custom_config.toml");
     let config_content = r#"
-[toolchain]
-channel = "nightly-custom"
+[paths]
+yaml_tests = "custom/tests"
 "#;
     fs::write(&custom_config, config_content).unwrap();
 
     let loaded = config::load_config(temp_dir.path(), Some(&custom_config)).unwrap();
 
-    assert_eq!(loaded.toolchain.channel, Some("nightly-custom".to_string()));
+    assert_eq!(loaded.paths.yaml_tests, Some("custom/tests".to_string()));
 }
 
 /// Test that load_config with invalid override path returns error.
@@ -463,8 +403,8 @@ fn test_config_load_unknown_field() {
     let config_path = temp_dir.path().join(CONFIG_FILE_NAME);
 
     let config_content = r#"
-[toolchain]
-channel = "nightly"
+[paths]
+yaml_tests = "tests/catalog"
 unsupported = true
 "#;
     fs::write(&config_path, config_content).unwrap();
@@ -483,13 +423,13 @@ fn test_config_load_with_source_includes_path() {
     let temp_dir = TempDir::new().unwrap();
     let config_path = temp_dir.path().join(CONFIG_FILE_NAME);
 
-    fs::write(&config_path, "[toolchain]\nchannel = \"nightly\"").unwrap();
+    fs::write(&config_path, "[paths]\nyaml_tests = \"tests/catalog\"").unwrap();
 
     let loaded = config::load_config_with_source(temp_dir.path(), None).unwrap();
 
     assert!(loaded.source.is_some());
     assert_eq!(loaded.source.unwrap(), config_path);
-    assert_eq!(loaded.config.toolchain.channel, Some("nightly".to_string()));
+    assert_eq!(loaded.config.paths.yaml_tests, Some("tests/catalog".to_string()));
 }
 
 /// Test that load_config_with_source returns None source for defaults.
@@ -526,13 +466,13 @@ fn test_config_load_with_source_override() {
 #[test]
 fn test_config_defaults_applied() {
     let toml = r#"
-[toolchain]
-channel = "nightly"
+[paths]
+yaml_tests = "tests/catalog"
 "#;
     let config = TestCatalogConfig::from_toml(toml).unwrap();
 
     // Explicit value
-    assert_eq!(config.toolchain_channel(), Some("nightly"));
+    assert_eq!(config.paths.yaml_tests, Some("tests/catalog".to_string()));
 
     // Defaults should be applied
     assert_eq!(config.yaml_tests_dir(), DEFAULT_YAML_TESTS_DIR);
@@ -569,15 +509,12 @@ yaml_patterns = []
 fn test_config_with_comments() {
     let toml = r#"
 # This is a comment
-[toolchain]
-# Another comment
-channel = "nightly" # Inline comment
-
 [paths]
 # yaml_tests is optional
+yaml_tests = "tests/catalog" # Inline comment
 "#;
     let config = TestCatalogConfig::from_toml(toml).unwrap();
-    assert_eq!(config.toolchain.channel, Some("nightly".to_string()));
+    assert_eq!(config.paths.yaml_tests, Some("tests/catalog".to_string()));
 }
 
 /// Test that whitespace variations are handled.
@@ -585,17 +522,12 @@ channel = "nightly" # Inline comment
 fn test_config_whitespace_variations() {
     let toml = r#"
 
-[toolchain]
-
-channel="nightly"
-
 [paths]
 yaml_tests =   "tests/catalog"
 
 
 "#;
     let config = TestCatalogConfig::from_toml(toml).unwrap();
-    assert_eq!(config.toolchain.channel, Some("nightly".to_string()));
     assert_eq!(config.paths.yaml_tests, Some("tests/catalog".to_string()));
 }
 

@@ -62,8 +62,8 @@ fn unique_log(tmp: &TempDir, name: &str) -> PathBuf {
 // =============================================================================
 
 // Note: The following helper functions are reserved for future integration tests
-// that will require building actual rustdoc JSON. They are kept here for when
-// full integration testing is implemented.
+// that will require building actual source-based fixtures. They are kept here
+// for when full integration testing is implemented.
 //
 // - create_test_project(): Creates a project with lint violations
 // - create_clean_project(): Creates a project without lint violations
@@ -310,7 +310,7 @@ fn test_lint_exit_code_on_success() -> anyhow::Result<()> {
 ///
 /// This test would need actual test files with violations to trigger,
 /// but for now we verify the mechanism works with an empty workspace.
-/// The real integration test would require building rustdoc JSON first.
+/// The real integration test would require building source fixtures first.
 #[test]
 fn test_lint_exit_code_mechanism() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;

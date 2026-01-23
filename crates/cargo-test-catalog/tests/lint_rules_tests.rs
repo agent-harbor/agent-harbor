@@ -89,7 +89,7 @@ fn create_entry_with_tags(
             file: PathBuf::from(file),
             line,
         }),
-        origin: Origin::Rustdoc,
+        origin: Origin::Source,
         origin_ref: None,
     }
 }
