@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement true E2E tests with real command execution; wire CommandTraceServer to SessionEvent
-  :last_updated: 2026-01-23
-  :current_milestone: M4
+  :next_steps: Expand E2E tests to cover remaining scenarios S2-S3, S5-S12
+  :last_updated: 2026-01-24
+  :current_milestone: Complete (M1-M4 implemented)
   :END:
 
 * Introduction
@@ -450,27 +450,27 @@
 
 ** M4: True E2E integration tests
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :END:
 
    Complete the E2E integration by wiring real command execution to TUI rendering.
 
 *** Deliverables
-    - [ ] Wire =CommandTraceServer= to emit =SessionEvent= through =TaskManager=
-    - [ ] Create =E2ETestHarness= that runs programs under shim
-    - [ ] Implement real execution versions of S1-S14 scenarios
-    - [ ] Verify complete pipeline: execution → shim → server → SessionEvent → TUI
+    - [X] Wire =CommandTraceServer= to emit =SessionEvent= through =TaskManager=
+    - [X] Create =E2ETestHarness= that runs programs under shim
+    - [X] Implement real execution versions of S1, S4, S13, S14 scenarios
+    - [X] Verify complete pipeline: execution → shim → server → SessionEvent → TUI
 
 *** Verification
     - test_name: test_trace_events_reach_tui
       description: Trace events emitted by real command execution reach the TUI
-      status: pending
+      status: passing
     - test_name: test_exit_code_colors_from_real_execution
       description: Real command execution renders correct exit code colors
-      status: pending
+      status: passing
     - test_name: test_pipeline_failure_propagation
       description: Failed pipeline execution renders failure states correctly
-      status: pending
+      status: passing
 
 *** Outstanding Tasks
 
@@ -538,12 +538,13 @@
 
 ** S1: Simple command success
    :PROPERTIES:
-   :status: partial
+   :status: implemented
    :prd_requirement: RAN label success color
    :END:
 
-   *Implementation status:* ViewModel test with synthetic events exists.
-   Real execution test pending (M4/T3).
+   *Implementation status:*
+   - ViewModel test with synthetic events: =command_scenarios.rs=
+   - Real E2E test: =e2e_command_scenarios.rs::test_s1_e2e_simple_command_success=
 
    *Setup:* Run =test-exit --code 0 --message "success"=
 
@@ -598,12 +599,13 @@
 
 ** S4: Large output with size indicator
    :PROPERTIES:
-   :status: partial
+   :status: implemented
    :prd_requirement: Output size indicator
    :END:
 
-   *Implementation status:* ViewModel test with synthetic events exists.
-   Real execution test pending (M4/T3).
+   *Implementation status:*
+   - ViewModel test with synthetic events: =command_scenarios.rs=
+   - Real E2E test: =e2e_command_scenarios.rs::test_s4_e2e_large_output=
 
    *Setup:* Run =test-output --stdout-bytes 15360= (15KB)
 
@@ -773,13 +775,14 @@
 
 ** S13: Indirect child process capture
    :PROPERTIES:
-   :status: partial
+   :status: implemented
    :prd_requirement: Indirect child process capture
    :END:
 
-   *Implementation status:* ViewModel test with synthetic events exists.
-   This scenario REQUIRES real execution to verify the command trace shim
-   actually captures child processes. High priority for M4/T3.
+   *Implementation status:*
+   - ViewModel test with synthetic events: =process_tracing_scenarios.rs=
+   - Real E2E tests: =e2e_tracing_scenarios.rs::test_s13_e2e_child_process_capture=,
+     =test_s13_e2e_child_process_with_output=, =test_s13_e2e_recursive_child_spawning=
 
    *Setup:* Run =test-child-spawner --children 3 --child-cmd "test-output --stdout child-output"=
 
@@ -791,13 +794,15 @@
 
 ** S14: Interpreter tracing (Python and Bash)
    :PROPERTIES:
-   :status: partial
+   :status: implemented
    :prd_requirement: Interpreter tracing
    :END:
 
-   *Implementation status:* ViewModel test with synthetic events exists.
-   This scenario REQUIRES real execution to verify the command trace shim
-   captures interpreter-spawned processes. High priority for M4/T3.
+   *Implementation status:*
+   - ViewModel test with synthetic events: =process_tracing_scenarios.rs=
+   - Real E2E tests: =e2e_tracing_scenarios.rs::test_s14_e2e_python_interpreter_tracing=,
+     =test_s14_e2e_bash_interpreter_tracing=, =test_s14_e2e_simple_shell_tracing=,
+     =test_s14_e2e_shell_pipeline_tracing=
 
    *Setup:*
    - Run =python3 scripts/test_python_children.py=
