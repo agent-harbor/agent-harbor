@@ -269,7 +269,7 @@ test-live-gemini:
 # Run live Grok tests (M-Live-Grok)
 # Validates Grok adapter against grok.com with authenticated profile.
 test-live-grok:
-    cd electron-app && yarn test --project=unit --grep "Live Grok"
+    cd electron-app && yarn test --project=unit --grep "M-Live-Grok"
 
 # Run all live tests (framework + all services)
 # Runs the complete live integration test suite against real websites.
