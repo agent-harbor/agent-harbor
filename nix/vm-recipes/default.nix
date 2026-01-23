@@ -21,7 +21,10 @@
       inherit (pkgs.stdenv.hostPlatform) isLinux;
 
       # VM image fetchers for multi-OS testing
-      isoFetchers = import ./lib/iso-fetchers.nix { inherit pkgs; };
+      isoFetchers = import ./lib/iso-fetchers.nix {
+        inherit pkgs;
+        inherit (inputs) osx-kvm;
+      };
 
       # Ubuntu 24.04 (Noble Numbat) cloud image
       # URL: https://cloud-images.ubuntu.com/releases/noble/release/
@@ -40,6 +43,19 @@
         codename = "jammy";
         sha256 = "2cbbe814d84c9dc7d749ea0afda924d9e26f771a3f824b48f33cf3a438a21f4b";
       };
+
+      # macOS Ventura BaseSystem image
+      # Downloaded from Apple CDN via fetch-macOS-v2.py from OSX-KVM
+      # SHA256 verified from NixThePlanet reference implementation
+      # Version: macOS Ventura 13.x
+      macos-ventura-basesystem =
+        if isLinux then
+          isoFetchers.fetchMacOSBaseSystem {
+            release = "ventura";
+            sha256 = "sha256-Qy9Whu8pqHo+m6wHnCIqURAR53LYQKc0r87g9eHgnS4=";
+          }
+        else
+          null;
 
       # Linux VM builders for multi-OS testing (Linux only)
       # Import from nixos-modules for reusability across projects.
@@ -110,7 +126,12 @@
         inherit ubuntu-cloud-image-2404 ubuntu-cloud-image-2204;
       }
       // lib.optionalAttrs isLinux {
-        inherit ubuntu-2404-vm ubuntu-2404-vm-with-nix ubuntu-2404-vm-with-followerd;
+        inherit
+          macos-ventura-basesystem
+          ubuntu-2404-vm
+          ubuntu-2404-vm-with-nix
+          ubuntu-2404-vm-with-followerd
+          ;
       };
     };
 }
