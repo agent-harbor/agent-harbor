@@ -47,7 +47,7 @@ pub use agent_type::{AcpAgentType, AgentConfig};
 
 use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
 use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
 use ah_fs_snapshots_traits::SnapshotProviderKind;
 use anyhow::{Context, Result};
@@ -813,9 +813,9 @@ async fn monitor_session(
 
 /// Process a single event and record it in evidence.
 /// Returns true if the event indicates the session has completed.
-fn process_event(event: &TaskEvent, evidence: &mut EvidenceCollector) -> bool {
+fn process_event(event: &SessionEvent, evidence: &mut EvidenceCollector) -> bool {
     match event {
-        TaskEvent::RawAcpMessage { raw_json, .. } => {
+        SessionEvent::RawAcpMessage { raw_json, .. } => {
             // Record all ACP messages
             evidence.record_acp_message(raw_json);
 
@@ -833,12 +833,12 @@ fn process_event(event: &TaskEvent, evidence: &mut EvidenceCollector) -> bool {
             }
             false
         }
-        TaskEvent::Log { message, .. } => {
+        SessionEvent::Log { message, .. } => {
             // Record as stdout
             evidence.record_stdout(message);
             false
         }
-        TaskEvent::SandboxCommandStarted {
+        SessionEvent::SandboxCommandStarted {
             execution_id,
             command,
             ..
@@ -847,7 +847,7 @@ fn process_event(event: &TaskEvent, evidence: &mut EvidenceCollector) -> bool {
             evidence.record_stdout(&format!(">>> Command started: {}\n", command));
             false
         }
-        TaskEvent::SandboxCommandCompleted {
+        SessionEvent::SandboxCommandCompleted {
             execution_id,
             exit_code,
             ..
@@ -859,7 +859,7 @@ fn process_event(event: &TaskEvent, evidence: &mut EvidenceCollector) -> bool {
             ));
             false
         }
-        TaskEvent::Status { status, .. } => {
+        SessionEvent::Status { status, .. } => {
             debug!(status = ?status, "Status update");
             false
         }

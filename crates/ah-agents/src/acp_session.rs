@@ -13,14 +13,14 @@
 //! - **Agent Process**: Spawns and manages the ACP agent subprocess
 //! - **Message Rewriter**: Handles ID rewriting for multi-tenant isolation
 //! - **Terminal Executor**: Intercepts terminal/create and executes via PassthroughRecorder
-//! - **Event Translation**: Converts ACP messages to TaskEvents using ah-acp-bridge
+//! - **Event Translation**: Converts ACP messages to SessionEvents using ah-acp-bridge
 //!
 //! # Event Flow
 //!
 //! 1. Agent stdout → Parse ACP messages
 //! 2. Detect terminal/create → Intercept and execute via TerminalExecutor
-//! 3. Other ACP messages → Translate to TaskEvents via ah-acp-bridge
-//! 4. TaskEvents → Either buffer (pull mode) or forward to sinks (push mode)
+//! 3. Other ACP messages → Translate to SessionEvents via ah-acp-bridge
+//! 4. SessionEvents → Either buffer (pull mode) or forward to sinks (push mode)
 //!
 //! # Consumption Modes
 //!
@@ -48,7 +48,7 @@
 //! ```
 
 use ah_config_types::sandbox::SandboxConfig;
-use ah_core::task_manager::{OutputStats, TaskEvent};
+use ah_core::task_manager::{OutputStats, SessionEvent};
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySink, AgentActivitySource, SessionState};
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -71,7 +71,7 @@ use crate::terminal_interceptor::intercept_terminal_create;
 
 /// Type alias for the collection of event sinks.
 /// This simplifies the complex nested type used for push-mode event delivery.
-type SinkList = Arc<Mutex<Vec<Box<dyn AgentActivitySink<TaskEvent>>>>>;
+type SinkList = Arc<Mutex<Vec<Box<dyn AgentActivitySink<SessionEvent>>>>>;
 
 /// Configuration for an ACP agent session.
 #[derive(Debug, Clone)]
@@ -108,7 +108,7 @@ pub struct AcpSessionConfig {
     pub event_cache_size: usize,
 
     /// Optional path to task manager socket for direct event forwarding
-    /// When specified, TaskEvents will be forwarded to this socket for
+    /// When specified, SessionEvents will be forwarded to this socket for
     /// integration with LocalTaskManager or RestTaskManager
     pub task_manager_socket: Option<PathBuf>,
 }
@@ -165,7 +165,7 @@ pub struct AcpAgentSession {
     config: AcpSessionConfig,
 
     /// Event buffer for pull mode (when no sinks attached)
-    event_buffer: Arc<Mutex<VecDeque<TaskEvent>>>,
+    event_buffer: Arc<Mutex<VecDeque<SessionEvent>>>,
 
     /// Attached sinks for push mode
     sinks: SinkList,
@@ -304,7 +304,7 @@ impl AcpAgentSession {
     pub async fn start(&mut self) -> Result<()> {
         // Update state to Initializing
         self.entry.set_state(SessionState::Initializing).await;
-        self.emit_event(TaskEvent::Status {
+        self.emit_event(SessionEvent::Status {
             status: ah_domain_types::TaskState::Running,
             ts: Utc::now(),
         })
@@ -773,14 +773,14 @@ impl AcpAgentSession {
 
     /// Get translated events cache for semantic queries.
     ///
-    /// Returns a copy of all translated TaskEvents currently in the cache.
-    /// The cache contains TaskEvents translated from ACP messages, bounded by
+    /// Returns a copy of all translated SessionEvents currently in the cache.
+    /// The cache contains SessionEvents translated from ACP messages, bounded by
     /// the configured event_cache_size.
     ///
     /// # Returns
     ///
-    /// A vector of TaskEvents in chronological order.
-    pub async fn get_translated_events(&self) -> Vec<TaskEvent> {
+    /// A vector of SessionEvents in chronological order.
+    pub async fn get_translated_events(&self) -> Vec<SessionEvent> {
         self.entry.get_events().await
     }
 
@@ -788,7 +788,7 @@ impl AcpAgentSession {
     ///
     /// This task reads lines from the shared process's message router via
     /// the stdout_receiver channel, parses ACP messages, intercepts terminal/create
-    /// requests, and emits TaskEvents.
+    /// requests, and emits SessionEvents.
     async fn spawn_shared_output_processor(&self) {
         let session_id = self.entry.session_id().to_string();
         let state = self.entry.state_handle();
@@ -864,7 +864,7 @@ impl AcpAgentSession {
     /// Spawn a background task to process agent output.
     ///
     /// This task reads lines from the agent's stdout, parses ACP messages,
-    /// intercepts terminal/create requests, and emits TaskEvents.
+    /// intercepts terminal/create requests, and emits SessionEvents.
     async fn spawn_output_processor(
         &self,
         mut stdout_reader: FramedRead<tokio::process::ChildStdout, LinesCodec>,
@@ -963,7 +963,7 @@ impl AcpAgentSession {
     /// Process a line from agent stdout (static version for spawn).
     ///
     /// This parses the line as a JSON-RPC message, checks for terminal/create
-    /// interception, rewrites IDs, and emits TaskEvents.
+    /// interception, rewrites IDs, and emits SessionEvents.
     ///
     /// When broadcast mode is enabled, this also:
     /// - Stores raw JSON in backlog BEFORE transformation
@@ -977,13 +977,13 @@ impl AcpAgentSession {
         message_rewriter: &Arc<Mutex<MessageRewriter>>,
         terminal_executor: &Arc<Mutex<TerminalCommandExecutor>>,
         workspace_dir: &Option<PathBuf>,
-        event_buffer: &Arc<Mutex<VecDeque<TaskEvent>>>,
+        event_buffer: &Arc<Mutex<VecDeque<SessionEvent>>>,
         sinks: &SinkList,
         event_notify: &Arc<Notify>,
         entry: &UnifiedSessionEntry,
         agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
     ) {
-        // Use the unified helper to add message to backlog and translate to TaskEvents
+        // Use the unified helper to add message to backlog and translate to SessionEvents
         // This replaces the inline backlog + translation code that was here
         let translated_events = entry.add_message_with_translation(line).await;
 
@@ -1012,11 +1012,11 @@ impl AcpAgentSession {
         {
             match intercept_result {
                 Ok(result) => {
-                    // Parse the handler_data (which contains TaskEvent as JSON from SessionHandler)
-                    // and convert it back to a TaskEvent
+                    // Parse the handler_data (which contains SessionEvent as JSON from SessionHandler)
+                    // and convert it back to a SessionEvent
                     if let Some(event_json) = result.handler_data {
-                        // Convert JSON to TaskEvent::SandboxCommandStarted
-                        let event = TaskEvent::SandboxCommandStarted {
+                        // Convert JSON to SessionEvent::SandboxCommandStarted
+                        let event = SessionEvent::SandboxCommandStarted {
                             execution_id: result.execution_id.clone(),
                             command: event_json
                                 .get("command")
@@ -1108,7 +1108,7 @@ impl AcpAgentSession {
                             });
 
                         // Emit SandboxCommandCompleted event
-                        let event = TaskEvent::SandboxCommandCompleted {
+                        let event = SessionEvent::SandboxCommandCompleted {
                             execution_id: execution_id.clone(),
                             exit_code,
                             signal: None,
@@ -1272,7 +1272,7 @@ impl AcpAgentSession {
         }
 
         // Emit RawAcpMessage event for passthrough (always preserved for consumers)
-        let raw_event = TaskEvent::RawAcpMessage {
+        let raw_event = SessionEvent::RawAcpMessage {
             raw_json: if modified {
                 serde_json::to_string(&val).unwrap_or_else(|_| line.to_string())
             } else {
@@ -1293,7 +1293,7 @@ impl AcpAgentSession {
     }
 
     /// Emit an event (either buffer or push to sinks).
-    async fn emit_event(&self, event: TaskEvent) {
+    async fn emit_event(&self, event: SessionEvent) {
         Self::emit_event_static(
             event,
             &self.event_buffer,
@@ -1306,8 +1306,8 @@ impl AcpAgentSession {
 
     /// Emit an event (static version for spawn).
     async fn emit_event_static(
-        event: TaskEvent,
-        event_buffer: &Arc<Mutex<VecDeque<TaskEvent>>>,
+        event: SessionEvent,
+        event_buffer: &Arc<Mutex<VecDeque<SessionEvent>>>,
         sinks: &SinkList,
         event_notify: &Arc<Notify>,
         session_id: &str,
@@ -1357,7 +1357,7 @@ impl Drop for AcpAgentSession {
     }
 }
 
-impl AgentActivitySource<TaskEvent> for AcpAgentSession {
+impl AgentActivitySource<SessionEvent> for AcpAgentSession {
     fn session_id(&self) -> &str {
         self.entry.session_id()
     }
@@ -1395,12 +1395,12 @@ impl AgentActivitySource<TaskEvent> for AcpAgentSession {
         }
     }
 
-    fn poll_event(&mut self) -> Option<TaskEvent> {
+    fn poll_event(&mut self) -> Option<SessionEvent> {
         // Non-async poll - use try_lock
         self.event_buffer.try_lock().ok()?.pop_front()
     }
 
-    fn attach_sink(&mut self, sink: Box<dyn AgentActivitySink<TaskEvent>>) {
+    fn attach_sink(&mut self, sink: Box<dyn AgentActivitySink<SessionEvent>>) {
         // Use try_lock for non-async context
         if let Ok(mut sinks) = self.sinks.try_lock() {
             sinks.push(sink);
@@ -1454,7 +1454,7 @@ mod tests {
 
         // Emit an event
         session
-            .emit_event(TaskEvent::Log {
+            .emit_event(SessionEvent::Log {
                 level: ah_domain_types::LogLevel::Info,
                 message: "test message".to_string(),
                 tool_execution_id: None,

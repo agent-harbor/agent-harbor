@@ -1074,7 +1074,7 @@ fn timed_notifications_from_actions(
                 )),
             }),
             AcpAction::FileReads(reads) => {
-                // Emit notifications for each file read with metadata for translation to TaskEvent::FileRead
+                // Emit notifications for each file read with metadata for translation to SessionEvent::FileRead
                 tracing::debug!(
                     "timed_notifications: Processing FileReads with {} files",
                     reads.files.len()
@@ -1626,7 +1626,7 @@ fn actions_to_notifications(
             }
             AcpAction::FileReads(reads) => {
                 file_reads.push(reads.clone());
-                // Emit SessionUpdate notifications for each file read so they can be translated to TaskEvent::FileRead
+                // Emit SessionUpdate notifications for each file read so they can be translated to SessionEvent::FileRead
                 tracing::debug!(
                     "Processing AcpAction::FileReads with {} files",
                     reads.files.len()
@@ -1652,7 +1652,7 @@ fn actions_to_notifications(
             }
             AcpAction::UpdateFileEdit { edit } => {
                 file_writes.push(edit.clone());
-                // Emit an AgentMessageChunk with file edit metadata so it can be translated to TaskEvent::FileEdit
+                // Emit an AgentMessageChunk with file edit metadata so it can be translated to SessionEvent::FileEdit
                 Some(SessionUpdate::AgentMessageChunk {
                     content: ContentBlock::Text(TextContent {
                         annotations: None,
@@ -2217,7 +2217,7 @@ impl ScenarioAgent {
                 "// mock-agent wrote {} lines (+{}) (-{})\n",
                 edit.path, edit.lines_added, edit.lines_removed
             );
-            // Include file edit metadata so ah-acp-bridge can emit TaskEvent::FileEdit
+            // Include file edit metadata so ah-acp-bridge can emit SessionEvent::FileEdit
             let meta = serde_json::json!({
                 "is_file_edit": true,
                 "lines_added": edit.lines_added,

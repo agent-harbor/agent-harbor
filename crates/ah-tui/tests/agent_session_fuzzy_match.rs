@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod support;
-use ah_core::TaskEvent;
+use ah_core::SessionEvent;
 use chrono::Utc;
 use support::vm_with_events;
 
@@ -18,7 +18,7 @@ fn make_settings() -> insta::Settings {
 fn renders_fuzzy_matched_user_input() {
     let _guard = make_settings().bind_to_scope();
 
-    let initial_events = vec![TaskEvent::Thought {
+    let initial_events = vec![SessionEvent::Thought {
         thought: "Initial thought".into(),
         reasoning: None,
         ts: Utc::now(),
@@ -56,12 +56,12 @@ fn renders_fuzzy_matched_user_input() {
     // "Please analyze this code for me." (32 chars)
     // Distance = 1. Similarity = 1 - 1/32 = 0.968 > 0.95.
     let server_content = "Please analyze this code for me.";
-    let user_input_event = TaskEvent::UserInput {
+    let user_input_event = SessionEvent::UserInput {
         author: "User".into(),          // Different author
         content: server_content.into(), // Slightly different content
         ts: Utc::now(),
     };
-    vm.handle_task_event(&user_input_event);
+    vm.handle_session_event(&user_input_event);
 
     // Verify confirmation and update
     if let Some(ah_tui::view_model::task_execution::AgentActivityRow::UserInput {

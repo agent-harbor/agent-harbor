@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod support;
-use ah_core::TaskEvent;
+use ah_core::SessionEvent;
 
 use chrono::Utc;
 use support::{STANDARD_THEMES, STANDARD_VIEWPORTS, render_snapshot_with_theme, vm_with_events};
@@ -34,7 +34,7 @@ fn renders_interleaved_events_and_user_input() {
     let _guard = make_settings().bind_to_scope();
 
     // 1. Initial events
-    let initial_events = vec![TaskEvent::Thought {
+    let initial_events = vec![SessionEvent::Thought {
         thought: "Initial thought".into(),
         reasoning: None,
         ts: Utc::now(),
@@ -104,14 +104,14 @@ fn renders_interleaved_events_and_user_input() {
     assert_snapshots_all_sizes_and_themes("agent_activity_interleaved_2_unconfirmed", &vm);
 
     // 4. Simulate the system processing the input and emitting a UserInput event
-    // The handle_task_event logic should find the unconfirmed row and mark it confirmed.
+    // The handle_session_event logic should find the unconfirmed row and mark it confirmed.
 
-    let user_input_event = TaskEvent::UserInput {
+    let user_input_event = SessionEvent::UserInput {
         author: "You".into(), // Must match for reconciliation
         content: "Hello".into(),
         ts: Utc::now(),
     };
-    vm.handle_task_event(&user_input_event);
+    vm.handle_session_event(&user_input_event);
 
     // Verify that we STILL have exactly 2 rows (no new row added)
     assert_eq!(
@@ -134,14 +134,14 @@ fn renders_interleaved_events_and_user_input() {
     assert_snapshots_all_sizes_and_themes("agent_activity_interleaved_3_confirmed", &vm);
 
     // 5. More agent events follow
-    let follow_up_events = vec![TaskEvent::Thought {
+    let follow_up_events = vec![SessionEvent::Thought {
         thought: "I heard you say Hello".into(),
         reasoning: None,
         ts: Utc::now(),
     }];
 
     for event in follow_up_events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
 
     // Snapshots are stored in `crates/ah-tui/tests/{snapshot}.snap.svg/`

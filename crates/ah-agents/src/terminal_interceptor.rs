@@ -10,7 +10,7 @@
 //! 1. Detects terminal/create requests from ACP messages
 //! 2. Executes the command via TerminalCommandExecutor
 //! 3. Rewrites the response to use a follower command
-//! 4. Generates TaskEvent for event tracking
+//! 4. Generates SessionEvent for event tracking
 //!
 //! # Usage
 //!
@@ -69,7 +69,7 @@ use crate::terminal_executor::TerminalCommandExecutor;
 /// Contains all the information needed to handle the interception:
 /// - The execution ID for tracking
 /// - The socket path for follower attachment
-/// - Handler-specific data (TaskEvent for session, rewritten params for access_point)
+/// - Handler-specific data (SessionEvent for session, rewritten params for access_point)
 #[derive(Debug, Clone)]
 pub struct TerminalInterceptResult {
     /// The execution ID assigned to this terminal
@@ -77,7 +77,7 @@ pub struct TerminalInterceptResult {
     /// Path to the session socket for follower attachment
     pub socket_path: PathBuf,
     /// Handler-specific data returned by on_execution_start
-    /// - For SessionHandler: Contains TaskEvent as JSON
+    /// - For SessionHandler: Contains SessionEvent as JSON
     /// - For AccessPointHandler: Contains rewritten params
     pub handler_data: Option<Value>,
 }
@@ -114,7 +114,7 @@ impl std::error::Error for TerminalInterceptError {}
 ///
 /// # Implementations
 ///
-/// - `SessionHandler`: Emits TaskEvents for AcpAgentSession
+/// - `SessionHandler`: Emits SessionEvents for AcpAgentSession
 /// - `AccessPointHandler`: Builds follower command responses for access_point
 /// - `TuiHandler`: Delegates to local execution for TUI clients (future)
 #[async_trait]
@@ -132,7 +132,7 @@ pub trait TerminalInterceptionHandler: Send {
     /// # Returns
     ///
     /// An optional value to be used by the caller. The type depends on the handler:
-    /// - `SessionHandler`: Returns `Some(TaskEvent)` to emit
+    /// - `SessionHandler`: Returns `Some(SessionEvent)` to emit
     /// - `AccessPointHandler`: Returns `Some(Value)` with rewritten response
     /// - Returns `None` if no action is needed
     async fn on_execution_start(
@@ -156,7 +156,7 @@ pub trait TerminalInterceptionHandler: Send {
     /// # Returns
     ///
     /// An optional value to be used by the caller. The type depends on the handler:
-    /// - `SessionHandler`: Returns `Some(TaskEvent)` to emit
+    /// - `SessionHandler`: Returns `Some(SessionEvent)` to emit
     /// - `AccessPointHandler`: Returns `None` (completion handled internally)
     async fn on_execution_complete(
         &mut self,
@@ -167,7 +167,7 @@ pub trait TerminalInterceptionHandler: Send {
     ) -> Option<Value>;
 }
 
-/// Handler for AcpAgentSession - emits TaskEvents.
+/// Handler for AcpAgentSession - emits SessionEvents.
 ///
 /// This handler is used by `AcpAgentSession` to emit `SandboxCommandStarted`
 /// and `SandboxCommandCompleted` events for terminal executions.
@@ -183,7 +183,7 @@ impl TerminalInterceptionHandler for SessionHandler {
         command: &str,
         cwd: &Path,
     ) -> Option<Value> {
-        // Build TaskEvent as JSON Value
+        // Build SessionEvent as JSON Value
         let event = json!({
             "type": "SandboxCommandStarted",
             "execution_id": execution_id,
@@ -202,7 +202,7 @@ impl TerminalInterceptionHandler for SessionHandler {
         exit_code: Option<i32>,
         stats: ah_core::task_manager::OutputStats,
     ) -> Option<Value> {
-        // Build TaskEvent as JSON Value
+        // Build SessionEvent as JSON Value
         let event = json!({
             "type": "SandboxCommandCompleted",
             "execution_id": execution_id,
@@ -513,7 +513,7 @@ mod tests {
             assert!(result.is_some());
             let data = result.unwrap();
 
-            // Verify the structure matches TaskEvent::SandboxCommandStarted
+            // Verify the structure matches SessionEvent::SandboxCommandStarted
             assert_eq!(
                 data.get("type").and_then(|t| t.as_str()),
                 Some("SandboxCommandStarted")
@@ -615,11 +615,11 @@ mod tests {
 
             let intercept_result = result.unwrap();
 
-            // Verify handler_data is present (SessionHandler returns TaskEvent as JSON)
+            // Verify handler_data is present (SessionHandler returns SessionEvent as JSON)
             assert!(intercept_result.handler_data.is_some());
             let handler_data = intercept_result.handler_data.unwrap();
 
-            // Verify the structure matches TaskEvent::SandboxCommandStarted
+            // Verify the structure matches SessionEvent::SandboxCommandStarted
             assert_eq!(
                 handler_data.get("type").and_then(|t| t.as_str()),
                 Some("SandboxCommandStarted")

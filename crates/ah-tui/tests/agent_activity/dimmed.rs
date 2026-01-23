@@ -55,7 +55,7 @@ fn test_settings() -> Settings {
 
 fn vm_with_events(
     title: &str,
-    events: Vec<ah_core::TaskEvent>,
+    events: Vec<ah_core::SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -67,7 +67,7 @@ fn vm_with_events(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -343,24 +343,24 @@ fn get_bg_color_at(buffer: &Buffer, x: u16, y: u16) -> Option<Color> {
 }
 
 /// Create a timeline with multiple events for testing dimming scenarios.
-fn create_timeline_for_dimming(event_count: usize) -> Vec<ah_core::TaskEvent> {
+fn create_timeline_for_dimming(event_count: usize) -> Vec<ah_core::SessionEvent> {
     let mut events = Vec::new();
 
-    events.push(ah_core::TaskEvent::UserInput {
+    events.push(ah_core::SessionEvent::UserInput {
         author: "you".into(),
         content: "Fix the authentication bug".into(),
         ts: chrono::Utc::now(),
     });
 
     for i in 0..event_count.saturating_sub(2) {
-        events.push(ah_core::TaskEvent::Thought {
+        events.push(ah_core::SessionEvent::Thought {
             thought: format!("Analyzing step {} of the fix", i + 1),
             reasoning: None,
             ts: chrono::Utc::now(),
         });
     }
 
-    events.push(ah_core::TaskEvent::ToolUse {
+    events.push(ah_core::SessionEvent::ToolUse {
         tool_name: "cargo test".into(),
         tool_execution_id: "dimmed-test-tool".into(),
         tool_args: "{}".into(),
@@ -1017,29 +1017,29 @@ fn test_dimmed_different_card_types_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Please analyze the codebase".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "I will start by examining the project structure".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "ls -la".into(),
             tool_execution_id: "ls-1".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Completed,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "The project has a standard Rust layout".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo test".into(),
             tool_execution_id: "test-1".into(),
             tool_args: "{}".into(),

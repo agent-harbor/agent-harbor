@@ -51,7 +51,7 @@ fn test_settings() -> Settings {
 
 fn vm_with_events(
     title: &str,
-    events: Vec<ah_core::TaskEvent>,
+    events: Vec<ah_core::SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -63,7 +63,7 @@ fn vm_with_events(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -303,24 +303,24 @@ fn assert_snapshots_all_sizes_and_themes(base: &str, vm: &AgentSessionViewModel)
 }
 
 /// Create a timeline with multiple events for testing fork tooltip positioning.
-fn create_timeline_for_fork(event_count: usize) -> Vec<ah_core::TaskEvent> {
+fn create_timeline_for_fork(event_count: usize) -> Vec<ah_core::SessionEvent> {
     let mut events = Vec::new();
 
-    events.push(ah_core::TaskEvent::UserInput {
+    events.push(ah_core::SessionEvent::UserInput {
         author: "you".into(),
         content: "Fix the authentication bug".into(),
         ts: chrono::Utc::now(),
     });
 
     for i in 0..event_count.saturating_sub(2) {
-        events.push(ah_core::TaskEvent::Thought {
+        events.push(ah_core::SessionEvent::Thought {
             thought: format!("Analyzing step {} of the fix", i + 1),
             reasoning: None,
             ts: chrono::Utc::now(),
         });
     }
 
-    events.push(ah_core::TaskEvent::ToolUse {
+    events.push(ah_core::SessionEvent::ToolUse {
         tool_name: "cargo test".into(),
         tool_execution_id: "fork-test-tool".into(),
         tool_args: "{}".into(),

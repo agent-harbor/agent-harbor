@@ -5,7 +5,7 @@
 //! `acp_round_trip` scenario. Covers json-normalized output and headless
 //! recording to ensure milestone 1 parity.
 
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent;
 use ah_recorder::replay::{InterleavedItem, create_branch_points};
 use serde_json::Value;
 use std::{path::PathBuf, process::Command};
@@ -35,15 +35,15 @@ fn create_test_run_dir(test_name: &str) -> PathBuf {
     test_run_dir
 }
 
-fn parse_task_events_from_stdout(stdout: &str) -> Vec<TaskEvent> {
+fn parse_task_events_from_stdout(stdout: &str) -> Vec<SessionEvent> {
     stdout
         .lines()
-        .filter_map(|line| serde_json::from_str::<TaskEvent>(line).ok())
+        .filter_map(|line| serde_json::from_str::<SessionEvent>(line).ok())
         .collect()
 }
 
-fn assert_round_trip_events(events: &[TaskEvent]) {
-    let pos = |pred: fn(&TaskEvent) -> bool, label: &str| {
+fn assert_round_trip_events(events: &[SessionEvent]) {
+    let pos = |pred: fn(&SessionEvent) -> bool, label: &str| {
         events.iter().position(pred).unwrap_or_else(|| panic!("expected {label} event"))
     };
 
@@ -52,15 +52,15 @@ fn assert_round_trip_events(events: &[TaskEvent]) {
     // Plans come through as Log events from the ACP translation (sessionUpdate::plan).
     pos(
         |ev| {
-            matches!(ev, TaskEvent::Log { message, .. } if message.contains("Plan:") && message.contains("entries"))
-                || matches!(ev, TaskEvent::Thought { thought, .. } if thought.contains("Plan"))
+            matches!(ev, SessionEvent::Log { message, .. } if message.contains("Plan:") && message.contains("entries"))
+                || matches!(ev, SessionEvent::Thought { thought, .. } if thought.contains("Plan"))
         },
         "plan event (Log or Thought)",
     );
 
     // Tool 1: list-dir (directory listing)
     pos(
-        |ev| matches!(ev, TaskEvent::ToolUse { tool_execution_id, .. } if tool_execution_id == "list-dir"),
+        |ev| matches!(ev, SessionEvent::ToolUse { tool_execution_id, .. } if tool_execution_id == "list-dir"),
         "tool use list-dir",
     );
 
@@ -68,8 +68,8 @@ fn assert_round_trip_events(events: &[TaskEvent]) {
     // File operations come through as RawAcpMessage (fs/write_text_file) or FileEdit events.
     pos(
         |ev| {
-            matches!(ev, TaskEvent::FileEdit { file_path, .. } if file_path.contains("acp_round_trip"))
-                || matches!(ev, TaskEvent::RawAcpMessage { raw_json, method, .. }
+            matches!(ev, SessionEvent::FileEdit { file_path, .. } if file_path.contains("acp_round_trip"))
+                || matches!(ev, SessionEvent::RawAcpMessage { raw_json, method, .. }
                     if method.as_ref().map(|m| m.as_str()) == Some("fs/write_text_file")
                         && raw_json.contains("acp_round_trip"))
         },
@@ -79,7 +79,7 @@ fn assert_round_trip_events(events: &[TaskEvent]) {
     // Tool result from any of the 3 tools
     pos(
         |ev| {
-            matches!(ev, TaskEvent::ToolResult { tool_execution_id, .. } if
+            matches!(ev, SessionEvent::ToolResult { tool_execution_id, .. } if
                 tool_execution_id == "list-dir" ||
                 tool_execution_id == "run-unit-tests" ||
                 tool_execution_id == "run-integration-tests"
@@ -91,15 +91,15 @@ fn assert_round_trip_events(events: &[TaskEvent]) {
     // Permission requests come through as RawAcpMessage (session/request_permission) or Log events.
     pos(
         |ev| {
-            matches!(ev, TaskEvent::Log { message, .. } if message.contains("permission"))
-                || matches!(ev, TaskEvent::RawAcpMessage { method, .. }
+            matches!(ev, SessionEvent::Log { message, .. } if message.contains("permission"))
+                || matches!(ev, SessionEvent::RawAcpMessage { method, .. }
                     if method.as_ref().map(|m| m.as_str()) == Some("session/request_permission"))
         },
         "permission event (Log or RawAcpMessage)",
     );
 }
 
-/// Tests ACP round-trip produces expected JSON-normalized TaskEvents.
+/// Tests ACP round-trip produces expected JSON-normalized SessionEvents.
 #[test]
 fn acp_round_trip_json_normalized() {
     if cfg!(windows) {

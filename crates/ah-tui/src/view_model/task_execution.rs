@@ -5,7 +5,7 @@
 
 // No super imports needed here; remove unused imports
 use crate::settings::Settings;
-use ah_core::TaskEvent;
+use ah_core::SessionEvent;
 use ah_domain_types::task::ToolStatus;
 use ah_domain_types::{AgentChoice, TaskExecution, TaskState};
 use tracing::{debug, trace};
@@ -163,16 +163,16 @@ pub struct TaskExecutionViewModel {
 }
 
 impl TaskExecutionViewModel {
-    /// Process a TaskEvent directly on this task card
+    /// Process a SessionEvent directly on this task card
     /// This is the core event processing logic that can be called directly
-    pub fn process_task_event(&mut self, event: TaskEvent, settings: &Settings) {
+    pub fn process_task_event(&mut self, event: SessionEvent, settings: &Settings) {
         trace!(
             "Processing task event directly on active task {}: {:?}",
             self.id, event
         );
 
         // Handle status changes that affect the entire task
-        if let TaskEvent::Status { status, .. } = &event {
+        if let SessionEvent::Status { status, .. } = &event {
             // Update the task's state based on the status
             use ah_domain_types::task::TaskState;
 
@@ -251,17 +251,17 @@ impl TaskExecutionViewModel {
     }
 }
 
-/// Process a TaskEvent to update activity rows.
+/// Process a SessionEvent to update activity rows.
 /// Returns true if the rows were modified (requiring a redraw).
 pub fn process_activity_event(
     activity_entries: &mut Vec<AgentActivityRow>,
-    event: &TaskEvent,
+    event: &SessionEvent,
     max_rows: usize,
 ) -> bool {
     let mut modified = false;
 
     match event {
-        TaskEvent::Thought { thought, .. } => {
+        SessionEvent::Thought { thought, .. } => {
             // Skip empty thoughts as they provide no value in the UI
             if thought.trim().is_empty() {
                 tracing::debug!("Skipping empty Thought event");
@@ -289,7 +289,7 @@ pub fn process_activity_event(
 
             modified = true;
         }
-        TaskEvent::FileEdit {
+        SessionEvent::FileEdit {
             file_path,
             lines_added,
             lines_removed,
@@ -306,7 +306,7 @@ pub fn process_activity_event(
             activity_entries.push(activity_entry);
             modified = true;
         }
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name,
             tool_execution_id,
             status,
@@ -324,7 +324,7 @@ pub fn process_activity_event(
             activity_entries.push(activity_entry);
             modified = true;
         }
-        TaskEvent::Log {
+        SessionEvent::Log {
             message,
             tool_execution_id: Some(tool_exec_id),
             ..
@@ -343,7 +343,7 @@ pub fn process_activity_event(
                 debug!("Log message for unknown tool execution ID: {}", tool_exec_id);
             }
         }
-        TaskEvent::Log {
+        SessionEvent::Log {
             message,
             tool_execution_id: None,
             level,
@@ -368,7 +368,7 @@ pub fn process_activity_event(
             activity_entries.push(activity_entry);
             modified = true;
         }
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name: _,
             tool_output,
             tool_execution_id,
@@ -404,10 +404,10 @@ pub fn process_activity_event(
                 );
             }
         }
-        TaskEvent::Status { .. } => {
+        SessionEvent::Status { .. } => {
             // Status events are handled by the caller or ignored for activity rows
         }
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author, content, ..
         } => {
             // Check if we have an unconfirmed user input with the same content
@@ -464,7 +464,7 @@ pub fn process_activity_event(
                 modified = true;
             }
         }
-        TaskEvent::SandboxCommandStarted {
+        SessionEvent::SandboxCommandStarted {
             execution_id,
             command,
             ..
@@ -481,7 +481,7 @@ pub fn process_activity_event(
             activity_entries.push(activity_entry);
             modified = true;
         }
-        TaskEvent::SandboxCommandCompleted {
+        SessionEvent::SandboxCommandCompleted {
             execution_id,
             exit_code,
             ..
@@ -507,13 +507,94 @@ pub fn process_activity_event(
                 modified = true;
             }
         }
-        TaskEvent::FileRead { .. } => {
+        SessionEvent::FileRead { .. } => {
             // File read events are logged but don't produce activity rows
             // They are tracked for monitoring and debugging purposes
         }
-        TaskEvent::RawAcpMessage { .. } => {
+        SessionEvent::RawAcpMessage { .. } => {
             // Raw ACP messages are infrastructure events not displayed in the activity log
             // They are used for passthrough in access point mode
+        }
+        SessionEvent::CommandStart {
+            execution_id,
+            executable,
+            args,
+            pid,
+            ..
+        } => {
+            // Fine-grained command start from the trace shim
+            // Display as a tool use entry with the executable as the tool name
+            let command_str = if args.is_empty() {
+                executable.clone()
+            } else {
+                format!("{} {}", executable, args.join(" "))
+            };
+            let activity_entry = AgentActivityRow::ToolUse {
+                tool_name: format!("cmd[{}]", pid),
+                tool_execution_id: execution_id.clone(),
+                last_line: Some(command_str),
+                completed: false,
+                status: ah_domain_types::ToolStatus::Started,
+                pipeline: None,
+            };
+            activity_entries.push(activity_entry);
+            modified = true;
+        }
+        SessionEvent::CommandChunk {
+            execution_id,
+            data,
+            is_stderr,
+            ..
+        } => {
+            // Update the corresponding command entry with the latest output line
+            if let Some(AgentActivityRow::ToolUse {
+                ref mut last_line, ..
+            }) = activity_entries.iter_mut().rev().find(|entry| {
+                matches!(entry, AgentActivityRow::ToolUse { tool_execution_id: exec_id, .. } if exec_id == execution_id)
+            }) {
+                // Convert bytes to string and get the last meaningful line
+                let output = String::from_utf8_lossy(data);
+                let prefix = if *is_stderr { "! " } else { "" };
+                if let Some(line) = output.lines().rfind(|l| !l.is_empty()) {
+                    *last_line = Some(format!("{}{}", prefix, line));
+                    modified = true;
+                }
+            }
+        }
+        SessionEvent::CommandEnd {
+            execution_id,
+            exit_code,
+            signal,
+            ..
+        } => {
+            // Mark the command as completed
+            if let Some(AgentActivityRow::ToolUse {
+                ref mut completed,
+                ref mut status,
+                ref mut last_line,
+                ..
+            }) = activity_entries.iter_mut().rev().find(|entry| {
+                matches!(entry, AgentActivityRow::ToolUse { tool_execution_id: exec_id, .. } if exec_id == execution_id)
+            }) {
+                *completed = true;
+                *status = match (exit_code, signal) {
+                    (Some(0), _) => ah_domain_types::ToolStatus::Completed,
+                    (_, Some(sig)) => {
+                        if last_line.is_none() {
+                            *last_line = Some(format!("killed by signal {}", sig));
+                        }
+                        ah_domain_types::ToolStatus::Failed
+                    }
+                    (Some(code), None) => {
+                        if last_line.is_none() {
+                            *last_line = Some(format!("exit code: {}", code));
+                        }
+                        ah_domain_types::ToolStatus::Failed
+                    }
+                    (None, None) => ah_domain_types::ToolStatus::Failed,
+                };
+                modified = true;
+            }
         }
     };
 

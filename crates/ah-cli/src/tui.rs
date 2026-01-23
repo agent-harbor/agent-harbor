@@ -238,7 +238,7 @@ pub enum TuiSubcommands {
         session_home: Option<std::path::PathBuf>,
         /// Path to task manager socket for direct event forwarding
         ///
-        /// When specified, ACP TaskEvents will be forwarded to this socket for
+        /// When specified, ACP SessionEvents will be forwarded to this socket for
         /// integration with LocalTaskManager or RestTaskManager
         #[arg(long = "task-manager-socket", env = "AH_TASK_MANAGER_SOCKET")]
         task_manager_socket: Option<std::path::PathBuf>,
@@ -992,7 +992,7 @@ impl TuiArgs {
 /// Provides empty streams and rejects launch/save operations.
 #[derive(Debug)]
 struct NullTaskManager {
-    tx: broadcast::Sender<ah_core::task_manager::TaskEvent>,
+    tx: broadcast::Sender<ah_core::task_manager::SessionEvent>,
 }
 
 impl NullTaskManager {
@@ -1020,7 +1020,7 @@ impl ah_core::TaskManager for NullTaskManager {
     fn task_events_receiver(
         &self,
         _task_id: &str,
-    ) -> tokio::sync::broadcast::Receiver<ah_core::task_manager::TaskEvent> {
+    ) -> tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent> {
         self.tx.subscribe()
     }
 

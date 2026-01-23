@@ -4,9 +4,9 @@
 //! Smoke tests for ACP client recording and json-normalized output against the
 //! `acp_terminal` scenario. We read the scenario file with `ah-scenario-format`
 //! and assert that the described events surface in both the recorded `.ahr`
-//! and the json-normalized TaskEvent stream.
+//! and the json-normalized SessionEvent stream.
 
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent;
 use ah_recorder::replay::{InterleavedItem, create_branch_points};
 use ah_scenario_format::{ContentBlock, InputContent, Scenario, TimelineEvent};
 use serde_json::Value;
@@ -70,10 +70,10 @@ fn load_expectations(
     (user_inputs, tool_names, assistant_texts, terminal_snippets)
 }
 
-fn parse_task_events_from_stdout(stdout: &str) -> Vec<TaskEvent> {
+fn parse_task_events_from_stdout(stdout: &str) -> Vec<SessionEvent> {
     stdout
         .lines()
-        .filter_map(|line| serde_json::from_str::<TaskEvent>(line).ok())
+        .filter_map(|line| serde_json::from_str::<SessionEvent>(line).ok())
         .collect()
 }
 
@@ -172,15 +172,15 @@ fn acp_recording_captures_terminal_output() {
         assert!(
             task_events
                 .iter()
-                .any(|ev| matches!(ev, TaskEvent::ToolUse { tool_name, .. } if tool_name == &tool)),
+                .any(|ev| matches!(ev, SessionEvent::ToolUse { tool_name, .. } if tool_name == &tool)),
             "expected ToolUse for {tool} in json-normalized stream"
         );
     }
     for thought in expected_assistant {
         // Check for either Thought events (from AgentThoughtChunk) or Log events (from AgentMessageChunk).
         let found = task_events.iter().any(|ev| {
-            matches!(ev, TaskEvent::Thought { thought: t, .. } if t.contains(&thought))
-                || matches!(ev, TaskEvent::Log { message, .. } if message.contains(&thought))
+            matches!(ev, SessionEvent::Thought { thought: t, .. } if t.contains(&thought))
+                || matches!(ev, SessionEvent::Log { message, .. } if message.contains(&thought))
         });
         assert!(
             found,
@@ -190,7 +190,7 @@ fn acp_recording_captures_terminal_output() {
     }
 }
 
-/// Tests JSON-normalized output emits expected TaskEvents.
+/// Tests JSON-normalized output emits expected SessionEvents.
 #[test]
 fn acp_json_normalized_emits_events() {
     if cfg!(windows) {
@@ -245,7 +245,7 @@ fn acp_json_normalized_emits_events() {
         stdout
     );
 
-    // Parse into TaskEvents for structure-aware checks.
+    // Parse into SessionEvents for structure-aware checks.
     let events = parse_task_events_from_stdout(&stdout);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -253,9 +253,9 @@ fn acp_json_normalized_emits_events() {
     for input in expected_inputs {
         assert!(
             events.iter().any(
-                |ev| matches!(ev, TaskEvent::UserInput { content, .. } if content.contains(&input))
+                |ev| matches!(ev, SessionEvent::UserInput { content, .. } if content.contains(&input))
             ),
-            "expected user input {:?} in TaskEvent stream\n\
+            "expected user input {:?} in SessionEvent stream\n\
              Received {} events:\n{}\n\n\
              Raw stdout:\n{}\n\n\
              Raw stderr:\n{}",
@@ -270,8 +270,8 @@ fn acp_json_normalized_emits_events() {
         assert!(
             events
                 .iter()
-                .any(|ev| matches!(ev, TaskEvent::ToolUse { tool_name, .. } if tool_name == &tool)),
-            "expected ToolUse for {tool} in TaskEvent stream"
+                .any(|ev| matches!(ev, SessionEvent::ToolUse { tool_name, .. } if tool_name == &tool)),
+            "expected ToolUse for {tool} in SessionEvent stream"
         );
     }
     for thought in expected_assistant {
@@ -279,12 +279,12 @@ fn acp_json_normalized_emits_events() {
         // The ACP protocol distinguishes between internal reasoning (thought) and visible response (message),
         // but for test purposes we accept either format for assistant content.
         let found = events.iter().any(|ev| {
-            matches!(ev, TaskEvent::Thought { thought: t, .. } if t.contains(&thought))
-                || matches!(ev, TaskEvent::Log { message, .. } if message.contains(&thought))
+            matches!(ev, SessionEvent::Thought { thought: t, .. } if t.contains(&thought))
+                || matches!(ev, SessionEvent::Log { message, .. } if message.contains(&thought))
         });
         assert!(
             found,
-            "expected assistant content containing {:?} in TaskEvent stream (as Thought or Log)\n\
+            "expected assistant content containing {:?} in SessionEvent stream (as Thought or Log)\n\
              Received {} events:\n{}\n\n\
              Raw stdout:\n{}\n\n\
              Raw stderr:\n{}",

@@ -4,11 +4,11 @@
 //! Tests for TUI functionality organized by topic
 //!
 //! This file contains tests organized by functional area:
-//! - Task Events: TaskEvent processing and activity line generation
+//! - Task Events: SessionEvent processing and activity line generation
 
 use ah_core::{
     BranchesEnumerator, DefaultWorkspaceTermsEnumerator, LogLevel, RepositoriesEnumerator,
-    TaskEvent, TaskManager, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator,
+    SessionEvent, TaskManager, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator,
 };
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild, TaskState, task::ToolStatus};
 use ah_repo::VcsRepo;
@@ -137,7 +137,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // Send a thought event
-        let thought_event = TaskEvent::Thought {
+        let thought_event = SessionEvent::Thought {
             thought: "Analyzing the codebase structure".to_string(),
             reasoning: None,
             ts: Utc::now(),
@@ -170,7 +170,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // Send a file edit event
-        let file_edit_event = TaskEvent::FileEdit {
+        let file_edit_event = SessionEvent::FileEdit {
             file_path: "src/main.rs".to_string(),
             lines_added: 10,
             lines_removed: 5,
@@ -213,7 +213,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // Send a tool use event
-        let tool_use_event = TaskEvent::ToolUse {
+        let tool_use_event = SessionEvent::ToolUse {
             tool_name: "run_terminal_cmd".to_string(),
             tool_args: serde_json::json!({"command": "ls -la"}),
             tool_execution_id: "tool_exec_123".to_string(),
@@ -259,7 +259,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // First, create a tool use entry
-        let tool_use_event = TaskEvent::ToolUse {
+        let tool_use_event = SessionEvent::ToolUse {
             tool_name: "run_terminal_cmd".to_string(),
             tool_args: serde_json::json!({"command": "ls -la"}),
             tool_execution_id: "tool_exec_123".to_string(),
@@ -269,7 +269,7 @@ mod event_processing_tests {
         vm.process_task_event("test_task_1", tool_use_event);
 
         // Then send a log event for the same tool execution
-        let log_event = TaskEvent::Log {
+        let log_event = SessionEvent::Log {
             level: LogLevel::Info,
             message: "Found 42 files in directory".to_string(),
             tool_execution_id: Some("tool_exec_123".to_string()),
@@ -311,7 +311,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // First, create a tool use entry
-        let tool_use_event = TaskEvent::ToolUse {
+        let tool_use_event = SessionEvent::ToolUse {
             tool_name: "run_terminal_cmd".to_string(),
             tool_args: serde_json::json!({"command": "ls -la"}),
             tool_execution_id: "tool_exec_123".to_string(),
@@ -321,7 +321,7 @@ mod event_processing_tests {
         vm.process_task_event("test_task_1", tool_use_event);
 
         // Send a log event to add some output
-        let log_event = TaskEvent::Log {
+        let log_event = SessionEvent::Log {
             level: LogLevel::Info,
             message: "Command completed successfully".to_string(),
             tool_execution_id: Some("tool_exec_123".to_string()),
@@ -330,7 +330,7 @@ mod event_processing_tests {
         vm.process_task_event("test_task_1", log_event);
 
         // Then send the tool result
-        let tool_result_event = TaskEvent::ToolResult {
+        let tool_result_event = SessionEvent::ToolResult {
             tool_name: "run_terminal_cmd".to_string(),
             tool_output: "total 42\ndrwxr-xr-x  5 user  staff   160 Jan  1 12:00 .\n..."
                 .to_string(),
@@ -379,7 +379,7 @@ mod event_processing_tests {
 
         // Send multiple thought events (more than the 3-row limit)
         for i in 1..=5 {
-            let thought_event = TaskEvent::Thought {
+            let thought_event = SessionEvent::Thought {
                 thought: format!("Thought number {}", i),
                 reasoning: None,
                 ts: Utc::now(),
@@ -424,7 +424,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // Send a log event for a tool execution that doesn't exist
-        let log_event = TaskEvent::Log {
+        let log_event = SessionEvent::Log {
             level: LogLevel::Info,
             message: "This should be ignored".to_string(),
             tool_execution_id: Some("nonexistent_tool_exec".to_string()),
@@ -450,7 +450,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // Send a tool result event for a tool execution that doesn't exist
-        let tool_result_event = TaskEvent::ToolResult {
+        let tool_result_event = SessionEvent::ToolResult {
             tool_name: "unknown_tool".to_string(),
             tool_output: "Some output".to_string(),
             tool_execution_id: "nonexistent_tool_exec".to_string(),
@@ -477,7 +477,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // Send a log event without tool_execution_id
-        let log_event = TaskEvent::Log {
+        let log_event = SessionEvent::Log {
             level: LogLevel::Info,
             message: "General log message".to_string(),
             tool_execution_id: None,
@@ -509,7 +509,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // Send an event for a task that doesn't exist in the view model
-        let thought_event = TaskEvent::Thought {
+        let thought_event = SessionEvent::Thought {
             thought: "This should be ignored".to_string(),
             reasoning: None,
             ts: Utc::now(),
@@ -573,7 +573,7 @@ mod event_processing_tests {
         assert!(!vm.draft_cards.is_empty());
 
         // Send an event for the draft task
-        let thought_event = TaskEvent::Thought {
+        let thought_event = SessionEvent::Thought {
             thought: "This should be ignored for draft tasks".to_string(),
             reasoning: None,
             ts: Utc::now(),
@@ -591,7 +591,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // Start two different tool executions
-        let tool1_event = TaskEvent::ToolUse {
+        let tool1_event = SessionEvent::ToolUse {
             tool_name: "run_terminal_cmd".to_string(),
             tool_args: serde_json::json!({"command": "ls"}),
             tool_execution_id: "tool_exec_1".to_string(),
@@ -600,7 +600,7 @@ mod event_processing_tests {
         };
         vm.process_task_event("test_task_1", tool1_event);
 
-        let tool2_event = TaskEvent::ToolUse {
+        let tool2_event = SessionEvent::ToolUse {
             tool_name: "search_codebase".to_string(),
             tool_args: serde_json::json!({"query": "function"}),
             tool_execution_id: "tool_exec_2".to_string(),
@@ -610,7 +610,7 @@ mod event_processing_tests {
         vm.process_task_event("test_task_1", tool2_event);
 
         // Send log events for each tool
-        let log1_event = TaskEvent::Log {
+        let log1_event = SessionEvent::Log {
             level: LogLevel::Info,
             message: "Listing directory contents".to_string(),
             tool_execution_id: Some("tool_exec_1".to_string()),
@@ -618,7 +618,7 @@ mod event_processing_tests {
         };
         vm.process_task_event("test_task_1", log1_event);
 
-        let log2_event = TaskEvent::Log {
+        let log2_event = SessionEvent::Log {
             level: LogLevel::Info,
             message: "Searching for functions".to_string(),
             tool_execution_id: Some("tool_exec_2".to_string()),
@@ -661,7 +661,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // Start a tool execution
-        let tool_use_event = TaskEvent::ToolUse {
+        let tool_use_event = SessionEvent::ToolUse {
             tool_name: "run_terminal_cmd".to_string(),
             tool_args: serde_json::json!({"command": "ls -la"}),
             tool_execution_id: "tool_exec_123".to_string(),
@@ -671,7 +671,7 @@ mod event_processing_tests {
         vm.process_task_event("test_task_1", tool_use_event);
 
         // Send tool result directly without any log events
-        let tool_result_event = TaskEvent::ToolResult {
+        let tool_result_event = SessionEvent::ToolResult {
             tool_name: "run_terminal_cmd".to_string(),
             tool_output: "total 42\ndrwxr-xr-x  5 user  staff   160 Jan  1 12:00 .".to_string(),
             tool_execution_id: "tool_exec_123".to_string(),
@@ -708,13 +708,13 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // Send a status event that should NOT create activity entries
-        let status_event = TaskEvent::Status {
+        let status_event = SessionEvent::Status {
             status: TaskState::Running,
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", status_event);
 
-        let log_without_tool_id = TaskEvent::Log {
+        let log_without_tool_id = SessionEvent::Log {
             level: LogLevel::Info,
             message: "General status message".to_string(),
             tool_execution_id: None,
@@ -745,7 +745,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         // Start a tool execution
-        let tool_use_event = TaskEvent::ToolUse {
+        let tool_use_event = SessionEvent::ToolUse {
             tool_name: "run_terminal_cmd".to_string(),
             tool_args: serde_json::json!({"command": "invalid_command"}),
             tool_execution_id: "tool_exec_456".to_string(),
@@ -755,7 +755,7 @@ mod event_processing_tests {
         vm.process_task_event("test_task_1", tool_use_event);
 
         // Send a failed tool result
-        let tool_result_event = TaskEvent::ToolResult {
+        let tool_result_event = SessionEvent::ToolResult {
             tool_name: "run_terminal_cmd".to_string(),
             tool_output: "bash: invalid_command: command not found".to_string(),
             tool_execution_id: "tool_exec_456".to_string(),

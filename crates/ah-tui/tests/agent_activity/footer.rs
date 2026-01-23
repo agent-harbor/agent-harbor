@@ -54,7 +54,7 @@ fn test_settings() -> Settings {
 
 fn vm_with_events(
     title: &str,
-    events: Vec<ah_core::TaskEvent>,
+    events: Vec<ah_core::SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -66,7 +66,7 @@ fn vm_with_events(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -347,19 +347,19 @@ fn style_at(buffer: &Buffer, x: u16, y: u16) -> ratatui::style::Style {
 }
 
 /// Create sample events for footer testing.
-fn create_sample_events() -> Vec<ah_core::TaskEvent> {
+fn create_sample_events() -> Vec<ah_core::SessionEvent> {
     vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Help me fix this bug".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "I will analyze the codebase to find the issue.".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "grep -r 'bug' src/".into(),
             tool_execution_id: "grep-1".into(),
             tool_args: "{}".into(),

@@ -55,7 +55,7 @@ fn test_settings() -> Settings {
 
 fn vm_with_events(
     title: &str,
-    events: Vec<ah_core::TaskEvent>,
+    events: Vec<ah_core::SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -67,7 +67,7 @@ fn vm_with_events(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -408,7 +408,7 @@ fn test_pipeline_all_succeed() {
         ],
     };
 
-    let events = vec![ah_core::TaskEvent::UserInput {
+    let events = vec![ah_core::SessionEvent::UserInput {
         author: "you".into(),
         content: "Process the data file".into(),
         ts: chrono::Utc::now(),
@@ -450,7 +450,7 @@ fn test_pipeline_first_fails() {
         ],
     };
 
-    let events = vec![ah_core::TaskEvent::UserInput {
+    let events = vec![ah_core::SessionEvent::UserInput {
         author: "you".into(),
         content: "Process the missing file".into(),
         ts: chrono::Utc::now(),
@@ -492,7 +492,7 @@ fn test_pipeline_middle_fails() {
         ],
     };
 
-    let events = vec![ah_core::TaskEvent::UserInput {
+    let events = vec![ah_core::SessionEvent::UserInput {
         author: "you".into(),
         content: "Search for pattern in data".into(),
         ts: chrono::Utc::now(),

@@ -851,10 +851,13 @@ pub struct PipelineSegmentStatus {
     pub output_bytes: usize,
 }
 
-/// Task event types corresponding to SSE events from API.md
+/// Session event types corresponding to SSE events from API.md
+///
+/// These events represent the lifecycle and activity of an agent session,
+/// including status changes, tool usage, file operations, and command tracing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum TaskEvent {
+pub enum SessionEvent {
     /// Status change event (queued, provisioning, running, etc.)
     Status {
         status: TaskState,
@@ -956,6 +959,55 @@ pub enum TaskEvent {
         session_id: Option<String>,
         ts: DateTime<Utc>,
     },
+    /// Fine-grained command start event from the command trace shim
+    ///
+    /// This event is emitted when the command trace shim intercepts a process
+    /// execution (via LD_PRELOAD). It provides detailed process information
+    /// including the exact executable, arguments, and environment.
+    ///
+    /// Unlike `SandboxCommandStarted` which is emitted at the ACP terminal/create
+    /// level, this event captures each individual process in a pipeline.
+    CommandStart {
+        /// Unique execution ID for correlating output and completion events
+        execution_id: String,
+        /// Executable path being run
+        executable: String,
+        /// Command line arguments (argv)
+        args: Vec<String>,
+        /// Process ID of the command
+        pid: u32,
+        /// Parent process ID
+        parent_pid: Option<u32>,
+        /// Working directory
+        cwd: Option<String>,
+        ts: DateTime<Utc>,
+    },
+    /// Command output chunk from the trace shim
+    ///
+    /// This event carries raw output data from a traced command's stdout or stderr.
+    /// Multiple chunks may be emitted for a single command execution.
+    CommandChunk {
+        /// Execution ID correlating with CommandStart
+        execution_id: String,
+        /// Raw output data
+        data: Vec<u8>,
+        /// True if this is stderr output, false for stdout
+        is_stderr: bool,
+        ts: DateTime<Utc>,
+    },
+    /// Command execution completed event from the trace shim
+    ///
+    /// This event is emitted when a traced command exits, either normally
+    /// with an exit code or due to a signal.
+    CommandEnd {
+        /// Execution ID correlating with CommandStart
+        execution_id: String,
+        /// Exit code (None if killed by signal)
+        exit_code: Option<i32>,
+        /// Signal number if terminated by signal
+        signal: Option<i32>,
+        ts: DateTime<Utc>,
+    },
 }
 
 /// Abstract trait for task launching functionality
@@ -985,7 +1037,7 @@ pub trait TaskManager: Send + Sync {
     /// Returns a receiver that yields task events as they occur during execution.
     /// The receiver should continue to receive events until the task completes or fails.
     /// Real implementations connect to SSE streams or monitoring systems.
-    fn task_events_receiver(&self, task_id: &str) -> tokio::sync::broadcast::Receiver<TaskEvent>;
+    fn task_events_receiver(&self, task_id: &str) -> tokio::sync::broadcast::Receiver<SessionEvent>;
 
     /// Get initial set of tasks to display in the UI
     ///

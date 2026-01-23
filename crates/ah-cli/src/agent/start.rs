@@ -172,7 +172,7 @@ pub struct AgentStartArgs {
 
     /// Path to task manager socket for direct event forwarding
     ///
-    /// When specified, ACP-compliant agents will forward TaskEvents directly
+    /// When specified, ACP-compliant agents will forward SessionEvents directly
     /// to the task manager socket, enabling structured event streaming without
     /// relying on PTY output parsing. This can also be set via the
     /// AH_TASK_MANAGER_SOCKET environment variable.
@@ -776,7 +776,7 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
     ) -> anyhow::Result<()> {
         use ah_agents::AcpSessionConfig;
-        use ah_core::task_manager::TaskEvent;
+        use ah_core::task_manager::SessionEvent;
         use ah_core::task_manager_wire::TaskManagerMessage;
         use ah_domain_types::{AgentActivitySink, AgentActivitySource};
         use tokio::net::UnixStream;
@@ -840,7 +840,7 @@ impl AgentStartArgs {
 
         // Create channel for events
         let (event_tx, mut event_rx) =
-            tokio::sync::mpsc::unbounded_channel::<(String, TaskEvent)>();
+            tokio::sync::mpsc::unbounded_channel::<(String, SessionEvent)>();
 
         // Spawn background task to write to socket
         let mut writer = writer;
@@ -858,11 +858,11 @@ impl AgentStartArgs {
 
         // Create simple sink that sends to channel
         struct ChannelSink {
-            tx: tokio::sync::mpsc::UnboundedSender<(String, TaskEvent)>,
+            tx: tokio::sync::mpsc::UnboundedSender<(String, SessionEvent)>,
         }
 
-        impl AgentActivitySink<TaskEvent> for ChannelSink {
-            fn on_event(&mut self, session_id: &str, event: &TaskEvent) -> bool {
+        impl AgentActivitySink<SessionEvent> for ChannelSink {
+            fn on_event(&mut self, session_id: &str, event: &SessionEvent) -> bool {
                 self.tx.send((session_id.to_string(), event.clone())).is_ok()
             }
 
@@ -900,104 +900,104 @@ impl AgentStartArgs {
     }
 }
 
-/// Convert TaskEvent to SessionEvent for task manager socket forwarding.
+/// Convert SessionEvent to SessionEvent for task manager socket forwarding.
 ///
 /// This function is based on the implementation in ah-tui/src/acp_client.rs
 /// and performs the same conversions. Returns None for events that don't have
 /// a corresponding SessionEvent representation.
 fn task_event_to_session_event(
     _session_id: &str,
-    event: &ah_core::task_manager::TaskEvent,
+    event: &ah_core::task_manager::SessionEvent,
 ) -> Option<ah_rest_api_contract::types::SessionEvent> {
-    use ah_core::task_manager::TaskEvent;
-    use ah_rest_api_contract::types::{SessionEvent, SessionLogLevel};
+    use ah_core::task_manager::SessionEvent as CoreSessionEvent;
+    use ah_rest_api_contract::types::{SessionEvent as ApiSessionEvent, SessionLogLevel};
 
     match event {
-        TaskEvent::Thought {
+        CoreSessionEvent::Thought {
             thought,
             reasoning,
             ts,
-        } => Some(SessionEvent::thought(
+        } => Some(ApiSessionEvent::thought(
             thought.clone(),
             reasoning.clone(),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::Status { status, ts } => Some(SessionEvent::status(
+        CoreSessionEvent::Status { status, ts } => Some(ApiSessionEvent::status(
             map_task_state_to_session_status(status),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::Log {
+        CoreSessionEvent::Log {
             level,
             message,
             tool_execution_id,
             ts,
-        } => Some(SessionEvent::log(
+        } => Some(ApiSessionEvent::log(
             map_log_level_to_session_level(level),
             message.clone(),
             tool_execution_id.clone(),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::ToolUse {
+        CoreSessionEvent::ToolUse {
             tool_name,
             tool_args,
             tool_execution_id,
             status,
             ts,
-        } => Some(SessionEvent::tool_use(
+        } => Some(ApiSessionEvent::tool_use(
             tool_name.clone(),
             tool_args.to_string(),
             tool_execution_id.clone(),
             map_tool_status_to_session_status(status),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::ToolResult {
+        CoreSessionEvent::ToolResult {
             tool_name,
             tool_output,
             tool_execution_id,
             status,
             ts,
-        } => Some(SessionEvent::tool_result(
+        } => Some(ApiSessionEvent::tool_result(
             tool_name.clone(),
             tool_output.clone(),
             tool_execution_id.clone(),
             map_tool_status_to_session_status(status),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::FileEdit {
+        CoreSessionEvent::FileEdit {
             file_path,
             lines_added,
             lines_removed,
             description,
             ts,
-        } => Some(SessionEvent::file_edit(
+        } => Some(ApiSessionEvent::file_edit(
             file_path.clone(),
             *lines_added,
             *lines_removed,
             description.clone(),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::FileRead { file_path, ts } => Some(SessionEvent::file_read(
+        CoreSessionEvent::FileRead { file_path, ts } => Some(ApiSessionEvent::file_read(
             file_path.clone(),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::UserInput { .. } => None,
-        TaskEvent::SandboxCommandStarted {
+        CoreSessionEvent::UserInput { .. } => None,
+        CoreSessionEvent::SandboxCommandStarted {
             execution_id,
             command,
             ts,
             ..
-        } => Some(SessionEvent::log(
+        } => Some(ApiSessionEvent::log(
             SessionLogLevel::Info,
             format!("[sandbox] Starting {}: {}", execution_id, command),
             Some(execution_id.clone()),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::SandboxCommandCompleted {
+        CoreSessionEvent::SandboxCommandCompleted {
             execution_id,
             exit_code,
             ts,
             ..
-        } => Some(SessionEvent::log(
+        } => Some(ApiSessionEvent::log(
             SessionLogLevel::Info,
             format!(
                 "[sandbox] Completed {}: exit code {:?}",
@@ -1006,7 +1006,11 @@ fn task_event_to_session_event(
             Some(execution_id.clone()),
             ts.timestamp_millis() as u64,
         )),
-        TaskEvent::RawAcpMessage { .. } => None,
+        CoreSessionEvent::RawAcpMessage { .. } => None,
+        // Fine-grained command trace events are not forwarded to REST API
+        CoreSessionEvent::CommandStart { .. }
+        | CoreSessionEvent::CommandChunk { .. }
+        | CoreSessionEvent::CommandEnd { .. } => None,
     }
 }
 

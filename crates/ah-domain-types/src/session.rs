@@ -83,7 +83,7 @@ pub enum SessionState {
 ///
 /// # Type Parameters
 ///
-/// - `Event`: The event type (typically `TaskEvent` from `ah-core`). This is
+/// - `Event`: The event type (typically `SessionEvent` from `ah-core`). This is
 ///   generic to avoid circular dependencies between crates.
 pub trait AgentActivitySource<Event> {
     /// Get the session ID for this source.
@@ -169,7 +169,7 @@ pub trait AgentActivitySource<Event> {
 ///
 /// # Type Parameters
 ///
-/// - `Event`: The event type (typically `TaskEvent` from `ah-core`). This is
+/// - `Event`: The event type (typically `SessionEvent` from `ah-core`). This is
 ///   generic to avoid circular dependencies between crates.
 ///
 /// # Thread Safety

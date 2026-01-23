@@ -37,19 +37,19 @@ fn renders_basic_cards_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "Thinking about fix".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "runCmd".into(),
             tool_execution_id: "abc".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Log {
+        ah_core::SessionEvent::Log {
             message: "running tests".into(),
             tool_execution_id: Some("abc".into()),
             level: ah_domain_types::task::LogLevel::Info,
@@ -68,26 +68,26 @@ fn renders_hero_and_timeline_separation() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "Earlier thought".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::FileEdit {
+        ah_core::SessionEvent::FileEdit {
             file_path: "src/lib.rs".into(),
             lines_added: 10,
             lines_removed: 2,
             description: Some("Refactor module".into()),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo test".into(),
             tool_execution_id: "t1".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolResult {
+        ah_core::SessionEvent::ToolResult {
             tool_name: "cargo test".into(),
             tool_execution_id: "t1".into(),
             tool_output: "ok".into(),
@@ -107,17 +107,17 @@ fn renders_dimmed_when_scrolled_up() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "Top".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "Middle".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "Bottom".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -145,12 +145,12 @@ fn test_render_card_selected() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "first".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "second".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -171,14 +171,14 @@ fn test_render_control_box_focused() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo test".into(),
             tool_execution_id: "t1".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Log {
+        ah_core::SessionEvent::Log {
             message: "running".into(),
             tool_execution_id: Some("t1".into()),
             level: ah_domain_types::task::LogLevel::Info,
@@ -203,14 +203,14 @@ fn test_render_control_box_expand_focused() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo build".into(),
             tool_execution_id: "build1".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Log {
+        ah_core::SessionEvent::Log {
             message: "Compiling...".into(),
             tool_execution_id: Some("build1".into()),
             level: ah_domain_types::task::LogLevel::Info,
@@ -236,7 +236,7 @@ fn test_render_thought_markdown() {
     let _guard = make_settings().bind_to_scope();
     // Test markdown rendering in thought cards
     let events = vec![
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "**Analysis**: I've identified the issue in the code. The problem is with the null pointer dereference in `src/main.rs` at line 42. Here's what I found:\n\n- The `user_data` pointer can be NULL\n- No null check before dereference\n- This causes a segfault when user data is missing\n\n```rust\nif user_data.is_null() {\n    return Err(\"No user data\");\n}\n```\n\n**Solution**: Add proper null checking before accessing the user data structure.".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -254,7 +254,7 @@ fn test_render_user_multiline() {
     let _guard = make_settings().bind_to_scope();
     // Test multiline user message
     let events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "I've been working on this Rust project and I'm running into some issues with async code.\n\nThe problem is that my futures are not being polled correctly, and I'm getting errors about futures never being completed.\n\nCan you help me debug this async issue?\n\nHere's a code snippet:\n\n```rust\nasync fn process_data(data: Vec<u8>) -> Result<String, Error> {\n    // Some async processing\n    Ok(\"processed\".to_string())\n}\n```\n\nThanks!".into(),
             ts: chrono::Utc::now(),
@@ -272,14 +272,14 @@ fn test_render_command_stop_button() {
     let _guard = make_settings().bind_to_scope();
     // Test stop button on running command
     let events = vec![
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo build --release".into(),
             tool_execution_id: "build1".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Log {
+        ah_core::SessionEvent::Log {
             message: "Compiling... 50% complete".into(),
             tool_execution_id: Some("build1".into()),
             level: ah_domain_types::task::LogLevel::Info,
@@ -308,7 +308,7 @@ fn test_render_output_size_indicator() {
 
     let mut vm = support::vm_with_events("output-size-session", vec![], 4);
 
-    // Manually push row with pipeline since TaskEvent doesn't support it yet
+    // Manually push row with pipeline since SessionEvent doesn't support it yet
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat large_file.txt".into(),
         tool_execution_id: "cat1".into(),
@@ -327,24 +327,24 @@ fn test_render_mixed_card_sequence() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Please help me fix this bug".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "The user is asking for help with a bug. I need to understand what they're trying to do and identify the issue.".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "grep".into(),
             tool_execution_id: "search1".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolResult {
+        ah_core::SessionEvent::ToolResult {
             tool_name: "grep".into(),
             tool_execution_id: "search1".into(),
             tool_output: "Found 3 matches in src/main.rs".into(),
@@ -383,7 +383,7 @@ fn test_render_viewport_overflow() {
     // Create many cards to trigger scrolling
     let mut events = Vec::new();
     for i in 0..15 {
-        events.push(ah_core::TaskEvent::Thought {
+        events.push(ah_core::SessionEvent::Thought {
             thought: format!(
                 "This is card number {} with some content to make it longer",
                 i
@@ -404,12 +404,12 @@ fn test_render_hero_thinking() {
     let _guard = make_settings().bind_to_scope();
     // Hero card in thinking state - this should show when the last activity is active thinking
     let events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Help me debug this issue".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "I need to analyze the code to understand the issue. Let me look at the relevant files first.".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
@@ -427,24 +427,24 @@ fn test_render_hero_tool_running() {
     let _guard = make_settings().bind_to_scope();
     // Hero card showing active tool execution
     let events = vec![
-        ah_core::TaskEvent::UserInput {
+        ah_core::SessionEvent::UserInput {
             author: "you".into(),
             content: "Run the tests".into(),
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "The user wants to run tests. I should execute the test command.".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo test".into(),
             tool_execution_id: "test1".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Log {
+        ah_core::SessionEvent::Log {
             message: "Compiling...".into(),
             tool_execution_id: Some("test1".into()),
             level: ah_domain_types::task::LogLevel::Info,
@@ -470,7 +470,7 @@ fn test_render_pipeline_success() {
         ],
     };
 
-    let events = vec![ah_core::TaskEvent::UserInput {
+    let events = vec![ah_core::SessionEvent::UserInput {
         author: "you".into(),
         content: "Process the data and sort it".into(),
         ts: chrono::Utc::now(),
@@ -524,14 +524,14 @@ fn test_render_command_wrapping() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "find . -type f -name '*.rs' -print0 | xargs -0 -n1 sed -n '1,120p'".into(),
             tool_execution_id: "wrap1".into(),
             tool_args: "{}".into(),
             status: ah_domain_types::task::ToolStatus::Started,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolResult {
+        ah_core::SessionEvent::ToolResult {
             tool_name: "find . -type f -name '*.rs' -print0 | xargs -0 -n1 sed -n '1,120p'".into(),
             tool_execution_id: "wrap1".into(),
             tool_output: "processed 42 files".into(),
@@ -550,7 +550,7 @@ fn test_render_command_wrapping() {
 fn test_render_collaborative_user() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![ah_core::TaskEvent::UserInput {
+    let events = vec![ah_core::SessionEvent::UserInput {
         author: "alice".into(),
         content: "Please sync with my changes and re-run tests.".into(),
         ts: chrono::Utc::now(),
@@ -567,13 +567,13 @@ fn test_render_hero_pinned_scrolled() {
     let _guard = make_settings().bind_to_scope();
     let mut events = Vec::new();
     for i in 0..8 {
-        events.push(ah_core::TaskEvent::Thought {
+        events.push(ah_core::SessionEvent::Thought {
             thought: format!("History {}", i),
             reasoning: None,
             ts: chrono::Utc::now(),
         });
     }
-    events.push(ah_core::TaskEvent::ToolUse {
+    events.push(ah_core::SessionEvent::ToolUse {
         tool_name: "cargo test".into(),
         tool_execution_id: "hero".into(),
         tool_args: "{}".into(),
@@ -591,7 +591,7 @@ fn test_render_hero_pinned_scrolled() {
 #[test]
 fn test_background_fills_entire_area() {
     let theme = Theme::default();
-    let events = vec![ah_core::TaskEvent::Thought {
+    let events = vec![ah_core::SessionEvent::Thought {
         thought: "just a row".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -633,17 +633,17 @@ fn test_render_footer_context_critical() {
 fn test_render_hero_below_fork() {
     let theme = Theme::default();
     let events = vec![
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "History".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "More".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo test".into(),
             tool_execution_id: "hero".into(),
             tool_args: "{}".into(),
@@ -668,7 +668,7 @@ fn test_render_hero_below_fork() {
 #[test]
 fn test_render_instructions_card_moved_up_when_space_is_tight() {
     let theme = Theme::default();
-    let events = vec![ah_core::TaskEvent::Thought {
+    let events = vec![ah_core::SessionEvent::Thought {
         thought: "long history".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -703,7 +703,7 @@ fn test_render_instructions_card_moved_up_when_space_is_tight() {
 #[test]
 fn test_render_output_modal_text() {
     let theme = Theme::default();
-    let events = vec![ah_core::TaskEvent::Thought {
+    let events = vec![ah_core::SessionEvent::Thought {
         thought: "row".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -726,7 +726,7 @@ fn test_render_output_modal_text() {
 #[test]
 fn test_render_output_modal_stderr() {
     let theme = Theme::default();
-    let events = vec![ah_core::TaskEvent::Thought {
+    let events = vec![ah_core::SessionEvent::Thought {
         thought: "row".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -747,7 +747,7 @@ fn test_render_output_modal_stderr() {
 #[test]
 fn test_render_output_modal_binary() {
     let theme = Theme::default();
-    let events = vec![ah_core::TaskEvent::Thought {
+    let events = vec![ah_core::SessionEvent::Thought {
         thought: "row".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -768,7 +768,7 @@ fn test_render_output_modal_binary() {
 #[test]
 fn edit_diff_lines_use_semantic_colors() {
     let theme = Theme::default();
-    let events = vec![ah_core::TaskEvent::FileEdit {
+    let events = vec![ah_core::SessionEvent::FileEdit {
         file_path: "src/main.rs".into(),
         lines_added: 3,
         lines_removed: 1,
@@ -798,7 +798,7 @@ fn edit_diff_lines_use_semantic_colors() {
 #[test]
 fn fork_tooltip_matches_theme_colors() {
     let theme = Theme::default();
-    let events = vec![ah_core::TaskEvent::Thought {
+    let events = vec![ah_core::SessionEvent::Thought {
         thought: "top".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -819,12 +819,12 @@ fn fork_tooltip_matches_theme_colors() {
 fn hero_pinned_above_instructions() {
     let theme = Theme::default();
     let events = vec![
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "history".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo test".into(),
             tool_execution_id: "hero".into(),
             tool_args: "{}".into(),

@@ -376,7 +376,7 @@ mod documentation_tests {
         // 1. Creates a LocalTaskManager with a mock multiplexer
         // 2. Launches tasks with mock-agent via acp_stdio_launch_command
         // 3. Subscribes to task_events_receiver() for event collection
-        // 4. Converts TaskEvent to TestEvent for unified assertions
+        // 4. Converts SessionEvent to TestEvent for unified assertions
         //
         // Key differences from ACP Client Harness:
         // - Events come from recording system, not direct ACP connection

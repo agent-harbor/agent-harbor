@@ -56,7 +56,7 @@ use crate::agent_init::{AgentInitConfig, spawn_and_initialize};
 use crate::message_router::{MessageRoutingContext, spawn_message_router_task};
 use crate::process_pool::ProcessPool;
 use crate::shared_process::SharedAgentProcess;
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource};
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -535,7 +535,7 @@ impl AcpAgentPool {
     ///     }
     /// }
     /// ```
-    pub fn poll_all_events(&mut self) -> Vec<(String, TaskEvent)> {
+    pub fn poll_all_events(&mut self) -> Vec<(String, SessionEvent)> {
         let mut events = Vec::new();
 
         for (session_id, session) in &mut self.sessions {

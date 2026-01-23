@@ -132,7 +132,7 @@ async fn test_agent_tool_use_via_local_harness() -> Result<()> {
 ///
 /// NOTE: The agentEdits timeline event in scenarios currently tracks file edits for
 /// validation purposes and generates Diff content blocks, but does not emit discrete
-/// TaskEvent::FileEdit events through the mock-agent. FileEdit events would be generated
+/// SessionEvent::FileEdit events through the mock-agent. FileEdit events would be generated
 /// in production through filesystem monitoring or explicit notifications.
 #[tokio::test]
 #[serial]

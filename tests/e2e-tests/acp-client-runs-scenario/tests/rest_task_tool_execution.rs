@@ -21,7 +21,7 @@
 //! - Spawns a local REST server with ACP support
 //! - Launches mock-agent configured with the scenario file
 //! - Collects events via SSE streaming
-//! - Converts TaskEvent to TestEvent for assertions
+//! - Converts SessionEvent to TestEvent for assertions
 //!
 //! # Requirements
 //!

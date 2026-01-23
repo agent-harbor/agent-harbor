@@ -13,7 +13,7 @@
 
 use crate::session::{export_directory, import_directory};
 use crate::traits::*;
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent;
 use ah_domain_types::AcpLaunchCommand;
 use async_trait::async_trait;
 #[cfg(test)]
@@ -416,8 +416,8 @@ impl AgentExecutor for AcpAgent {
                 continue;
             }
 
-            // Prefer structured TaskEvent JSON emitted by ACP-aware clients.
-            if let Ok(task_event) = serde_json::from_str::<TaskEvent>(trimmed) {
+            // Prefer structured SessionEvent JSON emitted by ACP-aware clients.
+            if let Ok(task_event) = serde_json::from_str::<SessionEvent>(trimmed) {
                 events.extend(task_event_to_agent_events(task_event));
                 continue;
             }
@@ -450,16 +450,16 @@ impl AgentExecutor for AcpAgent {
     }
 }
 
-fn task_event_to_agent_events(task_event: TaskEvent) -> Vec<AgentEvent> {
+fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
     match task_event {
-        TaskEvent::Thought { thought, .. } => {
+        SessionEvent::Thought { thought, .. } => {
             vec![AgentEvent::Thinking { content: thought }]
         }
-        TaskEvent::Log { level, message, .. } => vec![AgentEvent::Log {
+        SessionEvent::Log { level, message, .. } => vec![AgentEvent::Log {
             level: level.to_string(),
             message,
         }],
-        TaskEvent::ToolUse {
+        SessionEvent::ToolUse {
             tool_name,
             tool_args,
             ..
@@ -469,7 +469,7 @@ fn task_event_to_agent_events(task_event: TaskEvent) -> Vec<AgentEvent> {
                 arguments: tool_args,
             }]
         }
-        TaskEvent::ToolResult {
+        SessionEvent::ToolResult {
             tool_name,
             tool_output,
             ..
@@ -482,22 +482,22 @@ fn task_event_to_agent_events(task_event: TaskEvent) -> Vec<AgentEvent> {
                 content: tool_output,
             },
         ],
-        TaskEvent::FileEdit { file_path, .. } => vec![AgentEvent::Output {
+        SessionEvent::FileEdit { file_path, .. } => vec![AgentEvent::Output {
             content: format!("edited {}", file_path),
         }],
-        TaskEvent::FileRead { file_path, .. } => vec![AgentEvent::Output {
+        SessionEvent::FileRead { file_path, .. } => vec![AgentEvent::Output {
             content: format!("read {}", file_path),
         }],
-        TaskEvent::UserInput {
+        SessionEvent::UserInput {
             author, content, ..
         } => vec![AgentEvent::Output {
             content: format!("{author}: {content}"),
         }],
-        TaskEvent::Status { status, .. } => vec![AgentEvent::Log {
+        SessionEvent::Status { status, .. } => vec![AgentEvent::Log {
             level: "info".into(),
             message: format!("status: {}", status),
         }],
-        TaskEvent::SandboxCommandStarted {
+        SessionEvent::SandboxCommandStarted {
             execution_id,
             command,
             ..
@@ -505,7 +505,7 @@ fn task_event_to_agent_events(task_event: TaskEvent) -> Vec<AgentEvent> {
             level: "info".into(),
             message: format!("[sandbox] Starting {}: {}", execution_id, command),
         }],
-        TaskEvent::SandboxCommandCompleted {
+        SessionEvent::SandboxCommandCompleted {
             execution_id,
             exit_code,
             ..
@@ -516,9 +516,35 @@ fn task_event_to_agent_events(task_event: TaskEvent) -> Vec<AgentEvent> {
                 execution_id, exit_code
             ),
         }],
-        TaskEvent::RawAcpMessage { method, .. } => vec![AgentEvent::Log {
+        SessionEvent::RawAcpMessage { method, .. } => vec![AgentEvent::Log {
             level: "debug".into(),
             message: format!("[raw_acp] {}", method.as_deref().unwrap_or("unknown")),
+        }],
+        // Fine-grained command trace events from the shim
+        SessionEvent::CommandStart {
+            execution_id,
+            executable,
+            pid,
+            ..
+        } => vec![AgentEvent::Log {
+            level: "debug".into(),
+            message: format!("[cmd-trace] Started {} (pid={}): {}", execution_id, pid, executable),
+        }],
+        SessionEvent::CommandChunk { execution_id, .. } => vec![AgentEvent::Log {
+            level: "trace".into(),
+            message: format!("[cmd-trace] Output chunk for {}", execution_id),
+        }],
+        SessionEvent::CommandEnd {
+            execution_id,
+            exit_code,
+            signal,
+            ..
+        } => vec![AgentEvent::Log {
+            level: "debug".into(),
+            message: format!(
+                "[cmd-trace] Ended {}: exit_code={:?}, signal={:?}",
+                execution_id, exit_code, signal
+            ),
         }],
     }
 }
@@ -634,11 +660,11 @@ mod tests {
         );
     }
 
-    /// Verifies structured TaskEvent JSON is preferred over raw output parsing.
+    /// Verifies structured SessionEvent JSON is preferred over raw output parsing.
     #[test]
     fn parse_output_prefers_structured_task_events() {
         let agent = AcpAgent::new();
-        let task_event = TaskEvent::Thought {
+        let task_event = SessionEvent::Thought {
             thought: "structured event".into(),
             reasoning: None,
             ts: Utc::now(),

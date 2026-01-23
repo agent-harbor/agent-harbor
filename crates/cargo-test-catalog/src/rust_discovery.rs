@@ -29,6 +29,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use cargo_metadata::{MetadataCommand, Package, Target};
 use syn::{Attribute, Item, ItemFn};
 
 use crate::directives::parse_directives;
@@ -105,6 +106,36 @@ pub struct SourceTestInfo {
     pub docs: DocComment,
 }
 
+/// Minimal metadata describing a Cargo target for lookup purposes.
+#[derive(Clone, Debug)]
+struct TargetDescriptor {
+    name: String,
+    kind: String,
+}
+
+/// Package-level target metadata for resolving source files to Cargo targets.
+#[derive(Clone, Debug)]
+struct PackageTargets {
+    name: String,
+    manifest_dir: PathBuf,
+    lib_target: Option<TargetDescriptor>,
+    bin_targets: Vec<TargetDescriptor>,
+}
+
+/// Lookup index for workspace packages and their targets.
+#[derive(Clone, Debug)]
+struct PackageTargetIndex {
+    packages: Vec<PackageTargets>,
+}
+
+/// Resolved Cargo identifiers for a source file.
+#[derive(Clone, Debug)]
+struct ResolvedTarget {
+    package: String,
+    target_kind: String,
+    target_name: String,
+}
+
 impl SourceTestInfo {
     /// Convert to TestFunction for compatibility with existing catalog infrastructure.
     ///
@@ -129,6 +160,191 @@ impl SourceTestInfo {
             docs: self.docs.clone(),
         }
     }
+}
+
+impl TargetDescriptor {
+    /// Convert a cargo-metadata target into a simplified descriptor.
+    fn from_target(target: &Target) -> Option<Self> {
+        let kind = target.kind.first()?.to_string();
+        Some(Self {
+            name: target.name.clone(),
+            kind,
+        })
+    }
+}
+
+impl PackageTargets {
+    /// Build package target metadata from Cargo metadata.
+    fn from_package(package: &Package) -> Result<Self> {
+        let manifest_dir = package
+            .manifest_path
+            .as_std_path()
+            .parent()
+            .context("Package manifest missing parent directory")?
+            .to_path_buf();
+        let manifest_dir = normalized_path(&manifest_dir);
+
+        let mut lib_target = None;
+        let mut bin_targets = Vec::new();
+
+        for target in &package.targets {
+            if let Some(descriptor) = TargetDescriptor::from_target(target) {
+                if is_library_kind(&descriptor.kind) {
+                    if lib_target.is_none() {
+                        lib_target = Some(descriptor);
+                    }
+                } else if descriptor.kind == "bin" {
+                    bin_targets.push(descriptor);
+                }
+            }
+        }
+
+        Ok(Self {
+            name: package.name.clone(),
+            manifest_dir,
+            lib_target,
+            bin_targets,
+        })
+    }
+
+    fn resolve_target_for_file(&self, file_path: &Path) -> Option<ResolvedTarget> {
+        // Only resolve files that live under this package directory.
+        if !file_path.starts_with(&self.manifest_dir) {
+            return None;
+        }
+
+        let relative = file_path.strip_prefix(&self.manifest_dir).ok()?;
+
+        if let Some(test_name) = integration_test_name(relative) {
+            return Some(ResolvedTarget::new(&self.name, "test", &test_name));
+        }
+
+        if let Some(bin_name) = prefixed_target_name(relative, &["src", "bin"]) {
+            return Some(ResolvedTarget::new(&self.name, "bin", &bin_name));
+        }
+
+        if let Some(example_name) = prefixed_target_name(relative, &["examples"]) {
+            return Some(ResolvedTarget::new(&self.name, "example", &example_name));
+        }
+
+        if let Some(bench_name) = prefixed_target_name(relative, &["benches"]) {
+            return Some(ResolvedTarget::new(&self.name, "bench", &bench_name));
+        }
+
+        if let Some(lib_target) = self.lib_target.as_ref() {
+            return Some(ResolvedTarget::new(
+                &self.name,
+                &lib_target.kind,
+                &lib_target.name,
+            ));
+        }
+
+        self.bin_targets
+            .first()
+            .map(|target| ResolvedTarget::new(&self.name, &target.kind, &target.name))
+    }
+}
+
+impl PackageTargetIndex {
+    /// Load workspace package metadata via cargo metadata.
+    fn load(workspace_path: &Path) -> Result<Self> {
+        use std::collections::HashSet;
+
+        let metadata = MetadataCommand::new().current_dir(workspace_path).no_deps().exec()?;
+        let workspace_ids: HashSet<_> = metadata.workspace_members.into_iter().collect();
+        let mut packages = metadata
+            .packages
+            .iter()
+            .filter(|package| workspace_ids.contains(&package.id))
+            .map(PackageTargets::from_package)
+            .collect::<Result<Vec<_>>>()?;
+
+        packages.sort_by(|a, b| {
+            b.manifest_dir.components().count().cmp(&a.manifest_dir.components().count())
+        });
+
+        Ok(Self { packages })
+    }
+
+    fn resolve_for_file(&self, file_path: &Path) -> Option<ResolvedTarget> {
+        self.packages
+            .iter()
+            .find_map(|package| package.resolve_target_for_file(file_path))
+    }
+}
+
+impl ResolvedTarget {
+    /// Construct a resolved target from explicit identifiers.
+    fn new(package: &str, target_kind: &str, target_name: &str) -> Self {
+        Self {
+            package: package.to_string(),
+            target_kind: target_kind.to_string(),
+            target_name: target_name.to_string(),
+        }
+    }
+
+    /// Fallback target when Cargo metadata is unavailable.
+    fn unknown() -> Self {
+        Self {
+            package: "unknown".to_string(),
+            target_kind: "lib".to_string(),
+            target_name: "unknown".to_string(),
+        }
+    }
+}
+
+/// Canonicalize a path while preserving the original on failure.
+fn normalized_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Determine if a Cargo target kind should be treated as a library.
+fn is_library_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+    )
+}
+
+/// Resolve integration test target names from `tests/` paths.
+fn integration_test_name(relative: &Path) -> Option<String> {
+    let mut components = relative.components();
+    let first = components.next()?;
+    if component_str(&first)? != "tests" {
+        return None;
+    }
+
+    let next = components.next()?;
+    target_name_from_component(next)
+}
+
+/// Resolve target names from a path prefix (e.g., `src/bin` or `examples`).
+fn prefixed_target_name(relative: &Path, prefix: &[&str]) -> Option<String> {
+    let mut components = relative.components();
+    for expected in prefix {
+        let component = components.next()?;
+        if component_str(&component)? != *expected {
+            return None;
+        }
+    }
+
+    let next = components.next()?;
+    target_name_from_component(next)
+}
+
+/// Convert a path component into a Cargo target name.
+fn target_name_from_component(component: std::path::Component<'_>) -> Option<String> {
+    let raw = component_str(&component)?;
+    if raw.ends_with(".rs") {
+        let stem = Path::new(&raw).file_stem()?.to_str()?;
+        return Some(stem.to_string());
+    }
+    Some(raw)
+}
+
+/// Convert a path component to a UTF-8 string.
+fn component_str(component: &std::path::Component<'_>) -> Option<String> {
+    component.as_os_str().to_str().map(|value| value.to_string())
 }
 
 /// Discover tests from Rust source files in a directory.
@@ -512,9 +728,9 @@ fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
 ///
 /// # Note
 ///
-/// Since source-based discovery doesn't have access to Cargo metadata,
-/// the package name is set to "unknown" and target information is inferred
-/// from the file path.
+/// Source-based discovery uses Cargo metadata to populate package and target
+/// information when available. If metadata lookup fails, entries fall back
+/// to "unknown" package and target values.
 ///
 /// Tests with the same name in the same file (differentiated only by `#[cfg]`
 /// attributes) are deduplicated, keeping only the first occurrence. This is
@@ -526,6 +742,13 @@ pub fn discover_catalog_entries_from_source(
 
     let config = SourceDiscoveryConfig::default();
     let tests = discover_tests_from_source(workspace_path, &config)?;
+    let target_index = match PackageTargetIndex::load(workspace_path) {
+        Ok(index) => Some(index),
+        Err(err) => {
+            eprintln!("Warning: failed to load Cargo metadata: {err}");
+            None
+        }
+    };
 
     // Deduplicate tests by path (file + module path + name)
     // This handles cases where the same test name appears multiple times in a file
@@ -541,10 +764,15 @@ pub fn discover_catalog_entries_from_source(
         })
         .map(|test| {
             let test_fn = test.to_test_function();
+            let resolved = target_index
+                .as_ref()
+                .and_then(|index| index.resolve_for_file(&normalized_path(&test.file)))
+                .unwrap_or_else(ResolvedTarget::unknown);
             let mut entry = crate::catalog::CatalogEntry::from_test_function(
-                test_fn, "unknown", // Package name not available from source parsing
-                "lib",     // Assume lib target
-                "unknown", // Target name not available
+                test_fn,
+                &resolved.package,
+                &resolved.target_kind,
+                &resolved.target_name,
             );
             // Compute and populate the id_hash for deterministic sharding
             entry.id_hash = Some(entry.compute_id_hash());
@@ -835,5 +1063,71 @@ mod outer {
 
         assert_eq!(tests.len(), 1);
         assert_eq!(tests[0].path, "crate::outer::inner::deeply_nested_test");
+    }
+
+    /// Verifies integration tests map to the correct test target name.
+    #[test]
+    fn test_resolve_integration_test_target() {
+        let package = PackageTargets {
+            name: "sample".to_string(),
+            manifest_dir: PathBuf::from("/repo/crates/sample"),
+            lib_target: Some(TargetDescriptor {
+                name: "sample".to_string(),
+                kind: "lib".to_string(),
+            }),
+            bin_targets: vec![],
+        };
+
+        let file_path = Path::new("/repo/crates/sample/tests/foo/bar.rs");
+        let resolved = package.resolve_target_for_file(file_path).unwrap();
+
+        assert_eq!(resolved.package, "sample");
+        assert_eq!(resolved.target_kind, "test");
+        assert_eq!(resolved.target_name, "foo");
+    }
+
+    /// Verifies bin targets are derived from src/bin directory paths.
+    #[test]
+    fn test_resolve_bin_target_from_path() {
+        let package = PackageTargets {
+            name: "sample".to_string(),
+            manifest_dir: PathBuf::from("/repo/crates/sample"),
+            lib_target: Some(TargetDescriptor {
+                name: "sample".to_string(),
+                kind: "lib".to_string(),
+            }),
+            bin_targets: vec![TargetDescriptor {
+                name: "tool".to_string(),
+                kind: "bin".to_string(),
+            }],
+        };
+
+        let file_path = Path::new("/repo/crates/sample/src/bin/tool/main.rs");
+        let resolved = package.resolve_target_for_file(file_path).unwrap();
+
+        assert_eq!(resolved.package, "sample");
+        assert_eq!(resolved.target_kind, "bin");
+        assert_eq!(resolved.target_name, "tool");
+    }
+
+    /// Verifies bin-only crates fall back to the first bin target.
+    #[test]
+    fn test_resolve_bin_only_package() {
+        let package = PackageTargets {
+            name: "binonly".to_string(),
+            manifest_dir: PathBuf::from("/repo/crates/binonly"),
+            lib_target: None,
+            bin_targets: vec![TargetDescriptor {
+                name: "binonly".to_string(),
+                kind: "bin".to_string(),
+            }],
+        };
+
+        let file_path = Path::new("/repo/crates/binonly/src/main.rs");
+        let resolved = package.resolve_target_for_file(file_path).unwrap();
+
+        assert_eq!(resolved.package, "binonly");
+        assert_eq!(resolved.target_kind, "bin");
+        assert_eq!(resolved.target_name, "binonly");
     }
 }

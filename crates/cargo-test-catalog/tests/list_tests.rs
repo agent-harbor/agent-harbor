@@ -24,8 +24,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use tempfile::TempDir;
 
+use cargo_test_catalog::filter::FilterConfig;
 use cargo_test_catalog::list::{
-    ListConfig, OutputFormat, execute_list, format_output, truncate_with_ellipsis,
+    DiscoveryMethod, ListConfig, OutputFormat, execute_list, format_output, truncate_with_ellipsis,
 };
 
 // =============================================================================
@@ -202,7 +203,14 @@ fn test_table_format_has_expected_columns() -> Result<()> {
 
     append_to_log(&log, &format!("Workspace: {}", workspace.display()))?;
 
-    let config = ListConfig::new(Some(workspace), OutputFormat::Table, false);
+    let config = ListConfig::new_with_discovery(
+        Some(workspace),
+        OutputFormat::Table,
+        false,
+        FilterConfig::default(),
+        None,
+        DiscoveryMethod::Rustdoc,
+    );
 
     // We need to call execute_list but capture stdout
     // For simplicity, we'll use format_output directly with extracted entries
@@ -578,7 +586,14 @@ fn test_execute_list_returns_correct_counts() -> Result<()> {
     let json_content = create_rustdoc_json_with_tests();
     let workspace = setup_workspace_with_fixtures(&tmp, &[("test_crate.json", &json_content)])?;
 
-    let config = ListConfig::new(Some(workspace), OutputFormat::Table, false);
+    let config = ListConfig::new_with_discovery(
+        Some(workspace),
+        OutputFormat::Table,
+        false,
+        FilterConfig::default(),
+        None,
+        DiscoveryMethod::Rustdoc,
+    );
 
     // Note: execute_list writes to stdout, so we mainly check the result
     let result = execute_list(&config)?;
@@ -628,7 +643,14 @@ fn test_list_empty_workspace() -> Result<()> {
     let workspace = tmp.path().to_path_buf();
     fs::create_dir_all(workspace.join("target").join("doc"))?;
 
-    let config = ListConfig::new(Some(workspace), OutputFormat::Table, false);
+    let config = ListConfig::new_with_discovery(
+        Some(workspace),
+        OutputFormat::Table,
+        false,
+        FilterConfig::default(),
+        None,
+        DiscoveryMethod::Rustdoc,
+    );
 
     let result = execute_list(&config)?;
 
@@ -799,7 +821,14 @@ fn test_list_multiple_crates() -> Result<()> {
         &[("crate_a.json", &crate_a), ("crate_b.json", &crate_b)],
     )?;
 
-    let config = ListConfig::new(Some(workspace), OutputFormat::Table, false);
+    let config = ListConfig::new_with_discovery(
+        Some(workspace),
+        OutputFormat::Table,
+        false,
+        FilterConfig::default(),
+        None,
+        DiscoveryMethod::Rustdoc,
+    );
     let result = execute_list(&config)?;
 
     append_to_log(

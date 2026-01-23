@@ -200,8 +200,8 @@ pub trait TestHarness: Send + Sync {
 /// Harness implementations must convert protocol-specific events to TestEvent:
 ///
 /// - **ACP Client**: SessionNotification variants → TestEvent
-/// - **LocalTaskManager**: TaskEvent variants → TestEvent
-/// - **RestTaskManager**: TaskEvent variants → TestEvent (via REST/SSE)
+/// - **LocalTaskManager**: SessionEvent variants → TestEvent
+/// - **RestTaskManager**: SessionEvent variants → TestEvent (via REST/SSE)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TestEvent {

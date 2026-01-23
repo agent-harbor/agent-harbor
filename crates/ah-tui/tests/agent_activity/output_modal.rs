@@ -52,7 +52,7 @@ fn test_settings() -> Settings {
 /// Create a ViewModel with the given events for testing.
 fn vm_with_events(
     title: &str,
-    events: Vec<ah_core::TaskEvent>,
+    events: Vec<ah_core::SessionEvent>,
     viewport_rows: usize,
 ) -> AgentSessionViewModel {
     let mut vm = AgentSessionViewModel::new(
@@ -64,7 +64,7 @@ fn vm_with_events(
         Theme::default(),
     );
     for event in events {
-        vm.handle_task_event(&event);
+        vm.handle_session_event(&event);
     }
     vm
 }
@@ -325,8 +325,8 @@ fn style_at(buffer: &Buffer, x: u16, y: u16) -> ratatui::style::Style {
 }
 
 /// Create minimal events for a test session.
-fn minimal_events() -> Vec<ah_core::TaskEvent> {
-    vec![ah_core::TaskEvent::Thought {
+fn minimal_events() -> Vec<ah_core::SessionEvent> {
+    vec![ah_core::SessionEvent::Thought {
         thought: "test row".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
@@ -881,12 +881,12 @@ fn test_output_modal_long_content_snapshot() {
 fn test_modal_overlay_dims_background() {
     let theme = Theme::default();
     let events = vec![
-        ah_core::TaskEvent::Thought {
+        ah_core::SessionEvent::Thought {
             thought: "Background content".into(),
             reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::TaskEvent::ToolUse {
+        ah_core::SessionEvent::ToolUse {
             tool_name: "cargo build".into(),
             tool_execution_id: "build-1".into(),
             tool_args: "{}".into(),

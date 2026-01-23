@@ -1,16 +1,16 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! ACP message to TaskEvent translation layer.
+//! ACP message to SessionEvent translation layer.
 
 use agent_client_protocol::{ContentBlock, SessionUpdate, ToolCallStatus};
-use ah_core::task_manager::TaskEvent;
+use ah_core::task_manager::SessionEvent;
 use ah_domain_types::task::{LogLevel, TaskState, ToolStatus};
 use chrono::Utc;
 
 use crate::parsing::AcpMessage;
 
-pub fn acp_message_to_task_events(msg: &AcpMessage) -> Vec<TaskEvent> {
+pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
     match msg {
         AcpMessage::SessionUpdate(notification) => translate_session_update(&notification.update),
         AcpMessage::TerminalCreate { .. }
@@ -18,11 +18,11 @@ pub fn acp_message_to_task_events(msg: &AcpMessage) -> Vec<TaskEvent> {
         | AcpMessage::TerminalRelease { .. }
         | AcpMessage::TerminalKill { .. }
         | AcpMessage::TerminalWaitForExit { .. } => vec![],
-        AcpMessage::RequestPermission { .. } => vec![TaskEvent::Status {
+        AcpMessage::RequestPermission { .. } => vec![SessionEvent::Status {
             status: TaskState::Paused,
             ts: Utc::now(),
         }],
-        AcpMessage::ReadTextFile { request, .. } => vec![TaskEvent::FileRead {
+        AcpMessage::ReadTextFile { request, .. } => vec![SessionEvent::FileRead {
             file_path: request.path.to_string_lossy().to_string(),
             ts: Utc::now(),
         }],
@@ -36,7 +36,7 @@ pub fn acp_message_to_task_events(msg: &AcpMessage) -> Vec<TaskEvent> {
                     let lines_removed =
                         meta.get("lines_removed").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
 
-                    return vec![TaskEvent::FileEdit {
+                    return vec![SessionEvent::FileEdit {
                         file_path,
                         lines_added,
                         lines_removed,
@@ -51,19 +51,19 @@ pub fn acp_message_to_task_events(msg: &AcpMessage) -> Vec<TaskEvent> {
         | AcpMessage::NewSessionResponse { .. }
         | AcpMessage::PromptResponse { .. }
         | AcpMessage::ErrorResponse { .. } => vec![],
-        AcpMessage::ExtNotification { method, params } => vec![TaskEvent::RawAcpMessage {
+        AcpMessage::ExtNotification { method, params } => vec![SessionEvent::RawAcpMessage {
             raw_json: serde_json::to_string(params).unwrap_or_default(),
             method: Some(format!("_{}", method)),
             session_id: None,
             ts: Utc::now(),
         }],
-        AcpMessage::ExtRequest { method, params, .. } => vec![TaskEvent::RawAcpMessage {
+        AcpMessage::ExtRequest { method, params, .. } => vec![SessionEvent::RawAcpMessage {
             raw_json: serde_json::to_string(params).unwrap_or_default(),
             method: Some(format!("_{}", method)),
             session_id: None,
             ts: Utc::now(),
         }],
-        AcpMessage::Unknown { raw } => vec![TaskEvent::RawAcpMessage {
+        AcpMessage::Unknown { raw } => vec![SessionEvent::RawAcpMessage {
             raw_json: raw.to_string(),
             method: raw.get("method").and_then(|m| m.as_str()).map(String::from),
             session_id: crate::parsing::extract_session_id(raw),
@@ -72,11 +72,11 @@ pub fn acp_message_to_task_events(msg: &AcpMessage) -> Vec<TaskEvent> {
     }
 }
 
-fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
+fn translate_session_update(update: &SessionUpdate) -> Vec<SessionEvent> {
     match update {
         SessionUpdate::AgentThoughtChunk { content } => {
             if let ContentBlock::Text(text_content) = content {
-                vec![TaskEvent::Thought {
+                vec![SessionEvent::Thought {
                     thought: text_content.text.clone(),
                     reasoning: None,
                     ts: Utc::now(),
@@ -101,7 +101,7 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
                             meta.get("lines_removed").and_then(|v| v.as_u64()).unwrap_or(0)
                                 as usize;
 
-                        return vec![TaskEvent::FileEdit {
+                        return vec![SessionEvent::FileEdit {
                             file_path,
                             lines_added,
                             lines_removed,
@@ -117,14 +117,14 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
                             .unwrap_or("")
                             .to_string();
 
-                        return vec![TaskEvent::FileRead {
+                        return vec![SessionEvent::FileRead {
                             file_path,
                             ts: Utc::now(),
                         }];
                     }
                 }
 
-                vec![TaskEvent::Log {
+                vec![SessionEvent::Log {
                     level: LogLevel::Info,
                     message: text_content.text.clone(),
                     tool_execution_id: None,
@@ -137,7 +137,7 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
         SessionUpdate::UserMessageChunk { content } => {
             // Convert user message chunks to UserInput events
             if let ContentBlock::Text(text_content) = content {
-                vec![TaskEvent::UserInput {
+                vec![SessionEvent::UserInput {
                     author: "user".into(),
                     content: text_content.text.clone(),
                     ts: chrono::Utc::now(),
@@ -146,7 +146,7 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
                 vec![]
             }
         }
-        SessionUpdate::ToolCall(call) => vec![TaskEvent::ToolUse {
+        SessionUpdate::ToolCall(call) => vec![SessionEvent::ToolUse {
             tool_name: call.title.clone(),
             tool_args: call.raw_input.as_ref().unwrap_or(&serde_json::Value::Null).clone(),
             tool_execution_id: call.id.0.to_string(),
@@ -164,7 +164,7 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
             let tool_output =
                 update.fields.raw_output.as_ref().map(|v| v.to_string()).unwrap_or_default();
 
-            vec![TaskEvent::ToolResult {
+            vec![SessionEvent::ToolResult {
                 tool_name,
                 tool_output,
                 tool_execution_id: update.id.0.to_string(),
@@ -174,7 +174,7 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
         }
         SessionUpdate::Plan(plan) => {
             let plan_text = format!("Plan: {}", serde_json::to_string(plan).unwrap_or_default());
-            vec![TaskEvent::Log {
+            vec![SessionEvent::Log {
                 level: LogLevel::Info,
                 message: plan_text,
                 tool_execution_id: None,
@@ -208,7 +208,7 @@ mod tests {
     };
     use serde_json::json;
 
-    /// Verifies that AgentThoughtChunk translates to Thought TaskEvent.
+    /// Verifies that AgentThoughtChunk translates to Thought SessionEvent.
     #[test]
     fn test_translate_thought_chunk() {
         let notification = SessionNotification {
@@ -224,11 +224,11 @@ mod tests {
         };
 
         let msg = AcpMessage::SessionUpdate(notification);
-        let events = acp_message_to_task_events(&msg);
+        let events = acp_message_to_session_events(&msg);
 
         assert_eq!(events.len(), 1);
         match &events[0] {
-            TaskEvent::Thought {
+            SessionEvent::Thought {
                 thought, reasoning, ..
             } => {
                 assert_eq!(thought, "Analyzing the problem...");
@@ -238,7 +238,7 @@ mod tests {
         }
     }
 
-    /// Verifies that AgentMessageChunk translates to Log TaskEvent.
+    /// Verifies that AgentMessageChunk translates to Log SessionEvent.
     #[test]
     fn test_translate_message_chunk() {
         let notification = SessionNotification {
@@ -254,11 +254,11 @@ mod tests {
         };
 
         let msg = AcpMessage::SessionUpdate(notification);
-        let events = acp_message_to_task_events(&msg);
+        let events = acp_message_to_session_events(&msg);
 
         assert_eq!(events.len(), 1);
         match &events[0] {
-            TaskEvent::Log { level, message, .. } => {
+            SessionEvent::Log { level, message, .. } => {
                 assert_eq!(level, &LogLevel::Info);
                 assert_eq!(message, "Processing your request...");
             }
@@ -266,7 +266,7 @@ mod tests {
         }
     }
 
-    /// Verifies that ToolCall translates to ToolUse TaskEvent.
+    /// Verifies that ToolCall translates to ToolUse SessionEvent.
     #[test]
     fn test_translate_tool_call() {
         let notification = SessionNotification {
@@ -286,11 +286,11 @@ mod tests {
         };
 
         let msg = AcpMessage::SessionUpdate(notification);
-        let events = acp_message_to_task_events(&msg);
+        let events = acp_message_to_session_events(&msg);
 
         assert_eq!(events.len(), 1);
         match &events[0] {
-            TaskEvent::ToolUse {
+            SessionEvent::ToolUse {
                 tool_name,
                 tool_args,
                 tool_execution_id,
@@ -328,11 +328,11 @@ mod tests {
         };
 
         let msg = AcpMessage::SessionUpdate(notification);
-        let events = acp_message_to_task_events(&msg);
+        let events = acp_message_to_session_events(&msg);
 
         assert_eq!(events.len(), 1);
         match &events[0] {
-            TaskEvent::ToolResult {
+            SessionEvent::ToolResult {
                 tool_name,
                 tool_output,
                 tool_execution_id,
@@ -370,11 +370,11 @@ mod tests {
         };
 
         let msg = AcpMessage::SessionUpdate(notification);
-        let events = acp_message_to_task_events(&msg);
+        let events = acp_message_to_session_events(&msg);
 
         assert_eq!(events.len(), 1);
         match &events[0] {
-            TaskEvent::ToolResult { status, .. } => {
+            SessionEvent::ToolResult { status, .. } => {
                 assert_eq!(status, &ToolStatus::Failed);
             }
             _ => panic!("Expected ToolResult event, got {:?}", events[0]),
@@ -415,18 +415,18 @@ mod tests {
             },
         };
 
-        let events = acp_message_to_task_events(&msg);
+        let events = acp_message_to_session_events(&msg);
 
         assert_eq!(events.len(), 1);
         match &events[0] {
-            TaskEvent::Status { status, .. } => {
+            SessionEvent::Status { status, .. } => {
                 assert_eq!(status, &TaskState::Paused);
             }
             _ => panic!("Expected Status event, got {:?}", events[0]),
         }
     }
 
-    /// Verifies that unknown ACP messages preserve raw JSON in TaskEvent.
+    /// Verifies that unknown ACP messages preserve raw JSON in SessionEvent.
     #[test]
     fn test_translate_unknown_preserves_raw() {
         let raw = json!({
@@ -439,11 +439,11 @@ mod tests {
         });
 
         let msg = AcpMessage::Unknown { raw: raw.clone() };
-        let events = acp_message_to_task_events(&msg);
+        let events = acp_message_to_session_events(&msg);
 
         assert_eq!(events.len(), 1);
         match &events[0] {
-            TaskEvent::RawAcpMessage {
+            SessionEvent::RawAcpMessage {
                 raw_json,
                 method,
                 session_id,
@@ -457,7 +457,7 @@ mod tests {
         }
     }
 
-    /// Verifies that TerminalCreate message produces no TaskEvents.
+    /// Verifies that TerminalCreate message produces no SessionEvents.
     #[test]
     fn test_translate_terminal_create_empty() {
         use agent_client_protocol::CreateTerminalRequest;
@@ -475,7 +475,7 @@ mod tests {
             },
         };
 
-        let events = acp_message_to_task_events(&msg);
+        let events = acp_message_to_session_events(&msg);
         assert_eq!(events.len(), 0);
     }
 }

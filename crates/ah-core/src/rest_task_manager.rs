@@ -14,7 +14,7 @@ use futures::{Stream, StreamExt};
 use std::pin::Pin;
 use tokio::sync::broadcast;
 
-use crate::{TaskEvent, TaskLaunchParams, TaskLaunchResult, TaskManager};
+use crate::{SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager};
 use ah_domain_types::{LogLevel, ToolStatus};
 
 /// Trait for REST API clients that can be used with RestTaskManager
@@ -115,8 +115,8 @@ where
         &self.client
     }
 
-    /// Convert REST API event to TaskEvent
-    fn convert_session_event(event: ah_rest_api_contract::SessionEvent) -> TaskEvent {
+    /// Convert REST API event to SessionEvent
+    fn convert_session_event(event: ah_rest_api_contract::SessionEvent) -> SessionEvent {
         // Convert u64 timestamp to DateTime<Utc)
         let datetime_ts = chrono::DateTime::from_timestamp(event.timestamp() as i64, 0)
             .unwrap_or_else(chrono::Utc::now);
@@ -136,7 +136,7 @@ where
                     ah_rest_api_contract::SessionStatus::Failed => TaskState::Failed,
                     ah_rest_api_contract::SessionStatus::Cancelled => TaskState::Cancelled,
                 };
-                TaskEvent::Status {
+                SessionEvent::Status {
                     status,
                     ts: datetime_ts,
                 }
@@ -153,7 +153,7 @@ where
                     .tool_execution_id
                     .as_ref()
                     .map(|bytes| String::from_utf8_lossy(bytes).to_string());
-                TaskEvent::Log {
+                SessionEvent::Log {
                     level,
                     message,
                     tool_execution_id,
@@ -162,7 +162,7 @@ where
             }
             ah_rest_api_contract::SessionEvent::Error(event) => {
                 let message = String::from_utf8_lossy(&event.message).to_string();
-                TaskEvent::Log {
+                SessionEvent::Log {
                     level: LogLevel::Error,
                     message,
                     tool_execution_id: None, // Agent errors don't have tool execution IDs
@@ -175,7 +175,7 @@ where
                     .reasoning
                     .as_ref()
                     .map(|bytes| String::from_utf8_lossy(bytes).to_string());
-                TaskEvent::Thought {
+                SessionEvent::Thought {
                     thought,
                     reasoning,
                     ts: datetime_ts,
@@ -193,7 +193,7 @@ where
                     ah_rest_api_contract::SessionToolStatus::Completed => ToolStatus::Completed,
                     ah_rest_api_contract::SessionToolStatus::Failed => ToolStatus::Failed,
                 };
-                TaskEvent::ToolUse {
+                SessionEvent::ToolUse {
                     tool_name,
                     tool_args,
                     tool_execution_id,
@@ -211,7 +211,7 @@ where
                     ah_rest_api_contract::SessionToolStatus::Completed => ToolStatus::Completed,
                     ah_rest_api_contract::SessionToolStatus::Failed => ToolStatus::Failed,
                 };
-                TaskEvent::ToolResult {
+                SessionEvent::ToolResult {
                     tool_name,
                     tool_output,
                     tool_execution_id,
@@ -225,7 +225,7 @@ where
                     .description
                     .as_ref()
                     .map(|bytes| String::from_utf8_lossy(bytes).to_string());
-                TaskEvent::FileEdit {
+                SessionEvent::FileEdit {
                     file_path,
                     lines_added: event.lines_added,
                     lines_removed: event.lines_removed,
@@ -235,7 +235,7 @@ where
             }
             ah_rest_api_contract::SessionEvent::FileRead(event) => {
                 let file_path = String::from_utf8_lossy(&event.file_path).to_string();
-                TaskEvent::FileRead {
+                SessionEvent::FileRead {
                     file_path,
                     ts: datetime_ts,
                 }
@@ -246,7 +246,7 @@ where
                     .tool_execution_id
                     .as_ref()
                     .map(|b| String::from_utf8_lossy(b).to_string());
-                TaskEvent::Log {
+                SessionEvent::Log {
                     level: LogLevel::Info,
                     message,
                     tool_execution_id,
@@ -340,7 +340,7 @@ where
         }
     }
 
-    fn task_events_receiver(&self, task_id: &str) -> broadcast::Receiver<TaskEvent> {
+    fn task_events_receiver(&self, task_id: &str) -> broadcast::Receiver<SessionEvent> {
         let task_id = task_id.to_string();
         let client = self.client.clone();
 
@@ -359,7 +359,7 @@ where
                             }
                             Err(e) => {
                                 // Send an error event
-                                let error_event = TaskEvent::Log {
+                                let error_event = SessionEvent::Log {
                                     level: LogLevel::Error,
                                     message: format!("Event stream error: {}", e),
                                     tool_execution_id: None,
@@ -372,7 +372,7 @@ where
                 }
                 Err(e) => {
                     // Send an error event
-                    let error_event = TaskEvent::Log {
+                    let error_event = SessionEvent::Log {
                         level: LogLevel::Error,
                         message: format!("Failed to connect to event stream: {}", e),
                         tool_execution_id: None,

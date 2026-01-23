@@ -256,6 +256,7 @@ anyhow = "1.0"
 assert_cmd = "2.0"
 async-trait = "0.1"
 base64 = "0.22"
+cargo_metadata = "0.19"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 crossterm = "0.28"
