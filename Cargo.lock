@@ -517,6 +517,8 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "ah-acp-bridge",
+ "ah-command-trace-proto",
+ "ah-command-trace-server",
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
@@ -657,6 +659,7 @@ dependencies = [
 name = "ah-command-trace-e2e-tests"
 version = "0.1.0"
 dependencies = [
+ "ah-agents",
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-core",
@@ -670,6 +673,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -64,6 +64,7 @@ tokio = { version = "1.0", features = [
 # Used to locate the shim library during build
 
 [dev-dependencies]
+ah-agents = { workspace = true }
 ah-core = { workspace = true }
 tempfile = "3"
 tokio = { version = "1.0", features = [
@@ -74,3 +75,5 @@ tokio = { version = "1.0", features = [
   "time",
   "process",
 ] }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

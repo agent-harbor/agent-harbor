@@ -62,14 +62,14 @@ optional = true
 [dependencies.ah-acp-bridge]
 path = "../ah-acp-bridge"
 
+[dependencies.ah-command-trace-proto]
+path = "../ah-command-trace-proto"
+
+[dependencies.ah-command-trace-server]
+path = "../ah-command-trace-server"
+
 [dependencies.ah-config-types]
 path = "../ah-config-types"
-
-[dependencies.ah-core]
-path = "../ah-core"
-
-[dependencies.ah-logging]
-path = "../ah-logging"
 
 [dev-dependencies]
 ah-repo = { workspace = true }
@@ -79,6 +79,12 @@ serial_test = "3"
 tempfile = "3.8"
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = { workspace = true }
+
+[dependencies.ah-core]
+path = "../ah-core"
+
+[dependencies.ah-logging]
+path = "../ah-logging"
 
 [dependencies.ah-recorder]
 path = "../ah-recorder"
