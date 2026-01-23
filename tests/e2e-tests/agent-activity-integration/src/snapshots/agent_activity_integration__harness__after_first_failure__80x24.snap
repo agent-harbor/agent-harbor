@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s2_pipeline_first_failure
+
+
+
+
+
+
+     ╭───────────────╮                                    ╭───┬───┬───────╮
+   ╭─┤ RAN cmd[1003] ├────────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰───────────────╯                                    ╰───┴───┴───────╯ │
+   │ $ cmd[1003]                                                            │
+   │ test-pipeline-filter                                                   │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%
