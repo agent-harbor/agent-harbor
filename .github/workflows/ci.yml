@@ -116,35 +116,6 @@ jobs:
       - name: Build the main AH Nix Package
         run: nix run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#packages.${{ matrix.system }}.default
 
-  build-and-cache-vm-packages:
-    name: Build VM packages | x86_64-linux
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
-
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
-
-      - name: Install Nix
-        uses: metacraft-labs/nixos-modules/.github/install-nix@main
-        with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build VM packages for testing
-        run: |
-          # Build all VM test packages
-          # These populate the host /nix/store which is shared read-only with microvm runners
-          # via virtiofs at /nix/.ro-store (see ~/metacraft/infra)
-          nix run nixpkgs#nix-fast-build -L -- \
-            --no-nom \
-            --skip-cached \
-            --flake .#ubuntu-2404-vm \
-            --flake .#ubuntu-2404-vm-with-followerd \
-            --flake .#ubuntu-2404-vm-with-nix
-
   # Generate test matrix dynamically based on available runners per platform
   test-matrix:
     runs-on: ubuntu-latest
@@ -176,7 +147,7 @@ jobs:
           echo "matrix=$matrix" >> $GITHUB_OUTPUT
 
   test:
-    needs: [test-matrix, build-and-cache-vm-packages]
+    needs: [test-matrix]
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.test-matrix.outputs.matrix) }}
