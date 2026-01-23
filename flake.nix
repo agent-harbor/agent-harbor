@@ -73,6 +73,10 @@
       url = "github:blocksense-network/goose?rev=24d79724742ff893ae1ed33356547d6dd98f6cbb";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    osx-kvm = {
+      url = "github:kholia/OSX-KVM";
+      flake = false;
+    };
   };
 
   nixConfig = {

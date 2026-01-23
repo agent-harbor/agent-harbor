@@ -1030,6 +1030,22 @@
         "type": "github"
       }
     },
+    "osx-kvm": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1761283645,
+        "narHash": "sha256-kxhVe3U2lFt6joSMUGWZuHOfFHdzwKXP4H3hz/cA2vE=",
+        "owner": "kholia",
+        "repo": "OSX-KVM",
+        "rev": "da4b23b5e92c5b939568700034367e8b7649fe90",
+        "type": "github"
+      },
+      "original": {
+        "owner": "kholia",
+        "repo": "OSX-KVM",
+        "type": "github"
+      }
+    },
     "pjdfstest-src": {
       "flake": false,
       "locked": {
@@ -1127,6 +1143,7 @@
         "nixos-modules": "nixos-modules",
         "nixpkgs": "nixpkgs",
         "opencode": "opencode",
+        "osx-kvm": "osx-kvm",
         "pjdfstest-src": "pjdfstest-src",
         "rust-overlay": "rust-overlay_2",
         "sosumi-docs-downloader": "sosumi-docs-downloader"
