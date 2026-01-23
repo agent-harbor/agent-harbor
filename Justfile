@@ -254,7 +254,7 @@ test-live-framework:
 # Validates ChatGPT adapter against chatgpt.com with authenticated profile.
 # Requires: M-Live-0 passing, authenticated ChatGPT session in profile.
 test-live-chatgpt:
-    cd electron-app && yarn test --project=unit --grep "Live ChatGPT"
+    cd electron-app && yarn test --project=unit --grep "M-Live-ChatGPT"
 
 # Run live Claude tests (M-Live-Claude)
 # Validates Claude adapter against claude.ai with authenticated profile.
