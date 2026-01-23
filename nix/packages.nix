@@ -19,7 +19,7 @@
       inherit (pkgs.stdenv.hostPlatform) isLinux;
 
       # Rust workspace source files
-      fs = lib.fileset;
+      fs = pkgs.lib.fileset;
       rustWorkspaceFiles = fs.unions [
         ../Cargo.toml
         ../Cargo.lock

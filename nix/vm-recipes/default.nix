@@ -43,7 +43,14 @@
 
       # Linux VM builders for multi-OS testing (Linux only)
       # Due to Nix laziness, this is only evaluated when actually used on Linux.
-      linuxVMBuilder = import ./builders/linux { inherit pkgs lib; };
+      linuxVMBuilder =
+        if isLinux then
+          import ./builders/linux {
+            pkgs = pkgs;
+            lib = pkgs.lib;
+          }
+        else
+          null;
 
       # Ubuntu 24.04 VM with cloud-init for testing
       # This VM boots Ubuntu 24.04 with SSH access on port 2224
