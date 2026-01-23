@@ -1517,6 +1517,7 @@
     "tpmdev",
     "tpmstate",
     "tqdm",
+    "treefmt",
     "tracee",
     "tracepoint",
     "triager",
