@@ -560,7 +560,10 @@ impl RestTaskHarness {
     ///
     /// This method reuses the same conversion logic as LocalTaskHarness since both
     /// receive SessionEvent from their respective channels (Unix socket vs SSE).
-    fn convert_session_event(&mut self, event: ah_core::task_manager::SessionEvent) -> Option<TestEvent> {
+    fn convert_session_event(
+        &mut self,
+        event: ah_core::task_manager::SessionEvent,
+    ) -> Option<TestEvent> {
         use ah_core::task_manager::SessionEvent;
 
         match event {

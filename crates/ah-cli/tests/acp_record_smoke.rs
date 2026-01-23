@@ -170,9 +170,9 @@ fn acp_recording_captures_terminal_output() {
     let task_events = parse_task_events_from_stdout(&String::from_utf8_lossy(&output.stdout));
     for tool in expected_tools {
         assert!(
-            task_events
-                .iter()
-                .any(|ev| matches!(ev, SessionEvent::ToolUse { tool_name, .. } if tool_name == &tool)),
+            task_events.iter().any(
+                |ev| matches!(ev, SessionEvent::ToolUse { tool_name, .. } if tool_name == &tool)
+            ),
             "expected ToolUse for {tool} in json-normalized stream"
         );
     }
@@ -268,9 +268,9 @@ fn acp_json_normalized_emits_events() {
     }
     for tool in expected_tools {
         assert!(
-            events
-                .iter()
-                .any(|ev| matches!(ev, SessionEvent::ToolUse { tool_name, .. } if tool_name == &tool)),
+            events.iter().any(
+                |ev| matches!(ev, SessionEvent::ToolUse { tool_name, .. } if tool_name == &tool)
+            ),
             "expected ToolUse for {tool} in SessionEvent stream"
         );
     }

@@ -84,10 +84,18 @@ dependencies = [
 name = "agent-activity-integration"
 version = "0.1.0"
 dependencies = [
+ "ah-core",
+ "ah-domain-types",
+ "ah-tui",
  "assert_cmd",
+ "chrono",
  "clap",
+ "insta",
  "libc",
  "predicates",
+ "ratatui 0.29.0",
+ "regex",
+ "serde_json",
  "signal-hook",
  "tempfile",
 ]

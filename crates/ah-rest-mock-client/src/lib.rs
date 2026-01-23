@@ -8,7 +8,9 @@
 //! It's designed for testing the TUI and other components with realistic
 //! behavior and configurable delays.
 
-use ah_core::{SplitMode, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskState};
+use ah_core::{
+    SessionEvent, SplitMode, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskState,
+};
 use ah_domain_types::{
     AgentChoice, AgentSoftware, AgentSoftwareBuild, DeliveryStatus, TaskExecution, TaskInfo,
 };
@@ -144,7 +146,10 @@ impl MockRestClient {
     }
 
     /// Create realistic event stream for a task
-    fn create_event_stream(&self, task_id: &str) -> Pin<Box<dyn Stream<Item = SessionEvent> + Send>> {
+    fn create_event_stream(
+        &self,
+        task_id: &str,
+    ) -> Pin<Box<dyn Stream<Item = SessionEvent> + Send>> {
         let task_id = task_id.to_string();
         let delay_ms = self.delay_ms;
 

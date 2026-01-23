@@ -64,7 +64,10 @@ pub fn session_event_to_notification(
 /// Convert a TaskManager `CoreSessionEvent` (used by the TUI and mock task managers)
 /// into an ACP notification. The mapping mirrors `session_event_to_notification`
 /// but operates on higher-level string-based events.
-pub fn task_event_to_notification(session_id: &str, event: &CoreSessionEvent) -> SessionNotification {
+pub fn task_event_to_notification(
+    session_id: &str,
+    event: &CoreSessionEvent,
+) -> SessionNotification {
     let (update, meta) = match event {
         CoreSessionEvent::Status { status, ts } => (
             agent_chunk(&status.to_string()),
@@ -344,7 +347,9 @@ pub fn task_event_to_notification(session_id: &str, event: &CoreSessionEvent) ->
 /// into a structured REST `SessionEvent`. This is primarily used by test
 /// harnesses and TUI bridges that need to fan CoreSessionEvents into components that
 /// still consume `SessionEvent` types.
-pub fn notification_to_session_event(notification: &SessionNotification) -> Option<ApiSessionEvent> {
+pub fn notification_to_session_event(
+    notification: &SessionNotification,
+) -> Option<ApiSessionEvent> {
     notification
         .meta
         .as_ref()
