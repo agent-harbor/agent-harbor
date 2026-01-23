@@ -240,7 +240,6 @@ struct LintArgs {
     /// Only check for test existence (stub for future validation).
     #[arg(long)]
     check_tests: bool,
-
 }
 
 /// Arguments for the `results` subcommand.
@@ -291,7 +290,6 @@ struct StatsArgs {
     /// Output format: human (default), json
     #[arg(long, short = 'f', default_value = "human")]
     format: String,
-
 }
 
 /// Arguments for the `nextest-filter` subcommand.

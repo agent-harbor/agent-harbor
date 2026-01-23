@@ -110,7 +110,6 @@ pub struct ExportConfig {
     ///
     /// If `None`, only source-discovered tests are included in the catalog.
     pub yaml_path: Option<PathBuf>,
-
 }
 
 impl Default for ExportConfig {

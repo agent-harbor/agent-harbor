@@ -150,7 +150,7 @@ fn normalize_screen_content(content: &str) -> String {
         .to_string();
 
     // Normalize relative times
-    normalized = regex::Regex::new(r"\d+[smhd] ago")
+    normalized = regex::Regex::new(r"\d+(?:s|m|h|d) ago")
         .unwrap()
         .replace_all(&normalized, "[TIME_AGO]")
         .to_string();
@@ -223,10 +223,10 @@ For more sophisticated testing, use the test harness abstraction:
                           │
         ┌─────────────────┼─────────────────┐
         ▼                 ▼                 ▼
-┌───────────────┐ ┌───────────────┐ ┌───────────────┐
-│ AcpClientHarn │ │ LocalTaskHarn │ │ RestTaskHarn  │
-│ (JSON-RPC)    │ │ (socket)      │ │ (REST + SSE)  │
-└───────────────┘ └───────────────┘ └───────────────┘
+┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐
+│ AcpClientHarness │ │ LocalTaskHarness │ │ RestTaskHarness  │
+│ (JSON-RPC)       │ │ (socket)         │ │ (REST + SSE)     │
+└──────────────────┘ └──────────────────┘ └──────────────────┘
 ```
 
 TestEvent provides protocol-agnostic representation:

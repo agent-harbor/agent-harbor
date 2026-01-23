@@ -168,7 +168,6 @@ pub struct ListConfig {
     /// directory and merged into the output. YAML tests have IDs prefixed with
     /// `ext/` to avoid collisions with source-discovered tests.
     pub yaml_path: Option<PathBuf>,
-
 }
 
 impl Default for ListConfig {

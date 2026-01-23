@@ -429,7 +429,10 @@ fn test_config_load_with_source_includes_path() {
 
     assert!(loaded.source.is_some());
     assert_eq!(loaded.source.unwrap(), config_path);
-    assert_eq!(loaded.config.paths.yaml_tests, Some("tests/catalog".to_string()));
+    assert_eq!(
+        loaded.config.paths.yaml_tests,
+        Some("tests/catalog".to_string())
+    );
 }
 
 /// Test that load_config_with_source returns None source for defaults.

@@ -25,7 +25,9 @@ use anyhow::Result;
 use tempfile::TempDir;
 
 use cargo_test_catalog::filter::FilterConfig;
-use cargo_test_catalog::list::{ListConfig, OutputFormat, execute_list, format_output, truncate_with_ellipsis};
+use cargo_test_catalog::list::{
+    ListConfig, OutputFormat, execute_list, format_output, truncate_with_ellipsis,
+};
 use cargo_test_catalog::rust_discovery::discover_catalog_entries_from_source;
 
 // =============================================================================
@@ -652,10 +654,8 @@ fn test_list_multiple_crates() -> Result<()> {
 
     let crate_a = "/// Test A.\n#[test]\nfn test_a() {}";
     let crate_b = "/// Test B1.\n/// @tag b-tag\n#[test]\nfn test_b1() {}\n\n/// Test B2.\n#[test]\nfn test_b2() {}";
-    let workspace = setup_workspace_with_crates(
-        &tmp,
-        &[("crate_a", crate_a), ("crate_b", crate_b)],
-    )?;
+    let workspace =
+        setup_workspace_with_crates(&tmp, &[("crate_a", crate_a), ("crate_b", crate_b)])?;
 
     let config = ListConfig::new_with_yaml(
         Some(workspace),

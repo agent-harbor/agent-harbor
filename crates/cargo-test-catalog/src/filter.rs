@@ -805,14 +805,7 @@ mod tests {
     fn test_apply_filters_combined_and_semantics() {
         let entries = vec![
             create_test_entry("1", "pkg_a", "lib", "pkg_a", vec!["smoke"], Origin::Source),
-            create_test_entry(
-                "2",
-                "pkg_a",
-                "test",
-                "tests",
-                vec!["smoke"],
-                Origin::Source,
-            ),
+            create_test_entry("2", "pkg_a", "test", "tests", vec!["smoke"], Origin::Source),
             create_test_entry("3", "pkg_b", "lib", "pkg_b", vec!["smoke"], Origin::Source),
             create_test_entry(
                 "4",

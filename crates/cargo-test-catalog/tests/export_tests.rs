@@ -502,11 +502,10 @@ fn test_export_multiple_crates() -> Result<()> {
     append_to_log(&log, "Testing export with multiple crates...")?;
 
     let crate_a = "/// Test in crate A.\n#[test]\nfn test_a() {}";
-    let crate_b = "/// Test B1.\n#[test]\nfn test_b1() {}\n\n/// Test B2.\n#[test]\nfn test_b2() {}";
-    let workspace = setup_workspace_with_crates(
-        &tmp,
-        &[("crate_a", crate_a), ("crate_b", crate_b)],
-    )?;
+    let crate_b =
+        "/// Test B1.\n#[test]\nfn test_b1() {}\n\n/// Test B2.\n#[test]\nfn test_b2() {}";
+    let workspace =
+        setup_workspace_with_crates(&tmp, &[("crate_a", crate_a), ("crate_b", crate_b)])?;
 
     let output_path = tmp.path().join("catalog.json");
 

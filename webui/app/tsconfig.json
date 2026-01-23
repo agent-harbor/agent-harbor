@@ -24,7 +24,8 @@
     ],
     "isolatedModules": true,
     "paths": {
-      "~/*": ["./src/*"]
+      "~/*": ["./src/*"],
+      "@agent-harbor/rest-client": ["../../js-libs/rest-client/src/index.ts"]
     }
   }
 }
