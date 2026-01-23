@@ -177,6 +177,14 @@ cmd_start() {
     exit 1
   fi
 
+  # Record existing sockets BEFORE starting compositor
+  local existing_sockets=""
+  for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
+    if [[ -S "$sock" ]] && [[ "$sock" != *.lock ]]; then
+      existing_sockets="$existing_sockets $(basename "$sock")"
+    fi
+  done
+
   # Start sway
   if [[ "$window_mode" == "1" ]]; then
     echo "Starting persistent Sway compositor (window mode)..."
@@ -192,7 +200,7 @@ cmd_start() {
 
   local compositor_pid=$!
 
-  # Wait for socket to appear
+  # Wait for a NEW socket to appear (one that wasn't in existing_sockets)
   echo "Waiting for compositor to initialize..."
   local attempts=0
   local max_attempts=50
@@ -207,11 +215,16 @@ cmd_start() {
       exit 1
     fi
 
-    # Look for the socket sway created
+    # Look for a NEW socket that sway created
     for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
       if [[ -S "$sock" ]] && [[ "$sock" != *.lock ]]; then
-        actual_socket="$(basename "$sock")"
-        break 2
+        local sock_name
+        sock_name="$(basename "$sock")"
+        # Check if this socket is new (not in existing_sockets)
+        if [[ ! " $existing_sockets " =~ " $sock_name " ]]; then
+          actual_socket="$sock_name"
+          break 2
+        fi
       fi
     done
 
