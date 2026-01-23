@@ -528,7 +528,10 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
             ..
         } => vec![AgentEvent::Log {
             level: "debug".into(),
-            message: format!("[cmd-trace] Started {} (pid={}): {}", execution_id, pid, executable),
+            message: format!(
+                "[cmd-trace] Started {} (pid={}): {}",
+                execution_id, pid, executable
+            ),
         }],
         SessionEvent::CommandChunk { execution_id, .. } => vec![AgentEvent::Log {
             level: "trace".into(),

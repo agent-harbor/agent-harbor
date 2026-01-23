@@ -340,7 +340,10 @@ impl LocalTaskHarness {
     }
 
     /// Convert a SessionEvent to a TestEvent
-    fn convert_session_event(&mut self, event: ah_core::task_manager::SessionEvent) -> Option<TestEvent> {
+    fn convert_session_event(
+        &mut self,
+        event: ah_core::task_manager::SessionEvent,
+    ) -> Option<TestEvent> {
         use ah_core::task_manager::SessionEvent;
 
         match event {

@@ -1037,7 +1037,8 @@ pub trait TaskManager: Send + Sync {
     /// Returns a receiver that yields task events as they occur during execution.
     /// The receiver should continue to receive events until the task completes or fails.
     /// Real implementations connect to SSE streams or monitoring systems.
-    fn task_events_receiver(&self, task_id: &str) -> tokio::sync::broadcast::Receiver<SessionEvent>;
+    fn task_events_receiver(&self, task_id: &str)
+    -> tokio::sync::broadcast::Receiver<SessionEvent>;
 
     /// Get initial set of tasks to display in the UI
     ///

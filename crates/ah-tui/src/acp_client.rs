@@ -444,7 +444,10 @@ impl TaskManager for NullTaskManager {
         }
     }
 
-    fn task_events_receiver(&self, _task_id: &str) -> tokio::sync::broadcast::Receiver<CoreSessionEvent> {
+    fn task_events_receiver(
+        &self,
+        _task_id: &str,
+    ) -> tokio::sync::broadcast::Receiver<CoreSessionEvent> {
         self.tx.subscribe()
     }
 
@@ -700,7 +703,10 @@ fn task_event_to_activity_row(
     }
 }
 
-fn task_event_to_session_event(_session_id: &str, event: &CoreSessionEvent) -> Option<SessionEvent> {
+fn task_event_to_session_event(
+    _session_id: &str,
+    event: &CoreSessionEvent,
+) -> Option<SessionEvent> {
     match event {
         CoreSessionEvent::Thought {
             thought,
