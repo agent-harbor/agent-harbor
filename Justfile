@@ -259,7 +259,7 @@ test-live-chatgpt:
 # Run live Claude tests (M-Live-Claude)
 # Validates Claude adapter against claude.ai with authenticated profile.
 test-live-claude:
-    cd electron-app && yarn test --project=unit --grep "Live Claude"
+    cd electron-app && yarn test --project=unit --grep "M-Live-Claude"
 
 # Run live Gemini tests (M-Live-Gemini)
 # Validates Gemini adapter against gemini.google.com with authenticated profile.
