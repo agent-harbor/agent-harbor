@@ -20,11 +20,16 @@ tracing.workspace = true
 
 # Serialization
 serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["process", "time", "net", "io-util"] }
+
+# Fleet domain types
+ah-followerd.workspace = true
 
 # Temporary directories for test artifacts
 tempfile.workspace = true
 
 [dev-dependencies]
+ah-domain-types.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tracing-subscriber.workspace = true

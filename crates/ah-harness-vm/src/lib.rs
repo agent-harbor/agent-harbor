@@ -59,6 +59,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+// Re-export EnrollmentRecord for convenience in tests
+pub use ah_followerd::EnrollmentRecord;
+
 use anyhow::{Context, Result};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -71,6 +74,24 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
+
+/// Escape a string for safe use in shell commands.
+///
+/// This wraps the string in single quotes and escapes any embedded single quotes.
+/// This prevents shell injection vulnerabilities when building commands.
+///
+/// # Examples
+///
+/// ```
+/// # use ah_harness_vm::shell_escape;
+/// assert_eq!(shell_escape("hello"), "'hello'");
+/// assert_eq!(shell_escape("it's"), "'it'\\''s'");
+/// ```
+pub fn shell_escape(s: &str) -> String {
+    // Replace ' with '\'' (close quote, escaped single quote, open quote).
+    // Then wrap the whole thing in single quotes.
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
 
 /// Errors that can occur during VM lifecycle operations.
 #[derive(Debug, Error)]
@@ -712,6 +733,120 @@ impl VMInstance {
         ]
         .iter()
         .any(|pattern| stderr.contains(pattern))
+    }
+
+    /// Enroll the VM as a follower in a fleet.
+    ///
+    /// This method executes `/usr/local/bin/ah-followerd` on the VM to generate
+    /// an enrollment record. The ah-followerd binary must have been deployed to
+    /// the VM (e.g., via M3's cloud-init integration).
+    ///
+    /// # Arguments
+    ///
+    /// * `fleet` - Fleet name to enroll into (e.g., "default", "test-fleet")
+    /// * `follower_name` - Optional name for the follower (defaults to VM name)
+    /// * `os_type` - Operating system type ("linux", "macos", or "windows")
+    /// * `timeout_duration` - Maximum time to wait for enrollment command
+    ///
+    /// # Returns
+    ///
+    /// Returns an `EnrollmentRecord` containing the host information and enrollment timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - `VMError::CommandFailed` if ah-followerd exits with non-zero status
+    /// - `VMError::CommandTimeout` if enrollment exceeds the timeout
+    /// - `VMError::ProcessNotRunning` if the VM is not running
+    /// - `VMError::Other` if JSON parsing fails
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use ah_harness_vm::{VMConfig, VMInstance};
+    /// # use std::path::PathBuf;
+    /// # use std::time::Duration;
+    /// # tokio_test::block_on(async {
+    /// # let config = VMConfig {
+    /// #     name: "test".to_string(),
+    /// #     vm_package: "ubuntu-2404-vm".to_string(),
+    /// #     ssh_port: 2224,
+    /// #     ssh_username: "agent".to_string(),
+    /// #     ssh_key_path: PathBuf::from("./result/ssh-key/id_ed25519"),
+    /// # };
+    /// # let mut vm = VMInstance::new(config).unwrap();
+    /// # vm.start().await.unwrap();
+    /// # vm.wait_for_ssh(Duration::from_secs(120)).await.unwrap();
+    /// let record = vm.enroll_follower(
+    ///     "test-fleet",
+    ///     None,  // Use VM name
+    ///     "linux",
+    ///     Duration::from_secs(30)
+    /// )
+    /// .await
+    /// .expect("Failed to enroll follower");
+    /// println!("Enrolled: {}", record.host.name);
+    /// # });
+    /// ```
+    pub async fn enroll_follower(
+        &self,
+        fleet: &str,
+        follower_name: Option<&str>,
+        os_type: &str,
+        timeout_duration: Duration,
+    ) -> Result<EnrollmentRecord, VMError> {
+        info!(
+            "Enrolling VM {} as follower in fleet {}",
+            self.config.name, fleet
+        );
+
+        // Use the VM's name as the follower name if not specified.
+        let name = follower_name.unwrap_or(&self.config.name);
+
+        // Construct the ah-followerd command.
+        // We assume ah-followerd was deployed to /usr/local/bin via cloud-init (M3).
+        // The command outputs JSON to stdout which we'll parse.
+        let command = format!(
+            "/usr/local/bin/ah-followerd --fleet {} --name {} --os {} --mock-exec=true --non-interactive=true",
+            shell_escape(fleet),
+            shell_escape(name),
+            shell_escape(os_type)
+        );
+
+        // Execute the enrollment command via SSH.
+        let output = self
+            .exec(&command, timeout_duration)
+            .await
+            .context("Failed to execute ah-followerd")?;
+
+        // Log the raw output for debugging.
+        debug!(
+            "ah-followerd raw output ({} bytes): {:?}",
+            output.len(),
+            output
+        );
+
+        // Parse the JSON output.
+        // The ah-followerd binary may output log lines before the JSON enrollment record.
+        // We need to find the line that contains the JSON (starts with '{').
+        let json_line =
+            output.lines().find(|line| line.trim_start().starts_with('{')).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No JSON line found in ah-followerd output. Full output: {}",
+                    output
+                )
+            })?;
+
+        let record: EnrollmentRecord = serde_json::from_str(json_line.trim())
+            .context("Failed to parse enrollment record JSON")
+            .map_err(VMError::Other)?;
+
+        info!(
+            "Successfully enrolled {} (OS: {:?}) in fleet {}",
+            record.host.name, record.host.os, fleet
+        );
+
+        Ok(record)
     }
 
     /// Stop the VM cleanly.

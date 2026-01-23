@@ -30,8 +30,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Write, stderr};
 use std::path::PathBuf;
 use std::time::Duration;
-use tracing::{Level, info};
-use tracing_subscriber::FmtSubscriber;
+use tracing::info;
+use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 /// Create a unique log file for this test run.
 ///
@@ -52,7 +52,10 @@ fn create_test_log(test_name: &str) -> PathBuf {
     log_file
 }
 
-/// Initialize tracing to write to the log file.
+/// Initialize tracing to write to both log file and console.
+///
+/// - File: DEBUG level with all details (for post-mortem analysis)
+/// - Console: INFO level with progress updates (for timeout debugging)
 fn init_logging(log_file: &PathBuf) {
     // Create a file appender for the log.
     let file = OpenOptions::new()
@@ -61,14 +64,20 @@ fn init_logging(log_file: &PathBuf) {
         .open(log_file)
         .expect("Failed to open log file");
 
-    // Create a tracing subscriber that writes to the file.
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(Level::DEBUG)
+    // File layer: DEBUG level with no ANSI colors
+    let file_layer = fmt::layer()
         .with_writer(move || file.try_clone().expect("Failed to clone log file handle"))
         .with_ansi(false)
-        .finish();
+        .with_filter(EnvFilter::new("debug"));
 
-    tracing::subscriber::set_global_default(subscriber).expect("Failed to set tracing subscriber");
+    // Console layer: INFO level to stderr (visible in CI logs)
+    let console_layer = fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_ansi(true)
+        .with_filter(EnvFilter::new("info"));
+
+    // Combine both layers
+    tracing_subscriber::registry().with(file_layer).with(console_layer).init();
 }
 
 /// Pick an available local TCP port for SSH forwarding.
@@ -118,9 +127,17 @@ impl Drop for TestLogGuard {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods)] // Allow eprintln! for test progress visibility (see Logging-Guidelines.md)
 async fn test_ubuntu_exec() {
     // Create unique log file for this test run.
     let log_file = create_test_log("ubuntu_exec");
+
+    // Always print to console (bypasses tracing, ensures visibility)
+    eprintln!(
+        "[test_ubuntu_exec] Starting test, log file: {}",
+        log_file.display()
+    );
+
     init_logging(&log_file);
     let _log_guard = TestLogGuard::new("ubuntu_exec", log_file.clone());
 
@@ -145,17 +162,25 @@ async fn test_ubuntu_exec() {
 
     // Step 1: Create the VM instance.
     // This triggers the Nix build of the VM package if needed.
+    eprintln!("[test_ubuntu_exec] Creating VM instance (may trigger Nix build)...");
     info!("Creating VM instance (this may trigger a Nix build)");
     let mut vm = VMInstance::new(config).expect("Failed to create VM instance");
+    eprintln!("[test_ubuntu_exec] VM instance created");
     info!("VM instance created successfully");
 
     // Step 2: Start the VM.
+    eprintln!("[test_ubuntu_exec] Starting VM (QEMU will daemonize)...");
     info!("Starting VM (QEMU will daemonize)");
     vm.start().await.expect("Failed to start VM");
+    eprintln!("[test_ubuntu_exec] VM started, waiting for SSH...");
     info!("VM started successfully");
 
     // Step 3: Wait for SSH to become available.
     // We use a 2-minute timeout which should be sufficient for cloud-init to complete.
+    eprintln!(
+        "[test_ubuntu_exec] Waiting for SSH on port {} (timeout: 120s)",
+        ssh_port
+    );
     info!(
         "Waiting for SSH on port {} (timeout: 120 seconds)",
         ssh_port
@@ -163,6 +188,7 @@ async fn test_ubuntu_exec() {
     vm.wait_for_ssh(Duration::from_secs(120))
         .await
         .expect("Failed to connect via SSH");
+    eprintln!("[test_ubuntu_exec] SSH connection established");
     info!("SSH connection established, VM is ready for command execution");
 
     // Step 4: Test successful command execution (uname -a).
@@ -170,6 +196,7 @@ async fn test_ubuntu_exec() {
     // - exec() can run commands successfully
     // - stdout is captured and returned
     // - The output contains expected Linux kernel information
+    eprintln!("[test_ubuntu_exec] Running test 1: uname -a");
     info!("Test 1: Executing 'uname -a'");
     let uname_output = vm
         .exec("uname -a", Duration::from_secs(10))
@@ -182,12 +209,14 @@ async fn test_ubuntu_exec() {
         "uname -a output should contain 'Linux': {}",
         uname_output
     );
+    eprintln!("[test_ubuntu_exec] Test 1 passed");
     info!("✓ Test 1 passed: uname -a executed successfully");
 
     // Step 5: Test simple echo command.
     // This verifies that:
     // - Simple commands work correctly
     // - Output is returned exactly as printed (including newline)
+    eprintln!("[test_ubuntu_exec] Running test 2: echo hello");
     info!("Test 2: Executing 'echo hello'");
     let echo_output = vm
         .exec("echo hello", Duration::from_secs(10))
@@ -199,17 +228,23 @@ async fn test_ubuntu_exec() {
         echo_output, "hello\n",
         "echo hello output should be exactly 'hello\\n'"
     );
+    eprintln!("[test_ubuntu_exec] Test 2 passed");
     info!("✓ Test 2 passed: echo hello executed successfully");
 
     // Step 6: Test command failure (false).
     // This verifies that:
     // - exec() correctly reports non-zero exit codes
     // - The error type is CommandFailed
+    eprintln!("[test_ubuntu_exec] Running test 3: false (should fail)");
     info!("Test 3: Executing 'false' (should fail)");
     let false_result = vm.exec("false", Duration::from_secs(10)).await;
 
     match false_result {
         Err(VMError::CommandFailed { exit_code, stderr }) => {
+            eprintln!(
+                "[test_ubuntu_exec] Test 3 passed (exit code: {})",
+                exit_code
+            );
             info!(
                 "✓ Test 3 passed: false command failed as expected (exit code: {}, stderr: {:?})",
                 exit_code, stderr
@@ -232,11 +267,16 @@ async fn test_ubuntu_exec() {
     // - exec() respects the timeout parameter
     // - Long-running commands are terminated
     // - The error type is CommandTimeout
+    eprintln!("[test_ubuntu_exec] Running test 4: sleep 999 with 1s timeout");
     info!("Test 4: Executing 'sleep 999' with 1s timeout (should timeout)");
     let sleep_result = vm.exec("sleep 999", Duration::from_secs(1)).await;
 
     match sleep_result {
         Err(VMError::CommandTimeout(duration)) => {
+            eprintln!(
+                "[test_ubuntu_exec] Test 4 passed (timeout after {:?})",
+                duration
+            );
             info!(
                 "✓ Test 4 passed: sleep 999 timed out as expected after {:?}",
                 duration
@@ -254,8 +294,10 @@ async fn test_ubuntu_exec() {
     }
 
     // Step 8: Stop the VM.
+    eprintln!("[test_ubuntu_exec] All tests passed, stopping VM...");
     info!("Stopping VM");
     vm.stop().await.expect("Failed to stop VM");
+    eprintln!("[test_ubuntu_exec] VM stopped successfully");
     info!("VM stopped successfully");
 
     // Step 9: Cleanup - remove the result symlink.
