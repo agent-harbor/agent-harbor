@@ -242,6 +242,45 @@ test-cloud-automation-chat-mock:
     cd electron-app && yarn tsc -p ../tests/tools/mock-cloud-agent-service/tsconfig.json
     ./scripts/xvfb-run-test.sh node tests/tools/mock-cloud-agent-service/dist/chat-test.js
 
+# Run live test framework tests (M-Live-0)
+# Tests the infrastructure for live integration testing against real third-party websites.
+# Requires authenticated browser profile at ~/.local/share/agent-browser-profiles/dev-all-services/
+# Skips gracefully if profile doesn't exist or SKIP_LIVE_TESTS=true is set.
+# See specs/Public/Cloud-Automation.status.md for details.
+test-live-framework:
+    cd electron-app && yarn test --project=unit --grep "Live Test Framework"
+
+# Run live ChatGPT tests (M-Live-ChatGPT)
+# Validates ChatGPT adapter against chatgpt.com with authenticated profile.
+# Requires: M-Live-0 passing, authenticated ChatGPT session in profile.
+test-live-chatgpt:
+    cd electron-app && yarn test --project=unit --grep "Live ChatGPT"
+
+# Run live Claude tests (M-Live-Claude)
+# Validates Claude adapter against claude.ai with authenticated profile.
+test-live-claude:
+    cd electron-app && yarn test --project=unit --grep "Live Claude"
+
+# Run live Gemini tests (M-Live-Gemini)
+# Validates Gemini adapter against gemini.google.com with authenticated profile.
+test-live-gemini:
+    cd electron-app && yarn test --project=unit --grep "Live Gemini"
+
+# Run live Grok tests (M-Live-Grok)
+# Validates Grok adapter against grok.com with authenticated profile.
+test-live-grok:
+    cd electron-app && yarn test --project=unit --grep "Live Grok"
+
+# Run all live tests (framework + all services)
+# Runs the complete live integration test suite against real websites.
+# WARNING: This makes real requests to third-party services and may trigger rate limits.
+test-live-all:
+    just test-live-framework
+    just test-live-chatgpt
+    just test-live-claude
+    just test-live-gemini
+    just test-live-grok
+
 # Build mock TUI dashboard binary
 build-mock-tui-dashboard:
     cd tests/tools/mock-tui-dashboard && cargo build --bin mock-tui-dashboard
