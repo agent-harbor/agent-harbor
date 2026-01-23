@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/e2e_harness.rs
+expression: normalized_content
+---
+ Agent Activity  s14_e2e_python
+
+
+
+
+
+
+     ╭────────────────────╮                               ╭───┬───┬───────╮
+   ╭─┤ RAN cmd[PID] ■ ├───────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰────────────────────╯                               ╰───┴───┴───────╯ │
+   │ $ cmd[PID]                                                         │
+   │ ! [python:PID] result: ALL TESTS PASSED                            │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%

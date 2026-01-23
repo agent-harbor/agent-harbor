@@ -110,6 +110,15 @@ static SHORT_ID_RE: LazyLock<Regex> =
 static PID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(pid[:\s=]+)\d+").expect("Invalid PID regex"));
 
+/// Matches command execution IDs with embedded PIDs (e.g., "cmd[12345]")
+static CMD_PID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"cmd\[\d+\]").expect("Invalid cmd PID regex"));
+
+/// Matches test script log prefixes with PIDs (e.g., "[python:12345]", "[bash:67890]")
+/// These are output by test scripts in scripts/test_python_children.py and test_bash_children.sh
+static SCRIPT_PID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[(\w+):(\d+)\]").expect("Invalid script PID regex"));
+
 /// Captures the contents of a ratatui Buffer as a plain text string.
 ///
 /// This function iterates over the buffer cells and extracts the text content,
@@ -271,6 +280,12 @@ pub fn normalize_content(screenshot: &str) -> String {
 
     // Normalize PID references
     normalized = PID_RE.replace_all(&normalized, "${1}[PID]").to_string();
+
+    // Normalize command execution IDs with embedded PIDs (e.g., "cmd[12345]" -> "cmd[PID]")
+    normalized = CMD_PID_RE.replace_all(&normalized, "cmd[PID]").to_string();
+
+    // Normalize test script log prefixes with PIDs (e.g., "[python:12345]" -> "[python:PID]")
+    normalized = SCRIPT_PID_RE.replace_all(&normalized, "[$1:PID]").to_string();
 
     normalized
 }
@@ -504,6 +519,30 @@ mod tests {
         let input = "Process PID: 12345 running";
         let normalized = normalize_content(input);
         assert_eq!(normalized, "Process PID: [PID] running");
+    }
+
+    #[test]
+    fn test_normalize_cmd_pid() {
+        let input = "RAN cmd[624193] finished";
+        let normalized = normalize_content(input);
+        assert_eq!(normalized, "RAN cmd[PID] finished");
+
+        // Test with different PID values
+        let input2 = "$ cmd[12345] && cmd[67890]";
+        let normalized2 = normalize_content(input2);
+        assert_eq!(normalized2, "$ cmd[PID] && cmd[PID]");
+    }
+
+    #[test]
+    fn test_normalize_script_pid() {
+        // Test script log prefix format used by test_python_children.py and test_bash_children.sh
+        let input = "[python:747943] result: ALL TESTS PASSED";
+        let normalized = normalize_content(input);
+        assert_eq!(normalized, "[python:PID] result: ALL TESTS PASSED");
+
+        let input2 = "[bash:12345] spawned child";
+        let normalized2 = normalize_content(input2);
+        assert_eq!(normalized2, "[bash:PID] spawned child");
     }
 
     #[test]

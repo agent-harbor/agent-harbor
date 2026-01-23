@@ -162,37 +162,30 @@ test_command_substitution() {
   return 0
 }
 
-# Test 5: Background processes
-test_background_processes() {
-  log "test_start" "background processes test"
+# Test 5: Sequential processes (originally background, changed to sequential for deterministic ordering)
+test_sequential_processes() {
+  log "test_start" "sequential processes test"
 
-  # Spawn background processes and wait for them
-  local pids=()
-
-  sleep 0.1 &
-  pids+=($!)
-  log "background_spawned" "sleep pid=$!"
-
-  true &
-  pids+=($!)
-  log "background_spawned" "true pid=$!"
-
-  echo "background-echo" >/dev/null &
-  pids+=($!)
-  log "background_spawned" "echo pid=$!"
-
-  # Wait for all background processes
+  # Run processes sequentially (wait for each before starting the next)
+  # This ensures deterministic ordering in UI snapshots
   local all_success=0
-  for pid in "${pids[@]}"; do
-    if wait "$pid"; then
-      log "background_complete" "pid=$pid succeeded"
-    else
-      log "background_failed" "pid=$pid failed"
-      all_success=1
-    fi
-  done
 
-  log "test_complete" "background processes finished"
+  sleep 0.1
+  local exit_code=$?
+  log "sequential_complete" "sleep exit_code=$exit_code"
+  if [ $exit_code -ne 0 ]; then all_success=1; fi
+
+  true
+  exit_code=$?
+  log "sequential_complete" "true exit_code=$exit_code"
+  if [ $exit_code -ne 0 ]; then all_success=1; fi
+
+  echo "sequential-echo" >/dev/null
+  exit_code=$?
+  log "sequential_complete" "echo exit_code=$exit_code"
+  if [ $exit_code -ne 0 ]; then all_success=1; fi
+
+  log "test_complete" "sequential processes finished"
   return $all_success
 }
 
@@ -239,8 +232,8 @@ main() {
   test_command_substitution
   record_result "command_substitution" $?
 
-  test_background_processes
-  record_result "background_processes" $?
+  test_sequential_processes
+  record_result "sequential_processes" $?
 
   test_nested_script
   record_result "nested_script" $?

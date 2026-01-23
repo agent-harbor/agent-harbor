@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/e2e_harness.rs
+expression: normalized_content
+---
+ Agent Activity  s14_e2e_pipeline
+
+
+
+
+
+
+     ╭──────────────────╮                                 ╭───┬───┬───────╮
+   ╭─┤ RAN cmd[PID] ■ ├─────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰──────────────────╯                                 ╰───┴───┴───────╯ │
+   │ $ cmd[PID]                                                           │
+   │ ! [stackable-hooks] dispatch  close -> 0x7f76c7a1c5b0                  │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%

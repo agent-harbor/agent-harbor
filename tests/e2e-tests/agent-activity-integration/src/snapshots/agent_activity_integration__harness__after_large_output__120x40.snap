@@ -21,9 +21,9 @@ expression: screenshot.normalized_content.clone()
 
 
      ╭───────────────╮                                                                            ╭───┬───┬───────╮
-   ╭─┤ RAN cmd[5001] ├────────────────────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   ╭─┤ RAN cmd[PID] ├────────────────────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
    │ ╰───────────────╯                                                                            ╰───┴───┴───────╯ │
-   │ $ cmd[5001]                                                                                                    │
+   │ $ cmd[PID]                                                                                                    │
    │ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx... │
    ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
     ╭──────────╮
