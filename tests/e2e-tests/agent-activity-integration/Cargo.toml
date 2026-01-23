@@ -66,6 +66,20 @@ ratatui = "0.29"
 regex = "1.0"
 serde_json = { workspace = true }
 
+# Dependencies for E2E test harness with real command tracing
+ah-agents = { workspace = true }
+ah-command-trace-e2e-tests = { workspace = true }
+anyhow = { workspace = true }
+tempfile = "3"
+tokio = { version = "1", features = [
+  "macros",
+  "rt-multi-thread",
+  "sync",
+  "time",
+  "process",
+] }
+tracing = { workspace = true }
+
 [dev-dependencies]
 assert_cmd = "2.0"
 predicates = "3.1"

@@ -84,9 +84,12 @@ dependencies = [
 name = "agent-activity-integration"
 version = "0.1.0"
 dependencies = [
+ "ah-agents",
+ "ah-command-trace-e2e-tests",
  "ah-core",
  "ah-domain-types",
  "ah-tui",
+ "anyhow",
  "assert_cmd",
  "chrono",
  "clap",
@@ -98,6 +101,8 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
