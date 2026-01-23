@@ -7255,6 +7255,11 @@ fn create_modal_view_model(
             })
         }
         ModalState::TaskInfo => None,
+        ModalState::KeepConfirmation => {
+            // KeepConfirmation modal uses its own dedicated state,
+            // not the generic ModalViewModel system
+            None
+        }
     }
 }
 
