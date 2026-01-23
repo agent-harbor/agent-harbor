@@ -151,14 +151,8 @@ impl RepoArgs {
             .and_then(|v| serde_json::from_value::<RepositoriesConfig>(v.clone()).ok())
             .unwrap_or_default();
 
-        // Initialize database
-        // Database goes in the .ah directory under home
-        let db_dir = dirs::home_dir()
-            .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?
-            .join(".ah");
-        std::fs::create_dir_all(&db_dir)?;
-        let db_path = db_dir.join("agent-harbor.db");
-        let db = Database::open(&db_path)?;
+        // Initialize database using the default agent-harbor database location
+        let db = Database::open_default().await?;
 
         // Create registry
         let registry = create_registry(&db, &repo_config).await?;

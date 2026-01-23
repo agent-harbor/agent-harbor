@@ -853,7 +853,8 @@ impl TuiArgs {
 
             // Create local enumerators for local mode
             let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(
-                ah_core::LocalRepositoriesEnumerator::new(db_manager.clone()),
+                ah_core::LocalRepositoriesEnumerator::from_db_manager(&db_manager)
+                    .expect("Failed to create local repositories enumerator"),
             );
             let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> =
                 Arc::new(ah_core::LocalBranchesEnumerator::new(db_manager.clone()));
@@ -922,7 +923,8 @@ impl TuiArgs {
         );
 
         let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(
-            ah_core::LocalRepositoriesEnumerator::new(db_manager.clone()),
+            ah_core::LocalRepositoriesEnumerator::from_db_manager(&db_manager)
+                .expect("Failed to create local repositories enumerator"),
         );
         let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> =
             Arc::new(ah_core::LocalBranchesEnumerator::new(db_manager.clone()));

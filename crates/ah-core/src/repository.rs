@@ -16,6 +16,7 @@
 
 use ah_local_db::{
     connection::Database, models::RepositoryCatalogRecord, models::RepositoryCatalogStore,
+    tenant::TenantContext,
 };
 use ah_repo::{VcsRepo, VcsType};
 use anyhow::Result;
@@ -338,6 +339,9 @@ pub struct RepositoryRegistry {
     /// Persistent database connection
     db: Database,
 
+    /// Tenant context for multi-tenant database operations
+    tenant: TenantContext,
+
     /// Configuration
     config: RepositoryRegistryConfig,
 
@@ -359,6 +363,7 @@ impl RepositoryRegistry {
     pub fn new(db: Database, config: RepositoryRegistryConfig) -> Result<Self> {
         Ok(Self {
             db,
+            tenant: TenantContext::default(),
             config,
             cache: Arc::new(RwLock::new(HashMap::new())),
             path_index: Arc::new(RwLock::new(HashMap::new())),
@@ -384,15 +389,13 @@ impl RepositoryRegistry {
     ///
     /// This loads all repositories from the database and refreshes the cache.
     pub async fn list_all(&self) -> Result<Vec<RepositoryInfo>> {
-        let records = self.db.transaction(|conn| {
-            let store = RepositoryCatalogStore { conn };
-            store.list()
-        })?;
+        let store = RepositoryCatalogStore::new(self.db.pool(), &self.tenant);
+        let records = store.list().await?;
 
-        let repos: Vec<RepositoryInfo> = records
-            .into_iter()
-            .map(|record| Self::record_to_info(&record, &self.db))
-            .collect::<Result<Vec<_>>>()?;
+        let mut repos = Vec::with_capacity(records.len());
+        for record in records {
+            repos.push(self.record_to_info(&record).await?);
+        }
 
         // Update cache
         self.update_cache_bulk(&repos);
@@ -415,13 +418,11 @@ impl RepositoryRegistry {
         }
 
         // Load from database
-        let record = self.db.transaction(|conn| {
-            let store = RepositoryCatalogStore { conn };
-            store.get(id)
-        })?;
+        let store = RepositoryCatalogStore::new(self.db.pool(), &self.tenant);
+        let record = store.get(id).await?;
 
         if let Some(record) = record {
-            let info = Self::record_to_info(&record, &self.db)?;
+            let info = self.record_to_info(&record).await?;
             self.update_cache(&info);
             Ok(Some(info))
         } else {
@@ -450,13 +451,11 @@ impl RepositoryRegistry {
         }
 
         // Load from database
-        let record = self.db.transaction(|conn| {
-            let store = RepositoryCatalogStore { conn };
-            store.get_by_path(canonical_path.to_str().unwrap_or(""))
-        })?;
+        let store = RepositoryCatalogStore::new(self.db.pool(), &self.tenant);
+        let record = store.get_by_path(canonical_path.to_str().unwrap_or("")).await?;
 
         if let Some(record) = record {
-            let info = Self::record_to_info(&record, &self.db)?;
+            let info = self.record_to_info(&record).await?;
             self.update_cache(&info);
             Ok(Some(info))
         } else {
@@ -478,17 +477,13 @@ impl RepositoryRegistry {
         let record = Self::info_to_record(&repo)?;
 
         // Insert into database
-        self.db.transaction(|conn| {
-            let store = RepositoryCatalogStore { conn };
-            store.insert(&record)?;
+        let store = RepositoryCatalogStore::new(self.db.pool(), &self.tenant);
+        store.insert(&record).await?;
 
-            // Insert metadata
-            for (key, value) in &repo.metadata {
-                store.set_metadata(&repo.id, key, value)?;
-            }
-
-            Ok(())
-        })?;
+        // Insert metadata
+        for (key, value) in &repo.metadata {
+            store.set_metadata(&repo.id, key, value).await?;
+        }
 
         // Update cache
         self.update_cache(&repo);
@@ -501,10 +496,8 @@ impl RepositoryRegistry {
     /// This removes the repository from both the database and cache.
     pub async fn remove(&self, id: &str) -> Result<()> {
         // Remove from database (metadata is CASCADE deleted)
-        self.db.transaction(|conn| {
-            let store = RepositoryCatalogStore { conn };
-            store.delete(id)
-        })?;
+        let store = RepositoryCatalogStore::new(self.db.pool(), &self.tenant);
+        store.delete(id).await?;
 
         // Remove from cache
         {
@@ -530,18 +523,14 @@ impl RepositoryRegistry {
         let record = Self::info_to_record(&repo)?;
 
         // Update database
-        self.db.transaction(|conn| {
-            let store = RepositoryCatalogStore { conn };
-            store.update(&record)?;
+        let store = RepositoryCatalogStore::new(self.db.pool(), &self.tenant);
+        store.update(&record).await?;
 
-            // Update all metadata (delete old, insert new)
-            store.delete_all_metadata(&repo.id)?;
-            for (key, value) in &repo.metadata {
-                store.set_metadata(&repo.id, key, value)?;
-            }
-
-            Ok(())
-        })?;
+        // Update all metadata (delete old, insert new)
+        store.delete_all_metadata(&repo.id).await?;
+        for (key, value) in &repo.metadata {
+            store.set_metadata(&repo.id, key, value).await?;
+        }
 
         // Update cache
         self.update_cache(&repo);
@@ -556,10 +545,8 @@ impl RepositoryRegistry {
         let now = SystemTime::now();
         let timestamp = now.duration_since(SystemTime::UNIX_EPOCH)?.as_secs() as i64;
 
-        self.db.transaction(|conn| {
-            let store = RepositoryCatalogStore { conn };
-            store.touch(id, timestamp)
-        })?;
+        let store = RepositoryCatalogStore::new(self.db.pool(), &self.tenant);
+        store.touch(id, timestamp).await?;
 
         // Update cache timestamp if present
         let mut cache = self.cache.write().unwrap();
@@ -578,15 +565,14 @@ impl RepositoryRegistry {
     ///
     /// Searches across name, path, and remote URL fields.
     pub async fn search(&self, query: &str) -> Result<Vec<RepositoryInfo>> {
-        let records = self.db.transaction(|conn| {
-            let store = RepositoryCatalogStore { conn };
-            store.search(query)
-        })?;
+        let store = RepositoryCatalogStore::new(self.db.pool(), &self.tenant);
+        let records = store.search(query).await?;
 
-        records
-            .into_iter()
-            .map(|record| Self::record_to_info(&record, &self.db))
-            .collect()
+        let mut repos = Vec::with_capacity(records.len());
+        for record in records {
+            repos.push(self.record_to_info(&record).await?);
+        }
+        Ok(repos)
     }
 
     /// Get a cached VcsRepo instance for the given path.
@@ -793,12 +779,10 @@ impl RepositoryRegistry {
     }
 
     // Helper: Convert database record to RepositoryInfo
-    fn record_to_info(record: &RepositoryCatalogRecord, db: &Database) -> Result<RepositoryInfo> {
+    async fn record_to_info(&self, record: &RepositoryCatalogRecord) -> Result<RepositoryInfo> {
         // Load metadata
-        let metadata = db.transaction(|conn| {
-            let store = RepositoryCatalogStore { conn };
-            store.get_all_metadata(&record.id)
-        })?;
+        let store = RepositoryCatalogStore::new(self.db.pool(), &self.tenant);
+        let metadata = store.get_all_metadata(&record.id).await?;
 
         // Parse VCS type
         let vcs_type = match record.vcs_type.as_str() {
