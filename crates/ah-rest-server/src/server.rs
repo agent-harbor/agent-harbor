@@ -118,12 +118,12 @@ impl Server {
             // POST /tasks/{id}/feedback - create feedback request
             .route(
                 "/tasks/:id/feedback",
-                post(handlers::feedback::create_feedback),
+                post(handlers::feedback::create_feedback_for_task),
             )
             // GET /tasks/{id}/feedback - list feedback requests
             .route(
                 "/tasks/:id/feedback",
-                get(handlers::feedback::list_feedback),
+                get(handlers::feedback::list_feedback_for_task),
             )
             // GET /tasks/{id}/feedback/{fid} - get feedback request details
             .route(

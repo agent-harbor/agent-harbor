@@ -10,8 +10,10 @@
 /// Current schema version.
 ///
 /// This is updated whenever a new migration is added.
-/// Version 5 added: loop_tasks table and sessions loop task fields (M9).
-pub const SCHEMA_VERSION: u32 = 5;
+/// Version 8: Created proper Tasks table as first-class user entity, made feedback task-centric.
+/// Tasks are the user's unit of work. Sessions belong to tasks. Feedback belongs to tasks.
+/// Loop-specific state (strategy, iteration, phase) is managed by the loop driver in files.
+pub const SCHEMA_VERSION: u32 = 8;
 
 // Table names
 pub const TABLE_SCHEMA_MIGRATIONS: &str = "schema_migrations";
@@ -21,11 +23,11 @@ pub const TABLE_AGENTS: &str = "agents";
 pub const TABLE_RUNTIMES: &str = "runtimes";
 pub const TABLE_SESSIONS: &str = "sessions";
 pub const TABLE_TASKS: &str = "tasks";
+pub const TABLE_TASK_LAUNCH_PARAMS: &str = "task_launch_params";
 pub const TABLE_EVENTS: &str = "events";
 pub const TABLE_FS_SNAPSHOTS: &str = "fs_snapshots";
 pub const TABLE_KV: &str = "kv";
-/// Loop tasks table - first-class Task entity for long-horizon loop driver (M9)
-pub const TABLE_LOOP_TASKS: &str = "loop_tasks";
+pub const TABLE_FEEDBACK_REQUESTS: &str = "feedback_requests";
 
 // Column names for repos table
 pub mod repos {
@@ -64,6 +66,8 @@ pub mod runtimes {
 // Column names for sessions table
 pub mod sessions {
     pub const ID: &str = "id";
+    /// Reference to parent Task (nullable for backwards compatibility)
+    pub const TASK_ID: &str = "task_id";
     pub const REPO_ID: &str = "repo_id";
     pub const WORKSPACE_ID: &str = "workspace_id";
     pub const AGENT_ID: &str = "agent_id";
@@ -79,17 +83,28 @@ pub mod sessions {
     pub const WORKSPACE_PATH: &str = "workspace_path";
     pub const STARTED_AT: &str = "started_at";
     pub const ENDED_AT: &str = "ended_at";
-    // Added in migration 5 (M9: Task/Session Database Schema)
-    /// Reference to parent loop_tasks.id (nullable FK)
-    pub const LOOP_TASK_ID: &str = "loop_task_id";
-    /// Role within the loop: startup, implementation, coordinator, reviewer, supervisor
-    pub const SESSION_ROLE: &str = "session_role";
-    /// Iteration number when this session was created
-    pub const SESSION_ITERATION: &str = "session_iteration";
+    pub const AGENT_CONFIG: &str = "agent_config";
+    pub const RUNTIME_CONFIG: &str = "runtime_config";
 }
 
-// Column names for tasks table
+// Column names for tasks table - first-class user entity
+/// Tasks are the user's unit of work. A task corresponds to the user's original
+/// request and can contain multiple sessions.
 pub mod tasks {
+    /// Unique task identifier (UUID format)
+    pub const ID: &str = "id";
+    /// User's original prompt/request
+    pub const PROMPT: &str = "prompt";
+    /// Path to workspace directory for this task
+    pub const WORKSPACE_PATH: &str = "workspace_path";
+    /// Task status: pending, running, paused, completed, failed, cancelled
+    pub const STATUS: &str = "status";
+    pub const CREATED_AT: &str = "created_at";
+    pub const UPDATED_AT: &str = "updated_at";
+}
+
+// Column names for task_launch_params table (legacy - tracks launch parameters)
+pub mod task_launch_params {
     pub const ID: &str = "id";
     pub const SESSION_ID: &str = "session_id";
     pub const PROMPT: &str = "prompt";
@@ -131,24 +146,27 @@ pub mod kv {
     pub const V: &str = "v";
 }
 
-// Column names for loop_tasks table (added in migration 5, M9)
-/// Loop tasks table columns - first-class Task entity for long-horizon loop driver.
-///
-/// See: specs/Public/Long-Horizon-Loop-Driver.status.org M9
-pub mod loop_tasks {
+// Column names for feedback_requests table
+/// Feedback requests table - asynchronous human feedback during task execution.
+/// Feedback is task-centric: it belongs to tasks, not sessions.
+pub mod feedback_requests {
     pub const ID: &str = "id";
-    /// User's original task prompt/description
-    pub const PROMPT: &str = "prompt";
-    /// Execution strategy: ONE_OFF, PLANNING, RESEARCH, CUSTOM, SPEC_WRITING
-    pub const LOOP_TYPE: &str = "loop_type";
-    /// Arbitrary JSON state for the loop driver (current milestone, reviewer selections, etc.)
-    pub const LOOP_STATE: &str = "loop_state";
-    /// Current iteration of the main loop (0-indexed)
-    pub const ITERATION: &str = "iteration";
-    /// Task status: pending, running, paused, completed, failed, cancelled
+    /// Reference to the parent Task (required - feedback belongs to tasks)
+    pub const TASK_ID: &str = "task_id";
+    /// Type of feedback: question, options, confirmation, information
+    pub const FEEDBACK_TYPE: &str = "feedback_type";
+    /// The question or message to present to the user
+    pub const QUESTION: &str = "question";
+    /// JSON array of options (for feedback_type = 'options')
+    pub const OPTIONS: &str = "options";
+    /// Path to directory containing HTML content
+    pub const CONTENT_DIR: &str = "content_dir";
+    /// Status: pending, answered, expired, withdrawn
     pub const STATUS: &str = "status";
-    /// Path to workspace directory for this task
-    pub const WORKSPACE_PATH: &str = "workspace_path";
+    /// User's response (JSON value)
+    pub const RESPONSE: &str = "response";
     pub const CREATED_AT: &str = "created_at";
     pub const UPDATED_AT: &str = "updated_at";
+    /// Optional expiration timestamp
+    pub const EXPIRES_AT: &str = "expires_at";
 }

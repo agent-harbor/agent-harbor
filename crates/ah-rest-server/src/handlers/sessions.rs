@@ -62,9 +62,7 @@ pub async fn create_session(
     State(state): State<AppState>,
     Json(request): Json<CreateSessionRequest>,
 ) -> ServerResult<Json<CreateSessionResponse>> {
-    use ah_local_db::models::{
-        LoopTaskId, LoopTaskStore, SessionRecord, SessionStore as DbSessionStore,
-    };
+    use ah_local_db::models::{SessionRecord, SessionStore as DbSessionStore};
 
     // Validate prompt is not empty
     if request.prompt.trim().is_empty() {
@@ -73,30 +71,8 @@ pub async fn create_session(
         ));
     }
 
-    // Determine workspace path - either from request or inherited from task
-    let workspace_path = if let Some(ref task_id_str) = request.task_id {
-        let task_id: i64 = task_id_str
-            .parse()
-            .map_err(|_| ServerError::BadRequest(format!("Invalid task ID: {}", task_id_str)))?;
-
-        let conn = state.db.connection().lock().map_err(|e| {
-            ServerError::Internal(format!("Failed to get database connection: {}", e))
-        })?;
-
-        let task_store = LoopTaskStore::new(&conn);
-        let task = task_store
-            .get(LoopTaskId(task_id))
-            .map_err(|e| {
-                tracing::error!(error = %e, task_id = task_id, "Failed to get task");
-                ServerError::Internal(format!("Failed to get task: {}", e))
-            })?
-            .ok_or_else(|| ServerError::TaskNotFound(task_id_str.clone()))?;
-
-        // Use request workspace_path if provided, otherwise inherit from task
-        request.workspace_path.clone().or(task.workspace_path)
-    } else {
-        request.workspace_path.clone()
-    };
+    // Use workspace path from the request
+    let workspace_path = request.workspace_path.clone();
 
     // Validate workspace path if provided
     if let Some(ref ws_path) = workspace_path {
@@ -123,6 +99,7 @@ pub async fn create_session(
 
     let session_record = SessionRecord {
         id: session_id.clone(),
+        task_id: None,
         repo_id: None,
         workspace_id: None,
         agent_id: None,
@@ -140,9 +117,6 @@ pub async fn create_session(
         ended_at: None,
         agent_config: request.agent.as_ref().map(|a| serde_json::to_string(a).unwrap_or_default()),
         runtime_config: None,
-        loop_task_id: request.task_id.as_ref().and_then(|id| id.parse().ok()),
-        session_role: request.role.clone(),
-        session_iteration: None, // Could be populated from task's current iteration
     };
 
     session_store.insert(&session_record).map_err(|e| {
@@ -152,8 +126,6 @@ pub async fn create_session(
 
     tracing::info!(
         session_id = %session_id,
-        task_id = ?request.task_id,
-        role = ?request.role,
         "Created session"
     );
 

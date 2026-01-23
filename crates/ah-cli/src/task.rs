@@ -14,7 +14,7 @@ use ah_core::{
 #[allow(unused_imports)]
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_fs_snapshots::PreparedWorkspace;
-use ah_local_db::{SessionRecord, TaskRecord};
+use ah_local_db::{SessionRecord, TaskLaunchParamsRecord};
 use ah_repo::VcsRepo;
 use ah_rest_mock_client::MockRestClient;
 use anyhow::{Context, Result};
@@ -762,6 +762,7 @@ impl TaskCreateArgs {
 
             let session_record = SessionRecord {
                 id: effective_session_id.clone(),
+                task_id: None, // Legacy: task_launch_params are session-centric
                 repo_id: Some(repo_id),
                 workspace_id: None, // No remote workspaces yet
                 agent_id: Some(agent_id),
@@ -779,20 +780,16 @@ impl TaskCreateArgs {
                 ended_at: None,
                 agent_config: Some(agent_meta.to_string()),
                 runtime_config: Some(workspace_meta.to_string()),
-                // Loop task fields (nullable for backwards compatibility)
-                loop_task_id: None,
-                session_role: None,
-                session_iteration: None,
             };
 
             db_manager
                 .create_session(&session_record)
                 .context("Failed to create session record")?;
 
-            // Create task record
+            // Create task launch params record (legacy session-centric tracking)
             let tip_commit = repo.tip_commit(&actual_branch_name).ok();
             let total_instances: i64 = agent_choices.iter().map(|c| c.count as i64).sum();
-            let task_record = TaskRecord {
+            let task_launch_params = TaskLaunchParamsRecord {
                 id: 0, // Will be set by autoincrement
                 session_id: effective_session_id.clone(),
                 prompt: processed_prompt.clone(),
@@ -813,8 +810,8 @@ impl TaskCreateArgs {
             };
 
             let task_id = db_manager
-                .create_task_record(&task_record)
-                .context("Failed to create task record")?;
+                .create_task_record(&task_launch_params)
+                .context("Failed to create task launch params record")?;
 
             // Log the created records for debugging
             tracing::info!(session_id = %effective_session_id, task_id = %task_id, "Created session with task");
