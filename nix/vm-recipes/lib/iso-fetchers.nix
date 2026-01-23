@@ -111,4 +111,60 @@
           # dmg2img extracts the disk image from the DMG container
           dmg2img -i BaseSystem.dmg $out
         '';
+
+  # Fetch macOS InstallAssistant.pkg and convert to ISO
+  #
+  # Parameters:
+  #   url: Direct URL to InstallAssistant.pkg on Apple CDN
+  #   sha256: Expected SHA256 hash of the .pkg file
+  #   version: macOS version string for naming (e.g., "13.7.4")
+  #
+  # Returns: A derivation containing the InstallAssistant as an ISO image
+  #
+  # Example usage:
+  #   fetchMacOSInstallAssistant {
+  #     url = "https://swcdn.apple.com/content/downloads/08/22/072-83845-A_XJNKWES8K3/95bsibbbgdt0eyfr278z60061tw15x7g40/InstallAssistant.pkg";
+  #     sha256 = "sha256-iw7unRm3iKcwVbpJbQ740Fsg6rVAR88fDGXuB01zS9g=";
+  #     version = "13.7.4";
+  #   }
+  #
+  # The InstallAssistant.pkg contains the full macOS installer and is required
+  # for automated VM installation. We convert it to ISO format for QEMU.
+  #
+  # References:
+  # - NixThePlanet: vendor/vm-research/NixThePlanet/makeDarwinImage/default.nix
+  # - Apple CDN URLs can be found via fetch-macOS-v2.py or softwareupdate catalog
+  fetchMacOSInstallAssistant =
+    {
+      url,
+      sha256,
+      version,
+    }:
+    let
+      # Fetch the raw .pkg file from Apple CDN
+      installAssistantPkg = pkgs.fetchurl {
+        inherit url sha256;
+        name = "InstallAssistant-${version}.pkg";
+      };
+    in
+    # Convert .pkg to ISO using mkisofs/genisoimage
+    pkgs.runCommand "InstallAssistant-${version}.iso"
+      {
+        nativeBuildInputs = [ pkgs.cdrkit ];
+      }
+      ''
+        # Copy the .pkg file to a writable location
+        cp --no-preserve=mode ${installAssistantPkg} ./InstallAssistant.pkg
+
+        # Create ISO image containing the .pkg file
+        # Options:
+        #   -allow-limited-size: Allow files larger than 4GB
+        #   -l: Allow 31-character filenames
+        #   -J: Generate Joliet extension records
+        #   -r: Generate Rock Ridge extension records
+        #   -iso-level 3: Required for files > 4GB
+        #   -V: Volume label
+        mkisofs -allow-limited-size -l -J -r -iso-level 3 \
+          -V InstallAssistant -o $out ./InstallAssistant.pkg
+      '';
 }

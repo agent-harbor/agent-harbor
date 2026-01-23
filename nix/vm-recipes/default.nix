@@ -57,6 +57,21 @@
         else
           null;
 
+      # macOS Ventura InstallAssistant ISO
+      # Contains the full macOS installer for automated VM setup
+      # URL and SHA256 from NixThePlanet reference implementation
+      # Version: 13.7.4 (22H420)
+      macos-ventura-installassistant =
+        if isLinux then
+          isoFetchers.fetchMacOSInstallAssistant {
+            # Version 13.7.4 (22H420) - verified working with NixThePlanet
+            url = "https://swcdn.apple.com/content/downloads/08/22/072-83845-A_XJNKWES8K3/95bsibbbgdt0eyfr278z60061tw15x7g40/InstallAssistant.pkg";
+            sha256 = "sha256-iw7unRm3iKcwVbpJbQ740Fsg6rVAR88fDGXuB01zS9g=";
+            version = "13.7.4";
+          }
+        else
+          null;
+
       # Linux VM builders for multi-OS testing (Linux only)
       # Import from nixos-modules for reusability across projects.
       linuxVMBuilder =
@@ -128,6 +143,7 @@
       // lib.optionalAttrs isLinux {
         inherit
           macos-ventura-basesystem
+          macos-ventura-installassistant
           ubuntu-2404-vm
           ubuntu-2404-vm-with-nix
           ubuntu-2404-vm-with-followerd
