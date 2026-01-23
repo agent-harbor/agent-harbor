@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All test scenarios S1-S14 implemented; maintain and expand as needed
+  :next_steps: Implement true E2E tests with real command execution; wire CommandTraceServer to SessionEvent
   :last_updated: 2026-01-23
-  :current_milestone: Complete
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -26,6 +26,32 @@
    | Test individual features in isolation | Test features working together with real execution |
    | Programmatic ViewModel assertions | Scenario-driven with real command tracing |
    | =crates/ah-tui/tests/agent_activity/= | =tests/e2e-tests/agent-activity-integration/= |
+
+** Current Implementation Gap
+
+   *IMPORTANT:* The current test implementation uses **synthetic events injected directly
+   into the ViewModel**, not real command execution with the command trace shim.
+
+   | Intended | Actual Implementation |
+   |----------|----------------------|
+   | Run test programs (P1-P8) | Test programs built but not executed |
+   | Command trace shim captures events | Events manually created in test code |
+   | Events flow through TaskManager | Events injected directly into ViewModel |
+   | True E2E integration | ViewModel rendering tests with mock data |
+
+   *What exists:*
+   - Test programs P1-P8 are built and functional
+   - SessionEvent has CommandStart/Chunk/End variants
+   - ViewModel handles these event types correctly
+   - Screenshot harness captures multi-resolution snapshots
+   - Existing =ah-command-trace-e2e-tests= has real shim injection infrastructure
+
+   *What's missing:*
+   - Wiring =CommandTraceServer= output to =SessionEvent= channel
+   - Test harness that runs programs under the shim
+   - Tests that verify real event capture and TUI rendering together
+
+   See M4 milestone for outstanding tasks to complete true E2E integration.
 
 ** PRD Requirements Coverage Matrix
 
@@ -59,7 +85,7 @@
 
 ** P1: test-exit
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :END:
 
    Exits with a configurable exit code after optional delay.
@@ -78,7 +104,7 @@
 
 ** P2: test-output
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :END:
 
    Produces configurable stdout/stderr output with known patterns.
@@ -99,7 +125,7 @@
 
 ** P3: test-interleaved
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :END:
 
    Produces interleaved stdout/stderr with deterministic ordering.
@@ -119,7 +145,7 @@
 
 ** P4: test-binary
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :END:
 
    Produces binary (non-UTF8) output for testing hex/ASCII view.
@@ -138,7 +164,7 @@
 
 ** P5: test-long-running
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :END:
 
    Runs for a configurable duration, producing periodic output.
@@ -156,7 +182,7 @@
 
 ** P6: test-child-spawner
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :END:
 
    Spawns child processes to test indirect process capture.
@@ -176,7 +202,7 @@
 
 ** P7: test-signal-handler
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :END:
 
    Handles SIGTERM/SIGINT gracefully for testing stop button.
@@ -195,7 +221,7 @@
 
 ** P8: test-pipeline-filter
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :END:
 
    A filter for use in pipelines - reads stdin, transforms, writes stdout.
@@ -214,7 +240,7 @@
 
 ** P9: Interpreter Test Scripts
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :END:
 
    Shell and Python scripts that spawn child processes for interpreter tracing tests.
@@ -270,8 +296,8 @@
    Build all test programs (P1-P8) and scripts (P9).
 
 *** Deliverables
-    - [ ] Cargo.toml with binary targets for all test programs
-    - [ ] Update justfile to build programs before =just test-rust= execution
+    - [X] Cargo.toml with binary targets for all test programs
+    - [X] Programs built via workspace (=just build-rust-test-binaries=)
     - [ ] PATH setup in test harness to find test programs
     - [ ] Verification that all programs work standalone
 
@@ -279,6 +305,10 @@
     - test_name: test_programs_build_and_run
       description: All test programs build successfully and produce expected output
       status: pending
+
+*** Outstanding
+    - Programs are built but not used in any tests
+    - Need harness to locate and execute programs under shim
 
 *** Implementation Details
     Follow the pattern established in =ah-command-trace-e2e-tests= which defines
@@ -293,21 +323,31 @@
 
 ** M2: Integrate trace events into SessionEvent
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :END:
 
    Add command tracing events to the core =TaskEvent= type (to be renamed =SessionEvent=).
 
 *** Deliverables
-    - [ ] Rename =TaskEvent= to =SessionEvent= in ah-core
-    - [ ] Add =CommandStart=, =CommandChunk=, =CommandEnd= variants to SessionEvent
+    - [X] Rename =TaskEvent= to =SessionEvent= in ah-core
+    - [X] Add =CommandStart=, =CommandChunk=, =CommandEnd= variants to SessionEvent
     - [ ] Wire ah-command-trace-server to emit SessionEvent through TaskManager
-    - [ ] Update TUI view model to handle new trace event variants
+    - [X] Update TUI view model to handle new trace event variants
 
 *** Verification
     - test_name: test_session_event_includes_trace_events
       description: SessionEvent receives CommandStart/Chunk/End from traced commands
       status: pending
+
+*** Outstanding
+    The critical deliverable "Wire ah-command-trace-server to emit SessionEvent through
+    TaskManager" was NOT implemented. The event types exist but the production pipeline
+    does not emit them from real command tracing.
+
+    Required work:
+    1. Modify =CommandTraceServer= to convert trace events to =SessionEvent=
+    2. Connect server output to =TaskManager= broadcast channel
+    3. Ensure events flow alongside existing =ToolUse=, =Thought=, etc. events
 
 *** Implementation Details
     Command tracing is already integrated into the execution path:
@@ -340,7 +380,7 @@
 
 ** M3: Screenshot test harness
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :END:
 
    Create infrastructure for scenario-driven screenshot tests.
@@ -351,15 +391,30 @@
    - [[file:Scenario-Format.md][Scenario-Format.md]] - Scenario file format and timeline events
 
 *** Deliverables
-    - [ ] Multi-resolution screenshot capture (80x24, 120x40, 160x50)
-    - [ ] Content normalization (timestamps, cursor)
-    - [ ] Insta snapshot integration
-    - [ ] Scenario playback to screenshot points
+    - [X] Multi-resolution screenshot capture (80x24, 120x40, 160x50)
+    - [X] Content normalization (timestamps, cursor, PIDs, session IDs)
+    - [X] Insta snapshot integration
+    - [ ] Scenario playback to screenshot points (with real execution)
 
 *** Verification
     - test_name: test_screenshot_capture_normalized
       description: Screenshots captured and normalized across resolutions
       status: pending
+
+*** Outstanding
+    The harness captures screenshots correctly but uses **synthetic event injection**
+    instead of real scenario playback with command execution.
+
+    Current implementation:
+    - =ScreenshotTestHarness= wraps =AgentSessionViewModel= directly
+    - Events are manually created and injected via =inject_event()=
+    - No real process execution or shim involvement
+
+    Required work:
+    1. Integrate with =ah-command-trace-e2e-tests= infrastructure
+    2. Use =inject_shim_and_run()= pattern for real execution
+    3. Capture events from =TestServer= and feed to ViewModel
+    4. Take screenshots at key points during real execution
 
 *** Implementation Details
     *Running TUI with scenarios:*
@@ -393,13 +448,91 @@
     - crates/tui-testing/src/client.rs - TuiTestClient for ZeroMQ IPC
     - crates/ah-tui/tests/__goldens__/ - Golden file snapshots
 
+** M4: True E2E integration tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Complete the E2E integration by wiring real command execution to TUI rendering.
+
+*** Deliverables
+    - [ ] Wire =CommandTraceServer= to emit =SessionEvent= through =TaskManager=
+    - [ ] Create =E2ETestHarness= that runs programs under shim
+    - [ ] Implement real execution versions of S1-S14 scenarios
+    - [ ] Verify complete pipeline: execution → shim → server → SessionEvent → TUI
+
+*** Tasks
+
+**** T1: Wire CommandTraceServer to SessionEvent
+     Connect the existing command trace infrastructure to the SessionEvent channel.
+
+     Steps:
+     1. In =ah-agents/src/acp_session.rs=, subscribe to =CommandTraceServer= events
+     2. Convert =Request::CommandStart/Chunk/End= to =SessionEvent= variants
+     3. Emit through the same =TaskManager= broadcast channel as other events
+     4. Test with existing =ah-command-trace-e2e-tests= patterns
+
+     Reference: =crates/ah-command-trace-e2e-tests/tests/agent_capture.rs=
+
+**** T2: Create E2E test harness
+     Build a harness that combines shim injection with TUI screenshot capture.
+
+     Steps:
+     1. Add dependency on =ah-command-trace-e2e-tests= utilities
+     2. Create =E2ETestHarness= that:
+        - Starts =TestServer= for receiving trace events
+        - Locates test programs (P1-P8) in build output
+        - Runs programs via =inject_shim_and_run()=
+        - Converts captured events to =SessionEvent=
+        - Feeds events to =AgentSessionViewModel=
+        - Captures screenshots at key points
+     3. Add PATH setup to locate test binaries
+
+**** T3: Convert existing scenario tests
+     Update S1-S14 tests to use real execution instead of synthetic events.
+
+     For each scenario:
+     1. Replace manual event creation with program execution
+     2. Assert on events captured from =TestServer=
+     3. Verify TUI renders correctly from real event stream
+     4. Update snapshots if rendering differs
+
+     Priority order (by complexity):
+     - S1, S4: Simple single-command execution
+     - S2, S3: Pipeline execution
+     - S5: Signal handling (stop button)
+     - S6-S8: Output handling variations
+     - S9-S12: UI state tests (may keep synthetic for non-trace features)
+     - S13-S14: Child process and interpreter tracing
+
+**** T4: Verification tests
+     Add tests that verify the complete pipeline works end-to-end.
+
+     - test_trace_events_reach_tui: Run command, verify SessionEvent received
+     - test_exit_code_colors_from_real_execution: Run test-exit, verify colors
+     - test_pipeline_failure_propagation: Run failing pipeline, verify rendering
+
+*** Key Source Files
+    - crates/ah-command-trace-e2e-tests/tests/agent_capture.rs - Real shim test pattern
+    - crates/ah-command-trace-e2e-tests/src/lib.rs - =find_shim_path()=, utilities
+    - crates/ah-command-trace-e2e-tests/src/platform.rs - =inject_shim_and_run()=
+    - crates/ah-command-trace-server/src/test_utils.rs - =TestServer=
+    - crates/ah-agents/src/acp_session.rs - Where to wire SessionEvent emission
+
 * Test Scenarios
+
+  *Note:* All scenarios below have ViewModel rendering tests with synthetic events.
+  They are marked =partial= because the intended real-execution tests are not implemented.
+  See M4 for the plan to complete true E2E versions.
 
 ** S1: Simple command success
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: RAN label success color
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   Real execution test pending (M4/T3).
 
    *Setup:* Run =test-exit --code 0 --message "success"=
 
@@ -411,9 +544,12 @@
 
 ** S2: Pipeline with first command failure
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: Pipeline per-command coloring, Skipped commands muted
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   Real execution test pending (M4/T3).
 
    *Setup:* Run pipeline where first command fails:
    =test-exit --code 1 | test-pipeline-filter | test-pipeline-filter=
@@ -429,9 +565,12 @@
 
 ** S3: Pipeline with middle command failure
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: Pipeline per-command coloring, Skipped commands muted
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   Real execution test pending (M4/T3).
 
    *Setup:* Run pipeline where middle command fails:
    =test-output --stdout-lines 3 | test-pipeline-filter --fail-on "line 2" | test-pipeline-filter=
@@ -448,9 +587,12 @@
 
 ** S4: Large output with size indicator
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: Output size indicator
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   Real execution test pending (M4/T3).
 
    *Setup:* Run =test-output --stdout-bytes 15360= (15KB)
 
@@ -460,9 +602,12 @@
 
 ** S5: Stop button terminates long-running command
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: Stop button terminates command, Hero card elapsed time
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   Real execution test pending (M4/T3).
 
    *Setup:*
    - Run =test-signal-handler= (runs indefinitely)
@@ -478,9 +623,12 @@
 
 ** S6: Command syntax highlighting
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: Command syntax highlighting
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   Real execution test pending (M4/T3).
 
    *Setup:* Run various command patterns:
    - Simple: =test-output --stdout "hello"=
@@ -494,9 +642,12 @@
 
 ** S7: Interleaved stdout/stderr with output modal
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: Stderr gutter in output modal, Interleaved ordering
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   Real execution test pending (M4/T3).
 
    *Setup:*
    - Run =test-interleaved --pattern "oeoeo"= (stdout, stderr, stdout, stderr, stdout)
@@ -512,9 +663,12 @@
 
 ** S8: Binary output with hex/ASCII view
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: Binary hex/ASCII view, Stderr bytes colored
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   Real execution test pending (M4/T3).
 
    *Setup:*
    - Run =test-binary --bytes 64 --stderr-range 16-32= (bytes 16-31 go to stderr)
@@ -527,9 +681,13 @@
 
 ** S9: Hero card with scrolling and docking
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: Hero card docking on scroll, Hero card elapsed time
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   This scenario tests UI behavior (scrolling/docking) which may not require
+   real execution. Consider keeping synthetic test as sufficient.
 
    *Setup:*
    - Generate many events (25+ file reads) to create scrollable timeline
@@ -543,9 +701,13 @@
 
 ** S10: Fork with dimmed events and tooltip
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: Dimmed events after fork, Fork tooltip, Hero card at fork bottom
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   This scenario tests UI behavior (forking/dimming) which may not require
+   real execution. Consider keeping synthetic test as sufficient.
 
    *Setup:*
    - Generate 10 command events
@@ -562,9 +724,13 @@
 
 ** S11: Context percentage color thresholds
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: Context percentage colors
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   This scenario tests UI state (context percentage) which does not involve
+   command tracing. Synthetic test may be sufficient.
 
    *Setup:* Simulate sessions at different context usage levels: 45%, 82%, 96%
 
@@ -575,9 +741,13 @@
 
 ** S12: User instructions optimistic state
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: User Instructions optimistic state
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   This scenario tests UI state (optimistic updates) which does not involve
+   command tracing. Synthetic test may be sufficient.
 
    *Setup:*
    - Submit user instructions
@@ -592,9 +762,13 @@
 
 ** S13: Indirect child process capture
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: Indirect child process capture
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   This scenario REQUIRES real execution to verify the command trace shim
+   actually captures child processes. High priority for M4/T3.
 
    *Setup:* Run =test-child-spawner --children 3 --child-cmd "test-output --stdout child-output"=
 
@@ -606,9 +780,13 @@
 
 ** S14: Interpreter tracing (Python and Bash)
    :PROPERTIES:
-   :status: implemented
+   :status: partial
    :prd_requirement: Interpreter tracing
    :END:
+
+   *Implementation status:* ViewModel test with synthetic events exists.
+   This scenario REQUIRES real execution to verify the command trace shim
+   captures interpreter-spawned processes. High priority for M4/T3.
 
    *Setup:*
    - Run =python3 scripts/test_python_children.py=
