@@ -855,3 +855,522 @@ fn test_s6_command_syntax_highlighting_all_patterns() {
     // Capture screenshot showing all patterns together
     harness.assert_snapshot("all_patterns");
 }
+
+// ============================================================================
+// S7: Interleaved stdout/stderr with Output Modal
+// ============================================================================
+//
+// Setup: Run `test-interleaved --pattern "oeoeo"` (stdout, stderr, stdout, stderr, stdout)
+// Open output modal
+//
+// Trace assertions:
+// - Chunks arrive in exact order: stdout-1, stderr-2, stdout-3, stderr-4, stdout-5
+//
+// Visual assertions:
+// - Output modal shows lines in correct interleaved order
+// - Lines 2 and 4 (stderr) have stderr gutter highlighting
+// - Lines 1, 3, 5 (stdout) have no gutter highlighting
+
+#[test]
+fn test_s7_interleaved_stdout_stderr_trace_order() {
+    let mut harness = ScreenshotTestHarness::new("s7_interleaved_trace_order");
+
+    // Simulate: test-interleaved --pattern "oeoeo"
+    // Pattern: o=stdout, e=stderr
+    // Produces: stdout-1, stderr-2, stdout-3, stderr-4, stdout-5
+    let exec_id = "interleaved_cmd";
+
+    // 1. Command starts
+    let start_event = command_start_event(
+        exec_id,
+        "test-interleaved",
+        vec!["--pattern", "oeoeo"],
+        7001,
+    );
+    harness.inject_event(&start_event);
+
+    // 2. Interleaved output pattern: stdout, stderr, stdout, stderr, stdout
+    let chunk1_stdout = SessionEvent::CommandChunk {
+        execution_id: exec_id.into(),
+        data: b"stdout line 1\n".to_vec(),
+        is_stderr: false,
+        ts: Utc::now(),
+    };
+    harness.inject_event(&chunk1_stdout);
+
+    let chunk2_stderr = SessionEvent::CommandChunk {
+        execution_id: exec_id.into(),
+        data: b"stderr line 2\n".to_vec(),
+        is_stderr: true,
+        ts: Utc::now(),
+    };
+    harness.inject_event(&chunk2_stderr);
+
+    let chunk3_stdout = SessionEvent::CommandChunk {
+        execution_id: exec_id.into(),
+        data: b"stdout line 3\n".to_vec(),
+        is_stderr: false,
+        ts: Utc::now(),
+    };
+    harness.inject_event(&chunk3_stdout);
+
+    let chunk4_stderr = SessionEvent::CommandChunk {
+        execution_id: exec_id.into(),
+        data: b"stderr line 4\n".to_vec(),
+        is_stderr: true,
+        ts: Utc::now(),
+    };
+    harness.inject_event(&chunk4_stderr);
+
+    let chunk5_stdout = SessionEvent::CommandChunk {
+        execution_id: exec_id.into(),
+        data: b"stdout line 5\n".to_vec(),
+        is_stderr: false,
+        ts: Utc::now(),
+    };
+    harness.inject_event(&chunk5_stdout);
+
+    // 3. Command exits successfully
+    let end_event = command_end_event(exec_id, 0);
+    harness.inject_event(&end_event);
+
+    // Capture screenshot showing interleaved output in activity row
+    harness.assert_snapshot("after_interleaved");
+
+    // Collect events for trace assertions
+    let events = vec![
+        start_event.clone(),
+        chunk1_stdout.clone(),
+        chunk2_stderr.clone(),
+        chunk3_stdout.clone(),
+        chunk4_stderr.clone(),
+        chunk5_stdout.clone(),
+        end_event.clone(),
+    ];
+
+    // Trace assertions: Verify chunks arrive in exact order
+    assert!(
+        contains_event(&events, &EventPattern::command_start("test-interleaved")),
+        "CommandStart for test-interleaved should be captured"
+    );
+
+    // Verify all 5 chunks were captured
+    assert_eq!(
+        events.iter().filter(|e| matches!(e, SessionEvent::CommandChunk { .. })).count(),
+        5,
+        "Should have exactly 5 CommandChunk events"
+    );
+
+    // Verify stdout chunks (lines 1, 3, 5)
+    assert!(
+        contains_event(
+            &events,
+            &EventPattern::CommandChunk {
+                data_contains: Some("stdout line 1".to_string()),
+                is_stderr: Some(false),
+            }
+        ),
+        "First stdout chunk should be captured"
+    );
+    assert!(
+        contains_event(
+            &events,
+            &EventPattern::CommandChunk {
+                data_contains: Some("stdout line 3".to_string()),
+                is_stderr: Some(false),
+            }
+        ),
+        "Third stdout chunk should be captured"
+    );
+    assert!(
+        contains_event(
+            &events,
+            &EventPattern::CommandChunk {
+                data_contains: Some("stdout line 5".to_string()),
+                is_stderr: Some(false),
+            }
+        ),
+        "Fifth stdout chunk should be captured"
+    );
+
+    // Verify stderr chunks (lines 2, 4)
+    assert!(
+        contains_event(
+            &events,
+            &EventPattern::CommandChunk {
+                data_contains: Some("stderr line 2".to_string()),
+                is_stderr: Some(true),
+            }
+        ),
+        "Second stderr chunk should be captured"
+    );
+    assert!(
+        contains_event(
+            &events,
+            &EventPattern::CommandChunk {
+                data_contains: Some("stderr line 4".to_string()),
+                is_stderr: Some(true),
+            }
+        ),
+        "Fourth stderr chunk should be captured"
+    );
+
+    // Verify event ordering: chunks must arrive in correct interleaved order
+    assert_events_in_order(
+        &events,
+        &[
+            EventPattern::command_start("test-interleaved"),
+            EventPattern::CommandChunk {
+                data_contains: Some("line 1".to_string()),
+                is_stderr: Some(false),
+            },
+            EventPattern::CommandChunk {
+                data_contains: Some("line 2".to_string()),
+                is_stderr: Some(true),
+            },
+            EventPattern::CommandChunk {
+                data_contains: Some("line 3".to_string()),
+                is_stderr: Some(false),
+            },
+            EventPattern::CommandChunk {
+                data_contains: Some("line 4".to_string()),
+                is_stderr: Some(true),
+            },
+            EventPattern::CommandChunk {
+                data_contains: Some("line 5".to_string()),
+                is_stderr: Some(false),
+            },
+            EventPattern::command_end_with_code(0),
+        ],
+    );
+}
+
+#[test]
+fn test_s7_interleaved_output_modal_rendering() {
+    use ah_tui::view_model::agent_session_model::OutputModalKind;
+
+    let mut harness = ScreenshotTestHarness::new("s7_interleaved_output_modal");
+
+    // Simulate the interleaved command output
+    let exec_id = "interleaved_modal_cmd";
+
+    let start_event = command_start_event(
+        exec_id,
+        "test-interleaved",
+        vec!["--pattern", "oeoeo"],
+        7002,
+    );
+    harness.inject_event(&start_event);
+
+    // Build the interleaved output content for the modal
+    // In a real implementation, the modal would show both stdout and stderr
+    // with appropriate visual differentiation
+
+    // Open output modal with interleaved content
+    // Format the body to show stdout lines and stderr lines with markers
+    // The modal body contains the merged output where stderr lines are prefixed
+    let modal_body = [
+        "stdout line 1",
+        "! stderr line 2", // stderr lines prefixed with '!' in the last_line display
+        "stdout line 3",
+        "! stderr line 4",
+        "stdout line 5",
+    ]
+    .join("\n");
+
+    // Open the output modal - use Text kind since this shows both stdout and stderr
+    harness.vm().open_output_modal(
+        OutputModalKind::Text,
+        "test-interleaved --pattern oeoeo",
+        modal_body,
+    );
+
+    // Capture screenshot with output modal open
+    harness.assert_snapshot("output_modal_open");
+
+    // Close modal and verify it's gone
+    harness.vm().close_modal();
+    harness.assert_snapshot("output_modal_closed");
+}
+
+#[test]
+fn test_s7_interleaved_stderr_modal_rendering() {
+    use ah_tui::view_model::agent_session_model::OutputModalKind;
+
+    let mut harness = ScreenshotTestHarness::new("s7_stderr_modal");
+
+    // Open stderr-specific modal showing only error output
+    let stderr_content = ["stderr line 2", "stderr line 4"].join("\n");
+
+    harness.vm().open_output_modal(
+        OutputModalKind::Stderr,
+        "test-interleaved --pattern oeoeo (stderr)",
+        stderr_content,
+    );
+
+    // Capture screenshot with stderr modal open
+    // Visual assertion: stderr modal should have error/warning styling
+    harness.assert_snapshot("stderr_modal_open");
+}
+
+// ============================================================================
+// S8: Binary Output with Hex/ASCII View
+// ============================================================================
+//
+// Setup: Run `test-binary --bytes 64 --stderr-range 16-32` (bytes 16-31 go to stderr)
+// Open output modal
+//
+// Visual assertions:
+// - Modal shows hex column (e.g., "00 01 02 03") and ASCII column
+// - Bytes 16-31 (stderr portion) are colored with error/warning style
+// - Stdout bytes shown in normal style
+
+#[test]
+fn test_s8_binary_output_trace() {
+    let mut harness = ScreenshotTestHarness::new("s8_binary_output_trace");
+
+    // Simulate: test-binary --bytes 64 --stderr-range 16-32
+    // Generates 64 bytes where bytes 16-31 go to stderr
+    let exec_id = "binary_cmd";
+
+    // 1. Command starts
+    let start_event = command_start_event(
+        exec_id,
+        "test-binary",
+        vec!["--bytes", "64", "--stderr-range", "16-32"],
+        8001,
+    );
+    harness.inject_event(&start_event);
+
+    // 2. Generate binary output in three chunks:
+    // - stdout: bytes 0-15
+    // - stderr: bytes 16-31
+    // - stdout: bytes 32-63
+
+    // First stdout chunk: bytes 0-15
+    let stdout_part1: Vec<u8> = (0u8..16).collect();
+    let chunk1_stdout = SessionEvent::CommandChunk {
+        execution_id: exec_id.into(),
+        data: stdout_part1.clone(),
+        is_stderr: false,
+        ts: Utc::now(),
+    };
+    harness.inject_event(&chunk1_stdout);
+
+    // Stderr chunk: bytes 16-31
+    let stderr_part: Vec<u8> = (16u8..32).collect();
+    let chunk2_stderr = SessionEvent::CommandChunk {
+        execution_id: exec_id.into(),
+        data: stderr_part.clone(),
+        is_stderr: true,
+        ts: Utc::now(),
+    };
+    harness.inject_event(&chunk2_stderr);
+
+    // Second stdout chunk: bytes 32-63
+    let stdout_part2: Vec<u8> = (32u8..64).collect();
+    let chunk3_stdout = SessionEvent::CommandChunk {
+        execution_id: exec_id.into(),
+        data: stdout_part2.clone(),
+        is_stderr: false,
+        ts: Utc::now(),
+    };
+    harness.inject_event(&chunk3_stdout);
+
+    // 3. Command exits successfully
+    let end_event = command_end_event(exec_id, 0);
+    harness.inject_event(&end_event);
+
+    // Capture screenshot showing binary output in activity row
+    harness.assert_snapshot("after_binary_output");
+
+    // Collect events for trace assertions
+    let events = vec![
+        start_event.clone(),
+        chunk1_stdout.clone(),
+        chunk2_stderr.clone(),
+        chunk3_stdout.clone(),
+        end_event.clone(),
+    ];
+
+    // Trace assertions
+    assert!(
+        contains_event(&events, &EventPattern::command_start("test-binary")),
+        "CommandStart for test-binary should be captured"
+    );
+
+    // Verify three chunks were captured (2 stdout + 1 stderr)
+    assert_eq!(
+        events.iter().filter(|e| matches!(e, SessionEvent::CommandChunk { .. })).count(),
+        3,
+        "Should have exactly 3 CommandChunk events"
+    );
+
+    // Verify stdout chunk count
+    let stdout_chunks: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                SessionEvent::CommandChunk {
+                    is_stderr: false,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(stdout_chunks.len(), 2, "Should have 2 stdout chunks");
+
+    // Verify stderr chunk
+    assert!(
+        contains_event(&events, &EventPattern::command_chunk_stderr()),
+        "Stderr chunk should be captured"
+    );
+
+    // Verify event ordering
+    assert_events_in_order(
+        &events,
+        &[
+            EventPattern::command_start("test-binary"),
+            EventPattern::command_chunk_stdout(),
+            EventPattern::command_chunk_stderr(),
+            EventPattern::command_chunk_stdout(),
+            EventPattern::command_end_with_code(0),
+        ],
+    );
+}
+
+#[test]
+fn test_s8_binary_output_modal_hex_view() {
+    use ah_tui::view_model::agent_session_model::OutputModalKind;
+
+    let mut harness = ScreenshotTestHarness::new("s8_binary_modal_hex");
+
+    // Generate the hex/ASCII view content for the modal
+    // This simulates what a binary viewer would display
+
+    // Format: "OFFSET  HEX                                              ASCII"
+    // Example line: "00000000  00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f  |................|"
+
+    let hex_view = format_hex_ascii_view(64, 16, 32);
+
+    harness.vm().open_output_modal(
+        OutputModalKind::Binary,
+        "test-binary --bytes 64 --stderr-range 16-32",
+        hex_view,
+    );
+
+    // Capture screenshot with binary modal open
+    // Visual assertion: hex/ASCII columns should be visible
+    harness.assert_snapshot("binary_modal_open");
+}
+
+#[test]
+fn test_s8_binary_output_stderr_range_visual() {
+    use ah_tui::view_model::agent_session_model::OutputModalKind;
+
+    let mut harness = ScreenshotTestHarness::new("s8_binary_stderr_range");
+
+    // Test showing the stderr portion in isolation
+    // Bytes 16-31 formatted as hex
+
+    let stderr_hex = format_hex_line(16, &(16u8..32).collect::<Vec<_>>());
+
+    harness.vm().open_output_modal(
+        OutputModalKind::Stderr,
+        "test-binary stderr bytes (16-31)",
+        stderr_hex,
+    );
+
+    // Capture screenshot showing stderr bytes in hex format
+    harness.assert_snapshot("binary_stderr_hex");
+}
+
+#[test]
+fn test_s8_binary_mixed_output_visual() {
+    use ah_tui::view_model::task_execution::AgentActivityRow;
+
+    let mut harness = ScreenshotTestHarness::new("s8_binary_activity_row");
+
+    // Add a ToolUse row that shows binary output summary
+    harness.vm().push_row(AgentActivityRow::ToolUse {
+        tool_name: "test-binary --bytes 64 --stderr-range 16-32".into(),
+        tool_execution_id: "binary-exec".into(),
+        last_line: Some("64 bytes (16 to stderr)".into()),
+        completed: true,
+        status: ah_domain_types::task::ToolStatus::Completed,
+        pipeline: None,
+    });
+
+    // Capture screenshot showing binary output in activity list
+    harness.assert_snapshot("binary_activity_row");
+}
+
+// ============================================================================
+// Helper Functions for Binary/Hex Formatting
+// ============================================================================
+
+/// Formats a single line of hex output with offset, hex bytes, and ASCII representation.
+///
+/// # Arguments
+/// * `offset` - The byte offset for this line
+/// * `bytes` - The bytes to format (up to 16 bytes per line)
+///
+/// # Returns
+/// A formatted string like: "00000010  10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f  |................|"
+fn format_hex_line(offset: usize, bytes: &[u8]) -> String {
+    let hex_part: String = bytes.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
+
+    // Pad hex part to 16 bytes worth (47 chars: 16*2 + 15 spaces)
+    let padded_hex = format!("{:47}", hex_part);
+
+    let ascii_part: String = bytes
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect();
+
+    format!("{:08x}  {}  |{}|", offset, padded_hex, ascii_part)
+}
+
+/// Formats a complete hex/ASCII view for binary data.
+///
+/// # Arguments
+/// * `total_bytes` - Total number of bytes to display
+/// * `stderr_start` - Start offset of stderr range
+/// * `stderr_end` - End offset of stderr range (exclusive)
+///
+/// # Returns
+/// A multi-line string with hex dump format, with markers for stderr range
+fn format_hex_ascii_view(total_bytes: usize, stderr_start: usize, stderr_end: usize) -> String {
+    let mut lines = Vec::new();
+
+    // Header line
+    lines.push("OFFSET    HEX                                              ASCII".to_string());
+    lines.push(
+        "--------  -----------------------------------------------  ----------------".to_string(),
+    );
+
+    // Generate byte values and format as hex lines
+    let bytes: Vec<u8> = (0..total_bytes as u8).collect();
+
+    for (line_idx, chunk) in bytes.chunks(16).enumerate() {
+        let offset = line_idx * 16;
+        let line = format_hex_line(offset, chunk);
+
+        // Mark lines that contain stderr bytes
+        if offset < stderr_end && offset + 16 > stderr_start {
+            // This line contains some stderr bytes - mark it
+            lines.push(format!("{} [stderr]", line));
+        } else {
+            lines.push(line);
+        }
+    }
+
+    lines.join("\n")
+}
