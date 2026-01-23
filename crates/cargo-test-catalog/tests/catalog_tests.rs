@@ -8,7 +8,6 @@
 //! - Stable and deterministic ID generation
 //! - Schema version field presence in serialized output
 //! - Conversion from TestFunction to CatalogEntry
-//! - Integration with rustdoc JSON parsing
 //!
 //! # Test Guidelines
 //!
@@ -27,8 +26,7 @@ use tempfile::TempDir;
 use cargo_test_catalog::catalog::{
     Catalog, CatalogEntry, Origin, Source, TestAttrs, ToolchainInfo, generate_id,
 };
-use cargo_test_catalog::parse::parse_rustdoc_json;
-use cargo_test_catalog::test_discovery::find_all_tests;
+use cargo_test_catalog::rust_discovery::{SourceDiscoveryConfig, discover_tests_from_source};
 
 // =============================================================================
 // Test Logging Utilities
@@ -86,7 +84,7 @@ fn create_fully_populated_entry() -> CatalogEntry {
             file: PathBuf::from("tests/integration_tests/auth.rs"),
             line: 42,
         }),
-        origin: Origin::Rustdoc,
+        origin: Origin::Source,
         origin_ref: None,
     }
 }
@@ -108,81 +106,52 @@ fn create_minimal_entry() -> CatalogEntry {
         timeout: None,
         attrs: TestAttrs::default(),
         source: None,
-        origin: Origin::Rustdoc,
+        origin: Origin::Source,
         origin_ref: None,
     }
 }
 
-/// Create a rustdoc JSON fixture with a test function.
-fn create_rustdoc_json_with_test() -> String {
-    serde_json::json!({
-        "root": 0,
-        "crate_version": "0.1.0",
-        "includes_private": true,
-        "index": {
-            "0": {
-                "id": 0,
-                "crate_id": 0,
-                "name": "test_crate",
-                "span": null,
-                "visibility": "public",
-                "docs": null,
-                "links": {},
-                "attrs": [],
-                "deprecation": null,
-                "inner": {
-                    "module": {
-                        "is_crate": true,
-                        "items": [1],
-                        "is_stripped": false
-                    }
-                }
-            },
-            "1": {
-                "id": 1,
-                "crate_id": 0,
-                "name": "test_catalog_integration",
-                "span": {
-                    "filename": "src/lib.rs",
-                    "begin": [10, 1],
-                    "end": [15, 2]
-                },
-                "visibility": "default",
-                "docs": "Test the catalog integration.\n@tag integration\n@owner platform-team\n@timeout 5s\n\nThis test verifies catalog functionality.",
-                "links": {},
-                "attrs": [{"other": "#[test]"}, {"other": "#[ignore]"}],
-                "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": {
-                            "inputs": [],
-                            "output": null,
-                            "is_c_variadic": false
-                        },
-                        "generics": {
-                            "params": [],
-                            "where_predicates": []
-                        },
-                        "header": {
-                            "is_const": false,
-                            "is_unsafe": false,
-                            "is_async": false,
-                            "abi": "Rust"
-                        },
-                        "has_body": true
-                    }
-                }
-            }
-        },
-        "paths": {
-            "0": { "crate_id": 0, "path": ["test_crate"], "kind": "module" },
-            "1": { "crate_id": 0, "path": ["test_crate", "test_catalog_integration"], "kind": "function" }
-        },
-        "external_crates": {},
-        "target": { "triple": "x86_64-unknown-linux-gnu", "target_features": [] },
-        "format_version": 36
-    })
+/// Create a source fixture with a test function.
+fn create_source_with_test() -> String {
+    r#"/// Test the catalog integration.
+/// @tag integration
+/// @owner platform-team
+/// @timeout 5s
+///
+/// This test verifies catalog functionality.
+#[test]
+#[ignore]
+fn test_catalog_integration() {}
+"#
     .to_string()
+}
+
+/// Set up a Cargo workspace with one or more crates.
+fn setup_workspace_with_crates(tmp: &TempDir, crates: &[(&str, &str)]) -> Result<PathBuf> {
+    let workspace = tmp.path().to_path_buf();
+    let crates_root = workspace.join("crates");
+    fs::create_dir_all(&crates_root)?;
+
+    let members = crates
+        .iter()
+        .map(|(name, _)| format!("\"crates/{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let workspace_toml = format!("[workspace]\nmembers = [{members}]\n");
+    fs::write(workspace.join("Cargo.toml"), workspace_toml)?;
+
+    for (name, source) in crates {
+        let crate_dir = crates_root.join(name);
+        let src_dir = crate_dir.join("src");
+        fs::create_dir_all(&src_dir)?;
+        let manifest = format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n"
+        );
+        fs::write(crate_dir.join("Cargo.toml"), manifest)?;
+        fs::write(src_dir.join("lib.rs"), source)?;
+    }
+
+    Ok(workspace)
 }
 
 // =============================================================================
@@ -265,7 +234,7 @@ fn test_catalog_entry_serialization() -> Result<()> {
     assert_eq!(json_value["target_kind"], "test");
     assert_eq!(json_value["target_name"], "integration_tests");
     assert_eq!(json_value["path"], "auth::test_login_success");
-    assert_eq!(json_value["origin"], "rustdoc");
+    assert_eq!(json_value["origin"], "source");
 
     // Verify tags array
     let tags = json_value["tags"].as_array().expect("tags should be array");
@@ -744,35 +713,26 @@ fn test_catalog_new_with_entries() -> Result<()> {
 }
 
 // =============================================================================
-// Test: Integration with Rustdoc JSON Parsing
+// Test: Integration with Source Discovery
 // =============================================================================
 
-/// Test conversion from TestFunction to CatalogEntry via rustdoc JSON.
+/// Test conversion from TestFunction to CatalogEntry via source discovery.
 #[test]
-fn test_catalog_from_rustdoc_json() -> Result<()> {
+fn test_catalog_from_source_discovery() -> Result<()> {
     let tmp = TempDir::new()?;
-    let log = unique_log(&tmp, "catalog-from-rustdoc");
+    let log = unique_log(&tmp, "catalog-from-source");
 
-    append_to_log(&log, "Testing catalog creation from rustdoc JSON...")?;
+    append_to_log(&log, "Testing catalog creation from source discovery...")?;
 
-    let json_path = tmp.path().join("test_crate.json");
-    fs::write(&json_path, create_rustdoc_json_with_test())?;
-
-    let krate = match parse_rustdoc_json(&json_path) {
-        Ok(k) => k,
-        Err(e) => {
-            append_to_log(&log, &format!("Parse error: {e}"))?;
-            panic_with_log("Failed to parse fixture JSON", &log);
-        }
-    };
-
-    append_to_log(&log, "Parsed JSON successfully")?;
-
-    let tests = find_all_tests(&krate);
+    let source = create_source_with_test();
+    let workspace = setup_workspace_with_crates(&tmp, &[("test_crate", &source)])?;
+    let config = SourceDiscoveryConfig::default();
+    let tests = discover_tests_from_source(&workspace, &config)?;
     assert_eq!(tests.len(), 1, "Should find exactly 1 test");
+    let test_functions = tests.into_iter().map(|test| test.to_test_function()).collect();
 
     // Convert to catalog
-    let catalog = Catalog::from_tests(tests, "test_crate", "lib", "test_crate", None);
+    let catalog = Catalog::from_tests(test_functions, "test_crate", "lib", "test_crate", None);
 
     assert_eq!(catalog.len(), 1, "Catalog should have 1 entry");
 
@@ -792,17 +752,17 @@ fn test_catalog_from_rustdoc_json() -> Result<()> {
     assert_eq!(entry.owner, Some("platform-team".to_string()));
     assert_eq!(entry.timeout, Some("5s".to_string()));
     assert!(entry.attrs.ignore, "Test should be ignored");
-    assert_eq!(entry.origin, Origin::Rustdoc);
+    assert_eq!(entry.origin, Origin::Source);
 
     // Verify source location
     if let Some(source) = &entry.source {
-        assert_eq!(source.file, PathBuf::from("src/lib.rs"));
-        assert_eq!(source.line, 10);
+        assert!(source.file.ends_with("src/lib.rs"));
+        assert!(source.line > 0);
     } else {
         panic!("Expected source location to be present");
     }
 
-    append_to_log(&log, "Catalog entry from rustdoc JSON verified")?;
+    append_to_log(&log, "Catalog entry from source discovery verified")?;
 
     // Serialize and verify
     let json = serde_json::to_string_pretty(&catalog)?;
@@ -823,13 +783,13 @@ fn test_origin_serialization() -> Result<()> {
 
     append_to_log(&log, "Testing Origin enum serialization...")?;
 
-    // Rustdoc origin
-    let rustdoc = Origin::Rustdoc;
-    let json = serde_json::to_string(&rustdoc)?;
-    assert_eq!(json, "\"rustdoc\"", "Rustdoc should serialize to 'rustdoc'");
+    // Source origin
+    let source_origin = Origin::Source;
+    let json = serde_json::to_string(&source_origin)?;
+    assert_eq!(json, "\"source\"", "Source should serialize to 'source'");
 
     let deserialized: Origin = serde_json::from_str(&json)?;
-    assert_eq!(deserialized, Origin::Rustdoc);
+    assert_eq!(deserialized, Origin::Source);
 
     // ExternalYaml origin
     let external = Origin::ExternalYaml;
@@ -880,7 +840,7 @@ fn test_full_catalog_roundtrip() -> Result<()> {
                 should_panic: true,
             },
             source: None,
-            origin: Origin::Rustdoc,
+            origin: Origin::Source,
             origin_ref: None,
         },
     ];
@@ -1030,7 +990,7 @@ fn test_id_hash_differs_for_different_ids() -> Result<()> {
         timeout: None,
         attrs: TestAttrs::default(),
         source: None,
-        origin: Origin::Rustdoc,
+        origin: Origin::Source,
         origin_ref: None,
     };
 
@@ -1049,7 +1009,7 @@ fn test_id_hash_differs_for_different_ids() -> Result<()> {
         timeout: None,
         attrs: TestAttrs::default(),
         source: None,
-        origin: Origin::Rustdoc,
+        origin: Origin::Source,
         origin_ref: None,
     };
 
@@ -1068,7 +1028,7 @@ fn test_id_hash_differs_for_different_ids() -> Result<()> {
         timeout: None,
         attrs: TestAttrs::default(),
         source: None,
-        origin: Origin::Rustdoc,
+        origin: Origin::Source,
         origin_ref: None,
     };
 
@@ -1143,7 +1103,7 @@ fn test_id_hash_sharding_distribution() -> Result<()> {
             timeout: None,
             attrs: TestAttrs::default(),
             source: None,
-            origin: Origin::Rustdoc,
+            origin: Origin::Source,
             origin_ref: None,
         })
         .collect();

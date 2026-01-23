@@ -5,19 +5,16 @@
 //!
 //! This module provides the core functionality for the `export` subcommand, which:
 //!
-//! 1. Discovers tests from Rust source files (default) or rustdoc JSON
+//! 1. Discovers tests from Rust source files
 //! 2. Converts discovered tests to catalog entries
 //! 3. Serializes the catalog to the requested format (JSON or text)
 //! 4. Writes to the specified output (file or stdout)
 //!
-//! # Discovery Methods
+//! # Discovery Method
 //!
-//! The export command supports two discovery methods:
-//!
-//! - **source** (default): Parses Rust source files directly using `syn`.
-//!   This is fast, works offline, and doesn't require nightly Rust.
-//! - **rustdoc**: Uses pre-generated rustdoc JSON files from `target/doc/`.
-//!   Requires running `cargo test-catalog build` first (deprecated).
+//! The export command uses source-based discovery by parsing Rust source files
+//! directly using `syn`. This is fast, works offline, and doesn't require
+//! nightly Rust.
 //!
 //! # Output Formats
 //!
@@ -67,10 +64,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::catalog::{Catalog, CatalogEntry, ToolchainInfo};
 use crate::filter::{FilterConfig, apply_filters};
-use crate::list::DiscoveryMethod;
-use crate::parse::{ParsedCrate, parse_all_workspace_json};
 use crate::rust_discovery::discover_catalog_entries_from_source;
-use crate::test_discovery::find_all_tests;
 use crate::yaml::{DiscoveryConfig, discover_yaml_tests};
 
 /// Configuration for the export command.
@@ -117,13 +111,6 @@ pub struct ExportConfig {
     /// If `None`, only source-discovered tests are included in the catalog.
     pub yaml_path: Option<PathBuf>,
 
-    /// Test discovery method.
-    ///
-    /// Determines how tests are discovered in the workspace:
-    /// - `Source` (default): Parse Rust source files directly
-    /// - `Rustdoc`: Use pre-generated rustdoc JSON files (deprecated)
-    /// - `Auto`: Try source first, fall back to rustdoc
-    pub discovery: DiscoveryMethod,
 }
 
 impl Default for ExportConfig {
@@ -135,7 +122,6 @@ impl Default for ExportConfig {
             toolchain: None,
             filter_config: FilterConfig::default(),
             yaml_path: None,
-            discovery: DiscoveryMethod::default(),
         }
     }
 }
@@ -155,7 +141,6 @@ impl ExportConfig {
             toolchain,
             filter_config: FilterConfig::default(),
             yaml_path: None,
-            discovery: DiscoveryMethod::default(),
         }
     }
 
@@ -182,7 +167,6 @@ impl ExportConfig {
             toolchain,
             filter_config,
             yaml_path: None,
-            discovery: DiscoveryMethod::default(),
         }
     }
 
@@ -211,38 +195,6 @@ impl ExportConfig {
             toolchain,
             filter_config,
             yaml_path,
-            discovery: DiscoveryMethod::default(),
-        }
-    }
-
-    /// Create a new ExportConfig with all options including discovery method.
-    ///
-    /// # Arguments
-    ///
-    /// * `workspace_path` - Optional path to the workspace root.
-    /// * `output_path` - Optional path for the output file (None = stdout).
-    /// * `format` - Output format ("json" or "text").
-    /// * `toolchain` - Optional toolchain information.
-    /// * `filter_config` - Filter configuration for filtering catalog entries.
-    /// * `yaml_path` - Optional path to discover external YAML test definitions.
-    /// * `discovery` - Test discovery method (source, rustdoc, auto).
-    pub fn new_with_discovery(
-        workspace_path: Option<PathBuf>,
-        output_path: Option<PathBuf>,
-        format: String,
-        toolchain: Option<ToolchainInfo>,
-        filter_config: FilterConfig,
-        yaml_path: Option<PathBuf>,
-        discovery: DiscoveryMethod,
-    ) -> Self {
-        Self {
-            workspace_path,
-            output_path,
-            format,
-            toolchain,
-            filter_config,
-            yaml_path,
-            discovery,
         }
     }
 
@@ -284,7 +236,7 @@ pub struct ExportResult {
 
     /// Number of crates processed.
     ///
-    /// This is the number of rustdoc JSON files that were successfully parsed.
+    /// This is the number of unique packages discovered in the workspace.
     pub crates_processed: usize,
 }
 
@@ -293,7 +245,7 @@ pub struct ExportResult {
 /// This is the main entry point for the export functionality. It:
 ///
 /// 1. Resolves the workspace path
-/// 2. Discovers tests using the configured method (source or rustdoc)
+/// 2. Discovers tests from source files
 /// 3. Converts tests to catalog entries
 /// 4. Creates a catalog with metadata
 /// 5. Serializes to the requested format
@@ -339,38 +291,13 @@ pub fn execute_export(config: &ExportConfig) -> Result<ExportResult> {
     // Step 2: Resolve the workspace path
     let workspace_path = config.effective_workspace_path()?;
 
-    // Step 3: Discover tests based on the configured method
-    let (discovered_entries, crates_processed) = match config.discovery {
-        DiscoveryMethod::Source => {
-            let entries = discover_catalog_entries_from_source(&workspace_path)?;
-            (entries, 0) // Source discovery doesn't track crates separately
-        }
-        DiscoveryMethod::Rustdoc => {
-            let parsed_crates = parse_all_workspace_json(&workspace_path)?;
-            if parsed_crates.is_empty() && config.yaml_path.is_none() {
-                eprintln!(
-                    "Warning: No rustdoc JSON files found in {}/target/doc/",
-                    workspace_path.display()
-                );
-                eprintln!("Note: rustdoc discovery is deprecated. Use --discovery source instead.");
-            }
-            let entries = extract_catalog_entries(&parsed_crates)?;
-            let crates = parsed_crates.len();
-            (entries, crates)
-        }
-        DiscoveryMethod::Auto => {
-            // Try source first, fall back to rustdoc if no tests found
-            let source_entries = discover_catalog_entries_from_source(&workspace_path)?;
-            if source_entries.is_empty() {
-                let parsed_crates = parse_all_workspace_json(&workspace_path)?;
-                let entries = extract_catalog_entries(&parsed_crates)?;
-                let crates = parsed_crates.len();
-                (entries, crates)
-            } else {
-                (source_entries, 0)
-            }
-        }
-    };
+    // Step 3: Discover tests from source
+    let discovered_entries = discover_catalog_entries_from_source(&workspace_path)?;
+    let crates_processed = discovered_entries
+        .iter()
+        .map(|entry| entry.package.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
 
     // Step 4: Discover and extract YAML tests if yaml_path is configured
     let yaml_entries = if let Some(yaml_path) = &config.yaml_path {
@@ -405,59 +332,11 @@ pub fn execute_export(config: &ExportConfig) -> Result<ExportResult> {
     })
 }
 
-/// Extract catalog entries from parsed crates.
-///
-/// This function iterates over all parsed crates, discovers test functions
-/// in each, and converts them to catalog entries. The package name and
-/// target information are inferred from the rustdoc JSON data.
-///
-/// # Arguments
-///
-/// * `parsed_crates` - Vector of parsed crates from rustdoc JSON files.
-///
-/// # Returns
-///
-/// A vector of `CatalogEntry` structs representing all discovered tests.
-///
-/// # Note
-///
-/// This function is also used by the `list` module for consistency.
-pub fn extract_catalog_entries(parsed_crates: &[ParsedCrate]) -> Result<Vec<CatalogEntry>> {
-    let mut entries = Vec::new();
-
-    for parsed in parsed_crates {
-        // Extract the crate/package name from the JSON
-        // The root item's name is the crate name
-        let package_name = extract_package_name(&parsed.krate);
-
-        // Infer target kind and name from the JSON file name
-        // The file is typically named <crate_name>.json
-        let (target_kind, target_name) = infer_target_info(&parsed.path, &package_name);
-
-        // Find all test functions in this crate
-        let tests = find_all_tests(&parsed.krate);
-
-        // Convert each test to a catalog entry
-        for test in tests {
-            let mut entry =
-                CatalogEntry::from_test_function(test, &package_name, &target_kind, &target_name);
-            // Compute and populate the id_hash for deterministic sharding
-            entry.id_hash = Some(entry.compute_id_hash());
-            entries.push(entry);
-        }
-    }
-
-    // Sort entries by ID for consistent, deterministic output
-    entries.sort_by(|a, b| a.id.cmp(&b.id));
-
-    Ok(entries)
-}
-
 /// Extract catalog entries from external YAML test definitions.
 ///
 /// This function discovers YAML test definition files from the specified path
 /// and converts them to catalog entries. YAML tests have IDs prefixed with
-/// `ext/` to avoid collisions with rustdoc-discovered tests.
+/// `ext/` to avoid collisions with source-discovered tests.
 ///
 /// # Arguments
 ///
@@ -510,17 +389,17 @@ pub fn extract_yaml_catalog_entries(yaml_path: &Path) -> Result<Vec<CatalogEntry
     Ok(entries)
 }
 
-/// Merge rustdoc and YAML catalog entries, validating ID uniqueness.
+/// Merge source and YAML catalog entries, validating ID uniqueness.
 ///
 /// This function combines entries from both sources while ensuring no ID
 /// collisions exist. YAML test IDs are already prefixed with `ext/` by
 /// `CatalogEntry::from_external_test`, which should prevent collisions
-/// with rustdoc IDs that follow the `{package}/{target_kind}:{target_name}::{path}`
+/// with source IDs that follow the `{package}/{target_kind}:{target_name}::{path}`
 /// format. However, this function performs an explicit check as a safety measure.
 ///
 /// # Arguments
 ///
-/// * `rustdoc_entries` - Entries discovered from rustdoc JSON.
+/// * `source_entries` - Entries discovered from source files.
 /// * `yaml_entries` - Entries from external YAML test definitions.
 ///
 /// # Returns
@@ -531,15 +410,15 @@ pub fn extract_yaml_catalog_entries(yaml_path: &Path) -> Result<Vec<CatalogEntry
 ///
 /// Returns an error if duplicate IDs are found across the two sources.
 pub fn merge_catalog_entries(
-    rustdoc_entries: Vec<CatalogEntry>,
+    source_entries: Vec<CatalogEntry>,
     yaml_entries: Vec<CatalogEntry>,
 ) -> Result<Vec<CatalogEntry>> {
     // Collect all IDs to check for duplicates
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut duplicate_ids: Vec<String> = Vec::new();
 
-    // Check rustdoc entries
-    for entry in &rustdoc_entries {
+    // Check source entries
+    for entry in &source_entries {
         if !seen_ids.insert(entry.id.clone()) {
             duplicate_ids.push(entry.id.clone());
         }
@@ -555,80 +434,17 @@ pub fn merge_catalog_entries(
     // Report any duplicates
     if !duplicate_ids.is_empty() {
         bail!(
-            "Duplicate test IDs found across rustdoc and YAML sources: {}",
+            "Duplicate test IDs found across source and YAML sources: {}",
             duplicate_ids.join(", ")
         );
     }
 
     // Merge and sort entries
-    let mut all_entries = rustdoc_entries;
+    let mut all_entries = source_entries;
     all_entries.extend(yaml_entries);
     all_entries.sort_by(|a, b| a.id.cmp(&b.id));
 
     Ok(all_entries)
-}
-
-/// Extract the package name from a parsed crate.
-///
-/// The package name is determined from the root module's name in the
-/// rustdoc JSON. If the root module doesn't have a name (which shouldn't
-/// happen for valid crates), we fall back to "unknown".
-///
-/// # Arguments
-///
-/// * `krate` - The parsed rustdoc crate structure.
-///
-/// # Returns
-///
-/// The package (crate) name as a string.
-fn extract_package_name(krate: &rustdoc_types::Crate) -> String {
-    // Get the root item and extract its name
-    if let Some(root_item) = krate.index.get(&krate.root) {
-        if let Some(name) = &root_item.name {
-            return name.clone();
-        }
-    }
-
-    // Fallback to "unknown" if we can't determine the crate name
-    // This shouldn't happen with valid rustdoc JSON
-    "unknown".to_string()
-}
-
-/// Infer target kind and name from the JSON file path.
-///
-/// For rustdoc JSON generated with `--tests`, the files are typically
-/// named `<crate_name>.json`. We infer:
-///
-/// - `target_kind`: "lib" (default assumption, as most tests are in lib targets)
-/// - `target_name`: The crate name (from the file stem or provided package name)
-///
-/// # Arguments
-///
-/// * `json_path` - Path to the rustdoc JSON file.
-/// * `package_name` - The package name extracted from the crate.
-///
-/// # Returns
-///
-/// A tuple of (target_kind, target_name).
-///
-/// # Note
-///
-/// This is a heuristic approach. In the future, we may want to parse
-/// additional metadata from cargo or the JSON to determine the exact
-/// target kind (lib, test, bin, etc.).
-fn infer_target_info(json_path: &std::path::Path, package_name: &str) -> (String, String) {
-    // Try to get the file stem (filename without extension)
-    let file_stem = json_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| package_name.to_string());
-
-    // For now, assume "lib" target kind since we're documenting test targets
-    // The file stem becomes the target name
-    // In rustdoc JSON, the crate name uses underscores even if the package
-    // name uses hyphens, so we use the file stem as the target name
-    ("lib".to_string(), file_stem)
 }
 
 /// Serialize the catalog to pretty-printed JSON.
@@ -834,32 +650,10 @@ mod tests {
         assert_eq!(content.trim(), json);
     }
 
-    /// Verifies infer_target_info returns lib kind for standard crate.
-    #[test]
-    fn test_infer_target_info() {
-        let path = PathBuf::from("/some/path/my_crate.json");
-        let (kind, name) = infer_target_info(&path, "my_crate");
-        assert_eq!(kind, "lib");
-        assert_eq!(name, "my_crate");
-    }
-
-    /// Verifies infer_target_info handles hyphen-to-underscore conversion.
-    #[test]
-    fn test_infer_target_info_with_hyphens() {
-        // When package has hyphens, the JSON file uses underscores
-        let path = PathBuf::from("/some/path/my_crate.json");
-        let (kind, name) = infer_target_info(&path, "my-crate");
-        assert_eq!(kind, "lib");
-        assert_eq!(name, "my_crate"); // Uses file stem, not package name
-    }
-
     /// Verifies export produces empty catalog for workspace without tests.
     #[test]
     fn test_export_empty_workspace() {
         let tmp = TempDir::new().unwrap();
-
-        // Create empty target/doc directory
-        fs::create_dir_all(tmp.path().join("target").join("doc")).unwrap();
 
         let output_path = tmp.path().join("catalog.json");
         let config = ExportConfig {
@@ -869,7 +663,6 @@ mod tests {
             toolchain: None,
             filter_config: FilterConfig::default(),
             yaml_path: None,
-            discovery: DiscoveryMethod::Rustdoc,
         };
 
         let result = execute_export(&config);
@@ -898,12 +691,12 @@ mod tests {
         assert!(result.unwrap().is_empty());
     }
 
-    /// Verifies merging rustdoc-only entries preserves and sorts them.
+    /// Verifies merging source-only entries preserves and sorts them.
     #[test]
-    fn test_merge_catalog_entries_rustdoc_only() {
+    fn test_merge_catalog_entries_source_only() {
         use crate::catalog::{Origin, TestAttrs};
 
-        let rustdoc_entries = vec![
+        let source_entries = vec![
             CatalogEntry {
                 id: "pkg/lib:pkg::test_a".to_string(),
                 id_hash: None,
@@ -919,7 +712,7 @@ mod tests {
                 timeout: None,
                 attrs: TestAttrs::default(),
                 source: None,
-                origin: Origin::Rustdoc,
+                origin: Origin::Source,
                 origin_ref: None,
             },
             CatalogEntry {
@@ -937,12 +730,12 @@ mod tests {
                 timeout: None,
                 attrs: TestAttrs::default(),
                 source: None,
-                origin: Origin::Rustdoc,
+                origin: Origin::Source,
                 origin_ref: None,
             },
         ];
 
-        let result = merge_catalog_entries(rustdoc_entries, vec![]);
+        let result = merge_catalog_entries(source_entries, vec![]);
         assert!(result.is_ok());
         let entries = result.unwrap();
         assert_eq!(entries.len(), 2);
@@ -985,12 +778,12 @@ mod tests {
         assert_eq!(entries[0].origin, Origin::ExternalYaml);
     }
 
-    /// Verifies merging rustdoc and yaml entries combines and sorts them.
+    /// Verifies merging source and yaml entries combines and sorts them.
     #[test]
     fn test_merge_catalog_entries_both_origins() {
         use crate::catalog::{Origin, OriginRef, TestAttrs};
 
-        let rustdoc_entries = vec![CatalogEntry {
+        let source_entries = vec![CatalogEntry {
             id: "pkg/lib:pkg::test_rust".to_string(),
             id_hash: None,
             package: "pkg".to_string(),
@@ -1005,7 +798,7 @@ mod tests {
             timeout: None,
             attrs: TestAttrs::default(),
             source: None,
-            origin: Origin::Rustdoc,
+            origin: Origin::Source,
             origin_ref: None,
         }];
 
@@ -1030,7 +823,7 @@ mod tests {
             }),
         }];
 
-        let result = merge_catalog_entries(rustdoc_entries, yaml_entries);
+        let result = merge_catalog_entries(source_entries, yaml_entries);
         assert!(result.is_ok());
         let entries = result.unwrap();
         assert_eq!(entries.len(), 2);
@@ -1039,7 +832,7 @@ mod tests {
         assert_eq!(entries[0].id, "ext/test_external");
         assert_eq!(entries[0].origin, Origin::ExternalYaml);
         assert_eq!(entries[1].id, "pkg/lib:pkg::test_rust");
-        assert_eq!(entries[1].origin, Origin::Rustdoc);
+        assert_eq!(entries[1].origin, Origin::Source);
     }
 
     /// Verifies merging detects and reports duplicate test IDs.
@@ -1049,7 +842,7 @@ mod tests {
 
         // Create two entries with the same ID (this shouldn't happen in practice
         // because YAML IDs are prefixed with ext/, but we test the detection)
-        let rustdoc_entries = vec![CatalogEntry {
+        let source_entries = vec![CatalogEntry {
             id: "duplicate_id".to_string(),
             id_hash: None,
             package: "pkg".to_string(),
@@ -1064,7 +857,7 @@ mod tests {
             timeout: None,
             attrs: TestAttrs::default(),
             source: None,
-            origin: Origin::Rustdoc,
+            origin: Origin::Source,
             origin_ref: None,
         }];
 
@@ -1087,21 +880,21 @@ mod tests {
             origin_ref: None,
         }];
 
-        let result = merge_catalog_entries(rustdoc_entries, yaml_entries);
+        let result = merge_catalog_entries(source_entries, yaml_entries);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("Duplicate test IDs"));
         assert!(err.to_string().contains("duplicate_id"));
     }
 
-    /// Verifies ext/ prefix prevents ID collision with rustdoc tests.
+    /// Verifies ext/ prefix prevents ID collision with source tests.
     #[test]
     fn test_unified_catalog_unique_ids() {
         use crate::catalog::{Origin, OriginRef, TestAttrs};
 
-        // Verify that YAML tests with ext/ prefix don't collide with rustdoc tests
-        let rustdoc_entries = vec![CatalogEntry {
-            id: "my_crate/lib:my_crate::api_smoke".to_string(), // Rustdoc ID format
+        // Verify that YAML tests with ext/ prefix don't collide with source tests
+        let source_entries = vec![CatalogEntry {
+            id: "my_crate/lib:my_crate::api_smoke".to_string(),
             id_hash: None,
             package: "my_crate".to_string(),
             target_kind: "lib".to_string(),
@@ -1115,7 +908,7 @@ mod tests {
             timeout: None,
             attrs: TestAttrs::default(),
             source: None,
-            origin: Origin::Rustdoc,
+            origin: Origin::Source,
             origin_ref: None,
         }];
 
@@ -1141,7 +934,7 @@ mod tests {
         }];
 
         // These should NOT collide because the ID formats are different
-        let result = merge_catalog_entries(rustdoc_entries, yaml_entries);
+        let result = merge_catalog_entries(source_entries, yaml_entries);
         assert!(result.is_ok());
         let entries = result.unwrap();
         assert_eq!(entries.len(), 2);
@@ -1157,7 +950,7 @@ mod tests {
     fn test_origin_field_correct_after_merge() {
         use crate::catalog::{Origin, OriginRef, TestAttrs};
 
-        let rustdoc_entries = vec![CatalogEntry {
+        let source_entries = vec![CatalogEntry {
             id: "pkg/lib:pkg::test_rust".to_string(),
             id_hash: None,
             package: "pkg".to_string(),
@@ -1172,8 +965,8 @@ mod tests {
             timeout: None,
             attrs: TestAttrs::default(),
             source: None,
-            origin: Origin::Rustdoc,
-            origin_ref: Some(OriginRef::Rustdoc {
+            origin: Origin::Source,
+            origin_ref: Some(OriginRef::Source {
                 file: Some(PathBuf::from("src/lib.rs")),
                 line: Some(42),
             }),
@@ -1200,19 +993,19 @@ mod tests {
             }),
         }];
 
-        let result = merge_catalog_entries(rustdoc_entries, yaml_entries);
+        let result = merge_catalog_entries(source_entries, yaml_entries);
         assert!(result.is_ok());
         let entries = result.unwrap();
 
-        // Find and verify the rustdoc entry
-        let rustdoc_entry = entries.iter().find(|e| e.id == "pkg/lib:pkg::test_rust").unwrap();
-        assert_eq!(rustdoc_entry.origin, Origin::Rustdoc);
-        match &rustdoc_entry.origin_ref {
-            Some(OriginRef::Rustdoc { file, line }) => {
+        // Find and verify the source entry
+        let source_entry = entries.iter().find(|e| e.id == "pkg/lib:pkg::test_rust").unwrap();
+        assert_eq!(source_entry.origin, Origin::Source);
+        match &source_entry.origin_ref {
+            Some(OriginRef::Source { file, line }) => {
                 assert_eq!(file, &Some(PathBuf::from("src/lib.rs")));
                 assert_eq!(line, &Some(42));
             }
-            _ => panic!("Expected OriginRef::Rustdoc"),
+            _ => panic!("Expected OriginRef::Source"),
         }
 
         // Find and verify the YAML entry

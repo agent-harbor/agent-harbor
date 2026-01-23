@@ -4,11 +4,8 @@
 //! Source-based test discovery using syn.
 //!
 //! This module provides test discovery by parsing Rust source files directly
-//! with the `syn` crate. This approach has several advantages over rustdoc JSON:
-//!
-//! - No dev-dependency linking issues (works with `#[cfg(test)]` modules)
-//! - Faster (no rustdoc compilation needed)
-//! - Works offline without nightly Rust
+//! with the `syn` crate. This approach is designed to be fast, offline-friendly,
+//! and compatible with `#[cfg(test)]` modules without requiring nightly Rust.
 //!
 //! # Usage
 //!
@@ -137,19 +134,9 @@ struct ResolvedTarget {
 }
 
 impl SourceTestInfo {
-    /// Convert to TestFunction for compatibility with existing catalog infrastructure.
-    ///
-    /// Note: The `id` field uses a hash of the path since we don't have rustdoc IDs.
+    /// Convert to TestFunction for catalog entry conversion.
     pub fn to_test_function(&self) -> TestFunction {
-        // Use a hash of the path as a pseudo-ID for source-discovered tests
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        self.path.hash(&mut hasher);
-        let id_hash = (hasher.finish() & 0xFFFFFFFF) as u32;
-
         TestFunction {
-            id: rustdoc_types::Id(id_hash),
             name: self.name.clone(),
             path: self.path.clone(),
             source: Some(SourceLocation {

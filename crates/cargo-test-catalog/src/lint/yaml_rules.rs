@@ -4,7 +4,7 @@
 //! Lint rules for YAML test definitions.
 //!
 //! This module provides lint rules specific to external test definitions loaded from YAML files.
-//! These rules complement the rustdoc-based rules in [`super::rules`] by validating YAML-specific
+//! These rules complement the source-based rules in [`super::rules`] by validating YAML-specific
 //! aspects such as command availability, timeout formats, and cross-file uniqueness.
 //!
 //! # Available Rules
@@ -54,7 +54,7 @@
 //!
 //! ## Y002: Invalid Slug Format
 //!
-//! Tag slugs must follow the same validation rules as rustdoc tests:
+//! Tag slugs must follow the same validation rules as source-discovered tests:
 //! - Start with a lowercase letter or digit
 //! - Contain only lowercase letters, digits, underscores, or hyphens
 //! - Maximum 32 characters

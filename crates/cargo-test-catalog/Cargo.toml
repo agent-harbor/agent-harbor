@@ -23,10 +23,6 @@ clap = { workspace = true, features = ["derive"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 
-# Rustdoc JSON schema types
-# See: https://docs.rs/rustdoc-types
-rustdoc-types = { workspace = true }
-
 # JSON and YAML serialization
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

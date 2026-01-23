@@ -10,7 +10,6 @@
 //!
 //! As a cargo subcommand:
 //! ```bash
-//! cargo test-catalog build      # Build the test catalog from workspace
 //! cargo test-catalog list       # List all tests in the catalog
 //! cargo test-catalog export     # Export the catalog to various formats
 //! cargo test-catalog lint       # Lint tests for best practices
@@ -18,14 +17,13 @@
 //!
 //! Or directly:
 //! ```bash
-//! cargo-test-catalog build
+//! cargo-test-catalog list
 //! ```
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Context;
-use cargo_test_catalog::build;
 use cargo_test_catalog::catalog;
 use cargo_test_catalog::config::{self, TestCatalogConfig};
 use cargo_test_catalog::export;
@@ -67,14 +65,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// [DEPRECATED] Build rustdoc JSON files for the workspace.
-    ///
-    /// This command is deprecated. All commands now use source-based discovery
-    /// by default, which parses Rust source files directly without requiring
-    /// a build step. Use `--discovery rustdoc` on other commands if you still
-    /// need rustdoc-based discovery.
-    Build(BuildArgs),
-
     /// List all tests in the catalog with optional filtering.
     ///
     /// Displays tests from the catalog with support for filtering by crate,
@@ -143,18 +133,6 @@ enum Commands {
     Results(ResultsArgs),
 }
 
-/// Arguments for the `build` subcommand.
-#[derive(Parser)]
-struct BuildArgs {
-    /// Path to the workspace root. Defaults to current directory.
-    #[arg(long, short = 'p')]
-    path: Option<String>,
-
-    /// Force rebuild even if the cache is valid.
-    #[arg(long, short = 'f')]
-    force: bool,
-}
-
 /// Arguments for the `list` subcommand.
 #[derive(Parser)]
 struct ListArgs {
@@ -197,17 +175,9 @@ struct ListArgs {
     filter_target: Option<String>,
 
     /// Filter tests by origin type.
-    /// Valid values: rustdoc, external_yaml.
+    /// Valid values: source, external_yaml.
     #[arg(long = "origin", value_name = "TYPE")]
     filter_origin: Option<String>,
-
-    /// Test discovery method: source (default), rustdoc, auto.
-    ///
-    /// - `source`: Parse Rust source files directly (fast, no nightly required)
-    /// - `rustdoc`: Use pre-built rustdoc JSON files (deprecated)
-    /// - `auto`: Try source first, fall back to rustdoc if no tests found
-    #[arg(long, short = 'd', default_value = "source")]
-    discovery: String,
 }
 
 /// Arguments for the `export` subcommand.
@@ -243,17 +213,9 @@ struct ExportArgs {
     filter_target: Option<String>,
 
     /// Filter tests by origin type.
-    /// Valid values: rustdoc, external_yaml.
+    /// Valid values: source, external_yaml.
     #[arg(long = "origin", value_name = "TYPE")]
     filter_origin: Option<String>,
-
-    /// Test discovery method: source (default), rustdoc, auto.
-    ///
-    /// - `source`: Parse Rust source files directly (fast, no nightly required)
-    /// - `rustdoc`: Use pre-built rustdoc JSON files (deprecated)
-    /// - `auto`: Try source first, fall back to rustdoc if no tests found
-    #[arg(long, short = 'd', default_value = "source")]
-    discovery: String,
 }
 
 /// Arguments for the `lint` subcommand.
@@ -279,13 +241,6 @@ struct LintArgs {
     #[arg(long)]
     check_tests: bool,
 
-    /// Test discovery method: source (default), rustdoc, auto.
-    ///
-    /// - `source`: Parse Rust source files directly (fast, no nightly required)
-    /// - `rustdoc`: Use pre-built rustdoc JSON files (requires `cargo test-catalog build`)
-    /// - `auto`: Try source first, fall back to rustdoc if no tests found
-    #[arg(long, short = 'd', default_value = "source")]
-    discovery: String,
 }
 
 /// Arguments for the `results` subcommand.
@@ -337,13 +292,6 @@ struct StatsArgs {
     #[arg(long, short = 'f', default_value = "human")]
     format: String,
 
-    /// Test discovery method: source (default), rustdoc, auto.
-    ///
-    /// - `source`: Parse Rust source files directly (fast, no nightly required)
-    /// - `rustdoc`: Use pre-built rustdoc JSON files (requires `cargo test-catalog build`)
-    /// - `auto`: Try source first, fall back to rustdoc if no tests found
-    #[arg(long, short = 'd', default_value = "source")]
-    discovery: String,
 }
 
 /// Arguments for the `nextest-filter` subcommand.
@@ -369,15 +317,15 @@ struct NextestFilterArgs {
 
     /// Include only external YAML tests (tests with `ext::` prefix).
     ///
-    /// This is mutually exclusive with `--rustdoc-only`.
-    #[arg(long, conflicts_with = "rustdoc_only")]
+    /// This is mutually exclusive with `--source-only`.
+    #[arg(long, conflicts_with = "source_only")]
     external_only: bool,
 
-    /// Include only rustdoc-discovered tests (excludes external YAML tests).
+    /// Include only source-discovered tests (excludes external YAML tests).
     ///
     /// This is mutually exclusive with `--external-only`.
     #[arg(long, conflicts_with = "external_only")]
-    rustdoc_only: bool,
+    source_only: bool,
 
     /// Path to discover external YAML test definitions.
     ///
@@ -433,7 +381,6 @@ fn main() -> ExitCode {
 /// discovery. If `None`, the tool looks for `test_catalog.toml` in the workspace root.
 fn run_command(command: Commands, config_path: Option<String>) -> anyhow::Result<()> {
     match command {
-        Commands::Build(args) => run_build(args, config_path),
         Commands::List(args) => run_list(args, config_path),
         Commands::Export(args) => run_export(args, config_path),
         Commands::Lint(args) => run_lint(args, config_path),
@@ -467,57 +414,10 @@ fn load_command_config(
     Ok((workspace, config))
 }
 
-/// Build the test catalog from workspace sources.
-///
-/// This command invokes `cargo +nightly rustdoc` with appropriate flags to generate
-/// JSON documentation for test targets. The JSON output is used to build a structured
-/// test catalog for the workspace.
-fn run_build(args: BuildArgs, config_path: Option<String>) -> anyhow::Result<()> {
-    // DEPRECATION WARNING
-    eprintln!("╭─────────────────────────────────────────────────────────────────────╮");
-    eprintln!("│ DEPRECATION WARNING: The 'build' command is deprecated.            │");
-    eprintln!("│                                                                     │");
-    eprintln!("│ All commands now use source-based discovery by default, which      │");
-    eprintln!("│ parses Rust source files directly and doesn't require running      │");
-    eprintln!("│ 'cargo test-catalog build' first.                                  │");
-    eprintln!("│                                                                     │");
-    eprintln!("│ You can safely skip the build step and use commands like:          │");
-    eprintln!("│   cargo test-catalog list                                          │");
-    eprintln!("│   cargo test-catalog export                                        │");
-    eprintln!("│   cargo test-catalog stats                                         │");
-    eprintln!("│                                                                     │");
-    eprintln!("│ If you need rustdoc-based discovery, use --discovery rustdoc.      │");
-    eprintln!("╰─────────────────────────────────────────────────────────────────────╯");
-    eprintln!();
-
-    // Load configuration (for future use with toolchain channel)
-    let (_workspace, catalog_config) =
-        load_command_config(args.path.as_deref(), config_path.as_deref())?;
-
-    // Note: catalog_config.toolchain_channel() could be used here in the future
-    // to override the nightly toolchain detection
-    let _ = &catalog_config; // Silence unused warning until toolchain support is added
-
-    let build_config = build::BuildConfig::new(args.path.map(PathBuf::from), args.force);
-
-    let result = build::execute_build(&build_config)?;
-
-    // Print summary
-    println!(
-        "\nBuild complete. Generated {} JSON file(s).",
-        result.json_files.len()
-    );
-
-    Ok(())
-}
-
 /// List tests from the catalog with optional filtering.
 ///
-/// This command reads rustdoc JSON files from the workspace's target/doc/ directory,
-/// discovers all test functions, and displays them in the specified format.
-///
-/// Before running this command, ensure you have run `cargo test-catalog build` to
-/// generate the rustdoc JSON files.
+/// This command discovers test functions from source files and displays them
+/// in the specified format.
 fn run_list(args: ListArgs, config_path: Option<String>) -> anyhow::Result<()> {
     // Load configuration
     let (_workspace, catalog_config) =
@@ -535,14 +435,6 @@ fn run_list(args: ListArgs, config_path: Option<String>) -> anyhow::Result<()> {
     // Parse the output format using the FromStr trait implementation
     let format: list::OutputFormat = format_str.parse()?;
 
-    // Parse the discovery method
-    let discovery: list::DiscoveryMethod = args.discovery.parse()?;
-
-    // Warn about deprecated rustdoc discovery
-    if matches!(discovery, list::DiscoveryMethod::Rustdoc) {
-        eprintln!("Warning: rustdoc discovery is deprecated. Consider using --discovery source.");
-    }
-
     // Warn about unimplemented filters
     if args.crate_name.is_some() || args.module.is_some() || args.name.is_some() {
         eprintln!("Note: Filter options (--crate-name, --module, --name) are not yet implemented.");
@@ -556,13 +448,12 @@ fn run_list(args: ListArgs, config_path: Option<String>) -> anyhow::Result<()> {
         args.filter_origin,
     )?;
 
-    let list_config = list::ListConfig::new_with_discovery(
+    let list_config = list::ListConfig::new_with_yaml(
         args.path.map(PathBuf::from),
         format,
         args.long,
         filter_config,
         None, // yaml_path
-        discovery,
     );
 
     let result = list::execute_list(&list_config)?;
@@ -578,11 +469,8 @@ fn run_list(args: ListArgs, config_path: Option<String>) -> anyhow::Result<()> {
 
 /// Export the test catalog to the specified format.
 ///
-/// This command reads rustdoc JSON files from the workspace's target/doc/ directory,
-/// discovers all test functions, and exports them as a structured catalog.
-///
-/// Before running this command, ensure you have run `cargo test-catalog build` to
-/// generate the rustdoc JSON files.
+/// This command discovers test functions from source files and exports them as
+/// a structured catalog.
 fn run_export(args: ExportArgs, config_path: Option<String>) -> anyhow::Result<()> {
     // Load configuration
     let (_workspace, catalog_config) =
@@ -597,14 +485,6 @@ fn run_export(args: ExportArgs, config_path: Option<String>) -> anyhow::Result<(
         catalog_config.output_format().map(String::from).unwrap_or(args.format.clone())
     };
 
-    // Parse the discovery method
-    let discovery: list::DiscoveryMethod = args.discovery.parse()?;
-
-    // Warn about deprecated rustdoc discovery
-    if matches!(discovery, list::DiscoveryMethod::Rustdoc) {
-        eprintln!("Warning: rustdoc discovery is deprecated. Consider using --discovery source.");
-    }
-
     // Parse filter configuration from CLI arguments
     let filter_config = FilterConfig::from_cli_args(
         args.tags,
@@ -613,14 +493,13 @@ fn run_export(args: ExportArgs, config_path: Option<String>) -> anyhow::Result<(
         args.filter_origin,
     )?;
 
-    let export_config = export::ExportConfig::new_with_discovery(
+    let export_config = export::ExportConfig::new_with_yaml(
         args.path.map(PathBuf::from),
         args.out.map(PathBuf::from),
         format_str,
         None, // Toolchain info could be added in the future
         filter_config,
         None, // yaml_path
-        discovery,
     );
 
     let result = export::execute_export(&export_config)?;
@@ -653,46 +532,7 @@ fn run_export(args: ExportArgs, config_path: Option<String>) -> anyhow::Result<(
 fn discover_tests_from_source_for_lint(
     workspace_path: &std::path::Path,
 ) -> anyhow::Result<Vec<catalog::CatalogEntry>> {
-    use rust_discovery::{SourceDiscoveryConfig, discover_tests_from_source};
-
-    let config = SourceDiscoveryConfig::default();
-    let tests = discover_tests_from_source(workspace_path, &config)?;
-
-    // Convert SourceTestInfo to CatalogEntry
-    let entries: Vec<catalog::CatalogEntry> = tests
-        .into_iter()
-        .map(|test: rust_discovery::SourceTestInfo| {
-            let test_fn = test.to_test_function();
-            catalog::CatalogEntry::from_test_function(
-                test_fn, "unknown", // Package name not available from source parsing
-                "lib",     // Assume lib target
-                "unknown", // Target name not available
-            )
-        })
-        .collect();
-
-    Ok(entries)
-}
-
-/// Discover tests from rustdoc JSON files and convert to catalog entries.
-///
-/// This uses pre-generated rustdoc JSON files, which require running
-/// `cargo test-catalog build` first (with nightly Rust).
-fn discover_tests_from_rustdoc_for_lint(
-    workspace_path: &std::path::Path,
-) -> anyhow::Result<Vec<catalog::CatalogEntry>> {
-    let parsed_crates = cargo_test_catalog::parse::parse_all_workspace_json(workspace_path)?;
-
-    if parsed_crates.is_empty() {
-        eprintln!(
-            "Warning: No rustdoc JSON files found in {}/target/doc/",
-            workspace_path.display()
-        );
-        eprintln!("Make sure to run 'cargo test-catalog build' first to generate JSON files.");
-        return Ok(Vec::new());
-    }
-
-    cargo_test_catalog::export::extract_catalog_entries(&parsed_crates)
+    rust_discovery::discover_catalog_entries_from_source(workspace_path)
 }
 
 /// Lint tests for best practices.
@@ -739,26 +579,8 @@ fn run_lint(args: LintArgs, config_path: Option<String>) -> anyhow::Result<()> {
     // CLI flag is explicit (true means treat warnings as errors)
     let warnings_as_errors = args.warnings_as_errors || catalog_config.warnings_as_errors();
 
-    // Discover tests based on the selected method
-    let entries = match args.discovery.as_str() {
-        "source" => discover_tests_from_source_for_lint(&workspace_path)?,
-        "rustdoc" => discover_tests_from_rustdoc_for_lint(&workspace_path)?,
-        "auto" => {
-            // Try source first, fall back to rustdoc
-            let source_entries = discover_tests_from_source_for_lint(&workspace_path)?;
-            if source_entries.is_empty() {
-                discover_tests_from_rustdoc_for_lint(&workspace_path)?
-            } else {
-                source_entries
-            }
-        }
-        other => {
-            anyhow::bail!(
-                "Unknown discovery method '{}'. Valid options: source, rustdoc, auto",
-                other
-            );
-        }
-    };
+    // Discover tests from source
+    let entries = discover_tests_from_source_for_lint(&workspace_path)?;
 
     if entries.is_empty() {
         // No tests found - report this gracefully
@@ -819,25 +641,8 @@ fn run_stats(args: StatsArgs, config_path: Option<String>) -> anyhow::Result<()>
     let (workspace_path, _catalog_config) =
         load_command_config(args.path.as_deref(), config_path.as_deref())?;
 
-    // Discover tests based on the selected method
-    let entries = match args.discovery.as_str() {
-        "source" => discover_tests_from_source_for_lint(&workspace_path)?,
-        "rustdoc" => discover_tests_from_rustdoc_for_lint(&workspace_path)?,
-        "auto" => {
-            let source_entries = discover_tests_from_source_for_lint(&workspace_path)?;
-            if source_entries.is_empty() {
-                discover_tests_from_rustdoc_for_lint(&workspace_path)?
-            } else {
-                source_entries
-            }
-        }
-        other => {
-            anyhow::bail!(
-                "Unknown discovery method '{}'. Valid options: source, rustdoc, auto",
-                other
-            );
-        }
-    };
+    // Discover tests from source
+    let entries = discover_tests_from_source_for_lint(&workspace_path)?;
 
     // Compute statistics
     let total_tests = entries.len();
@@ -950,8 +755,8 @@ fn run_nextest_filter(args: NextestFilterArgs, config_path: Option<String>) -> a
     // Determine origin filter based on flags
     let origin_filter = if args.external_only {
         Some(Origin::ExternalYaml)
-    } else if args.rustdoc_only {
-        Some(Origin::Rustdoc)
+    } else if args.source_only {
+        Some(Origin::Source)
     } else {
         None
     };

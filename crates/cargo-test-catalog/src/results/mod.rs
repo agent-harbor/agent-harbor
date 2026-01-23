@@ -235,7 +235,7 @@ impl From<&ExecutionResult> for TestStatus {
 pub struct TestResult {
     /// The test ID matching the catalog entry ID.
     ///
-    /// Format: `{package}/{target_kind}:{target_name}::{path}` for rustdoc tests
+    /// Format: `{package}/{target_kind}:{target_name}::{path}` for source tests
     /// or `ext/{id}` for external YAML tests.
     pub id: String,
 
@@ -464,7 +464,7 @@ impl TestResultEntry {
     ///     timeout: None,
     ///     attrs: TestAttrs::default(),
     ///     source: None,
-    ///     origin: Origin::Rustdoc,
+    ///     origin: Origin::Source,
     ///     origin_ref: None,
     /// };
     ///
@@ -990,7 +990,7 @@ mod tests {
             timeout: None,
             attrs: TestAttrs::default(),
             source: None,
-            origin: Origin::Rustdoc,
+            origin: Origin::Source,
             origin_ref: None,
         };
 

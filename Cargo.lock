@@ -2821,7 +2821,6 @@ dependencies = [
  "glob",
  "libtest-mimic",
  "predicates",
- "rustdoc-types",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -8444,16 +8443,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver 1.0.27",
-]
-
-[[package]]
-name = "rustdoc-types"
-version = "0.56.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27bf787c529efe523ed9eb6dcdbaa5954d34329f08d5c243fce928441826ca90"
-dependencies = [
- "serde",
- "serde_derive",
 ]
 
 [[package]]

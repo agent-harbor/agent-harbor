@@ -29,7 +29,7 @@ use tempfile::TempDir;
 use cargo_test_catalog::catalog::{CatalogEntry, Origin, TestAttrs};
 use cargo_test_catalog::export::{ExportConfig, execute_export};
 use cargo_test_catalog::filter::{FilterConfig, TargetFilter, apply_filters, parse_origin};
-use cargo_test_catalog::list::{DiscoveryMethod, ListConfig, OutputFormat, execute_list};
+use cargo_test_catalog::list::{ListConfig, OutputFormat, execute_list};
 
 // =============================================================================
 // Test Logging Utilities
@@ -90,7 +90,7 @@ fn create_test_entry(
 /// Create a diverse set of test entries for comprehensive filter testing.
 fn create_diverse_test_entries() -> Vec<CatalogEntry> {
     vec![
-        // Entry 1: smoke tag, pkg_a, lib target, rustdoc origin
+        // Entry 1: smoke tag, pkg_a, lib target, source origin
         create_test_entry(
             "pkg_a/lib:pkg_a::test_smoke_basic",
             "pkg_a",
@@ -98,9 +98,9 @@ fn create_diverse_test_entries() -> Vec<CatalogEntry> {
             "pkg_a",
             "tests::test_smoke_basic",
             vec!["smoke"],
-            Origin::Rustdoc,
+            Origin::Source,
         ),
-        // Entry 2: smoke + regression tags, pkg_a, lib target, rustdoc origin
+        // Entry 2: smoke + regression tags, pkg_a, lib target, source origin
         create_test_entry(
             "pkg_a/lib:pkg_a::test_smoke_regression",
             "pkg_a",
@@ -108,9 +108,9 @@ fn create_diverse_test_entries() -> Vec<CatalogEntry> {
             "pkg_a",
             "tests::test_smoke_regression",
             vec!["smoke", "regression"],
-            Origin::Rustdoc,
+            Origin::Source,
         ),
-        // Entry 3: smoke + regression + slow tags, pkg_a, lib target, rustdoc origin
+        // Entry 3: smoke + regression + slow tags, pkg_a, lib target, source origin
         create_test_entry(
             "pkg_a/lib:pkg_a::test_all_tags",
             "pkg_a",
@@ -118,9 +118,9 @@ fn create_diverse_test_entries() -> Vec<CatalogEntry> {
             "pkg_a",
             "tests::test_all_tags",
             vec!["smoke", "regression", "slow"],
-            Origin::Rustdoc,
+            Origin::Source,
         ),
-        // Entry 4: integration tag, pkg_a, test target (integration), rustdoc origin
+        // Entry 4: integration tag, pkg_a, test target (integration), source origin
         create_test_entry(
             "pkg_a/test:integration::test_api",
             "pkg_a",
@@ -128,9 +128,9 @@ fn create_diverse_test_entries() -> Vec<CatalogEntry> {
             "integration",
             "test_api",
             vec!["integration"],
-            Origin::Rustdoc,
+            Origin::Source,
         ),
-        // Entry 5: smoke tag, pkg_b, lib target, rustdoc origin
+        // Entry 5: smoke tag, pkg_b, lib target, source origin
         create_test_entry(
             "pkg_b/lib:pkg_b::test_b_smoke",
             "pkg_b",
@@ -138,9 +138,9 @@ fn create_diverse_test_entries() -> Vec<CatalogEntry> {
             "pkg_b",
             "tests::test_b_smoke",
             vec!["smoke"],
-            Origin::Rustdoc,
+            Origin::Source,
         ),
-        // Entry 6: smoke tag, pkg_a, test target (crypto_vectors), rustdoc origin
+        // Entry 6: smoke tag, pkg_a, test target (crypto_vectors), source origin
         create_test_entry(
             "pkg_a/test:crypto_vectors::test_sha256",
             "pkg_a",
@@ -148,7 +148,7 @@ fn create_diverse_test_entries() -> Vec<CatalogEntry> {
             "crypto_vectors",
             "test_sha256",
             vec!["smoke", "crypto"],
-            Origin::Rustdoc,
+            Origin::Source,
         ),
         // Entry 7: no tags, pkg_a, lib target, external_yaml origin
         create_test_entry(
@@ -160,7 +160,7 @@ fn create_diverse_test_entries() -> Vec<CatalogEntry> {
             vec![],
             Origin::ExternalYaml,
         ),
-        // Entry 8: security tag, pkg_c, bin target (my_app), rustdoc origin
+        // Entry 8: security tag, pkg_c, bin target (my_app), source origin
         create_test_entry(
             "pkg_c/bin:my_app::test_cli",
             "pkg_c",
@@ -168,7 +168,7 @@ fn create_diverse_test_entries() -> Vec<CatalogEntry> {
             "my_app",
             "tests::test_cli",
             vec!["security"],
-            Origin::Rustdoc,
+            Origin::Source,
         ),
     ]
 }
@@ -561,24 +561,24 @@ fn test_filter_by_origin() -> Result<()> {
         panic_with_log("Filtered entry has wrong origin", &log);
     }
 
-    // Also test filtering by rustdoc origin
-    let config_rustdoc = FilterConfig {
-        origin: Some(Origin::Rustdoc),
+    // Also test filtering by source origin
+    let config_source = FilterConfig {
+        origin: Some(Origin::Source),
         ..Default::default()
     };
 
-    let filtered_rustdoc = apply_filters(&entries, &config_rustdoc);
+    let filtered_source = apply_filters(&entries, &config_source);
 
-    // 7 entries have origin Rustdoc (all except entry 7)
-    if filtered_rustdoc.len() != 7 {
+    // 7 entries have origin Source (all except entry 7)
+    if filtered_source.len() != 7 {
         append_to_log(
             &log,
             &format!(
-                "Expected 7 entries with origin 'rustdoc', got {}",
-                filtered_rustdoc.len()
+                "Expected 7 entries with origin 'source', got {}",
+                filtered_source.len()
             ),
         )?;
-        panic_with_log("Filter by rustdoc origin returned wrong count", &log);
+        panic_with_log("Filter by source origin returned wrong count", &log);
     }
 
     append_to_log(&log, "Filter by origin test: PASSED")?;
@@ -604,7 +604,7 @@ fn test_filters_combine_with_and_semantics() -> Result<()> {
 
     let entries = create_diverse_test_entries();
 
-    // Filter: package=pkg_a AND tag=smoke AND target_kind=lib AND origin=rustdoc
+    // Filter: package=pkg_a AND tag=smoke AND target_kind=lib AND origin=source
     let config = FilterConfig {
         tags: vec!["smoke".to_string()],
         package: Some("pkg_a".to_string()),
@@ -612,7 +612,7 @@ fn test_filters_combine_with_and_semantics() -> Result<()> {
             kind: "lib".to_string(),
             name: None,
         }),
-        origin: Some(Origin::Rustdoc),
+        origin: Some(Origin::Source),
     };
 
     let filtered = apply_filters(&entries, &config);
@@ -626,7 +626,7 @@ fn test_filters_combine_with_and_semantics() -> Result<()> {
     // - package=pkg_a: entries 1, 2, 3, 4, 6, 7
     // - tag=smoke: entries 1, 2, 3, 6
     // - target_kind=lib: entries 1, 2, 3, 7
-    // - origin=rustdoc: entries 1, 2, 3, 4, 5, 6, 8
+    // - origin=source: entries 1, 2, 3, 4, 5, 6, 8
     // Intersection: entries 1, 2, 3
     if filtered.len() != 3 {
         append_to_log(
@@ -662,7 +662,7 @@ fn test_filters_combine_with_and_semantics() -> Result<()> {
             append_to_log(&log, &format!("Entry {} has wrong target kind", entry.id))?;
             panic_with_log("Entry has wrong target kind", &log);
         }
-        if entry.origin != Origin::Rustdoc {
+        if entry.origin != Origin::Source {
             append_to_log(&log, &format!("Entry {} has wrong origin", entry.id))?;
             panic_with_log("Entry has wrong origin", &log);
         }
@@ -740,12 +740,12 @@ fn test_origin_parsing() -> Result<()> {
     append_to_log(&log, "Testing origin parsing...")?;
 
     // Test valid origins
-    if parse_origin("rustdoc")? != Origin::Rustdoc {
-        panic_with_log("Failed to parse 'rustdoc'", &log);
+    if parse_origin("source")? != Origin::Source {
+        panic_with_log("Failed to parse 'source'", &log);
     }
 
-    if parse_origin("RUSTDOC")? != Origin::Rustdoc {
-        panic_with_log("Failed to parse 'RUSTDOC' (case insensitive)", &log);
+    if parse_origin("SOURCE")? != Origin::Source {
+        panic_with_log("Failed to parse 'SOURCE' (case insensitive)", &log);
     }
 
     if parse_origin("external_yaml")? != Origin::ExternalYaml {
@@ -791,7 +791,7 @@ fn test_filter_config_from_cli_args() -> Result<()> {
         vec!["smoke".to_string(), "regression".to_string()],
         Some("my_crate".to_string()),
         Some("test:integration".to_string()),
-        Some("rustdoc".to_string()),
+        Some("source".to_string()),
     )?;
 
     if config.tags != vec!["smoke".to_string(), "regression".to_string()] {
@@ -811,7 +811,7 @@ fn test_filter_config_from_cli_args() -> Result<()> {
         panic_with_log("Target not parsed correctly", &log);
     }
 
-    if config.origin != Some(Origin::Rustdoc) {
+    if config.origin != Some(Origin::Source) {
         panic_with_log("Origin not set correctly", &log);
     }
 
@@ -912,130 +912,54 @@ fn test_no_matches_returns_empty() -> Result<()> {
 // Fixture Creation Helpers for Integration Tests
 // =============================================================================
 
-/// Create a rustdoc JSON fixture with diverse tests for filter integration testing.
-fn create_rustdoc_json_with_diverse_tests() -> String {
-    serde_json::json!({
-        "root": 0,
-        "crate_version": "0.1.0",
-        "includes_private": true,
-        "index": {
-            "0": {
-                "id": 0,
-                "crate_id": 0,
-                "name": "filter_test_crate",
-                "span": null,
-                "visibility": "public",
-                "docs": "Test crate for filter integration testing.",
-                "links": {},
-                "attrs": [],
-                "deprecation": null,
-                "inner": {
-                    "module": {
-                        "is_crate": true,
-                        "items": [1, 2, 3, 4],
-                        "is_stripped": false
-                    }
-                }
-            },
-            "1": {
-                "id": 1,
-                "crate_id": 0,
-                "name": "test_smoke_only",
-                "span": { "filename": "src/lib.rs", "begin": [10, 1], "end": [15, 2] },
-                "visibility": "default",
-                "docs": "Test with smoke tag only.\n@tag smoke",
-                "links": {},
-                "attrs": [{"other": "#[test]"}],
-                "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            },
-            "2": {
-                "id": 2,
-                "crate_id": 0,
-                "name": "test_smoke_regression",
-                "span": { "filename": "src/lib.rs", "begin": [20, 1], "end": [25, 2] },
-                "visibility": "default",
-                "docs": "Test with smoke and regression tags.\n@tag smoke\n@tag regression",
-                "links": {},
-                "attrs": [{"other": "#[test]"}],
-                "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            },
-            "3": {
-                "id": 3,
-                "crate_id": 0,
-                "name": "test_integration_only",
-                "span": { "filename": "src/lib.rs", "begin": [30, 1], "end": [35, 2] },
-                "visibility": "default",
-                "docs": "Test with integration tag only.\n@tag integration",
-                "links": {},
-                "attrs": [{"other": "#[test]"}],
-                "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            },
-            "4": {
-                "id": 4,
-                "crate_id": 0,
-                "name": "test_no_tags",
-                "span": { "filename": "src/lib.rs", "begin": [40, 1], "end": [45, 2] },
-                "visibility": "default",
-                "docs": "Test without any tags.",
-                "links": {},
-                "attrs": [{"other": "#[test]"}],
-                "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            }
-        },
-        "paths": {
-            "0": { "crate_id": 0, "path": ["filter_test_crate"], "kind": "module" },
-            "1": { "crate_id": 0, "path": ["filter_test_crate", "test_smoke_only"], "kind": "function" },
-            "2": { "crate_id": 0, "path": ["filter_test_crate", "test_smoke_regression"], "kind": "function" },
-            "3": { "crate_id": 0, "path": ["filter_test_crate", "test_integration_only"], "kind": "function" },
-            "4": { "crate_id": 0, "path": ["filter_test_crate", "test_no_tags"], "kind": "function" }
-        },
-        "external_crates": {},
-        "target": { "triple": "x86_64-unknown-linux-gnu", "target_features": [] },
-        "format_version": 36
-    })
+/// Create a source fixture with diverse tests for filter integration testing.
+fn create_source_with_diverse_tests() -> String {
+    r#"/// Test with smoke tag only.
+/// @tag smoke
+#[test]
+fn test_smoke_only() {}
+
+/// Test with smoke and regression tags.
+/// @tag smoke
+/// @tag regression
+#[test]
+fn test_smoke_regression() {}
+
+/// Test with integration tag only.
+/// @tag integration
+#[test]
+fn test_integration_only() {}
+
+/// Test without any tags.
+#[test]
+fn test_no_tags() {}
+"#
     .to_string()
 }
 
-/// Set up a workspace with rustdoc JSON fixtures in target/doc/.
-fn setup_workspace_with_fixtures(tmp: &TempDir, fixtures: &[(&str, &str)]) -> Result<PathBuf> {
+/// Set up a Cargo workspace with one or more crates.
+fn setup_workspace_with_crates(tmp: &TempDir, crates: &[(&str, &str)]) -> Result<PathBuf> {
     let workspace = tmp.path().to_path_buf();
-    let doc_dir = workspace.join("target").join("doc");
-    fs::create_dir_all(&doc_dir)?;
+    let crates_root = workspace.join("crates");
+    fs::create_dir_all(&crates_root)?;
 
-    for (name, content) in fixtures {
-        fs::write(doc_dir.join(name), content)?;
+    let members = crates
+        .iter()
+        .map(|(name, _)| format!("\"crates/{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let workspace_toml = format!("[workspace]\nmembers = [{members}]\n");
+    fs::write(workspace.join("Cargo.toml"), workspace_toml)?;
+
+    for (name, source) in crates {
+        let crate_dir = crates_root.join(name);
+        let src_dir = crate_dir.join("src");
+        fs::create_dir_all(&src_dir)?;
+        let manifest = format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n"
+        );
+        fs::write(crate_dir.join("Cargo.toml"), manifest)?;
+        fs::write(src_dir.join("lib.rs"), source)?;
     }
 
     Ok(workspace)
@@ -1053,9 +977,8 @@ fn test_list_command_with_tag_filter() -> Result<()> {
 
     append_to_log(&log, "Testing list command with tag filter...")?;
 
-    let json_content = create_rustdoc_json_with_diverse_tests();
-    let workspace =
-        setup_workspace_with_fixtures(&tmp, &[("filter_test_crate.json", &json_content)])?;
+    let source = create_source_with_diverse_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("filter_test_crate", &source)])?;
 
     // Filter by smoke tag
     let filter_config = FilterConfig {
@@ -1063,13 +986,12 @@ fn test_list_command_with_tag_filter() -> Result<()> {
         ..Default::default()
     };
 
-    let config = ListConfig::new_with_discovery(
+    let config = ListConfig::new_with_yaml(
         Some(workspace),
         OutputFormat::Table,
         false,
         filter_config,
         None,
-        DiscoveryMethod::Rustdoc,
     );
 
     let result = execute_list(&config)?;
@@ -1105,9 +1027,8 @@ fn test_export_command_with_tag_filter() -> Result<()> {
 
     append_to_log(&log, "Testing export command with tag filter...")?;
 
-    let json_content = create_rustdoc_json_with_diverse_tests();
-    let workspace =
-        setup_workspace_with_fixtures(&tmp, &[("filter_test_crate.json", &json_content)])?;
+    let source = create_source_with_diverse_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("filter_test_crate", &source)])?;
 
     let output_path = tmp.path().join("filtered_catalog.json");
 
@@ -1117,14 +1038,13 @@ fn test_export_command_with_tag_filter() -> Result<()> {
         ..Default::default()
     };
 
-    let config = ExportConfig::new_with_discovery(
+    let config = ExportConfig::new_with_yaml(
         Some(workspace),
         Some(output_path.clone()),
         "json".to_string(),
         None,
         filter_config,
         None,
-        DiscoveryMethod::Rustdoc,
     );
 
     let result = execute_export(&config)?;
@@ -1174,9 +1094,8 @@ fn test_list_command_with_multiple_tags_and() -> Result<()> {
 
     append_to_log(&log, "Testing list command with multiple tags (AND)...")?;
 
-    let json_content = create_rustdoc_json_with_diverse_tests();
-    let workspace =
-        setup_workspace_with_fixtures(&tmp, &[("filter_test_crate.json", &json_content)])?;
+    let source = create_source_with_diverse_tests();
+    let workspace = setup_workspace_with_crates(&tmp, &[("filter_test_crate", &source)])?;
 
     // Filter by smoke AND regression tags
     let filter_config = FilterConfig {
@@ -1184,13 +1103,12 @@ fn test_list_command_with_multiple_tags_and() -> Result<()> {
         ..Default::default()
     };
 
-    let config = ListConfig::new_with_discovery(
+    let config = ListConfig::new_with_yaml(
         Some(workspace),
         OutputFormat::Table,
         false,
         filter_config,
         None,
-        DiscoveryMethod::Rustdoc,
     );
 
     let result = execute_list(&config)?;
@@ -1227,65 +1145,11 @@ fn test_export_command_with_package_filter() -> Result<()> {
     append_to_log(&log, "Testing export command with package filter...")?;
 
     // Create two crate fixtures
-    let crate_a = create_rustdoc_json_with_diverse_tests();
-    let crate_b = serde_json::json!({
-        "root": 0,
-        "crate_version": "0.1.0",
-        "includes_private": true,
-        "index": {
-            "0": {
-                "id": 0,
-                "crate_id": 0,
-                "name": "other_crate",
-                "span": null,
-                "visibility": "public",
-                "docs": "Another test crate.",
-                "links": {},
-                "attrs": [],
-                "deprecation": null,
-                "inner": {
-                    "module": {
-                        "is_crate": true,
-                        "items": [1],
-                        "is_stripped": false
-                    }
-                }
-            },
-            "1": {
-                "id": 1,
-                "crate_id": 0,
-                "name": "test_other",
-                "span": null,
-                "visibility": "default",
-                "docs": "Test in other crate.\n@tag smoke",
-                "links": {},
-                "attrs": [{"other": "#[test]"}],
-                "deprecation": null,
-                "inner": {
-                    "function": {
-                        "sig": { "inputs": [], "output": null, "is_c_variadic": false },
-                        "generics": { "params": [], "where_predicates": [] },
-                        "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" },
-                        "has_body": true
-                    }
-                }
-            }
-        },
-        "paths": {
-            "0": { "crate_id": 0, "path": ["other_crate"], "kind": "module" },
-            "1": { "crate_id": 0, "path": ["other_crate", "test_other"], "kind": "function" }
-        },
-        "external_crates": {},
-        "target": { "triple": "x86_64-unknown-linux-gnu", "target_features": [] },
-        "format_version": 36
-    }).to_string();
-
-    let workspace = setup_workspace_with_fixtures(
+    let crate_a = create_source_with_diverse_tests();
+    let crate_b = "/// Test in other crate.\n/// @tag smoke\n#[test]\nfn test_other() {}";
+    let workspace = setup_workspace_with_crates(
         &tmp,
-        &[
-            ("filter_test_crate.json", &crate_a),
-            ("other_crate.json", &crate_b),
-        ],
+        &[("filter_test_crate", &crate_a), ("other_crate", crate_b)],
     )?;
 
     let output_path = tmp.path().join("filtered_catalog.json");
@@ -1296,14 +1160,13 @@ fn test_export_command_with_package_filter() -> Result<()> {
         ..Default::default()
     };
 
-    let config = ExportConfig::new_with_discovery(
+    let config = ExportConfig::new_with_yaml(
         Some(workspace),
         Some(output_path.clone()),
         "json".to_string(),
         None,
         filter_config,
         None,
-        DiscoveryMethod::Rustdoc,
     );
 
     let result = execute_export(&config)?;

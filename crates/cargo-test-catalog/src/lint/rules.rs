@@ -110,7 +110,7 @@ use crate::lint::{LintDiagnostic, LintRule, LintSeverity};
 ///     timeout: None,
 ///     attrs: TestAttrs::default(),
 ///     source: None,
-///     origin: Origin::Rustdoc,
+///     origin: Origin::Source,
 ///     origin_ref: None,
 /// };
 ///
@@ -220,7 +220,7 @@ impl LintRule for MissingDocsRule {
 ///     timeout: None,
 ///     attrs: TestAttrs::default(),
 ///     source: None,
-///     origin: Origin::Rustdoc,
+///     origin: Origin::Source,
 ///     origin_ref: None,
 /// };
 ///
@@ -351,7 +351,7 @@ pub const MAX_SLUG_LENGTH: usize = 32;
 ///     timeout: None,
 ///     attrs: TestAttrs::default(),
 ///     source: None,
-///     origin: Origin::Rustdoc,
+///     origin: Origin::Source,
 ///     origin_ref: None,
 /// };
 ///
@@ -488,7 +488,7 @@ impl LintRule for InvalidSlugRule {
 ///     timeout: None,
 ///     attrs: TestAttrs::default(),
 ///     source: None,
-///     origin: Origin::Rustdoc,
+///     origin: Origin::Source,
 ///     origin_ref: None,
 /// };
 ///
@@ -629,7 +629,7 @@ impl LintRule for DuplicateTagsRule {
 ///     timeout: None,
 ///     attrs: TestAttrs::default(),
 ///     source: None,
-///     origin: Origin::Rustdoc,
+///     origin: Origin::Source,
 ///     origin_ref: None,
 /// };
 ///
@@ -768,7 +768,7 @@ impl LintRule for UnknownTagRule {
 ///     timeout: None,
 ///     attrs: TestAttrs::default(),
 ///     source: None,
-///     origin: Origin::Rustdoc,
+///     origin: Origin::Source,
 ///     origin_ref: None,
 /// };
 ///
@@ -879,7 +879,7 @@ mod tests {
                 file: PathBuf::from(file),
                 line,
             }),
-            origin: Origin::Rustdoc,
+            origin: Origin::Source,
             origin_ref: None,
         }
     }

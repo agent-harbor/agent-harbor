@@ -15,7 +15,7 @@
 //! - **Package**: Filter by package (crate) name. Exact match.
 //! - **Target**: Filter by target kind and optionally target name. Format is `kind` or
 //!   `kind:name` (e.g., `lib`, `test:integration_tests`).
-//! - **Origin**: Filter by where the test entry came from (`rustdoc` or `external_yaml`).
+//! - **Origin**: Filter by where the test entry came from (`source` or `external_yaml`).
 //!
 //! # Example
 //!
@@ -119,7 +119,7 @@ impl FilterConfig {
     /// * `tags` - Vector of tag strings to filter by.
     /// * `package` - Optional package name to filter by.
     /// * `target` - Optional target specification string (e.g., "test:integration").
-    /// * `origin` - Optional origin string ("rustdoc" or "external_yaml").
+    /// * `origin` - Optional origin string ("source" or "external_yaml").
     ///
     /// # Errors
     ///
@@ -136,7 +136,7 @@ impl FilterConfig {
     ///     vec!["smoke".to_string(), "regression".to_string()],
     ///     Some("my_crate".to_string()),
     ///     Some("test:integration".to_string()),
-    ///     Some("rustdoc".to_string()),
+    ///     Some("source".to_string()),
     /// )?;
     /// # Ok::<(), anyhow::Error>(())
     /// ```
@@ -290,7 +290,7 @@ impl TargetFilter {
 ///
 /// # Accepted Values
 ///
-/// - `"rustdoc"` -> `Origin::Rustdoc`
+/// - `"source"` -> `Origin::Source`
 /// - `"external_yaml"` -> `Origin::ExternalYaml`
 ///
 /// The parsing is case-insensitive.
@@ -309,16 +309,16 @@ impl TargetFilter {
 /// use cargo_test_catalog::filter::parse_origin;
 /// use cargo_test_catalog::catalog::Origin;
 ///
-/// assert_eq!(parse_origin("rustdoc")?, Origin::Rustdoc);
+/// assert_eq!(parse_origin("source")?, Origin::Source);
 /// assert_eq!(parse_origin("EXTERNAL_YAML")?, Origin::ExternalYaml);
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn parse_origin(s: &str) -> Result<Origin> {
     match s.to_lowercase().as_str() {
-        "rustdoc" => Ok(Origin::Rustdoc),
+        "source" => Ok(Origin::Source),
         "external_yaml" => Ok(Origin::ExternalYaml),
         _ => bail!(
-            "Unknown origin '{}'. Valid values are: rustdoc, external_yaml",
+            "Unknown origin '{}'. Valid values are: source, external_yaml",
             s
         ),
     }
@@ -363,7 +363,7 @@ pub fn parse_origin(s: &str) -> Result<Origin> {
 ///         timeout: None,
 ///         attrs: TestAttrs::default(),
 ///         source: None,
-///         origin: Origin::Rustdoc,
+///         origin: Origin::Source,
 ///         origin_ref: None,
 ///     },
 /// ];
@@ -498,12 +498,12 @@ mod tests {
     // Origin Parsing Tests
     // =========================================================================
 
-    /// Verifies parse_origin handles rustdoc case-insensitively.
+    /// Verifies parse_origin handles source case-insensitively.
     #[test]
-    fn test_parse_origin_rustdoc() {
-        assert_eq!(parse_origin("rustdoc").unwrap(), Origin::Rustdoc);
-        assert_eq!(parse_origin("RUSTDOC").unwrap(), Origin::Rustdoc);
-        assert_eq!(parse_origin("Rustdoc").unwrap(), Origin::Rustdoc);
+    fn test_parse_origin_source() {
+        assert_eq!(parse_origin("source").unwrap(), Origin::Source);
+        assert_eq!(parse_origin("SOURCE").unwrap(), Origin::Source);
+        assert_eq!(parse_origin("Source").unwrap(), Origin::Source);
     }
 
     /// Verifies parse_origin handles external_yaml case-insensitively.
@@ -561,7 +561,7 @@ mod tests {
             vec!["smoke".to_string()],
             Some("pkg".to_string()),
             Some("test:integration".to_string()),
-            Some("rustdoc".to_string()),
+            Some("source".to_string()),
         )
         .unwrap();
 
@@ -574,7 +574,7 @@ mod tests {
                 name: Some("integration".to_string())
             })
         );
-        assert_eq!(config.origin, Some(Origin::Rustdoc));
+        assert_eq!(config.origin, Some(Origin::Source));
     }
 
     /// Verifies from_cli_args rejects invalid target filter.
@@ -632,14 +632,14 @@ mod tests {
     #[test]
     fn test_apply_filters_no_filters_returns_all() {
         let entries = vec![
-            create_test_entry("1", "pkg_a", "lib", "pkg_a", vec!["smoke"], Origin::Rustdoc),
+            create_test_entry("1", "pkg_a", "lib", "pkg_a", vec!["smoke"], Origin::Source),
             create_test_entry(
                 "2",
                 "pkg_b",
                 "test",
                 "tests",
                 vec!["integration"],
-                Origin::Rustdoc,
+                Origin::Source,
             ),
         ];
 
@@ -653,14 +653,14 @@ mod tests {
     #[test]
     fn test_apply_filters_by_single_tag() {
         let entries = vec![
-            create_test_entry("1", "pkg", "lib", "pkg", vec!["smoke"], Origin::Rustdoc),
+            create_test_entry("1", "pkg", "lib", "pkg", vec!["smoke"], Origin::Source),
             create_test_entry(
                 "2",
                 "pkg",
                 "lib",
                 "pkg",
                 vec!["integration"],
-                Origin::Rustdoc,
+                Origin::Source,
             ),
             create_test_entry(
                 "3",
@@ -668,7 +668,7 @@ mod tests {
                 "lib",
                 "pkg",
                 vec!["smoke", "regression"],
-                Origin::Rustdoc,
+                Origin::Source,
             ),
         ];
 
@@ -686,14 +686,14 @@ mod tests {
     #[test]
     fn test_apply_filters_by_multiple_tags_and_semantics() {
         let entries = vec![
-            create_test_entry("1", "pkg", "lib", "pkg", vec!["smoke"], Origin::Rustdoc),
+            create_test_entry("1", "pkg", "lib", "pkg", vec!["smoke"], Origin::Source),
             create_test_entry(
                 "2",
                 "pkg",
                 "lib",
                 "pkg",
                 vec!["smoke", "regression"],
-                Origin::Rustdoc,
+                Origin::Source,
             ),
             create_test_entry(
                 "3",
@@ -701,7 +701,7 @@ mod tests {
                 "lib",
                 "pkg",
                 vec!["smoke", "regression", "slow"],
-                Origin::Rustdoc,
+                Origin::Source,
             ),
         ];
 
@@ -722,9 +722,9 @@ mod tests {
     #[test]
     fn test_apply_filters_by_package() {
         let entries = vec![
-            create_test_entry("1", "pkg_a", "lib", "pkg_a", vec![], Origin::Rustdoc),
-            create_test_entry("2", "pkg_b", "lib", "pkg_b", vec![], Origin::Rustdoc),
-            create_test_entry("3", "pkg_a", "lib", "pkg_a", vec![], Origin::Rustdoc),
+            create_test_entry("1", "pkg_a", "lib", "pkg_a", vec![], Origin::Source),
+            create_test_entry("2", "pkg_b", "lib", "pkg_b", vec![], Origin::Source),
+            create_test_entry("3", "pkg_a", "lib", "pkg_a", vec![], Origin::Source),
         ];
 
         let config = FilterConfig {
@@ -741,9 +741,9 @@ mod tests {
     #[test]
     fn test_apply_filters_by_target_kind_only() {
         let entries = vec![
-            create_test_entry("1", "pkg", "lib", "pkg", vec![], Origin::Rustdoc),
-            create_test_entry("2", "pkg", "test", "tests", vec![], Origin::Rustdoc),
-            create_test_entry("3", "pkg", "test", "integration", vec![], Origin::Rustdoc),
+            create_test_entry("1", "pkg", "lib", "pkg", vec![], Origin::Source),
+            create_test_entry("2", "pkg", "test", "tests", vec![], Origin::Source),
+            create_test_entry("3", "pkg", "test", "integration", vec![], Origin::Source),
         ];
 
         let config = FilterConfig {
@@ -763,9 +763,9 @@ mod tests {
     #[test]
     fn test_apply_filters_by_target_kind_and_name() {
         let entries = vec![
-            create_test_entry("1", "pkg", "lib", "pkg", vec![], Origin::Rustdoc),
-            create_test_entry("2", "pkg", "test", "tests", vec![], Origin::Rustdoc),
-            create_test_entry("3", "pkg", "test", "integration", vec![], Origin::Rustdoc),
+            create_test_entry("1", "pkg", "lib", "pkg", vec![], Origin::Source),
+            create_test_entry("2", "pkg", "test", "tests", vec![], Origin::Source),
+            create_test_entry("3", "pkg", "test", "integration", vec![], Origin::Source),
         ];
 
         let config = FilterConfig {
@@ -785,42 +785,42 @@ mod tests {
     #[test]
     fn test_apply_filters_by_origin() {
         let entries = vec![
-            create_test_entry("1", "pkg", "lib", "pkg", vec![], Origin::Rustdoc),
+            create_test_entry("1", "pkg", "lib", "pkg", vec![], Origin::Source),
             create_test_entry("2", "pkg", "lib", "pkg", vec![], Origin::ExternalYaml),
-            create_test_entry("3", "pkg", "lib", "pkg", vec![], Origin::Rustdoc),
+            create_test_entry("3", "pkg", "lib", "pkg", vec![], Origin::Source),
         ];
 
         let config = FilterConfig {
-            origin: Some(Origin::Rustdoc),
+            origin: Some(Origin::Source),
             ..Default::default()
         };
         let filtered = apply_filters(&entries, &config);
 
         assert_eq!(filtered.len(), 2);
-        assert!(filtered.iter().all(|e| e.origin == Origin::Rustdoc));
+        assert!(filtered.iter().all(|e| e.origin == Origin::Source));
     }
 
     /// Verifies combined filters use AND semantics.
     #[test]
     fn test_apply_filters_combined_and_semantics() {
         let entries = vec![
-            create_test_entry("1", "pkg_a", "lib", "pkg_a", vec!["smoke"], Origin::Rustdoc),
+            create_test_entry("1", "pkg_a", "lib", "pkg_a", vec!["smoke"], Origin::Source),
             create_test_entry(
                 "2",
                 "pkg_a",
                 "test",
                 "tests",
                 vec!["smoke"],
-                Origin::Rustdoc,
+                Origin::Source,
             ),
-            create_test_entry("3", "pkg_b", "lib", "pkg_b", vec!["smoke"], Origin::Rustdoc),
+            create_test_entry("3", "pkg_b", "lib", "pkg_b", vec!["smoke"], Origin::Source),
             create_test_entry(
                 "4",
                 "pkg_a",
                 "lib",
                 "pkg_a",
                 vec!["integration"],
-                Origin::Rustdoc,
+                Origin::Source,
             ),
         ];
 
@@ -842,8 +842,8 @@ mod tests {
     #[test]
     fn test_apply_filters_all_criteria() {
         let entries = vec![
-            create_test_entry("1", "pkg", "lib", "pkg", vec!["smoke"], Origin::Rustdoc),
-            create_test_entry("2", "pkg", "test", "tests", vec!["smoke"], Origin::Rustdoc),
+            create_test_entry("1", "pkg", "lib", "pkg", vec!["smoke"], Origin::Source),
+            create_test_entry("2", "pkg", "test", "tests", vec!["smoke"], Origin::Source),
             create_test_entry(
                 "3",
                 "pkg",
@@ -858,12 +858,12 @@ mod tests {
                 "lib",
                 "pkg",
                 vec!["integration"],
-                Origin::Rustdoc,
+                Origin::Source,
             ),
-            create_test_entry("5", "other", "lib", "other", vec!["smoke"], Origin::Rustdoc),
+            create_test_entry("5", "other", "lib", "other", vec!["smoke"], Origin::Source),
         ];
 
-        // Filter: package=pkg AND target=lib AND tag=smoke AND origin=rustdoc
+        // Filter: package=pkg AND target=lib AND tag=smoke AND origin=source
         let config = FilterConfig {
             tags: vec!["smoke".to_string()],
             package: Some("pkg".to_string()),
@@ -871,7 +871,7 @@ mod tests {
                 kind: "lib".to_string(),
                 name: None,
             }),
-            origin: Some(Origin::Rustdoc),
+            origin: Some(Origin::Source),
         };
         let filtered = apply_filters(&entries, &config);
 
@@ -884,14 +884,14 @@ mod tests {
     #[test]
     fn test_apply_filters_no_matches_returns_empty() {
         let entries = vec![
-            create_test_entry("1", "pkg", "lib", "pkg", vec!["smoke"], Origin::Rustdoc),
+            create_test_entry("1", "pkg", "lib", "pkg", vec!["smoke"], Origin::Source),
             create_test_entry(
                 "2",
                 "pkg",
                 "lib",
                 "pkg",
                 vec!["integration"],
-                Origin::Rustdoc,
+                Origin::Source,
             ),
         ];
 
@@ -916,9 +916,9 @@ mod tests {
             name: None,
         };
 
-        let entry1 = create_test_entry("1", "pkg", "test", "tests", vec![], Origin::Rustdoc);
-        let entry2 = create_test_entry("2", "pkg", "test", "integration", vec![], Origin::Rustdoc);
-        let entry3 = create_test_entry("3", "pkg", "lib", "pkg", vec![], Origin::Rustdoc);
+        let entry1 = create_test_entry("1", "pkg", "test", "tests", vec![], Origin::Source);
+        let entry2 = create_test_entry("2", "pkg", "test", "integration", vec![], Origin::Source);
+        let entry3 = create_test_entry("3", "pkg", "lib", "pkg", vec![], Origin::Source);
 
         assert!(filter.matches(&entry1));
         assert!(filter.matches(&entry2));
@@ -933,9 +933,9 @@ mod tests {
             name: Some("integration".to_string()),
         };
 
-        let entry1 = create_test_entry("1", "pkg", "test", "tests", vec![], Origin::Rustdoc);
-        let entry2 = create_test_entry("2", "pkg", "test", "integration", vec![], Origin::Rustdoc);
-        let entry3 = create_test_entry("3", "pkg", "lib", "pkg", vec![], Origin::Rustdoc);
+        let entry1 = create_test_entry("1", "pkg", "test", "tests", vec![], Origin::Source);
+        let entry2 = create_test_entry("2", "pkg", "test", "integration", vec![], Origin::Source);
+        let entry3 = create_test_entry("3", "pkg", "lib", "pkg", vec![], Origin::Source);
 
         assert!(!filter.matches(&entry1));
         assert!(filter.matches(&entry2));

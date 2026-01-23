@@ -5,19 +5,16 @@
 //!
 //! This module provides the core functionality for the `list` subcommand, which:
 //!
-//! 1. Discovers tests from Rust source files (default) or rustdoc JSON
+//! 1. Discovers tests from Rust source files
 //! 2. Converts discovered tests to catalog entries
 //! 3. Formats the output according to the specified format (table, json, md)
 //! 4. Writes to stdout
 //!
-//! # Discovery Methods
+//! # Discovery Method
 //!
-//! The list command supports two discovery methods:
-//!
-//! - **source** (default): Parses Rust source files directly using `syn`.
-//!   This is fast, works offline, and doesn't require nightly Rust.
-//! - **rustdoc**: Uses pre-generated rustdoc JSON files from `target/doc/`.
-//!   Requires running `cargo test-catalog build` first (deprecated).
+//! The list command uses source-based discovery by parsing Rust source files
+//! directly using `syn`. This is fast, works offline, and doesn't require
+//! nightly Rust.
 //!
 //! # Output Formats
 //!
@@ -63,48 +60,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 
 use crate::catalog::CatalogEntry;
-use crate::export::{extract_catalog_entries, extract_yaml_catalog_entries, merge_catalog_entries};
+use crate::export::{extract_yaml_catalog_entries, merge_catalog_entries};
 use crate::filter::{FilterConfig, apply_filters};
-use crate::parse::parse_all_workspace_json;
 use crate::rust_discovery::discover_catalog_entries_from_source;
-
-/// Test discovery method for the list command.
-///
-/// Determines how tests are discovered in the workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DiscoveryMethod {
-    /// Parse Rust source files directly using `syn`.
-    ///
-    /// This is the default method. It's fast, works offline, and doesn't
-    /// require nightly Rust.
-    #[default]
-    Source,
-
-    /// Use pre-generated rustdoc JSON files from `target/doc/`.
-    ///
-    /// This method requires running `cargo test-catalog build` first.
-    /// It's deprecated in favor of source-based discovery.
-    Rustdoc,
-
-    /// Try source first, fall back to rustdoc if no tests found.
-    Auto,
-}
-
-impl std::str::FromStr for DiscoveryMethod {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s.to_lowercase().as_str() {
-            "source" => Ok(Self::Source),
-            "rustdoc" => Ok(Self::Rustdoc),
-            "auto" => Ok(Self::Auto),
-            _ => anyhow::bail!(
-                "Unknown discovery method '{}'. Valid options: source, rustdoc, auto",
-                s
-            ),
-        }
-    }
-}
 
 /// Default maximum width for the summary column in table format.
 ///
@@ -211,13 +169,6 @@ pub struct ListConfig {
     /// `ext/` to avoid collisions with source-discovered tests.
     pub yaml_path: Option<PathBuf>,
 
-    /// Test discovery method.
-    ///
-    /// Determines how tests are discovered in the workspace:
-    /// - `Source` (default): Parse Rust source files directly
-    /// - `Rustdoc`: Use pre-generated rustdoc JSON files (deprecated)
-    /// - `Auto`: Try source first, fall back to rustdoc
-    pub discovery: DiscoveryMethod,
 }
 
 impl Default for ListConfig {
@@ -228,7 +179,6 @@ impl Default for ListConfig {
             long: false,
             filter_config: FilterConfig::default(),
             yaml_path: None,
-            discovery: DiscoveryMethod::default(),
         }
     }
 }
@@ -248,7 +198,6 @@ impl ListConfig {
             long,
             filter_config: FilterConfig::default(),
             yaml_path: None,
-            discovery: DiscoveryMethod::default(),
         }
     }
 
@@ -272,7 +221,6 @@ impl ListConfig {
             long,
             filter_config,
             yaml_path: None,
-            discovery: DiscoveryMethod::default(),
         }
     }
 
@@ -298,35 +246,6 @@ impl ListConfig {
             long,
             filter_config,
             yaml_path,
-            discovery: DiscoveryMethod::default(),
-        }
-    }
-
-    /// Create a new ListConfig with all options including discovery method.
-    ///
-    /// # Arguments
-    ///
-    /// * `workspace_path` - Optional path to the workspace root.
-    /// * `format` - Output format for displaying the catalog.
-    /// * `long` - Whether to include full details_markdown.
-    /// * `filter_config` - Filter configuration for filtering catalog entries.
-    /// * `yaml_path` - Optional path to discover external YAML test definitions.
-    /// * `discovery` - Test discovery method (source, rustdoc, auto).
-    pub fn new_with_discovery(
-        workspace_path: Option<PathBuf>,
-        format: OutputFormat,
-        long: bool,
-        filter_config: FilterConfig,
-        yaml_path: Option<PathBuf>,
-        discovery: DiscoveryMethod,
-    ) -> Self {
-        Self {
-            workspace_path,
-            format,
-            long,
-            filter_config,
-            yaml_path,
-            discovery,
         }
     }
 
@@ -363,7 +282,7 @@ pub struct ListResult {
 
     /// Number of crates processed.
     ///
-    /// This is the number of rustdoc JSON files that were successfully parsed.
+    /// This is the number of unique packages discovered in the workspace.
     pub crates_processed: usize,
 }
 
@@ -372,7 +291,7 @@ pub struct ListResult {
 /// This is the main entry point for the list functionality. It:
 ///
 /// 1. Resolves the workspace path
-/// 2. Discovers tests using the configured method (source or rustdoc)
+/// 2. Discovers tests from source files
 /// 3. Converts tests to catalog entries
 /// 4. Formats the output according to the specified format
 /// 5. Writes to stdout
@@ -407,38 +326,13 @@ pub fn execute_list(config: &ListConfig) -> Result<ListResult> {
     // Step 1: Resolve the workspace path
     let workspace_path = config.effective_workspace_path()?;
 
-    // Step 2: Discover tests based on the configured method
-    let (discovered_entries, crates_processed) = match config.discovery {
-        DiscoveryMethod::Source => {
-            let entries = discover_catalog_entries_from_source(&workspace_path)?;
-            (entries, 0) // Source discovery doesn't track crates separately
-        }
-        DiscoveryMethod::Rustdoc => {
-            let parsed_crates = parse_all_workspace_json(&workspace_path)?;
-            if parsed_crates.is_empty() && config.yaml_path.is_none() {
-                eprintln!(
-                    "Warning: No rustdoc JSON files found in {}/target/doc/",
-                    workspace_path.display()
-                );
-                eprintln!("Note: rustdoc discovery is deprecated. Use --discovery source instead.");
-            }
-            let entries = extract_catalog_entries(&parsed_crates)?;
-            let crates = parsed_crates.len();
-            (entries, crates)
-        }
-        DiscoveryMethod::Auto => {
-            // Try source first, fall back to rustdoc if no tests found
-            let source_entries = discover_catalog_entries_from_source(&workspace_path)?;
-            if source_entries.is_empty() {
-                let parsed_crates = parse_all_workspace_json(&workspace_path)?;
-                let entries = extract_catalog_entries(&parsed_crates)?;
-                let crates = parsed_crates.len();
-                (entries, crates)
-            } else {
-                (source_entries, 0)
-            }
-        }
-    };
+    // Step 2: Discover tests from source
+    let discovered_entries = discover_catalog_entries_from_source(&workspace_path)?;
+    let crates_processed = discovered_entries
+        .iter()
+        .map(|entry| entry.package.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
 
     // Step 3: Discover and extract YAML tests if yaml_path is configured
     let yaml_entries = if let Some(yaml_path) = &config.yaml_path {
@@ -985,7 +879,7 @@ mod tests {
             timeout: None,
             attrs: TestAttrs::default(),
             source: None,
-            origin: Origin::Rustdoc,
+            origin: Origin::Source,
             origin_ref: None,
         };
         let entries = vec![entry];
@@ -1041,7 +935,7 @@ mod tests {
             timeout: None,
             attrs: TestAttrs::default(),
             source: None,
-            origin: Origin::Rustdoc,
+            origin: Origin::Source,
             origin_ref: None,
         };
         let entries = vec![entry];
@@ -1107,7 +1001,7 @@ mod tests {
             timeout: None,
             attrs: TestAttrs::default(),
             source: None,
-            origin: Origin::Rustdoc,
+            origin: Origin::Source,
             origin_ref: None,
         };
         let entries = vec![entry];
@@ -1136,7 +1030,7 @@ mod tests {
             timeout: None,
             attrs: TestAttrs::default(),
             source: None,
-            origin: Origin::Rustdoc,
+            origin: Origin::Source,
             origin_ref: None,
         };
         let entries = vec![entry];
@@ -1169,7 +1063,7 @@ mod tests {
             timeout: None,
             attrs: TestAttrs::default(),
             source: None,
-            origin: Origin::Rustdoc,
+            origin: Origin::Source,
             origin_ref: None,
         }
     }

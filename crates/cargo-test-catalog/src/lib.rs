@@ -9,23 +9,18 @@
 //! - Filtering and querying tests by attributes, module paths, and names
 //! - Parsing directive metadata from test documentation comments
 //!
-//! # Test Discovery Methods
+//! # Test Discovery
 //!
-//! The library supports two discovery methods:
-//!
-//! - **Source discovery** (default): Parses Rust source files directly using `syn`.
-//!   This is fast, works offline, and doesn't require nightly Rust.
-//! - **Rustdoc discovery** (deprecated): Uses pre-generated rustdoc JSON files.
-//!   Requires nightly Rust and running `cargo test-catalog build` first.
+//! The library uses source-based discovery by parsing Rust source files
+//! directly using `syn`. This is fast, works offline, and doesn't require
+//! nightly Rust.
 //!
 //! # Modules
 //!
 //! - [`rust_discovery`] - Source-based test discovery using syn (recommended)
-//! - [`parse`] - JSON parsing for rustdoc output files (deprecated)
-//! - [`test_discovery`] - Test function identification and attribute extraction
+//! - [`test_discovery`] - Shared test metadata and macro matching
 //! - [`directives`] - Directive parsing from doc comments (tags, owner, ticket, timeout)
 //! - [`catalog`] - Catalog data model with stable unique identifiers
-//! - [`build`] - Build command implementation (deprecated - cargo rustdoc invocation)
 //! - [`export`] - Export command implementation (catalog JSON generation)
 //! - [`lint`] - Linter infrastructure for test catalog validation
 //! - [`yaml`] - YAML schema for external test definitions
@@ -79,26 +74,6 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 //!
-//! ## Legacy: rustdoc-based discovery (deprecated)
-//!
-//! ```no_run
-//! use std::path::Path;
-//! use cargo_test_catalog::parse::parse_all_workspace_json;
-//! use cargo_test_catalog::test_discovery::find_all_tests;
-//!
-//! // Parse all rustdoc JSON files in a workspace (requires `cargo test-catalog build` first)
-//! let workspace = Path::new("/path/to/workspace");
-//! let parsed = parse_all_workspace_json(workspace)?;
-//!
-//! // Find all test functions in each crate
-//! for pc in &parsed {
-//!     let tests = find_all_tests(&pc.krate);
-//!     println!("Found {} tests in {}", tests.len(), pc.path.display());
-//! }
-//! # Ok::<(), anyhow::Error>(())
-//! ```
-
-pub mod build;
 pub mod catalog;
 pub mod config;
 pub mod directives;
@@ -108,7 +83,6 @@ pub mod filter;
 pub mod lint;
 pub mod list;
 pub mod nextest_filter;
-pub mod parse;
 pub mod results;
 pub mod rust_discovery;
 pub mod test_discovery;

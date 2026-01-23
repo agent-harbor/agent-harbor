@@ -248,9 +248,6 @@ vm-enforcement = { path = "./tests/vm-enforcement" }
 # Testing tools
 cargo-test-catalog = { path = "./crates/cargo-test-catalog" }
 
-# Rustdoc JSON schema types (for cargo-test-catalog)
-rustdoc-types = "0.56"
-
 agent-client-protocol-schema = { version = "0.4.11", features = ["unstable"] }
 anyhow = "1.0"
 assert_cmd = "2.0"
