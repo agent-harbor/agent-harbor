@@ -1,0 +1,102 @@
+# Installation
+
+Agent Harbor runs on macOS and Linux.
+
+## Install via Nix
+
+### Prerequisites
+
+- [Nix](https://nixos.org/) with flake support enabled
+
+### Install Nix
+
+If you don't have Nix installed:
+
+```bash
+curl -L https://nixos.org/nix/install | sh
+```
+
+After installation, enable flake support by adding to `~/.config/nix/nix.conf`:
+
+```
+experimental-features = nix-command flakes
+```
+
+### Install Agent Harbor
+
+```bash
+nix profile install github:blocksense-network/agent-harbor
+```
+
+## Building from Source
+
+### Prerequisites
+
+- Nix with flake support (provides all build dependencies)
+- Git
+
+### Clone and Build
+
+```bash
+git clone https://github.com/blocksense-network/agent-harbor.git
+cd agent-harbor
+direnv allow  # or: nix develop
+cargo build --bin ah
+```
+
+The binary will be at `./target/debug/ah`.
+
+For a release build:
+
+```bash
+cargo build --release --bin ah
+```
+
+The release binary will be at `./target/release/ah`.
+
+## Verify Installation
+
+```bash
+ah --version
+```
+
+## Check System Health
+
+Run the health check to verify your setup:
+
+```bash
+ah health
+```
+
+This checks:
+
+- Agent availability and credentials
+- Filesystem snapshot provider support
+- Terminal multiplexer detection
+
+![Output of ah health command](/screenshots/ah-health.png)
+
+## Agent Credentials
+
+Agent Harbor uses each agent's native credential system. Before using an agent, authenticate with it directly:
+
+### Claude Code
+
+```bash
+claude
+# Follow the authentication prompts
+```
+
+### OpenAI Codex
+
+```bash
+codex auth
+```
+
+### Verify Credentials
+
+```bash
+ah health
+```
+
+The health check will show which agents have valid credentials configured.
