@@ -79,9 +79,7 @@ async fn test_e2e_harness_runs_test_exit_success() {
             // Verify CommandStart event was captured
             let events = harness.events();
             assert!(
-                events
-                    .iter()
-                    .any(|e| matches!(e, SessionEvent::CommandStart { .. })),
+                events.iter().any(|e| matches!(e, SessionEvent::CommandStart { .. })),
                 "Should capture CommandStart event. Events: {:?}",
                 events.iter().map(std::mem::discriminant).collect::<Vec<_>>()
             );

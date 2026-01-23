@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/e2e_harness.rs
+expression: normalized_content
+---
+ Agent Activity  s1_e2e_simple_success
+
+
+
+
+
+
+     ╭──────────────────╮                                 ╭───┬───┬───────╮
+   ╭─┤ RAN cmd[PID] ■ ├─────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰──────────────────╯                                 ╰───┴───┴───────╯ │
+   │ $ cmd[PID]                                                           │
+   │ success                                                                │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%

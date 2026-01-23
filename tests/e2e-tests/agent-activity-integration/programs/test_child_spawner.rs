@@ -108,8 +108,9 @@ fn main() -> ExitCode {
     // Parse the child command once
     let (program, cmd_args) = parse_command(&args.child_cmd);
 
-    // Spawn children
-    let mut children = Vec::with_capacity(args.children);
+    // Spawn children sequentially (spawn one, wait for completion, then spawn next)
+    // This ensures deterministic ordering in UI snapshots
+    let mut all_success = true;
     for i in 0..args.children {
         let child_num = i + 1;
 
@@ -146,15 +147,39 @@ fn main() -> ExitCode {
         // Inherit stdout/stderr so output is captured by tracing
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
 
-        // Spawn the child
+        // Spawn and immediately wait for the child (sequential execution)
         match cmd.spawn() {
-            Ok(child) => {
+            Ok(mut child) => {
                 let child_pid = child.id();
                 log(
                     &mut stderr_handle,
                     &format!("spawned child {} (pid {})", child_num, child_pid),
                 );
-                children.push((child_num, child));
+
+                // Wait for this child to complete before spawning the next
+                match child.wait() {
+                    Ok(status) => {
+                        let exit_code = status.code().unwrap_or(-1);
+                        log(
+                            &mut stderr_handle,
+                            &format!(
+                                "child {} (pid {}) exited with status {}",
+                                child_num, child_pid, exit_code
+                            ),
+                        );
+                        if !status.success() {
+                            all_success = false;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            stderr_handle,
+                            "[parent:{}] failed to wait for child {} (pid {}): {}",
+                            pid, child_num, child_pid, e
+                        );
+                        all_success = false;
+                    }
+                }
             }
             Err(e) => {
                 let _ = writeln!(
@@ -163,35 +188,6 @@ fn main() -> ExitCode {
                     pid, child_num, e
                 );
                 // Continue trying to spawn remaining children
-            }
-        }
-    }
-
-    // Wait for all children to complete
-    let mut all_success = true;
-    for (child_num, mut child) in children {
-        let child_pid = child.id();
-        match child.wait() {
-            Ok(status) => {
-                let exit_code = status.code().unwrap_or(-1);
-                log(
-                    &mut stderr_handle,
-                    &format!(
-                        "child {} (pid {}) exited with status {}",
-                        child_num, child_pid, exit_code
-                    ),
-                );
-                if !status.success() {
-                    all_success = false;
-                }
-            }
-            Err(e) => {
-                let _ = writeln!(
-                    stderr_handle,
-                    "[parent:{}] failed to wait for child {} (pid {}): {}",
-                    pid, child_num, child_pid, e
-                );
-                all_success = false;
             }
         }
     }

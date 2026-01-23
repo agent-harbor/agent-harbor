@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/e2e_harness.rs
+expression: normalized_content
+---
+ Agent Activity  e2e_comprehensive_tracing
+
+
+
+
+
+
+     ╭──────────────────╮                                 ╭───┬───┬───────╮
+   ╭─┤ RAN cmd[PID] ■ ├─────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰──────────────────╯                                 ╰───┴───┴───────╯ │
+   │ $ cmd[PID]                                                           │
+   │ /nix/store/lw117lsr8d585xs63kx5k233impyrq7q-bash-5.3p3/bin/bash sh ... │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%

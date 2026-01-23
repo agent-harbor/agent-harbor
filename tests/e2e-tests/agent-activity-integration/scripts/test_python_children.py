@@ -162,41 +162,39 @@ def test_popen_communication(test_binary: str) -> bool:
         return False
 
 
-def test_multiple_parallel_children() -> bool:
-    """Test spawning multiple children in parallel."""
-    log("test_start", "parallel children test")
+def test_multiple_sequential_children() -> bool:
+    """Test spawning multiple children sequentially for deterministic ordering."""
+    log("test_start", "sequential children test")
 
     try:
-        # Spawn multiple echo commands in parallel
-        processes = []
+        # Spawn multiple echo commands sequentially (wait for each before starting the next)
+        # This ensures deterministic ordering in UI snapshots
+        all_success = True
         for i in range(3):
             proc = subprocess.Popen(
-                ["echo", f"parallel-child-{i}"],
+                ["echo", f"sequential-child-{i}"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-            processes.append((i, proc))
-            log("child_spawned", f"parallel child {i}, pid={proc.pid}")
+            log("child_spawned", f"sequential child {i}, pid={proc.pid}")
 
-        # Wait for all children
-        all_success = True
-        for i, proc in processes:
+            # Wait for this child to complete before spawning the next
             proc.wait()
             if proc.returncode != 0:
-                log("child_failed", f"parallel child {i} failed")
+                log("child_failed", f"sequential child {i} failed")
                 all_success = False
             else:
-                log("child_complete", f"parallel child {i} succeeded")
+                log("child_complete", f"sequential child {i} succeeded")
 
         if all_success:
-            log("test_pass", "all parallel children succeeded")
+            log("test_pass", "all sequential children succeeded")
             return True
         else:
-            log("test_fail", "some parallel children failed")
+            log("test_fail", "some sequential children failed")
             return False
 
     except Exception as e:
-        log("test_error", f"parallel children exception: {e}")
+        log("test_error", f"sequential children exception: {e}")
         return False
 
 
@@ -223,7 +221,7 @@ def main() -> int:
     results.append(("subprocess_run", test_subprocess_run(test_binary)))
     results.append(("nested_shell", test_nested_shell()))
     results.append(("popen_communication", test_popen_communication(test_binary)))
-    results.append(("parallel_children", test_multiple_parallel_children()))
+    results.append(("sequential_children", test_multiple_sequential_children()))
 
     # Summary
     passed = sum(1 for _, success in results if success)
