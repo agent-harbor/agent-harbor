@@ -177,6 +177,42 @@
         else
           null;
 
+      # macOS Ventura VM Cached Boot Test (M15)
+      # This test verifies a pre-built macOS VM can boot from its cached
+      # QCOW2 image and respond to SSH health checks.
+      # Requires: macos-ventura-vm to be built first
+      macos-ventura-vm-test =
+        if isLinux && darwinVMBuilder != null && macos-ventura-vm != null then
+          darwinVMBuilder.makeDarwinCachedBootTest {
+            vmDir = macos-ventura-vm;
+            sshPort = 2225;
+            memoryMB = 6144;
+            cpuCores = 2;
+            vncDisplay = 1;
+            username = "admin";
+            password = "admin";
+            bootTimeoutSeconds = 180;
+            sshRetries = 30;
+            sshRetryDelay = 6;
+          }
+        else
+          null;
+
+      # macOS VM run script (for manually running a pre-built VM)
+      # Usage: VM_DIR=/path/to/vm nix run .#run-darwin-vm
+      run-darwin-vm =
+        if isLinux && darwinVMBuilder != null then
+          darwinVMBuilder.makeDarwinRunScript {
+            sshPort = 2225;
+            memoryMB = 6144;
+            cpuCores = 2;
+            vncDisplay = 1;
+            username = "admin";
+            password = "admin";
+          }
+        else
+          null;
+
     in
     {
       packages = {
@@ -187,6 +223,8 @@
           macos-ventura-basesystem
           macos-ventura-installassistant
           macos-ventura-vm
+          macos-ventura-vm-test
+          run-darwin-vm
           ubuntu-2404-vm
           ubuntu-2404-vm-with-nix
           ubuntu-2404-vm-with-followerd

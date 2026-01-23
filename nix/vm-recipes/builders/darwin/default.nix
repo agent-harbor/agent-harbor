@@ -29,7 +29,7 @@ let
   cpuOptions = "+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check";
 
 in
-{
+rec {
   # Build a macOS VM image with automated OOBE setup
   #
   # Parameters:
@@ -429,4 +429,382 @@ in
 
       exec ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 "''${args[@]}"
     '';
+
+  # Create a run script for a macOS VM directory (output of makeDarwinVM)
+  #
+  # This function creates a run script that operates on a VM directory structure
+  # containing mac_hdd_ng.qcow2, OpenCore/, OVMF_CODE.fd, and OVMF_VARS-1920x1080.fd.
+  # The VM directory must be provided at runtime via environment variable or argument.
+  #
+  # Parameters:
+  #   sshPort: SSH port forwarding (default: 2225)
+  #   memoryMB: RAM allocation in MB (default: 6144)
+  #   cpuCores: Number of CPU cores (default: 2)
+  #   vncDisplay: VNC display number (default: 1, meaning port 5901)
+  #   username: Account username (default: "admin")
+  #   password: Account password (default: "admin")
+  #
+  # Example usage:
+  #   VM_DIR=/path/to/macos-vm ./result/bin/run-darwin-vm
+  #   or
+  #   ./result/bin/run-darwin-vm /path/to/macos-vm
+  #
+  makeDarwinRunScript =
+    {
+      sshPort ? 2225,
+      memoryMB ? 6144,
+      cpuCores ? 2,
+      vncDisplay ? 1,
+      username ? "admin",
+      password ? "admin",
+    }:
+    let
+      vncPort = 5900 + vncDisplay;
+    in
+    pkgs.writeShellScriptBin "run-darwin-vm" ''
+      #!/usr/bin/env bash
+      set -e
+
+      # VM directory can be provided as argument or environment variable
+      VM_DIR="''${1:-''${VM_DIR:-}}"
+
+      if [ -z "$VM_DIR" ]; then
+        echo "Error: VM directory not specified"
+        echo "Usage: $0 <vm-directory>"
+        echo "   or: VM_DIR=<vm-directory> $0"
+        exit 1
+      fi
+
+      # Verify required files exist
+      if [ ! -f "$VM_DIR/mac_hdd_ng.qcow2" ]; then
+        echo "Error: Disk image not found: $VM_DIR/mac_hdd_ng.qcow2"
+        exit 1
+      fi
+
+      if [ ! -d "$VM_DIR/OpenCore" ]; then
+        echo "Error: OpenCore directory not found: $VM_DIR/OpenCore"
+        exit 1
+      fi
+
+      if [ ! -f "$VM_DIR/OVMF_CODE.fd" ]; then
+        echo "Error: OVMF_CODE.fd not found: $VM_DIR/OVMF_CODE.fd"
+        exit 1
+      fi
+
+      if [ ! -f "$VM_DIR/OVMF_VARS-1920x1080.fd" ]; then
+        echo "Error: OVMF_VARS not found: $VM_DIR/OVMF_VARS-1920x1080.fd"
+        exit 1
+      fi
+
+      # Check for KVM support
+      if [ ! -r /dev/kvm ]; then
+        echo "Error: KVM not available. Please ensure:"
+        echo "  1. KVM kernel module is loaded (modprobe kvm_intel or kvm_amd)"
+        echo "  2. You have permission to access /dev/kvm"
+        exit 1
+      fi
+
+      MY_OPTIONS="${cpuOptions}"
+
+      args=(
+        -enable-kvm
+        -m ${toString memoryMB}
+        -cpu Penryn,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,"$MY_OPTIONS"
+        -machine q35
+        -smp ${toString (cpuCores * 2)},cores=${toString cpuCores},sockets=1
+        -usb -device usb-kbd -device usb-tablet
+        -device usb-ehci,id=ehci
+        -device nec-usb-xhci,id=xhci
+        -global nec-usb-xhci.msi=off
+        -device isa-applesmc,osk="${appleSMCKey}"
+        -drive if=pflash,format=raw,readonly=on,file="$VM_DIR/OVMF_CODE.fd"
+        -drive if=pflash,format=raw,readonly=on,file="$VM_DIR/OVMF_VARS-1920x1080.fd"
+        -smbios type=2
+        -device ich9-intel-hda -device hda-duplex
+        -drive id=OpenCoreBoot,if=virtio,snapshot=on,format=qcow2,file="$VM_DIR/OpenCore/OpenCore.qcow2"
+        -drive id=MacHDD,if=virtio,file="$VM_DIR/mac_hdd_ng.qcow2",format=qcow2
+        -netdev user,id=net0,hostfwd=tcp:127.0.0.1:${toString sshPort}-:22
+        -device virtio-net-pci,netdev=net0,id=net0,mac=52:54:00:c9:18:27
+        -device virtio-vga
+        -monitor unix:qemu-monitor-socket,server,nowait
+        -vnc 0.0.0.0:${toString vncDisplay}
+        "''${@:2}"
+      )
+
+      echo "Starting macOS VM from: $VM_DIR"
+      echo "SSH will be available at: localhost:${toString sshPort}"
+      echo "VNC will be available at: localhost:${toString vncPort}"
+      echo "Username: ${username}"
+      echo ""
+
+      exec ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 "''${args[@]}"
+    '';
+
+  # Create a cached boot test script for a pre-built macOS VM
+  #
+  # This function creates a test script that verifies a pre-built macOS VM can boot
+  # from its cached QCOW2 image and respond to SSH health checks.
+  #
+  # The test:
+  # 1. Starts the VM in the background
+  # 2. Waits for SSH to become available (with timeout and retries)
+  # 3. Runs sw_vers via SSH to verify macOS is responding
+  # 4. Gracefully shuts down the VM via SSH
+  # 5. Reports success/failure with exit code
+  #
+  # Parameters:
+  #   vmDir: Path to the VM directory (output of makeDarwinVM)
+  #   sshPort: SSH port forwarding (default: 2225)
+  #   memoryMB: RAM allocation in MB (default: 6144)
+  #   cpuCores: Number of CPU cores (default: 2)
+  #   username: Account username (default: "admin")
+  #   password: Account password (default: "admin")
+  #   bootTimeoutSeconds: Maximum time to wait for SSH (default: 180)
+  #   sshRetries: Number of SSH connection retries (default: 30)
+  #   sshRetryDelay: Seconds between SSH retries (default: 6)
+  #
+  # Example usage:
+  #   nix build .#macos-ventura-vm-test
+  #   ./result/bin/test-darwin-vm-boot
+  #
+  makeDarwinCachedBootTest =
+    {
+      vmDir,
+      sshPort ? 2225,
+      memoryMB ? 6144,
+      cpuCores ? 2,
+      vncDisplay ? 1,
+      username ? "admin",
+      password ? "admin",
+      bootTimeoutSeconds ? 180,
+      sshRetries ? 30,
+      sshRetryDelay ? 6,
+    }:
+    let
+      vncPort = 5900 + vncDisplay;
+
+      # Create the run script for this specific VM
+      runScript = makeDarwinRunScript {
+        inherit
+          sshPort
+          memoryMB
+          cpuCores
+          vncDisplay
+          username
+          password
+          ;
+      };
+
+      # Test script that orchestrates boot, health check, and shutdown
+      testScript = pkgs.writeShellScriptBin "test-darwin-vm-boot" ''
+        #!/usr/bin/env bash
+        set -e
+
+        # Configuration
+        VM_DIR="${vmDir}"
+        SSH_PORT="${toString sshPort}"
+        USERNAME="${username}"
+        PASSWORD="${password}"
+        BOOT_TIMEOUT="${toString bootTimeoutSeconds}"
+        SSH_RETRIES="${toString sshRetries}"
+        SSH_RETRY_DELAY="${toString sshRetryDelay}"
+
+        # Colors for output
+        RED='\033[0;31m'
+        GREEN='\033[0;32m'
+        YELLOW='\033[1;33m'
+        NC='\033[0m' # No Color
+
+        log_info() {
+          echo -e "''${GREEN}[INFO]''${NC} $1"
+        }
+
+        log_warn() {
+          echo -e "''${YELLOW}[WARN]''${NC} $1"
+        }
+
+        log_error() {
+          echo -e "''${RED}[ERROR]''${NC} $1"
+        }
+
+        cleanup() {
+          log_info "Cleaning up..."
+          if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+            log_info "Sending SIGTERM to QEMU (PID: $QEMU_PID)"
+            kill "$QEMU_PID" 2>/dev/null || true
+            # Wait briefly for graceful shutdown
+            sleep 5
+            # Force kill if still running
+            if kill -0 "$QEMU_PID" 2>/dev/null; then
+              log_warn "QEMU still running, sending SIGKILL"
+              kill -9 "$QEMU_PID" 2>/dev/null || true
+            fi
+          fi
+          # Clean up monitor socket
+          rm -f qemu-monitor-socket
+        }
+
+        trap cleanup EXIT
+
+        log_info "============================================"
+        log_info "macOS VM Cached Boot Test"
+        log_info "============================================"
+        log_info "VM Directory: $VM_DIR"
+        log_info "SSH Port: $SSH_PORT"
+        log_info "Boot Timeout: $BOOT_TIMEOUT seconds"
+        log_info "============================================"
+
+        # Verify VM directory exists
+        if [ ! -d "$VM_DIR" ]; then
+          log_error "VM directory not found: $VM_DIR"
+          exit 1
+        fi
+
+        # Verify required files
+        if [ ! -f "$VM_DIR/mac_hdd_ng.qcow2" ]; then
+          log_error "Disk image not found: $VM_DIR/mac_hdd_ng.qcow2"
+          exit 1
+        fi
+
+        log_info "Starting macOS VM..."
+
+        # Start QEMU in the background with nographic mode for testing
+        # We use -nographic -serial none to suppress output
+        ${runScript}/bin/run-darwin-vm "$VM_DIR" -nographic -serial none &
+        QEMU_PID=$!
+
+        log_info "QEMU started with PID: $QEMU_PID"
+        log_info "VNC available at: localhost:${toString vncPort}"
+
+        # Wait for SSH to become available
+        log_info "Waiting for SSH to become available (up to $BOOT_TIMEOUT seconds)..."
+
+        SSH_READY=false
+        START_TIME=$(date +%s)
+
+        for i in $(seq 1 "$SSH_RETRIES"); do
+          CURRENT_TIME=$(date +%s)
+          ELAPSED=$((CURRENT_TIME - START_TIME))
+
+          if [ "$ELAPSED" -ge "$BOOT_TIMEOUT" ]; then
+            log_error "Boot timeout exceeded ($BOOT_TIMEOUT seconds)"
+            break
+          fi
+
+          log_info "SSH probe attempt $i/$SSH_RETRIES (elapsed: ''${ELAPSED}s)..."
+
+          # Try ssh-keyscan first to check if SSH is listening
+          if ${pkgs.openssh}/bin/ssh-keyscan -p "$SSH_PORT" 127.0.0.1 2>/dev/null | grep -q "ssh-"; then
+            log_info "SSH is listening, attempting connection..."
+
+            # Try actual SSH connection
+            if ${pkgs.sshpass}/bin/sshpass -p "$PASSWORD" ${pkgs.openssh}/bin/ssh \
+              -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null \
+              -o ConnectTimeout=10 \
+              -p "$SSH_PORT" \
+              "$USERNAME@127.0.0.1" \
+              "echo 'SSH connection successful'" 2>/dev/null; then
+              SSH_READY=true
+              break
+            fi
+          fi
+
+          # Check if QEMU is still running
+          if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+            log_error "QEMU process died unexpectedly"
+            exit 1
+          fi
+
+          sleep "$SSH_RETRY_DELAY"
+        done
+
+        if [ "$SSH_READY" != "true" ]; then
+          log_error "Failed to establish SSH connection within timeout"
+          exit 1
+        fi
+
+        log_info "============================================"
+        log_info "SSH connection established!"
+        log_info "============================================"
+
+        # Run health check command (sw_vers to get macOS version info)
+        log_info "Running health check: sw_vers"
+
+        SW_VERS_OUTPUT=$(${pkgs.sshpass}/bin/sshpass -p "$PASSWORD" ${pkgs.openssh}/bin/ssh \
+          -o StrictHostKeyChecking=no \
+          -o UserKnownHostsFile=/dev/null \
+          -p "$SSH_PORT" \
+          "$USERNAME@127.0.0.1" \
+          "sw_vers" 2>/dev/null)
+
+        if [ -z "$SW_VERS_OUTPUT" ]; then
+          log_error "sw_vers command returned empty output"
+          exit 1
+        fi
+
+        log_info "macOS version information:"
+        echo "$SW_VERS_OUTPUT"
+
+        # Verify we got valid macOS version info
+        if echo "$SW_VERS_OUTPUT" | grep -q "ProductName"; then
+          log_info "Health check passed: macOS is responding correctly"
+        else
+          log_error "Health check failed: unexpected sw_vers output"
+          exit 1
+        fi
+
+        # Graceful shutdown via SSH
+        log_info "============================================"
+        log_info "Initiating graceful shutdown..."
+        log_info "============================================"
+
+        ${pkgs.sshpass}/bin/sshpass -p "$PASSWORD" ${pkgs.openssh}/bin/ssh \
+          -o StrictHostKeyChecking=no \
+          -o UserKnownHostsFile=/dev/null \
+          -p "$SSH_PORT" \
+          "$USERNAME@127.0.0.1" \
+          "echo '$PASSWORD' | sudo -S shutdown -h now" 2>/dev/null || true
+
+        # macOS terminates SSH uncleanly during shutdown, so we expect this to fail
+        log_info "Shutdown command sent, waiting for VM to terminate..."
+
+        # Wait for QEMU to exit gracefully (up to 30 seconds)
+        for i in $(seq 1 30); do
+          if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+            log_info "VM shut down gracefully"
+            break
+          fi
+          sleep 1
+        done
+
+        # If still running, the cleanup trap will handle it
+        if kill -0 "$QEMU_PID" 2>/dev/null; then
+          log_warn "VM did not shut down gracefully, will be killed by cleanup"
+        fi
+
+        log_info "============================================"
+        log_info "TEST PASSED: macOS VM cached boot test successful!"
+        log_info "============================================"
+
+        exit 0
+      '';
+    in
+    pkgs.symlinkJoin {
+      name = "darwin-cached-boot-test";
+      paths = [
+        testScript
+        runScript
+      ];
+      passthru = {
+        inherit
+          testScript
+          runScript
+          vmDir
+          sshPort
+          username
+          password
+          ;
+      };
+    };
 }

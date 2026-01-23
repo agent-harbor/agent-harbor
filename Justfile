@@ -1859,6 +1859,46 @@ test-vms:
     just build-vm-tests
     ./target/debug/vm_test_orchestrator
 
+# ==========================================
+# macOS VM Testing (Multi-OS Fleet Infrastructure)
+# ==========================================
+# These targets support the M12-M15 milestones for macOS VM testing.
+# Prerequisites:
+#   - KVM support (/dev/kvm accessible)
+#   - A pre-built macOS VM (from makeDarwinVM / M14)
+#   - Running in the Nix dev shell
+
+# Test macOS VM cached boot (M15)
+# Verifies a pre-built macOS VM can boot from cached QCOW2 and respond to SSH
+# Usage: just test-darwin-vm-cached-boot <vm-directory>
+# Example: just test-darwin-vm-cached-boot $(nix build .#macos-ventura-vm --print-out-paths)
+test-darwin-vm-cached-boot vm_dir:
+    ./scripts/test-darwin-vm-cached-boot.sh "{{vm_dir}}"
+
+# Run macOS VM cached boot test with debug output
+# Provides verbose debug output for troubleshooting boot issues
+test-darwin-vm-cached-boot-debug vm_dir:
+    DEBUG=1 ./scripts/test-darwin-vm-cached-boot.sh "{{vm_dir}}"
+
+# Build the macOS Ventura VM (M14 - takes 30-60 minutes)
+# This builds a fully automated macOS VM with SSH enabled
+# Note: Requires significant disk space and time
+build-macos-ventura-vm:
+    nix build .#macos-ventura-vm -L
+
+# Build and test macOS VM in one command (CI integration)
+# Builds the VM if not cached, then runs the boot test
+test-macos-ventura-vm-full:
+    @echo "============================================"
+    @echo "Building macOS Ventura VM (may take 30-60 min)..."
+    @echo "============================================"
+    nix build .#macos-ventura-vm -L
+    @echo ""
+    @echo "============================================"
+    @echo "Running cached boot test..."
+    @echo "============================================"
+    just test-darwin-vm-cached-boot $(nix build .#macos-ventura-vm --print-out-paths --no-link)
+
 # Build container enforcement test binaries (podman_container_tester, container_resource_tester, docker_socket_tester, container_test_orchestrator)
 build-container-test-binaries:
     cargo build -p container-enforcement --bin podman_container_tester --bin container_resource_tester --bin docker_socket_tester --bin container_test_orchestrator
