@@ -87,6 +87,7 @@ enum DisplayItem {
 struct TaskCardButtons {
     pub copy_button: Option<Rect>,
     pub stop_button: Option<Rect>,
+    pub keep_button: Option<Rect>,
 }
 
 /// Helper to draw a string at a specific position with color
@@ -427,6 +428,14 @@ pub fn render(
                             hit_registry
                                 .register(copy_area, MouseAction::CopyTaskInfo(card_info.index));
                         }
+                        if let Some(keep_area) = buttons.keep_button {
+                            debug!(
+                                "Registering KEEP button hit area for task {} AFTER SelectCard: {:?}",
+                                card_info.index, keep_area
+                            );
+                            hit_registry
+                                .register(keep_area, MouseAction::KeepTask(card_info.index));
+                        }
                         if let Some(stop_area) = buttons.stop_button {
                             debug!(
                                 "Registering STOP button hit area for task {} AFTER SelectCard: {:?}",
@@ -694,18 +703,22 @@ fn render_task_card(
     let mut buttons = TaskCardButtons::default();
 
     if is_active {
-        // Build Copy and Stop button control boxes
+        // Build Copy, Keep, and Stop button control boxes
         let copy_label = " Copy ";
         let copy_width = copy_label.len();
         let copy_box_width = copy_width + 2; // top/bottom: ╭──────╮
+
+        let keep_label = " Keep ";
+        let keep_width = keep_label.len();
+        let keep_box_width = keep_width + 2; // top/bottom: ╭──────╮
 
         let stop_label = " Stop ";
         let stop_width = stop_label.len();
         let stop_box_width = stop_width + 2; // top/bottom: ╭──────╮
 
         // Calculate remaining space between title and buttons
-        // Need space for: copy box + stop box + connectors + closing corner
-        let total_buttons_width = copy_box_width + stop_box_width + 2; // +2 for connectors
+        // Need space for: copy box + keep box + stop box + connectors + closing corner
+        let total_buttons_width = copy_box_width + keep_box_width + stop_box_width + 3; // +3 for connectors
         let total_remaining =
             (area.width as usize).saturating_sub((x - area.x) as usize).saturating_sub(1);
         let separator_width = total_remaining.saturating_sub(total_buttons_width);
@@ -773,7 +786,50 @@ fn render_task_card(
 
         x += copy_box_width as u16;
 
-        // Add connector between Copy and Stop buttons
+        // Add connector between Copy and Keep buttons
+        draw_string_at(frame, x, main_y, "─", border_fg);
+        x += 1;
+
+        // Render Keep button box (3 lines)
+        let keep_button_x = x;
+        let keep_style = if matches!(card.focus_element, TaskExecutionFocusState::KeepButton) {
+            Style::default().fg(theme.bg).bg(theme.success).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+        };
+
+        // Top: ╭──────╮
+        let keep_top_cap = format!("╭{}╮", "─".repeat(keep_width));
+        draw_string_at(frame, x, top_y, &keep_top_cap, border_fg);
+
+        // Mid: ┤ Keep ├
+        draw_string_at(frame, x, main_y, "┤", border_fg);
+        // Render Keep label with styling
+        for (i, ch) in keep_label.chars().enumerate() {
+            if let Some(cell) = frame.buffer_mut().cell_mut((x + 1 + i as u16, main_y)) {
+                cell.set_char(ch);
+                cell.set_style(keep_style);
+            }
+        }
+        draw_string_at(frame, x + 1 + keep_width as u16, main_y, "├", border_fg);
+
+        // Bot: ╰──────╯
+        let keep_bot_cap = format!("╰{}╯", "─".repeat(keep_width));
+        draw_string_at(frame, x, bottom_y, &keep_bot_cap, border_fg);
+
+        // Store Keep button area for hit testing
+        let keep_rect = Rect {
+            x: keep_button_x,
+            y: top_y,
+            width: keep_box_width as u16,
+            height: 3,
+        };
+        debug!("Created KEEP button rect: {:?}", keep_rect);
+        buttons.keep_button = Some(keep_rect);
+
+        x += keep_box_width as u16;
+
+        // Add connector between Keep and Stop buttons
         draw_string_at(frame, x, main_y, "─", border_fg);
         x += 1;
 

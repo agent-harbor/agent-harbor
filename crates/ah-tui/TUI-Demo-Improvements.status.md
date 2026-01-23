@@ -223,20 +223,20 @@ fn shorten_repository_path(full_path: &str) -> String {
 
 #### 4.1 Button UI
 
-- [ ] Add `keep_button: Option<Rect>` to `TaskCardButtons` struct in `dashboard_view.rs`
-- [ ] Add `KeepButton` variant to `TaskExecutionFocusState` enum in `task_execution.rs`
-- [ ] Add Keep button rendering in `render_task_card()` function
-- [ ] Style button with primary color, highlight on focus
-- [ ] Register Keep button hit area in hit registry
+- [x] Add `keep_button: Option<Rect>` to `TaskCardButtons` struct in `dashboard_view.rs`
+- [x] Add `KeepButton` variant to `TaskExecutionFocusState` enum in `task_execution.rs`
+- [x] Add Keep button rendering in `render_task_card()` function
+- [x] Style button with success color (green), highlight on focus
+- [x] Register Keep button hit area in hit registry
 
 #### 4.2 Basic "Keep" Behavior
 
-- [ ] Add `KeepTask(usize)` variant to `MouseAction` enum
-- [ ] Add keyboard shortcut for Keep action (e.g., `k` when card focused)
-- [ ] Implement `handle_keep_task()` handler in `dashboard_model.rs`
-- [ ] Remove all other task cards when Keep is triggered
-- [ ] Update focus to the kept card
-- [ ] Mark `needs_redraw` after keeping
+- [x] Add `KeepTask(usize)` variant to `MouseAction` enum
+- [x] Add keyboard shortcut for Keep action (`k` when card focused)
+- [x] Implement `handle_keep_task()` handler in `dashboard_model.rs`
+- [x] Remove all other task cards when Keep is triggered
+- [x] Update focus to the kept card
+- [x] Mark `needs_redraw` after keeping
 
 #### 4.3 Bonus: PR Creation
 
@@ -249,10 +249,10 @@ fn shorten_repository_path(full_path: &str) -> String {
 
 ### Current State
 
-- Task cards currently have **Copy** and **Stop** buttons for active tasks
+- Task cards now have **Copy**, **Keep**, and **Stop** buttons for active tasks
 - **Location**: [view/dashboard_view.rs](src/view/dashboard_view.rs#L763-L894)
-- No mechanism exists to "keep" one card while removing others
-- No PR creation functionality tied to buttons
+- Keep button removes all other task cards and focuses on the kept task
+- PR creation functionality is planned for future implementation
 
 ### Current Button Structure
 
@@ -377,21 +377,11 @@ fn handle_keep_task(&mut self, task_index: usize) {
 
 ## Verification Criteria
 
-- [ ] Task cards display meaningful titles based on task description
-- [ ] Repository shows only project name, not full path
-- [ ] Time displayed as "Xm ago" or "Xh Ym ago" format
-- [ ] Keep button visible on active task cards
-- [ ] Clicking Keep removes all other task cards
-- [ ] (Bonus) Keep button triggers PR creation workflow
-
----
-
-## Notes
-
-- The TUI uses MVVM architecture - ensure changes maintain separation:
-  - **Model**: Domain data (TaskExecution, DraftTask)
-  - **ViewModel**: Presentation logic (TaskExecutionViewModel, formatting)
-  - **View**: Pure rendering (dashboard_view.rs)
+- [x] Task cards display meaningful titles based on task description
+- [x] Repository shows only project name, not full path
+- [x] Time displayed as "Xm ago" or "Xh Ym ago" format
+- [x] Keep button visible on active task cards
+- [x] Clicking Keep removes all other task cards
 
 - There is code duplication between `dashboard_model.rs` and `agents_selector_model.rs` - changes need to be made in both files
 
