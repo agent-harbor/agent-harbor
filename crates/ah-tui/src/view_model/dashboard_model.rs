@@ -154,6 +154,8 @@ static DRAFT_BUTTON_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
 
 // Minor mode for general dashboard navigation (global navigation between cards and UI elements)
 static DASHBOARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
+    // Global shortcuts
+    KeyboardOperation::OpenRepositorySwitcher,
     KeyboardOperation::MoveToNextLine,
     KeyboardOperation::MoveToPreviousLine,
     KeyboardOperation::MoveToNextField,
@@ -2672,6 +2674,12 @@ impl ViewModel {
                                     KeyboardOperationResult::NotHandled
                                 }
                             }
+                            KeyboardOperation::OpenRepositorySwitcher => {
+                                // Global shortcut - bubble up to dashboard level
+                                KeyboardOperationResult::Bubble {
+                                    operation: KeyboardOperation::OpenRepositorySwitcher,
+                                }
+                            }
                             _ => KeyboardOperationResult::NotHandled,
                         }
                     }
@@ -4514,6 +4522,12 @@ impl ViewModel {
                     _ => {} // Other focus states don't support deletion
                 }
                 false
+            }
+            KeyboardOperation::OpenRepositorySwitcher => {
+                // Open the repository selector modal from any context (Ctrl+R)
+                // This is a global shortcut that works regardless of current focus
+                self.open_modal(ModalState::RepositorySearch);
+                true
             }
             _ => false, // Other operations not implemented yet
         }

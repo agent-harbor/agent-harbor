@@ -1138,4 +1138,58 @@ mod viewmodel_tests {
             }
         }
     }
+
+    /// Test that Ctrl+R opens the repository switcher modal from dashboard
+    #[test]
+    fn test_ctrl_r_opens_repository_switcher() {
+        let mut vm = create_test_view_model();
+
+        // Verify initial state - no modal open
+        assert_eq!(vm.modal_state, ModalState::None);
+
+        // Create Ctrl+R key event
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+
+        // Handle the key event
+        let handled = vm.handle_key_event(ctrl_r);
+
+        // Should be handled and modal should open
+        assert!(handled, "Ctrl+R should be handled");
+        assert_eq!(
+            vm.modal_state,
+            ModalState::RepositorySearch,
+            "Modal should be RepositorySearch after Ctrl+R"
+        );
+        assert!(
+            vm.active_modal.is_some(),
+            "active_modal should be set after opening modal"
+        );
+    }
+
+    /// Test that Ctrl+R works from text editing context (draft card focused)
+    #[test]
+    fn test_ctrl_r_works_from_draft_card() {
+        let mut vm = create_test_view_model();
+
+        // Focus on a draft card with text editing
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+        vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+        // Verify initial state - no modal open
+        assert_eq!(vm.modal_state, ModalState::None);
+
+        // Create Ctrl+R key event
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+
+        // Handle the key event
+        let handled = vm.handle_key_event(ctrl_r);
+
+        // Should be handled and modal should open (operation bubbles up)
+        assert!(handled, "Ctrl+R should be handled from draft card");
+        assert_eq!(
+            vm.modal_state,
+            ModalState::RepositorySearch,
+            "Modal should be RepositorySearch after Ctrl+R from draft card"
+        );
+    }
 }
