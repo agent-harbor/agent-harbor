@@ -56,6 +56,16 @@ libc = "0.2"
 # signal-hook for portable signal handling
 signal-hook = "0.3"
 
+# Dependencies for screenshot test harness
+ah-core = { workspace = true }
+ah-domain-types = { workspace = true }
+ah-tui = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
+insta = { version = "1.40", features = ["json"] }
+ratatui = "0.29"
+regex = "1.0"
+serde_json = { workspace = true }
+
 [dev-dependencies]
 assert_cmd = "2.0"
 predicates = "3.1"
