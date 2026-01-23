@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s12_multiple_submissions
+
+
+
+
+
+
+     ╭───────────╮                                        ╭───┬───┬───────╮
+   ╭─┤ YOU WROTE ├────────────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰───────────╯                                        ╰───┴───┴───────╯ │
+   │ First instruction: analyze the code  ⠋                                 │
+   ╰────────────────────────────────────────────────────────────────────────╯
+    ╭──────────╮
+  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮
+  │ ╰──────────╯                                                             │
+  │                                                                          │
+  │                                                                          │
+  │                                                                          │
+  │                                                                          │
+  │                                                                          │
+  │ ╭───────────╮                                       ╭──────┬───────────╮ │
+  ╰─┤ 🤖  AGENTS ├───────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯
+    ╰───────────╯                                       ╰──────┴───────────╯
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%
