@@ -1289,6 +1289,8 @@ impl SessionViewerViewModel {
             autocomplete: InlineAutocomplete::with_dependencies(deps.clone()),
             submission_state: crate::view_model::task_entry::SubmissionState::Idle,
             is_agent_processing: false,
+            repository_id: None, // Session viewer instructions have no catalog link
+            repository_catalog_missing: false, // N/A for session viewer
         }
     }
 }

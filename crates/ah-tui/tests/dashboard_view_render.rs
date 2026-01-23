@@ -91,6 +91,8 @@ fn create_test_draft_card() -> TaskEntryViewModel {
         autocomplete: InlineAutocomplete::new_for_test(),
         submission_state: SubmissionState::Idle,
         is_agent_processing: false,
+        repository_id: None,
+        repository_catalog_missing: false,
     }
 }
 

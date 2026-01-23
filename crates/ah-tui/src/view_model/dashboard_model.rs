@@ -89,6 +89,10 @@ use tokio::sync::oneshot;
 use tracing::{debug, error, trace};
 use uuid;
 
+/// Type alias for repository data returned from async loading:
+/// A tuple of (repository names, path-to-id mapping).
+type RepositoryLoadResult = (Vec<String>, std::collections::HashMap<String, String>);
+
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -1564,6 +1568,7 @@ impl ViewModel {
                     branch: card_branch,
                     selected_agents: card_agents, // Keep the same models
                     created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    repository_id: None, // Will be set when a repository is selected from catalog
                 };
                 let mut new_card = create_draft_card_from_task(
                     empty_draft_task,
@@ -1596,7 +1601,12 @@ impl ViewModel {
                     // Apply selected repository to the current draft card
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         if let Some(card) = self.draft_cards.get_mut(idx) {
+                            // Look up the repository ID from our mapping
+                            card.repository_id =
+                                self.repository_path_to_id.get(&selected_option).cloned();
                             card.repository = selected_option;
+                            // Clear the missing flag since user just selected a valid repo
+                            card.repository_catalog_missing = false;
                             card.focus_element = CardFocusElement::TaskDescription;
                         }
                     }
@@ -1755,6 +1765,7 @@ impl ViewModel {
             branch,
             selected_agents: models,
             created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            repository_id: None, // Will be set when a repository is selected from catalog
         };
 
         create_draft_card_from_task(
@@ -2049,6 +2060,8 @@ pub struct ViewModel {
 
     // Domain state - available options
     pub available_repositories: Vec<String>,
+    /// Maps repository path/name to its catalog ID for setting repository_id on draft cards
+    pub repository_path_to_id: std::collections::HashMap<String, String>,
     pub available_branches: Vec<String>,
     pub available_models: Vec<AgentChoice>,
 
@@ -2068,11 +2081,11 @@ pub struct ViewModel {
     // Background loading communication channels
     pub files_sender: Option<oneshot::Sender<Vec<String>>>,
     pub workflows_sender: Option<oneshot::Sender<Vec<String>>>,
-    pub repositories_sender: Option<oneshot::Sender<Vec<String>>>,
+    pub repositories_sender: Option<oneshot::Sender<RepositoryLoadResult>>,
     pub branches_sender: Option<oneshot::Sender<Vec<String>>>,
     pub files_receiver: Option<oneshot::Receiver<Vec<String>>>,
     pub workflows_receiver: Option<oneshot::Receiver<Vec<String>>>,
-    pub repositories_receiver: Option<oneshot::Receiver<Vec<String>>>,
+    pub repositories_receiver: Option<oneshot::Receiver<RepositoryLoadResult>>,
     pub branches_receiver: Option<oneshot::Receiver<Vec<String>>>,
     pub agents_sender: Option<oneshot::Sender<Vec<AgentChoice>>>, // For loading agents
     pub agents_receiver: Option<oneshot::Receiver<Vec<AgentChoice>>>,
@@ -2176,6 +2189,7 @@ impl ViewModel {
     ) -> Self {
         // Initialize available options (will be populated asynchronously)
         let available_repositories = vec![];
+        let repository_path_to_id = std::collections::HashMap::new();
         let available_branches = vec![];
         let available_models = vec![
             AgentChoice {
@@ -2328,6 +2342,7 @@ impl ViewModel {
             branch: draft_cards[0].branch.clone(),
             selected_agents: draft_cards[0].selected_agents.clone(),
             created_at: draft_cards[0].created_at.clone(),
+            repository_id: draft_cards[0].repository_id.clone(),
         };
         let active_modal = create_modal_view_model(
             ModalState::None,
@@ -2362,6 +2377,7 @@ impl ViewModel {
 
             // Domain state
             available_repositories: available_repositories.clone(),
+            repository_path_to_id: repository_path_to_id.clone(),
             available_branches: available_branches.clone(),
             available_models: available_models.clone(),
             model_display_names_cache: None,
@@ -4786,10 +4802,16 @@ impl ViewModel {
             if let Some(sender) = self.repositories_sender.take() {
                 tokio::spawn(async move {
                     let repositories = repositories_enumerator.list_repositories().await;
-                    let repository_names: Vec<String> =
-                        repositories.into_iter().map(|repo| repo.name).collect();
-                    // Send the loaded repositories back via the channel
-                    let _ = sender.send(repository_names);
+                    // Build both the names list and the path-to-id mapping
+                    let mut repository_names = Vec::with_capacity(repositories.len());
+                    let mut path_to_id =
+                        std::collections::HashMap::with_capacity(repositories.len());
+                    for repo in repositories {
+                        path_to_id.insert(repo.name.clone(), repo.id.clone());
+                        repository_names.push(repo.name);
+                    }
+                    // Send the loaded repositories and mapping back via the channel
+                    let _ = sender.send((repository_names, path_to_id));
                 });
             }
         }
@@ -4875,8 +4897,9 @@ impl ViewModel {
 
         // Check if repositories have been loaded
         if let Some(receiver) = self.repositories_receiver.as_mut() {
-            if let Ok(repositories) = receiver.try_recv() {
+            if let Ok((repositories, path_to_id)) = receiver.try_recv() {
                 self.available_repositories = repositories;
+                self.repository_path_to_id = path_to_id;
                 self.loading_repositories = false;
                 self.repositories_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
@@ -5486,6 +5509,7 @@ impl ViewModel {
                 branch: card.branch.clone(),
                 selected_agents: card.selected_agents.clone(),
                 created_at: card.created_at.clone(),
+                repository_id: card.repository_id.clone(),
             }),
             self.settings.activity_rows(),
             self.word_wrap_enabled,
@@ -5607,7 +5631,11 @@ impl ViewModel {
         if let DashboardFocusState::DraftTask(idx) = self.focus_element {
             if let Some(draft_card) = self.draft_cards.get_mut(idx) {
                 if draft_card.repository != repo {
+                    // Look up the repository ID from our mapping
+                    draft_card.repository_id = self.repository_path_to_id.get(&repo).cloned();
                     draft_card.repository = repo;
+                    // Clear the missing flag since user just selected a valid repo
+                    draft_card.repository_catalog_missing = false;
                     draft_card.on_content_changed();
                     update_footer_needed = true;
                 }
@@ -5776,10 +5804,25 @@ impl ViewModel {
     pub async fn load_initial_tasks(&mut self) -> Result<(), String> {
         let (draft_infos, task_executions) = self.task_manager.get_initial_tasks().await;
 
+        // Get set of known repository IDs from catalog for missing repo detection
+        let catalog_repo_ids: std::collections::HashSet<String> = self
+            .repositories_enumerator
+            .list_repositories()
+            .await
+            .into_iter()
+            .map(|repo| repo.id)
+            .collect();
+
         // Only add draft cards from TaskManager if we don't already have any draft cards
         if self.draft_cards.is_empty() {
             // Convert draft TaskInfo to draft cards with embedded tasks
             for draft_info in draft_infos {
+                // Check if repository_id references a deleted catalog entry
+                let repository_catalog_missing = draft_info
+                    .repository_id
+                    .as_ref()
+                    .is_some_and(|id| !catalog_repo_ids.contains(id));
+
                 let draft = DraftTask {
                     id: draft_info.id,
                     description: draft_info.title, // Use title as initial description
@@ -5801,8 +5844,9 @@ impl ViewModel {
                         draft_info.models.clone()
                     },
                     created_at: draft_info.created_at,
+                    repository_id: draft_info.repository_id, // Link to catalog if available
                 };
-                let draft_card = create_draft_card_from_task(
+                let mut draft_card = create_draft_card_from_task(
                     draft,
                     CardFocusElement::TaskDescription,
                     Some(self.repositories_enumerator.clone()),
@@ -5811,6 +5855,8 @@ impl ViewModel {
                     Arc::clone(&self.workspace_workflows),
                     Arc::clone(&self.workspace_terms),
                 );
+                // Set the missing flag if repository was deleted from catalog
+                draft_card.repository_catalog_missing = repository_catalog_missing;
                 self.draft_cards.push(draft_card);
             }
         }
@@ -5954,7 +6000,11 @@ impl ViewModel {
     pub fn set_draft_repository(&mut self, repo: &str, draft_id: &str) {
         if let Some(card) = self.draft_cards.iter_mut().find(|c| c.id == draft_id) {
             if card.repository != repo {
+                // Look up the repository ID from our mapping
+                card.repository_id = self.repository_path_to_id.get(repo).cloned();
                 card.repository = repo.to_string();
+                // Clear the missing flag since user just selected a valid repo
+                card.repository_catalog_missing = false;
                 card.on_content_changed();
             }
         }
@@ -6378,6 +6428,8 @@ pub fn create_draft_card_from_task(
         autocomplete,
         submission_state: crate::view_model::task_entry::SubmissionState::Idle,
         is_agent_processing: false,
+        repository_id: task.repository_id, // Link to catalog if available
+        repository_catalog_missing: false, // Will be set true if catalog entry was deleted
     }
 }
 
@@ -6568,6 +6620,8 @@ fn create_draft_card_view_models(
                 autocomplete: panic!("This function should not be used"),
                 submission_state: crate::view_model::task_entry::SubmissionState::Idle,
                 is_agent_processing: false,
+                repository_id: draft.repository_id.clone(),
+                repository_catalog_missing: false, // Will be set true if catalog entry was deleted
             }
         })
         .collect()
