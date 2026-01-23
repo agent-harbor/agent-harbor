@@ -248,6 +248,105 @@ fn shorten_repository_path(full_path: &str) -> String {
 - [x] Update delivery indicators (⇄) when PR is created
 - [x] Handle PR creation errors gracefully
 
+#### 4.4 Keep Confirmation Modal
+
+- [x] Create `KeepConfirmationModal` struct with task details
+- [x] Design modal layout with task info, branch name, and action buttons
+- [x] Add `ModalState::KeepConfirmation` variant
+- [x] Show modal when Keep button is clicked (instead of immediate PR creation)
+- [x] Display working directory path in modal
+- [x] Display branch name that will be created (task ID)
+- [x] Explain that a PR will be opened
+- [x] Add "Ship It" button (primary action) to confirm and trigger PR creation
+- [x] Add "Cancel" button to dismiss modal without action
+- [x] Handle keyboard navigation (Tab between buttons, Enter to confirm, Esc to cancel)
+- [x] Move PR creation logic to execute after "Ship It" confirmation
+
+### Modal Design
+
+```
+╭─────────────────────────────────────────────────────────────────────╮
+│                        Keep Agent Session?                          │
+│                                                                     │
+│   You are about to keep this agent session result.                  │
+│                                                                     │
+│   📦 Repo:                                                          │
+│      github:blocksense/agent-harbor                                 │
+│                                                                     │
+│   📁 Working Directory:                                             │
+│      ~/projects/my-project                                          │
+│                                                                     │
+│   🌿 Branch to Create:                                              │
+│      task-abc123                                                    │
+│                                                                     │
+│   📌 Base Branch:                                                   │
+│      main                                                           │
+│                                                                     │
+│   Pressing 🚀 Ship It will create a Pull Request on GitHub.         │
+│                                                                     │
+│                   Cancel          🚀 Ship It                        │
+│                                                                     │
+╰─────────────────────────────────────────────────────────────────────╯
+```
+
+### Implementation Details
+
+#### Data Structure
+
+```rust
+/// State for the Keep confirmation modal
+#[derive(Debug, Clone)]
+pub struct KeepConfirmationModalState {
+    /// Index of the task card being kept
+    pub task_index: usize,
+    /// Task ID (will be used as branch name)
+    pub task_id: String,
+    /// Working directory path
+    pub working_dir: PathBuf,
+    /// Original branch name (base for PR)
+    pub base_branch: String,
+    /// Task description (for context)
+    pub description: Option<String>,
+    /// Currently focused button (0 = Cancel, 1 = Ship It)
+    pub focused_button: usize,
+}
+```
+
+#### Modal Behavior
+
+1. **Opening the Modal**:
+   - When user clicks Keep button or presses `k`, show the modal instead of immediately creating PR
+   - Extract task info (working_dir, task_id, base_branch, description) to populate modal
+   - Focus defaults to "Ship It" button
+
+2. **Navigation**:
+   - `Tab` / `Shift+Tab`: Move between Cancel and Ship It buttons
+   - `Left` / `Right` arrows: Alternative navigation between buttons
+   - `Enter` / `Space`: Activate focused button
+   - `Esc`: Close modal (same as Cancel)
+
+3. **Actions**:
+   - **Cancel**: Close modal, return to task view, no changes made
+   - **Ship It**: Close modal, trigger PR creation workflow (existing logic)
+
+4. **Visual Design**:
+   - Modal appears centered over the dashboard
+   - Semi-transparent overlay dims background
+   - Clear visual hierarchy with section headers
+   - "Ship It" button styled with success/primary color (green)
+   - "Cancel" button styled with secondary/muted color
+
+### Files to Modify
+
+- [src/view_model/mod.rs](src/view_model/mod.rs) - Add `KeepConfirmationModalState` struct
+- [src/view_model/agents_selector_model.rs](src/view_model/agents_selector_model.rs):
+  - Add modal state field
+  - Modify `handle_keep_task()` to show modal instead of immediate PR creation
+  - Add `handle_keep_confirmation()` to process Ship It action
+  - Add `handle_keep_cancel()` to dismiss modal
+- [src/view/dashboard_view.rs](src/view/dashboard_view.rs) - Add modal rendering
+- [src/view_model/dashboard_model.rs](src/view_model/dashboard_model.rs) - Mirror changes for dashboard model
+
 ### Current State
 
 - Task cards now have **Copy**, **Keep**, and **Stop** buttons for active tasks
@@ -564,6 +663,7 @@ fn handle_keep_task(&mut self, task_index: usize) {
 | 3        | Time since creation       | Medium     | Medium |
 | 4        | Keep button (basic)       | Medium     | High   |
 | 5        | Keep button (PR creation) | High       | High   |
+| 6        | Keep confirmation modal   | Medium     | High   |
 
 ---
 
@@ -578,10 +678,15 @@ fn handle_keep_task(&mut self, task_index: usize) {
    - Verify title box width calculations still work
    - Check button alignment with new Keep button
    - Test relative time updates during card lifecycle
+   - Verify modal centering and overlay appearance
+   - Test modal button focus states
 
 3. **Integration tests**:
    - Verify Keep button removes correct cards
    - Test PR creation flow (if implemented)
+   - Test modal keyboard navigation (Tab, Enter, Esc)
+   - Test modal Cancel closes without side effects
+   - Test modal Ship It triggers PR creation
 
 ---
 
@@ -592,6 +697,10 @@ fn handle_keep_task(&mut self, task_index: usize) {
 - [x] Time displayed as "Xm ago" or "Xh Ym ago" format
 - [x] Keep button visible on active task cards
 - [x] Clicking Keep removes all other task cards
+- [ ] Keep button shows confirmation modal before PR creation
+- [ ] Modal displays working directory and branch name
+- [ ] Modal Cancel button dismisses without action
+- [ ] Modal Ship It button triggers PR creation workflow
 
 - There is code duplication between `dashboard_model.rs` and `agents_selector_model.rs` - changes need to be made in both files
 
