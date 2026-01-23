@@ -170,9 +170,6 @@
           inputs'.nix-ai-tools.packages.ccusage-codex
         ];
 
-        # Claude with Playwright wrapper (also in aiCodingAgents, but exposed separately for packages.nix)
-        inherit claude-with-playwright;
-
         # Terminal multiplexer applications
         # Tools for managing multiple terminal sessions within a single window
         terminalMultiplexers = [
