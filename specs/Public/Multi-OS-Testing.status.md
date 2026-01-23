@@ -146,6 +146,12 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
 - **Fleet Testing**: M17-M21 (cross-OS fleet boot, exec all, tag/host filtering, failure aggregation)
 - **CI Integration**: M22-M23 (nightly builds, self-hosted runners from `../infra`)
 
+**Current Progress** (2026-01-23):
+
+- ✅ **M0-M6 COMPLETED**: Ubuntu VM infrastructure (ISO fetchers, cloud-init, Nix installation, ah-followerd deployment, Rust VM harness, SSH exec, enrollment)
+- ✅ **Phase 1 Migration COMPLETED**: Ubuntu VM builders and YAML automation engine extracted to `metacraft-labs/nixos-modules` for reusability
+- **Next Phase**: M7-M11 (Windows VMs) - see IMPLEMENTATION-READINESS-CHECKLIST.md for detailed plan
+
 **Research Analysis** (2026-01-21): Analyzed NixThePlanet and quickemu reference implementations to extract proven patterns for macOS/Windows VM automation. See `vendor/vm-research/ANALYSIS.md` and enhancements in `VM-Recipes-for-Multi-OS-Testing.status.md` (Reference Implementations section) for details on:
 
 - macOS: Tesseract OCR + Expect automation, two-stage boot, QEMU monitor socket, mouse jiggler
