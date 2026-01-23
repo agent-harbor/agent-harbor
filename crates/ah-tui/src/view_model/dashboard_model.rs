@@ -4686,16 +4686,17 @@ impl ViewModel {
             if let Some(sender) = self.repositories_sender.take() {
                 tokio::spawn(async move {
                     let repositories = repositories_enumerator.list_repositories().await;
-                    // Build both the names list and the path-to-id mapping
-                    let mut repository_names = Vec::with_capacity(repositories.len());
+                    // Build both the paths list and the path-to-id mapping
+                    // We use path (not name) because task manager requires a valid filesystem path
+                    let mut repository_paths = Vec::with_capacity(repositories.len());
                     let mut path_to_id =
                         std::collections::HashMap::with_capacity(repositories.len());
                     for repo in repositories {
-                        path_to_id.insert(repo.name.clone(), repo.id.clone());
-                        repository_names.push(repo.name);
+                        path_to_id.insert(repo.path.clone(), repo.id.clone());
+                        repository_paths.push(repo.path);
                     }
                     // Send the loaded repositories and mapping back via the channel
-                    let _ = sender.send((repository_names, path_to_id));
+                    let _ = sender.send((repository_paths, path_to_id));
                 });
             }
         }

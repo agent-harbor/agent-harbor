@@ -142,6 +142,7 @@ impl RepositoriesEnumerator for LocalRepositoriesEnumerator {
                         Repository {
                             id: repo_info.id,
                             name: repo_info.name,
+                            path: repo_info.path.to_string_lossy().to_string(),
                             url: repo_info.remote_url.unwrap_or_default(),
                             default_branch: repo_info
                                 .current_branch

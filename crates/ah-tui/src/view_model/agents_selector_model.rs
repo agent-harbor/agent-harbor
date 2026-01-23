@@ -1965,11 +1965,12 @@ impl ViewModel {
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         if let Some(card) = self.draft_cards.get_mut(idx) {
                             // Look up the repository info from our mapping
-                            // The mapping stores (actual_name, id) for each display string
-                            if let Some((actual_name, id)) =
+                            // The mapping stores (path, id) for each display string
+                            // We use the path (not display name) because task manager requires a valid filesystem path
+                            if let Some((path, id)) =
                                 self.repository_display_to_info.get(&selected_option)
                             {
-                                card.repository = actual_name.clone();
+                                card.repository = path.clone();
                                 card.repository_id = Some(id.clone());
                             } else {
                                 // Fallback: use display string as-is (shouldn't happen normally)
@@ -5957,11 +5958,12 @@ impl ViewModel {
                             format!("{}  {:<32} {}", icon, name_display, branch)
                         };
 
-                        // Store the mapping from display string to (actual_name, id)
+                        // Store the mapping from display string to (path, id)
                         // This is important because selected_option in apply_modal_selection
-                        // is the display string, but we need the actual repo name for task launching
+                        // is the display string, but we need the actual repo path for task launching
+                        // (not the display name which cannot be canonicalized)
                         display_to_info
-                            .insert(display.clone(), (repo.name.clone(), repo.id.clone()));
+                            .insert(display.clone(), (repo.path.clone(), repo.id.clone()));
                         repository_names.push(display);
                     }
                     // Send the loaded repositories and mapping back via the channel
@@ -6952,10 +6954,11 @@ impl ViewModel {
                     format!("{}  {:<32} {}", icon, name_display, branch)
                 };
 
-                // Store the mapping from display string to (actual_name, id)
+                // Store the mapping from display string to (path, id)
                 // This is important because selected_option in apply_modal_selection
-                // is the display string, but we need the actual repo name for task launching
-                display_to_info.insert(display.clone(), (repo.name.clone(), repo.id.clone()));
+                // is the display string, but we need the actual repo path for task launching
+                // (not the display name which cannot be canonicalized)
+                display_to_info.insert(display.clone(), (repo.path.clone(), repo.id.clone()));
                 repository_names.push(display);
             }
             let _ = sender.send((repository_names, display_to_info));
@@ -7046,10 +7049,11 @@ impl ViewModel {
         if let DashboardFocusState::DraftTask(idx) = self.focus_element {
             if let Some(draft_card) = self.draft_cards.get_mut(idx) {
                 // Look up the repository info from our mapping
-                // The mapping stores (actual_name, id) for each display string
-                if let Some((actual_name, id)) = self.repository_display_to_info.get(&repo) {
-                    if draft_card.repository != *actual_name {
-                        draft_card.repository = actual_name.clone();
+                // The mapping stores (path, id) for each display string
+                // We use the path (not display name) because task manager requires a valid filesystem path
+                if let Some((path, id)) = self.repository_display_to_info.get(&repo) {
+                    if draft_card.repository != *path {
+                        draft_card.repository = path.clone();
                         draft_card.repository_id = Some(id.clone());
                         // Clear the missing flag since user just selected a valid repo
                         draft_card.repository_catalog_missing = false;
@@ -7426,10 +7430,11 @@ impl ViewModel {
     pub fn set_draft_repository(&mut self, repo: &str, draft_id: &str) {
         if let Some(card) = self.draft_cards.iter_mut().find(|c| c.id == draft_id) {
             // Look up the repository info from our mapping
-            // The mapping stores (actual_name, id) for each display string
-            if let Some((actual_name, id)) = self.repository_display_to_info.get(repo) {
-                if card.repository != *actual_name {
-                    card.repository = actual_name.clone();
+            // The mapping stores (path, id) for each display string
+            // We use the path (not display name) because task manager requires a valid filesystem path
+            if let Some((path, id)) = self.repository_display_to_info.get(repo) {
+                if card.repository != *path {
+                    card.repository = path.clone();
                     card.repository_id = Some(id.clone());
                     // Clear the missing flag since user just selected a valid repo
                     card.repository_catalog_missing = false;
