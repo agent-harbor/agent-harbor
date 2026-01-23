@@ -10,15 +10,28 @@
 //! - Waiting for SSH availability
 //! - Stopping VMs cleanly without orphan processes
 //!
+//! # Supported Operating Systems
+//!
+//! - **Linux (Ubuntu)**: Uses SSH key authentication and Nix-built VM packages.
+//!   See [`VMConfig`] and [`VMInstance`] for the primary API.
+//!
+//! - **macOS (Darwin)**: Uses password authentication (sshpass) with pre-built
+//!   OpenCore-based VMs. See the [`darwin`] module for the Darwin-specific API.
+//!
 //! # Architecture
 //!
-//! The VM lifecycle is managed through `VMInstance` which encapsulates:
-//! - Configuration (`VMConfig`)
+//! The VM lifecycle is managed through platform-specific instance types:
+//!
+//! - [`VMInstance`]: For Linux VMs (Ubuntu) with SSH key authentication
+//! - [`darwin::DarwinVMInstance`]: For macOS VMs with password authentication
+//!
+//! Both share common traits:
+//! - Configuration structs
 //! - Process management (QEMU process)
 //! - SSH connectivity checks
 //! - Clean shutdown with process verification
 //!
-//! # Example
+//! # Example: Ubuntu VM
 //!
 //! ```no_run
 //! use ah_harness_vm::{VMConfig, VMInstance};
@@ -41,12 +54,34 @@
 //! # });
 //! ```
 //!
+//! # Example: macOS VM
+//!
+//! ```no_run
+//! use ah_harness_vm::darwin::{DarwinVMConfig, DarwinVMInstance};
+//! use std::path::PathBuf;
+//! use std::time::Duration;
+//!
+//! # tokio_test::block_on(async {
+//! let config = DarwinVMConfig::new("test-macos", "/path/to/macos-vm")
+//!     .with_ssh_port(2225)
+//!     .with_credentials("admin", "admin");
+//!
+//! let mut vm = DarwinVMInstance::new(config).expect("Failed to create VM");
+//! vm.start().await.expect("Failed to start VM");
+//! // macOS needs longer boot time
+//! vm.wait_for_ssh(Duration::from_secs(180)).await.expect("Failed to connect via SSH");
+//! let health = vm.health_check(Duration::from_secs(30)).await.expect("Health check failed");
+//! println!("Running: {}", health);
+//! vm.stop().await.expect("Failed to stop VM");
+//! # });
+//! ```
+//!
 //! # Safety and Resource Management
 //!
 //! The implementation follows defensive programming practices:
-//! - VMs are automatically stopped when `VMInstance` is dropped
+//! - VMs are automatically stopped when instances are dropped
 //! - Process cleanup is verified to prevent orphan QEMU processes
-//! - SSH keys are handled securely (file permissions should be 600)
+//! - SSH credentials are handled appropriately for each platform
 //! - All errors are properly propagated with context
 //!
 //! # References
@@ -55,9 +90,13 @@
 //! - Cloud-init: <https://cloudinit.readthedocs.io/>
 //! - SSH protocol: <https://www.openssh.com/specs.html>
 //! - Nix flakes: <https://nixos.org/manual/nix/stable/command-ref/new-cli/nix3-flake.html>
+//! - OpenCore: <https://github.com/acidanthera/OpenCorePkg>
+//! - OSX-KVM: <https://github.com/kholia/OSX-KVM>
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+pub mod darwin;
 
 // Re-export EnrollmentRecord for convenience in tests
 pub use ah_followerd::EnrollmentRecord;

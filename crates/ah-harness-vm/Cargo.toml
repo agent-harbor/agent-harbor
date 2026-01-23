@@ -32,4 +32,5 @@ tempfile.workspace = true
 [dev-dependencies]
 ah-domain-types.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-test = "0.4"
 tracing-subscriber.workspace = true
