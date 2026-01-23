@@ -436,6 +436,11 @@ pub struct DraftRecord {
     pub models: String, // JSON string
     pub created_at: String,
     pub updated_at: String,
+    /// Repository ID linking to the repository_catalog table.
+    /// This enables proper tracking of which cataloged repository a draft belongs to.
+    /// If None, the draft was created before multi-repository support or the repository
+    /// was removed from the catalog.
+    pub repository_id: Option<String>,
 }
 
 /// Database operations for repositories.
@@ -1146,8 +1151,8 @@ impl<'a> DraftStore<'a> {
     pub async fn insert(&self, record: &DraftRecord) -> crate::Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO drafts (tenant_id, id, description, repository, branch, models, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO drafts (tenant_id, id, description, repository, branch, models, created_at, updated_at, repository_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(self.tenant.tenant_id().as_str())
@@ -1158,6 +1163,7 @@ impl<'a> DraftStore<'a> {
         .bind(&record.models)
         .bind(&record.created_at)
         .bind(&record.updated_at)
+        .bind(&record.repository_id)
         .execute(self.pool)
         .await?;
         Ok(())
@@ -1169,7 +1175,7 @@ impl<'a> DraftStore<'a> {
     pub async fn get_by_id(&self, id: &str) -> crate::Result<Option<DraftRecord>> {
         let row = sqlx::query(
             r#"
-            SELECT id, description, repository, branch, models, created_at, updated_at
+            SELECT id, description, repository, branch, models, created_at, updated_at, repository_id
             FROM drafts WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -1187,6 +1193,7 @@ impl<'a> DraftStore<'a> {
                 models: row.try_get(4)?,
                 created_at: row.try_get(5)?,
                 updated_at: row.try_get(6)?,
+                repository_id: row.try_get(7)?,
             })),
             None => Ok(None),
         }
@@ -1196,7 +1203,7 @@ impl<'a> DraftStore<'a> {
     pub async fn list(&self) -> crate::Result<Vec<DraftRecord>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, description, repository, branch, models, created_at, updated_at
+            SELECT id, description, repository, branch, models, created_at, updated_at, repository_id
             FROM drafts WHERE tenant_id = ? ORDER BY updated_at DESC
             "#,
         )
@@ -1214,6 +1221,7 @@ impl<'a> DraftStore<'a> {
                 models: row.try_get(4)?,
                 created_at: row.try_get(5)?,
                 updated_at: row.try_get(6)?,
+                repository_id: row.try_get(7)?,
             });
         }
         Ok(drafts)
@@ -1225,7 +1233,7 @@ impl<'a> DraftStore<'a> {
     pub async fn update(&self, record: &DraftRecord) -> crate::Result<()> {
         sqlx::query(
             r#"
-            UPDATE drafts SET description = ?, repository = ?, branch = ?, models = ?, updated_at = ?
+            UPDATE drafts SET description = ?, repository = ?, branch = ?, models = ?, updated_at = ?, repository_id = ?
             WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -1234,6 +1242,7 @@ impl<'a> DraftStore<'a> {
         .bind(&record.branch)
         .bind(&record.models)
         .bind(&record.updated_at)
+        .bind(&record.repository_id)
         .bind(&record.id)
         .bind(self.tenant.tenant_id().as_str())
         .execute(self.pool)

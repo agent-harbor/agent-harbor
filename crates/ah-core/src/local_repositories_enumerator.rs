@@ -123,20 +123,34 @@ impl RepositoriesEnumerator for LocalRepositoriesEnumerator {
     async fn list_repositories(&self) -> Vec<Repository> {
         // Get repositories from the registry catalog
         match self.registry.list_all().await {
-            Ok(repos) => repos
-                .into_iter()
-                .map(|repo_info| {
-                    // Convert RepositoryInfo to the domain Repository type
-                    Repository {
-                        id: repo_info.id,
-                        name: repo_info.name,
-                        url: repo_info.remote_url.unwrap_or_default(),
-                        default_branch: repo_info
-                            .current_branch
-                            .unwrap_or_else(|| "main".to_string()),
-                    }
-                })
-                .collect(),
+            Ok(mut repos) => {
+                // Sort by last_accessed descending (most recently used first)
+                // This ensures "recently used" repositories appear at the top of the list
+                repos.sort_by(|a, b| b.last_accessed.cmp(&a.last_accessed));
+
+                repos
+                    .into_iter()
+                    .map(|repo_info| {
+                        // Convert RepositoryInfo to the domain Repository type
+                        // Convert SystemTime to Unix timestamp for the domain type
+                        let last_accessed_ts = repo_info
+                            .last_accessed
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+
+                        Repository {
+                            id: repo_info.id,
+                            name: repo_info.name,
+                            url: repo_info.remote_url.unwrap_or_default(),
+                            default_branch: repo_info
+                                .current_branch
+                                .unwrap_or_else(|| "main".to_string()),
+                            last_accessed: last_accessed_ts,
+                        }
+                    })
+                    .collect()
+            }
             Err(e) => {
                 tracing::warn!("Failed to list repositories from registry: {}", e);
                 Vec::new()
