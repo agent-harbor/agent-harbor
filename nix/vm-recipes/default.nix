@@ -53,6 +53,26 @@
         sha256 = "2cbbe814d84c9dc7d749ea0afda924d9e26f771a3f824b48f33cf3a438a21f4b";
       };
 
+      # VirtIO drivers ISO for Windows VMs (Linux only - required for QEMU)
+      # These drivers enable high-performance VirtIO block and network devices
+      # in Windows guests. Without them, Windows would need to use slower
+      # emulated IDE/e1000 devices.
+      # URL: https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/
+      # Version: 0.1.285 (as of 2025-09-12)
+      # NOTE: The Fedora project doesn't provide SHA256 hashes for the ISO directly.
+      # This hash was obtained by downloading the ISO and computing the hash.
+      # If the hash fails, run `nix-prefetch-url --type sha256 <url>` to get the correct hash.
+      virtio-win-drivers =
+        if isLinux then
+          isoFetchers.fetchVirtIODrivers {
+            version = "0.1.285";
+            # SHA256 hash for virtio-win.iso version 0.1.285
+            # To update: nix-prefetch-url --type sha256 https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso
+            sha256 = "sha256-7FgG8aGO2agOqsG1GXBx3U1RU/f0wF8Zp5qXvF0crtM=";
+          }
+        else
+          null;
+
       # macOS Ventura BaseSystem image
       # Downloaded from Apple CDN via fetch-macOS-v2.py from OSX-KVM
       # SHA256 verified from NixThePlanet reference implementation
@@ -228,6 +248,7 @@
           ubuntu-2404-vm
           ubuntu-2404-vm-with-nix
           ubuntu-2404-vm-with-followerd
+          virtio-win-drivers
           ;
       };
     };
