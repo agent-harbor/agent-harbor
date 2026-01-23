@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s8_binary_output_trace
+
+
+
+
+
+
+     ╭───────────────╮                                    ╭───┬───┬───────╮
+   ╭─┤ RAN cmd[8001] ├────────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰───────────────╯                                    ╰───┴───┴───────╯ │
+   │ $ cmd[8001]                                                            │
+   │  !"#$%&'()*+,-./0123456789:;<=>?                                       │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%

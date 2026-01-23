@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s7_interleaved_output_modal
+
+
+
+             OUTPUT───────────────────────────────────────────────┐
+             test-interleaved --pattern oeoeo                     │
+             stdout line 1                                        │
+     ╭───────! stderr line 2                                      │───────╮
+   ╭─┤ RAN cmstdout line 3                                        │ [ELAPSED] ├─╮
+   │ ╰───────! stderr line 4                                      │───────╯ │
+   │ $ cmd[70stdout line 5                                        │         │
+   │ test-int│                                                    │         │
+   ╰─────────│                                                    │─────────╯
+             │                                                    │
+             │                                                    │
+             │                                                    │
+             │                                                    │
+             │                                                    │
+             │                                                    │
+             └────────────────────────────────────────────────────┘
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%
