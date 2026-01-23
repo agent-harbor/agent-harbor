@@ -361,7 +361,7 @@ test-live-compositor-start:
     ./scripts/live-test-compositor.sh start
     @echo ""
     @echo "To use in this shell, run:"
-    @echo '    eval "$$(./scripts/live-test-compositor.sh env)"'
+    @echo '    eval "$(./scripts/live-test-compositor.sh env)"'
 
 # Start a persistent compositor (windowed - visible on desktop)
 # The Sway compositor appears as a window where you can watch browser automation.
@@ -369,7 +369,7 @@ test-live-compositor-start-window:
     ./scripts/live-test-compositor.sh start --window
     @echo ""
     @echo "To use in this shell, run:"
-    @echo '    eval "$$(./scripts/live-test-compositor.sh env)"'
+    @echo '    eval "$(./scripts/live-test-compositor.sh env)"'
 
 # Stop the persistent compositor
 test-live-compositor-stop:
@@ -392,9 +392,9 @@ test-live-compositor-record-stop:
 # If a persistent compositor is running, tests use it automatically.
 # Otherwise, tests run with their default display mode.
 test-live-dev:
-    @if ./scripts/live-test-compositor.sh status 2>/dev/null | grep -q "Running"; then \
+    @if ./scripts/live-test-compositor.sh status 2>/dev/null | grep "Running" > /dev/null; then \
         echo "Using persistent compositor..."; \
-        eval "$$(./scripts/live-test-compositor.sh env)" && just test-live-all; \
+        eval "$(./scripts/live-test-compositor.sh env)" && just test-live-all; \
     else \
         echo "No persistent compositor found. Starting one-shot nested session..."; \
         just test-live-nested; \
@@ -403,9 +403,9 @@ test-live-dev:
 # Run a single service test with automatic compositor detection
 # Usage: just test-live-dev-service claude
 test-live-dev-service service:
-    @if ./scripts/live-test-compositor.sh status 2>/dev/null | grep -q "Running"; then \
+    @if ./scripts/live-test-compositor.sh status 2>/dev/null | grep "Running" > /dev/null; then \
         echo "Using persistent compositor..."; \
-        eval "$$(./scripts/live-test-compositor.sh env)" && just test-live-{{service}}; \
+        eval "$(./scripts/live-test-compositor.sh env)" && just test-live-{{service}}; \
     else \
         echo "No persistent compositor. Run: just test-live-compositor-start"; \
         exit 1; \
