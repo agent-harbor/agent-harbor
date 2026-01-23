@@ -87,15 +87,19 @@ test-group = 'access-point-daemons'
 # - Avoid excessive memory consumption (6GB+ if all 3 run in parallel)
 # - Prevent KVM resource contention
 # - Ensure stable VM boot times
-# VM tests take 60-120s including:
-# - Nix build (30-60s first run, cached after)
-# - VM boot and SSH wait (10-30s)
+# VM tests include:
+# - Nix build (165s on cache miss, <5s when cached)
+# - VM boot and SSH wait (60-120s depending on cloud-init complexity)
 # - Test execution (5-20s)
 # - VM shutdown (5-10s)
+# Timeout breakdown: 60s period × 6 = 360s total
+# - Nix build: up to 165s (worst case)
+# - VM boot + SSH: up to 120s (enrollment VM with cloud-init)
+# - Safety margin: 75s
 filter = 'package(ah-harness-vm)'
 test-group = 'vm-tests'
-# Increase timeout for VM tests (mark slow after 60s, kill after 240s total)
-slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+# Increased timeout to 360s (6 periods) to accommodate enrollment VM with ah-followerd
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [profile.single]
 status-level = "fail"
@@ -140,8 +144,8 @@ test-group = 'access-point-daemons'
 # Match all VM tests in ah-harness-vm package (same as default profile).
 filter = 'package(ah-harness-vm)'
 test-group = 'vm-tests'
-# Increased timeout for VM tests in single profile
-slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+# Increased timeout for VM tests in single profile (360s total)
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 # Override for matrix tests in default profile - these need longer timeouts
 [[profile.default.overrides]]
