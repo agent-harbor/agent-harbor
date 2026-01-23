@@ -77,8 +77,27 @@ const SKIP_LIVE_TESTS_ENV = 'SKIP_LIVE_TESTS';
 
 /**
  * Environment variable to force headless mode.
+ * @deprecated Use LIVE_TESTS_MODE instead
  */
 const HEADLESS_ENV = 'LIVE_TESTS_HEADLESS';
+
+/**
+ * Environment variable to control display mode.
+ * Values:
+ * - 'headless': Playwright headless mode (no display needed)
+ * - 'visible': Playwright visible mode (uses current DISPLAY/WAYLAND_DISPLAY)
+ * - 'nested': Same as 'visible' but assumes running in nested compositor (via wayland-run-test.sh)
+ *
+ * Default: 'visible' for local development, respects LIVE_TESTS_HEADLESS for backwards compat
+ */
+const MODE_ENV = 'LIVE_TESTS_MODE';
+
+/**
+ * Environment variable to skip write/mutating tests (prompt submission, etc).
+ * When set to 'true' or '1', only read-only tests run (login detection, UI inspection).
+ * This is useful for initial validation without modifying service state.
+ */
+const READONLY_ENV = 'LIVE_TESTS_READONLY';
 
 /**
  * Anti-detection arguments for Chromium.
@@ -244,12 +263,11 @@ export async function createLiveTestContext(
     throw new Error(`Profile directory not found: ${profilePath}. Run the login setup first.`);
   }
 
-  // Determine headless mode
-  // Default to visible (false) unless explicitly set or LIVE_TESTS_HEADLESS is set
-  let headless = options?.headless ?? false;
-  if (process.env[HEADLESS_ENV] === 'true' || process.env[HEADLESS_ENV] === '1') {
-    headless = true;
-  }
+  // Determine headless mode based on LIVE_TESTS_MODE or options
+  // 'headless' mode: no display needed
+  // 'visible' or 'nested' mode: browser window visible (nested assumes compositor is running)
+  const displayMode = getLiveTestDisplayMode();
+  const headless = options?.headless ?? displayMode === 'headless';
 
   // Get system chromium path
   const chromiumPath = getChromiumPath();
@@ -359,4 +377,97 @@ export function getProfileMetadata(profileName: string): Record<string, unknown>
  */
 export function isTestEnvironment(): boolean {
   return process.env.NODE_ENV === 'test' || process.env.PLAYWRIGHT_TEST === '1';
+}
+
+/**
+ * Check if write/mutating tests should run.
+ * Write tests (prompt submission, creating chats, etc.) are skipped when:
+ * - LIVE_TESTS_READONLY environment variable is set to 'true' or '1'
+ *
+ * Use this in tests that modify service state to allow read-only validation runs.
+ *
+ * @returns true if write tests should run, false if they should be skipped
+ *
+ * @example
+ * ```typescript
+ * test('submitting prompt triggers response', async () => {
+ *   if (!shouldRunWriteTests()) {
+ *     test.skip();
+ *     return;
+ *   }
+ *   // ... test that submits a prompt
+ * });
+ * ```
+ */
+export function shouldRunWriteTests(): boolean {
+  return !(process.env[READONLY_ENV] === 'true' || process.env[READONLY_ENV] === '1');
+}
+
+/**
+ * Get the reason why write tests are being skipped.
+ *
+ * @returns Reason string or null if write tests should run
+ */
+export function getWriteTestSkipReason(): string | null {
+  if (process.env[READONLY_ENV] === 'true' || process.env[READONLY_ENV] === '1') {
+    return `${READONLY_ENV} environment variable is set (read-only mode)`;
+  }
+  return null;
+}
+
+/**
+ * Get the current display mode for live tests.
+ * Determines whether tests run headless or visible based on environment variables.
+ *
+ * Priority:
+ * 1. LIVE_TESTS_MODE if set ('headless', 'visible', 'nested')
+ * 2. LIVE_TESTS_HEADLESS for backwards compatibility
+ * 3. Default to 'visible' for local development
+ *
+ * @returns 'headless' | 'visible' | 'nested'
+ */
+export function getLiveTestDisplayMode(): 'headless' | 'visible' | 'nested' {
+  const mode = process.env[MODE_ENV]?.toLowerCase();
+
+  if (mode === 'headless') {
+    return 'headless';
+  }
+  if (mode === 'nested') {
+    return 'nested';
+  }
+  if (mode === 'visible') {
+    return 'visible';
+  }
+
+  // Backwards compatibility: check LIVE_TESTS_HEADLESS
+  if (process.env[HEADLESS_ENV] === 'true' || process.env[HEADLESS_ENV] === '1') {
+    return 'headless';
+  }
+
+  // Default to visible for development
+  return 'visible';
+}
+
+/**
+ * Helper to skip write tests with a descriptive message.
+ * Call this at the start of tests that modify service state.
+ *
+ * @param testFn - The Jest test object (for calling test.skip)
+ * @returns true if the test should continue, false if it was skipped
+ *
+ * @example
+ * ```typescript
+ * test('submitting prompt triggers response', async () => {
+ *   if (skipIfReadOnly(test)) return;
+ *   // ... test that submits a prompt
+ * });
+ * ```
+ */
+export function skipIfReadOnly(testFn: { skip: (reason?: string) => void }): boolean {
+  const reason = getWriteTestSkipReason();
+  if (reason) {
+    testFn.skip(reason);
+    return true;
+  }
+  return false;
 }

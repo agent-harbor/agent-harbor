@@ -34,6 +34,8 @@ import {
   createLiveTestContext,
   closeLiveTestContext,
   waitForPageReady,
+  shouldRunWriteTests,
+  getWriteTestSkipReason,
   type LiveTestContext,
 } from './live-test-utils.js';
 
@@ -79,6 +81,20 @@ test.describe('M-Live-Claude: Claude.ai Live Integration Tests', () => {
     const skipReason = getLiveTestSkipReason();
     if (skipReason) {
       test.skip(true, `Skipping: ${skipReason}`);
+      return false;
+    }
+    return true;
+  };
+
+  /**
+   * Helper to skip test if running in read-only mode.
+   * Use this for tests that submit prompts or modify service state.
+   * Returns true if the test should continue, false if skipped.
+   */
+  const skipIfReadOnly = (): boolean => {
+    const skipReason = getWriteTestSkipReason();
+    if (skipReason) {
+      test.skip(true, `Skipping write test: ${skipReason}`);
       return false;
     }
     return true;
@@ -627,6 +643,7 @@ test.describe('M-Live-Claude: Claude.ai Live Integration Tests', () => {
      */
     test('can type in chat input using pressSequentially', async () => {
       if (!skipIfNotReady()) return;
+      if (!skipIfReadOnly()) return; // Write test: types into input
 
       let ctx: LiveTestContext | undefined;
 
@@ -703,6 +720,7 @@ test.describe('M-Live-Claude: Claude.ai Live Integration Tests', () => {
      */
     test('submitting prompt triggers response', async () => {
       if (!skipIfNotReady()) return;
+      if (!skipIfReadOnly()) return; // Write test: submits prompt
 
       let ctx: LiveTestContext | undefined;
 
@@ -829,6 +847,7 @@ test.describe('M-Live-Claude: Claude.ai Live Integration Tests', () => {
      */
     test('can detect when response is streaming', async () => {
       if (!skipIfNotReady()) return;
+      if (!skipIfReadOnly()) return; // Write test: submits prompt
 
       let ctx: LiveTestContext | undefined;
 
@@ -949,6 +968,7 @@ test.describe('M-Live-Claude: Claude.ai Live Integration Tests', () => {
      */
     test('can detect when response is complete', async () => {
       if (!skipIfNotReady()) return;
+      if (!skipIfReadOnly()) return; // Write test: submits prompt
 
       let ctx: LiveTestContext | undefined;
 

@@ -244,7 +244,7 @@ test-cloud-automation-chat-mock:
 
 # Run live test framework tests (M-Live-0)
 # Tests the infrastructure for live integration testing against real third-party websites.
-# Requires authenticated browser profile at ~/.local/share/agent-browser-profiles/dev-all-services/
+# Requires authenticated browser profile at ~/.local/share/agent-browser-profiles/default/
 # Skips gracefully if profile doesn't exist or SKIP_LIVE_TESTS=true is set.
 # See specs/Public/Cloud-Automation.status.md for details.
 test-live-framework:
@@ -280,6 +280,57 @@ test-live-all:
     just test-live-claude
     just test-live-gemini
     just test-live-grok
+
+# Live Test Display Modes
+# =======================
+# These targets run live tests in different display configurations.
+# Use these instead of test-live-all when you want to control visibility.
+
+# Run all live tests in headless mode (no browser window)
+# Useful for CI or when you don't want browser windows popping up.
+# Note: Some services may have stricter bot detection in headless mode.
+test-live-headless:
+    LIVE_TESTS_MODE=headless just test-live-all
+
+# Run all live tests in read-only mode (no prompt submission)
+# Only tests login detection, UI inspection, and navigation - no mutations.
+# Useful for initial validation without modifying service state.
+test-live-readonly:
+    LIVE_TESTS_READONLY=true just test-live-all
+
+# Run all live tests in headless + read-only mode
+# The safest option - no windows, no mutations.
+test-live-headless-readonly:
+    LIVE_TESTS_MODE=headless LIVE_TESTS_READONLY=true just test-live-all
+
+# Run all live tests in a nested Wayland compositor
+# Browser windows are visible but contained in a headless Wayland session.
+# This prevents windows from popping up on your desktop.
+# Usage: just test-live-nested
+test-live-nested:
+    LIVE_TESTS_MODE=nested ./scripts/wayland-run-test.sh just test-live-all
+
+# Run all live tests in a nested compositor with video recording
+# Records the entire test session to target/test-recordings/
+# Usage: just test-live-nested-record
+test-live-nested-record:
+    LIVE_TESTS_MODE=nested ./scripts/wayland-run-test.sh --record just test-live-all
+
+# Run all live tests in a nested compositor with live streaming
+# Opens a video player showing the test session in real-time.
+# Usage: just test-live-nested-stream
+test-live-nested-stream:
+    LIVE_TESTS_MODE=nested ./scripts/wayland-run-test.sh --stream just test-live-all
+
+# Run all live tests in a nested X11 display (Xvfb)
+# Alternative to Wayland for systems where Wayland isn't available.
+# Usage: just test-live-xvfb
+test-live-xvfb:
+    LIVE_TESTS_MODE=nested ./scripts/xvfb-run-test.sh just test-live-all
+
+# Run all live tests in Xvfb with video recording
+test-live-xvfb-record:
+    LIVE_TESTS_MODE=nested ./scripts/xvfb-run-test.sh --record just test-live-all
 
 # Build mock TUI dashboard binary
 build-mock-tui-dashboard:
