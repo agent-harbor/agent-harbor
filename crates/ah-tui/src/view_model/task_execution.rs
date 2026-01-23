@@ -192,6 +192,17 @@ pub enum TaskCardType {
     },
 }
 
+/// Information about a created Pull Request
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrInfo {
+    /// The PR number (e.g., 123)
+    pub pr_number: u32,
+    /// The full PR URL (e.g., https://github.com/owner/repo/pull/123)
+    pub pr_url: String,
+    /// The branch name that was created
+    pub branch_name: String,
+}
+
 /// ViewModel for task execution cards (active/completed/merged)
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskExecutionViewModel {
@@ -215,6 +226,9 @@ pub struct TaskExecutionViewModel {
     pub created_at: Instant,
     /// Last time the relative time display was updated
     pub last_relative_time_update: Instant,
+
+    /// PR information if a Pull Request was created for this task
+    pub pr_info: Option<PrInfo>,
 }
 
 impl TaskExecutionViewModel {

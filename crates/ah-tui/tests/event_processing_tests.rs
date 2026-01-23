@@ -129,6 +129,7 @@ mod event_processing_tests {
             last_thought_update: now,
             created_at: now,
             last_relative_time_update: now,
+            pr_info: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(test_card)));

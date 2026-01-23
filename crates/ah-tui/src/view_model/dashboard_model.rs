@@ -5554,7 +5554,8 @@ impl ViewModel {
             crate::view_model::pr_creation::PrCreationError,
         >,
     ) {
-        use ah_domain_types::DeliveryStatus;
+        use crate::view_model::task_execution::{PrInfo, TaskCardType};
+        use ah_domain_types::{DeliveryStatus, TaskState};
 
         // Clear the pending state if this is the task we were tracking
         let was_pending = self.pending_pr_creation.as_ref().is_some_and(|p| p.task_id == task_id);
@@ -5570,37 +5571,57 @@ impl ViewModel {
                     task_id, pr_result.pr_number, pr_result.pr_url
                 );
 
-                // Update the task's delivery status
-                if let Some(card_arc) = self.task_cards.first() {
+                // Update the task's delivery status and mark as finished
+                if let Some(card_arc) = self
+                    .task_cards
+                    .iter()
+                    .find(|c| c.lock().map(|card| card.task.id == task_id).unwrap_or(false))
+                {
                     if let Ok(mut card) = card_arc.lock() {
-                        if card.task.id == task_id {
-                            // Get the title first to avoid borrow conflict
-                            let pr_title = crate::view_model::pr_creation::format_pr_title(
-                                card.description.as_deref().unwrap_or("Agent Harbor Task"),
-                            );
+                        // Get the title first to avoid borrow conflict
+                        let pr_title = crate::view_model::pr_creation::format_pr_title(
+                            card.description.as_deref().unwrap_or("Agent Harbor Task"),
+                        );
 
-                            // Add PullRequestCreated to delivery status
-                            card.task.delivery_status.push(DeliveryStatus::PullRequestCreated {
-                                pr_number: pr_result.pr_number,
-                                title: pr_title,
-                            });
+                        // Store the PR info for display
+                        card.pr_info = Some(PrInfo {
+                            pr_number: pr_result.pr_number,
+                            pr_url: pr_result.pr_url.clone(),
+                            branch_name: pr_result.branch_name.clone(),
+                        });
 
-                            // Update the metadata to show the delivery indicator
-                            let indicators = card
-                                .task
-                                .delivery_status
-                                .iter()
-                                .map(|status| match status {
-                                    DeliveryStatus::BranchCreated => "↑",
-                                    DeliveryStatus::PullRequestCreated { .. } => "⇄",
-                                    DeliveryStatus::PullRequestMerged { .. } => "✓",
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            card.metadata.delivery_indicators = indicators;
+                        // Add PullRequestCreated to delivery status
+                        card.task.delivery_status.push(DeliveryStatus::PullRequestCreated {
+                            pr_number: pr_result.pr_number,
+                            title: pr_title,
+                        });
 
-                            debug!("Updated delivery status for task {}", task_id);
-                        }
+                        // Update the metadata to show the delivery indicator
+                        let indicators = card
+                            .task
+                            .delivery_status
+                            .iter()
+                            .map(|status| match status {
+                                DeliveryStatus::BranchCreated => "↑",
+                                DeliveryStatus::PullRequestCreated { .. } => "⇄",
+                                DeliveryStatus::PullRequestMerged { .. } => "✓",
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        card.metadata.delivery_indicators = indicators.clone();
+
+                        // Mark the task as completed/finished
+                        card.task.state = TaskState::Completed;
+                        card.metadata.state = TaskState::Completed;
+                        card.card_type = TaskCardType::Completed {
+                            delivery_indicators: indicators,
+                        };
+
+                        card.needs_redraw = true;
+                        debug!(
+                            "Updated delivery status and marked task {} as finished",
+                            task_id
+                        );
                     }
                 }
 
@@ -6633,6 +6654,7 @@ fn create_task_card_from_execution(
         last_thought_update: now,
         created_at: now,
         last_relative_time_update: now,
+        pr_info: None,
     }
 }
 
@@ -6801,6 +6823,7 @@ fn create_task_card_view_models(
                         last_thought_update: now,
                         created_at: now,
                         last_relative_time_update: now,
+                        pr_info: None,
                     }
                 }
                 TaskItem::Draft(_) => {

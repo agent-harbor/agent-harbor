@@ -1430,7 +1430,16 @@ fn calculate_change_summary(activity: &[String]) -> String {
 fn calculate_task_card_height(card: &TaskExecutionViewModel) -> u16 {
     match card.card_type {
         TaskCardType::Active { .. } => 9, // Title + separator + 3 activity lines + 1 spacing + borders/padding
-        TaskCardType::Completed { .. } => 5, // Title + metadata + borders/padding
+        TaskCardType::Completed { .. } => {
+            // Add extra height if PR info is present
+            // Card structure: 3 top rows (title box) + body rows + 1 bottom border
+            // Body needs: metadata line (1) + optional PR line (1) + padding (1)
+            if card.pr_info.is_some() {
+                7 // 3 top + 2 content lines + 1 padding + 1 bottom = 7
+            } else {
+                5 // 3 top + 1 content line + 1 bottom = 5
+            }
+        }
         TaskCardType::Merged { .. } => 5, // Title + metadata + borders/padding
     }
 }
@@ -1514,7 +1523,27 @@ fn render_completed_task_card(
 
     let metadata_line = Line::from(metadata_spans);
 
-    let paragraph = Paragraph::new(vec![metadata_line]).wrap(Wrap { trim: true });
+    // Build content lines
+    let mut lines = vec![metadata_line];
+
+    // Add PR info line if available
+    if let Some(pr_info) = &card.pr_info {
+        let pr_line = Line::from(vec![
+            Span::styled("🔗 PR #", Style::default().fg(theme.muted)),
+            Span::styled(
+                pr_info.pr_number.to_string(),
+                Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(": ", Style::default().fg(theme.muted)),
+            Span::styled(
+                &pr_info.pr_url,
+                Style::default().fg(theme.primary).add_modifier(Modifier::UNDERLINED),
+            ),
+        ]);
+        lines.push(pr_line);
+    }
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: true });
 
     frame.render_widget(paragraph, area);
 }

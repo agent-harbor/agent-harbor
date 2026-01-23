@@ -85,7 +85,7 @@ use ratatui::style::{Modifier, Style};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
-use tracing::{debug, trace};
+use tracing::{debug, info, trace, warn};
 use uuid;
 
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
@@ -6204,6 +6204,8 @@ impl ViewModel {
             crate::view_model::pr_creation::PrCreationError,
         >,
     ) {
+        use crate::view_model::task_execution::PrInfo;
+
         // Clear the pending state if this is the task we were tracking
         let was_pending = self.pending_pr_creation.as_ref().is_some_and(|p| p.task_id == task_id);
 
@@ -6213,12 +6215,12 @@ impl ViewModel {
 
         match result {
             Ok(pr_result) => {
-                debug!(
+                info!(
                     "PR creation completed for task {}: PR #{} at {}",
                     task_id, pr_result.pr_number, pr_result.pr_url
                 );
 
-                // Update the task's delivery status
+                // Update the task's delivery status and mark as finished
                 if let Some(card_arc) = self
                     .task_cards
                     .iter()
@@ -6229,6 +6231,13 @@ impl ViewModel {
                         let pr_title = crate::view_model::pr_creation::format_pr_title(
                             card.description.as_deref().unwrap_or("Agent Harbor Task"),
                         );
+
+                        // Store the PR info for display
+                        card.pr_info = Some(PrInfo {
+                            pr_number: pr_result.pr_number,
+                            pr_url: pr_result.pr_url.clone(),
+                            branch_name: pr_result.branch_name.clone(),
+                        });
 
                         // Add PullRequestCreated to delivery status
                         card.task.delivery_status.push(DeliveryStatus::PullRequestCreated {
@@ -6248,10 +6257,26 @@ impl ViewModel {
                             })
                             .collect::<Vec<_>>()
                             .join(" ");
-                        card.metadata.delivery_indicators = indicators;
+                        card.metadata.delivery_indicators = indicators.clone();
 
-                        debug!("Updated delivery status for task {}", task_id);
+                        // Mark the task as completed/finished
+                        card.task.state = TaskState::Completed;
+                        card.metadata.state = TaskState::Completed;
+                        card.card_type = TaskCardType::Completed {
+                            delivery_indicators: indicators,
+                        };
+
+                        card.needs_redraw = true;
+                        info!(
+                            "Updated task {} with PR info: PR #{} at {}",
+                            task_id, pr_result.pr_number, pr_result.pr_url
+                        );
                     }
+                } else {
+                    warn!(
+                        "Could not find task card with id {} to update PR info",
+                        task_id
+                    );
                 }
 
                 self.status_bar.status_message = Some(format!(
@@ -8188,6 +8213,7 @@ fn create_task_card_from_execution(
         last_thought_update: now,
         created_at: now,
         last_relative_time_update: now,
+        pr_info: None,
     }
 }
 
@@ -8357,6 +8383,7 @@ fn create_task_card_view_models(
                         last_thought_update: now,
                         created_at: now,
                         last_relative_time_update: now,
+                        pr_info: None,
                     }
                 }
                 TaskItem::Draft(_) => {
@@ -8893,6 +8920,7 @@ impl ViewModel {
             last_thought_update: now,
             created_at: now,
             last_relative_time_update: now,
+            pr_info: None,
         };
 
         self.task_cards.push(Arc::new(Mutex::new(card)));

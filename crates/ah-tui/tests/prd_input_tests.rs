@@ -281,6 +281,7 @@ mod keyboard {
                 last_thought_update: now,
                 created_at: now,
                 last_relative_time_update: now,
+                pr_info: None,
             },
         )));
 
@@ -358,6 +359,7 @@ mod keyboard {
                 last_thought_update: now,
                 created_at: now,
                 last_relative_time_update: now,
+                pr_info: None,
             },
         )));
 
@@ -910,6 +912,7 @@ mod keyboard {
                 last_thought_update: now,
                 created_at: now,
                 last_relative_time_update: now,
+                pr_info: None,
             },
         )));
 
@@ -1111,6 +1114,7 @@ mod keyboard {
                 last_thought_update: now,
                 created_at: now,
                 last_relative_time_update: now,
+                pr_info: None,
             },
         )));
 
@@ -1967,6 +1971,7 @@ mod mouse {
                 last_thought_update: now,
                 created_at: now,
                 last_relative_time_update: now,
+                pr_info: None,
             },
         )));
 
@@ -2414,6 +2419,7 @@ mod mouse {
                 last_thought_update: now,
                 created_at: now,
                 last_relative_time_update: now,
+                pr_info: None,
             },
         )));
 
@@ -3575,6 +3581,7 @@ mod mouse {
                 last_thought_update: now,
                 created_at: now,
                 last_relative_time_update: now,
+                pr_info: None,
             },
         )));
 
