@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement test scenarios S1-S14; write scenario-driven tests
+  :next_steps: All test scenarios S1-S14 implemented; maintain and expand as needed
   :last_updated: 2026-01-23
-  :current_milestone: S1
+  :current_milestone: Complete
   :END:
 
 * Introduction
@@ -397,7 +397,7 @@
 
 ** S1: Simple command success
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: RAN label success color
    :END:
 
@@ -411,7 +411,7 @@
 
 ** S2: Pipeline with first command failure
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: Pipeline per-command coloring, Skipped commands muted
    :END:
 
@@ -429,7 +429,7 @@
 
 ** S3: Pipeline with middle command failure
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: Pipeline per-command coloring, Skipped commands muted
    :END:
 
@@ -448,7 +448,7 @@
 
 ** S4: Large output with size indicator
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: Output size indicator
    :END:
 
@@ -460,7 +460,7 @@
 
 ** S5: Stop button terminates long-running command
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: Stop button terminates command, Hero card elapsed time
    :END:
 
@@ -478,7 +478,7 @@
 
 ** S6: Command syntax highlighting
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: Command syntax highlighting
    :END:
 
@@ -494,7 +494,7 @@
 
 ** S7: Interleaved stdout/stderr with output modal
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: Stderr gutter in output modal, Interleaved ordering
    :END:
 
@@ -512,7 +512,7 @@
 
 ** S8: Binary output with hex/ASCII view
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: Binary hex/ASCII view, Stderr bytes colored
    :END:
 
@@ -527,7 +527,7 @@
 
 ** S9: Hero card with scrolling and docking
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: Hero card docking on scroll, Hero card elapsed time
    :END:
 
@@ -543,7 +543,7 @@
 
 ** S10: Fork with dimmed events and tooltip
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: Dimmed events after fork, Fork tooltip, Hero card at fork bottom
    :END:
 
@@ -562,7 +562,7 @@
 
 ** S11: Context percentage color thresholds
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: Context percentage colors
    :END:
 
@@ -575,7 +575,7 @@
 
 ** S12: User instructions optimistic state
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: User Instructions optimistic state
    :END:
 
@@ -592,7 +592,7 @@
 
 ** S13: Indirect child process capture
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: Indirect child process capture
    :END:
 
@@ -606,7 +606,7 @@
 
 ** S14: Interpreter tracing (Python and Bash)
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :prd_requirement: Interpreter tracing
    :END:
 
