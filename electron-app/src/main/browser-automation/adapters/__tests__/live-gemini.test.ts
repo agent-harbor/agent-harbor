@@ -579,6 +579,257 @@ test.describe('M-Live-Gemini: Gemini Live Integration Tests', () => {
         }
       }
     });
+
+    /**
+     * Test that we can load and read messages from an existing chat.
+     * This test navigates to an existing chat and verifies that messages are loaded.
+     * This is a READ-ONLY test - it only navigates and reads, does not submit prompts.
+     *
+     * Milestone: M-2 (Load Chat Messages)
+     *
+     * Selectors tested:
+     * - Chat navigation: a[href^="/app/"]
+     * - User messages: [data-message-role="user"]
+     * - Model messages: [data-message-role="model"]
+     */
+    test('can load and read messages from existing chat', async () => {
+      // Increase timeout since this test opens sidebar, navigates, and loads messages
+      test.setTimeout(60000);
+
+      if (!skipIfNotReady()) return;
+
+      let ctx: LiveTestContext | undefined;
+
+      try {
+        ctx = await createLiveTestContext({
+          headless: false,
+          timeout: GEMINI_TIMEOUT_MS,
+        });
+
+        await ctx.page.goto(GEMINI_URL, {
+          waitUntil: 'domcontentloaded',
+          timeout: GEMINI_TIMEOUT_MS,
+        });
+
+        await waitForPageReady(ctx.page, GEMINI_HYDRATION_MS);
+
+        // Check login state and skip if not logged in
+        await checkLoginState(ctx);
+        requireLogin();
+
+        // Gemini's sidebar needs to be expanded to show chat history
+        // Try to open the sidebar menu first
+        try {
+          const menuButton = ctx.page.locator(
+            'button[aria-label="Main menu"], button:has-text("Main menu")',
+          );
+          const isMenuVisible = await menuButton.isVisible({ timeout: 3000 });
+          if (isMenuVisible) {
+            console.log('Opening sidebar menu...');
+            await menuButton.click();
+            await ctx.page.waitForTimeout(1000);
+          }
+        } catch {
+          console.log('Menu button not found, sidebar may already be open');
+        }
+
+        // Wait for sidebar content to load
+        await ctx.page.waitForTimeout(2000);
+
+        // Look for chat item links in the sidebar
+        // Gemini uses /app/{id} pattern for chat URLs
+        // Note: The selector needs to match actual chat links, not the "New chat" link which is /app
+        const chatItemSelectors = [
+          'a[href^="/app/"][href*="/"]', // Must have something after /app/
+          'nav a[href^="/app/"]',
+          'button:has-text("Identification"), button:has-text("Review"), button:has-text("Test")',
+        ];
+
+        let chatItems = null;
+        let chatCount = 0;
+        let matchedChatSelector = '';
+
+        for (const selector of chatItemSelectors) {
+          try {
+            const elements = ctx.page.locator(selector);
+            const count = await elements.count();
+            if (count > 0) {
+              // Filter out the "New chat" link
+              let filteredCount = 0;
+              for (let i = 0; i < count; i++) {
+                const href = await elements.nth(i).getAttribute('href');
+                if (href && href !== '/app' && href.startsWith('/app/')) {
+                  filteredCount++;
+                }
+              }
+              if (filteredCount > 0 || !selector.includes('href')) {
+                chatItems = elements;
+                chatCount = filteredCount > 0 ? filteredCount : count;
+                matchedChatSelector = selector;
+                console.log(`Found ${chatCount} chats via selector: ${selector}`);
+                break;
+              }
+            }
+          } catch {
+            // Selector not found, continue
+          }
+        }
+
+        // If no existing chats, skip with a note (not a failure)
+        if (chatCount === 0 || !chatItems) {
+          console.log(
+            'No existing chats found - skipping message loading test (valid for new accounts)',
+          );
+          test.skip(true, 'No existing chats to load messages from');
+          return;
+        }
+
+        // Get the href of the first chat and navigate directly
+        // This is more reliable than clicking which may have visibility issues
+        let chatUrl = '';
+        if (matchedChatSelector.includes('href')) {
+          // For link selectors, extract href and navigate
+          for (let i = 0; i < (await chatItems.count()); i++) {
+            const href = await chatItems.nth(i).getAttribute('href');
+            if (href && href !== '/app' && href.startsWith('/app/')) {
+              chatUrl = `${GEMINI_URL}${href}`;
+              break;
+            }
+          }
+        }
+
+        if (chatUrl) {
+          console.log(`Navigating directly to chat: ${chatUrl}`);
+          await ctx.page.goto(chatUrl, {
+            waitUntil: 'domcontentloaded',
+            timeout: GEMINI_TIMEOUT_MS,
+          });
+        } else {
+          // Fall back to clicking if we couldn't get the URL
+          const firstChat = chatItems.first();
+          console.log(`Clicking on first chat to load messages (selector: ${matchedChatSelector})`);
+          await firstChat.click();
+        }
+
+        // Wait for the chat to load
+        await ctx.page.waitForTimeout(3000);
+        await waitForPageReady(ctx.page, GEMINI_HYDRATION_MS);
+
+        // Verify URL changed to a chat URL
+        const currentUrl = ctx.page.url();
+        const isChatUrl = currentUrl.includes('/app/');
+        console.log(`Navigated to URL: ${currentUrl}, is chat URL: ${isChatUrl}`);
+
+        // Look for message containers using button-based detection
+        // Gemini doesn't use data-message-role attributes. Instead, messages have specific action buttons:
+        // - User messages: Have "Edit" button and "Copy prompt" button
+        // - Model messages: Have "Good response", "Bad response", "Copy", "Redo" buttons
+        //
+        // The "Edit" button is unique to user prompts
+        // The "Good response" / "Bad response" buttons are unique to model responses
+
+        let userMessageCount = 0;
+        let modelMessageCount = 0;
+        let userMessageSelector = '';
+        let modelMessageSelector = '';
+
+        // Wait a bit more for messages to render
+        await ctx.page.waitForTimeout(2000);
+
+        // Strategy 1: Button-based detection (most reliable)
+        // User messages have an "Edit" button (for editing the prompt)
+        try {
+          const editButtons = ctx.page.locator(
+            'button:has-text("Edit"), button[aria-label="Edit"]',
+          );
+          const count = await editButtons.count();
+          if (count > 0) {
+            userMessageCount = count;
+            userMessageSelector = 'button:has-text("Edit")';
+            console.log(`Found ${count} user messages via Edit button detection`);
+          }
+        } catch {
+          // Selector not found
+        }
+
+        // Model messages have "Good response" and "Bad response" feedback buttons
+        try {
+          const feedbackButtons = ctx.page.locator(
+            'button:has-text("Good response"), button[aria-label="Good response"]',
+          );
+          const count = await feedbackButtons.count();
+          if (count > 0) {
+            modelMessageCount = count;
+            modelMessageSelector = 'button:has-text("Good response")';
+            console.log(`Found ${count} model messages via feedback button detection`);
+          }
+        } catch {
+          // Selector not found
+        }
+
+        // Strategy 2: Fallback to data-message-role if button detection failed
+        if (userMessageCount === 0) {
+          const userMessageSelectors = [
+            '[data-message-role="user"]',
+            '[data-testid="user-message"]',
+          ];
+
+          for (const selector of userMessageSelectors) {
+            try {
+              const elements = ctx.page.locator(selector);
+              const count = await elements.count();
+              if (count > 0) {
+                userMessageCount = count;
+                userMessageSelector = selector;
+                console.log(`Found ${count} user messages via selector: ${selector}`);
+                break;
+              }
+            } catch {
+              // Selector not found, continue
+            }
+          }
+        }
+
+        if (modelMessageCount === 0) {
+          const modelMessageSelectors = [
+            '[data-message-role="model"]',
+            '[data-testid="model-message"]',
+            '[data-testid="response-container"]',
+          ];
+
+          for (const selector of modelMessageSelectors) {
+            try {
+              const elements = ctx.page.locator(selector);
+              const count = await elements.count();
+              if (count > 0) {
+                modelMessageCount = count;
+                modelMessageSelector = selector;
+                console.log(`Found ${count} model messages via selector: ${selector}`);
+                break;
+              }
+            } catch {
+              // Selector not found, continue
+            }
+          }
+        }
+
+        const totalMessages = userMessageCount + modelMessageCount;
+        console.log(
+          `Total messages loaded: ${totalMessages} (user: ${userMessageCount}, model: ${modelMessageCount})`,
+        );
+
+        // Verify we found at least some messages in the loaded chat
+        // A valid chat should have at least one message pair (user + model)
+        expect(totalMessages).toBeGreaterThan(0);
+        console.log(
+          `Successfully loaded chat with messages. User selector: ${userMessageSelector}, Model selector: ${modelMessageSelector}`,
+        );
+      } finally {
+        if (ctx) {
+          await closeLiveTestContext(ctx);
+        }
+      }
+    });
   });
 
   /**

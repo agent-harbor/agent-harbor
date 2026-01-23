@@ -589,6 +589,157 @@ test.describe('M-Live-Grok: Grok Live Integration Tests', () => {
         }
       }
     });
+
+    /**
+     * Test that we can load and read messages from an existing chat.
+     * This test navigates to an existing chat and verifies that messages are loaded.
+     * This is a READ-ONLY test - it only navigates and reads, does not submit prompts.
+     *
+     * Milestone: M-2 (Load Chat Messages)
+     *
+     * Selectors tested:
+     * - Chat navigation: a[href^="/chat/"]
+     * - User messages: [data-message-role="user"]
+     * - Assistant messages: [data-message-role="assistant"]
+     */
+    test('can load and read messages from existing chat', async () => {
+      if (!skipIfNotReady()) return;
+
+      let ctx: LiveTestContext | undefined;
+
+      try {
+        ctx = await createLiveTestContext({
+          headless: false,
+          timeout: GROK_TIMEOUT_MS,
+        });
+
+        await ctx.page.goto(GROK_URL, {
+          waitUntil: 'domcontentloaded',
+          timeout: GROK_TIMEOUT_MS,
+        });
+
+        await waitForPageReady(ctx.page, GROK_HYDRATION_MS);
+
+        // Check login state and skip if not logged in
+        await checkLoginState(ctx);
+        requireLogin();
+
+        // Look for chat item links in the sidebar
+        // Grok uses /chat/{id} pattern for chat URLs
+        const chatItemSelectors = ['a[href^="/chat/"]', '[data-testid="conversation-item"]'];
+
+        let chatItems = null;
+        let chatCount = 0;
+        let matchedChatSelector = '';
+
+        for (const selector of chatItemSelectors) {
+          try {
+            const elements = ctx.page.locator(selector);
+            const count = await elements.count();
+            if (count > 0) {
+              chatItems = elements;
+              chatCount = count;
+              matchedChatSelector = selector;
+              console.log(`Found ${count} chats via selector: ${selector}`);
+              break;
+            }
+          } catch {
+            // Selector not found, continue
+          }
+        }
+
+        // If no existing chats, skip with a note (not a failure)
+        if (chatCount === 0 || !chatItems) {
+          console.log(
+            'No existing chats found - skipping message loading test (valid for new accounts)',
+          );
+          test.skip(true, 'No existing chats to load messages from');
+          return;
+        }
+
+        // Click on the first chat to navigate to it
+        const firstChat = chatItems.first();
+        console.log(`Clicking on first chat to load messages (selector: ${matchedChatSelector})`);
+        await firstChat.click();
+
+        // Wait for the chat to load
+        await ctx.page.waitForTimeout(2000);
+        await waitForPageReady(ctx.page, GROK_HYDRATION_MS);
+
+        // Verify URL changed to a chat URL
+        const currentUrl = ctx.page.url();
+        const isChatUrl = currentUrl.includes('/chat/');
+        console.log(`Navigated to URL: ${currentUrl}, is chat URL: ${isChatUrl}`);
+
+        // Look for message containers
+        // Grok uses data-message-role attribute for message identification
+        const userMessageSelectors = [
+          '[data-message-role="user"]',
+          '[data-testid="user-message"]',
+          '.message-user',
+        ];
+
+        const assistantMessageSelectors = [
+          '[data-message-role="assistant"]',
+          '[data-testid="assistant-message"]',
+          '[data-testid="response-container"]',
+          '.grok-response',
+        ];
+
+        let userMessageCount = 0;
+        let assistantMessageCount = 0;
+        let userMessageSelector = '';
+        let assistantMessageSelector = '';
+
+        // Find user messages
+        for (const selector of userMessageSelectors) {
+          try {
+            const elements = ctx.page.locator(selector);
+            const count = await elements.count();
+            if (count > 0) {
+              userMessageCount = count;
+              userMessageSelector = selector;
+              console.log(`Found ${count} user messages via selector: ${selector}`);
+              break;
+            }
+          } catch {
+            // Selector not found, continue
+          }
+        }
+
+        // Find assistant messages
+        for (const selector of assistantMessageSelectors) {
+          try {
+            const elements = ctx.page.locator(selector);
+            const count = await elements.count();
+            if (count > 0) {
+              assistantMessageCount = count;
+              assistantMessageSelector = selector;
+              console.log(`Found ${count} assistant messages via selector: ${selector}`);
+              break;
+            }
+          } catch {
+            // Selector not found, continue
+          }
+        }
+
+        const totalMessages = userMessageCount + assistantMessageCount;
+        console.log(
+          `Total messages loaded: ${totalMessages} (user: ${userMessageCount}, assistant: ${assistantMessageCount})`,
+        );
+
+        // Verify we found at least some messages in the loaded chat
+        // A valid chat should have at least one message pair (user + assistant)
+        expect(totalMessages).toBeGreaterThan(0);
+        console.log(
+          `Successfully loaded chat with messages. User selector: ${userMessageSelector}, Assistant selector: ${assistantMessageSelector}`,
+        );
+      } finally {
+        if (ctx) {
+          await closeLiveTestContext(ctx);
+        }
+      }
+    });
   });
 
   /**

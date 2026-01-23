@@ -107,11 +107,20 @@ test.describe('M-Live-ChatGPT: ChatGPT Live Integration Tests', () => {
     }
 
     // Try multiple selectors for the profile/login indicator
+    // ChatGPT shows email in a child element of the profile button, not in aria-label
     const profileSelectors = [
+      // Primary: Chat history nav (only visible when logged in)
+      'nav[aria-label="Chat history"]',
+      // Profile button with "Open profile menu" text
+      'button:has-text("Open profile menu")',
+      // Elements containing email patterns (common email domains)
+      '*:has-text("@gmail.com")',
+      '*:has-text("@outlook.com")',
+      '*:has-text("@yahoo.com")',
+      // aria-label selector as fallback
       'button[aria-label="Open profile menu"]',
-      'button:has-text("@")',
+      // data-testid from adapter selectors
       '[data-testid="profile-button"]',
-      'img[alt*="User"]',
     ];
 
     for (const selector of profileSelectors) {
@@ -175,16 +184,20 @@ test.describe('M-Live-ChatGPT: ChatGPT Live Integration Tests', () => {
         await waitForPageReady(ctx.page, CHATGPT_HYDRATION_MS);
 
         // Try multiple selectors for the profile/login indicator
-        // These are based on the Browser-Automation-Development-Guide.md
+        // ChatGPT shows email in a child element of the profile button
+        // The button's accessible name is "Open profile menu" but email is nested
         const profileSelectors = [
-          // Primary: aria-label selector from guide
+          // Primary: Look for any element containing an email pattern
+          // This works because logged-in users see their email in the sidebar
+          '*:has-text("@gmail.com"), *:has-text("@outlook.com"), *:has-text("@yahoo.com")',
+          // Alternative: button with specific accessible name
+          'button:has-text("Open profile menu")',
+          // aria-label selector
           'button[aria-label="Open profile menu"]',
-          // Fallback: button containing email indicator
-          'button:has-text("@")',
           // data-testid from adapter selectors
           '[data-testid="profile-button"]',
-          // Image alt selector from adapter
-          'img[alt*="User"]',
+          // Chat history nav (only visible when logged in)
+          'nav[aria-label="Chat history"]',
         ];
 
         let foundProfileIndicator = false;
@@ -236,34 +249,52 @@ test.describe('M-Live-ChatGPT: ChatGPT Live Integration Tests', () => {
 
         await waitForPageReady(ctx.page, CHATGPT_HYDRATION_MS);
 
-        // Look for email pattern in any button (profile button contains email)
-        // The profile button text should contain an @ symbol for email
+        // Look for email pattern anywhere in the page
+        // ChatGPT shows the user's email in the sidebar profile area
         const emailPattern = /@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
-
-        // Try to find the profile menu button
-        const profileButton = ctx.page
-          .locator('button[aria-label="Open profile menu"], button:has-text("@")')
-          .first();
 
         let userIdentifier: string | null = null;
 
+        // Strategy 1: Look for email text directly in any element
+        // The email is visible in the sidebar profile button area
         try {
-          const isVisible = await profileButton.isVisible({ timeout: 5000 });
-          if (isVisible) {
-            const buttonText = await profileButton.textContent();
-            if (buttonText) {
-              // Check if it contains an email
-              const emailMatch = buttonText.match(emailPattern);
+          // Find any element containing an @ symbol that looks like an email
+          const emailElements = ctx.page.locator(
+            '*:has-text("@gmail.com"), *:has-text("@outlook.com"), *:has-text("@yahoo.com"), *:has-text("@hotmail.com")',
+          );
+          const count = await emailElements.count();
+          if (count > 0) {
+            const text = await emailElements.first().textContent();
+            if (text) {
+              const emailMatch = text.match(emailPattern);
               if (emailMatch) {
                 userIdentifier = emailMatch[0];
-              } else if (buttonText.trim().length > 0) {
-                // Might be a username instead
-                userIdentifier = buttonText.trim();
               }
             }
           }
         } catch {
-          // Button not found or not visible
+          // Element not found
+        }
+
+        // Strategy 2: Try to find the profile button and extract text from it
+        if (!userIdentifier) {
+          try {
+            const profileButton = ctx.page.locator('button:has-text("Open profile menu")').first();
+            const isVisible = await profileButton.isVisible({ timeout: 3000 });
+            if (isVisible) {
+              const buttonText = await profileButton.textContent();
+              if (buttonText) {
+                const emailMatch = buttonText.match(emailPattern);
+                if (emailMatch) {
+                  userIdentifier = emailMatch[0];
+                } else if (buttonText.trim().length > 0) {
+                  userIdentifier = buttonText.trim();
+                }
+              }
+            }
+          } catch {
+            // Button not found
+          }
         }
 
         // User identifier should be found
@@ -547,6 +578,156 @@ test.describe('M-Live-ChatGPT: ChatGPT Live Integration Tests', () => {
         // We just verify we can query for them
         console.log(`Total chats found in sidebar: ${chatCount}`);
         expect(chatCount).toBeGreaterThanOrEqual(0);
+      } finally {
+        if (ctx) {
+          await closeLiveTestContext(ctx);
+        }
+      }
+    });
+
+    /**
+     * Test that we can load and read messages from an existing chat.
+     * This test navigates to an existing chat and verifies that messages are loaded.
+     * This is a READ-ONLY test - it only navigates and reads, does not submit prompts.
+     *
+     * Milestone: M-2 (Load Chat Messages)
+     *
+     * Selectors tested:
+     * - Chat navigation: a[href^="/c/"]
+     * - User messages: [data-message-author-role="user"]
+     * - Assistant messages: [data-message-author-role="assistant"]
+     */
+    test('can load and read messages from existing chat', async () => {
+      if (!skipIfNotReady()) return;
+
+      let ctx: LiveTestContext | undefined;
+
+      try {
+        ctx = await createLiveTestContext({
+          headless: false,
+          timeout: CHATGPT_TIMEOUT_MS,
+        });
+
+        await ctx.page.goto(CHATGPT_URL, {
+          waitUntil: 'domcontentloaded',
+          timeout: CHATGPT_TIMEOUT_MS,
+        });
+
+        await waitForPageReady(ctx.page, CHATGPT_HYDRATION_MS);
+
+        // Check login state and skip if not logged in
+        await checkLoginState(ctx);
+        requireLogin();
+
+        // Look for chat item links in the sidebar
+        // ChatGPT uses /c/{uuid} pattern for chat URLs
+        const chatItemSelectors = ['a[href^="/c/"]', '[data-testid="conversation-item"]'];
+
+        let chatItems = null;
+        let chatCount = 0;
+        let matchedChatSelector = '';
+
+        for (const selector of chatItemSelectors) {
+          try {
+            const elements = ctx.page.locator(selector);
+            const count = await elements.count();
+            if (count > 0) {
+              chatItems = elements;
+              chatCount = count;
+              matchedChatSelector = selector;
+              console.log(`Found ${count} chats via selector: ${selector}`);
+              break;
+            }
+          } catch {
+            // Selector not found, continue
+          }
+        }
+
+        // If no existing chats, skip with a note (not a failure)
+        if (chatCount === 0 || !chatItems) {
+          console.log(
+            'No existing chats found - skipping message loading test (valid for new accounts)',
+          );
+          test.skip(true, 'No existing chats to load messages from');
+          return;
+        }
+
+        // Click on the first chat to navigate to it
+        const firstChat = chatItems.first();
+        console.log(`Clicking on first chat to load messages (selector: ${matchedChatSelector})`);
+        await firstChat.click();
+
+        // Wait for the chat to load
+        await ctx.page.waitForTimeout(2000);
+        await waitForPageReady(ctx.page, CHATGPT_HYDRATION_MS);
+
+        // Verify URL changed to a chat URL
+        const currentUrl = ctx.page.url();
+        const isChatUrl = currentUrl.includes('/c/');
+        console.log(`Navigated to URL: ${currentUrl}, is chat URL: ${isChatUrl}`);
+
+        // Look for message containers
+        const userMessageSelectors = [
+          '[data-message-author-role="user"]',
+          '[data-testid="user-message"]',
+          'article:has-text("You said")',
+        ];
+
+        const assistantMessageSelectors = [
+          '[data-message-author-role="assistant"]',
+          '[data-testid="assistant-message"]',
+          'article:has-text("ChatGPT said")',
+          '.agent-turn',
+        ];
+
+        let userMessageCount = 0;
+        let assistantMessageCount = 0;
+        let userMessageSelector = '';
+        let assistantMessageSelector = '';
+
+        // Find user messages
+        for (const selector of userMessageSelectors) {
+          try {
+            const elements = ctx.page.locator(selector);
+            const count = await elements.count();
+            if (count > 0) {
+              userMessageCount = count;
+              userMessageSelector = selector;
+              console.log(`Found ${count} user messages via selector: ${selector}`);
+              break;
+            }
+          } catch {
+            // Selector not found, continue
+          }
+        }
+
+        // Find assistant messages
+        for (const selector of assistantMessageSelectors) {
+          try {
+            const elements = ctx.page.locator(selector);
+            const count = await elements.count();
+            if (count > 0) {
+              assistantMessageCount = count;
+              assistantMessageSelector = selector;
+              console.log(`Found ${count} assistant messages via selector: ${selector}`);
+              break;
+            }
+          } catch {
+            // Selector not found, continue
+          }
+        }
+
+        const totalMessages = userMessageCount + assistantMessageCount;
+        console.log(
+          `Total messages loaded: ${totalMessages} (user: ${userMessageCount}, assistant: ${assistantMessageCount})`,
+        );
+
+        // Verify we found at least some messages in the loaded chat
+        // A valid chat should have at least one message pair (user + assistant)
+        expect(totalMessages).toBeGreaterThan(0);
+        console.log(
+          `Successfully loaded chat with messages. User selector: ${userMessageSelector}, Assistant selector: ${assistantMessageSelector}`,
+        );
       } finally {
         if (ctx) {
           await closeLiveTestContext(ctx);
