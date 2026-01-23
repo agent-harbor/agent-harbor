@@ -388,8 +388,100 @@ The GitHub Actions workflow (`.github/workflows/gui-tests.yml`) runs:
 
 On test failure, recordings are uploaded as artifacts and retained for 7 days.
 
+## Browser Automation Live Tests
+
+The browser automation adapters have live integration tests that verify login detection, chat interface identification, and UI interactions against real cloud AI services. These tests use Playwright with a real browser.
+
+### Quick Reference
+
+```bash
+# One-shot execution (starts/stops compositor per run)
+just test-live-nested              # Headless (invisible)
+just test-live-nested-window       # Visible compositor window
+just test-live-nested-stream       # Headless + mpv live preview
+just test-live-nested-record       # Headless + video recording
+
+# Development workflow (persistent compositor)
+just test-live-compositor-start-window  # Start visible compositor
+just test-live-dev                       # Run tests (auto-detects compositor)
+just test-live-compositor-stop           # Stop when done
+```
+
+### Persistent Compositor for Development
+
+For iterative test development, use a persistent compositor that stays running while you run tests multiple times:
+
+```bash
+# Start the compositor (choose one mode)
+just test-live-compositor-start          # Headless mode
+just test-live-compositor-start-window   # Visible window mode
+
+# Check status
+just test-live-compositor-status
+
+# Run tests (auto-detects running compositor)
+just test-live-dev                       # All services
+just test-live-dev-service claude        # Single service (claude, chatgpt, gemini, grok)
+
+# Dynamic video recording (without restarting compositor)
+just test-live-compositor-record-start
+just test-live-dev-service claude
+just test-live-compositor-record-stop
+
+# Stop when done
+just test-live-compositor-stop
+```
+
+**Workspace isolation:** Each git worktree gets its own compositor instance. State is stored in `.live-test-compositor/` at the worktree root.
+
+### Test Modes
+
+The tests support two modes controlled by environment variables:
+
+| Variable              | Values               | Description                                   |
+| --------------------- | -------------------- | --------------------------------------------- |
+| `LIVE_TESTS_MODE`     | `headless`, `nested` | Browser visibility mode                       |
+| `LIVE_TESTS_READONLY` | `true`, `false`      | Skip tests that write to chat (input prompts) |
+
+Read-only mode is useful for milestone M-Live-1 through M-Live-3 which only require read-only behaviors.
+
+### Direct Script Usage
+
+The persistent compositor can also be controlled directly:
+
+```bash
+# Start/stop
+./scripts/live-test-compositor.sh start [--window]
+./scripts/live-test-compositor.sh stop
+
+# Check status
+./scripts/live-test-compositor.sh status
+
+# Get environment variables to source
+eval "$(./scripts/live-test-compositor.sh env)"
+
+# Video recording
+./scripts/live-test-compositor.sh record start
+./scripts/live-test-compositor.sh record stop
+./scripts/live-test-compositor.sh record status
+```
+
+### Test Location
+
+Live tests are located at:
+
+```
+electron-app/src/main/browser-automation/adapters/__tests__/
+├── live-chatgpt.test.ts
+├── live-claude.test.ts
+├── live-gemini.test.ts
+├── live-grok.test.ts
+└── live-test-utils.ts
+```
+
 ## See Also
 
 - [Headless GUI Testing Status](../../specs/Public/Headless-GUI-Testing-Linux.status.org) - Implementation status and technical details
 - [xvfb-run-test.sh](../../scripts/xvfb-run-test.sh) - X11 wrapper script
 - [wayland-run-test.sh](../../scripts/wayland-run-test.sh) - Wayland wrapper script
+- [live-test-compositor.sh](../../scripts/live-test-compositor.sh) - Persistent compositor for live tests
