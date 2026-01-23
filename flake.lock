@@ -947,11 +947,11 @@
         "validator-ejector": "validator-ejector"
       },
       "locked": {
-        "lastModified": 1769190777,
-        "narHash": "sha256-50JlXZI2+NHfiIdg28kPXAdissTi6q/vWP9KkIIvVDs=",
+        "lastModified": 1769195224,
+        "narHash": "sha256-Z/QqX35cYChTbbU+y+D22h0mgn2vyO8tBQxMmqPKTQo=",
         "ref": "refs/heads/vm-automation-engine",
-        "rev": "04373513e18470c5d1f397d8d0769fc305088ec7",
-        "revCount": 49,
+        "rev": "df4e69a98123db09101d024d2493158e39e0f05e",
+        "revCount": 51,
         "type": "git",
         "url": "file:///home/zahary/metacraft/nixos-modules"
       },
