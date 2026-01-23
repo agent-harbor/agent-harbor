@@ -16,6 +16,7 @@
         ./nix/ah-status-lint.nix
         ./nix/package-sets
         ./nix/packages.nix
+        ./nix/vm-recipes
         ./nix/devshell.nix
       ];
     };

@@ -223,96 +223,14 @@
             chmod -w $out/bin/ah-followerd
           '';
 
-      # VM image fetchers for multi-OS testing
-      isoFetchers = import ./vm-recipes/lib/iso-fetchers.nix { inherit pkgs; };
-
-      # Ubuntu 24.04 (Noble Numbat) cloud image
-      # URL: https://cloud-images.ubuntu.com/releases/noble/release/
-      # SHA256 verified on 2025-01-21
-      ubuntu-cloud-image-2404 = isoFetchers.fetchUbuntuCloudImage {
-        version = "24.04";
-        codename = "noble";
-        sha256 = "2b5f90ffe8180def601c021c874e55d8303e8bcbfc66fee2b94414f43ac5eb1f";
-      };
-
-      # Ubuntu 22.04 (Jammy Jellyfish) cloud image
-      # URL: https://cloud-images.ubuntu.com/releases/jammy/release/
-      # SHA256 verified on 2025-01-21
-      ubuntu-cloud-image-2204 = isoFetchers.fetchUbuntuCloudImage {
-        version = "22.04";
-        codename = "jammy";
-        sha256 = "2cbbe814d84c9dc7d749ea0afda924d9e26f771a3f824b48f33cf3a438a21f4b";
-      };
-
-      # Linux VM builders for multi-OS testing (Linux only)
-      linuxVMBuilder = if isLinux then import ./vm-recipes/builders/linux { inherit pkgs lib; } else null;
-
-      # Ubuntu 24.04 VM with cloud-init for testing
-      # This VM boots Ubuntu 24.04 with SSH access on port 2224
-      # User: agent (key-based auth only)
-      # Boot time: <60 seconds
-      ubuntu-2404-vm =
-        if isLinux then
-          linuxVMBuilder.makeLinuxVM {
-            name = "ubuntu-2404-vm";
-            cloudImage = ubuntu-cloud-image-2404;
-            hostname = "ubuntu-follower";
-            username = "agent";
-            sshPort = 2224;
-            memory = 2048;
-            cpus = 2;
-            diskSize = "20G";
-          }
-        else
-          null;
-
-      # Ubuntu 24.04 VM with Nix pre-installed via cloud-init
-      # This VM extends ubuntu-2404-vm with automatic Nix installation
-      # during first boot via cloud-init. Nix is installed in multi-user
-      # mode with nix-daemon service running.
-      # User: agent (key-based auth only)
-      # Boot time: <90 seconds (includes Nix installation)
-      ubuntu-2404-vm-with-nix =
-        if isLinux then
-          linuxVMBuilder.makeLinuxVM {
-            name = "ubuntu-2404-vm-with-nix";
-            cloudImage = ubuntu-cloud-image-2404;
-            hostname = "ubuntu-follower";
-            username = "agent";
-            sshPort = 2224;
-            memory = 2048;
-            cpus = 2;
-            diskSize = "20G";
-            installNix = true;
-          }
-        else
-          null;
-
-      # Ubuntu 24.04 VM with Nix and ah-followerd pre-installed
-      # This VM extends ubuntu-2404-vm-with-nix with the ah-followerd binary
-      # deployed to /usr/local/bin/ah-followerd during cloud-init.
-      # The binary is installed with correct permissions (755) and ownership (root:root).
-      # User: agent (key-based auth only)
-      # Boot time: <90 seconds (includes Nix installation + binary deployment)
-      ubuntu-2404-vm-with-followerd =
-        if isLinux then
-          linuxVMBuilder.makeLinuxVM {
-            name = "ubuntu-2404-vm-with-followerd";
-            cloudImage = ubuntu-cloud-image-2404;
-            hostname = "ubuntu-follower";
-            username = "agent";
-            sshPort = 2224;
-            memory = 2048;
-            cpus = 2;
-            diskSize = "20G";
-            installNix = true;
-            ahFollowerdPath = "${ah-followerd-binary}/bin/ah-followerd";
-          }
-        else
-          null;
-
     in
     {
+      # Expose ah-followerd via legacyPackages so it can be consumed by other modules
+      # (e.g., ubuntu-vms.nix) without causing infinite recursion through config.packages
+      legacyPackages = {
+        ah-followerd = ah-followerd-binary;
+      };
+
       packages = {
         ah = ah-binary;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
@@ -321,23 +239,7 @@
         sandbox-tools = sandbox-tools;
         pjdfstest = pjdfstest;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
-        claude-with-playwright = self'.legacyPackages.claude-with-playwright;
-        ubuntu-cloud-image-2404 = ubuntu-cloud-image-2404;
-        ubuntu-cloud-image-2204 = ubuntu-cloud-image-2204;
         default = ah-binary;
-      }
-      // (if isLinux && ubuntu-2404-vm != null then { ubuntu-2404-vm = ubuntu-2404-vm; } else { })
-      // (
-        if isLinux && ubuntu-2404-vm-with-nix != null then
-          { ubuntu-2404-vm-with-nix = ubuntu-2404-vm-with-nix; }
-        else
-          { }
-      )
-      // (
-        if isLinux && ubuntu-2404-vm-with-followerd != null then
-          { ubuntu-2404-vm-with-followerd = ubuntu-2404-vm-with-followerd; }
-        else
-          { }
-      );
+      };
     };
 }

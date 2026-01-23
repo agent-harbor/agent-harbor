@@ -1,0 +1,109 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Flake-parts module for VM recipes used in multi-OS testing.
+#
+# This module defines packages for multi-OS fleet testing infrastructure,
+# including cloud images, VM builders, and related utilities.
+#
+# Structure:
+#   ./lib/           - Helper functions (iso-fetchers, etc.)
+#   ./builders/      - OS-specific VM builders (linux/, darwin/, windows/)
+#   ./profiles/      - Reusable VM configuration profiles (future)
+#
+# See specs/Public/VM-Recipes-for-Multi-OS-Testing.md for architecture details.
+
+{ lib, ... }:
+{
+  perSystem =
+    { pkgs, config, ... }:
+    let
+      inherit (pkgs.stdenv.hostPlatform) isLinux;
+
+      # VM image fetchers for multi-OS testing
+      isoFetchers = import ./lib/iso-fetchers.nix { inherit pkgs; };
+
+      # Ubuntu 24.04 (Noble Numbat) cloud image
+      # URL: https://cloud-images.ubuntu.com/releases/noble/release/
+      # SHA256 verified on 2025-01-21
+      ubuntu-cloud-image-2404 = isoFetchers.fetchUbuntuCloudImage {
+        version = "24.04";
+        codename = "noble";
+        sha256 = "2b5f90ffe8180def601c021c874e55d8303e8bcbfc66fee2b94414f43ac5eb1f";
+      };
+
+      # Ubuntu 22.04 (Jammy Jellyfish) cloud image
+      # URL: https://cloud-images.ubuntu.com/releases/jammy/release/
+      # SHA256 verified on 2025-01-21
+      ubuntu-cloud-image-2204 = isoFetchers.fetchUbuntuCloudImage {
+        version = "22.04";
+        codename = "jammy";
+        sha256 = "2cbbe814d84c9dc7d749ea0afda924d9e26f771a3f824b48f33cf3a438a21f4b";
+      };
+
+      # Linux VM builders for multi-OS testing (Linux only)
+      # Due to Nix laziness, this is only evaluated when actually used on Linux.
+      linuxVMBuilder = import ./builders/linux { inherit pkgs lib; };
+
+      # Ubuntu 24.04 VM with cloud-init for testing
+      # This VM boots Ubuntu 24.04 with SSH access on port 2224
+      # User: agent (key-based auth only)
+      # Boot time: <60 seconds
+      ubuntu-2404-vm = linuxVMBuilder.makeLinuxVM {
+        name = "ubuntu-2404-vm";
+        cloudImage = ubuntu-cloud-image-2404;
+        hostname = "ubuntu-follower";
+        username = "agent";
+        sshPort = 2224;
+        memory = 2048;
+        cpus = 2;
+        diskSize = "20G";
+      };
+
+      # Ubuntu 24.04 VM with Nix pre-installed via cloud-init
+      # This VM extends ubuntu-2404-vm with automatic Nix installation
+      # during first boot via cloud-init. Nix is installed in multi-user
+      # mode with nix-daemon service running.
+      # User: agent (key-based auth only)
+      # Boot time: <90 seconds (includes Nix installation)
+      ubuntu-2404-vm-with-nix = linuxVMBuilder.makeLinuxVM {
+        name = "ubuntu-2404-vm-with-nix";
+        cloudImage = ubuntu-cloud-image-2404;
+        hostname = "ubuntu-follower";
+        username = "agent";
+        sshPort = 2224;
+        memory = 2048;
+        cpus = 2;
+        diskSize = "20G";
+        installNix = true;
+      };
+
+      # Ubuntu 24.04 VM with Nix and ah-followerd pre-installed
+      # This VM extends ubuntu-2404-vm-with-nix with the ah-followerd binary
+      # deployed to /usr/local/bin/ah-followerd during cloud-init.
+      # The binary is installed with correct permissions (755) and ownership (root:root).
+      # User: agent (key-based auth only)
+      # Boot time: <90 seconds (includes Nix installation + binary deployment)
+      ubuntu-2404-vm-with-followerd = linuxVMBuilder.makeLinuxVM {
+        name = "ubuntu-2404-vm-with-followerd";
+        cloudImage = ubuntu-cloud-image-2404;
+        hostname = "ubuntu-follower";
+        username = "agent";
+        sshPort = 2224;
+        memory = 2048;
+        cpus = 2;
+        diskSize = "20G";
+        installNix = true;
+        ahFollowerdPath = "${config.legacyPackages.ah-followerd}/bin/ah-followerd";
+      };
+
+    in
+    {
+      packages = {
+        inherit ubuntu-cloud-image-2404 ubuntu-cloud-image-2204;
+      }
+      // lib.optionalAttrs isLinux {
+        inherit ubuntu-2404-vm ubuntu-2404-vm-with-nix ubuntu-2404-vm-with-followerd;
+      };
+    };
+}

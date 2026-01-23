@@ -6,18 +6,17 @@
 # This module defines the Python environment with all required packages,
 # as well as standalone Python tools needed for the development shell.
 
-{ inputs, ... }:
+{ ... }:
 {
   perSystem =
     {
       pkgs,
       inputs',
-      config,
       ...
     }:
     let
       # CodeTracer Python recorder package from external flake input
-      codetracerPythonRecorder = inputs'.codetracer-python-recorder.packages.codetracer-python-recorder;
+      inherit (inputs'.codetracer-python-recorder.packages) codetracer-python-recorder;
 
       # Python environment with all required packages for development
       pythonEnv = pkgs.python3.withPackages (ps: [
@@ -26,14 +25,14 @@
         ps.ptyprocess
         ps.pytest
         ps.pyzmq
-        codetracerPythonRecorder
+        codetracer-python-recorder
       ]);
 
     in
     {
       legacyPackages = {
         # CodeTracer Python recorder (exposed separately for use in packages.nix)
-        inherit codetracerPythonRecorder;
+        inherit codetracer-python-recorder;
 
         # Complete Python environment for the devShell
         inherit pythonEnv;

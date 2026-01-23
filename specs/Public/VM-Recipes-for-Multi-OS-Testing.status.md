@@ -36,7 +36,7 @@ nix build .#ubuntu-cloud-image-2404
 **Key Files**:
 
 - `/nix/vm-recipes/lib/iso-fetchers.nix`: Core fetcher implementation
-- `/flake.nix`: Package exposure (lines 277-296, 306-307)
+- `/nix/vm-recipes/default.nix`: Flake-parts module exposing VM packages
 
 **Verified Results**:
 
@@ -94,7 +94,7 @@ ssh -p 2224 -o StrictHostKeyChecking=no agent@localhost echo ready
 
 - `/nix/vm-recipes/builders/linux/cloud-init.nix`: Cloud-init configuration generator
 - `/nix/vm-recipes/builders/linux/default.nix`: Linux VM builder with `makeLinuxVM` function
-- `/flake.nix`: Package exposure (lines 305-311, 328)
+- `/nix/vm-recipes/default.nix`: Flake-parts module exposing VM packages
 
 **Verified Results**:
 
@@ -154,9 +154,9 @@ ssh -p 2224 agent@localhost 'ls -ld /nix/store'
 
 **Key Files**:
 
-- `/nix/vm-recipes/builders/linux/cloud-init.nix`: Added Nix installation via cloud-init (lines 40, 81-149)
-- `/nix/vm-recipes/builders/linux/default.nix`: Added `installNix` parameter (lines 42, 69, 245, 269, 271-276)
-- `/flake.nix`: Added `ubuntu-2404-vm-with-nix` package (lines 321-341, 356-362)
+- `/nix/vm-recipes/builders/linux/cloud-init.nix`: Added Nix installation via cloud-init
+- `/nix/vm-recipes/builders/linux/default.nix`: Added `installNix` parameter
+- `/nix/vm-recipes/default.nix`: Flake-parts module exposing `ubuntu-2404-vm-with-nix` package
 
 **Verified Results**:
 
@@ -198,7 +198,7 @@ ssh -p 2224 agent@localhost 'ls -ld /nix/store'
 
 - Update `cloud-init.nix` to deploy ah-followerd binary via write_files module
 - Update `default.nix` to accept ahFollowerdPath parameter
-- Update `flake.nix` to build ah-followerd with patchelf for portability
+- Build ah-followerd with patchelf for portability (in `nix/packages.nix`)
 - Nix package: `packages.x86_64-linux.ubuntu-2404-vm-with-followerd`
 
 ### Verification
@@ -220,9 +220,10 @@ ssh -p 2224 -o StrictHostKeyChecking=no -i ./result/ssh-key/id_ed25519 agent@loc
 
 **Key Files**:
 
-- `/nix/vm-recipes/builders/linux/cloud-init.nix`: Added ahFollowerdPath parameter and write_files section (lines 23, 43, 46-104)
-- `/nix/vm-recipes/builders/linux/default.nix`: Added ahFollowerdPath parameter to makeLinuxVM (lines 43, 60, 72, 79, 81, 224-227, 256, 280)
-- `/flake.nix`: Added ah-followerd build with patchelf wrapper (lines 251-305) and ubuntu-2404-vm-with-followerd package (lines 398-419, 442-446)
+- `/nix/vm-recipes/builders/linux/cloud-init.nix`: Added ahFollowerdPath parameter and write_files section
+- `/nix/vm-recipes/builders/linux/default.nix`: Added ahFollowerdPath parameter to makeLinuxVM
+- `/nix/packages.nix`: ah-followerd build with patchelf wrapper, exposed via legacyPackages
+- `/nix/vm-recipes/default.nix`: Flake-parts module exposing `ubuntu-2404-vm-with-followerd` package
 
 **Verified Results**:
 
