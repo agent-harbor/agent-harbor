@@ -40,6 +40,9 @@ impl MigrationManager {
         if current_version < 5 {
             Self::apply_migration_5(conn)?;
         }
+        if current_version < 6 {
+            Self::apply_migration_6(conn)?;
+        }
 
         Ok(())
     }
@@ -272,6 +275,36 @@ impl MigrationManager {
 
         // Record the migration
         conn.execute("INSERT INTO schema_migrations (version) VALUES (5)", [])?;
+
+        Ok(())
+    }
+
+    /// Apply migration version 6 - add repository_id to drafts table
+    ///
+    /// This migration adds a repository_id column to the drafts table to link
+    /// draft tasks to the repository catalog. This enables:
+    /// - Persistence of repository selection across TUI restarts
+    /// - Detection of missing repositories when loading drafts
+    /// - Proper integration with the multi-repository support feature
+    ///
+    /// Related spec: specs/Public/Multi-Repository-Support.md (Milestone 4.3)
+    fn apply_migration_6(conn: &Connection) -> crate::Result<()> {
+        conn.execute_batch(
+            r#"
+            -- Add repository_id column to link drafts to repository_catalog
+            -- This is nullable to support drafts created before multi-repo support
+            ALTER TABLE drafts ADD COLUMN repository_id TEXT
+                REFERENCES repository_catalog(id) ON DELETE SET NULL;
+
+            -- Add index for looking up drafts by repository
+            CREATE INDEX IF NOT EXISTS idx_drafts_repository_id 
+                ON drafts(repository_id)
+                WHERE repository_id IS NOT NULL;
+            "#,
+        )?;
+
+        // Record the migration
+        conn.execute("INSERT INTO schema_migrations (version) VALUES (6)", [])?;
 
         Ok(())
     }

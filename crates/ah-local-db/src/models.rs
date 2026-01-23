@@ -169,6 +169,11 @@ pub struct DraftRecord {
     pub models: String, // JSON string
     pub created_at: String,
     pub updated_at: String,
+    /// Repository ID linking to the repository_catalog table.
+    /// This enables proper tracking of which cataloged repository a draft belongs to.
+    /// If None, the draft was created before multi-repository support or the repository
+    /// was removed from the catalog.
+    pub repository_id: Option<String>,
 }
 
 /// Database operations for repositories.
@@ -726,8 +731,8 @@ impl<'a> DraftStore<'a> {
     pub fn insert(&self, record: &DraftRecord) -> crate::Result<()> {
         self.conn.execute(
             r#"
-            INSERT INTO drafts (id, description, repository, branch, models, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO drafts (id, description, repository, branch, models, created_at, updated_at, repository_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             "#,
             params![
                 record.id,
@@ -736,7 +741,8 @@ impl<'a> DraftStore<'a> {
                 record.branch,
                 record.models,
                 record.created_at,
-                record.updated_at
+                record.updated_at,
+                record.repository_id
             ],
         )?;
         Ok(())
@@ -745,7 +751,7 @@ impl<'a> DraftStore<'a> {
     pub fn get_by_id(&self, id: &str) -> crate::Result<Option<DraftRecord>> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT id, description, repository, branch, models, created_at, updated_at
+            SELECT id, description, repository, branch, models, created_at, updated_at, repository_id
             FROM drafts WHERE id = ?
             "#,
         )?;
@@ -759,6 +765,7 @@ impl<'a> DraftStore<'a> {
                 models: row.get(4)?,
                 created_at: row.get(5)?,
                 updated_at: row.get(6)?,
+                repository_id: row.get(7)?,
             })
         })?;
 
@@ -772,7 +779,7 @@ impl<'a> DraftStore<'a> {
     pub fn list(&self) -> crate::Result<Vec<DraftRecord>> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT id, description, repository, branch, models, created_at, updated_at
+            SELECT id, description, repository, branch, models, created_at, updated_at, repository_id
             FROM drafts ORDER BY updated_at DESC
             "#,
         )?;
@@ -786,6 +793,7 @@ impl<'a> DraftStore<'a> {
                 models: row.get(4)?,
                 created_at: row.get(5)?,
                 updated_at: row.get(6)?,
+                repository_id: row.get(7)?,
             })
         })?;
 
@@ -799,7 +807,7 @@ impl<'a> DraftStore<'a> {
     pub fn update(&self, record: &DraftRecord) -> crate::Result<()> {
         self.conn.execute(
             r#"
-            UPDATE drafts SET description = ?, repository = ?, branch = ?, models = ?, updated_at = ?
+            UPDATE drafts SET description = ?, repository = ?, branch = ?, models = ?, updated_at = ?, repository_id = ?
             WHERE id = ?
             "#,
             params![
@@ -808,6 +816,7 @@ impl<'a> DraftStore<'a> {
                 record.branch,
                 record.models,
                 record.updated_at,
+                record.repository_id,
                 record.id
             ],
         )?;

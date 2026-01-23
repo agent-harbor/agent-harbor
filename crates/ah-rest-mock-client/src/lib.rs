@@ -213,6 +213,7 @@ impl TaskManager for MockRestClient {
             branch: params.branch().to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             models: params.models().to_vec(),
+            repository_id: None, // Running tasks not linked to catalog in mock
         };
 
         self.tasks.write().await.insert(task_id.clone(), task_info);
@@ -374,6 +375,7 @@ impl TaskManager for MockRestClient {
             branch: branch.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             models: models.to_vec(),
+            repository_id: None, // Mock drafts not linked to catalog
         };
 
         self.drafts.write().await.insert(draft_id.to_string(), draft_info);

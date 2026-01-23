@@ -150,7 +150,7 @@ pub struct TaskEntryControlsViewModel {
 #[derive(Clone)] // Debug and PartialEq removed due to TextArea
 pub struct TaskEntryViewModel {
     pub id: String,                        // Unique identifier for the task entry
-    pub repository: String,                // Repository name
+    pub repository: String,                // Repository name/path (display text)
     pub branch: String,                    // Branch name
     pub selected_agents: Vec<AgentChoice>, // Selected agents
     pub created_at: String,                // Creation timestamp
@@ -175,6 +175,17 @@ pub struct TaskEntryViewModel {
 
     // Autocomplete system
     pub autocomplete: crate::view_model::autocomplete::InlineAutocomplete,
+
+    /// Repository ID linking to the repository catalog.
+    /// This enables proper tracking of which cataloged repository a draft belongs to.
+    /// If None, the draft was created before multi-repository support or the repository
+    /// was removed from the catalog.
+    pub repository_id: Option<String>,
+
+    /// True if `repository_id` references a catalog entry that no longer exists.
+    /// The UI should show a warning indicator when this is true to inform the user
+    /// that the linked repository has been deleted from the catalog.
+    pub repository_catalog_missing: bool,
 }
 
 impl TaskEntryViewModel {

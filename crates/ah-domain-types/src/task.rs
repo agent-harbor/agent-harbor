@@ -140,10 +140,17 @@ pub enum ToolStatus {
 pub struct DraftTask {
     pub id: String,
     pub description: String,
+    /// Human-readable repository path or name (for display purposes)
     pub repository: String,
     pub branch: String,
     pub selected_agents: Vec<AgentChoice>,
     pub created_at: String,
+    /// Repository ID linking to the repository catalog.
+    /// This enables proper tracking of which cataloged repository a draft belongs to.
+    /// If None, the draft was created before multi-repository support or the repository
+    /// was removed from the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<String>,
 }
 
 /// Task execution record - represents executed/running tasks in the domain
@@ -504,6 +511,10 @@ pub struct TaskInfo {
     pub branch: String,
     pub created_at: String,
     pub models: Vec<AgentChoice>,
+    /// Optional reference to the repository catalog entry.
+    /// Present for drafts that have a linked catalog entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<String>,
 }
 
 impl TaskExecution {

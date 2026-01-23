@@ -660,6 +660,7 @@ where
                             branch: draft.branch.unwrap_or_default(),
                             created_at: draft.created_at,
                             models,
+                            repository_id: draft.repository_id,
                         }
                     })
                     .collect();
@@ -701,6 +702,8 @@ where
             models: models_json,
             created_at: now.clone(),
             updated_at: now,
+            // repository_id is set separately when a repository is selected from the catalog
+            repository_id: None,
         };
 
         match self.db_manager.save_draft(&draft_record) {

@@ -88,6 +88,8 @@ fn create_test_draft_card() -> TaskEntryViewModel {
         repositories_enumerator: None,
         branches_enumerator: None,
         autocomplete: InlineAutocomplete::new_for_test(),
+        repository_id: None,
+        repository_catalog_missing: false,
     }
 }
 

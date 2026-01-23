@@ -39,6 +39,8 @@ impl<C: RestApiClient> super::RepositoriesEnumerator for RemoteRepositoriesEnume
                     name: repo.display_name,
                     url: repo.remote_url.to_string(),
                     default_branch: repo.default_branch,
+                    // Remote repositories don't track local access times
+                    last_accessed: 0,
                 })
                 .collect(),
             Err(e) => {

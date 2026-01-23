@@ -8,12 +8,24 @@
 use serde::{Deserialize, Serialize};
 
 /// Repository information
+///
+/// This is the domain type used throughout the application for representing
+/// repository data. It contains essential fields for display and selection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Repository {
+    /// Unique identifier from the repository catalog
     pub id: String,
+    /// Human-readable display name
     pub name: String,
+    /// Remote URL (empty string if local-only)
     pub url: String,
+    /// Current/default branch name
     pub default_branch: String,
+    /// Unix timestamp (seconds since epoch) when the repository was last accessed.
+    /// Used for "recently used" sorting in repository selectors.
+    /// Defaults to 0 if unknown.
+    #[serde(default)]
+    pub last_accessed: i64,
 }
 
 /// Branch information

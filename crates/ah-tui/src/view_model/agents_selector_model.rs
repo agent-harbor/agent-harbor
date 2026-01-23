@@ -88,6 +88,14 @@ use tokio::sync::oneshot;
 use tracing::{debug, trace};
 use uuid;
 
+/// Type alias for repository data returned from async loading:
+/// A tuple of (display names, display-to-info mapping where info = (actual_name, id)).
+/// The display string is used in the modal, while actual_name is the real repo path/name.
+type RepositoryLoadResult = (
+    Vec<String>,
+    std::collections::HashMap<String, (String, String)>,
+);
+
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -1875,6 +1883,7 @@ impl ViewModel {
                     branch: card_branch,
                     selected_agents: card_agents, // Keep the same models
                     created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    repository_id: None, // Will be set when a repository is selected from catalog
                 };
                 let mut new_card = create_draft_card_from_task(
                     empty_draft_task,
@@ -1955,7 +1964,20 @@ impl ViewModel {
                     // Apply selected repository to the current draft card
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         if let Some(card) = self.draft_cards.get_mut(idx) {
-                            card.repository = selected_option;
+                            // Look up the repository info from our mapping
+                            // The mapping stores (actual_name, id) for each display string
+                            if let Some((actual_name, id)) =
+                                self.repository_display_to_info.get(&selected_option)
+                            {
+                                card.repository = actual_name.clone();
+                                card.repository_id = Some(id.clone());
+                            } else {
+                                // Fallback: use display string as-is (shouldn't happen normally)
+                                card.repository = selected_option;
+                                card.repository_id = None;
+                            }
+                            // Clear the missing flag since user just selected a valid repo
+                            card.repository_catalog_missing = false;
                             card.focus_element = CardFocusElement::TaskDescription;
                         }
                     }
@@ -2119,6 +2141,7 @@ impl ViewModel {
             branch,
             selected_agents: models,
             created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            repository_id: None, // Will be set when a repository is selected from catalog
         };
 
         create_draft_card_from_task(
@@ -2531,6 +2554,9 @@ pub struct ViewModel {
 
     // Domain state - available options
     pub available_repositories: Vec<String>,
+    /// Maps repository display string to (actual_name, id) for setting repository fields on draft cards.
+    /// The display string may include icons and formatting, while actual_name is the real repo path.
+    pub repository_display_to_info: std::collections::HashMap<String, (String, String)>,
     pub available_branches: Vec<String>,
     pub available_models: Vec<AgentChoice>,
 
@@ -2550,12 +2576,12 @@ pub struct ViewModel {
     // Background loading communication channels
     pub files_sender: Option<oneshot::Sender<Vec<String>>>,
     pub workflows_sender: Option<oneshot::Sender<Vec<String>>>,
-    pub repositories_sender: Option<oneshot::Sender<Vec<String>>>,
+    pub repositories_sender: Option<oneshot::Sender<RepositoryLoadResult>>,
     pub branches_sender: Option<oneshot::Sender<Vec<String>>>,
     pub agents_sender: Option<oneshot::Sender<Vec<AgentChoice>>>,
     pub files_receiver: Option<oneshot::Receiver<Vec<String>>>,
     pub workflows_receiver: Option<oneshot::Receiver<Vec<String>>>,
-    pub repositories_receiver: Option<oneshot::Receiver<Vec<String>>>,
+    pub repositories_receiver: Option<oneshot::Receiver<RepositoryLoadResult>>,
     pub branches_receiver: Option<oneshot::Receiver<Vec<String>>>,
     pub agents_receiver: Option<oneshot::Receiver<Vec<AgentChoice>>>,
     save_request_counter: u64,
@@ -2659,6 +2685,7 @@ impl ViewModel {
     ) -> Self {
         // Initialize available options (will be populated asynchronously)
         let available_repositories = vec![];
+        let repository_display_to_info = std::collections::HashMap::new();
         let available_branches = vec![];
         let available_models = vec![]; // Start empty, will be populated from enumerator
 
@@ -2744,6 +2771,7 @@ impl ViewModel {
             branch: draft_cards[0].branch.clone(),
             selected_agents: draft_cards[0].selected_agents.clone(),
             created_at: draft_cards[0].created_at.clone(),
+            repository_id: draft_cards[0].repository_id.clone(),
         };
         let active_modal = create_modal_view_model(
             ModalState::None,
@@ -2779,6 +2807,7 @@ impl ViewModel {
 
             // Domain state
             available_repositories: available_repositories.clone(),
+            repository_display_to_info: repository_display_to_info.clone(),
             available_branches: available_branches.clone(),
             available_models: available_models.clone(),
             model_display_names_cache: None,
@@ -5889,45 +5918,54 @@ impl ViewModel {
             if let Some(sender) = self.repositories_sender.take() {
                 tokio::spawn(async move {
                     let repositories = repositories_enumerator.list_repositories().await;
+                    // Build both the formatted display names and the display-to-info mapping
                     // Format repository display strings with emoji, name and branch for better context
                     // Icons: 📁 = local repo, 🌐 = has remote URL
                     // Format: "📁  repo-name                    [branch-name]"
-                    let repository_names: Vec<String> = repositories
-                        .into_iter()
-                        .map(|repo| {
-                            // Choose icon based on whether repo has a remote URL
-                            let icon = if repo.url.is_empty() { "📁" } else { "🌐" };
+                    let mut repository_names = Vec::with_capacity(repositories.len());
+                    let mut display_to_info: std::collections::HashMap<String, (String, String)> =
+                        std::collections::HashMap::with_capacity(repositories.len());
 
-                            // Format branch, truncate if too long
-                            let branch = if repo.default_branch.is_empty() {
-                                String::new()
+                    for repo in repositories {
+                        // Choose icon based on whether repo has a remote URL
+                        let icon = if repo.url.is_empty() { "📁" } else { "🌐" };
+
+                        // Format branch, truncate if too long
+                        let branch = if repo.default_branch.is_empty() {
+                            String::new()
+                        } else {
+                            let branch_display = if repo.default_branch.len() > 25 {
+                                format!("{}…", &repo.default_branch[..24])
                             } else {
-                                let branch_display = if repo.default_branch.len() > 25 {
-                                    format!("{}…", &repo.default_branch[..24])
-                                } else {
-                                    repo.default_branch.clone()
-                                };
-                                format!("[{}]", branch_display)
+                                repo.default_branch.clone()
                             };
+                            format!("[{}]", branch_display)
+                        };
 
-                            // Pad name for alignment (max 30 chars for name)
-                            let name_display = if repo.name.len() > 30 {
-                                format!("{}…", &repo.name[..29])
-                            } else {
-                                repo.name.clone()
-                            };
+                        // Pad name for alignment (max 30 chars for name)
+                        let name_display = if repo.name.len() > 30 {
+                            format!("{}…", &repo.name[..29])
+                        } else {
+                            repo.name.clone()
+                        };
 
-                            // Format with fixed-width spacing for alignment
-                            if branch.is_empty() {
-                                format!("{}  {}", icon, name_display)
-                            } else {
-                                // Pad to align branches
-                                format!("{}  {:<32} {}", icon, name_display, branch)
-                            }
-                        })
-                        .collect();
-                    // Send the loaded repositories back via the channel
-                    let _ = sender.send(repository_names);
+                        // Format with fixed-width spacing for alignment
+                        let display = if branch.is_empty() {
+                            format!("{}  {}", icon, name_display)
+                        } else {
+                            // Pad to align branches
+                            format!("{}  {:<32} {}", icon, name_display, branch)
+                        };
+
+                        // Store the mapping from display string to (actual_name, id)
+                        // This is important because selected_option in apply_modal_selection
+                        // is the display string, but we need the actual repo name for task launching
+                        display_to_info
+                            .insert(display.clone(), (repo.name.clone(), repo.id.clone()));
+                        repository_names.push(display);
+                    }
+                    // Send the loaded repositories and mapping back via the channel
+                    let _ = sender.send((repository_names, display_to_info));
                 });
             }
         }
@@ -6009,8 +6047,9 @@ impl ViewModel {
 
         // Check if repositories have been loaded
         if let Some(receiver) = self.repositories_receiver.as_mut() {
-            if let Ok(repositories) = receiver.try_recv() {
+            if let Ok((repositories, display_to_info)) = receiver.try_recv() {
                 self.available_repositories = repositories;
+                self.repository_display_to_info = display_to_info;
                 self.loading_repositories = false;
                 self.repositories_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
@@ -6836,6 +6875,7 @@ impl ViewModel {
                 branch: card.branch.clone(),
                 selected_agents: card.selected_agents.clone(),
                 created_at: card.created_at.clone(),
+                repository_id: card.repository_id.clone(),
             }),
             self.settings.activity_rows(),
             self.word_wrap_enabled,
@@ -6883,34 +6923,42 @@ impl ViewModel {
         // Spawn async task to load repositories using the runtime handle
         handle.spawn(async move {
             let repositories = repositories_enumerator.list_repositories().await;
-            // Format repository display strings with emoji, name and branch
-            let repository_names: Vec<String> = repositories
-                .into_iter()
-                .map(|repo| {
-                    let icon = if repo.url.is_empty() { "📁" } else { "🌐" };
-                    let branch = if repo.default_branch.is_empty() {
-                        String::new()
+            // Build both the formatted display names and the display-to-info mapping
+            let mut repository_names = Vec::with_capacity(repositories.len());
+            let mut display_to_info: std::collections::HashMap<String, (String, String)> =
+                std::collections::HashMap::with_capacity(repositories.len());
+
+            for repo in repositories {
+                // Format repository display strings with emoji, name and branch
+                let icon = if repo.url.is_empty() { "📁" } else { "🌐" };
+                let branch = if repo.default_branch.is_empty() {
+                    String::new()
+                } else {
+                    let branch_display = if repo.default_branch.len() > 25 {
+                        format!("{}…", &repo.default_branch[..24])
                     } else {
-                        let branch_display = if repo.default_branch.len() > 25 {
-                            format!("{}…", &repo.default_branch[..24])
-                        } else {
-                            repo.default_branch.clone()
-                        };
-                        format!("[{}]", branch_display)
+                        repo.default_branch.clone()
                     };
-                    let name_display = if repo.name.len() > 30 {
-                        format!("{}…", &repo.name[..29])
-                    } else {
-                        repo.name.clone()
-                    };
-                    if branch.is_empty() {
-                        format!("{}  {}", icon, name_display)
-                    } else {
-                        format!("{}  {:<32} {}", icon, name_display, branch)
-                    }
-                })
-                .collect();
-            let _ = sender.send(repository_names);
+                    format!("[{}]", branch_display)
+                };
+                let name_display = if repo.name.len() > 30 {
+                    format!("{}…", &repo.name[..29])
+                } else {
+                    repo.name.clone()
+                };
+                let display = if branch.is_empty() {
+                    format!("{}  {}", icon, name_display)
+                } else {
+                    format!("{}  {:<32} {}", icon, name_display, branch)
+                };
+
+                // Store the mapping from display string to (actual_name, id)
+                // This is important because selected_option in apply_modal_selection
+                // is the display string, but we need the actual repo name for task launching
+                display_to_info.insert(display.clone(), (repo.name.clone(), repo.id.clone()));
+                repository_names.push(display);
+            }
+            let _ = sender.send((repository_names, display_to_info));
         });
 
         self.needs_redraw = true;
@@ -6997,8 +7045,22 @@ impl ViewModel {
         let mut update_footer_needed = false;
         if let DashboardFocusState::DraftTask(idx) = self.focus_element {
             if let Some(draft_card) = self.draft_cards.get_mut(idx) {
-                if draft_card.repository != repo {
+                // Look up the repository info from our mapping
+                // The mapping stores (actual_name, id) for each display string
+                if let Some((actual_name, id)) = self.repository_display_to_info.get(&repo) {
+                    if draft_card.repository != *actual_name {
+                        draft_card.repository = actual_name.clone();
+                        draft_card.repository_id = Some(id.clone());
+                        // Clear the missing flag since user just selected a valid repo
+                        draft_card.repository_catalog_missing = false;
+                        draft_card.on_content_changed();
+                        update_footer_needed = true;
+                    }
+                } else if draft_card.repository != repo {
+                    // Fallback: use display string as-is (shouldn't happen normally)
                     draft_card.repository = repo;
+                    draft_card.repository_id = None;
+                    draft_card.repository_catalog_missing = false;
                     draft_card.on_content_changed();
                     update_footer_needed = true;
                 }
@@ -7168,10 +7230,25 @@ impl ViewModel {
     pub async fn load_initial_tasks(&mut self) -> Result<(), String> {
         let (draft_infos, task_executions) = self.task_manager.get_initial_tasks().await;
 
+        // Get set of known repository IDs from catalog for missing repo detection
+        let catalog_repo_ids: std::collections::HashSet<String> = self
+            .repositories_enumerator
+            .list_repositories()
+            .await
+            .into_iter()
+            .map(|repo| repo.id)
+            .collect();
+
         // Only add draft cards from TaskManager if we don't already have any draft cards
         if self.draft_cards.is_empty() {
             // Convert draft TaskInfo to draft cards with embedded tasks
             for draft_info in draft_infos {
+                // Check if repository_id references a deleted catalog entry
+                let repository_catalog_missing = draft_info
+                    .repository_id
+                    .as_ref()
+                    .is_some_and(|id| !catalog_repo_ids.contains(id));
+
                 let draft = DraftTask {
                     id: draft_info.id,
                     description: draft_info.title, // Use title as initial description
@@ -7193,8 +7270,9 @@ impl ViewModel {
                         draft_info.models.clone()
                     },
                     created_at: draft_info.created_at,
+                    repository_id: draft_info.repository_id, // Link to catalog if available
                 };
-                let draft_card = create_draft_card_from_task(
+                let mut draft_card = create_draft_card_from_task(
                     draft,
                     CardFocusElement::TaskDescription,
                     Some(self.repositories_enumerator.clone()),
@@ -7203,6 +7281,8 @@ impl ViewModel {
                     Arc::clone(&self.workspace_workflows),
                     Arc::clone(&self.workspace_terms),
                 );
+                // Set the missing flag if repository was deleted from catalog
+                draft_card.repository_catalog_missing = repository_catalog_missing;
                 self.draft_cards.push(draft_card);
             }
         }
@@ -7345,8 +7425,21 @@ impl ViewModel {
     /// Set draft repository
     pub fn set_draft_repository(&mut self, repo: &str, draft_id: &str) {
         if let Some(card) = self.draft_cards.iter_mut().find(|c| c.id == draft_id) {
-            if card.repository != repo {
+            // Look up the repository info from our mapping
+            // The mapping stores (actual_name, id) for each display string
+            if let Some((actual_name, id)) = self.repository_display_to_info.get(repo) {
+                if card.repository != *actual_name {
+                    card.repository = actual_name.clone();
+                    card.repository_id = Some(id.clone());
+                    // Clear the missing flag since user just selected a valid repo
+                    card.repository_catalog_missing = false;
+                    card.on_content_changed();
+                }
+            } else if card.repository != repo {
+                // Fallback: use the input directly (e.g., if it's already an actual path)
                 card.repository = repo.to_string();
+                card.repository_id = None;
+                card.repository_catalog_missing = false;
                 card.on_content_changed();
             }
         }
@@ -7719,6 +7812,8 @@ pub fn create_draft_card_from_task(
         repositories_enumerator,
         branches_enumerator,
         autocomplete,
+        repository_id: task.repository_id, // Link to catalog if available
+        repository_catalog_missing: false, // Will be set true if catalog entry was deleted
     }
 }
 
@@ -7866,6 +7961,8 @@ fn create_draft_card_view_models(
                 repositories_enumerator: None,
                 branches_enumerator: None,
                 autocomplete: panic!("This function should not be used"),
+                repository_id: draft.repository_id.clone(), // Link to catalog if available
+                repository_catalog_missing: false, // Will be set true if catalog entry was deleted
             }
         })
         .collect()

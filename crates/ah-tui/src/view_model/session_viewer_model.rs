@@ -1288,6 +1288,8 @@ impl SessionViewerViewModel {
             repositories_enumerator: None,
             branches_enumerator: None,
             autocomplete: InlineAutocomplete::with_dependencies(deps.clone()),
+            repository_id: None, // Session viewer instructions have no catalog link
+            repository_catalog_missing: false, // N/A for session viewer
         }
     }
 }
