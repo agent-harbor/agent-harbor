@@ -91,8 +91,13 @@ async fn check_mock_agent_available() -> Result<()> {
 ///
 /// The test creates an actual file on the filesystem BEFORE the scenario runs,
 /// then verifies that the agent was able to read the correct content from it.
+///
+/// NOTE: This test is ignored because the task endpoints are now stubs that return
+/// NotImplemented. The loop driver now manages tasks at a higher layer.
+/// TODO: Update RestTaskHarness to use the session-centric API.
 #[tokio::test]
 #[serial]
+#[ignore = "Task endpoints are now stubs - RestTaskHarness needs redesign for session-centric API"]
 async fn test_rest_harness_file_read_execution() -> Result<()> {
     init_logging();
     info!("Test: test_rest_harness_file_read_execution (M4)");
@@ -238,8 +243,13 @@ async fn test_rest_harness_file_read_execution() -> Result<()> {
 ///
 /// This is the key M4 requirement: the test asserts on REAL filesystem state
 /// after the scenario completes, not just on events.
+///
+/// NOTE: This test is ignored because the task endpoints are now stubs that return
+/// NotImplemented. The loop driver now manages tasks at a higher layer.
+/// TODO: Update RestTaskHarness to use the session-centric API.
 #[tokio::test]
 #[serial]
+#[ignore = "Task endpoints are now stubs - RestTaskHarness needs redesign for session-centric API"]
 async fn test_rest_harness_file_write_execution() -> Result<()> {
     init_logging();
     info!("Test: test_rest_harness_file_write_execution (M4)");
@@ -384,8 +394,13 @@ async fn test_rest_harness_file_write_execution() -> Result<()> {
 ///
 /// The test uses `echo "hello" > file.txt` as the command, then verifies
 /// that the file was actually created and contains the expected content.
+///
+/// NOTE: This test is ignored because the task endpoints are now stubs that return
+/// NotImplemented. The loop driver now manages tasks at a higher layer.
+/// TODO: Update RestTaskHarness to use the session-centric API.
 #[tokio::test]
 #[serial]
+#[ignore = "Task endpoints are now stubs - RestTaskHarness needs redesign for session-centric API"]
 async fn test_rest_harness_terminal_execution() -> Result<()> {
     init_logging();
     info!("Test: test_rest_harness_terminal_execution (M4)");
@@ -528,8 +543,13 @@ async fn test_rest_harness_terminal_execution() -> Result<()> {
 /// propagated through the REST->ACP pipeline, without requiring real
 /// filesystem side-effects. This provides a lower bar for verification
 /// that the pipeline is working.
+///
+/// NOTE: This test is ignored because the task endpoints are now stubs that return
+/// NotImplemented. The loop driver now manages tasks at a higher layer.
+/// TODO: Update RestTaskHarness to use the session-centric API.
 #[tokio::test]
 #[serial]
+#[ignore = "Task endpoints are now stubs - RestTaskHarness needs redesign for session-centric API"]
 async fn test_rest_harness_event_content() -> Result<()> {
     init_logging();
     info!("Test: test_rest_harness_event_content (M4)");

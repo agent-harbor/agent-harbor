@@ -6,7 +6,7 @@
 use ah_local_db::models::{DraftRecord, DraftStore};
 use ah_local_db::{
     AgentRecord, AgentStore, Database, FsSnapshotRecord, FsSnapshotStore, RepoRecord, RepoStore,
-    RuntimeStore, SessionRecord, SessionStore, TaskRecord, TaskStore,
+    RuntimeStore, SessionRecord, SessionStore, TaskLaunchParamsRecord, TaskLaunchParamsStore,
 };
 use ah_repo::VcsRepo;
 use std::path::Path;
@@ -190,13 +190,13 @@ impl DatabaseManager {
         Ok(session_store.insert(session_record)?)
     }
 
-    /// Create a new task record.
-    pub fn create_task_record(&self, task_record: &TaskRecord) -> crate::Result<i64> {
+    /// Create a new task launch params record (legacy).
+    pub fn create_task_record(&self, task_record: &TaskLaunchParamsRecord) -> crate::Result<i64> {
         let conn = self.db.connection().lock().map_err(|e| {
             crate::Error::generic(format!("Failed to acquire database lock: {}", e))
         })?;
 
-        let task_store = TaskStore::new(&conn);
+        let task_store = TaskLaunchParamsStore::new(&conn);
         Ok(task_store.insert(task_record)?)
     }
 

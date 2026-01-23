@@ -6,7 +6,8 @@
 use crate::auto_snapshot;
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild, LogLevel};
 use ah_local_db::{
-    Database, SessionRecord, SessionStore as DbSessionStore, TaskRecord, TaskStore as DbTaskStore,
+    Database, SessionRecord, SessionStore as DbSessionStore, TaskLaunchParamsRecord,
+    TaskLaunchParamsStore as DbTaskStore,
 };
 use ah_rest_api_contract::*;
 use chrono::{DateTime, Utc};
@@ -376,6 +377,7 @@ impl DatabaseSessionStore {
     fn internal_session_to_record(session: &InternalSession) -> SessionRecord {
         SessionRecord {
             id: session.session.id.clone(),
+            task_id: None,                              // TODO: Link to parent task
             repo_id: None,                              // TODO: Implement repo lookup
             workspace_id: None,                         // TODO: Implement workspace lookup
             agent_id: None,                             // TODO: Implement agent lookup
@@ -397,17 +399,13 @@ impl DatabaseSessionStore {
             runtime_config: Some(
                 serde_json::to_string(&session.session.runtime).unwrap_or("{}".to_string()),
             ),
-            // Loop task fields (nullable for backwards compatibility)
-            loop_task_id: None,
-            session_role: None,
-            session_iteration: None,
         }
     }
 
     /// Convert SessionRecord to InternalSession
     fn record_to_internal_session(
         record: SessionRecord,
-        task: Option<TaskRecord>,
+        task: Option<TaskLaunchParamsRecord>,
     ) -> InternalSession {
         let task_info = if let Some(ref task_record) = task {
             TaskInfo {
@@ -533,6 +531,7 @@ impl SessionStore for DatabaseSessionStore {
 
                     let session_record = SessionRecord {
                         id: session_id.clone(),
+                        task_id: None, // TODO: Link to parent task
                         repo_id: None,
                         workspace_id: None,
                         agent_id: None,
@@ -554,14 +553,10 @@ impl SessionStore for DatabaseSessionStore {
                         runtime_config: Some(
                             serde_json::to_string(&request.runtime).unwrap_or("{}".to_string()),
                         ),
-                        // Loop task fields (nullable for backwards compatibility)
-                        loop_task_id: None,
-                        session_role: None,
-                        session_iteration: None,
                     };
                     session_store.insert(&session_record)?;
 
-                    let task_record = TaskRecord {
+                    let task_launch_params = TaskLaunchParamsRecord {
                         id: 0, // Will be set by database
                         session_id: session_id.clone(),
                         prompt: request.prompt.clone(),
@@ -583,7 +578,7 @@ impl SessionStore for DatabaseSessionStore {
                         chatgpt_username: None,
                         codex_workspace: None,
                     };
-                    task_store.insert(&task_record)?;
+                    task_store.insert(&task_launch_params)?;
                 }
 
                 session_ids.push(session_id.clone());
