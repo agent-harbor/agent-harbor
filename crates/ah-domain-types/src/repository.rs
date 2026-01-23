@@ -17,6 +17,12 @@ pub struct Repository {
     pub id: String,
     /// Human-readable display name
     pub name: String,
+    /// Absolute filesystem path to the repository root.
+    ///
+    /// This is the actual path on disk (e.g., "/home/user/repos/my-repo")
+    /// used for task execution and file operations. It differs from `name`
+    /// which is just a human-readable display name.
+    pub path: String,
     /// Remote URL (empty string if local-only)
     pub url: String,
     /// Current/default branch name
