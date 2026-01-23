@@ -285,6 +285,11 @@ test-live-all:
 # =======================
 # These targets run live tests in different display configurations.
 # Use these instead of test-live-all when you want to control visibility.
+#
+# Nested compositor visibility strategies:
+#   1. Invisible (--): headless compositor, no window at all, tests run silently
+#   2. Visible via window (--window): compositor shows as a window on your desktop
+#   3. Visible via stream (--stream): headless compositor, mpv shows real-time video
 
 # Run all live tests in headless mode (no browser window)
 # Useful for CI or when you don't want browser windows popping up.
@@ -303,34 +308,46 @@ test-live-readonly:
 test-live-headless-readonly:
     LIVE_TESTS_MODE=headless LIVE_TESTS_READONLY=true just test-live-all
 
-# Run all live tests in a nested Wayland compositor
-# Browser windows are visible but contained in a headless Wayland session.
-# This prevents windows from popping up on your desktop.
-# Usage: just test-live-nested
+# Run all live tests in a nested Wayland compositor (invisible - no window)
+# Browser runs inside a headless Wayland session - no windows on your desktop.
+# Tests run silently in the background.
 test-live-nested:
     LIVE_TESTS_MODE=nested ./scripts/wayland-run-test.sh just test-live-all
 
-# Run all live tests in a nested compositor with video recording
-# Records the entire test session to target/test-recordings/
-# Usage: just test-live-nested-record
-test-live-nested-record:
-    LIVE_TESTS_MODE=nested ./scripts/wayland-run-test.sh --record just test-live-all
+# Run all live tests with the compositor as a visible window
+# The Sway compositor appears as a window on your desktop where you can
+# watch the browser automation in real-time.
+test-live-nested-window:
+    LIVE_TESTS_MODE=nested ./scripts/wayland-run-test.sh --window just test-live-all
 
-# Run all live tests in a nested compositor with live streaming
-# Opens a video player showing the test session in real-time.
-# Usage: just test-live-nested-stream
+# Run all live tests with real-time video streaming to mpv
+# Headless compositor but video is streamed to mpv player for live viewing.
+# Alternative visibility strategy - useful when compositor window is inconvenient.
 test-live-nested-stream:
     LIVE_TESTS_MODE=nested ./scripts/wayland-run-test.sh --stream just test-live-all
 
-# Run all live tests in a nested X11 display (Xvfb)
+# Run all live tests in nested compositor with video recording (invisible)
+# Records the entire test session to target/test-recordings/ for later review.
+test-live-nested-record:
+    LIVE_TESTS_MODE=nested ./scripts/wayland-run-test.sh --record just test-live-all
+
+# Run all live tests with compositor window + video recording
+# Watch live AND save a recording for later review.
+test-live-nested-window-record:
+    LIVE_TESTS_MODE=nested ./scripts/wayland-run-test.sh --window --record just test-live-all
+
+# Run all live tests in a nested X11 display (Xvfb) - invisible
 # Alternative to Wayland for systems where Wayland isn't available.
-# Usage: just test-live-xvfb
 test-live-xvfb:
     LIVE_TESTS_MODE=nested ./scripts/xvfb-run-test.sh just test-live-all
 
-# Run all live tests in Xvfb with video recording
+# Run all live tests in Xvfb with video recording (invisible)
 test-live-xvfb-record:
     LIVE_TESTS_MODE=nested ./scripts/xvfb-run-test.sh --record just test-live-all
+
+# Run all live tests in Xvfb with live video streaming to mpv
+test-live-xvfb-stream:
+    LIVE_TESTS_MODE=nested ./scripts/xvfb-run-test.sh --stream just test-live-all
 
 # Build mock TUI dashboard binary
 build-mock-tui-dashboard:

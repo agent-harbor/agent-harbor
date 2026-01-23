@@ -2,26 +2,34 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# wayland-run-test.sh - Run commands in a headless Wayland compositor
+# wayland-run-test.sh - Run commands in a nested Wayland compositor
 #
-# This script starts a headless Wayland compositor (Weston for basic tests, Sway
-# for recording), sets WAYLAND_DISPLAY to point to it, and runs the provided
-# command. The compositor is automatically cleaned up when the command finishes.
+# This script starts a Wayland compositor (headless or windowed), sets
+# WAYLAND_DISPLAY to point to it, and runs the provided command. The compositor
+# is automatically cleaned up when the command finishes.
+#
+# Display Modes:
+#   - Headless (default): No visible window, tests run invisibly
+#   - Window (--window): Compositor appears as a nested window on your desktop
+#   - Stream (--stream): Headless but video streams to mpv for real-time viewing
 #
 # Usage:
 #   ./scripts/wayland-run-test.sh <command> [args...]
-#   ./scripts/wayland-run-test.sh --record <command> [args...]
+#   ./scripts/wayland-run-test.sh --window <command> [args...]
 #   ./scripts/wayland-run-test.sh --stream <command> [args...]
+#   ./scripts/wayland-run-test.sh --record <command> [args...]
+#   ./scripts/wayland-run-test.sh --window --record <command> [args...]
 #   ./scripts/wayland-run-test.sh --compositor sway <command> [args...]
-#   ./scripts/wayland-run-test.sh --record --stream <command> [args...]
 #
 # Options:
+#   --window              Show compositor as a visible nested window
 #   --record              Record the Wayland display to a video file (MP4)
 #   --stream              Stream the Wayland display to a video player (mpv)
 #   --compositor <name>   Force specific compositor: weston, sway, or cage
-#                         Default: weston for basic tests, sway for recording
+#                         Default: weston for basic tests, sway for recording/window
 #
 # Environment variables:
+#   HEADLESS_GUI_WINDOW=1          Show compositor as nested window (same as --window)
 #   HEADLESS_GUI_COMPOSITOR        Force specific compositor (same as --compositor)
 #   HEADLESS_GUI_RECORD=1          Enable video recording (same as --record)
 #   HEADLESS_GUI_STREAM=1          Enable video streaming (same as --stream)
@@ -31,17 +39,17 @@
 #   HEADLESS_GUI_FRAMERATE         Video framerate (default: 30)
 #
 # Examples:
-#   # Run wayland-info to verify Weston works
+#   # Run wayland-info in headless compositor (invisible)
 #   ./scripts/wayland-run-test.sh wayland-info
 #
-#   # Run cargo test with headless Wayland
-#   ./scripts/wayland-run-test.sh cargo test --package ah-mux test_wezterm
+#   # Run with compositor as a visible window
+#   ./scripts/wayland-run-test.sh --window cargo test --package ah-mux test_wezterm
 #
-#   # Run with video recording
+#   # Run headless but stream to mpv for real-time viewing
+#   ./scripts/wayland-run-test.sh --stream cargo test --package ah-mux test_wezterm
+#
+#   # Run with video recording (headless, saves to file)
 #   ./scripts/wayland-run-test.sh --record cargo test --package ah-mux test_wezterm
-#
-#   # Run with video streaming (live view)
-#   HEADLESS_GUI_STREAM=1 ./scripts/wayland-run-test.sh cargo test --package ah-mux test_wezterm
 
 set -euo pipefail
 
@@ -54,6 +62,7 @@ PLAYER="${HEADLESS_GUI_PLAYER:-mpv}"
 # Parse options
 RECORD="${HEADLESS_GUI_RECORD:-0}"
 STREAM="${HEADLESS_GUI_STREAM:-0}"
+WINDOW="${HEADLESS_GUI_WINDOW:-0}"
 EXPLICIT_COMPOSITOR="${HEADLESS_GUI_COMPOSITOR:-}"
 
 while [[ $# -gt 0 ]]; do
@@ -64,6 +73,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   --stream)
     STREAM=1
+    shift
+    ;;
+  --window)
+    WINDOW=1
     shift
     ;;
   --compositor)
@@ -80,7 +93,7 @@ while [[ $# -gt 0 ]]; do
     ;;
   -*)
     echo "Unknown option: $1" >&2
-    echo "Usage: $0 [--record] [--stream] [--compositor <name>] [--] <command> [args...]" >&2
+    echo "Usage: $0 [--window] [--record] [--stream] [--compositor <name>] [--] <command> [args...]" >&2
     exit 1
     ;;
   *)
@@ -90,15 +103,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ $# -eq 0 ]]; then
-  echo "Usage: $0 [--record] [--stream] [--compositor <name>] [--] <command> [args...]" >&2
+  echo "Usage: $0 [--window] [--record] [--stream] [--compositor <name>] [--] <command> [args...]" >&2
   exit 1
 fi
 
 # Determine which compositor to use
 # Sway supports wlr-screencopy (required for wf-recorder) with proper headless output
-# management and an active render loop needed for video capture. Weston is used for
-# basic tests without recording. Cage was previously used but has issues with
-# damage-based frame generation in headless mode.
+# management and an active render loop needed for video capture. Sway also works well
+# as a nested window. Weston is used for basic headless tests (lightweight).
+# Cage was previously used but has issues with damage-based frame generation.
 # See: docs/contributors/wayland-headless-recording-issue.md
 if [[ -n "$EXPLICIT_COMPOSITOR" ]]; then
   # Validate explicit compositor choice
@@ -111,12 +124,19 @@ if [[ -n "$EXPLICIT_COMPOSITOR" ]]; then
     exit 1
     ;;
   esac
-elif [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
-  # Default to sway for recording/streaming (has active render loop)
+elif [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]] || [[ "$WINDOW" == "1" ]]; then
+  # Default to sway for recording/streaming/window mode (has active render loop, good nested support)
   COMPOSITOR="sway"
 else
-  # Default to weston for basic tests (lightweight)
+  # Default to weston for basic headless tests (lightweight)
   COMPOSITOR="weston"
+fi
+
+# Determine if we should use headless backend
+# Headless is used unless --window is specified
+USE_HEADLESS=1
+if [[ "$WINDOW" == "1" ]]; then
+  USE_HEADLESS=0
 fi
 
 # Set compositor-specific flags
@@ -212,16 +232,26 @@ esac
 # Start the selected compositor
 case "$COMPOSITOR" in
 sway)
-  echo "Starting Sway compositor (with wlr-screencopy support) in $XDG_RUNTIME_DIR..."
+  if [[ "$USE_HEADLESS" == "1" ]]; then
+    echo "Starting Sway compositor (headless) in $XDG_RUNTIME_DIR..."
+  else
+    echo "Starting Sway compositor (nested window) in $XDG_RUNTIME_DIR..."
+  fi
 
   # Remember existing wayland sockets to detect which one Sway creates
   EXISTING_SOCKETS=$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v '\.lock$' || true)
 
-  # Start Sway in headless mode with our custom config
-  # WLR_BACKENDS=headless runs without physical display
+  # Start Sway with our custom config
+  # WLR_BACKENDS=headless runs without physical display (when USE_HEADLESS=1)
+  # Without WLR_BACKENDS, sway runs as a nested window on the current display
   # WLR_RENDERER=pixman uses software rendering (required for headless)
   # Sway auto-generates socket names (wayland-0, wayland-1, etc.)
-  WLR_BACKENDS=headless WLR_RENDERER=pixman sway -c "$SWAY_CONFIG" &>/dev/null &
+  if [[ "$USE_HEADLESS" == "1" ]]; then
+    WLR_BACKENDS=headless WLR_RENDERER=pixman sway -c "$SWAY_CONFIG" &>/dev/null &
+  else
+    # For windowed mode, sway runs as a nested Wayland client on the current display
+    sway -c "$SWAY_CONFIG" &
+  fi
   COMPOSITOR_PID=$!
 
   # Wait briefly for Sway to create its socket
@@ -247,20 +277,28 @@ sway)
   ;;
 
 cage)
-  echo "Starting Cage compositor (kiosk mode) in $XDG_RUNTIME_DIR..."
-  # Warning: Cage has issues with damage-based rendering in headless mode.
-  # Recording may produce low framerates. Use Sway for recording instead.
-  # See: docs/contributors/wayland-headless-recording-issue.md
-  if [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
-    echo "Warning: Cage has low framerates in headless mode. Consider using Sway for recording." >&2
+  if [[ "$USE_HEADLESS" == "1" ]]; then
+    echo "Starting Cage compositor (headless kiosk mode) in $XDG_RUNTIME_DIR..."
+    # Warning: Cage has issues with damage-based rendering in headless mode.
+    # Recording may produce low framerates. Use Sway for recording instead.
+    # See: docs/contributors/wayland-headless-recording-issue.md
+    if [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
+      echo "Warning: Cage has low framerates in headless mode. Consider using Sway for recording." >&2
+    fi
+  else
+    echo "Starting Cage compositor (nested window kiosk mode) in $XDG_RUNTIME_DIR..."
   fi
 
   # Remember existing wayland sockets to detect which one Cage creates
   EXISTING_SOCKETS=$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v '\.lock$' || true)
 
-  # Start Cage in headless mode with -d (don't run a program) and a dummy process
-  # WLR_BACKENDS=headless runs without physical display
-  WLR_BACKENDS=headless cage -d -- sh -c "sleep 3600" &>/dev/null &
+  # Start Cage with -d (don't run a program) and a dummy process
+  # WLR_BACKENDS=headless runs without physical display (when USE_HEADLESS=1)
+  if [[ "$USE_HEADLESS" == "1" ]]; then
+    WLR_BACKENDS=headless cage -d -- sh -c "sleep 3600" &>/dev/null &
+  else
+    cage -d -- sh -c "sleep 3600" &
+  fi
   COMPOSITOR_PID=$!
 
   # Wait briefly for Cage to create its socket
@@ -286,12 +324,17 @@ cage)
   ;;
 
 weston)
-  echo "Starting Weston headless compositor on socket $SOCKET..."
-
-  # Start Weston with headless backend
-  # Note: Different Weston versions may use different backend names
-  # Try --backend=headless-backend.so first, fall back to --backend=headless if needed
-  weston --backend=headless-backend.so --socket="$SOCKET" &>/dev/null &
+  if [[ "$USE_HEADLESS" == "1" ]]; then
+    echo "Starting Weston compositor (headless) on socket $SOCKET..."
+    # Start Weston with headless backend
+    # Note: Different Weston versions may use different backend names
+    weston --backend=headless-backend.so --socket="$SOCKET" &>/dev/null &
+  else
+    echo "Starting Weston compositor (nested window) on socket $SOCKET..."
+    # Start Weston as a nested Wayland window
+    # wayland-backend.so runs Weston inside an existing Wayland session
+    weston --backend=wayland-backend.so --socket="$SOCKET" &
+  fi
   COMPOSITOR_PID=$!
   ;;
 esac
