@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s14_python_complete
+
+
+
+
+
+
+     ╭────────────────╮                                   ╭───┬───┬───────╮
+   ╭─┤ RAN cmd[20312] ├───────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰────────────────╯                                   ╰───┴───┴───────╯ │
+   │ $ cmd[20312]                                                           │
+   │ parallel-child-2                                                       │
+   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%
