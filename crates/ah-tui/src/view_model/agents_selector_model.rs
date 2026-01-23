@@ -221,6 +221,7 @@ static DASHBOARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::DraftNewTask,
     KeyboardOperation::ActivateCurrentItem,
     KeyboardOperation::DeleteCurrentTask,
+    KeyboardOperation::KeepCurrentTask,
 ]);
 
 // Minor mode for task card selection and navigation (when cards are focused)
@@ -2184,6 +2185,7 @@ pub enum MouseAction {
     LaunchTask,
     StopTask(usize),
     CopyTaskInfo(usize),
+    KeepTask(usize),
     OpenSettings,
     EditFilter(FilterControl),
     Footer(FooterAction),
@@ -5560,6 +5562,15 @@ impl ViewModel {
                 }
                 false
             }
+            KeyboardOperation::KeepCurrentTask => {
+                // Keep only the current task, removing all others
+                // This is only applicable when an existing task card is focused
+                if let DashboardFocusState::ExistingTask(card_index) = self.focus_element {
+                    self.handle_keep_task(card_index);
+                    return true;
+                }
+                false
+            }
             KeyboardOperation::ShowLaunchOptions => {
                 // Show advanced launch options menu (Ctrl+Enter in draft textarea)
                 trace!("handle_dashboard_operation: ShowLaunchOptions triggered");
@@ -6720,6 +6731,10 @@ impl ViewModel {
                     );
                 }
             }
+            MouseAction::KeepTask(index) => {
+                debug!("KeepTask action triggered for task_cards index: {}", index);
+                self.handle_keep_task(index);
+            }
             _ => {
                 // TODO: Handle other mouse actions like ActivateGoButton, StopTask, EditFilter, Footer
             }
@@ -6756,6 +6771,46 @@ impl ViewModel {
 
         debug!("Clipboard operation dispatched to background thread");
         Ok(())
+    }
+
+    /// Handle the "Keep" action by removing all other task cards except the specified one.
+    ///
+    /// This allows the user to focus on a single task by dismissing all other active tasks.
+    /// The kept task becomes the only task card visible in the dashboard.
+    fn handle_keep_task(&mut self, task_index: usize) {
+        debug!("Handling keep task at index: {}", task_index);
+
+        // Validate index
+        if task_index >= self.task_cards.len() {
+            debug!(
+                "Keep task failed: index {} out of bounds (total: {})",
+                task_index,
+                self.task_cards.len()
+            );
+            return;
+        }
+
+        // Extract task ID for logging before modifying the collection
+        let task_id = self
+            .task_cards
+            .get(task_index)
+            .and_then(|card_arc| card_arc.lock().ok().map(|card| card.task.id.clone()));
+
+        // Keep only the selected task card, removing all others
+        let kept_card = self.task_cards.remove(task_index);
+        self.task_cards.clear();
+        self.task_cards.push(kept_card);
+
+        // Update focus to the kept card (which is now at index 0)
+        self.focus_element = DashboardFocusState::ExistingTask(0);
+
+        if let Some(id) = task_id {
+            debug!("Successfully kept task: {}", id);
+        } else {
+            debug!("Successfully kept task at index {}", task_index);
+        }
+
+        self.needs_redraw = true;
     }
 
     // Process any pending task events from the event receiver

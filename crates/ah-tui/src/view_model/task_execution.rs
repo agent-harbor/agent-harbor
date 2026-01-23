@@ -82,6 +82,8 @@ pub enum TaskExecutionFocusState {
     StopButton,
     /// The copy button is focused
     CopyButton,
+    /// The keep button is focused
+    KeepButton,
 }
 
 #[derive(Debug, Clone, PartialEq)]
