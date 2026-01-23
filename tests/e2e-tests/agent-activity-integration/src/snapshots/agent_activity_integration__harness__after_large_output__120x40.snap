@@ -1,0 +1,44 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s4_large_output_size_indicator
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+     ╭───────────────╮                                                                            ╭───┬───┬───────╮
+   ╭─┤ RAN cmd[5001] ├────────────────────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰───────────────╯                                                                            ╰───┴───┴───────╯ │
+   │ $ cmd[5001]                                                                                                    │
+   │ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx... │
+   ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+    ╭──────────╮
+  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ ╰──────────╯                                                                                                     │
+  │                                                                                                                  │
+  │                                                                                                                  │
+  │                                                                                                                  │
+  │                                                                                                                  │
+  │                                                                                                                  │
+  │                                                                                                                  │
+  │                                                                                                                  │
+  │                                                                                                                  │
+  │                                                                                                                  │
+  │ ╭───────────╮                                                                               ╭──────┬───────────╮ │
+  ╰─┤ 🤖  AGENTS ├───────────────────────────────────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯
+    ╰───────────╯                                                                               ╰──────┴───────────╯
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                                                         Target: main   Context: 45%

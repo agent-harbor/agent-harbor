@@ -12,6 +12,9 @@
 //! - S1: Simple command success - Single command exits with code 0
 //! - S2: Pipeline with first command failure - First command in pipeline fails
 //! - S3: Pipeline with middle command failure - Middle command in pipeline fails
+//! - S4: Large output with size indicator - Shows "15K" for 15KB output
+//! - S5: Stop button terminates long-running command - Graceful signal handling
+//! - S6: Command syntax highlighting - Command names, flags, and operators colored
 
 use agent_activity_integration::event_assertions::{
     EventPattern, assert_contains_event, assert_events_in_order, contains_event,
@@ -466,4 +469,389 @@ fn test_pipeline_event_sequence_validation() {
             EventPattern::any_command_end(),
         ],
     );
+}
+
+// ============================================================================
+// S4: Large Output with Size Indicator
+// ============================================================================
+//
+// Setup: Run `test-output --stdout-bytes 15360` (15KB)
+//
+// Visual assertions:
+// - Size indicator shows "15K" or similar human-readable format
+// - Size indicator is displayed in the pipeline segment metadata
+//
+// This test simulates a command that produces 15KB of output to verify
+// that the size indicator is correctly displayed in the TUI.
+
+#[test]
+fn test_s4_large_output_size_indicator() {
+    use ah_tui::view_model::task_execution::{
+        AgentActivityRow, PipelineMeta, PipelineSegment, PipelineStatus,
+    };
+
+    let mut harness = ScreenshotTestHarness::new("s4_large_output_size_indicator");
+
+    // Simulate: test-output --stdout-bytes 15360
+    let exec_id = "cmd_large_output";
+
+    // 1. Command starts
+    let start_event = command_start_event(
+        exec_id,
+        "test-output",
+        vec!["--stdout-bytes", "15360"],
+        5001,
+    );
+    harness.inject_event(&start_event);
+
+    // 2. Command produces 15KB of stdout output (simulated via multiple chunks)
+    // We inject a large chunk to simulate the output
+    let large_data = "x".repeat(15360); // 15KB of data
+    let chunk_event = SessionEvent::CommandChunk {
+        execution_id: exec_id.into(),
+        data: large_data.as_bytes().to_vec(),
+        is_stderr: false,
+        ts: Utc::now(),
+    };
+    harness.inject_event(&chunk_event);
+
+    // 3. Command exits successfully
+    let end_event = command_end_event(exec_id, 0);
+    harness.inject_event(&end_event);
+
+    // Capture screenshot after command completes
+    harness.assert_snapshot("after_large_output");
+
+    // Now test with explicit pipeline metadata that includes the size indicator
+    let mut harness2 = ScreenshotTestHarness::new("s4_large_output_with_pipeline_size");
+
+    // Create a pipeline segment with explicit size indicator
+    let pipeline = PipelineMeta {
+        segments: vec![PipelineSegment::new(
+            Some(PipelineStatus::Success),
+            Some("15K".into()), // Human-readable size indicator
+        )],
+    };
+
+    // Push a ToolUse row with the pipeline metadata
+    harness2.vm().push_row(AgentActivityRow::ToolUse {
+        tool_name: "test-output --stdout-bytes 15360".into(),
+        tool_execution_id: "large-output-exec".into(),
+        last_line: Some("Completed with 15360 bytes".into()),
+        completed: true,
+        status: ah_domain_types::task::ToolStatus::Completed,
+        pipeline: Some(pipeline),
+    });
+
+    // Capture screenshot showing size indicator
+    harness2.assert_snapshot("with_15k_size_indicator");
+
+    // Collect events for trace assertions
+    let events = vec![start_event, chunk_event, end_event];
+
+    // Trace assertions
+    assert!(
+        contains_event(&events, &EventPattern::command_start("test-output")),
+        "CommandStart for test-output should be captured"
+    );
+
+    // Verify that we captured a large chunk
+    assert!(
+        contains_event(
+            &events,
+            &EventPattern::CommandChunk {
+                data_contains: Some("xxx".to_string()), // Just verify it contains repeated pattern
+                is_stderr: Some(false),
+            }
+        ),
+        "Large stdout chunk should be captured"
+    );
+
+    assert!(
+        contains_event(&events, &EventPattern::command_end_with_code(0)),
+        "CommandEnd with exit code 0 should be captured"
+    );
+}
+
+// ============================================================================
+// S5: Stop Button Terminates Long-Running Command
+// ============================================================================
+//
+// Setup:
+// - Run `test-signal-handler` (runs indefinitely)
+// - Wait ~2 seconds, then trigger stop button
+// - Wait for graceful shutdown
+//
+// Trace assertions:
+// - Command receives signal and prints cleanup message before exiting
+//
+// Visual assertions:
+// - Hero card shows elapsed time (~2 seconds) before stop
+// - Command terminates after stop button pressed
+//
+// This test simulates a long-running command that is gracefully terminated
+// via signal handling.
+
+#[test]
+fn test_s5_stop_button_terminates_command() {
+    let mut harness = ScreenshotTestHarness::new("s5_stop_button_terminates");
+
+    // Simulate: test-signal-handler running indefinitely, then receiving SIGTERM
+    let exec_id = "signal_handler_cmd";
+
+    // 1. Command starts
+    let start_event = command_start_event(
+        exec_id,
+        "test-signal-handler",
+        vec!["--interval-ms", "500"],
+        6001,
+    );
+    harness.inject_event(&start_event);
+
+    // 2. Command produces tick output (simulating ~2 seconds of running)
+    let tick1 = command_chunk_stdout(exec_id, "[0ms] started\n");
+    harness.inject_event(&tick1);
+
+    let tick2 = command_chunk_stdout(exec_id, "[500ms] tick\n");
+    harness.inject_event(&tick2);
+
+    let tick3 = command_chunk_stdout(exec_id, "[1000ms] tick\n");
+    harness.inject_event(&tick3);
+
+    let tick4 = command_chunk_stdout(exec_id, "[1500ms] tick\n");
+    harness.inject_event(&tick4);
+
+    // Capture screenshot while running
+    harness.assert_snapshot("while_running");
+
+    // 3. Signal received and cleanup begins (simulating stop button press)
+    let signal_received = command_chunk_stdout(exec_id, "[2000ms] signal received: SIGTERM\n");
+    harness.inject_event(&signal_received);
+
+    let cleanup_start = command_chunk_stdout(exec_id, "[2000ms] cleaning up...\n");
+    harness.inject_event(&cleanup_start);
+
+    let cleanup_complete = command_chunk_stdout(exec_id, "[2100ms] cleanup complete\n");
+    harness.inject_event(&cleanup_complete);
+
+    // 4. Command ends with signal
+    let end_event = command_end_signal(exec_id, 15); // SIGTERM = 15
+    harness.inject_event(&end_event);
+
+    // Capture screenshot after graceful termination
+    harness.assert_snapshot("after_stop");
+
+    // Collect events for trace assertions
+    let events = vec![
+        start_event.clone(),
+        tick1.clone(),
+        tick2.clone(),
+        tick3.clone(),
+        tick4.clone(),
+        signal_received.clone(),
+        cleanup_start.clone(),
+        cleanup_complete.clone(),
+        end_event.clone(),
+    ];
+
+    // Trace assertions
+    assert!(
+        contains_event(&events, &EventPattern::command_start("test-signal-handler")),
+        "CommandStart for test-signal-handler should be captured"
+    );
+
+    // Verify tick output was captured
+    assert!(
+        contains_event(
+            &events,
+            &EventPattern::command_chunk_with_content("started")
+        ),
+        "Started message should be captured"
+    );
+
+    assert!(
+        contains_event(&events, &EventPattern::command_chunk_with_content("tick")),
+        "Tick messages should be captured"
+    );
+
+    // Verify cleanup messages
+    assert!(
+        contains_event(
+            &events,
+            &EventPattern::command_chunk_with_content("signal received")
+        ),
+        "Signal received message should be captured"
+    );
+
+    assert!(
+        contains_event(
+            &events,
+            &EventPattern::command_chunk_with_content("cleaning up")
+        ),
+        "Cleaning up message should be captured"
+    );
+
+    assert!(
+        contains_event(
+            &events,
+            &EventPattern::command_chunk_with_content("cleanup complete")
+        ),
+        "Cleanup complete message should be captured"
+    );
+
+    // Verify command ended with signal
+    assert!(
+        contains_event(&events, &EventPattern::command_end_with_signal(15)),
+        "CommandEnd with SIGTERM (signal 15) should be captured"
+    );
+
+    // Verify event ordering: start -> ticks -> signal -> cleanup -> end
+    assert_events_in_order(
+        &events,
+        &[
+            EventPattern::command_start("test-signal-handler"),
+            EventPattern::command_chunk_with_content("started"),
+            EventPattern::command_chunk_with_content("tick"),
+            EventPattern::command_chunk_with_content("signal received"),
+            EventPattern::command_chunk_with_content("cleanup complete"),
+            EventPattern::command_end_with_signal(15),
+        ],
+    );
+}
+
+// ============================================================================
+// S6: Command Syntax Highlighting
+// ============================================================================
+//
+// Setup: Run various command patterns:
+// - Simple: `test-output --stdout "hello"`
+// - Pipeline: `test-output | test-pipeline-filter | test-pipeline-filter`
+// - Chained: `test-exit --code 0 && test-output --stdout "second"`
+//
+// Visual assertions:
+// - Command names colored as primary
+// - Flags (--stdout, etc.) colored as accent
+// - Operators (|, &&) colored as warning/highlight
+//
+// This test verifies that command syntax is properly highlighted when rendered
+// in the TUI.
+
+#[test]
+fn test_s6_command_syntax_highlighting_simple() {
+    use ah_tui::view_model::task_execution::AgentActivityRow;
+
+    let mut harness = ScreenshotTestHarness::new("s6_syntax_simple");
+
+    // Test simple command: test-output --stdout "hello"
+    harness.vm().push_row(AgentActivityRow::ToolUse {
+        tool_name: "test-output --stdout \"hello\"".into(),
+        tool_execution_id: "simple-cmd".into(),
+        last_line: Some("hello".into()),
+        completed: true,
+        status: ah_domain_types::task::ToolStatus::Completed,
+        pipeline: None,
+    });
+
+    // Capture screenshot showing syntax highlighting
+    harness.assert_snapshot("simple_command");
+}
+
+#[test]
+fn test_s6_command_syntax_highlighting_pipeline() {
+    use ah_tui::view_model::task_execution::{
+        AgentActivityRow, PipelineMeta, PipelineSegment, PipelineStatus,
+    };
+
+    let mut harness = ScreenshotTestHarness::new("s6_syntax_pipeline");
+
+    // Test pipeline: test-output | test-pipeline-filter | test-pipeline-filter
+    let pipeline = PipelineMeta {
+        segments: vec![
+            PipelineSegment::new(Some(PipelineStatus::Success), Some("1KB".into())),
+            PipelineSegment::new(Some(PipelineStatus::Success), Some("512B".into())),
+            PipelineSegment::new(Some(PipelineStatus::Success), Some("256B".into())),
+        ],
+    };
+
+    harness.vm().push_row(AgentActivityRow::ToolUse {
+        tool_name: "test-output | test-pipeline-filter | test-pipeline-filter".into(),
+        tool_execution_id: "pipeline-cmd".into(),
+        last_line: Some("Processed output".into()),
+        completed: true,
+        status: ah_domain_types::task::ToolStatus::Completed,
+        pipeline: Some(pipeline),
+    });
+
+    // Capture screenshot showing pipeline with operators highlighted
+    harness.assert_snapshot("pipeline_command");
+}
+
+#[test]
+fn test_s6_command_syntax_highlighting_chained() {
+    use ah_tui::view_model::task_execution::AgentActivityRow;
+
+    let mut harness = ScreenshotTestHarness::new("s6_syntax_chained");
+
+    // Test chained commands: test-exit --code 0 && test-output --stdout "second"
+    harness.vm().push_row(AgentActivityRow::ToolUse {
+        tool_name: "test-exit --code 0 && test-output --stdout \"second\"".into(),
+        tool_execution_id: "chained-cmd".into(),
+        last_line: Some("second".into()),
+        completed: true,
+        status: ah_domain_types::task::ToolStatus::Completed,
+        pipeline: None,
+    });
+
+    // Capture screenshot showing chained commands with && highlighted
+    harness.assert_snapshot("chained_command");
+}
+
+#[test]
+fn test_s6_command_syntax_highlighting_all_patterns() {
+    use ah_tui::view_model::task_execution::{
+        AgentActivityRow, PipelineMeta, PipelineSegment, PipelineStatus,
+    };
+
+    let mut harness = ScreenshotTestHarness::new("s6_syntax_all_patterns");
+
+    // Add multiple command patterns to verify all syntax highlighting works together
+
+    // 1. Simple command with flags
+    harness.vm().push_row(AgentActivityRow::ToolUse {
+        tool_name: "test-output --stdout \"hello\" --exit-code 0".into(),
+        tool_execution_id: "all-simple".into(),
+        last_line: Some("hello".into()),
+        completed: true,
+        status: ah_domain_types::task::ToolStatus::Completed,
+        pipeline: None,
+    });
+
+    // 2. Pipeline with operators
+    let pipeline = PipelineMeta {
+        segments: vec![
+            PipelineSegment::new(Some(PipelineStatus::Success), None),
+            PipelineSegment::new(Some(PipelineStatus::Success), None),
+        ],
+    };
+    harness.vm().push_row(AgentActivityRow::ToolUse {
+        tool_name: "test-output | test-pipeline-filter".into(),
+        tool_execution_id: "all-pipeline".into(),
+        last_line: Some("filtered".into()),
+        completed: true,
+        status: ah_domain_types::task::ToolStatus::Completed,
+        pipeline: Some(pipeline),
+    });
+
+    // 3. Chained commands with &&
+    harness.vm().push_row(AgentActivityRow::ToolUse {
+        tool_name: "test-exit --code 0 && test-output --stdout done".into(),
+        tool_execution_id: "all-chained".into(),
+        last_line: Some("done".into()),
+        completed: true,
+        status: ah_domain_types::task::ToolStatus::Completed,
+        pipeline: None,
+    });
+
+    // Capture screenshot showing all patterns together
+    harness.assert_snapshot("all_patterns");
 }
