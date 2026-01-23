@@ -152,6 +152,7 @@ pub enum KeyboardOperation {
     LaunchInVerticalSplit,
     ActivateCurrentItem,
     DeleteCurrentTask,
+    KeepCurrentTask,
 }
 
 impl KeyboardOperation {
@@ -245,6 +246,7 @@ impl KeyboardOperation {
             KeyboardOperation::LaunchInVerticalSplit => "shortcut-launch-in-vertical-split",
             KeyboardOperation::ActivateCurrentItem => "shortcut-activate-current-item",
             KeyboardOperation::DeleteCurrentTask => "shortcut-delete-current-task",
+            KeyboardOperation::KeepCurrentTask => "shortcut-keep-current-task",
         }
     }
 
@@ -332,6 +334,7 @@ impl KeyboardOperation {
             KeyboardOperation::LaunchInVerticalSplit => "Launch task in vertical split",
             KeyboardOperation::ActivateCurrentItem => "Activate current item",
             KeyboardOperation::DeleteCurrentTask => "Delete current task",
+            KeyboardOperation::KeepCurrentTask => "Keep current task (dismiss others)",
         }
     }
 }
@@ -824,7 +827,7 @@ impl KeymapConfig {
             ),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::DeleteToEndOfLine,
-                vec!["Ctrl+K".to_string()], // Emacs-style delete to end of line
+                vec!["Ctrl+Shift+K".to_string()], // Emacs-style delete to end of line (shifted to avoid conflict with KeepCurrentTask)
             ),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::DeleteToBeginningOfLine,
@@ -1042,8 +1045,13 @@ impl KeymapConfig {
                 vec![
                     "Ctrl+W".to_string(),
                     "Cmd+W".to_string(),
-                    "Ctrl+X+K".to_string(),
+                    // Note: Removed "Ctrl+X+K" as the parser doesn't support chords and
+                    // it incorrectly matched as "Ctrl+K", conflicting with KeepCurrentTask
                 ],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::KeepCurrentTask,
+                vec!["Ctrl+K".to_string(), "Cmd+K".to_string()],
             ),
             // Session Viewer Task Entry
             KeyboardOperationDefinition::new(
@@ -1082,6 +1090,7 @@ impl KeymapConfig {
             KeyboardOperation::LaunchInVerticalSplit => &self.launch_in_vertical_split,
             KeyboardOperation::ActivateCurrentItem => &self.activate_current_item,
             KeyboardOperation::DeleteCurrentTask => &self.delete_current_task,
+            KeyboardOperation::KeepCurrentTask => &self.keep_current_task,
             KeyboardOperation::MoveToPreviousLine => &self.move_to_previous_line,
             KeyboardOperation::MoveForwardOneWord => &self.move_forward_one_word,
             KeyboardOperation::MoveBackwardOneWord => &self.move_backward_one_word,
@@ -1206,6 +1215,9 @@ impl KeymapConfig {
             }
             KeyboardOperation::DeleteCurrentTask => {
                 self.delete_current_task.clone().unwrap_or_default()
+            }
+            KeyboardOperation::KeepCurrentTask => {
+                self.keep_current_task.clone().unwrap_or_default()
             }
             KeyboardOperation::MoveToPreviousLine => {
                 self.move_to_previous_line.clone().unwrap_or_default()
@@ -1433,6 +1445,7 @@ impl Default for KeymapConfig {
             launch_in_vertical_split: None,
             activate_current_item: None,
             delete_current_task: None,
+            keep_current_task: None,
         };
 
         // Populate the config with parsed default bindings
@@ -1496,6 +1509,7 @@ impl Default for KeymapConfig {
                     KeyboardOperation::DeleteCurrentTask => {
                         config.delete_current_task = Some(matchers)
                     }
+                    KeyboardOperation::KeepCurrentTask => config.keep_current_task = Some(matchers),
                     KeyboardOperation::MoveToPreviousLine => {
                         config.move_to_previous_line = Some(matchers)
                     }
@@ -1728,6 +1742,7 @@ pub struct KeymapConfig {
     pub launch_in_vertical_split: Option<Vec<KeyMatcher>>,
     pub activate_current_item: Option<Vec<KeyMatcher>>,
     pub delete_current_task: Option<Vec<KeyMatcher>>,
+    pub keep_current_task: Option<Vec<KeyMatcher>>,
 }
 
 /// Main settings configuration structure
@@ -2082,5 +2097,37 @@ impl std::fmt::Display for KeyBinding {
         } else {
             write!(f, "{}", self.key)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn test_ctrl_k_matches_keep_current_task() {
+        let keymap = KeymapConfig::default();
+
+        // Create a Ctrl+K key event
+        let ctrl_k_event = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+
+        // Print what bindings are set for each operation
+        tracing::debug!(
+            "DeleteCurrentTask bindings: {:?}",
+            keymap.delete_current_task
+        );
+        tracing::debug!("KeepCurrentTask bindings: {:?}", keymap.keep_current_task);
+
+        // Verify KeepCurrentTask matches Ctrl+K
+        let matches = keymap.matches(KeyboardOperation::KeepCurrentTask, &ctrl_k_event);
+        assert!(matches, "KeepCurrentTask should match Ctrl+K");
+
+        // Verify DeleteCurrentTask does NOT match Ctrl+K
+        let delete_matches = keymap.matches(KeyboardOperation::DeleteCurrentTask, &ctrl_k_event);
+        assert!(
+            !delete_matches,
+            "DeleteCurrentTask should NOT match Ctrl+K, but it did!"
+        );
     }
 }
