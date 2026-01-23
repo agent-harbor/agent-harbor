@@ -240,19 +240,229 @@ fn shorten_repository_path(full_path: &str) -> String {
 
 #### 4.3 Bonus: PR Creation
 
-- [ ] Research PR creation workflow in `ah-workflows` crate
-- [ ] Add `pending_pr_creation: Option<String>` state to track in-progress PR
-- [ ] Trigger PR creation when Keep button is clicked
-- [ ] Show spinner/progress indicator during PR creation
-- [ ] Update delivery indicators (⇄) when PR is created
-- [ ] Handle PR creation errors gracefully
+- [x] Research PR creation workflow (not in `ah-workflows` - use `gh` CLI directly)
+- [x] Add `pending_pr_creation: Option<PendingPrCreation>` state to track in-progress PR
+- [x] Create branch with task ID name before PR creation
+- [x] Trigger PR creation when Keep button is clicked
+- [x] Show status updates in status bar during PR creation
+- [x] Update delivery indicators (⇄) when PR is created
+- [x] Handle PR creation errors gracefully
 
 ### Current State
 
 - Task cards now have **Copy**, **Keep**, and **Stop** buttons for active tasks
 - **Location**: [view/dashboard_view.rs](src/view/dashboard_view.rs#L763-L894)
-- Keep button removes all other task cards and focuses on the kept task
-- PR creation functionality is planned for future implementation
+- Keep button removes all other task cards, focuses on the kept task, and triggers PR creation
+- PR creation is implemented via the `gh` CLI in non-interactive mode
+
+### Research Findings
+
+**Note**: The `ah-workflows` crate is NOT for PR creation. It handles dynamic task content expansion
+(processing `/command` directives and `@agents-setup` environment variables). PR creation should
+use the GitHub CLI (`gh`) directly.
+
+### PR Creation Implementation Plan
+
+#### Step 1: Create Branch with Task ID
+
+Before creating a PR, we need to create and push a branch named after the task ID:
+
+```bash
+# In the repository working directory
+git checkout -b <task_id>
+git push -u origin <task_id>
+```
+
+#### Step 2: Create PR with `gh pr create`
+
+Use non-interactive mode with explicit title and body:
+
+```bash
+gh pr create \
+  --title "<task_description_first_line>" \
+  --body "## Summary
+
+<task_description>
+
+---
+🤖 Created by Agent Harbor" \
+  --head <task_id> \
+  --base <original_branch>
+```
+
+**Key flags for non-interactive mode:**
+
+- `--title "..."` - PR title (use first line of task description)
+- `--body "..."` - PR body/description
+- `--head <branch>` - The branch containing changes (task ID branch)
+- `--base <branch>` - The branch to merge into (original branch from task)
+
+#### Step 3: Parse PR Number from Output
+
+The `gh pr create` command outputs the PR URL on success:
+
+```
+https://github.com/owner/repo/pull/123
+```
+
+Parse the PR number from this URL to update `DeliveryStatus::PullRequestCreated`.
+
+### Proposed Implementation
+
+#### Data Structures
+
+```rust
+// In dashboard_model.rs or a new pr_creation.rs module
+
+/// State for tracking an in-progress PR creation
+#[derive(Debug, Clone)]
+pub struct PrCreationState {
+    pub task_id: String,
+    pub repository_path: PathBuf,
+    pub task_branch: String,      // The task ID used as branch name
+    pub base_branch: String,      // Original branch to merge into
+    pub title: String,            // PR title from task description
+    pub description: String,      // Full task description for PR body
+    pub status: PrCreationStatus,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrCreationStatus {
+    CreatingBranch,
+    PushingBranch,
+    CreatingPr,
+    Completed { pr_number: u32, pr_url: String },
+    Failed { error: String },
+}
+```
+
+#### Handler Implementation
+
+```rust
+/// Trigger PR creation for a kept task
+async fn create_pr_for_task(
+    task: &TaskExecution,
+    working_dir: &Path,
+) -> Result<(u32, String), PrCreationError> {
+    let task_id = &task.id;
+    let base_branch = &task.branch;
+    let title = format_pr_title(&task.description);
+    let body = format_pr_body(&task.description);
+
+    // Step 1: Create and checkout branch
+    let branch_output = tokio::process::Command::new("git")
+        .args(["checkout", "-b", task_id])
+        .current_dir(working_dir)
+        .output()
+        .await?;
+
+    if !branch_output.status.success() {
+        return Err(PrCreationError::BranchCreationFailed(
+            String::from_utf8_lossy(&branch_output.stderr).to_string()
+        ));
+    }
+
+    // Step 2: Push branch to remote
+    let push_output = tokio::process::Command::new("git")
+        .args(["push", "-u", "origin", task_id])
+        .current_dir(working_dir)
+        .output()
+        .await?;
+
+    if !push_output.status.success() {
+        return Err(PrCreationError::PushFailed(
+            String::from_utf8_lossy(&push_output.stderr).to_string()
+        ));
+    }
+
+    // Step 3: Create PR using gh CLI
+    let pr_output = tokio::process::Command::new("gh")
+        .args([
+            "pr", "create",
+            "--title", &title,
+            "--body", &body,
+            "--head", task_id,
+            "--base", base_branch,
+        ])
+        .current_dir(working_dir)
+        .output()
+        .await?;
+
+    if !pr_output.status.success() {
+        return Err(PrCreationError::GhCommandFailed(
+            String::from_utf8_lossy(&pr_output.stderr).to_string()
+        ));
+    }
+
+    // Step 4: Parse PR URL from output
+    let pr_url = String::from_utf8_lossy(&pr_output.stdout).trim().to_string();
+    let pr_number = parse_pr_number_from_url(&pr_url)?;
+
+    Ok((pr_number, pr_url))
+}
+
+fn parse_pr_number_from_url(url: &str) -> Result<u32, PrCreationError> {
+    // URL format: https://github.com/owner/repo/pull/123
+    url.rsplit('/')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| PrCreationError::InvalidPrUrl(url.to_string()))
+}
+```
+
+#### Integration with Keep Button
+
+Modify `handle_keep_task()` to optionally trigger PR creation:
+
+```rust
+fn handle_keep_task(&mut self, task_index: usize) {
+    // ... existing keep logic ...
+
+    // Trigger async PR creation
+    if let Some(working_dir) = &kept_task.working_dir {
+        let task = kept_task.clone();
+        let working_dir = working_dir.clone();
+
+        // Set pending state for spinner display
+        self.pending_pr_creation = Some(task.id.clone());
+
+        tokio::spawn(async move {
+            match create_pr_for_task(&task, &working_dir).await {
+                Ok((pr_number, pr_url)) => {
+                    // Send message back to update delivery status
+                    // (requires message channel setup)
+                }
+                Err(e) => {
+                    // Send error message
+                }
+            }
+        });
+    }
+}
+```
+
+### Files to Modify
+
+- [src/view_model/dashboard_model.rs](src/view_model/dashboard_model.rs) - Add PR creation logic to `handle_keep_task()`
+- [src/view_model/task_execution.rs](src/view_model/task_execution.rs) - Add `PrCreationState` tracking
+- [src/view/dashboard_view.rs](src/view/dashboard_view.rs) - Add spinner rendering during PR creation
+
+### Prerequisites
+
+1. **`gh` CLI must be installed and authenticated** - The GitHub CLI needs to be available in PATH
+2. **Repository must have a remote** - `git push` requires a configured remote
+3. **User must have push permissions** - Need write access to the repository
+4. **Working directory must be available** - `task.working_dir` must be set
+
+### Error Handling
+
+| Error                 | User-Visible Message                                       |
+| --------------------- | ---------------------------------------------------------- |
+| `gh` not found        | "GitHub CLI not installed. Run `gh auth login` to set up." |
+| Not authenticated     | "Not authenticated with GitHub. Run `gh auth login`."      |
+| Branch already exists | "Branch already exists. PR may already be created."        |
+| Push failed           | "Failed to push branch. Check your permissions."           |
+| PR creation failed    | "Failed to create PR: <error details>"                     |
 
 ### Current Button Structure
 
