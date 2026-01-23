@@ -13,7 +13,7 @@
 #
 # See specs/Public/VM-Recipes-for-Multi-OS-Testing.md for architecture details.
 
-{ lib, ... }:
+{ lib, inputs, ... }:
 {
   perSystem =
     { pkgs, config, ... }:
@@ -42,10 +42,10 @@
       };
 
       # Linux VM builders for multi-OS testing (Linux only)
-      # Due to Nix laziness, this is only evaluated when actually used on Linux.
+      # Import from nixos-modules for reusability across projects.
       linuxVMBuilder =
         if isLinux then
-          import ./builders/linux {
+          import (inputs.nixos-modules + /vm-images/ubuntu) {
             pkgs = pkgs;
             lib = pkgs.lib;
           }
