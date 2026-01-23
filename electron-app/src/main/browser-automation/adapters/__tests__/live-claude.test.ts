@@ -554,6 +554,233 @@ test.describe('M-Live-Claude: Claude.ai Live Integration Tests', () => {
         }
       }
     });
+
+    /**
+     * Test that we can load and read messages from an existing chat.
+     * This test navigates to an existing chat and verifies that messages are loaded.
+     * This is a READ-ONLY test - it only navigates and reads, does not submit prompts.
+     *
+     * Milestone: M-2 (Load Chat Messages)
+     *
+     * Selectors tested:
+     * - Chat navigation: a[href^="/chat/"]
+     * - Message detection via "Message actions" groups which contain action buttons
+     * - User messages: identified by presence of "Edit" button in their action group
+     * - Assistant messages: identified by presence of feedback buttons in their action group
+     *
+     * Note on Claude's DOM structure (as of 2026-01):
+     * - Messages are contained in generic elements without specific data-* attributes
+     * - Each message has a "Message actions" group containing action buttons
+     * - User messages have: "Retry", "Edit", "Copy" buttons
+     * - Assistant messages have: "Copy", "Give positive feedback", "Give negative feedback", "Retry" buttons
+     * - The "Edit" button is unique to user messages
+     * - The feedback buttons are unique to assistant messages
+     */
+    test('can load and read messages from existing chat', async () => {
+      // Increase test timeout since this test navigates to an existing chat and loads messages
+      test.setTimeout(60000);
+
+      if (!skipIfNotReady()) return;
+
+      let ctx: LiveTestContext | undefined;
+
+      try {
+        ctx = await createLiveTestContext({
+          headless: false,
+          timeout: CLAUDE_TIMEOUT_MS,
+        });
+
+        // Navigate to /recents to see the full chat list in the main area
+        // On the main claude.ai page, the chat links are only visible if sidebar is expanded
+        await ctx.page.goto(`${CLAUDE_URL}/recents`, {
+          waitUntil: 'domcontentloaded',
+          timeout: CLAUDE_TIMEOUT_MS,
+        });
+
+        await waitForPageReady(ctx.page, CLAUDE_HYDRATION_MS);
+
+        // Check login state and skip if not logged in
+        await checkLoginState(ctx);
+        requireLogin();
+
+        // Look for chat item links in the main area (not sidebar)
+        // The /recents page shows a list of chats in the main content area
+        // Each chat is a link with href="/chat/{uuid}"
+        console.log('Looking for chat links on /recents page...');
+
+        // Wait for the chat list to load
+        await ctx.page.waitForTimeout(1000);
+
+        // Look for chat links in main area - these have full titles
+        const mainChatLinks = ctx.page.locator('main a[href^="/chat/"]');
+        let chatCount = await mainChatLinks.count();
+        console.log(`Found ${chatCount} chats in main area`);
+
+        // If no chats in main, try sidebar
+        let chatItems = mainChatLinks;
+        if (chatCount === 0) {
+          const sidebarChatLinks = ctx.page.locator('nav a[href^="/chat/"]');
+          chatCount = await sidebarChatLinks.count();
+          chatItems = sidebarChatLinks;
+          console.log(`Found ${chatCount} chats in sidebar`);
+        }
+
+        // If no existing chats, skip with a note (not a failure)
+        if (chatCount === 0) {
+          console.log(
+            'No existing chats found - skipping message loading test (valid for new accounts)',
+          );
+          test.skip(true, 'No existing chats to load messages from');
+          return;
+        }
+
+        // Get the href of the first chat and navigate directly
+        // This is more reliable than clicking which may not work in all contexts
+        const firstChatHref = await chatItems.first().getAttribute('href');
+        console.log(`First chat href: ${firstChatHref}`);
+
+        if (!firstChatHref) {
+          console.log('Could not get chat href - skipping');
+          test.skip(true, 'Could not get chat link href');
+          return;
+        }
+
+        // Navigate directly to the chat URL
+        const chatUrl = `${CLAUDE_URL}${firstChatHref}`;
+        console.log(`Navigating directly to: ${chatUrl}`);
+        await ctx.page.goto(chatUrl, {
+          waitUntil: 'domcontentloaded',
+          timeout: CLAUDE_TIMEOUT_MS,
+        });
+
+        // Wait for the chat page to load
+        await ctx.page.waitForTimeout(2000);
+        await waitForPageReady(ctx.page, CLAUDE_HYDRATION_MS);
+
+        // Verify URL is a chat URL
+        const currentUrl = ctx.page.url();
+        const isChatUrl = currentUrl.includes('/chat/');
+        console.log(`Navigated to URL: ${currentUrl}, is chat URL: ${isChatUrl}`);
+
+        if (!isChatUrl) {
+          console.log('Warning: Did not navigate to a chat URL');
+        }
+
+        console.log('Chat page loaded successfully, proceeding to detect messages');
+
+        // Detect messages using Claude's actual DOM structure.
+        // Claude doesn't use data-message-role attributes. Instead:
+        // - Each message has a "Message actions" group with specific buttons
+        // - User messages have an "Edit" button (unique to user messages)
+        // - Assistant messages have "Give positive feedback" and "Give negative feedback" buttons
+        //
+        // We use fast CSS selectors with locator() instead of slow getByRole() queries.
+        // - button:has-text("Edit") or button[aria-label="Edit"] finds Edit buttons
+        // - button:has-text("Give positive feedback") or button[aria-label="Give positive feedback"] finds feedback buttons
+
+        let userMessageCount = 0;
+        let assistantMessageCount = 0;
+        let detectionMethod = '';
+
+        // Strategy 1: Count "Edit" buttons for user messages, feedback buttons for assistant messages
+        // The "Edit" button appears only on user messages
+        // The "Give positive feedback" button appears only on assistant messages
+        // Use fast CSS selectors instead of slow role-based queries
+        try {
+          // Fast CSS selector for Edit buttons (user messages)
+          const editButtons = ctx.page.locator(
+            'button:has-text("Edit"), button[aria-label="Edit"]',
+          );
+          userMessageCount = await editButtons.count();
+          console.log(`Found ${userMessageCount} user messages via Edit button detection`);
+
+          // Fast CSS selector for feedback buttons (assistant messages)
+          const feedbackButtons = ctx.page.locator(
+            'button:has-text("Give positive feedback"), button[aria-label="Give positive feedback"]',
+          );
+          assistantMessageCount = await feedbackButtons.count();
+          console.log(
+            `Found ${assistantMessageCount} assistant messages via feedback button detection`,
+          );
+
+          if (userMessageCount > 0 || assistantMessageCount > 0) {
+            detectionMethod = 'CSS selector button detection (Edit/feedback buttons)';
+          }
+        } catch (e) {
+          console.log(`CSS selector detection failed: ${e}`);
+        }
+
+        // Strategy 2 (fallback): Use CSS selectors with :has() pseudo-class
+        // This checks for parent elements that contain specific child buttons
+        if (userMessageCount === 0 && assistantMessageCount === 0) {
+          try {
+            // User messages: containers with an Edit button
+            const userMsgLocator = ctx.page.locator(
+              ':has(> button:has-text("Edit")):has(button:has-text("Copy"))',
+            );
+            const userCount = await userMsgLocator.count();
+            if (userCount > 0) {
+              userMessageCount = userCount;
+              console.log(`Found ${userCount} user messages via CSS :has() selector`);
+            }
+
+            // Assistant messages: containers with feedback buttons
+            const assistantMsgLocator = ctx.page.locator(
+              ':has(button:has-text("Give positive feedback"))',
+            );
+            const assistantCount = await assistantMsgLocator.count();
+            if (assistantCount > 0) {
+              assistantMessageCount = assistantCount;
+              console.log(`Found ${assistantCount} assistant messages via CSS :has() selector`);
+            }
+
+            if (userMessageCount > 0 || assistantMessageCount > 0) {
+              detectionMethod = 'CSS :has() selector';
+            }
+          } catch (e) {
+            console.log(`CSS :has() detection failed: ${e}`);
+          }
+        }
+
+        // Strategy 3 (last resort): Count "Message actions" groups using CSS selector
+        // Each message has exactly one "Message actions" group
+        if (userMessageCount === 0 && assistantMessageCount === 0) {
+          try {
+            // Use CSS selector instead of slow getByRole query
+            const messageActionGroups = ctx.page.locator(
+              '[role="group"][aria-label="Message actions"]',
+            );
+            const totalGroups = await messageActionGroups.count();
+            console.log(`Found ${totalGroups} "Message actions" groups (total messages)`);
+
+            if (totalGroups > 0) {
+              // Can't distinguish user vs assistant, but we know messages exist
+              // Assume alternating pattern starting with user message
+              userMessageCount = Math.ceil(totalGroups / 2);
+              assistantMessageCount = Math.floor(totalGroups / 2);
+              detectionMethod = 'Message actions group count (estimated user/assistant split)';
+            }
+          } catch (e) {
+            console.log(`Message actions group detection failed: ${e}`);
+          }
+        }
+
+        const totalMessages = userMessageCount + assistantMessageCount;
+        console.log(
+          `Total messages loaded: ${totalMessages} (user: ${userMessageCount}, assistant: ${assistantMessageCount})`,
+        );
+        console.log(`Detection method: ${detectionMethod || 'none'}`);
+
+        // Verify we found at least some messages in the loaded chat
+        // A valid chat should have at least one message pair (user + assistant)
+        expect(totalMessages).toBeGreaterThan(0);
+        console.log(`Successfully loaded chat with messages using ${detectionMethod}`);
+      } finally {
+        if (ctx) {
+          await closeLiveTestContext(ctx);
+        }
+      }
+    });
   });
 
   /**
@@ -794,29 +1021,57 @@ test.describe('M-Live-Claude: Claude.ai Live Integration Tests', () => {
             console.log('Prompt submitted');
 
             // Wait for response to appear
-            // Look for assistant message container
-            const responseSelectors = [
-              '[data-message-role="assistant"]',
-              '[data-testid="assistant-message"]',
-              // Fallback: any response-like container
-              '.message-assistant',
-            ];
+            // Claude doesn't use data-message-role attributes. Instead, we detect
+            // assistant messages by the presence of feedback buttons which are unique
+            // to assistant responses.
+            //
+            // Detection strategies (in order of preference):
+            // 1. Role-based: button with name "Give positive feedback" (unique to assistant)
+            // 2. CSS selector: element containing feedback button
+            // 3. "Copy" button (appears on both user and assistant, but useful as fallback)
 
             let responseFound = false;
             let matchedSelector = '';
 
-            for (const selector of responseSelectors) {
+            // Strategy 1: Wait for feedback button (indicates assistant message)
+            try {
+              const feedbackButton = ctx.page.getByRole('button', {
+                name: 'Give positive feedback',
+              });
+              await feedbackButton.first().waitFor({ state: 'visible', timeout: 30000 });
+              responseFound = true;
+              matchedSelector = 'role-based: button "Give positive feedback"';
+              console.log('Response found via feedback button detection');
+            } catch {
+              console.log('Feedback button detection timed out, trying CSS selector');
+            }
+
+            // Strategy 2: CSS selector fallback
+            if (!responseFound) {
               try {
-                await ctx.page.waitForSelector(selector, {
+                await ctx.page.waitForSelector(':has(button:has-text("Give positive feedback"))', {
                   state: 'visible',
-                  timeout: 30000,
+                  timeout: 10000,
                 });
                 responseFound = true;
-                matchedSelector = selector;
-                console.log(`Response found via selector: ${selector}`);
-                break;
+                matchedSelector = 'CSS :has() selector for feedback button';
+                console.log('Response found via CSS :has() selector');
               } catch {
-                // Timeout, try next selector
+                console.log('CSS :has() selector timed out, trying Copy button fallback');
+              }
+            }
+
+            // Strategy 3: Copy button fallback (less specific but indicates message completion)
+            if (!responseFound) {
+              try {
+                // Wait for multiple Copy buttons (at least 2 - one for user, one for assistant)
+                const copyButtons = ctx.page.getByRole('button', { name: 'Copy' });
+                await copyButtons.nth(1).waitFor({ state: 'visible', timeout: 10000 });
+                responseFound = true;
+                matchedSelector = 'role-based: multiple Copy buttons (fallback)';
+                console.log('Response found via Copy button fallback');
+              } catch {
+                console.log('Copy button fallback also failed');
               }
             }
 
@@ -938,10 +1193,11 @@ test.describe('M-Live-Claude: Claude.ai Live Integration Tests', () => {
             if (!stopButtonFound) {
               // Fallback: verify that a response was at least generated
               // This means streaming happened even if we missed the stop button
-              const responseLocator = ctx.page
-                .locator('[data-message-role="assistant"], [data-testid="assistant-message"]')
+              // Claude's assistant messages are identified by feedback buttons
+              const feedbackButton = ctx.page
+                .getByRole('button', { name: 'Give positive feedback' })
                 .first();
-              const responseVisible = await responseLocator
+              const responseVisible = await feedbackButton
                 .isVisible({ timeout: 15000 })
                 .catch(() => false);
               expect(responseVisible).toBe(true);
@@ -1029,30 +1285,58 @@ test.describe('M-Live-Claude: Claude.ai Live Integration Tests', () => {
             await submitButton.click();
 
             // Wait for completion indicators
-            // Response should appear and stop button should disappear
-            const completionSelectors = [
-              // Assistant message visible
-              '[data-message-role="assistant"]',
-              '[data-testid="assistant-message"]',
-              // Or action buttons that appear when complete
-              'button:has-text("Copy")',
-            ];
+            // Response should appear and stop button should disappear.
+            // Claude doesn't use data-message-role attributes. Instead, assistant
+            // messages are identified by the presence of feedback buttons which
+            // appear when the response is complete.
+            //
+            // Detection strategies (in order of preference):
+            // 1. Role-based: "Give positive feedback" button (unique to assistant, appears on completion)
+            // 2. CSS selector: element containing feedback button
+            // 3. Copy button (appears on completion, less specific)
 
             let completionFound = false;
             let matchedSelector = '';
 
-            for (const selector of completionSelectors) {
+            // Strategy 1: Wait for feedback button (indicates response complete)
+            try {
+              const feedbackButton = ctx.page.getByRole('button', {
+                name: 'Give positive feedback',
+              });
+              await feedbackButton.first().waitFor({ state: 'visible', timeout: 30000 });
+              completionFound = true;
+              matchedSelector = 'role-based: button "Give positive feedback"';
+              console.log('Completion detected via feedback button');
+            } catch {
+              console.log('Feedback button detection timed out, trying CSS selector');
+            }
+
+            // Strategy 2: CSS selector fallback
+            if (!completionFound) {
               try {
-                await ctx.page.waitForSelector(selector, {
+                await ctx.page.waitForSelector(':has(button:has-text("Give positive feedback"))', {
                   state: 'visible',
-                  timeout: 30000,
+                  timeout: 10000,
                 });
                 completionFound = true;
-                matchedSelector = selector;
-                console.log(`Completion detected via selector: ${selector}`);
-                break;
+                matchedSelector = 'CSS :has() selector for feedback button';
+                console.log('Completion detected via CSS :has() selector');
               } catch {
-                // Timeout, try next selector
+                console.log('CSS :has() selector timed out, trying Copy button fallback');
+              }
+            }
+
+            // Strategy 3: Copy button fallback
+            if (!completionFound) {
+              try {
+                const copyButtons = ctx.page.getByRole('button', { name: 'Copy' });
+                // Wait for at least 2 Copy buttons (user message + assistant response)
+                await copyButtons.nth(1).waitFor({ state: 'visible', timeout: 10000 });
+                completionFound = true;
+                matchedSelector = 'role-based: multiple Copy buttons (fallback)';
+                console.log('Completion detected via Copy button fallback');
+              } catch {
+                console.log('Copy button fallback also failed');
               }
             }
 
