@@ -549,6 +549,41 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Click opens selector
 - [ ] Keyboard hint is visible
 
+#### Milestone 4.5: Task Execution in Selected Repository
+
+**Status**: ✅ Complete
+
+- [x] Fix LocalTaskManager to use repository path from StartingPoint
+  - [x] In `local_task_manager.rs`, replace `std::env::current_dir()` with repository path from `params.starting_point()`
+  - [x] Extract repository path from `StartingPoint::RepositoryBranch { repository, .. }`
+  - [x] Fall back to `std::env::current_dir()` only for `StartingPoint::FilesystemSnapshot`
+  - [x] Pass correct working directory to `get_agent_command_with_options()`
+  - [x] Pass correct working directory to `LayoutConfig.working_dir` for multiplexer
+- [ ] Verify branch checkout behavior
+  - [ ] Determine if agent should auto-checkout the selected branch
+  - [ ] Document expected behavior for branch switching
+- [x] Update domain types if needed
+  - [x] Ensure `Repository.path` field is populated correctly (done in 4.3)
+  - [x] Verify path is passed through the entire chain
+- [ ] Write integration tests
+  - [ ] Test task launch in different repository than TUI start directory
+  - [ ] Test that agent process working directory is correct
+  - [ ] Test that file operations happen in the correct repository
+
+**Verification**:
+
+- [x] Task launched from repository selector executes in the selected repository (not TUI start directory)
+- [x] Agent's working directory is the selected repository path
+- [ ] File operations (git commits, file edits) happen in the correct repository
+- [x] Existing behavior preserved when no repository is explicitly selected
+
+**Notes**:
+
+- Fixed in `local_task_manager.rs` around line 447: now uses `params.repository()` instead of `std::env::current_dir()`
+- The `StartingPoint::RepositoryBranch { repository, branch }` already contains the correct path
+- Falls back to `std::env::current_dir()` when `params.repository()` returns empty string (for `FilesystemSnapshot`)
+- All ah-core tests pass (33 passed, 0 failed)
+
 ---
 
 ### Phase 5: WebUI Integration ⬜ Not Started

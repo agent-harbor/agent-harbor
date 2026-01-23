@@ -1,4 +1,4 @@
-1626
+1628
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -831,6 +831,7 @@ healthcheck
 healthz
 hexdigest
 hexdump
+hgignore
 hgrc
 hidepid
 hostfs
@@ -1089,6 +1090,7 @@ nvim
 nvram
 objc
 objid
+octocrab
 oldpath
 omkarcloud
 oneshot

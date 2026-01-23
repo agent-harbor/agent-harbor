@@ -326,6 +326,43 @@ Update the draft card to show a repository selector button:
 
 Clicking `📁 agent-harbor ▼` opens the repository selector.
 
+#### Task Execution in Selected Repository
+
+When a user selects a different repository and launches a task, the agent must execute in the selected repository's working directory, not the directory where the TUI was started.
+
+**Behavior**:
+
+1. User starts TUI from directory A (e.g., `~/code/project-a`)
+2. User selects repository B from the dropdown (e.g., `~/code/project-b`)
+3. User writes a task prompt and presses Enter
+4. The agent process is spawned with:
+   - Working directory set to `~/code/project-b`
+   - Git operations target `~/code/project-b`
+   - File reads/writes happen in `~/code/project-b`
+
+**Implementation**:
+
+The `LocalTaskManager.launch_task()` method must use the repository path from `params.starting_point()` instead of `std::env::current_dir()`:
+
+```rust
+// Get working directory from the selected repository, not process cwd
+let current_dir = {
+    let repo_path = params.repository();
+    if repo_path.is_empty() {
+        // Fallback for FilesystemSnapshot or when no repo specified
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    } else {
+        PathBuf::from(repo_path)
+    }
+};
+```
+
+This ensures:
+
+- Agent command receives the correct `--cwd` argument
+- Multiplexer layout uses the correct working directory
+- Git operations (branch creation, commits) happen in the selected repository
+
 #### Status Bar Integration
 
 Show current repository in the status bar:
