@@ -84,6 +84,27 @@ pub enum EventPattern {
         /// If Some, status must equal this TaskState
         state: Option<TaskState>,
     },
+    /// Matches SessionEvent::CommandStart (from command trace shim)
+    CommandStart {
+        /// If Some, executable must equal this
+        executable: Option<String>,
+        /// If Some, exit code must equal this
+        exit_code: Option<i32>,
+    },
+    /// Matches SessionEvent::CommandChunk (from command trace shim)
+    CommandChunk {
+        /// If Some, data must contain this string (after UTF-8 conversion)
+        data_contains: Option<String>,
+        /// If Some, is_stderr must equal this
+        is_stderr: Option<bool>,
+    },
+    /// Matches SessionEvent::CommandEnd (from command trace shim)
+    CommandEnd {
+        /// If Some, exit_code must equal this
+        exit_code: Option<i32>,
+        /// If Some, signal must equal this
+        signal: Option<i32>,
+    },
     /// Matches any event (wildcard)
     Any,
 }
@@ -217,6 +238,78 @@ impl EventPattern {
         Self::Status { state: Some(state) }
     }
 
+    /// Creates a pattern that matches any CommandStart event.
+    pub fn any_command_start() -> Self {
+        Self::CommandStart {
+            executable: None,
+            exit_code: None,
+        }
+    }
+
+    /// Creates a pattern matching CommandStart with specific executable name.
+    pub fn command_start(executable: impl Into<String>) -> Self {
+        Self::CommandStart {
+            executable: Some(executable.into()),
+            exit_code: None,
+        }
+    }
+
+    /// Creates a pattern that matches any CommandChunk event.
+    pub fn any_command_chunk() -> Self {
+        Self::CommandChunk {
+            data_contains: None,
+            is_stderr: None,
+        }
+    }
+
+    /// Creates a pattern matching CommandChunk with specific content.
+    pub fn command_chunk_with_content(content: impl Into<String>) -> Self {
+        Self::CommandChunk {
+            data_contains: Some(content.into()),
+            is_stderr: None,
+        }
+    }
+
+    /// Creates a pattern matching CommandChunk on stderr.
+    pub fn command_chunk_stderr() -> Self {
+        Self::CommandChunk {
+            data_contains: None,
+            is_stderr: Some(true),
+        }
+    }
+
+    /// Creates a pattern matching CommandChunk on stdout.
+    pub fn command_chunk_stdout() -> Self {
+        Self::CommandChunk {
+            data_contains: None,
+            is_stderr: Some(false),
+        }
+    }
+
+    /// Creates a pattern that matches any CommandEnd event.
+    pub fn any_command_end() -> Self {
+        Self::CommandEnd {
+            exit_code: None,
+            signal: None,
+        }
+    }
+
+    /// Creates a pattern matching CommandEnd with specific exit code.
+    pub fn command_end_with_code(exit_code: i32) -> Self {
+        Self::CommandEnd {
+            exit_code: Some(exit_code),
+            signal: None,
+        }
+    }
+
+    /// Creates a pattern matching CommandEnd with a signal.
+    pub fn command_end_with_signal(signal: i32) -> Self {
+        Self::CommandEnd {
+            exit_code: None,
+            signal: Some(signal),
+        }
+    }
+
     /// Checks if this pattern matches the given event.
     pub fn matches(&self, event: &SessionEvent) -> bool {
         match (self, event) {
@@ -313,6 +406,49 @@ impl EventPattern {
                     ..
                 },
             ) => state.as_ref().map(|s| event_state == s).unwrap_or(true),
+
+            (
+                EventPattern::CommandStart {
+                    executable,
+                    exit_code: _,
+                },
+                SessionEvent::CommandStart {
+                    executable: event_executable,
+                    ..
+                },
+            ) => executable.as_ref().map(|e| event_executable == e).unwrap_or(true),
+
+            (
+                EventPattern::CommandChunk {
+                    data_contains,
+                    is_stderr,
+                },
+                SessionEvent::CommandChunk {
+                    data: event_data,
+                    is_stderr: event_is_stderr,
+                    ..
+                },
+            ) => {
+                let data_match = data_contains
+                    .as_ref()
+                    .map(|d| String::from_utf8_lossy(event_data).contains(d))
+                    .unwrap_or(true);
+                let stderr_match = is_stderr.map(|s| *event_is_stderr == s).unwrap_or(true);
+                data_match && stderr_match
+            }
+
+            (
+                EventPattern::CommandEnd { exit_code, signal },
+                SessionEvent::CommandEnd {
+                    exit_code: event_exit_code,
+                    signal: event_signal,
+                    ..
+                },
+            ) => {
+                let code_match = exit_code.map(|c| *event_exit_code == Some(c)).unwrap_or(true);
+                let signal_match = signal.map(|s| *event_signal == Some(s)).unwrap_or(true);
+                code_match && signal_match
+            }
 
             _ => false,
         }
@@ -622,6 +758,38 @@ fn event_description(event: &SessionEvent) -> String {
         SessionEvent::Status { status, .. } => {
             format!("Status({:?})", status)
         }
+        SessionEvent::CommandStart {
+            executable, pid, ..
+        } => {
+            format!("CommandStart(executable={}, pid={})", executable, pid)
+        }
+        SessionEvent::CommandChunk {
+            execution_id,
+            is_stderr,
+            data,
+            ..
+        } => {
+            let stream = if *is_stderr { "stderr" } else { "stdout" };
+            format!(
+                "CommandChunk(id={}, stream={}, bytes={})",
+                execution_id,
+                stream,
+                data.len()
+            )
+        }
+        SessionEvent::CommandEnd {
+            execution_id,
+            exit_code,
+            signal,
+            ..
+        } => {
+            let exit_info = match (exit_code, signal) {
+                (Some(code), _) => format!("exit={}", code),
+                (None, Some(sig)) => format!("signal={}", sig),
+                (None, None) => "unknown".to_string(),
+            };
+            format!("CommandEnd(id={}, {})", execution_id, exit_info)
+        }
         _ => format!("{:?}", std::mem::discriminant(event)),
     }
 }
@@ -692,6 +860,43 @@ fn pattern_description(pattern: &EventPattern) -> String {
             Some(s) => format!("Status({:?})", s),
             None => "Status".to_string(),
         },
+        EventPattern::CommandStart {
+            executable,
+            exit_code,
+        } => {
+            let mut desc = "CommandStart".to_string();
+            if let Some(e) = executable {
+                desc.push_str(&format!(" executable={}", e));
+            }
+            if let Some(c) = exit_code {
+                desc.push_str(&format!(" exit_code={}", c));
+            }
+            desc
+        }
+        EventPattern::CommandChunk {
+            data_contains,
+            is_stderr,
+        } => {
+            let mut desc = "CommandChunk".to_string();
+            if let Some(d) = data_contains {
+                desc.push_str(&format!(" containing '{}'", d));
+            }
+            if let Some(s) = is_stderr {
+                let stream = if *s { "stderr" } else { "stdout" };
+                desc.push_str(&format!(" stream={}", stream));
+            }
+            desc
+        }
+        EventPattern::CommandEnd { exit_code, signal } => {
+            let mut desc = "CommandEnd".to_string();
+            if let Some(c) = exit_code {
+                desc.push_str(&format!(" exit_code={}", c));
+            }
+            if let Some(s) = signal {
+                desc.push_str(&format!(" signal={}", s));
+            }
+            desc
+        }
     }
 }
 
