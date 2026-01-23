@@ -152,6 +152,10 @@ pub enum KeyboardOperation {
     LaunchInVerticalSplit,
     ActivateCurrentItem,
     DeleteCurrentTask,
+
+    // Global Navigation
+    /// Open the global repository switcher modal (Ctrl+R)
+    OpenRepositorySwitcher,
 }
 
 impl KeyboardOperation {
@@ -245,6 +249,7 @@ impl KeyboardOperation {
             KeyboardOperation::LaunchInVerticalSplit => "shortcut-launch-in-vertical-split",
             KeyboardOperation::ActivateCurrentItem => "shortcut-activate-current-item",
             KeyboardOperation::DeleteCurrentTask => "shortcut-delete-current-task",
+            KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
         }
     }
 
@@ -332,6 +337,7 @@ impl KeyboardOperation {
             KeyboardOperation::LaunchInVerticalSplit => "Launch task in vertical split",
             KeyboardOperation::ActivateCurrentItem => "Activate current item",
             KeyboardOperation::DeleteCurrentTask => "Delete current task",
+            KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
         }
     }
 }
@@ -1054,6 +1060,11 @@ impl KeymapConfig {
                 KeyboardOperation::MoveToPreviousSnapshot,
                 vec!["Ctrl+Shift+Up".to_string()],
             ),
+            // Global Navigation
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::OpenRepositorySwitcher,
+                vec!["Ctrl+R".to_string(), "Cmd+R".to_string()],
+            ),
         ]
     }
 
@@ -1143,6 +1154,7 @@ impl KeymapConfig {
             KeyboardOperation::NavigateDown => &self.navigate_down,
             KeyboardOperation::NavigateLeft => &self.navigate_left,
             KeyboardOperation::NavigateRight => &self.navigate_right,
+            KeyboardOperation::OpenRepositorySwitcher => &self.open_repository_switcher,
         };
 
         if let Some(bindings) = bindings {
@@ -1328,6 +1340,9 @@ impl KeymapConfig {
             KeyboardOperation::NavigateDown => self.navigate_down.clone().unwrap_or_default(),
             KeyboardOperation::NavigateLeft => self.navigate_left.clone().unwrap_or_default(),
             KeyboardOperation::NavigateRight => self.navigate_right.clone().unwrap_or_default(),
+            KeyboardOperation::OpenRepositorySwitcher => {
+                self.open_repository_switcher.clone().unwrap_or_default()
+            }
         }
     }
 }
@@ -1433,6 +1448,7 @@ impl Default for KeymapConfig {
             launch_in_vertical_split: None,
             activate_current_item: None,
             delete_current_task: None,
+            open_repository_switcher: None,
         };
 
         // Populate the config with parsed default bindings
@@ -1617,6 +1633,9 @@ impl Default for KeymapConfig {
                     KeyboardOperation::NavigateDown => config.navigate_down = Some(matchers),
                     KeyboardOperation::NavigateLeft => config.navigate_left = Some(matchers),
                     KeyboardOperation::NavigateRight => config.navigate_right = Some(matchers),
+                    KeyboardOperation::OpenRepositorySwitcher => {
+                        config.open_repository_switcher = Some(matchers)
+                    }
                 }
             }
         }
@@ -1728,6 +1747,10 @@ pub struct KeymapConfig {
     pub launch_in_vertical_split: Option<Vec<KeyMatcher>>,
     pub activate_current_item: Option<Vec<KeyMatcher>>,
     pub delete_current_task: Option<Vec<KeyMatcher>>,
+
+    // Global Navigation
+    /// Open the global repository switcher modal (Ctrl+R)
+    pub open_repository_switcher: Option<Vec<KeyMatcher>>,
 }
 
 /// Main settings configuration structure
@@ -2061,5 +2084,105 @@ impl std::fmt::Display for KeyBinding {
         } else {
             write!(f, "{}", self.key)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    /// Test that OpenRepositorySwitcher operation has proper metadata configured
+    #[test]
+    fn test_open_repository_switcher_metadata() {
+        let op = KeyboardOperation::OpenRepositorySwitcher;
+
+        // Check localization key
+        assert_eq!(
+            op.localization_key(),
+            "shortcut-open-repository-switcher",
+            "OpenRepositorySwitcher should have correct localization key"
+        );
+
+        // Check description
+        assert_eq!(
+            op.english_description(),
+            "Open repository switcher",
+            "OpenRepositorySwitcher should have correct description"
+        );
+    }
+
+    /// Test that default keybindings include Ctrl+R for OpenRepositorySwitcher
+    #[test]
+    fn test_open_repository_switcher_default_shortcut() {
+        let keymap = KeymapConfig::default();
+
+        // Check that the shortcut is configured
+        assert!(
+            keymap.open_repository_switcher.is_some(),
+            "OpenRepositorySwitcher should have default shortcuts configured"
+        );
+
+        let matchers = keymap.open_repository_switcher.as_ref().unwrap();
+        assert!(
+            !matchers.is_empty(),
+            "Should have at least one default shortcut"
+        );
+
+        // Verify Ctrl+R matches
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+
+        let matches = keymap.matches(KeyboardOperation::OpenRepositorySwitcher, &ctrl_r);
+        assert!(
+            matches,
+            "Ctrl+R should match OpenRepositorySwitcher operation"
+        );
+    }
+
+    /// Test that Ctrl+R is correctly resolved via get_matchers
+    #[test]
+    fn test_open_repository_switcher_get_matchers() {
+        let keymap = KeymapConfig::default();
+        let matchers = keymap.get_matchers(KeyboardOperation::OpenRepositorySwitcher);
+
+        assert!(
+            !matchers.is_empty(),
+            "get_matchers should return shortcuts for OpenRepositorySwitcher"
+        );
+    }
+
+    /// Test that OpenRepositorySwitcher is included in operation definitions
+    #[test]
+    fn test_open_repository_switcher_in_definitions() {
+        let definitions = KeymapConfig::get_operation_definitions();
+
+        let found = definitions
+            .iter()
+            .any(|def| def.operation == KeyboardOperation::OpenRepositorySwitcher);
+
+        assert!(
+            found,
+            "OpenRepositorySwitcher should be included in operation definitions"
+        );
+    }
+
+    /// Test that both lowercase 'r' and uppercase 'R' match for Ctrl+R
+    #[test]
+    fn test_open_repository_switcher_case_insensitive() {
+        let keymap = KeymapConfig::default();
+
+        // Test lowercase 'r' with Ctrl
+        let ctrl_lowercase_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(
+            keymap.matches(KeyboardOperation::OpenRepositorySwitcher, &ctrl_lowercase_r),
+            "Ctrl+r (lowercase) should match OpenRepositorySwitcher"
+        );
+
+        // Test uppercase 'R' with Ctrl
+        let ctrl_uppercase_r = KeyEvent::new(KeyCode::Char('R'), KeyModifiers::CONTROL);
+        assert!(
+            keymap.matches(KeyboardOperation::OpenRepositorySwitcher, &ctrl_uppercase_r),
+            "Ctrl+R (uppercase) should match OpenRepositorySwitcher"
+        );
     }
 }

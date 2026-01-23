@@ -35,13 +35,29 @@ pub fn render_modals(
         ModalState::RepositorySearch => {
             // Render repository search modal with mouse click support
             if let Some(modal) = &view_model.active_modal {
-                render_fuzzy_modal_with_mouse_support(frame, modal, area, theme, hit_registry, 3);
+                render_fuzzy_modal_with_mouse_support(
+                    frame,
+                    modal,
+                    area,
+                    theme,
+                    hit_registry,
+                    3,
+                    "Select Repository",
+                );
             }
         }
         ModalState::BranchSearch => {
             // Render branch search modal with mouse click support
             if let Some(modal) = &view_model.active_modal {
-                render_fuzzy_modal_with_mouse_support(frame, modal, area, theme, hit_registry, 3);
+                render_fuzzy_modal_with_mouse_support(
+                    frame,
+                    modal,
+                    area,
+                    theme,
+                    hit_registry,
+                    3,
+                    "Select Branch",
+                );
             }
         }
         ModalState::ModelSearch => {
@@ -136,14 +152,22 @@ fn render_fuzzy_modal_with_mouse_support(
     theme: &Theme,
     hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
     input_height: u16,
+    title: &str,
 ) {
-    // Calculate modal dimensions
-    let modal_width = 60.min(area.width - 4);
-    let modal_height = 15.min(area.height - 4);
+    // Calculate modal dimensions - larger for better visibility
+    // Width: 80% of screen, min 50, max 100 columns
+    let modal_width = ((area.width as f32 * 0.8) as u16).clamp(50, 100).min(area.width - 4);
+    // Height: 70% of screen, min 15, max 30 rows
+    let modal_height = ((area.height as f32 * 0.7) as u16).clamp(15, 30).min(area.height - 4);
+
+    // Position modal slightly below center to align with agent selection modal
+    // The offset pushes it down by ~15% of screen height for visual consistency
+    let vertical_offset = (area.height as f32 * 0.08) as u16;
+    let modal_y = ((area.height - modal_height) / 2).saturating_add(vertical_offset);
 
     let modal_area = Rect {
         x: (area.width - modal_width) / 2,
-        y: (area.height - modal_height) / 2,
+        y: modal_y.min(area.height.saturating_sub(modal_height + 1)),
         width: modal_width,
         height: modal_height,
     };
@@ -156,10 +180,12 @@ fn render_fuzzy_modal_with_mouse_support(
     frame.render_widget(Clear, shadow_area);
     frame.render_widget(shadow, shadow_area);
 
-    // Main modal with Charm styling
+    // Main modal with Charm styling - use provided title
+    let title_with_spaces = format!(" {} ", title);
     let title_line = Line::from(vec![
         Span::raw("┤").fg(theme.primary),
-        Span::raw(" Select ").style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+        Span::raw(title_with_spaces)
+            .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
         Span::raw("├").fg(theme.primary),
     ]);
 
@@ -226,7 +252,9 @@ fn render_fuzzy_modal_with_mouse_support(
 
         match option {
             FilteredOption::Option { text, .. } => {
-                let line = Line::from(vec![Span::styled(text.clone(), style)]);
+                // Add padding for better alignment
+                let padded_text = format!("  {}", text);
+                let line = Line::from(vec![Span::styled(padded_text, style)]);
                 let rect = Rect {
                     x: options_area.x,
                     y,

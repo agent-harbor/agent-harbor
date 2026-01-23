@@ -211,6 +211,8 @@ static SETTINGS_FIELD_EDITING_MODE: InputMinorMode = InputMinorMode::new(&[
 
 // Minor mode for general dashboard navigation (global navigation between cards and UI elements)
 static DASHBOARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
+    // Global shortcuts
+    KeyboardOperation::OpenRepositorySwitcher,
     KeyboardOperation::MoveToNextLine,
     KeyboardOperation::MoveToPreviousLine,
     KeyboardOperation::MoveToNextField,
@@ -1467,6 +1469,7 @@ impl ViewModel {
                         }
                     }
                     CardFocusElement::RepositorySelector => {
+                        self.refresh_repositories();
                         self.open_modal(ModalState::RepositorySearch);
                         return true;
                     }
@@ -3008,6 +3011,7 @@ impl ViewModel {
                     if matches!(operation, KeyboardOperation::ActivateCurrentItem) {
                         match card.focus_element {
                             CardFocusElement::RepositorySelector => {
+                                self.refresh_repositories();
                                 self.open_modal(ModalState::RepositorySearch);
                                 KeyboardOperationResult::Handled
                             }
@@ -3095,6 +3099,12 @@ impl ViewModel {
                                     KeyboardOperationResult::Handled
                                 } else {
                                     KeyboardOperationResult::NotHandled
+                                }
+                            }
+                            KeyboardOperation::OpenRepositorySwitcher => {
+                                // Global shortcut - bubble up to dashboard level
+                                KeyboardOperationResult::Bubble {
+                                    operation: KeyboardOperation::OpenRepositorySwitcher,
                                 }
                             }
                             _ => KeyboardOperationResult::NotHandled,
@@ -4348,6 +4358,7 @@ impl ViewModel {
                     if let Some(card) = self.draft_cards.get(idx) {
                         match card.focus_element {
                             CardFocusElement::RepositorySelector => {
+                                self.refresh_repositories();
                                 self.open_modal(ModalState::RepositorySearch);
                                 return true;
                             }
@@ -5567,6 +5578,14 @@ impl ViewModel {
                 }
                 false
             }
+            KeyboardOperation::OpenRepositorySwitcher => {
+                // Open the repository selector modal from any context (Ctrl+R)
+                // This is a global shortcut that works regardless of current focus
+                // Trigger a refresh to pick up any newly scanned repositories
+                self.refresh_repositories();
+                self.open_modal(ModalState::RepositorySearch);
+                true
+            }
             _ => false, // Other operations not implemented yet
         }
     }
@@ -5870,8 +5889,43 @@ impl ViewModel {
             if let Some(sender) = self.repositories_sender.take() {
                 tokio::spawn(async move {
                     let repositories = repositories_enumerator.list_repositories().await;
-                    let repository_names: Vec<String> =
-                        repositories.into_iter().map(|repo| repo.name).collect();
+                    // Format repository display strings with emoji, name and branch for better context
+                    // Icons: 📁 = local repo, 🌐 = has remote URL
+                    // Format: "📁  repo-name                    [branch-name]"
+                    let repository_names: Vec<String> = repositories
+                        .into_iter()
+                        .map(|repo| {
+                            // Choose icon based on whether repo has a remote URL
+                            let icon = if repo.url.is_empty() { "📁" } else { "🌐" };
+
+                            // Format branch, truncate if too long
+                            let branch = if repo.default_branch.is_empty() {
+                                String::new()
+                            } else {
+                                let branch_display = if repo.default_branch.len() > 25 {
+                                    format!("{}…", &repo.default_branch[..24])
+                                } else {
+                                    repo.default_branch.clone()
+                                };
+                                format!("[{}]", branch_display)
+                            };
+
+                            // Pad name for alignment (max 30 chars for name)
+                            let name_display = if repo.name.len() > 30 {
+                                format!("{}…", &repo.name[..29])
+                            } else {
+                                repo.name.clone()
+                            };
+
+                            // Format with fixed-width spacing for alignment
+                            if branch.is_empty() {
+                                format!("{}  {}", icon, name_display)
+                            } else {
+                                // Pad to align branches
+                                format!("{}  {:<32} {}", icon, name_display, branch)
+                            }
+                        })
+                        .collect();
                     // Send the loaded repositories back via the channel
                     let _ = sender.send(repository_names);
                 });
@@ -5960,6 +6014,16 @@ impl ViewModel {
                 self.loading_repositories = false;
                 self.repositories_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
+
+                // If repository search modal is open, refresh its options to show new repos
+                if self.modal_state == ModalState::RepositorySearch {
+                    tracing::info!(
+                        "Refreshing repository modal with {} repositories",
+                        self.available_repositories.len()
+                    );
+                    // Re-open the modal to refresh its content with the new repositories
+                    self.open_modal(ModalState::RepositorySearch);
+                }
             }
         }
 
@@ -6363,6 +6427,7 @@ impl ViewModel {
             MouseAction::ActivateRepositoryModal => {
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::RepositoryButton);
                 self.change_focus(DashboardFocusState::RepositoryButton);
+                self.refresh_repositories();
                 self.open_modal(ModalState::RepositorySearch);
             }
             MouseAction::ActivateBranchModal => {
@@ -6777,6 +6842,78 @@ impl ViewModel {
             self.show_autocomplete_border,
         );
         self.exit_confirmation_armed = false;
+    }
+
+    /// Trigger a refresh of the repository list from the database.
+    ///
+    /// This is useful when repositories have been added or removed externally
+    /// (e.g., via `ah repo scan`) and the TUI needs to pick up the changes.
+    /// The refresh happens asynchronously - the UI will update once the
+    /// repositories are loaded.
+    ///
+    /// Note: This requires a Tokio runtime to be running. If called outside
+    /// of a runtime context (e.g., in unit tests), it will log a warning
+    /// and return without refreshing.
+    pub fn refresh_repositories(&mut self) {
+        // Only start refresh if not already loading
+        if self.loading_repositories {
+            tracing::debug!("Repository refresh already in progress, skipping");
+            return;
+        }
+
+        // Check if we have a Tokio runtime available
+        // This gracefully handles the case where we're called from a non-async context (e.g., tests)
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(h) => h,
+            Err(_) => {
+                tracing::debug!("No Tokio runtime available for repository refresh, skipping");
+                return;
+            }
+        };
+
+        tracing::info!("Triggering repository list refresh");
+        self.loading_repositories = true;
+
+        // Create new sender/receiver pair for this refresh
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.repositories_receiver = Some(receiver);
+
+        let repositories_enumerator = Arc::clone(&self.repositories_enumerator);
+
+        // Spawn async task to load repositories using the runtime handle
+        handle.spawn(async move {
+            let repositories = repositories_enumerator.list_repositories().await;
+            // Format repository display strings with emoji, name and branch
+            let repository_names: Vec<String> = repositories
+                .into_iter()
+                .map(|repo| {
+                    let icon = if repo.url.is_empty() { "📁" } else { "🌐" };
+                    let branch = if repo.default_branch.is_empty() {
+                        String::new()
+                    } else {
+                        let branch_display = if repo.default_branch.len() > 25 {
+                            format!("{}…", &repo.default_branch[..24])
+                        } else {
+                            repo.default_branch.clone()
+                        };
+                        format!("[{}]", branch_display)
+                    };
+                    let name_display = if repo.name.len() > 30 {
+                        format!("{}…", &repo.name[..29])
+                    } else {
+                        repo.name.clone()
+                    };
+                    if branch.is_empty() {
+                        format!("{}  {}", icon, name_display)
+                    } else {
+                        format!("{}  {:<32} {}", icon, name_display, branch)
+                    }
+                })
+                .collect();
+            let _ = sender.send(repository_names);
+        });
+
+        self.needs_redraw = true;
     }
 
     /// Open the advanced launch options modal for a draft task

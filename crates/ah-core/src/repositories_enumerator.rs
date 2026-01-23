@@ -13,7 +13,7 @@
 //! of repository discovery.
 //!
 //! Different implementations handle different discovery modes:
-//! - Local: Discover repositories from local filesystem and VCS detection
+//! - Local: Discover repositories from local filesystem and VCS detection via `RepositoryRegistry`
 //! - Remote: Discover repositories via REST API calls to remote server
 //!
 //! ## Design Principles
@@ -23,11 +23,11 @@
 //! The `RepositoriesEnumerator` trait is located in `ah-core` because:
 //!
 //! 1. **ah-core contains repository enumeration logic**: Whether discovering
-//!    repositories locally through VCS detection or remotely via REST APIs,
+//!    repositories locally through `RepositoryRegistry` or remotely via REST APIs,
 //!    ah-core provides the full enumeration environment.
 //!
 //! 2. **ah-core implements RepositoriesEnumerator for all modes**: It contains
-//!    implementations that use local VCS detection (`LocalRepositoriesEnumerator`)
+//!    implementations that use the local `RepositoryRegistry` (`LocalRepositoriesEnumerator`)
 //!    and REST API clients (`RemoteRepositoriesEnumerator`).
 //!
 //! ## Usage in MVVM Architecture
@@ -36,6 +36,15 @@
 //! `list_repositories()` to populate the repository selection UI. The
 //! RepositoriesEnumerator handles the actual discovery details and returns
 //! a result that the ViewModel can translate into domain messages.
+//!
+//! ## Integration with RepositoryRegistry
+//!
+//! The `LocalRepositoriesEnumerator` bridges the TUI with the new multi-repository
+//! support infrastructure by delegating to `RepositoryRegistry`, which provides:
+//! - Cached repository lookups with TTL-based expiration
+//! - Database persistence via SQLite
+//! - Provider-based repository discovery
+//! - Thread-safe concurrent access
 
 use ah_domain_types::Repository;
 use async_trait::async_trait;
@@ -44,14 +53,27 @@ use async_trait::async_trait;
 ///
 /// This trait defines the interface that all repository enumerators must implement.
 /// Different implementations handle different discovery modes:
-/// - Local: Discover repositories from local filesystem and VCS detection
+/// - Local: Discover repositories via `RepositoryRegistry` (multi-repo support)
 /// - Remote: Discover repositories via REST API calls to remote server
+///
+/// # Example
+///
+/// ```ignore
+/// use ah_core::{RepositoriesEnumerator, LocalRepositoriesEnumerator};
+///
+/// async fn list_repos(enumerator: &dyn RepositoriesEnumerator) {
+///     let repos = enumerator.list_repositories().await;
+///     for repo in repos {
+///         println!("{}: {}", repo.name, repo.url);
+///     }
+/// }
+/// ```
 #[async_trait]
 pub trait RepositoriesEnumerator: Send + Sync {
     /// List available repositories
     ///
     /// Returns repositories that can be used for task creation.
-    /// Local implementations discover repositories from filesystem and VCS detection.
+    /// Local implementations use `RepositoryRegistry` to enumerate cataloged repositories.
     /// Remote implementations query REST APIs for available repositories.
     async fn list_repositories(&self) -> Vec<Repository>;
 

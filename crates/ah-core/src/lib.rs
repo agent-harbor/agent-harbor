@@ -101,7 +101,10 @@ pub use agent_catalog::{
 pub use rest_task_manager::{GenericRestTaskManager, RestApiClient, RestTaskManager};
 
 /// Repository catalog and discovery infrastructure.
-pub use repository::{RepositoryInfo, RepositoryProvider, RepositoryState};
+pub use repository::{
+    RepositoryInfo, RepositoryProvider, RepositoryRegistry, RepositoryRegistryConfig,
+    RepositoryState,
+};
 
 /// Workspace files enumeration for repository file discovery.
 pub use workspace_files_enumerator::{

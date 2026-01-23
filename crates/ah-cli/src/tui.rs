@@ -685,8 +685,14 @@ impl TuiArgs {
         let current_repository = Some(vcs_repo.root().to_string_lossy().to_string());
 
         // Create database manager for enumerators
-        let db_manager =
-            ah_core::DatabaseManager::new().expect("Failed to create database manager");
+        // Use the same database path as `ah repo list` CLI command (~/.ah/agent-harbor.db)
+        // to ensure repository catalog consistency between CLI and TUI.
+        let db_path = dirs::home_dir()
+            .expect("Could not determine home directory")
+            .join(".ah")
+            .join("agent-harbor.db");
+        let db_manager = ah_core::DatabaseManager::with_path(&db_path)
+            .expect("Failed to create database manager");
 
         // Register the detected repository in the database
         // Ignore errors - repository might already be registered
@@ -875,7 +881,8 @@ impl TuiArgs {
 
             // Create local enumerators for local mode
             let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(
-                ah_core::LocalRepositoriesEnumerator::new(db_manager.clone()),
+                ah_core::LocalRepositoriesEnumerator::from_db_manager(&db_manager)
+                    .expect("Failed to create local repositories enumerator"),
             );
             let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> =
                 Arc::new(ah_core::LocalBranchesEnumerator::new(db_manager.clone()));
@@ -918,8 +925,14 @@ impl TuiArgs {
         let current_repository = Some(vcs_repo.root().to_string_lossy().to_string());
 
         // Create database manager for enumerators and register repo
-        let db_manager =
-            ah_core::DatabaseManager::new().expect("Failed to create database manager");
+        // Use the same database path as `ah repo list` CLI command (~/.ah/agent-harbor.db)
+        // to ensure repository catalog consistency between CLI and TUI.
+        let db_path = dirs::home_dir()
+            .expect("Could not determine home directory")
+            .join(".ah")
+            .join("agent-harbor.db");
+        let db_manager = ah_core::DatabaseManager::with_path(&db_path)
+            .expect("Failed to create database manager");
         let _ = db_manager.get_or_create_repo(&vcs_repo);
 
         // Local agent catalog (matches behaviour of normal local mode, but without mux)
@@ -943,7 +956,8 @@ impl TuiArgs {
         );
 
         let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(
-            ah_core::LocalRepositoriesEnumerator::new(db_manager.clone()),
+            ah_core::LocalRepositoriesEnumerator::from_db_manager(&db_manager)
+                .expect("Failed to create local repositories enumerator"),
         );
         let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> =
             Arc::new(ah_core::LocalBranchesEnumerator::new(db_manager.clone()));

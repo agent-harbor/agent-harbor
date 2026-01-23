@@ -43,8 +43,11 @@ pub const TASK_ENTRY_TOP_BORDER_HEIGHT: u16 = 3;
 pub const TASK_ENTRY_BOTTOM_STACK_HEIGHT: u16 = 3;
 
 // Minor mode for draft task text area editing (full text editing capabilities)
+// Note: OpenRepositorySwitcher is included here to allow Ctrl+R to work from text editing context.
 pub static DRAFT_TEXT_EDITING_MODE: crate::view_model::input::InputMinorMode =
     crate::view_model::input::InputMinorMode::new(&[
+        // Global shortcuts must be included to work from text editing context
+        KeyboardOperation::OpenRepositorySwitcher,
         KeyboardOperation::MoveToBeginningOfLine,
         KeyboardOperation::MoveToEndOfLine,
         KeyboardOperation::MoveForwardOneCharacter,
