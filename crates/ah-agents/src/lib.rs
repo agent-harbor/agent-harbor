@@ -108,6 +108,7 @@
 pub mod acp_pool;
 pub mod acp_session;
 pub mod agent_init;
+pub mod command_trace_bridge;
 pub mod credential_acquisition;
 pub mod credentials;
 pub mod mcp_config;
@@ -188,6 +189,12 @@ pub use credential_acquisition::{
 // Re-export terminal interceptor types
 pub use terminal_interceptor::{
     TerminalInterceptError, TerminalInterceptResult, intercept_terminal_create,
+};
+
+// Re-export command trace bridge types
+pub use command_trace_bridge::{
+    CommandTraceBridge, CommandTraceBridgeConfig, convert_command_end,
+    convert_request_to_session_event, shim_environment_vars,
 };
 
 // Convenience constructors for each agent
