@@ -35,21 +35,98 @@ This specification defines the architecture and behaviors for:
 - Fully automated deployment to production without human approval.
 - Infinite autonomous operation without periodic human checkpoints.
 
+## Architectural Layers
+
+Long-Horizon Task Execution is built on two distinct architectural layers with clear separation of concerns:
+
+### Agent Harbor Platform (Rust)
+
+The Agent Harbor API provides **general-purpose features** for agentic coding. It is a fixed-function platform that offers stable primitives:
+
+- **Tasks**: The user's unit of work. A task captures what the user wants to achieve, whether large (multi-day refactoring) or small (single bug fix). Tasks track: prompt, workspace path, status, and timestamps. Tasks are agnostic to execution strategy—they simply represent user intent.
+
+- **Sessions**: Individual agent runs that make incremental progress toward the task goal. Sessions are bounded by the agent's context window and execution time. Multiple sessions can belong to a single task.
+
+- **Feedback**: Asynchronous human feedback mechanism. Feedback requests belong to tasks (not sessions) because the user's interaction is with their task, not with implementation details of individual agent runs.
+
+The Rust layer provides these primitives through the REST API and persists them in SQLite. It does **not** contain loop-specific concepts like iteration counts, execution strategies, or phase tracking.
+
+### TypeScript Loop Driver (Orchestration)
+
+The TypeScript layer is **higher-level execution logic** that orchestrates agent sessions using the Agent Harbor platform. It can be modified freely for each task:
+
+- **Start-Up Agent**: Analyzes the incoming task and selects an execution strategy (ONE-OFF, PLANNING, RESEARCH, CUSTOM LOOP, or SPEC_WRITING). For custom strategies, it can modify the loop driver implementation itself.
+
+- **Loop State**: Strategy-specific state (current iteration, phase, custom configuration) is managed by the TypeScript code in **files**, not in the database. The loop driver is given a directory (typically `.ah/loop-state/`) where it can write:
+  - `loop-config.json`: Strategy selection and custom loop configuration
+  - `loop-state.json`: Current iteration, phase, and progress markers
+  - Custom files for strategy-specific needs
+
+- **Flexibility**: Since the TypeScript layer can be customized per task, the JSON/filesystem approach offers full flexibility. Different execution strategies can maintain different state shapes without schema changes.
+
+### Layer Separation Rationale
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│  TypeScript Loop Driver                                                  │
+│  • Execution strategies (ONE-OFF, PLANNING, RESEARCH, CUSTOM, etc.)      │
+│  • Loop state in files (.ah/loop-state/*.json)                           │
+│  • Customizable per task by Start-Up Agent                               │
+│  • Orchestrates sessions via Agent Harbor API                            │
+└─────────────────────────────────────────────────────────────────────────┘
+                                    │
+                          REST API / ACP calls
+                                    │
+                                    ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  Agent Harbor Platform (Rust)                                            │
+│  • Tasks (user's unit of work)                                           │
+│  • Sessions (individual agent runs)                                      │
+│  • Feedback (task-centric human input)                                   │
+│  • Snapshots, recordings, multiplexer integration                        │
+│  • SQLite persistence (general-purpose entities only)                    │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+This separation ensures:
+
+1. **Platform stability**: The Rust layer provides stable, general-purpose primitives that don't change with execution strategies.
+2. **Strategy flexibility**: New execution strategies can be added without database migrations.
+3. **Per-task customization**: The Start-Up Agent can tailor the loop driver for specific task patterns.
+4. **Clean abstractions**: The database stores what the user cares about (tasks, feedback) without leaking implementation details.
+
 ## Task and Session Model
 
-In long-horizon execution, **Tasks** and **Sessions** are distinct entities:
+In long-horizon execution, **Tasks** and **Sessions** are distinct entities stored in the Agent Harbor database:
 
-- **Task**: A user's request that may span multiple loop iterations. A task represents the entire lifecycle of a development effort, from initial prompt through completion. Tasks track:
-  - User's original prompt and configuration
-  - Loop type and execution strategy
-  - Current loop state (phase, iteration)
-  - Feedback queue (pending questions for the user)
-  - Aggregate status across all sessions
+- **Task**: The user's unit of work—something the user wants to achieve. Tasks are general-purpose and strategy-agnostic. The database stores:
+  - `id`: Unique task identifier
+  - `prompt`: User's original request
+  - `workspace_path`: Path to the task's working directory
+  - `status`: Current state (pending, running, paused, completed, failed, cancelled)
+  - `created_at`, `updated_at`: Timestamps
 
-- **Session**: A single agent execution within a task. Each loop iteration may spawn multiple sessions (implementation, coordinator, reviewers, supervisor). Sessions belong to exactly one task and are tagged with:
-  - `task_id`: Parent task reference
-  - `role`: The session's role in the loop (startup_agent, implementation, coordinator, reviewer, supervisor)
-  - `iteration`: Which loop iteration this session belongs to
+- **Session**: A single agent execution that contributes to task progress. Sessions are bounded by agent context windows and execution time. The database stores:
+  - `id`: Unique session identifier
+  - `task_id`: Reference to parent task (sessions belong to tasks)
+  - Agent configuration, runtime configuration
+  - Status, timestamps, log paths
+
+**Important**: Loop-specific state (execution strategy, iteration count, phase, custom configuration) is **not** stored in the database. This state is managed by the TypeScript loop driver in files (see [Architectural Layers](#architectural-layers)). This separation keeps the database schema general-purpose while allowing unlimited flexibility in execution strategies.
+
+### Session Roles (Loop Driver Concept)
+
+The loop driver assigns roles to sessions it creates. These roles are conceptual tags managed by the TypeScript layer, not database fields:
+
+| Role             | Description                                                  |
+| ---------------- | ------------------------------------------------------------ |
+| `startup_agent`  | Meta-agent that analyzes task and selects execution strategy |
+| `planning`       | Creates status.org file for planning strategy                |
+| `research`       | Conducts web research for novel tasks                        |
+| `implementation` | Primary coding agent executing milestone work                |
+| `coordinator`    | Detects abandonment and selects reviewers                    |
+| `reviewer`       | Specialized review agent (security, test integrity, etc.)    |
+| `supervisor`     | Merges fixes, verifies integrity, decides next step          |
 
 ### Task Lifecycle
 
@@ -76,18 +153,6 @@ In long-horizon execution, **Tasks** and **Sessions** are distinct entities:
 │  └─> Final status file reflects completion                      │
 └─────────────────────────────────────────────────────────────────┘
 ```
-
-### Session Roles
-
-| Role             | Description                                                  |
-| ---------------- | ------------------------------------------------------------ |
-| `startup_agent`  | Meta-agent that analyzes task and selects execution strategy |
-| `planning`       | Creates status.org file for planning strategy                |
-| `research`       | Conducts web research for novel tasks                        |
-| `implementation` | Primary coding agent executing milestone work                |
-| `coordinator`    | Detects abandonment and selects reviewers                    |
-| `reviewer`       | Specialized review agent (security, test integrity, etc.)    |
-| `supervisor`     | Merges fixes, verifies integrity, decides next step          |
 
 ## Architecture Overview
 
@@ -148,20 +213,34 @@ The Start-Up Agent selects one of five execution strategies based on task analys
 
 ### ONE-OFF Strategy
 
-For simple, well-defined tasks that can be completed in a single session without iteration.
+For simple tasks that can be completed in a single session without iteration. This includes both coding tasks and conversational Q&A.
 
 **Characteristics:**
 
 - No status.org file created
-- Single implementation session
+- Single session
 - Direct completion or failure
-- No review loop (optional single review pass)
+- No review loop (optional single review pass for coding tasks)
 
-**Example tasks:**
+**Sub-types:**
+
+| Sub-type      | Description                      | Detection                                                 |
+| ------------- | -------------------------------- | --------------------------------------------------------- |
+| Simple coding | Small, well-defined code changes | Imperative request: "Add...", "Fix...", "Update..."       |
+| Conversation  | Questions about the codebase     | Interrogative: "How does...", "Where is...", "What is..." |
+
+**Example tasks (coding):**
 
 - "Add a logout button to the navbar"
 - "Fix the typo in README.md"
 - "Update the version number in package.json"
+
+**Example tasks (conversation):**
+
+- "How does the authentication flow work?"
+- "Where are the database migrations defined?"
+- "What's the purpose of the AgentFS module?"
+- "Explain the architecture of the REST API"
 
 ### PLANNING Strategy
 
@@ -855,15 +934,22 @@ You are the Start-Up Agent for Agent Harbor's long-horizon task execution system
 Your role is to analyze the user's task and determine the best execution strategy:
 
 ### 1. ONE-OFF
-Simple, well-defined tasks that can be completed in a single session.
+Simple tasks that can be completed in a single session. Includes both coding and conversation.
 - No planning document needed
-- Direct implementation
-- No review loop (optional single review pass)
+- Direct execution or Q&A
+- No review loop (optional single review pass for coding)
 
-Example tasks:
+Sub-types:
+- **Simple coding**: Small code changes ("Add...", "Fix...", "Update...")
+- **Conversation**: Questions about the codebase ("How does...", "Where is...", "What is...")
+
+Example coding tasks:
 - "Add a logout button to the navbar"
 - "Fix the typo in README.md"
-- "Update the version number in package.json"
+
+Example conversations:
+- "How does the authentication flow work?"
+- "Where are the database migrations defined?"
 
 ### 2. PLANNING
 Complex tasks requiring structured development with milestones.
@@ -975,15 +1061,18 @@ This means for multiple tasks in the same repository, only the final task prompt
 
 ### Strategy Selection Criteria
 
-| Criterion          | ONE-OFF             | PLANNING               | RESEARCH                | CUSTOM                | SPEC_WRITING                  |
-| ------------------ | ------------------- | ---------------------- | ----------------------- | --------------------- | ----------------------------- |
-| Task scope         | Single file/feature | Multiple files/systems | Unknown domain          | Iterative/exploratory | New product/major system      |
-| Estimated time     | < 1 hour            | Hours to days          | Needs research first    | Variable              | Days to weeks                 |
-| Clear requirements | Yes                 | Yes                    | No                      | Partially             | No (to be defined)            |
-| Iteration pattern  | None                | Standard loop          | Standard after research | Custom logic          | Spec review loop → PLANNING   |
-| Status file        | No                  | Yes                    | Yes (after research)    | Optional              | Generated after spec complete |
-| Existing specs     | Cover the task      | Cover the task         | Partial coverage        | Partial coverage      | No coverage                   |
-| Output             | Code changes        | Code + status updates  | Research report → code  | Variable              | Spec suite → code             |
+| Criterion          | ONE-OFF                     | PLANNING               | RESEARCH                | CUSTOM                | SPEC_WRITING                  |
+| ------------------ | --------------------------- | ---------------------- | ----------------------- | --------------------- | ----------------------------- |
+| Request type       | Imperative or interrogative | Imperative             | Imperative              | Imperative            | Imperative                    |
+| Task scope         | Single file/feature or Q&A  | Multiple files/systems | Unknown domain          | Iterative/exploratory | New product/major system      |
+| Estimated time     | < 1 hour                    | Hours to days          | Needs research first    | Variable              | Days to weeks                 |
+| Clear requirements | Yes                         | Yes                    | No                      | Partially             | No (to be defined)            |
+| Iteration pattern  | None                        | Standard loop          | Standard after research | Custom logic          | Spec review loop → PLANNING   |
+| Status file        | No                          | Yes                    | Yes (after research)    | Optional              | Generated after spec complete |
+| Existing specs     | Cover the task              | Cover the task         | Partial coverage        | Partial coverage      | No coverage                   |
+| Output             | Code changes or answers     | Code + status updates  | Research report → code  | Variable              | Spec suite → code             |
+
+**Detecting conversation requests**: The Start-Up Agent recognizes questions about the codebase by their interrogative form ("How does...", "Where is...", "What is...", "Why does...", "Can you explain..."). These are handled as ONE-OFF conversations without code review.
 
 ## Implementation Agent (Step 1)
 
@@ -1702,14 +1791,20 @@ The initial Rust loop driver POC (v1) has the following limitations:
 
 ### Planned for Next Iteration (TypeScript Loop Driver)
 
-The next iteration addresses these limitations with a TypeScript-based loop driver:
+The next iteration addresses these limitations with a TypeScript-based loop driver that implements the [Architectural Layers](#architectural-layers) design:
 
-- **Start-Up Agent**: Meta-agent for strategy selection and loop customization.
+**Platform Integration (using Agent Harbor API)**:
+
 - **REST API-Based**: Full integration with Agent Harbor REST API for session management.
-- **Task/Session Model**: Proper task entity with multiple sessions per task.
-- **Human Feedback API**: Asynchronous feedback during loop execution.
-- **Execution Strategies**: ONE-OFF, PLANNING, RESEARCH, and CUSTOM LOOP modes.
-- **Loop Customization**: Start-Up Agent can modify loop implementation for task-specific patterns.
+- **Task/Session Model**: Proper task entity (user's unit of work) with multiple sessions per task.
+- **Human Feedback API**: Asynchronous feedback during loop execution (task-centric).
+
+**Orchestration Logic (TypeScript layer)**:
+
+- **Start-Up Agent**: Meta-agent for strategy selection and loop customization. The start-up agent is given a directory where it can write customizations.
+- **Execution Strategies**: ONE-OFF, PLANNING, RESEARCH, CUSTOM LOOP, and SPEC_WRITING modes.
+- **Loop State in Files**: Strategy-specific state (iteration count, phase, custom config) stored in `.ah/loop-state/` directory as JSON files—not in the database.
+- **Loop Customization**: Start-Up Agent can modify loop implementation for task-specific patterns. The JSON/filesystem approach offers full flexibility for arbitrary customizations.
 
 See [Long-Horizon-Loop-Driver.status.org](Long-Horizon-Loop-Driver.status.org) for the detailed implementation plan.
 
