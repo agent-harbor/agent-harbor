@@ -3,9 +3,20 @@
 
 //! Agent Activity TUI Integration Tests
 //!
-//! This crate provides test programs and utilities for integration testing the
-//! Agent Activity TUI. The test programs have deterministic, configurable behavior
-//! to verify command tracing, output capture, and visual rendering.
+//! This crate provides test programs, screenshot harness, and utilities for
+//! integration testing the Agent Activity TUI. It supports:
+//!
+//! - Multi-resolution screenshot capture (80x24, 120x40, 160x50)
+//! - Content normalization for deterministic snapshots
+//! - Scenario-driven event injection
+//! - Event sequence assertions
+//! - Insta snapshot integration
+//!
+//! # Modules
+//!
+//! - [`screenshot`]: Screenshot capture and content normalization
+//! - [`harness`]: Test harness for scenario-driven screenshot tests
+//! - [`event_assertions`]: Helpers for asserting event sequences
 //!
 //! # Test Programs
 //!
@@ -21,6 +32,19 @@
 //! | `test-child-spawner` | Spawn child processes for indirect capture testing |
 //! | `test-signal-handler` | Handle SIGTERM/SIGINT gracefully for stop button testing |
 //! | `test-pipeline-filter` | Filter stdin for pipeline segment testing |
+//!
+//! # Screenshot Test Harness
+//!
+//! The harness provides a convenient way to test TUI rendering:
+//!
+//! ```rust,ignore
+//! use agent_activity_integration::harness::ScreenshotTestHarness;
+//! use ah_core::SessionEvent;
+//!
+//! let mut harness = ScreenshotTestHarness::new("my_test");
+//! harness.inject_event(&SessionEvent::Thought { ... });
+//! harness.assert_snapshot("after_thought");
+//! ```
 //!
 //! # Scripts
 //!
@@ -71,6 +95,15 @@
 //!     env::set_var("PATH", new_path);
 //! }
 //! ```
+
+// Screenshot capture and normalization utilities
+pub mod screenshot;
+
+// Test harness for scenario-driven screenshot tests
+pub mod harness;
+
+// Event sequence assertion helpers
+pub mod event_assertions;
 
 use std::env;
 use std::path::PathBuf;
