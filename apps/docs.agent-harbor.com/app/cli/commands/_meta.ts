@@ -1,0 +1,40 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+export default {
+  'agent-start': {
+    title: 'agent start',
+  },
+  'agent-record': {
+    title: 'agent record',
+  },
+  'agent-replay': {
+    title: 'agent replay',
+  },
+  'agent-models': {
+    title: 'agent models',
+  },
+  'agent-branch-points': {
+    title: 'agent branch-points',
+  },
+  tui: {
+    title: 'tui',
+  },
+  'task-create': {
+    title: 'task create',
+  },
+  'task-get': {
+    title: 'task get',
+  },
+  config: {
+    title: 'config',
+  },
+  health: {
+    title: 'health',
+  },
+  credentials: {
+    title: 'credentials',
+  },
+};

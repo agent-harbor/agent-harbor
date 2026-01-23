@@ -1,0 +1,46 @@
+# ah agent models
+
+List available models for an agent.
+
+```bash
+ah agent models [OPTIONS]
+```
+
+## Options
+
+| Option                  | Description                   | Default |
+| ----------------------- | ----------------------------- | ------- |
+| `--agent <TYPE>`        | Agent type to list models for | claude  |
+| `--output-format <FMT>` | Output format: text or json   | text    |
+
+## Supported Agents
+
+- claude
+- codex
+- copilot
+- gemini
+- opencode
+- qwen
+- cursor-cli
+- goose
+- acp
+
+## Examples
+
+List Claude models:
+
+```bash
+ah agent models --agent claude
+```
+
+List Codex models:
+
+```bash
+ah agent models --agent codex
+```
+
+JSON output:
+
+```bash
+ah agent models --agent claude --output-format json
+```

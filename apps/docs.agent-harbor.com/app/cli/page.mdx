@@ -1,0 +1,29 @@
+# CLI Reference
+
+The `ah` command provides access to all Agent Harbor functionality.
+
+```bash
+ah [OPTIONS] [COMMAND]
+```
+
+Running `ah` without arguments launches the TUI dashboard.
+
+## Commands
+
+| Command                                                  | Description              |
+| -------------------------------------------------------- | ------------------------ |
+| [agent start](/cli/commands/agent-start)                 | Start an agent session   |
+| [agent record](/cli/commands/agent-record)               | Record a session         |
+| [agent replay](/cli/commands/agent-replay)               | Replay a recording       |
+| [agent models](/cli/commands/agent-models)               | List available models    |
+| [agent branch-points](/cli/commands/agent-branch-points) | Extract branch points    |
+| [tui](/cli/commands/tui)                                 | Launch TUI dashboard     |
+| [task create](/cli/commands/task-create)                 | Create a new task        |
+| [task get](/cli/commands/task-get)                       | Get current task         |
+| [config](/cli/commands/config)                           | Configuration management |
+| [health](/cli/commands/health)                           | System health checks     |
+| [credentials](/cli/commands/credentials)                 | Credential management    |
+
+## Global Flags
+
+See [Global Flags](/cli/global-flags) for flags available on all commands.

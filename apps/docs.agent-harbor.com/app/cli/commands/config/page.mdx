@@ -1,0 +1,42 @@
+# ah config
+
+Configuration management.
+
+```bash
+ah config <SUBCOMMAND>
+```
+
+## Subcommands
+
+| Subcommand          | Description                 |
+| ------------------- | --------------------------- |
+| `show`              | Show current configuration  |
+| `get <KEY>`         | Get a configuration value   |
+| `set <KEY> <VALUE>` | Set a configuration value   |
+| `explain <KEY>`     | Show where value comes from |
+
+## Examples
+
+Show all configuration:
+
+```bash
+ah config show
+```
+
+Get specific value:
+
+```bash
+ah config get default-agent
+```
+
+Set a value:
+
+```bash
+ah config set default-agent claude
+```
+
+Explain where a value comes from:
+
+```bash
+ah config explain default-agent
+```
