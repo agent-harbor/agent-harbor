@@ -39,8 +39,8 @@ interface ServiceCheck {
 
 const PROFILES_BASE = path.join(os.homedir(), '.local/share/agent-browser-profiles');
 
-// Default to consolidated profile, with fallback to individual profiles
-const CONSOLIDATED_PROFILE = 'dev-all-services';
+// Default to the profile used by the Playwright MCP server
+const CONSOLIDATED_PROFILE = 'default';
 
 // Services with aggressive bot detection that require visible mode
 const SERVICES_REQUIRING_VISIBLE = ['ChatGPT', 'Claude', 'Gemini', 'Grok'];
