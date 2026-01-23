@@ -1,0 +1,28 @@
+---
+source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+expression: screenshot.normalized_content.clone()
+---
+ Agent Activity  s12_optimistic_lifecycle
+
+
+
+
+
+
+     ╭───────────╮                                        ╭───┬───┬───────╮
+   ╭─┤ YOU WROTE ├────────────────────────────────────────┤ ❐ │ ▼ │ [ELAPSED] ├─╮
+   │ ╰───────────╯                                        ╰───┴───┴───────╯ │
+   │ Implement the new feature for user authentication                      │
+   ╰────────────────────────────────────────────────────────────────────────╯
+    ╭──────────╮
+  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮
+  │ ╰──────────╯                                                             │
+  │                                                                          │
+  │                                                                          │
+  │                                                                          │
+  │                                                                          │
+  │                                                                          │
+  │ ╭───────────╮                                       ╭──────┬───────────╮ │
+  ╰─┤ 🤖  AGENTS ├───────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯
+    ╰───────────╯                                       ╰──────┴───────────╯
+  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45%
