@@ -48,8 +48,8 @@ export interface LiveTestContextOptions {
    */
   timeout?: number;
   /**
-   * Custom profile name to use instead of dev-all-services.
-   * Default: 'dev-all-services'
+   * Custom profile name to use instead of the default profile.
+   * Default: 'default' (matches the Playwright MCP server profile)
    */
   profileName?: string;
 }
@@ -66,8 +66,9 @@ const PROFILES_BASE = getProfilesBaseDir();
 /**
  * Default profile name for consolidated development profile.
  * Contains authenticated sessions for all services (ChatGPT, Claude, Gemini, Grok, GitHub).
+ * This should match the profile used by the Playwright MCP server for consistency.
  */
-const DEFAULT_PROFILE_NAME = 'dev-all-services';
+const DEFAULT_PROFILE_NAME = 'default';
 
 /**
  * Environment variable to skip live tests (useful for CI).
@@ -157,9 +158,9 @@ function getChromiumPath(): string {
 }
 
 /**
- * Get the profile path for the dev-all-services consolidated profile.
+ * Get the profile path for the development browser profile.
  *
- * @param profileName - Profile name (default: 'dev-all-services')
+ * @param profileName - Profile name (default: 'default')
  * @returns Absolute path to the chromium profile directory
  */
 export function getLiveTestProfilePath(profileName: string = DEFAULT_PROFILE_NAME): string {
@@ -173,7 +174,7 @@ export function getLiveTestProfilePath(profileName: string = DEFAULT_PROFILE_NAM
  * - CI environment is detected (CI=true)
  * - Profile directory does not exist
  *
- * @param profileName - Profile name to check (default: 'dev-all-services')
+ * @param profileName - Profile name to check (default: 'default')
  * @returns true if live tests should run, false if they should be skipped
  */
 export function shouldRunLiveTests(profileName: string = DEFAULT_PROFILE_NAME): boolean {
@@ -196,7 +197,7 @@ export function shouldRunLiveTests(profileName: string = DEFAULT_PROFILE_NAME): 
  * Get the reason why live tests are being skipped.
  * Useful for providing informative skip messages in tests.
  *
- * @param profileName - Profile name to check (default: 'dev-all-services')
+ * @param profileName - Profile name to check (default: 'default')
  * @returns Reason string or null if tests should run
  */
 export function getLiveTestSkipReason(profileName: string = DEFAULT_PROFILE_NAME): string | null {
