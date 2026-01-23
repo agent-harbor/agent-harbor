@@ -4,6 +4,15 @@ This status file tracks implementation progress for VM-based multi-OS testing in
 
 **Integration with `../infra` repo**: Self-hosted GitHub runners (systemd and microvm variants) are managed in `../infra` and will be leveraged for VM image building and testing.
 
+**Phase 1 Migration Status (Architecture M7-M9)**: ✅ COMPLETED 2026-01-23
+
+- Ubuntu VM builders extracted to `metacraft-labs/nixos-modules/vm-images/ubuntu/`
+- YAML automation engine extracted to `metacraft-labs/nixos-modules/packages/vm-automation/`
+- All integration tests passing (M0-M6 continue to work with extracted code)
+- Ready for Phase 2 (Windows VMs - M7-M11 below)
+
+See `specs/Internal/IMPLEMENTATION-READINESS-CHECKLIST.md` for detailed extraction status.
+
 ---
 
 ## M0 — ISO Fetchers for Ubuntu Cloud Images
