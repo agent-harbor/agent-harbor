@@ -264,7 +264,7 @@ test-live-claude:
 # Run live Gemini tests (M-Live-Gemini)
 # Validates Gemini adapter against gemini.google.com with authenticated profile.
 test-live-gemini:
-    cd electron-app && yarn test --project=unit --grep "Live Gemini"
+    cd electron-app && yarn test --project=unit --grep "M-Live-Gemini"
 
 # Run live Grok tests (M-Live-Grok)
 # Validates Grok adapter against grok.com with authenticated profile.
