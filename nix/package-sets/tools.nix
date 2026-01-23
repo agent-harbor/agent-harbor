@@ -29,17 +29,51 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
 
+      # Creates a wrapper script that provides a `-local` suffixed binary for a flake input.
+      # This is useful for testing local/pinned versions of tools alongside nixpkgs versions.
+      #
+      # Arguments:
+      #   name: The name of the wrapper binary (e.g., "opencode-local")
+      #   executable: The path to the executable to wrap (use lib.getExe or explicit path)
+      #
+      # Example:
+      #   mkLocalWrapper "opencode-local" (lib.getExe inputs'.opencode.packages.default)
+      mkLocalWrapper =
+        name: executable:
+        pkgs.writeShellScriptBin name ''
+          exec ${executable} "$@"
+        '';
+
+      # Creates a wrapper for a flake input's default package, automatically resolving
+      # the executable path. Handles both modern `packages.default` and legacy
+      # `defaultPackage` outputs.
+      #
+      # Arguments:
+      #   name: The name of the wrapper binary (e.g., "opencode-local")
+      #   flakeInput: The flake input (from inputs, not inputs')
+      #
+      # Example:
+      #   mkFlakeInputWrapper "opencode-local" inputs.opencode
+      #   mkFlakeInputWrapper "goose-local" inputs.goose
+      mkFlakeInputWrapper =
+        name: flakeInput:
+        let
+          # Prefer packages.${system}.default, fall back to defaultPackage.${system}
+          pkg =
+            if flakeInput ? packages.${system}.default then
+              flakeInput.packages.${system}.default
+            else if flakeInput ? defaultPackage.${system} then
+              flakeInput.defaultPackage.${system}
+            else
+              throw "Flake input has neither packages.${system}.default nor defaultPackage.${system}";
+        in
+        mkLocalWrapper name (lib.getExe pkg);
+
       # Wrapper for opencode from flake input (provides `opencode-local` binary)
-      opencode-local-wrapper = pkgs.writeShellScriptBin "opencode-local" ''
-        exec ${lib.getExe inputs'.opencode.packages.default} "$@"
-      '';
+      opencode-local-wrapper = mkFlakeInputWrapper "opencode-local" inputs.opencode;
 
       # Wrapper for goose from flake input (provides `goose-local` binary)
-      # Note: goose uses legacy `defaultPackage` output instead of `packages`,
-      # so we need to access it via raw inputs with system, not inputs'
-      goose-local-wrapper = pkgs.writeShellScriptBin "goose-local" ''
-        exec ${inputs.goose.defaultPackage.${system}}/bin/goose "$@"
-      '';
+      goose-local-wrapper = mkFlakeInputWrapper "goose-local" inputs.goose;
 
       # Claude Code with Playwright MCP pre-configured for browser automation
       # This wrapper sets up the Playwright MCP with nix-provided chromium browser
@@ -108,6 +142,10 @@
     in
     {
       legacyPackages = {
+        # Utility functions for creating local wrapper scripts
+        # Exposed for reuse by other modules
+        inherit mkLocalWrapper mkFlakeInputWrapper;
+
         # AI-powered coding assistants and related tools
         # Includes both nixpkgs packages and external flake inputs
         aiCodingAgents = [
