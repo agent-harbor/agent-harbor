@@ -2279,10 +2279,32 @@ pub enum Msg {
         generation: u64,
         result: SaveDraftResult,
     },
+    /// PR creation completed (success or failure) after Keep button action
+    PrCreationCompleted {
+        task_id: String,
+        result: Result<
+            crate::view_model::pr_creation::PrCreationResult,
+            crate::view_model::pr_creation::PrCreationError,
+        >,
+    },
+    /// PR creation status update during the creation process
+    PrCreationStatusUpdate {
+        task_id: String,
+        status: crate::view_model::pr_creation::PrCreationStatus,
+    },
     /// Periodic timer tick for animations/updates
     Tick,
     /// Application lifecycle events
     Quit,
+}
+
+/// State for tracking an in-progress PR creation operation
+#[derive(Debug, Clone)]
+pub struct PendingPrCreation {
+    /// The task ID for which we're creating a PR
+    pub task_id: String,
+    /// Current status of the PR creation process
+    pub status: crate::view_model::pr_creation::PrCreationStatus,
 }
 
 /// Information about a task card for fast lookups
@@ -2606,6 +2628,9 @@ pub struct ViewModel {
     // Temporary storage for launch options modal state during enum selection
     temp_launch_options: Option<LaunchOptionsViewModel>,
 
+    // PR creation state - tracks in-progress PR creation
+    pub pending_pr_creation: Option<PendingPrCreation>,
+
     _pending_bubbled_operation: Option<KeyboardOperation>, // underscore: reserved for future bubbling chain handling
     _bubbled_operation_consumed: bool, // underscore: reserved for future bubbling chain handling
 }
@@ -2907,6 +2932,7 @@ impl ViewModel {
             needs_redraw: true,
             needs_full_clear: false,
             temp_launch_options: None,
+            pending_pr_creation: None,
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
         };
@@ -2976,6 +3002,12 @@ impl ViewModel {
                 result,
             } => {
                 self.apply_save_result(draft_id, request_id, generation, result);
+            }
+            Msg::PrCreationCompleted { task_id, result } => {
+                self.handle_pr_creation_completed(task_id, result);
+            }
+            Msg::PrCreationStatusUpdate { task_id, status } => {
+                self.handle_pr_creation_status_update(task_id, status);
             }
             Msg::Tick => {
                 // Handle periodic updates (activity simulation, etc.)
@@ -6079,6 +6111,112 @@ impl ViewModel {
         }
     }
 
+    /// Handle PR creation status updates during the creation process
+    fn handle_pr_creation_status_update(
+        &mut self,
+        task_id: String,
+        status: crate::view_model::pr_creation::PrCreationStatus,
+    ) {
+        use crate::view_model::pr_creation::PrCreationStatus;
+
+        // Only update if this is the task we're tracking
+        if let Some(ref mut pending) = self.pending_pr_creation {
+            if pending.task_id == task_id {
+                pending.status = status.clone();
+
+                // Update status bar with progress
+                let status_msg = match &status {
+                    PrCreationStatus::Starting => "Starting PR creation...".to_string(),
+                    PrCreationStatus::CreatingBranch => "Creating branch...".to_string(),
+                    PrCreationStatus::CommittingChanges => "Committing changes...".to_string(),
+                    PrCreationStatus::PushingBranch => "Pushing branch to remote...".to_string(),
+                    PrCreationStatus::CreatingPr => "Creating pull request...".to_string(),
+                    PrCreationStatus::Completed(result) => {
+                        format!("PR #{} created: {}", result.pr_number, result.pr_url)
+                    }
+                    PrCreationStatus::Failed(err) => format!("PR creation failed: {}", err),
+                };
+                self.status_bar.status_message = Some(status_msg);
+                self.needs_redraw = true;
+            }
+        }
+    }
+
+    /// Handle PR creation completion (success or failure)
+    fn handle_pr_creation_completed(
+        &mut self,
+        task_id: String,
+        result: Result<
+            crate::view_model::pr_creation::PrCreationResult,
+            crate::view_model::pr_creation::PrCreationError,
+        >,
+    ) {
+        // Clear the pending state if this is the task we were tracking
+        let was_pending = self.pending_pr_creation.as_ref().is_some_and(|p| p.task_id == task_id);
+
+        if was_pending {
+            self.pending_pr_creation = None;
+        }
+
+        match result {
+            Ok(pr_result) => {
+                debug!(
+                    "PR creation completed for task {}: PR #{} at {}",
+                    task_id, pr_result.pr_number, pr_result.pr_url
+                );
+
+                // Update the task's delivery status
+                if let Some(card_arc) = self
+                    .task_cards
+                    .iter()
+                    .find(|c| c.lock().map(|card| card.task.id == task_id).unwrap_or(false))
+                {
+                    if let Ok(mut card) = card_arc.lock() {
+                        // Get the title first to avoid borrow conflict
+                        let pr_title = crate::view_model::pr_creation::format_pr_title(
+                            card.description.as_deref().unwrap_or("Agent Harbor Task"),
+                        );
+
+                        // Add PullRequestCreated to delivery status
+                        card.task.delivery_status.push(DeliveryStatus::PullRequestCreated {
+                            pr_number: pr_result.pr_number,
+                            title: pr_title,
+                        });
+
+                        // Update the metadata to show the delivery indicator
+                        let indicators = card
+                            .task
+                            .delivery_status
+                            .iter()
+                            .map(|status| match status {
+                                DeliveryStatus::BranchCreated => "↑",
+                                DeliveryStatus::PullRequestCreated { .. } => "⇄",
+                                DeliveryStatus::PullRequestMerged { .. } => "✓",
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        card.metadata.delivery_indicators = indicators;
+
+                        debug!("Updated delivery status for task {}", task_id);
+                    }
+                }
+
+                self.status_bar.status_message = Some(format!(
+                    "✓ PR #{} created successfully",
+                    pr_result.pr_number
+                ));
+                self.status_bar.error_message = None;
+            }
+            Err(err) => {
+                debug!("PR creation failed for task {}: {}", task_id, err);
+                self.status_bar.error_message = Some(format!("PR creation failed: {}", err));
+                self.status_bar.status_message = None;
+            }
+        }
+
+        self.needs_redraw = true;
+    }
+
     fn try_start_auto_save(&mut self, idx: usize, now: Instant) -> bool {
         let Some(card) = self.draft_cards.get_mut(idx) else {
             return false;
@@ -6777,11 +6915,21 @@ impl ViewModel {
     ///
     /// This allows the user to focus on a single task by dismissing all other active tasks.
     /// The kept task becomes the only task card visible in the dashboard.
+    ///
+    /// Additionally, this triggers PR creation for the kept task:
+    /// 1. Creates a branch named after the task ID
+    /// 2. Pushes the branch to the remote
+    /// 3. Creates a PR using the `gh` CLI
     fn handle_keep_task(&mut self, task_index: usize) {
         debug!("Handling keep task at index: {}", task_index);
 
         // Validate index
         if task_index >= self.task_cards.len() {
+            self.status_bar.error_message = Some(format!(
+                "Cannot keep task: invalid index {} (have {} tasks)",
+                task_index,
+                self.task_cards.len()
+            ));
             debug!(
                 "Keep task failed: index {} out of bounds (total: {})",
                 task_index,
@@ -6790,11 +6938,27 @@ impl ViewModel {
             return;
         }
 
-        // Extract task ID for logging before modifying the collection
-        let task_id = self
-            .task_cards
-            .get(task_index)
-            .and_then(|card_arc| card_arc.lock().ok().map(|card| card.task.id.clone()));
+        // Extract task info before modifying the collection
+        let (task_id, task_info) = {
+            let card_arc = self.task_cards.get(task_index);
+            if let Some(arc) = card_arc {
+                if let Ok(card) = arc.lock() {
+                    (
+                        Some(card.task.id.clone()),
+                        Some((
+                            card.task.id.clone(),
+                            card.task.working_dir.clone(),
+                            card.task.branch.clone(),
+                            card.description.clone(),
+                        )),
+                    )
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        };
 
         // Keep only the selected task card, removing all others
         let kept_card = self.task_cards.remove(task_index);
@@ -6804,10 +6968,72 @@ impl ViewModel {
         // Update focus to the kept card (which is now at index 0)
         self.focus_element = DashboardFocusState::ExistingTask(0);
 
-        if let Some(id) = task_id {
+        // Update status bar to show user what happened
+        if let Some(ref id) = task_id {
+            self.status_bar.status_message = Some(format!("Keeping task: {}", id));
             debug!("Successfully kept task: {}", id);
         } else {
+            self.status_bar.status_message = Some("Task kept".to_string());
             debug!("Successfully kept task at index {}", task_index);
+        }
+
+        // Trigger PR creation if we have the necessary info
+        if let Some((task_id, working_dir, base_branch, description)) = task_info {
+            if let Some(working_dir) = working_dir {
+                debug!(
+                    task_id = %task_id,
+                    working_dir = %working_dir.display(),
+                    base_branch = %base_branch,
+                    "Triggering PR creation for kept task"
+                );
+
+                // Set pending PR creation state
+                self.pending_pr_creation = Some(PendingPrCreation {
+                    task_id: task_id.clone(),
+                    status: crate::view_model::pr_creation::PrCreationStatus::Starting,
+                });
+
+                self.status_bar.status_message =
+                    Some(format!("Creating PR for task {}...", task_id));
+
+                // Clone what we need for the async task
+                let ui_tx = self.ui_tx.clone();
+                let task_id_clone = task_id.clone();
+                let description =
+                    description.unwrap_or_else(|| "Task completed by Agent Harbor".to_string());
+
+                // Spawn async task to create PR
+                tokio::spawn(async move {
+                    use crate::view_model::pr_creation::create_pr_for_task;
+
+                    let result = create_pr_for_task(
+                        &working_dir,
+                        &task_id_clone,
+                        &base_branch,
+                        &description,
+                        |status| {
+                            // Send status updates to the UI
+                            let _ = ui_tx.send(Msg::PrCreationStatusUpdate {
+                                task_id: task_id_clone.clone(),
+                                status,
+                            });
+                        },
+                    )
+                    .await;
+
+                    // Send completion message
+                    let _ = ui_tx.send(Msg::PrCreationCompleted {
+                        task_id: task_id_clone,
+                        result,
+                    });
+                });
+            } else {
+                debug!(task_id = %task_id, "No working directory available for task, skipping PR creation");
+                self.status_bar.status_message = Some(format!(
+                    "Task {} kept (no working directory for PR)",
+                    task_id
+                ));
+            }
         }
 
         self.needs_redraw = true;
