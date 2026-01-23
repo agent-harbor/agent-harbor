@@ -133,13 +133,26 @@ Each milestone is designed so that:
 
 #### Phase 2: Chat Service Adapters
 
-**MUST IMPLEMENT** the TypeScript adapter design documents in `electron-app/src/main/browser-automation/adapters/docs/`:
+> **Note**: There are two parallel implementation efforts for chat service adapters:
+>
+> 1. **TypeScript Implementation** (electron-app): ✅ Complete - Functional adapters with live testing
+> 2. **Rust Design** (crates/cloud-providers): 🚧 Pending - Design documents for future Rust implementation
+
+**TypeScript Implementation** - `electron-app/src/main/browser-automation/adapters/docs/`:
 
 - [ChatServiceAdapter.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.status.md) - Shared interfaces and abstract base class
 - [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) - ChatGPT implementation
 - [Claude.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md) - Claude.ai implementation
 - [Gemini.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md) - Gemini implementation
 - [Grok.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md) - Grok implementation
+
+**Rust Design Documents** - `crates/cloud-providers/docs/`:
+
+- [ChatInterface-Design.md](../../crates/cloud-providers/docs/ChatInterface-Design.md) - Core trait design
+- [ChatGPT-Adapter.md](../../crates/cloud-providers/docs/ChatGPT-Adapter.md) - ChatGPT implementation spec
+- [Claude-Adapter.md](../../crates/cloud-providers/docs/Claude-Adapter.md) - Claude.ai implementation spec
+- [Gemini-Adapter.md](../../crates/cloud-providers/docs/Gemini-Adapter.md) - Gemini implementation spec
+- [Grok-Adapter.md](../../crates/cloud-providers/docs/Grok-Adapter.md) - Grok implementation spec
 
 Each adapter has incremental milestones with automated tests. See design documents for details.
 
@@ -597,56 +610,45 @@ ah profile verify chatgpt-main
 
 #### M0.1. Generic Chat Interface Abstraction (🚧 PENDING)
 
-**Goal**: Define TypeScript interfaces for chat-based AI services that abstract prompt submission, response extraction, chat history management, and service-specific features.
+> **Note**: There are two parallel design approaches:
+>
+> 1. **TypeScript Interfaces** (electron-app): ✅ Complete implementation
+> 2. **Rust Traits** (crates/cloud-providers): 🚧 Design specification
 
-**MUST IMPLEMENT**: [ChatServiceAdapter.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.status.md)
+**Goal**: Define abstractions for chat-based AI services that handle prompt submission, response extraction, chat history management, and service-specific features.
 
-The design document specifies:
+**TypeScript Implementation**: [ChatServiceAdapter.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.status.md)
 
-- `ChatCapabilities` interface for feature discovery
-- `ChatInterface` interface for prompt/response operations
-- `ChatHistoryProvider` interface for chat history management
-- `ChatStreamEvent` discriminated union for streaming events
-- `ChatServiceAdapter` abstract base class combining all interfaces
-- Service-specific strongly-typed adapter classes
+**Rust Design**: [ChatInterface-Design.md](../../crates/cloud-providers/docs/ChatInterface-Design.md)
 
-**Deliverables:**
+**Core Abstractions:**
 
-- [ ] `ChatCapabilities` interface with feature discovery (`supports(feature: ChatFeature)`)
-- [ ] `ChatInterface` interface with:
-  - Selector definitions (input, submit, stop, response containers)
-  - `submitPrompt()` returning `AsyncGenerator<ChatStreamEvent>`
-  - `submitAndWait()` convenience method
-  - Model selection methods
-  - Feature activation methods (web search, extended thinking, deep research)
-- [ ] `ChatHistoryProvider` interface with:
-  - `listChats()` for sidebar enumeration
-  - `loadChat()` returning `ChatSession` with message access
-  - `newChat()`, `deleteChat()`, `renameChat()`
-- [ ] `ChatStreamEvent` discriminated union covering all streaming scenarios:
-  - Lifecycle: Started, Completed, Failed
-  - Thinking: ThinkingDelta, ThinkingComplete
-  - Research: ResearchPlanCreated, ResearchStepUpdate, ResearchSource
-  - Content: TextDelta, CodeBlockStart/Delta/End
-  - Artifacts: ArtifactStart/Delta/End
-  - Citations: Citation events
-- [ ] `Selector` interface with fallback chain support
-- [ ] `ChatError` error class
-- [ ] Unit tests with Jest/Vitest for all interfaces
+- `ChatCapabilities` - Feature discovery (`supports(feature)`)
+- `ChatInterface` - Prompt/response operations with streaming
+- `ChatHistoryProvider` - Chat history management (list, load, create, delete)
+- `ChatStreamEvent` - Unified streaming event model
+- Service-specific strongly-typed adapter classes/traits
 
 **Success Criteria (automated tests):**
 
-- [ ] All interfaces compile with TypeScript strict mode
-- [ ] Mock implementation passes all interface contracts
-- [ ] Selector fallback chain works correctly
-- [ ] Stream events serialize/deserialize correctly (JSON-compatible)
+- [ ] All TypeScript interfaces compile with strict mode
+- [ ] All Rust traits compile and are object-safe
+- [ ] Mock implementations pass all interface/trait bounds
+- [ ] Selector fallback chains work correctly
+- [ ] Stream events serialize/deserialize correctly
 
 **Test Command:**
 
 ```bash
+# TypeScript tests
 yarn workspace electron-app test --grep "chat-interface"
 yarn workspace electron-app test --grep "chat-capabilities"
 yarn workspace electron-app test --grep "chat-stream-events"
+
+# Rust tests
+just test-rust-single chat_interface
+just test-rust-single chat_capabilities
+just test-rust-single chat_stream_events
 ```
 
 ---
