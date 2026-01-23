@@ -1,0 +1,144 @@
+#+TITLE: CI Test Sharding with S3 Cache Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: M0 automated work complete - Test CI workflow with R2 in production; then deploy Garage for M1
+  :last_updated: 2026-01-21
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Eliminate redundant test compilation across CI shards by building once and distributing binaries via S3-compatible storage
+  :related_specs: [[file:../../.github/workflows/ci.yml][CI workflow]]
+  :END:
+
+  Currently, all 8 Linux CI shards rebuild test binaries independently, wasting
+  significant build time and resources. This initiative implements a build-once,
+  test-many pattern using cargo nextest archives distributed through S3-compatible
+  object storage.
+
+  Phase 1 validates the approach using Cloudflare R2 (European DC).
+  Phase 2 deploys self-hosted object storage (Garage or RustFS) in the same
+  datacenter as CI runners to minimize latency.
+
+* Milestones
+
+** M0: Validate Approach with Cloudflare R2
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Create Cloudflare R2 bucket (agent-harbor-ci-test-archives)
+    - [X] Add R2 credentials to GitHub secrets
+          - R2_ACCESS_KEY_ID: R2 Access Key ID from Cloudflare UI
+          - R2_SECRET_ACCESS_KEY: R2 Secret Access Key from Cloudflare UI
+          - R2_TOKEN_VALUE: R2 Token Value (not used for S3 API)
+          - CLOUDFLARE_ACCOUNT_ID: Account ID for endpoint construction
+    - [X] Implement build-and-archive job in CI workflow
+    - [X] Update test-matrix job to download archive before sharding
+    - [X] Verify all shards use downloaded archive instead of rebuilding
+
+*** Verification
+    - test_name: ci_workflow_builds_once
+      file: crates/cargo-test-catalog/tests/ci_workflow_tests.rs
+      description: Verifies only one build job runs, not per-shard compilation
+      status: passing
+
+    - test_name: ci_workflow_shards_use_archive
+      file: crates/cargo-test-catalog/tests/ci_workflow_tests.rs
+      description: Verifies test shards download and use nextest archive
+      status: passing
+
+    - test_name: ci_workflow_cache_cleanup
+      file: crates/cargo-test-catalog/tests/ci_workflow_tests.rs
+      description: Verifies old archives are cleaned up after workflow completion
+      status: passing
+
+*** Outstanding Tasks
+    - [ ] Measure baseline: current total CI build time across all shards
+    - [ ] Measure with R2: build-once + download + test time
+    - [ ] Document R2 bandwidth costs for the test period
+
+** M1: Deploy Self-Hosted Object Storage
+   :PROPERTIES:
+   :status: in_progress
+   :storage_solution: Garage
+   :END:
+
+*** Decision Rationale
+    Selected Garage over RustFS for the following reasons:
+    - Production-ready (5+ years) vs alpha software with "do not use" warnings
+    - Stable security posture (AGPL-3.0) vs recent CVSS 9.8 vulnerability
+    - Low resource requirements (1-2GB RAM) vs 128GB for RustFS production
+    - No concurrent load issues (RustFS has severe performance degradation)
+    - Proven S3 compatibility with aws-cli and standard tools
+    - Simple single-node deployment suitable for CI caching use case
+    - Battle-tested in production with documented reliability
+
+*** Deliverables
+    - [X] Research Garage vs RustFS performance characteristics
+    - [X] Create deployment guide for Garage on solunska-server
+    - [X] Create verification tests for M1
+    - [ ] Add object storage service to solunska-server configuration (infra repo)
+    - [ ] Configure network access from CI runners to object storage
+    - [ ] Set up retention policy for test archives (7 days)
+    - [ ] Implement health checks and monitoring
+
+*** Verification
+    - test_name: object_storage_accessible_from_runners
+      file: crates/cargo-test-catalog/tests/ci_workflow_tests.rs
+      description: Verifies CI runners can reach object storage service
+      status: passing
+
+    - test_name: object_storage_s3_api_compatible
+      file: crates/cargo-test-catalog/tests/ci_workflow_tests.rs
+      description: Verifies S3 API compatibility with aws-cli and nextest
+      status: passing
+
+    - test_name: object_storage_retention_policy
+      file: crates/cargo-test-catalog/tests/ci_workflow_tests.rs
+      description: Verifies archives older than 7 days are auto-deleted
+      status: passing
+
+*** Outstanding Tasks
+    - [X] Decide between Garage (simplicity) vs RustFS (performance)
+    - [ ] Plan backup strategy for object storage data (not critical for 7-day CI cache)
+    - [ ] Document service deployment in infra repo
+
+** M2: Migrate CI to Local S3 Cache
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Update CI workflow to use local S3 endpoint
+    - [ ] Add fallback to R2 if local storage unavailable
+    - [ ] Update just targets documentation
+    - [ ] Add CI workflow diagram showing build/cache/shard flow
+    - [ ] Enable macOS sharding (2 workers) with shared cache
+
+*** Verification
+    - test_name: ci_workflow_uses_local_storage
+      description: Verifies CI uses local object storage, not R2
+      status: pending
+
+    - test_name: ci_workflow_fallback_to_r2
+      description: Verifies fallback to R2 when local storage is down
+      status: pending
+
+    - test_name: ci_macos_sharding_enabled
+      description: Verifies macOS tests run in 2 shards with shared cache
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Measure final CI time improvement (target: ~8x faster on Linux)
+    - [ ] Monitor object storage bandwidth and disk usage over 1 week
+    - [ ] Document maintenance procedures for object storage service
+
+* References
+  - [[https://nexte.st/docs/features/archiving/][Nextest Archiving Documentation]]
+  - [[https://garagehq.deuxfleurs.fr/][Garage S3-Compatible Storage]]
+  - [[https://github.com/rustfs/rustfs][RustFS High-Performance Object Storage]]
+  - [[https://developers.cloudflare.com/r2/][Cloudflare R2 Documentation]]

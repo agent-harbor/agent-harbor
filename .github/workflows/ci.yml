@@ -35,6 +35,9 @@ concurrency:
 
 env:
   CHECK_MERMAID: ${{ vars.CHECK_MERMAID }}
+  # Cloudflare R2 configuration for test archive distribution
+  R2_BUCKET: agent-harbor-ci-artifacts
+  R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.eu.r2.cloudflarestorage.com
 
 jobs:
   lint:
@@ -116,6 +119,70 @@ jobs:
       - name: Build the main AH Nix Package
         run: nix run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#packages.${{ matrix.system }}.default
 
+  # Build test binaries once and archive them to R2 for distribution across shards
+  build-and-archive:
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Install Nix
+        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Build sandbox helper binary (Linux)
+        run: just build-sbx-helper-release
+
+      - name: Build cgroup enforcement test binaries (Linux)
+        run: just build-cgroup-tests
+
+      - name: Build FUSE test binaries (Linux)
+        run: just build-fuse-test-binaries
+
+      - name: Create nextest archive
+        run: |
+          # Build and archive all test binaries using nextest
+          # This archive will be distributed to all test shards
+          cargo nextest archive --workspace --archive-file tests.tar.zst
+
+      - name: Upload archive to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL: ${{ env.R2_ENDPOINT }}
+        run: |
+          # Generate unique archive name using workflow run ID and attempt number
+          ARCHIVE_NAME="tests-${{ github.run_id }}-${{ github.run_attempt }}.tar.zst"
+
+          # Upload to R2 using AWS CLI (R2 is S3-compatible)
+          aws s3 cp tests.tar.zst "s3://${{ env.R2_BUCKET }}/${ARCHIVE_NAME}" \
+            --endpoint-url "$AWS_ENDPOINT_URL"
+
+          echo "Archive uploaded: ${ARCHIVE_NAME}"
+
+      - name: Save archive name for cleanup
+        run: |
+          # Write archive name to a file that cleanup job can access
+          echo "${{ github.run_id }}-${{ github.run_attempt }}" > archive-id.txt
+
+      - name: Upload archive ID artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-id
+          path: archive-id.txt
+          retention-days: 1
+
   # Generate test matrix dynamically based on available runners per platform
   test-matrix:
     runs-on: ubuntu-latest
@@ -147,7 +214,7 @@ jobs:
           echo "matrix=$matrix" >> $GITHUB_OUTPUT
 
   test:
-    needs: test-matrix
+    needs: [build-and-archive, test-matrix]
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.test-matrix.outputs.matrix) }}
@@ -197,6 +264,18 @@ jobs:
           direnv allow .
           direnv export gha > "$GITHUB_ENV"
 
+      - name: Download test archive from R2 (Linux only)
+        if: matrix.name == 'x86_64-linux'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL: ${{ env.R2_ENDPOINT }}
+        run: |
+          ARCHIVE_NAME="tests-${{ github.run_id }}-${{ github.run_attempt }}.tar.zst"
+          aws s3 cp "s3://${{ env.R2_BUCKET }}/${ARCHIVE_NAME}" tests.tar.zst \
+            --endpoint-url "$AWS_ENDPOINT_URL"
+          echo "Archive downloaded: ${ARCHIVE_NAME}"
+
       - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
         run: |
@@ -219,7 +298,14 @@ jobs:
       # - run: sudo just start-ah-fs-snapshots-daemon
 
       - name: Run tests (shard ${{ matrix.shard }}/${{ matrix.total }})
-        run: just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
+        run: |
+          if [ "${{ matrix.name }}" = "x86_64-linux" ]; then
+            # Use the nextest archive for Linux (downloaded from R2)
+            ./scripts/test-archive-shard.sh ${{ matrix.shard }} ${{ matrix.total }} --archive tests.tar.zst
+          else
+            # Fall back to building and running tests for other platforms (macOS)
+            just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
+          fi
 
   cloud-automation-mock:
     name: Cloud automation mock (headless)
@@ -331,3 +417,62 @@ jobs:
       #   run: just webui-test
       #   env:
       #     BASE_URL: http://localhost:3000
+
+  # Clean up test archives from R2 after workflow completes
+  cleanup-archives:
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    needs: [build-and-archive, test]
+    # Always run cleanup, even if tests fail
+    if: always() && needs.build-and-archive.result != 'skipped'
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Nix
+        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Download archive ID artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: archive-id
+
+      - name: Delete current workflow archive from R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL: ${{ env.R2_ENDPOINT }}
+        run: |
+          ARCHIVE_NAME="tests-${{ github.run_id }}-${{ github.run_attempt }}.tar.zst"
+          aws s3 rm "s3://${{ env.R2_BUCKET }}/${ARCHIVE_NAME}" \
+            --endpoint-url "$AWS_ENDPOINT_URL" || true
+          echo "Deleted archive: ${ARCHIVE_NAME}"
+
+      - name: 'Clean up old archives from R2 (retention: 7 days)'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL: ${{ env.R2_ENDPOINT }}
+        run: |
+          CUTOFF_DATE=$(date -d '7 days ago' --iso-8601=seconds)
+          aws s3api list-objects-v2 \
+            --bucket "${{ env.R2_BUCKET }}" \
+            --endpoint-url "$AWS_ENDPOINT_URL" \
+            --query "Contents[?LastModified<\`${CUTOFF_DATE}\`].[Key]" \
+            --output text | while read -r key; do
+            if [ -n "$key" ]; then
+              echo "Deleting old archive: $key"
+              aws s3 rm "s3://${{ env.R2_BUCKET }}/${key}" \
+                --endpoint-url "$AWS_ENDPOINT_URL" || true
+            fi
+          done
+          echo "Cleanup complete"

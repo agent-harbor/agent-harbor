@@ -4,6 +4,42 @@
 [profile.default]
 fail-fast = false
 
+# Include non-test binaries required by integration tests in the archive.
+# These are spawned as external processes by tests and aren't auto-detected by nextest.
+# See Justfile CARGO_BUILD_RUST_TEST_BINARIES for the authoritative list.
+archive.include = [
+  # Sandbox enforcement helper binary
+  { path = "debug/sbx-helper", relative-to = "target" },
+  # Test orchestrator binaries for sandbox/enforcement tests
+  { path = "debug/test_orchestrator", relative-to = "target" },
+  { path = "debug/memory_hog", relative-to = "target" },
+  { path = "debug/fork_bomb", relative-to = "target" },
+  { path = "debug/cpu_burner", relative-to = "target" },
+  # Overlay filesystem test binaries
+  { path = "debug/overlay_test_orchestrator", relative-to = "target" },
+  { path = "debug/overlay_writer", relative-to = "target" },
+  { path = "debug/blacklist_tester", relative-to = "target" },
+  # Debugging/tracing test binaries
+  { path = "debug/debugging_test_orchestrator", relative-to = "target" },
+  { path = "debug/mount_test", relative-to = "target" },
+  { path = "debug/process_visibility_tester", relative-to = "target" },
+  { path = "debug/ptrace_tester", relative-to = "target" },
+  # AgentFS end-to-end test helper binary
+  { path = "debug/agentfs-e2e-test-helper", relative-to = "target" },
+  # Container enforcement test binaries
+  { path = "debug/container_resource_tester", relative-to = "target" },
+  { path = "debug/docker_socket_tester", relative-to = "target" },
+  { path = "debug/podman_container_tester", relative-to = "target" },
+  # VM enforcement test binaries
+  { path = "debug/kvm_device_tester", relative-to = "target" },
+  { path = "debug/qemu_vm_tester", relative-to = "target" },
+  { path = "debug/vm_test_orchestrator", relative-to = "target" },
+  # Container enforcement orchestrator
+  { path = "debug/container_test_orchestrator", relative-to = "target" },
+  # Network enforcement test binary
+  { path = "debug/network_test_orchestrator", relative-to = "target" },
+]
+
 # Don't show output for passing tests
 status-level = "leak"
 

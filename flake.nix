@@ -509,6 +509,9 @@
                   pkgs.cargo-nextest
                   pkgs.cargo-insta
 
+                  # AWS CLI for S3-compatible storage (Cloudflare R2, Garage)
+                  pkgs.awscli2
+
                   # Pre-commit tool for manual hook execution
                   pkgs.pre-commit
 

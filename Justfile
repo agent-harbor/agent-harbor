@@ -212,6 +212,13 @@ test-rust-verbose *args: build-rust-test-binaries
 test-rust-shard shard total *args: build-rust-test-binaries
     cargo nextest run --workspace --partition hash:{{shard}}/{{total}} {{args}}
 
+# Test the nextest archive workflow (simulates CI build-once, test-many pattern)
+# Creates an archive, cleans target, then runs tests from archive with workspace remap
+# Usage: just test-rust-archive-shard <shard> <total>
+# Example: just test-rust-archive-shard 1 2  (runs shard 1 of 2 from archive)
+test-rust-archive-shard shard total *args: build-rust-test-binaries
+    ./scripts/test-archive-shard.sh {{shard}} {{total}} --create --clean-target {{args}}
+
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
     cargo nextest run -p ah-agents -E 'test(acp_client)'
