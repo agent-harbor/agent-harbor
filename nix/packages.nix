@@ -165,9 +165,10 @@
       };
 
       # YAML automation runner for GUI automation via VNC + OCR.
+      # This package is provided by nixos-modules for reusable VM infrastructure.
       # Linux-only for now because it depends on Tesseract OCR.
       yaml-automation-runner =
-        if isLinux then pkgs.callPackage ./vm-recipes/builders/yaml-automation { } else null;
+        if isLinux then inputs'.nixos-modules.packages.yaml-automation-runner else null;
 
       # Build ah-followerd binary from the workspace
       # This is the follower daemon for multi-OS fleet testing
