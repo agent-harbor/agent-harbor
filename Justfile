@@ -1899,6 +1899,47 @@ test-macos-ventura-vm-full:
     @echo "============================================"
     just test-darwin-vm-cached-boot $(nix build .#macos-ventura-vm --print-out-paths --no-link)
 
+# ==========================================
+# Windows VM Testing (Multi-OS Fleet Infrastructure)
+# ==========================================
+# These targets support the M11 milestone for Windows VM YAML automation testing.
+# Prerequisites:
+#   - KVM support (/dev/kvm accessible)
+#   - A pre-built Windows VM (from makeWindowsVM / M9)
+#   - Running in the Nix dev shell
+#   - sshpass installed (for password-based SSH)
+#
+# Note: Windows VMs require a user-provided Windows ISO during build.
+
+# Test Windows VM cached boot (M11)
+# Verifies a pre-built Windows VM can boot from cached QCOW2 and respond to SSH
+# Also verifies VirtIO drivers and RDP are enabled
+# Usage: just test-windows-vm-cached-boot <vm-directory>
+# Example: just test-windows-vm-cached-boot /path/to/windows-11-vm
+test-windows-vm-cached-boot vm_dir:
+    ./scripts/test-windows-vm-cached-boot.sh "{{vm_dir}}"
+
+# Run Windows VM cached boot test with debug output
+# Provides verbose debug output for troubleshooting boot issues
+test-windows-vm-cached-boot-debug vm_dir:
+    DEBUG=1 ./scripts/test-windows-vm-cached-boot.sh "{{vm_dir}}"
+
+# Build a Windows VM (M9 - requires user-provided Windows ISO)
+# This builds a Windows VM with VirtIO drivers and autounattend.xml
+# Note: You must set WINDOWS_ISO_PATH environment variable to your Windows ISO path
+# Usage: WINDOWS_ISO_PATH=/path/to/windows.iso just build-windows-vm
+build-windows-vm:
+    @if [ -z "${WINDOWS_ISO_PATH:-}" ]; then \
+        echo "ERROR: WINDOWS_ISO_PATH environment variable must be set"; \
+        echo ""; \
+        echo "Usage: WINDOWS_ISO_PATH=/path/to/windows.iso just build-windows-vm"; \
+        echo ""; \
+        echo "The Windows ISO can be downloaded from Microsoft:"; \
+        echo "  https://www.microsoft.com/software-download/windows11"; \
+        exit 1; \
+    fi
+    nix build .#windows-11-vm --arg windowsIsoPath "${WINDOWS_ISO_PATH}" -L
+
 # Build container enforcement test binaries (podman_container_tester, container_resource_tester, docker_socket_tester, container_test_orchestrator)
 build-container-test-binaries:
     cargo build -p container-enforcement --bin podman_container_tester --bin container_resource_tester --bin docker_socket_tester --bin container_test_orchestrator
