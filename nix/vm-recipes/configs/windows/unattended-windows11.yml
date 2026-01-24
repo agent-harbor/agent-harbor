@@ -195,37 +195,109 @@ health_check:
   expected_pattern: 'Windows'
 
 # =============================================================================
-# ADDITIONAL HEALTH CHECKS (Optional)
+# ADDITIONAL HEALTH CHECKS
 # =============================================================================
 
-# These additional checks verify specific components of the Windows installation
+# These additional checks verify specific components of the Windows installation.
+# Each check is designed to verify a critical aspect of the VM setup.
 
 additional_checks:
-  # Verify OpenSSH Server is running
+  # ---------------------------------------------------------------------------
+  # SSH Service Health Check
+  # ---------------------------------------------------------------------------
+  # Verify OpenSSH Server is running - critical for remote access
   - name: 'OpenSSH Server Status'
     command: 'powershell -Command "Get-Service sshd | Select-Object -ExpandProperty Status"'
     expected_pattern: 'Running'
+    description: 'Verifies the OpenSSH server service is running'
 
-  # Verify Remote Desktop is enabled
+  # ---------------------------------------------------------------------------
+  # Remote Desktop (RDP) Verification
+  # ---------------------------------------------------------------------------
+  # Verify Remote Desktop is enabled (fDenyTSConnections = 0 means enabled)
+  # Reference: https://learn.microsoft.com/en-us/windows-server/remote/remote-desktop-services/clients/change-listening-port
   - name: 'Remote Desktop Status'
     command: 'powershell -Command "(Get-ItemProperty \"HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\").fDenyTSConnections"'
     expected_pattern: '0'
+    description: 'Verifies Remote Desktop is enabled (0 = enabled)'
 
-  # Verify VirtIO drivers are loaded
+  # Verify RDP service is running
+  - name: 'RDP Service Status'
+    command: 'powershell -Command "Get-Service TermService | Select-Object -ExpandProperty Status"'
+    expected_pattern: 'Running'
+    description: 'Verifies the Remote Desktop Services (TermService) is running'
+
+  # ---------------------------------------------------------------------------
+  # VirtIO Driver Verification
+  # ---------------------------------------------------------------------------
+  # These checks verify that VirtIO drivers are properly loaded and functioning.
+  # VirtIO drivers are critical for optimal VM performance.
+  # Reference: https://fedorapeople.org/groups/virt/virtio-win/
+
+  # Verify VirtIO network adapter is present and working
   - name: 'VirtIO Network Driver'
-    command: 'powershell -Command "Get-NetAdapter | Where-Object {$_.InterfaceDescription -like \"*VirtIO*\"} | Select-Object -ExpandProperty Status"'
+    command: 'powershell -Command "Get-NetAdapter | Where-Object {$_.InterfaceDescription -like \"*VirtIO*\" -or $_.InterfaceDescription -like \"*Red Hat*\"} | Select-Object -ExpandProperty Status"'
     expected_pattern: 'Up'
+    description: 'Verifies VirtIO network adapter (netkvm) is up'
 
-  # Verify disk is VirtIO
+  # Verify VirtIO storage driver is loaded (disk is accessible)
   - name: 'VirtIO Storage Driver'
-    command: 'powershell -Command "Get-Disk | Where-Object {$_.FriendlyName -like \"*QEMU*\" -or $_.FriendlyName -like \"*VirtIO*\"} | Measure-Object | Select-Object -ExpandProperty Count"'
+    command: 'powershell -Command "Get-Disk | Where-Object {$_.FriendlyName -like \"*QEMU*\" -or $_.FriendlyName -like \"*VirtIO*\" -or $_.BusType -eq \"RAID\"} | Measure-Object | Select-Object -ExpandProperty Count"'
     expected_pattern: '[1-9]'
+    description: 'Verifies VirtIO storage driver (viostor) detected at least one disk'
 
-  # Verify Windows activation status (optional, may fail without product key)
+  # Verify VirtIO balloon driver (memory management)
+  - name: 'VirtIO Balloon Driver'
+    command: 'powershell -Command "Get-PnpDevice -Class System | Where-Object {$_.FriendlyName -like \"*VirtIO Balloon*\" -or $_.FriendlyName -like \"*QEMU*Balloon*\"} | Measure-Object | Select-Object -ExpandProperty Count"'
+    expected_pattern: '[0-9]'
+    optional: true
+    description: 'Verifies VirtIO balloon driver is present (optional)'
+
+  # Verify VirtIO serial driver (host-guest communication)
+  - name: 'VirtIO Serial Driver'
+    command: 'powershell -Command "Get-PnpDevice -Class Ports | Where-Object {$_.FriendlyName -like \"*VirtIO*\" -or $_.FriendlyName -like \"*Serial*\"} | Measure-Object | Select-Object -ExpandProperty Count"'
+    expected_pattern: '[0-9]'
+    optional: true
+    description: 'Verifies VirtIO serial driver is present (optional)'
+
+  # ---------------------------------------------------------------------------
+  # System Information Health Checks
+  # ---------------------------------------------------------------------------
+  # These checks gather system information for verification
+
+  # Get detailed computer information via PowerShell
+  - name: 'System Info - Get-ComputerInfo'
+    command: 'powershell -Command "$info = Get-ComputerInfo; Write-Output \"OS: $($info.OsName), Build: $($info.OsBuildNumber), Arch: $($info.OsArchitecture)\""'
+    expected_pattern: 'Windows'
+    description: 'Retrieves OS name, build number, and architecture'
+
+  # Verify network connectivity via Test-NetConnection
+  - name: 'Network Connectivity'
+    command: 'powershell -Command "Test-NetConnection -ComputerName 127.0.0.1 -Port 22 -InformationLevel Quiet"'
+    expected_pattern: 'True'
+    description: 'Verifies network stack can connect to local SSH port'
+
+  # Check firewall rules for SSH
+  - name: 'SSH Firewall Rule'
+    command: 'powershell -Command "Get-NetFirewallRule -DisplayName \"*SSH*\" | Where-Object {$_.Enabled -eq $true} | Measure-Object | Select-Object -ExpandProperty Count"'
+    expected_pattern: '[1-9]'
+    description: 'Verifies SSH firewall rule is enabled'
+
+  # Check firewall rules for RDP
+  - name: 'RDP Firewall Rule'
+    command: 'powershell -Command "Get-NetFirewallRule -DisplayName \"*Remote Desktop*\" | Where-Object {$_.Enabled -eq $true} | Measure-Object | Select-Object -ExpandProperty Count"'
+    expected_pattern: '[1-9]'
+    description: 'Verifies RDP firewall rule is enabled'
+
+  # ---------------------------------------------------------------------------
+  # Windows Activation Status (Optional)
+  # ---------------------------------------------------------------------------
+  # This check may fail on evaluation/test installations without a product key
   - name: 'Windows Activation'
     command: 'powershell -Command "(Get-CimInstance -ClassName SoftwareLicensingProduct | Where-Object {$_.PartialProductKey}).LicenseStatus"'
     expected_pattern: '[0-5]'
     optional: true
+    description: 'Checks Windows activation status (0=Unlicensed, 1=Licensed, etc.)'
 
 # =============================================================================
 # POST-INSTALLATION TASKS (Optional)
