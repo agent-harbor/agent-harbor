@@ -700,4 +700,807 @@ rec {
       log_info "HEALTH CHECK PASSED"
       log_info "============================================"
     '';
+
+  # Build a Windows VM image with automated unattended installation
+  #
+  # This function creates a Windows VM by running the unattended installation
+  # inside QEMU. Unlike macOS, Windows uses autounattend.xml for full automation,
+  # so no YAML automation is typically needed during installation.
+  #
+  # Parameters:
+  #   name: Name for the resulting VM package
+  #   windowsIso: Path to the Windows installation ISO (user-provided)
+  #   virtioDriversIso: Path to VirtIO drivers ISO (from M7 fetchVirtIODrivers)
+  #   automationConfig: Optional path to YAML automation config for post-install setup
+  #   diskSizeGB: Target disk size in GB (default: 64)
+  #   memoryMB: RAM allocation in MB (default: 4096)
+  #   cpuCores: Number of CPU cores (default: 2)
+  #   sshPort: SSH port forwarding (default: 2223)
+  #   rdpPort: RDP port forwarding (default: 3389)
+  #   vncDisplay: VNC display number (default: 2, meaning port 5902)
+  #   username: Account username (default: "admin")
+  #   password: Account password (default: "admin")
+  #   computerName: Windows computer name (default: "WIN-AGENT")
+  #   timezone: Timezone setting (default: "UTC")
+  #   installTimeoutSeconds: Maximum time to wait for installation (default: 3600 = 1 hour)
+  #   enableTpm: Enable TPM 2.0 emulation via swtpm (default: false)
+  #              Recommended for Windows 11 but not required with registry bypass
+  #
+  # Returns: A derivation containing the Windows QCOW2 image and run script
+  #
+  # Example usage:
+  #   makeWindowsVM {
+  #     name = "windows11-agent-vm";
+  #     windowsIso = /path/to/Win11_English_x64.iso;
+  #     virtioDriversIso = virtio-win-drivers;
+  #     username = "admin";
+  #     password = "admin";
+  #     computerName = "WIN11-AGENT";
+  #   }
+  #
+  # Note: This function creates an impure derivation since Windows installation
+  # requires KVM hardware virtualization and network access for some components.
+  makeWindowsVM =
+    {
+      name,
+      windowsIso,
+      virtioDriversIso,
+      automationConfig ? null,
+      diskSizeGB ? 64,
+      memoryMB ? 4096,
+      cpuCores ? 2,
+      sshPort ? 2223,
+      rdpPort ? 3389,
+      vncDisplay ? 2,
+      username ? "admin",
+      password ? "admin",
+      computerName ? "WIN-AGENT",
+      timezone ? "UTC",
+      installTimeoutSeconds ? 3600,
+      enableTpm ? false,
+    }:
+    let
+      # Minimum disk size check (40 GB recommended for Windows)
+      diskSize =
+        if diskSizeGB < 40 then
+          throw "diskSizeGB ${toString diskSizeGB} too small for Windows (minimum 40GB recommended)"
+        else
+          diskSizeGB;
+
+      # VNC port is 5900 + display number
+      vncPort = 5900 + vncDisplay;
+
+      # Generate the autounattend.xml
+      autounattendXml = generateAutounattendXml {
+        inherit
+          username
+          password
+          computerName
+          timezone
+          ;
+        # VirtIO drivers are mounted as second CD-ROM (drive E:)
+        virtioDriverPath = "E:\\";
+      };
+
+      # Create the autounattend floppy image
+      # Floppy is the standard/reliable method for Windows unattended installation
+      autounattendFloppy = makeAutounattendFloppy { inherit autounattendXml; };
+
+      # QEMU arguments for Windows installation
+      # This configuration:
+      # - Uses UEFI boot via OVMF
+      # - Provides VirtIO disk (requires viostor driver from VirtIO ISO)
+      # - Provides VirtIO network (requires netkvm driver from VirtIO ISO)
+      # - Mounts Windows ISO as first CD-ROM (D:)
+      # - Mounts VirtIO drivers ISO as second CD-ROM (E:)
+      # - Mounts autounattend.xml on floppy (A:)
+      # - Enables VNC for monitoring installation progress
+      # - Forwards SSH and RDP ports for post-install access
+      qemuArgsInstall = ''
+        args=(
+          -enable-kvm
+          -m ${toString memoryMB}
+          -cpu host
+          -smp ${toString cpuCores}
+          -machine q35,accel=kvm
+
+          # UEFI firmware (OVMF)
+          # OVMF_CODE.fd is read-only firmware, OVMF_VARS.fd stores NVRAM variables
+          -drive if=pflash,format=raw,readonly=on,file=${pkgs.OVMF.fd}/FV/OVMF_CODE.fd
+          -drive if=pflash,format=raw,file="$WORK_DIR/OVMF_VARS.fd"
+
+          # VirtIO disk for Windows installation
+          # Windows will see this after viostor driver is loaded
+          -drive file="$WORK_DIR/windows.qcow2",if=virtio,format=qcow2,cache=writeback
+
+          # Windows installation ISO (first CD-ROM, typically D:)
+          -drive file="${windowsIso}",media=cdrom,index=0,readonly=on
+
+          # VirtIO drivers ISO (second CD-ROM, typically E:)
+          # Contains drivers: viostor, netkvm, vioserial, balloon, qxldod
+          -drive file="${virtioDriversIso}",media=cdrom,index=1,readonly=on
+
+          # Autounattend floppy (A:)
+          # Windows Setup automatically searches for Autounattend.xml on floppy
+          -drive file="${autounattendFloppy}",if=floppy,format=raw,readonly=on
+
+          # VirtIO network with port forwarding
+          # SSH (22) and RDP (3389) are forwarded to host ports
+          -netdev user,id=net0,hostfwd=tcp:127.0.0.1:${toString sshPort}-:22,hostfwd=tcp:127.0.0.1:${toString rdpPort}-:3389
+          -device virtio-net-pci,netdev=net0
+
+          # Display: VirtIO VGA for best performance
+          -device virtio-vga
+
+          # USB for keyboard and mouse input
+          -device usb-ehci
+          -device usb-kbd
+          -device usb-tablet
+
+          # VNC for remote viewing (useful for debugging installation)
+          -vnc 0.0.0.0:${toString vncDisplay}
+
+          # QEMU monitor socket for automation/control
+          -monitor unix:"$WORK_DIR/qemu-monitor-socket",server,nowait
+
+          # Boot from CD-ROM first (Windows installation media)
+          -boot order=d,menu=on
+
+          # Disable snapshot mode - we want persistent changes
+          -no-reboot
+        )
+      '';
+
+      # QEMU arguments for running installed Windows (post-installation)
+      qemuArgsRun = ''
+        args=(
+          -enable-kvm
+          -m ${toString memoryMB}
+          -cpu host
+          -smp ${toString cpuCores}
+          -machine q35,accel=kvm
+
+          -drive if=pflash,format=raw,readonly=on,file=${pkgs.OVMF.fd}/FV/OVMF_CODE.fd
+          -drive if=pflash,format=raw,file="$WORK_DIR/OVMF_VARS.fd"
+
+          -drive file="$WORK_DIR/windows.qcow2",if=virtio,format=qcow2,cache=writeback
+
+          -netdev user,id=net0,hostfwd=tcp:127.0.0.1:${toString sshPort}-:22,hostfwd=tcp:127.0.0.1:${toString rdpPort}-:3389
+          -device virtio-net-pci,netdev=net0
+
+          -device virtio-vga
+          -device usb-ehci
+          -device usb-kbd
+          -device usb-tablet
+
+          -vnc 0.0.0.0:${toString vncDisplay}
+          -monitor unix:"$WORK_DIR/qemu-monitor-socket",server,nowait
+        )
+      '';
+
+      # Wait for SSH to become available (indicates Windows has booted)
+      waitForSshScript = pkgs.writeShellScript "wait-for-ssh" ''
+        SSH_PORT="${toString sshPort}"
+        USERNAME="${username}"
+        PASSWORD="${password}"
+        TIMEOUT="${toString installTimeoutSeconds}"
+
+        echo "Waiting for SSH to become available (timeout: $TIMEOUT seconds)..."
+        START_TIME=$(date +%s)
+
+        while true; do
+          CURRENT_TIME=$(date +%s)
+          ELAPSED=$((CURRENT_TIME - START_TIME))
+
+          if [ "$ELAPSED" -ge "$TIMEOUT" ]; then
+            echo "ERROR: Timeout waiting for SSH after $TIMEOUT seconds"
+            return 1
+          fi
+
+          # Try ssh-keyscan to check if SSH is listening
+          if ${pkgs.openssh}/bin/ssh-keyscan -p "$SSH_PORT" 127.0.0.1 2>/dev/null | grep -q "ssh-"; then
+            echo "SSH is listening, attempting connection..."
+
+            # Try actual SSH connection
+            if ${pkgs.sshpass}/bin/sshpass -p "$PASSWORD" ${pkgs.openssh}/bin/ssh \
+              -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null \
+              -o ConnectTimeout=10 \
+              -p "$SSH_PORT" \
+              "$USERNAME@127.0.0.1" \
+              "echo 'SSH connection successful'" 2>/dev/null; then
+              echo "SSH connection established!"
+              return 0
+            fi
+          fi
+
+          echo "SSH not ready yet (elapsed: ''${ELAPSED}s)..."
+          sleep 10
+        done
+      '';
+
+      # Graceful shutdown via SSH
+      shutdownScript = pkgs.writeShellScript "shutdown-windows" ''
+        SSH_PORT="${toString sshPort}"
+        USERNAME="${username}"
+        PASSWORD="${password}"
+
+        echo "Initiating graceful shutdown via SSH..."
+
+        # Send shutdown command via SSH
+        ${pkgs.sshpass}/bin/sshpass -p "$PASSWORD" ${pkgs.openssh}/bin/ssh \
+          -o StrictHostKeyChecking=no \
+          -o UserKnownHostsFile=/dev/null \
+          -o ConnectTimeout=10 \
+          -p "$SSH_PORT" \
+          "$USERNAME@127.0.0.1" \
+          "shutdown /s /t 5 /f" 2>/dev/null || true
+
+        echo "Shutdown command sent, waiting for VM to terminate..."
+        sleep 30
+      '';
+
+      # Main build script that orchestrates the Windows installation
+      buildScript = pkgs.writeShellScript "build-windows-vm" ''
+        set -ex
+
+        WORK_DIR="$(pwd)"
+        export WORK_DIR
+
+        echo "============================================"
+        echo "Windows VM Build - ${name}"
+        echo "============================================"
+        echo "Windows ISO: ${windowsIso}"
+        echo "VirtIO ISO: ${virtioDriversIso}"
+        echo "Disk Size: ${toString diskSize}GB"
+        echo "Memory: ${toString memoryMB}MB"
+        echo "CPU Cores: ${toString cpuCores}"
+        echo "VNC Port: ${toString vncPort}"
+        echo "SSH Port: ${toString sshPort}"
+        echo "RDP Port: ${toString rdpPort}"
+        echo "Username: ${username}"
+        echo "Computer Name: ${computerName}"
+        echo "============================================"
+
+        # Verify Windows ISO exists
+        if [ ! -f "${windowsIso}" ]; then
+          echo "ERROR: Windows ISO not found: ${windowsIso}"
+          exit 1
+        fi
+
+        # Verify VirtIO drivers ISO exists
+        if [ ! -f "${virtioDriversIso}" ]; then
+          echo "ERROR: VirtIO drivers ISO not found: ${virtioDriversIso}"
+          exit 1
+        fi
+
+        # Create QCOW2 disk image for Windows
+        echo "Creating ${toString diskSize}GB QCOW2 disk image..."
+        ${pkgs.qemu_kvm}/bin/qemu-img create -f qcow2 "$WORK_DIR/windows.qcow2" ${toString diskSize}G
+
+        # Copy OVMF_VARS for this VM instance (must be writable for NVRAM)
+        cp ${pkgs.OVMF.fd}/FV/OVMF_VARS.fd "$WORK_DIR/OVMF_VARS.fd"
+        chmod +w "$WORK_DIR/OVMF_VARS.fd"
+
+        echo "============================================"
+        echo "Stage 1: Windows Unattended Installation"
+        echo "VNC available at: localhost:${toString vncPort}"
+        echo "============================================"
+        echo ""
+        echo "The installation will proceed automatically via autounattend.xml."
+        echo "You can monitor progress via VNC if needed."
+        echo ""
+
+        # Start QEMU for Windows installation
+        ${qemuArgsInstall}
+        ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 "''${args[@]}" &
+        QEMU_PID=$!
+
+        # Wait for QEMU to start
+        sleep 10
+
+        # Wait for SSH to become available (indicates installation is complete)
+        echo "Waiting for Windows installation to complete..."
+        echo "This typically takes 15-30 minutes depending on hardware."
+        echo ""
+
+        if ${waitForSshScript}; then
+          echo "============================================"
+          echo "Windows installation completed successfully!"
+          echo "============================================"
+
+          ${
+            if automationConfig != null then
+              ''
+                echo "Running post-installation YAML automation..."
+                # TODO: Integrate yaml-automation-runner when available for Windows
+                # For now, we skip this step
+                echo "YAML automation for Windows is not yet implemented."
+              ''
+            else
+              ''
+                echo "No post-installation automation configured."
+              ''
+          }
+
+          # Graceful shutdown
+          ${shutdownScript}
+
+          # Wait for QEMU to exit
+          echo "Waiting for VM to shut down..."
+          wait $QEMU_PID || true
+
+        else
+          echo "ERROR: Windows installation did not complete within timeout."
+          echo "Check VNC at localhost:${toString vncPort} for status."
+
+          # Kill QEMU on failure
+          kill $QEMU_PID 2>/dev/null || true
+          wait $QEMU_PID || true
+
+          exit 1
+        fi
+
+        echo "============================================"
+        echo "Windows VM build complete!"
+        echo "Output: $WORK_DIR/windows.qcow2"
+        echo "============================================"
+      '';
+
+      # Create the run script for the resulting VM
+      runScript = pkgs.writeShellScriptBin "run-vm" ''
+        #!/usr/bin/env bash
+        set -e
+
+        SCRIPT_DIR="$(cd "$(dirname "''${BASH_SOURCE[0]}")" && pwd)"
+        VM_DIR="''${SCRIPT_DIR}/.."
+
+        # Check for KVM support
+        if [ ! -r /dev/kvm ]; then
+          echo "Error: KVM not available. Please ensure:"
+          echo "  1. KVM kernel module is loaded (modprobe kvm_intel or kvm_amd)"
+          echo "  2. You have permission to access /dev/kvm"
+          exit 1
+        fi
+
+        # Verify disk image exists
+        if [ ! -f "$VM_DIR/windows.qcow2" ]; then
+          echo "Error: Disk image not found: $VM_DIR/windows.qcow2"
+          exit 1
+        fi
+
+        # Copy OVMF_VARS if not already present (for writable NVRAM)
+        if [ ! -f "$VM_DIR/OVMF_VARS.fd" ]; then
+          cp ${pkgs.OVMF.fd}/FV/OVMF_VARS.fd "$VM_DIR/OVMF_VARS.fd"
+          chmod +w "$VM_DIR/OVMF_VARS.fd"
+        fi
+
+        WORK_DIR="$VM_DIR"
+        export WORK_DIR
+
+        ${qemuArgsRun}
+
+        echo "Starting Windows VM..."
+        echo "SSH: ssh -p ${toString sshPort} ${username}@localhost"
+        echo "RDP: localhost:${toString rdpPort}"
+        echo "VNC: localhost:${toString vncPort}"
+        echo "Username: ${username}"
+        echo ""
+
+        exec ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 "''${args[@]}" "$@"
+      '';
+
+    in
+    pkgs.runCommand name
+      {
+        nativeBuildInputs = [
+          pkgs.qemu_kvm
+          pkgs.openssh
+          pkgs.sshpass
+        ];
+
+        # Mark as impure since Windows installation requires KVM
+        # and may need network access for some Windows components
+        __impure = true;
+
+        passthru = {
+          inherit
+            runScript
+            autounattendXml
+            autounattendFloppy
+            sshPort
+            rdpPort
+            vncPort
+            username
+            password
+            computerName
+            ;
+        };
+      }
+      ''
+        # Create output directory structure
+        mkdir -p $out/bin
+
+        # Run the build
+        ${buildScript}
+
+        # Copy results to output
+        cp windows.qcow2 $out/
+        cp OVMF_VARS.fd $out/
+        cp ${runScript}/bin/run-vm $out/bin/
+      '';
+
+  # Create a run script for a Windows VM directory (output of makeWindowsVM)
+  #
+  # This function creates a run script that operates on a VM directory structure
+  # containing windows.qcow2 and OVMF_VARS.fd.
+  # The VM directory must be provided at runtime via environment variable or argument.
+  #
+  # Parameters:
+  #   sshPort: SSH port forwarding (default: 2223)
+  #   rdpPort: RDP port forwarding (default: 3389)
+  #   memoryMB: RAM allocation in MB (default: 4096)
+  #   cpuCores: Number of CPU cores (default: 2)
+  #   vncDisplay: VNC display number (default: 2, meaning port 5902)
+  #   username: Account username (default: "admin")
+  #   password: Account password (default: "admin")
+  #
+  # Example usage:
+  #   VM_DIR=/path/to/windows-vm ./result/bin/run-windows-vm
+  #   or
+  #   ./result/bin/run-windows-vm /path/to/windows-vm
+  #
+  makeWindowsRunScript =
+    {
+      sshPort ? 2223,
+      rdpPort ? 3389,
+      memoryMB ? 4096,
+      cpuCores ? 2,
+      vncDisplay ? 2,
+      username ? "admin",
+      password ? "admin",
+    }:
+    let
+      vncPort = 5900 + vncDisplay;
+    in
+    pkgs.writeShellScriptBin "run-windows-vm" ''
+      #!/usr/bin/env bash
+      set -e
+
+      # VM directory can be provided as argument or environment variable
+      VM_DIR="''${1:-''${VM_DIR:-}}"
+
+      if [ -z "$VM_DIR" ]; then
+        echo "Error: VM directory not specified"
+        echo "Usage: $0 <vm-directory>"
+        echo "   or: VM_DIR=<vm-directory> $0"
+        exit 1
+      fi
+
+      # Verify required files exist
+      if [ ! -f "$VM_DIR/windows.qcow2" ]; then
+        echo "Error: Disk image not found: $VM_DIR/windows.qcow2"
+        exit 1
+      fi
+
+      # Copy OVMF_VARS if not present (must be writable)
+      if [ ! -f "$VM_DIR/OVMF_VARS.fd" ]; then
+        cp ${pkgs.OVMF.fd}/FV/OVMF_VARS.fd "$VM_DIR/OVMF_VARS.fd"
+        chmod +w "$VM_DIR/OVMF_VARS.fd"
+      fi
+
+      # Check for KVM support
+      if [ ! -r /dev/kvm ]; then
+        echo "Error: KVM not available. Please ensure:"
+        echo "  1. KVM kernel module is loaded (modprobe kvm_intel or kvm_amd)"
+        echo "  2. You have permission to access /dev/kvm"
+        exit 1
+      fi
+
+      args=(
+        -enable-kvm
+        -m ${toString memoryMB}
+        -cpu host
+        -smp ${toString cpuCores}
+        -machine q35,accel=kvm
+
+        -drive if=pflash,format=raw,readonly=on,file=${pkgs.OVMF.fd}/FV/OVMF_CODE.fd
+        -drive if=pflash,format=raw,file="$VM_DIR/OVMF_VARS.fd"
+
+        -drive file="$VM_DIR/windows.qcow2",if=virtio,format=qcow2,cache=writeback
+
+        -netdev user,id=net0,hostfwd=tcp:127.0.0.1:${toString sshPort}-:22,hostfwd=tcp:127.0.0.1:${toString rdpPort}-:3389
+        -device virtio-net-pci,netdev=net0
+
+        -device virtio-vga
+        -device usb-ehci
+        -device usb-kbd
+        -device usb-tablet
+
+        -vnc 0.0.0.0:${toString vncDisplay}
+        -monitor unix:qemu-monitor-socket,server,nowait
+
+        "''${@:2}"
+      )
+
+      echo "Starting Windows VM from: $VM_DIR"
+      echo "SSH will be available at: localhost:${toString sshPort}"
+      echo "RDP will be available at: localhost:${toString rdpPort}"
+      echo "VNC will be available at: localhost:${toString vncPort}"
+      echo "Username: ${username}"
+      echo ""
+
+      exec ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 "''${args[@]}"
+    '';
+
+  # Create a cached boot test script for a pre-built Windows VM
+  #
+  # This function creates a test script that verifies a pre-built Windows VM
+  # can boot from its cached QCOW2 image and respond to SSH health checks.
+  #
+  # The test:
+  # 1. Starts the VM in the background
+  # 2. Waits for SSH to become available (with timeout and retries)
+  # 3. Runs systeminfo via SSH to verify Windows is responding
+  # 4. Gracefully shuts down the VM via SSH
+  # 5. Reports success/failure with exit code
+  #
+  # Parameters:
+  #   vmDir: Path to the VM directory (output of makeWindowsVM)
+  #   sshPort: SSH port forwarding (default: 2223)
+  #   rdpPort: RDP port forwarding (default: 3389)
+  #   memoryMB: RAM allocation in MB (default: 4096)
+  #   cpuCores: Number of CPU cores (default: 2)
+  #   vncDisplay: VNC display number (default: 2, meaning port 5902)
+  #   username: Account username (default: "admin")
+  #   password: Account password (default: "admin")
+  #   bootTimeoutSeconds: Maximum time to wait for SSH (default: 300)
+  #   sshRetries: Number of SSH connection retries (default: 50)
+  #   sshRetryDelay: Seconds between SSH retries (default: 6)
+  #
+  # Example usage:
+  #   nix build .#windows-vm-test
+  #   ./result/bin/test-windows-vm-boot
+  #
+  makeWindowsCachedBootTest =
+    {
+      vmDir,
+      sshPort ? 2223,
+      rdpPort ? 3389,
+      memoryMB ? 4096,
+      cpuCores ? 2,
+      vncDisplay ? 2,
+      username ? "admin",
+      password ? "admin",
+      bootTimeoutSeconds ? 300,
+      sshRetries ? 50,
+      sshRetryDelay ? 6,
+    }:
+    let
+      vncPort = 5900 + vncDisplay;
+
+      # Create the run script for this specific VM
+      runScript = makeWindowsRunScript {
+        inherit
+          sshPort
+          rdpPort
+          memoryMB
+          cpuCores
+          vncDisplay
+          username
+          password
+          ;
+      };
+
+      # Test script that orchestrates boot, health check, and shutdown
+      testScript = pkgs.writeShellScriptBin "test-windows-vm-boot" ''
+        #!/usr/bin/env bash
+        set -e
+
+        # Configuration
+        VM_DIR="${vmDir}"
+        SSH_PORT="${toString sshPort}"
+        USERNAME="${username}"
+        PASSWORD="${password}"
+        BOOT_TIMEOUT="${toString bootTimeoutSeconds}"
+        SSH_RETRIES="${toString sshRetries}"
+        SSH_RETRY_DELAY="${toString sshRetryDelay}"
+
+        # Colors for output
+        RED='\033[0;31m'
+        GREEN='\033[0;32m'
+        YELLOW='\033[1;33m'
+        NC='\033[0m' # No Color
+
+        log_info() {
+          echo -e "''${GREEN}[INFO]''${NC} $1"
+        }
+
+        log_warn() {
+          echo -e "''${YELLOW}[WARN]''${NC} $1"
+        }
+
+        log_error() {
+          echo -e "''${RED}[ERROR]''${NC} $1"
+        }
+
+        cleanup() {
+          log_info "Cleaning up..."
+          if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+            log_info "Sending SIGTERM to QEMU (PID: $QEMU_PID)"
+            kill "$QEMU_PID" 2>/dev/null || true
+            # Wait briefly for graceful shutdown
+            sleep 5
+            # Force kill if still running
+            if kill -0 "$QEMU_PID" 2>/dev/null; then
+              log_warn "QEMU still running, sending SIGKILL"
+              kill -9 "$QEMU_PID" 2>/dev/null || true
+            fi
+          fi
+          # Clean up monitor socket
+          rm -f qemu-monitor-socket
+        }
+
+        trap cleanup EXIT
+
+        log_info "============================================"
+        log_info "Windows VM Cached Boot Test"
+        log_info "============================================"
+        log_info "VM Directory: $VM_DIR"
+        log_info "SSH Port: $SSH_PORT"
+        log_info "Boot Timeout: $BOOT_TIMEOUT seconds"
+        log_info "============================================"
+
+        # Verify VM directory exists
+        if [ ! -d "$VM_DIR" ]; then
+          log_error "VM directory not found: $VM_DIR"
+          exit 1
+        fi
+
+        # Verify required files
+        if [ ! -f "$VM_DIR/windows.qcow2" ]; then
+          log_error "Disk image not found: $VM_DIR/windows.qcow2"
+          exit 1
+        fi
+
+        log_info "Starting Windows VM..."
+
+        # Start QEMU in the background with nographic mode for testing
+        ${runScript}/bin/run-windows-vm "$VM_DIR" -nographic -serial none &
+        QEMU_PID=$!
+
+        log_info "QEMU started with PID: $QEMU_PID"
+        log_info "VNC available at: localhost:${toString vncPort}"
+
+        # Wait for SSH to become available
+        log_info "Waiting for SSH to become available (up to $BOOT_TIMEOUT seconds)..."
+
+        SSH_READY=false
+        START_TIME=$(date +%s)
+
+        for i in $(seq 1 "$SSH_RETRIES"); do
+          CURRENT_TIME=$(date +%s)
+          ELAPSED=$((CURRENT_TIME - START_TIME))
+
+          if [ "$ELAPSED" -ge "$BOOT_TIMEOUT" ]; then
+            log_error "Boot timeout exceeded ($BOOT_TIMEOUT seconds)"
+            break
+          fi
+
+          log_info "SSH probe attempt $i/$SSH_RETRIES (elapsed: ''${ELAPSED}s)..."
+
+          # Try ssh-keyscan first to check if SSH is listening
+          if ${pkgs.openssh}/bin/ssh-keyscan -p "$SSH_PORT" 127.0.0.1 2>/dev/null | grep -q "ssh-"; then
+            log_info "SSH is listening, attempting connection..."
+
+            # Try actual SSH connection
+            if ${pkgs.sshpass}/bin/sshpass -p "$PASSWORD" ${pkgs.openssh}/bin/ssh \
+              -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null \
+              -o ConnectTimeout=10 \
+              -p "$SSH_PORT" \
+              "$USERNAME@127.0.0.1" \
+              "echo 'SSH connection successful'" 2>/dev/null; then
+              SSH_READY=true
+              break
+            fi
+          fi
+
+          # Check if QEMU is still running
+          if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+            log_error "QEMU process died unexpectedly"
+            exit 1
+          fi
+
+          sleep "$SSH_RETRY_DELAY"
+        done
+
+        if [ "$SSH_READY" != "true" ]; then
+          log_error "Failed to establish SSH connection within timeout"
+          exit 1
+        fi
+
+        log_info "============================================"
+        log_info "SSH connection established!"
+        log_info "============================================"
+
+        # Run health check command (get Windows version info via PowerShell)
+        log_info "Running health check: Windows version query"
+
+        SYSINFO_OUTPUT=$(${pkgs.sshpass}/bin/sshpass -p "$PASSWORD" ${pkgs.openssh}/bin/ssh \
+          -o StrictHostKeyChecking=no \
+          -o UserKnownHostsFile=/dev/null \
+          -p "$SSH_PORT" \
+          "$USERNAME@127.0.0.1" \
+          'powershell -Command "[System.Environment]::OSVersion.VersionString"' 2>/dev/null)
+
+        if [ -z "$SYSINFO_OUTPUT" ]; then
+          log_error "Health check command returned empty output"
+          exit 1
+        fi
+
+        log_info "Windows version information:"
+        echo "$SYSINFO_OUTPUT"
+
+        # Verify we got valid Windows version info
+        if echo "$SYSINFO_OUTPUT" | grep -qi "Windows"; then
+          log_info "Health check passed: Windows is responding correctly"
+        else
+          log_error "Health check failed: unexpected output"
+          exit 1
+        fi
+
+        # Graceful shutdown via SSH
+        log_info "============================================"
+        log_info "Initiating graceful shutdown..."
+        log_info "============================================"
+
+        ${pkgs.sshpass}/bin/sshpass -p "$PASSWORD" ${pkgs.openssh}/bin/ssh \
+          -o StrictHostKeyChecking=no \
+          -o UserKnownHostsFile=/dev/null \
+          -p "$SSH_PORT" \
+          "$USERNAME@127.0.0.1" \
+          "shutdown /s /t 5 /f" 2>/dev/null || true
+
+        log_info "Shutdown command sent, waiting for VM to terminate..."
+
+        # Wait for QEMU to exit gracefully (up to 60 seconds for Windows shutdown)
+        for i in $(seq 1 60); do
+          if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+            log_info "VM shut down gracefully"
+            break
+          fi
+          sleep 1
+        done
+
+        # If still running, the cleanup trap will handle it
+        if kill -0 "$QEMU_PID" 2>/dev/null; then
+          log_warn "VM did not shut down gracefully, will be killed by cleanup"
+        fi
+
+        log_info "============================================"
+        log_info "TEST PASSED: Windows VM cached boot test successful!"
+        log_info "============================================"
+
+        exit 0
+      '';
+    in
+    pkgs.symlinkJoin {
+      name = "windows-cached-boot-test";
+      paths = [
+        testScript
+        runScript
+      ];
+      passthru = {
+        inherit
+          testScript
+          runScript
+          vmDir
+          sshPort
+          rdpPort
+          username
+          password
+          ;
+      };
+    };
 }

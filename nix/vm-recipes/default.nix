@@ -114,6 +114,18 @@
         else
           null;
 
+      # Windows VM builders for multi-OS testing (Linux only - requires KVM)
+      # Uses autounattend.xml for unattended Windows installation with VirtIO drivers
+      windowsVMBuilder =
+        if isLinux then
+          import ./builders/windows {
+            inherit pkgs;
+            lib = pkgs.lib;
+            virtio-win-drivers = virtio-win-drivers;
+          }
+        else
+          null;
+
       # Linux VM builders for multi-OS testing (Linux only)
       # Import from nixos-modules for reusability across projects.
       linuxVMBuilder =
@@ -233,6 +245,22 @@
         else
           null;
 
+      # Windows VM run script (for manually running a pre-built VM)
+      # Usage: VM_DIR=/path/to/vm nix run .#run-windows-vm
+      run-windows-vm =
+        if isLinux && windowsVMBuilder != null then
+          windowsVMBuilder.makeWindowsRunScript {
+            sshPort = 2223;
+            rdpPort = 3389;
+            memoryMB = 4096;
+            cpuCores = 2;
+            vncDisplay = 2;
+            username = "admin";
+            password = "admin";
+          }
+        else
+          null;
+
     in
     {
       packages = {
@@ -245,6 +273,7 @@
           macos-ventura-vm
           macos-ventura-vm-test
           run-darwin-vm
+          run-windows-vm
           ubuntu-2404-vm
           ubuntu-2404-vm-with-nix
           ubuntu-2404-vm-with-followerd
