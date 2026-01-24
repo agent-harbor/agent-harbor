@@ -18,12 +18,16 @@
 //! - **macOS (Darwin)**: Uses password authentication (sshpass) with pre-built
 //!   OpenCore-based VMs. See the [`darwin`] module for the Darwin-specific API.
 //!
+//! - **Windows**: Uses password authentication (sshpass) with pre-built Windows
+//!   VMs using VirtIO drivers. See the [`windows`] module for the Windows-specific API.
+//!
 //! # Architecture
 //!
 //! The VM lifecycle is managed through platform-specific instance types:
 //!
 //! - [`VMInstance`]: For Linux VMs (Ubuntu) with SSH key authentication
 //! - [`darwin::DarwinVMInstance`]: For macOS VMs with password authentication
+//! - [`windows::WindowsVMInstance`]: For Windows VMs with VirtIO drivers
 //!
 //! Both share common traits:
 //! - Configuration structs
@@ -76,6 +80,33 @@
 //! # });
 //! ```
 //!
+//! # Example: Windows VM
+//!
+//! ```no_run
+//! use ah_harness_vm::windows::{WindowsVMConfig, WindowsVMInstance};
+//! use std::path::PathBuf;
+//! use std::time::Duration;
+//!
+//! # tokio_test::block_on(async {
+//! let config = WindowsVMConfig::new("test-windows", "/path/to/windows-vm")
+//!     .with_ssh_port(2223)
+//!     .with_credentials("admin", "admin");
+//!
+//! let mut vm = WindowsVMInstance::new(config).expect("Failed to create VM");
+//! vm.start().await.expect("Failed to start VM");
+//! // Windows needs longer boot time
+//! vm.wait_for_ssh(Duration::from_secs(300)).await.expect("Failed to connect via SSH");
+//!
+//! // Verify VirtIO drivers are loaded
+//! let drivers = vm.verify_virtio_drivers(Duration::from_secs(60)).await.expect("Driver check failed");
+//! println!("VirtIO drivers: {}", drivers.summary);
+//!
+//! let health = vm.health_check(Duration::from_secs(30)).await.expect("Health check failed");
+//! println!("Running: {}", health);
+//! vm.stop().await.expect("Failed to stop VM");
+//! # });
+//! ```
+//!
 //! # Safety and Resource Management
 //!
 //! The implementation follows defensive programming practices:
@@ -97,6 +128,7 @@
 #![deny(missing_docs)]
 
 pub mod darwin;
+pub mod windows;
 
 // Re-export EnrollmentRecord for convenience in tests
 pub use ah_followerd::EnrollmentRecord;
