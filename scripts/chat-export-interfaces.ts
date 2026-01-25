@@ -110,6 +110,16 @@ export interface IChatServiceAdapter {
   extractMessages(page: Page, metadata: ChatMetadata): Promise<ChatMessage[]>;
 
   /**
+   * Load chat and extract all messages with proper scrolling support
+   * This is the primary method for complete chat download
+   *
+   * @param page - Playwright page (already navigated to chat URL)
+   * @param metadata - Chat metadata
+   * @returns Array of messages
+   */
+  loadAndExtractMessages(page: Page, metadata: ChatMetadata): Promise<ChatMessage[]>;
+
+  /**
    * Optional: Navigate to chat list
    * Override if service needs special navigation
    *

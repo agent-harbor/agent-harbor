@@ -343,13 +343,13 @@ async function downloadChat(
   // Navigate to chat - use domcontentloaded for Gemini, networkidle for others
   const waitUntil = adapter.config.name === 'Gemini' ? 'domcontentloaded' : 'networkidle';
   await page.goto(metadata.url, { waitUntil, timeout: 60000 });
-  await page.waitForTimeout(2000);
 
-  // Use adapter to extract messages
-  return await adapter.extractMessages(page, metadata);
+  // Use adapter to load and extract all messages with scrolling support
+  // This ensures all messages are loaded before extraction (handles lazy loading)
+  return await adapter.loadAndExtractMessages(page, metadata);
 }
 
-async function downloadChats(service: string, workers: number = 1): Promise<void> {
+async function downloadChats(service: string, _workers: number = 1): Promise<void> {
   const adapter = adapters[service.toLowerCase()];
   if (!adapter) {
     console.error(`Unknown service: ${service}`);
@@ -369,7 +369,7 @@ async function downloadChats(service: string, workers: number = 1): Promise<void
   }
 
   // For now, single-threaded download
-  // TODO: Implement parallel workers
+  // TODO: Implement parallel workers (_workers parameter reserved for future use)
   const context = await launchBrowser(service);
   const page = await context.newPage();
 
@@ -466,12 +466,13 @@ async function main() {
       await discoverChats(service);
       break;
 
-    case 'download':
+    case 'download': {
       const workers = args.includes('--workers')
         ? parseInt(args[args.indexOf('--workers') + 1])
         : 1;
       await downloadChats(service, workers);
       break;
+    }
 
     case 'sync':
       await syncChats(service);

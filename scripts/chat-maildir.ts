@@ -25,8 +25,6 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { chromium, BrowserContext, Page } from 'playwright';
-import { execSync } from 'child_process';
 
 // =============================================================================
 // Types
