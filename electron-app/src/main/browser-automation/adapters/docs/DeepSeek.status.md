@@ -170,28 +170,118 @@ DeepSeek is a Chinese AI company offering chat-based AI services. This adapter e
 
 ---
 
-### M-DeepSeek-7: Feature Capabilities (🚧 PENDING)
+### M-DeepSeek-7: DeepThink Mode (🚧 PENDING)
 
-**Goal**: Discover and enable service-specific features.
+**Goal**: Enable DeepThink mode and extract reasoning content.
 
-**Features to investigate**:
+**Selectors to discover**:
 
-- Web search integration
-- Code execution
-- File uploads
-- Extended thinking/reasoning modes
+- DeepThink toggle (toggle before send)
+- Thinking section container (collapsible "Thought for X seconds")
+- Thinking content element
+- Thinking duration/metadata
 
-**Test**: `test_deepseek_features`
+**Test**: `test_deepseek_deepthink`
 
 **Acceptance**:
 
-- [ ] Feature discovery implemented
-- [ ] Feature activation tested
-- [ ] Capabilities documented
+- [ ] DeepThink toggle identified and functional
+- [ ] Thinking section detected (collapsed/expanded states)
+- [ ] Thinking content extracted successfully
+- [ ] Duration metadata captured ("Thought for X seconds")
+- [ ] Two-part response structure handled (thinking + answer)
+
+**DeepSeek-Specific Notes**:
+
+- DeepThink appears as collapsible section with "Thought for X seconds" header
+- Two-part response: thinking section + main answer
+- Thinking duration is valuable metadata to preserve
+- Must detect expanded/collapsed state
 
 ---
 
-### M-DeepSeek-8: Chat Export (🚧 PENDING)
+### M-DeepSeek-8: Web Search Integration (🚧 PENDING)
+
+**Goal**: Enable web search and extract source citations.
+
+**Selectors to discover**:
+
+- Search toggle button (in compose area)
+- Source citation elements
+- Search result indicators
+- Citation format/structure
+
+**Test**: `test_deepseek_web_search`
+
+**Acceptance**:
+
+- [ ] Search toggle identified and functional
+- [ ] Search activated successfully
+- [ ] Source citations detected in response
+- [ ] Citation format documented
+- [ ] Search metadata extracted
+
+**DeepSeek-Specific Notes**:
+
+- Search toggle available before sending message
+- Citation format needs investigation during extraction
+- May differ from Gemini's numbered citations
+
+---
+
+### M-DeepSeek-9: File Upload (🚧 PENDING)
+
+**Goal**: Upload files and detect file references in messages.
+
+**Selectors to discover**:
+
+- Upload button/area
+- File attachment indicators
+- File reference elements in messages
+- Download buttons for AI-generated files
+
+**Test**: `test_deepseek_file_upload`
+
+**Acceptance**:
+
+- [ ] Upload button identified
+- [ ] File upload successful
+- [ ] File references detected in user messages
+- [ ] AI-generated files detected in responses
+- [ ] File metadata extracted (name, size, type)
+
+---
+
+### M-DeepSeek-10: Message Editing & Branching (🚧 PENDING)
+
+**Goal**: Test message editing behavior and branch creation.
+
+**Selectors to discover**:
+
+- Edit button for messages
+- Edit scope (which messages can be edited)
+- Branch navigation buttons (prev/next)
+- Branch indicators
+
+**Test**: `test_deepseek_message_editing`
+
+**Acceptance**:
+
+- [ ] Edit button functionality documented
+- [ ] Edit scope determined (last message only vs. any message)
+- [ ] Branch creation confirmed
+- [ ] Branch navigation tested
+- [ ] Branching behavior documented
+
+**Investigation Needed**:
+
+- Does DeepSeek support editing all messages or only the last one?
+- Are branches created automatically on edit?
+- Is there branch navigation UI?
+
+---
+
+### M-DeepSeek-11: Chat Export (🚧 PENDING)
 
 **Goal**: Add DeepSeek support to Maildir-based chat export system.
 
@@ -234,15 +324,158 @@ npx ts-node scripts/chat-sync.ts sync deepseek --limit 3
 - Shared interfaces: `scripts/chat-export-interfaces.ts`
 - Investigation guide: `docs/Chat-Export-Investigation-Guide.md`
 
-**Advanced Export Features** (see [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) Phases 4-8):
+---
 
-After basic chat export is working, implement these advanced features:
+### M-DeepSeek-Export-Incr: Incremental Updates
 
-1. **Incremental Updates** (M-Export-Incr): Track messageCount/lastSyncedAt, detect new messages and chats
-2. **File Attachments** (M-Export-Files): Download and archive files if DeepSeek supports file uploads
-3. **Canvas/Artifacts** (M-Export-Canvas): Not applicable (DeepSeek does not have this feature)
-4. **Thoughts/Sources** (M-Export-Thoughts): Extract reasoning/thinking if available, map to X-headers
-5. **Message Branches** (M-Export-Branches): Track message edit history using email threading model
+**Applicable**: ✅ Yes
+
+**Requirements**:
+
+- Track `messageCount` and `lastSyncedAt` in Maildir metadata
+- Detect new messages in existing conversations
+- Detect new conversation threads
+- Support `--incremental` flag in chat-sync.ts
+
+**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in Cloud-Automation.status.md
+
+**DeepSeek-Specific Notes**:
+
+- Chat history organized by month (2025-05, 2025-02, etc.) - useful for incremental sync
+- URL pattern: `/a/chat/s/{uuid}` (unusual `s/` prefix)
+
+---
+
+### M-DeepSeek-Export-Files: File Attachments
+
+**Applicable**: ✅ Yes (FileUpload feature supported)
+
+**Requirements**:
+
+- Download images, PDFs, documents from conversation messages
+- Store in `attachments/{chatid}/` subdirectory
+- Include attachment metadata (filename, path, type, size, URL) in JSON
+- Handle inline images and document references
+
+**Export Format**:
+
+```typescript
+interface DeepSeekAttachment {
+  filename: string;
+  path: string; // relative path in attachments/
+  mimeType: string;
+  size: number;
+  uploadedAt?: string;
+  isUserUpload: boolean; // true for user uploads, false for AI-generated
+}
+```
+
+**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in Cloud-Automation.status.md
+
+---
+
+### M-DeepSeek-Export-Canvas: Canvas/Artifacts
+
+**Applicable**: ❌ No (DeepSeek does not have Canvas or Artifacts features)
+
+Code appears inline in markdown, not in separate artifacts.
+
+**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in Cloud-Automation.status.md
+
+---
+
+### M-DeepSeek-Export-Thoughts: DeepThink Reasoning
+
+**Applicable**: ✅ Yes (DeepThink feature supported)
+
+**Requirements**:
+
+- Extract DeepThink reasoning content from collapsible sections
+- Capture thinking duration ("Thought for X seconds")
+- Map to email headers (X-Reasoning, X-Thinking-Duration)
+- Preserve two-part response structure (thinking + answer)
+
+**Export Format**:
+
+Maildir X-headers:
+
+```
+X-Reasoning: <extracted thinking content>
+X-Thinking-Duration: 15 seconds
+X-Thinking-Collapsed: false
+```
+
+**DeepSeek-Specific Notes**:
+
+- DeepThink shows "Thought for X seconds" header
+- Collapsible section contains reasoning
+- Must detect expanded/collapsed state in UI
+- Thinking duration is valuable performance metadata
+
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+
+---
+
+### M-DeepSeek-Export-Search: Web Search Sources
+
+**Applicable**: ✅ Yes (Web Search toggle supported)
+
+**Requirements**:
+
+- Extract search source citations from responses
+- Document citation format (needs investigation)
+- Map to email headers (X-Sources, X-Search-Query)
+- Link sources to specific claims in response
+
+**Export Format**:
+
+Maildir X-headers:
+
+```
+X-Search-Enabled: true
+X-Sources: [{"url": "...", "title": "...", "snippet": "..."}]
+```
+
+**DeepSeek-Specific Notes**:
+
+- Citation format needs investigation during extraction
+- May differ from Gemini's numbered citations `[1][2]`
+- Search toggle must be enabled before sending message
+
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md (search sources bundled with thoughts)
+
+---
+
+### M-DeepSeek-Export-Branches: Message Edit Branches
+
+**Applicable**: ⚠️ Needs Investigation (message editing behavior unknown)
+
+**Requirements** (if supported):
+
+- Track message edit history
+- Implement email threading model (Message-ID, In-Reply-To, References)
+- Store each message version as separate .eml file
+- Create index.json with conversation tree structure
+- Support multi-level branching
+
+**Investigation Needed**:
+
+- Does DeepSeek support message editing?
+- What is the scope (last message only vs. any message)?
+- Are branches created automatically on edit?
+- Is there branch navigation UI?
+
+**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in Cloud-Automation.status.md
+
+---
+
+### M-DeepSeek-Export-Projects: Projects/Workspaces
+
+**Applicable**: ❌ No (DeepSeek does not have native Projects support)
+
+**Note**: DeepSeek does not have native Projects/workspace organization features as of Jan 2026. Only third-party Chrome extensions provide project-like organization. GitHub issue #535 has been filed requesting this feature. No implementation is planned until native support is added.
+
+**References**: [AI-Chat-Services-Feature-Matrix.md](./AI-Chat-Services-Feature-Matrix.md) - Section 11
 
 ---
 

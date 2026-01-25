@@ -1004,6 +1004,221 @@ The following advanced features extend the Maildir-based chat export system. See
 
 ---
 
+### M-ChatGPT-Export-Apps: Apps/Connectors Integration Tracking
+
+**Applicable**: ✅ Yes (Apps formerly called Connectors/Plugins)
+
+**Requirements**:
+
+- Detect which apps were enabled for conversation
+- Track @-mentions that triggered app activation
+- Capture automatic app selection by ChatGPT
+- Extract app invocations and responses
+- Store app metadata in X-headers
+
+**App Activation Detection**:
+
+**Auto-selection** (2026):
+
+- ChatGPT automatically decides when to use apps based on question
+- No explicit user action required
+- Must detect from response context
+
+**@-mention activation**:
+
+- User explicitly invokes app: "@Google Drive find my presentation"
+- Look for @-mentions in user messages
+- Track which app was mentioned
+
+**Tools menu**:
+
+- User manually adds app from tools dropdown
+- May show in UI as "enabled for this conversation"
+
+**App Usage Extraction**:
+
+```typescript
+interface AppUsage {
+  appName: string; // e.g., "Google Drive", "Slack", "Wolfram"
+  activationType: 'auto' | 'mention' | 'manual';
+  firstUsedAt: string; // ISO timestamp
+  invocations: AppInvocation[];
+}
+
+interface AppInvocation {
+  timestamp: string;
+  query?: string; // User query that triggered app
+  result?: unknown; // Data returned by app
+  error?: string;
+}
+```
+
+**Export Format**:
+
+Maildir X-headers:
+
+```
+X-ChatGPT-Apps: GoogleDrive(auto),Slack(mention),Wolfram(manual)
+X-ChatGPT-App-Invocations: 7
+```
+
+App invocations stored as structured data in message metadata or separate `apps.json` file.
+
+**UI Indicators**:
+
+- Look for app badges/icons in messages
+- "Used X app" notifications in conversation
+- App results embedded in responses (e.g., charts, data tables)
+- @-mentions in user message text
+
+**Evolution Note** (2026):
+
+- December 17, 2025: "Connectors" renamed to "Apps"
+- "Apps" includes both interactive UI and connectors for search/reference
+- No longer need to manually enable for each chat (auto-selection)
+- Auto-selection improved to pick most relevant app based on question
+
+**Current Limitations**:
+
+- Apps only work at individual level (not yet in Shared Projects)
+- Soon to be available in Projects and GPTs
+
+**Test Cases**:
+
+```bash
+# Test auto-selection:
+# Ask "What's in my Google Drive?" without @-mention
+# Verify export captures GoogleDrive app was auto-selected
+
+# Test @-mention:
+# Send "@Slack find messages about project X"
+# Verify export captures Slack app with mention activation
+
+# Test manual:
+# Use tools menu to enable Wolfram
+# Ask math question
+# Verify export captures Wolfram usage
+```
+
+**References**:
+
+- [ChatGPT Apps Help Center](https://help.openai.com/en/articles/11487775-connectors-in-chatgpt)
+- [More ways to work with your team and tools](https://openai.com/index/more-ways-to-work-with-your-team/)
+- [ChatGPT Business Release Notes](https://help.openai.com/en/articles/11391654-chatgpt-business-release-notes)
+
+**ChatGPT-Specific Notes**:
+
+- Apps available across Free, Plus, Pro, Team tiers (app availability varies)
+- Auto-selection significantly improved in 2026
+- @-mentions provide explicit control
+- Apps persist within conversation once activated
+- Some apps provide interactive UI elements in chat
+- Projects support coming soon (not yet available)
+
+---
+
+### M-ChatGPT-Export-Projects: Project/Workspace Organization
+
+**Applicable**: ✅ Yes (All tiers - Free, Plus, Pro, Go)
+
+**Requirements**:
+
+- Detect if chat belongs to a project
+- Extract project metadata (name, custom instructions, files)
+- Track when chat was moved to project (if applicable)
+- Determine if project is shared
+- Store project association in X-headers
+
+**Project Detection**:
+
+- Check for project folder structure in UI
+- Identify project name and ID
+- Detect if chat is in shared project
+- Track project visibility (personal vs. shared)
+
+**Project Metadata Extraction**:
+
+```typescript
+interface ChatGPTProjectInfo {
+  projectId: string;
+  projectName: string;
+  projectDescription?: string;
+  customInstructions?: string;
+  sharedWith?: string[]; // List of users/teams (for shared projects)
+  isShared: boolean;
+  createdAt?: string;
+  movedToProjectAt?: string; // Timestamp when chat was moved
+}
+```
+
+**Export Format**:
+
+Maildir X-headers:
+
+```
+X-Project-ID: proj_xyz789
+X-Project-Name: Marketing Campaign 2026
+X-Project-Custom-Instructions: Use brand voice guide; include metrics
+X-Project-Shared: true
+X-Moved-To-Project-At: 2026-01-22T10:15:00Z
+```
+
+Project metadata stored as `project-info.json` file alongside chat export.
+
+**UI Indicators**:
+
+- Project folder structure in sidebar
+- Chat appears inside project folder
+- Shared project icon/badge
+- Project name displayed in chat header (if assigned)
+
+**Moving Chats**:
+
+- **Drag-and-drop**: Drag chat from main list into project folder
+- **Inheritance**: Moved chat inherits project's custom instructions and context (including files)
+- **Visibility change**: Chat moved to shared project no longer appears outside project
+- **Renaming**: Can rename chat title when organizing for better discoverability
+
+**Project Sharing** (Oct 22, 2025):
+
+- Available to all users: Free, Plus, Pro, Go (web, iOS, Android)
+- Shared chats inherit project instructions/context
+- Members can move their existing chats into shared projects
+
+**Test Cases**:
+
+```bash
+# Create chat within project
+# Verify export captures project ID, name, and custom instructions
+
+# Drag-and-drop chat into project
+# Verify export captures move timestamp and inheritance
+
+# Test shared project
+# Verify export captures sharing status and participants
+
+# Test chat renaming during organization
+# Verify new title captured in export
+```
+
+**References**:
+
+- [Projects in ChatGPT Help Center](https://help.openai.com/en/articles/10169521-using-projects-in-chatgpt)
+- [Projects - OpenAI Academy](https://academy.openai.com/public/clubs/work-users-ynjqu/resources/projects)
+- [Use ChatGPT Projects to Organize AI Workflows](https://www.theaienterprise.io/p/use-chatgpt-projects-to-organize-your-ai-workflows)
+
+**ChatGPT-Specific Notes**:
+
+- All tiers have access (Free, Plus, Pro, Go)
+- Projects available on web, iOS, and Android
+- Drag-and-drop is primary method for moving chats
+- Moved chats inherit project instructions/files retroactively
+- Shared projects launched Oct 22, 2025
+- Apps support in Projects "coming soon" (not yet available as of Dec 2025)
+- Chat visibility changes when moved to shared project (no longer in personal history)
+
+---
+
 ## References
 
 - [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
