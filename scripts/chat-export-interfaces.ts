@@ -35,12 +35,27 @@ export interface ChatMetadata {
 }
 
 /**
+ * Metadata for a file attachment
+ * Used to track files shared in chat conversations
+ */
+export interface AttachmentMetadata {
+  filename: string; // Original filename
+  path: string; // Relative path within export directory (e.g., "attachments/chatid/image.png")
+  type: string; // MIME type (e.g., "image/png", "application/pdf")
+  size: number; // File size in bytes
+  url: string; // Original URL from the service
+  downloadedAt?: string; // ISO timestamp when downloaded
+  sha256?: string; // Optional hash for verification
+}
+
+/**
  * A single message in a chat
  */
 export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string; // Message text (markdown preserved)
   timestamp?: string; // ISO timestamp (if available)
+  attachments?: AttachmentMetadata[]; // Array of attached files
 }
 
 /**
@@ -155,6 +170,21 @@ export interface IChatServiceAdapter {
    * @returns Updated metadata with messageCount if available
    */
   getQuickMetadata?(page: Page, metadata: ChatMetadata): Promise<ChatMetadata>;
+
+  /**
+   * Optional: Extract file attachments from a message element
+   * Used to find and download files shared in chat messages
+   *
+   * @param page - Playwright page
+   * @param messageElement - DOM element containing the message
+   * @param chatId - Chat ID for organizing attachments
+   * @returns Array of attachment metadata (without downloading files)
+   */
+  extractAttachments?(
+    page: Page,
+    messageElement: any,
+    chatId: string,
+  ): Promise<AttachmentMetadata[]>;
 }
 
 // =============================================================================

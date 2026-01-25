@@ -9,12 +9,13 @@
  * Implements chat discovery and message extraction for ChatGPT.
  */
 
-import type { Page } from 'playwright';
+import type { Page, Locator } from 'playwright';
 import type {
   IChatServiceAdapter,
   ServiceConfig,
   ChatMetadata,
   ChatMessage,
+  AttachmentMetadata,
 } from '../chat-export-interfaces';
 
 export class ChatGPTAdapter implements IChatServiceAdapter {
@@ -181,5 +182,97 @@ export class ChatGPTAdapter implements IChatServiceAdapter {
 
     // Extract messages
     return await this.extractMessages(page, metadata);
+  }
+
+  /**
+   * Extract file attachments from a message element
+   *
+   * ChatGPT attachments can appear in several forms:
+   * - Images: <img> tags with src attributes
+   * - Files: Download links or file indicators
+   * - Code blocks: May be exportable as files
+   *
+   * This method extracts metadata without downloading the files.
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element
+   * @param chatId - Chat ID for organizing attachments
+   * @returns Array of attachment metadata
+   */
+  async extractAttachments(
+    page: Page,
+    messageElement: Locator,
+    chatId: string,
+  ): Promise<AttachmentMetadata[]> {
+    const attachments: AttachmentMetadata[] = [];
+
+    // Extract images from message
+    // ChatGPT renders images as <img> tags within message content
+    const images = await messageElement.locator('img[src]').all();
+    for (const img of images) {
+      try {
+        const src = await img.getAttribute('src');
+        if (!src) continue;
+
+        // Skip data URLs and small UI icons
+        if (src.startsWith('data:')) continue;
+        if (src.includes('icon') || src.includes('avatar')) continue;
+
+        // Extract filename from URL or generate one
+        const urlObj = new URL(src, 'https://chatgpt.com');
+        let filename = urlObj.pathname.split('/').pop() || 'image.png';
+
+        // Ensure filename has an extension
+        if (!filename.includes('.')) {
+          filename = `image-${Date.now()}.png`;
+        }
+
+        // Build relative path (will be completed when downloading)
+        const relativePath = `attachments/${chatId}/${filename}`;
+
+        // Create metadata entry (size will be filled in during download)
+        attachments.push({
+          filename,
+          path: relativePath,
+          type: 'image/png', // Default, will be corrected during download
+          size: 0, // Will be filled in during download
+          url: src,
+        });
+      } catch (error) {
+        // Skip invalid images
+        console.error('Failed to extract image attachment:', error);
+      }
+    }
+
+    // Extract file download links
+    // ChatGPT may show files as download links with specific classes
+    const fileLinks = await messageElement.locator('a[download], a[href*="/file/"]').all();
+    for (const link of fileLinks) {
+      try {
+        const href = await link.getAttribute('href');
+        if (!href) continue;
+
+        // Get download attribute or filename from href
+        const downloadAttr = await link.getAttribute('download');
+        const filename = downloadAttr || href.split('/').pop() || 'file';
+
+        // Build relative path
+        const relativePath = `attachments/${chatId}/${filename}`;
+
+        // Create metadata entry
+        attachments.push({
+          filename,
+          path: relativePath,
+          type: 'application/octet-stream', // Will be corrected during download
+          size: 0, // Will be filled in during download
+          url: href,
+        });
+      } catch (error) {
+        // Skip invalid links
+        console.error('Failed to extract file attachment:', error);
+      }
+    }
+
+    return attachments;
   }
 }

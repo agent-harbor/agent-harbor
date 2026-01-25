@@ -34,11 +34,14 @@ import type {
   ChatMetadata,
   ChatMessage,
   ChatExport,
+  AttachmentMetadata,
 } from './chat-export-interfaces.js';
 import { ChatGPTAdapter } from './extractors/chatgpt-adapter.js';
 import { ClaudeAdapter } from './extractors/claude-adapter.js';
 import { GeminiAdapter } from './extractors/gemini-adapter.js';
 import { GrokAdapter } from './extractors/grok-adapter.js';
+import { FileDownloader } from './file-downloader.js';
+import * as os from 'os';
 
 // =============================================================================
 // Worker Configuration
@@ -125,13 +128,55 @@ class WorkerMaildir {
 
   /**
    * Atomically complete a chat download (tmp/ → cur/)
+   *
+   * @param filename - Filename in tmp/
+   * @param chatExport - Chat export data
+   * @param attachmentsSourceDir - Optional directory containing downloaded attachments
    */
-  completeChatDownload(filename: string, chatExport: ChatExport): void {
+  completeChatDownload(
+    filename: string,
+    chatExport: ChatExport,
+    attachmentsSourceDir?: string,
+  ): void {
     const tmpPath = path.join(this.baseDir, this.service, 'tmp', filename);
     const curPath = path.join(this.baseDir, this.service, 'cur', filename);
+    const curDir = path.join(this.baseDir, this.service, 'cur');
 
     // Write the full export to tmp/ first
     fs.writeFileSync(tmpPath, JSON.stringify(chatExport, null, 2));
+
+    // Handle attachments if provided
+    if (attachmentsSourceDir && fs.existsSync(attachmentsSourceDir)) {
+      const attachmentsDestDir = path.join(curDir, 'attachments', chatExport.metadata.chatId);
+
+      // Ensure destination directory exists
+      if (!fs.existsSync(attachmentsDestDir)) {
+        fs.mkdirSync(attachmentsDestDir, { recursive: true });
+      }
+
+      // Move all files from source to destination
+      const files = fs.readdirSync(attachmentsSourceDir);
+      for (const file of files) {
+        const srcPath = path.join(attachmentsSourceDir, file);
+        const destPath = path.join(attachmentsDestDir, file);
+
+        // Copy file (use rename if on same filesystem, otherwise copy)
+        try {
+          fs.renameSync(srcPath, destPath);
+        } catch {
+          // If rename fails (cross-device), fall back to copy
+          fs.copyFileSync(srcPath, destPath);
+          fs.unlinkSync(srcPath);
+        }
+      }
+
+      // Remove source directory if empty
+      try {
+        fs.rmdirSync(attachmentsSourceDir);
+      } catch {
+        // Directory not empty or other error - ignore
+      }
+    }
 
     // Atomic move (tmp/ → cur/)
     fs.renameSync(tmpPath, curPath);
@@ -213,20 +258,79 @@ async function launchBrowserContext(config: WorkerConfig): Promise<BrowserContex
 // =============================================================================
 
 /**
- * Download a single chat
+ * Download a single chat with attachments
  * This is the core download logic extracted from the main thread
+ *
+ * @param page - Playwright page
+ * @param adapter - Service adapter
+ * @param metadata - Chat metadata
+ * @param attachmentsDir - Directory to store attachments (if any)
+ * @returns Array of messages with attachment metadata
  */
 async function downloadChat(
   page: Page,
   adapter: IChatServiceAdapter,
   metadata: ChatMetadata,
+  attachmentsDir?: string,
 ): Promise<ChatMessage[]> {
   // Navigate to chat - use domcontentloaded for Gemini, networkidle for others
   const waitUntil = adapter.config.name === 'Gemini' ? 'domcontentloaded' : 'networkidle';
   await page.goto(metadata.url, { waitUntil, timeout: 60000 });
 
   // Use adapter to load and extract all messages with scrolling support
-  return await adapter.loadAndExtractMessages(page, metadata);
+  const messages = await adapter.loadAndExtractMessages(page, metadata);
+
+  // Extract and download attachments if adapter supports it
+  if (adapter.extractAttachments && attachmentsDir) {
+    const downloader = new FileDownloader(page);
+
+    // Re-locate message elements to extract attachments
+    // The exact selector varies by service, so we use the adapter's config
+    const messageElements = await page.locator('[data-message-author-role]').all();
+
+    for (let i = 0; i < Math.min(messages.length, messageElements.length); i++) {
+      const message = messages[i];
+      const messageElement = messageElements[i];
+
+      try {
+        // Extract attachment metadata from message element
+        const attachmentInfos = await adapter.extractAttachments(
+          page,
+          messageElement,
+          metadata.chatId,
+        );
+
+        if (attachmentInfos.length > 0) {
+          // Download attachments
+          const downloadedAttachments: AttachmentMetadata[] = [];
+
+          for (const attachmentInfo of attachmentInfos) {
+            try {
+              const metadata = await downloader.downloadAttachment(
+                attachmentInfo.url,
+                attachmentsDir,
+                attachmentInfo.filename,
+              );
+              downloadedAttachments.push(metadata);
+            } catch (error) {
+              // Log error but continue with other attachments
+              console.error(`Failed to download attachment ${attachmentInfo.filename}: ${error}`);
+              // Store metadata even if download failed
+              downloadedAttachments.push(attachmentInfo);
+            }
+          }
+
+          // Add attachments to message
+          message.attachments = downloadedAttachments;
+        }
+      } catch (error) {
+        // Log error but continue with other messages
+        console.error(`Failed to extract attachments for message ${i}: ${error}`);
+      }
+    }
+  }
+
+  return messages;
 }
 
 // =============================================================================
@@ -287,8 +391,17 @@ async function workerMain(config: WorkerConfig): Promise<void> {
       } as WorkerMessage);
 
       try {
-        // Download chat messages
-        const messages = await downloadChat(page, adapter, metadata);
+        // Create temporary directory for attachments
+        const tmpAttachmentsDir = path.join(
+          os.tmpdir(),
+          `chat-attachments-${workerId}-${metadata.chatId}`,
+        );
+        if (!fs.existsSync(tmpAttachmentsDir)) {
+          fs.mkdirSync(tmpAttachmentsDir, { recursive: true });
+        }
+
+        // Download chat messages with attachments
+        const messages = await downloadChat(page, adapter, metadata, tmpAttachmentsDir);
 
         // Create chat export
         const chatExport: ChatExport = {
@@ -299,7 +412,17 @@ async function workerMain(config: WorkerConfig): Promise<void> {
         };
 
         // Atomically complete download (tmp/ → cur/)
-        maildir.completeChatDownload(filename, chatExport);
+        // This will move attachments from temp dir to final location
+        maildir.completeChatDownload(filename, chatExport, tmpAttachmentsDir);
+
+        // Clean up temp attachments directory
+        try {
+          if (fs.existsSync(tmpAttachmentsDir)) {
+            fs.rmSync(tmpAttachmentsDir, { recursive: true, force: true });
+          }
+        } catch {
+          // Ignore cleanup errors
+        }
 
         // Notify main thread of completion
         parentPort?.postMessage({
@@ -312,6 +435,19 @@ async function workerMain(config: WorkerConfig): Promise<void> {
       } catch (error) {
         // Download failed, return chat to queue
         maildir.failChatDownload(filename);
+
+        // Clean up temp attachments directory on error
+        const tmpAttachmentsDir = path.join(
+          os.tmpdir(),
+          `chat-attachments-${workerId}-${metadata.chatId}`,
+        );
+        try {
+          if (fs.existsSync(tmpAttachmentsDir)) {
+            fs.rmSync(tmpAttachmentsDir, { recursive: true, force: true });
+          }
+        } catch {
+          // Ignore cleanup errors
+        }
 
         // Notify main thread of error
         parentPort?.postMessage({
