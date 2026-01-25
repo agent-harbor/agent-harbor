@@ -49,6 +49,44 @@ export interface AttachmentMetadata {
 }
 
 /**
+ * Metadata for a Canvas/Artifact document
+ * Represents secondary documents created alongside chat conversations
+ *
+ * Examples:
+ * - ChatGPT Canvas: Side-by-side editing interface for text/code
+ * - Claude Artifacts: Interactive elements (React, HTML, Mermaid diagrams)
+ *
+ * References:
+ * - ChatGPT Canvas: https://openai.com/index/introducing-canvas/
+ * - Claude Artifacts: https://support.claude.com/en/articles/9487310-what-are-artifacts-and-how-do-i-use-them
+ */
+export interface CanvasMetadata {
+  id: string; // Unique identifier for this canvas/artifact
+  type: string; // Content type (markdown, javascript, python, html, react, mermaid, svg, etc.)
+  content: string; // Document content (text, code, HTML, etc.)
+  title?: string; // Optional title/name
+  language?: string; // Programming language for code blocks
+  version?: number; // Version number (if service tracks versions)
+  createdAt?: string; // ISO timestamp when created
+  updatedAt?: string; // ISO timestamp when last updated
+}
+
+/**
+ * Reference to a Canvas/Artifact in a message
+ * Links a chat message to its associated canvas/artifact files
+ */
+export interface CanvasReference {
+  id: string; // Canvas/artifact identifier
+  type: string; // Content type
+  path: string; // Relative path to canvas file (e.g., "canvas/chatid/canvas-001.md")
+  versions?: Array<{
+    // Optional version history
+    version: number;
+    path: string;
+  }>;
+}
+
+/**
  * A single message in a chat
  */
 export interface ChatMessage {
@@ -56,6 +94,7 @@ export interface ChatMessage {
   content: string; // Message text (markdown preserved)
   timestamp?: string; // ISO timestamp (if available)
   attachments?: AttachmentMetadata[]; // Array of attached files
+  canvas?: CanvasReference; // Optional reference to canvas/artifact document
 }
 
 /**
@@ -185,6 +224,24 @@ export interface IChatServiceAdapter {
     messageElement: any,
     chatId: string,
   ): Promise<AttachmentMetadata[]>;
+
+  /**
+   * Optional: Extract Canvas/Artifact documents from a message element
+   * Used to find secondary documents (Canvas, Artifacts) created alongside chat
+   *
+   * Canvas/Artifacts are side-by-side editing interfaces that create standalone
+   * documents (code, text, HTML, React components) separate from chat messages.
+   *
+   * Examples:
+   * - ChatGPT Canvas: Side-by-side editor with version control
+   * - Claude Artifacts: Interactive previews (React, HTML, Mermaid, etc.)
+   *
+   * @param page - Playwright page
+   * @param messageElement - DOM element containing the message
+   * @param chatId - Chat ID for organizing canvas files
+   * @returns Array of canvas metadata (without downloading/saving files)
+   */
+  extractCanvas?(page: Page, messageElement: any, chatId: string): Promise<CanvasMetadata[]>;
 }
 
 // =============================================================================
