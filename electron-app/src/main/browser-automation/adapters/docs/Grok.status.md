@@ -846,6 +846,96 @@ The following advanced features extend the Maildir-based chat export system. See
 
 ---
 
+### M-Grok-Export-Projects: Projects/Workspaces Support
+
+**Applicable**: ✅ Yes (Grok Workspaces for Business/Enterprise)
+
+**Goal**: Export project/workspace metadata for conversations organized within Grok Workspaces.
+
+**Requirements**:
+
+- Detect if conversation is part of a Grok Workspace
+- Extract workspace metadata (workspace ID, name, description)
+- Export workspace information in Maildir X-headers
+- Handle workspace-specific context and file integrations
+
+**TypeScript Interface**:
+
+```typescript
+interface GrokProjectInfo {
+  projectId: string;
+  projectName: string;
+  projectDescription?: string;
+  workspaceType?: 'personal' | 'business' | 'enterprise';
+  cloudFileIntegrations?: string[]; // Google Drive, etc.
+  collectionsEnabled?: boolean; // RAG Collections API
+  createdAt?: string;
+  movedToProjectAt?: string; // Timestamp when chat was moved
+}
+```
+
+**Export Format**:
+
+Maildir X-headers:
+
+```
+X-Project-ID: workspace_abc123
+X-Project-Name: AI Research Team
+X-Project-Description: Collaborative workspace for AI research discussions
+X-Grok-Workspace-Type: business
+X-Grok-Collections-Enabled: true
+X-Moved-To-Project-At: 2026-01-15T14:30:00Z
+```
+
+**UI Indicators to Test**:
+
+- Workspace name in header or sidebar
+- Workspace settings/configuration access
+- Cloud file integration indicators (Google Drive icons, etc.)
+- Collections API usage indicators
+- Workspace member list (for shared workspaces)
+
+**Test Cases**:
+
+```bash
+# Test workspace detection
+# Verify export includes workspace ID and name in X-headers
+
+# Test workspace context preservation
+# Verify workspace custom instructions and file integrations are captured
+
+# Test Collections API integration
+# Verify RAG workflow data is exported if collections are used
+```
+
+**References**:
+
+- [Grok Workspace Launch (Dec 30, 2025)](https://x.ai/blog/grok-workspace)
+- [AI-Chat-Services-Feature-Matrix.md](./AI-Chat-Services-Feature-Matrix.md) - Section 11
+- [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md)
+
+**Grok-Specific Notes**:
+
+- Grok Workspaces launched Dec 30, 2025 for Business/Enterprise tiers
+- Supports Collections API for RAG workflows
+- Cloud file integration (Google Drive, etc.)
+- Workspace-level collaboration features
+- Not available for free tier users
+- Workspace context affects conversation behavior
+- Moving chat to workspace may inherit workspace instructions/files
+
+**Acceptance Criteria**:
+
+- [ ] Workspace ID and name extracted from UI
+- [ ] Workspace type detected (personal/business/enterprise)
+- [ ] Cloud file integrations identified
+- [ ] Collections API usage tracked
+- [ ] Workspace metadata exported in Maildir X-headers
+- [ ] Chat-to-workspace association preserved
+- [ ] Workspace custom instructions captured
+
+---
+
 ## References
 
 - [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design

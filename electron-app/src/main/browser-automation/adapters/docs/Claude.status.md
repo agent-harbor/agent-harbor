@@ -1114,6 +1114,189 @@ The following advanced features extend the Maildir-based chat export system. See
 
 ---
 
+### M-Claude-Export-MCP: MCP Server Integration Tracking
+
+**Applicable**: ✅ Yes (Pro/Max tier - Model Context Protocol)
+
+**Requirements**:
+
+- Detect active MCP servers for conversation
+- Track tool calls made through MCP servers
+- Capture permission requests and user approvals
+- Extract tool call parameters and results
+- Store MCP metadata in X-headers
+
+**MCP Server Detection**:
+
+- Check Claude Desktop/Code settings for configured servers
+- Identify which servers were available during conversation
+- Determine which tools were actually used
+
+**Tool Call Extraction**:
+
+```typescript
+interface McpToolCall {
+  serverName: string; // e.g., "github", "filesystem", "postgres"
+  toolName: string; // e.g., "create_issue", "read_file", "execute_query"
+  parameters: Record<string, unknown>;
+  timestamp: string;
+  result?: {
+    success: boolean;
+    data?: unknown;
+    error?: string;
+  };
+  permissionGranted: boolean;
+}
+```
+
+**Export Format**:
+
+Maildir X-headers:
+
+```
+X-Claude-MCP-Servers: github,filesystem,postgres
+X-Claude-MCP-Tool-Calls: 5
+```
+
+Tool calls stored as structured data in message metadata or separate `mcp-tools.json` file.
+
+**UI Indicators**:
+
+- Look for tool use indicators in conversation
+- Permission dialogs (if shown in UI)
+- Tool results embedded in responses
+
+**Tool Search Feature** (2026):
+
+- Claude Code loads MCP tools on-demand (not all preloaded)
+- 46.9% token reduction (51K → 8.5K tokens)
+- Only relevant tools loaded based on context
+- Export must capture which tools were loaded vs. available
+
+**Test Cases**:
+
+```bash
+# Configure test MCP server (filesystem, for example)
+# Start conversation that triggers tool use
+# Verify export captures:
+# - Server name
+# - Tool calls with parameters
+# - Results returned
+# - Permission grants
+```
+
+**References**:
+
+- [Model Context Protocol Introduction](https://www.anthropic.com/news/model-context-protocol)
+- [Connect Claude Code to MCP](https://code.claude.com/docs/en/mcp)
+- [MCP Servers GitHub](https://github.com/modelcontextprotocol/servers)
+- [Tool Search Optimization](https://medium.com/@joe.njenga/claude-code-just-cut-mcp-context-bloat-by-46-9-51k-tokens-down-to-8-5k-with-new-tool-search-ddf9e905f734)
+
+**Claude-Specific Notes**:
+
+- MCP integration requires Pro or Max tier
+- 1200+ pre-built servers available
+- Servers configured in Claude Desktop/Code settings
+- Tool calls require user permission (approval dialogs)
+- Artifacts can interact with MCP servers
+- Tool Search (2026) loads tools dynamically to reduce context
+
+---
+
+### M-Claude-Export-Projects: Project/Workspace Organization
+
+**Applicable**: ✅ Yes (All tiers - Free: 5 projects, Pro/Max: more)
+
+**Requirements**:
+
+- Detect if chat belongs to a project
+- Extract project metadata (name, custom instructions, description)
+- Track when chat was moved to project (if applicable)
+- Capture project archiving status
+- Store project association in X-headers
+
+**Project Detection**:
+
+- Check for project indicator in chat UI (dropdown menu)
+- Identify project name and ID from UI elements
+- Detect if chat is in archived project
+
+**Project Metadata Extraction**:
+
+```typescript
+interface ClaudeProjectInfo {
+  projectId: string;
+  projectName: string;
+  projectDescription?: string;
+  customInstructions?: string;
+  createdAt?: string;
+  archivedAt?: string;
+  separateMemorySummary?: string; // Each project has separate memory
+}
+```
+
+**Export Format**:
+
+Maildir X-headers:
+
+```
+X-Project-ID: proj_abc123
+X-Project-Name: Research Papers Review
+X-Project-Custom-Instructions: Always cite sources and use academic tone
+X-Project-Archived: false
+X-Moved-To-Project-At: 2026-01-20T15:30:00Z
+```
+
+Project metadata stored as `project-info.json` file alongside chat export.
+
+**UI Indicators**:
+
+- Dropdown arrow next to chat name (shows "Add to project", "Remove from project", "Move to project")
+- Project name displayed in chat header (if assigned)
+- Archived badge/indicator for archived projects
+- Chat history page shows project groupings
+
+**Moving Chats**:
+
+- **To project**: Dropdown → "Add to project" → select project
+- **Between projects**: Dropdown → "Move to project" → select destination
+- **From project**: Dropdown → "Remove from project"
+- **Bulk operations**: Chat history page allows moving multiple chats at once
+
+**Test Cases**:
+
+```bash
+# Create chat in project
+# Verify export captures project ID and name
+
+# Move existing chat to project
+# Verify export captures move timestamp and project info
+
+# Archive project
+# Verify export captures archived status
+
+# Test bulk move operations
+# Verify all chats get project metadata
+```
+
+**References**:
+
+- [How can I create and manage projects?](https://support.claude.com/en/articles/9519177-how-can-i-create-and-manage-projects)
+- [Elephas Claude Projects Guide](https://elephas.app/blog/claude-projects)
+- [Claude Projects: Complete Guide](https://medium.com/@melissaonwuka/claude-projects-complete-guide-setup-tutorial-2025-3b9a60033b59)
+
+**Claude-Specific Notes**:
+
+- Free tier: 5 projects
+- Pro/Max tier: more projects (exact limit TBD)
+- Each project maintains **separate memory summary** (vs. global memory)
+- Starred chats (free tier) vs. Projects (paid tier)
+- Can bulk move chats from chat history page
+- Projects can be archived (still accessible, declutters list)
+- Moving chat to project applies project's custom instructions retroactively
+
+---
+
 ## References
 
 - [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design

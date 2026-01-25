@@ -724,6 +724,125 @@ The following advanced features extend the Maildir-based chat export system. See
 
 ---
 
+### M-Gemini-Export-Extensions: Google Workspace Extensions Tracking
+
+**Applicable**: ✅ Yes (Google Workspace Extensions)
+
+**Requirements**:
+
+- Detect which Workspace services were activated per conversation
+- Track explicit mentions that triggered extension activation
+- Capture data/references pulled from Workspace services
+- Extract extension usage metadata
+- Store extension activation in X-headers
+
+**Extension Activation Detection**:
+
+**Per-conversation requirement** (Critical):
+
+- User must explicitly mention service in **each new chat**
+- Keywords: "Gmail", "email", "Docs", "documents", "Drive", "PDFs", "events", "Calendar", "to-dos", "Tasks", "notes", "Keep"
+- Follow-up messages in same chat don't need re-mention
+- First message analysis is critical
+
+**Available Extensions**:
+
+- Gmail (email search and reference)
+- Google Drive (file search and access)
+- Google Docs (document search)
+- Calendar (event lookup)
+- Tasks (to-do list access)
+- Keep (notes search)
+
+**Extension Usage Extraction**:
+
+```typescript
+interface WorkspaceExtensionUsage {
+  service: 'Gmail' | 'Drive' | 'Docs' | 'Calendar' | 'Tasks' | 'Keep';
+  activatedAt: string; // ISO timestamp of first mention
+  activationKeyword: string; // "email", "calendar", etc.
+  dataRetrieved?: {
+    type: string; // "email", "file", "event", etc.
+    count: number;
+    references: string[]; // IDs or titles of items referenced
+  };
+}
+```
+
+**Export Format**:
+
+Maildir X-headers:
+
+```
+X-Gemini-Extensions: Gmail,Calendar,Drive
+X-Gemini-Extension-Activation: Gmail(email@msg1),Calendar(events@msg1),Drive(PDFs@msg3)
+```
+
+Extension usage stored as structured data in message metadata.
+
+**UI Indicators**:
+
+- Look for Workspace service mentions in first user message
+- Citations/references to emails, files, events in responses
+- "Found in Gmail", "From your Google Drive" indicators
+- File/email previews embedded in responses
+
+**Requirements**:
+
+- Gemini conversation history must be enabled
+- Smart features in Gmail must be ON
+- Admin setting "Allow access to Workspace apps" must be enabled (ON by default)
+
+**Test Cases**:
+
+```bash
+# Test explicit activation:
+# Start new chat with "Show me emails about project X"
+# Verify export captures Gmail extension activated via "emails" keyword
+
+# Test follow-up behavior:
+# Continue conversation: "What about calendar events?"
+# Verify export captures Calendar extension activated via "calendar events"
+
+# Test data retrieval:
+# Ask "Find PDFs in my Drive"
+# Verify export captures Drive extension + file references returned
+```
+
+**References**:
+
+- [Connect Google Workspace to Gemini](https://support.google.com/gemini/answer/15229592)
+- [Turn Google apps in Gemini on or off (Admin)](https://support.google.com/a/answer/15293691)
+- [Google Workspace Extensions Beta Announcement](https://workspaceupdates.googleblog.com/2024/07/gemini-workspace-extensions-beta.html)
+- [Google Workspace Apps GA Announcement](https://workspaceupdates.googleblog.com/2025/05/google-workspace-apps-are-now-generally-available-for-the-gemini-app.html)
+
+**Gemini-Specific Notes**:
+
+- **Per-chat activation required**: Must explicitly mention service in each new chat (critical difference from ChatGPT)
+- Follow-ups in same conversation don't need re-mention
+- Admin can control access at organization level
+- GA rollout completed May 2025
+- Extensions available across Gemini tiers (admin-controlled)
+- Integration requires conversation history enabled
+- Smart features must be ON in Gmail settings
+
+---
+
+### M-Gemini-Export-Projects: Projects Support
+
+**Applicable**: ⚠️ In Development (UI designed but not released as of Jan 2026)
+
+**Status**: Gemini Projects feature is currently in development. The UI has been designed but the feature has not been released to users yet. It may launch for Enterprise users first.
+
+**References**:
+
+- [AI-Chat-Services-Feature-Matrix.md](./AI-Chat-Services-Feature-Matrix.md) - Section 11
+- [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md)
+
+**Note**: Implementation of this milestone should be deferred until Gemini Projects becomes generally available. Only third-party Chrome extensions currently provide project-like organization for Gemini chats.
+
+---
+
 ## References
 
 - [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
