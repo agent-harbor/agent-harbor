@@ -754,12 +754,17 @@ async fn test_e2e_comprehensive_tracing_workflow() {
         None => return,
     };
 
+    let mut steps_run = 0;
+
     // Step 1: Run a simple traced command
     if check_test_program("test-exit") {
         let result = harness
             .run_test_program("test-exit", &["--code", "0", "--message", "step1"])
             .await;
         assert!(result.is_ok(), "Step 1 should succeed");
+        steps_run += 1;
+    } else {
+        eprintln!("Skipping step 1 - test-exit not available");
     }
 
     // Step 2: Run child spawner
@@ -771,11 +776,15 @@ async fn test_e2e_comprehensive_tracing_workflow() {
             )
             .await;
         assert!(result.is_ok(), "Step 2 should succeed");
+        steps_run += 1;
+    } else {
+        eprintln!("Skipping step 2 - test-child-spawner not available");
     }
 
-    // Step 3: Run a shell command
+    // Step 3: Run a shell command (always runs)
     let result = harness.run_command("sh", &["-c", "echo 'step3-output'"]).await;
     assert!(result.is_ok(), "Step 3 should succeed");
+    steps_run += 1;
 
     // Collect all events
     let events = harness.events();
@@ -783,14 +792,17 @@ async fn test_e2e_comprehensive_tracing_workflow() {
         events.iter().filter(|e| matches!(e, SessionEvent::CommandStart { .. })).count();
 
     println!(
-        "Comprehensive test captured {} CommandStart events across all steps",
-        total_start_events
+        "Comprehensive test: {} steps ran, captured {} CommandStart events",
+        steps_run, total_start_events
     );
 
-    // We should have at least one start event per step
+    // We should have at least one start event per step that actually ran
+    // Note: Some steps may produce multiple events (e.g., sh + echo)
     assert!(
-        total_start_events >= 3,
-        "Should capture at least 3 CommandStart events (one per step)"
+        total_start_events >= steps_run,
+        "Should capture at least {} CommandStart events (one per step that ran), got {}",
+        steps_run,
+        total_start_events
     );
 
     // Note: Snapshot assertion skipped for this test because it combines
