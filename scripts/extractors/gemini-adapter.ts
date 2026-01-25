@@ -16,6 +16,7 @@ import type {
   ChatMetadata,
   ChatMessage,
   AttachmentMetadata,
+  CanvasMetadata,
 } from '../chat-export-interfaces';
 
 export class GeminiAdapter implements IChatServiceAdapter {
@@ -239,7 +240,7 @@ export class GeminiAdapter implements IChatServiceAdapter {
   async extractAttachments(
     page: Page,
     messageElement: Locator,
-    chatId: string,
+    _chatId: string,
   ): Promise<AttachmentMetadata[]> {
     const attachments: AttachmentMetadata[] = [];
 
@@ -310,5 +311,122 @@ export class GeminiAdapter implements IChatServiceAdapter {
     }
 
     return attachments;
+  }
+
+  /**
+   * Extract Canvas/Workspace documents from a message element
+   *
+   * Gemini Workspace Detection Strategy:
+   * - Research indicates Gemini may have workspace/collaborative features
+   * - Look for code execution environments or document editors
+   * - Check for embedded previews or interactive elements
+   *
+   * Note: As of the time of this implementation, Gemini's workspace features
+   * are not as well-documented as ChatGPT Canvas or Claude Artifacts.
+   * This implementation provides a foundation that can be expanded as more
+   * information becomes available.
+   *
+   * Detection approach:
+   * 1. Check for code execution results or interactive widgets
+   * 2. Look for embedded documents or editors
+   * 3. Extract code blocks that may represent workspace content
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element (user-query or model-response)
+   * @param chatId - Chat ID for organizing workspace files
+   * @returns Array of workspace metadata
+   */
+  async extractCanvas(
+    page: Page,
+    messageElement: Locator,
+    _chatId: string,
+  ): Promise<CanvasMetadata[]> {
+    const workspaces: CanvasMetadata[] = [];
+
+    try {
+      // Strategy 1: Look for code execution results
+      // Gemini may display code execution output in specific containers
+      const codeExecutionResults = await messageElement
+        .locator('[class*="execution"], [data-code-execution]')
+        .all();
+
+      for (const result of codeExecutionResults) {
+        try {
+          const content = (await result.textContent()) || '';
+          if (content.trim()) {
+            workspaces.push({
+              id: `workspace-${workspaces.length + 1}`,
+              type: 'text',
+              content: content.trim(),
+              createdAt: new Date().toISOString(),
+            });
+          }
+        } catch (error) {
+          console.error('Failed to extract code execution result:', error);
+        }
+      }
+
+      // Strategy 2: Look for code blocks that may be workspace content
+      // Extract code blocks that seem like standalone documents
+      const codeBlocks = await messageElement.locator('pre code').all();
+
+      for (const codeBlock of codeBlocks) {
+        try {
+          const content = (await codeBlock.textContent()) || '';
+          if (!content.trim()) continue;
+
+          // Determine language/type from class attributes
+          const className = (await codeBlock.getAttribute('class')) || '';
+          let type = 'code';
+          let language: string | undefined;
+
+          // Parse language from class (e.g., "language-javascript", "lang-python")
+          const langMatch = className.match(/(?:language|lang)-(\w+)/);
+          if (langMatch) {
+            language = langMatch[1];
+            type = language;
+          }
+
+          // Only include longer code blocks (likely to be workspace content)
+          if (content.length > 100) {
+            workspaces.push({
+              id: `workspace-${workspaces.length + 1}`,
+              type,
+              content: content.trim(),
+              language,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        } catch (error) {
+          console.error('Failed to extract workspace code block:', error);
+        }
+      }
+
+      // Strategy 3: Look for interactive widgets or embedded content
+      // Gemini may have custom elements for interactive features
+      const interactiveElements = await messageElement
+        .locator('[class*="widget"], [class*="interactive"]')
+        .all();
+
+      for (const element of interactiveElements) {
+        try {
+          const content = (await element.textContent()) || '';
+          if (content.trim()) {
+            workspaces.push({
+              id: `workspace-${workspaces.length + 1}`,
+              type: 'interactive',
+              content: content.trim(),
+              createdAt: new Date().toISOString(),
+            });
+          }
+        } catch (error) {
+          console.error('Failed to extract interactive element:', error);
+        }
+      }
+    } catch (error) {
+      console.error('Error extracting workspace from Gemini message:', error);
+    }
+
+    return workspaces;
   }
 }

@@ -166,17 +166,22 @@ class ChatMaildir {
   /**
    * Complete a chat download (move from tmp/ to cur/)
    *
-   * This method handles both the chat JSON file and any associated attachments.
-   * Attachments are stored in attachments/{chatid}/ directory alongside the chat file.
+   * This method handles the chat JSON file and any associated files:
+   * - Attachments: stored in attachments/{chatid}/ directory
+   * - Canvas/Artifacts: stored in canvas/{chatid}/ directory
+   *
+   * Both attachments and canvas files are stored alongside the chat file in cur/
    *
    * @param filename - Filename in tmp/
    * @param chatExport - Chat export data
    * @param attachmentsSourceDir - Optional directory containing downloaded attachments
+   * @param canvasSourceDir - Optional directory containing canvas/artifact files
    */
   completeChatDownload(
     filename: string,
     chatExport: ChatExport,
     attachmentsSourceDir?: string,
+    canvasSourceDir?: string,
   ): void {
     const tmpPath = path.join(this.baseDir, this.service, 'tmp', filename);
     const curPath = path.join(this.baseDir, this.service, 'cur', filename);
@@ -227,6 +232,46 @@ class ChatMaildir {
       // Remove source directory if empty
       try {
         fs.rmdirSync(attachmentsSourceDir);
+      } catch {
+        // Directory not empty or other error - ignore
+      }
+    }
+
+    // Handle canvas/artifacts if provided
+    // Canvas files follow the same pattern as attachments: canvas/{chatid}/
+    if (canvasSourceDir && fs.existsSync(canvasSourceDir)) {
+      const curDir = path.join(this.baseDir, this.service, 'cur');
+      const canvasDestDir = path.join(curDir, 'canvas', chatExport.metadata.chatId);
+
+      // Ensure destination directory exists
+      if (!fs.existsSync(canvasDestDir)) {
+        fs.mkdirSync(canvasDestDir, { recursive: true });
+      }
+
+      // Move all files from source to destination
+      const files = fs.readdirSync(canvasSourceDir);
+      for (const file of files) {
+        const srcPath = path.join(canvasSourceDir, file);
+        const destPath = path.join(canvasDestDir, file);
+
+        // Skip directories - only process files
+        if (fs.statSync(srcPath).isDirectory()) {
+          continue;
+        }
+
+        // Copy file (use rename if on same filesystem, otherwise copy)
+        try {
+          fs.renameSync(srcPath, destPath);
+        } catch {
+          // If rename fails (cross-device), fall back to copy
+          fs.copyFileSync(srcPath, destPath);
+          fs.unlinkSync(srcPath);
+        }
+      }
+
+      // Remove source directory if empty
+      try {
+        fs.rmdirSync(canvasSourceDir);
       } catch {
         // Directory not empty or other error - ignore
       }
@@ -389,8 +434,13 @@ class ChatMaildir {
    *
    * @param chatExport - Updated chat export
    * @param attachmentsSourceDir - Optional directory containing downloaded attachments
+   * @param canvasSourceDir - Optional directory containing canvas/artifact files
    */
-  updateExistingChat(chatExport: ChatExport, attachmentsSourceDir?: string): void {
+  updateExistingChat(
+    chatExport: ChatExport,
+    attachmentsSourceDir?: string,
+    canvasSourceDir?: string,
+  ): void {
     const sanitizedId = chatExport.metadata.chatId.replace(/[/:]/g, '_');
     const curDir = path.join(this.baseDir, this.service, 'cur');
     const tmpDir = path.join(this.baseDir, this.service, 'tmp');
@@ -451,6 +501,44 @@ class ChatMaildir {
       // Remove source directory if empty
       try {
         fs.rmdirSync(attachmentsSourceDir);
+      } catch {
+        // Directory not empty or other error - ignore
+      }
+    }
+
+    // Handle canvas/artifacts if provided
+    if (canvasSourceDir && fs.existsSync(canvasSourceDir)) {
+      const canvasDestDir = path.join(curDir, 'canvas', chatExport.metadata.chatId);
+
+      // Ensure destination directory exists
+      if (!fs.existsSync(canvasDestDir)) {
+        fs.mkdirSync(canvasDestDir, { recursive: true });
+      }
+
+      // Move all files from source to destination
+      const files = fs.readdirSync(canvasSourceDir);
+      for (const file of files) {
+        const srcPath = path.join(canvasSourceDir, file);
+        const destPath = path.join(canvasDestDir, file);
+
+        // Skip directories - only process files
+        if (fs.statSync(srcPath).isDirectory()) {
+          continue;
+        }
+
+        // Copy file (use rename if on same filesystem, otherwise copy)
+        try {
+          fs.renameSync(srcPath, destPath);
+        } catch {
+          // If rename fails (cross-device), fall back to copy
+          fs.copyFileSync(srcPath, destPath);
+          fs.unlinkSync(srcPath);
+        }
+      }
+
+      // Remove source directory if empty
+      try {
+        fs.rmdirSync(canvasSourceDir);
       } catch {
         // Directory not empty or other error - ignore
       }

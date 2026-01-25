@@ -16,6 +16,7 @@ import type {
   ChatMetadata,
   ChatMessage,
   AttachmentMetadata,
+  CanvasMetadata,
 } from '../chat-export-interfaces';
 
 export class ClaudeAdapter implements IChatServiceAdapter {
@@ -337,5 +338,215 @@ export class ClaudeAdapter implements IChatServiceAdapter {
     }
 
     return attachments;
+  }
+
+  /**
+   * Extract Artifacts from a message element
+   *
+   * Claude Artifacts Detection Strategy:
+   * - Artifacts appear in a split-screen panel alongside the chat
+   * - Look for artifact-specific DOM elements, classes, or data attributes
+   * - Artifacts have type indicators (code, document, react, mermaid, html, svg)
+   * - Interactive previews may be in iframe or shadow DOM
+   *
+   * Detection approach:
+   * 1. Check for "View Artifact" or "Open Artifact" buttons/links
+   * 2. Look for artifact panel elements (may have specific classes)
+   * 3. Check for data-artifact or similar attributes
+   * 4. Extract content from artifact containers
+   * 5. Determine type from artifact metadata or content inspection
+   *
+   * Artifact types (from Claude docs):
+   * - text/html: HTML with inline CSS and JS (can import from cdnjs.cloudflare.com)
+   * - code: Various programming languages
+   * - document: Markdown or plain text
+   * - react: React JSX components
+   * - mermaid: Mermaid diagrams
+   * - svg: SVG graphics
+   *
+   * Security considerations:
+   * - Artifacts run in sandboxed environment with CSP restrictions
+   * - No localStorage/sessionStorage (state in JS variables only)
+   * - External scripts limited to cdnjs.cloudflare.com
+   *
+   * References:
+   * - https://support.claude.com/en/articles/9487310-what-are-artifacts-and-how-do-i-use-them
+   * - https://blog.logrocket.com/implementing-claudes-artifacts-feature-ui-visualization/
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element
+   * @param chatId - Chat ID for organizing artifact files
+   * @returns Array of artifact metadata
+   */
+  async extractCanvas(
+    page: Page,
+    messageElement: Locator,
+    _chatId: string,
+  ): Promise<CanvasMetadata[]> {
+    const artifacts: CanvasMetadata[] = [];
+
+    try {
+      // Strategy 1: Look for artifact indicators in message
+      // Claude typically shows "View Artifact" or similar text
+      const artifactButtons = await messageElement
+        .locator(
+          'button:has-text("Artifact"), button:has-text("View"), a:has-text("Artifact"), [data-artifact]',
+        )
+        .all();
+
+      if (artifactButtons.length > 0) {
+        console.log(`  Found ${artifactButtons.length} artifact indicator(s)`);
+      }
+
+      // Strategy 2: Look for artifact panel or container
+      // Artifacts may be in a specific container with identifiable class/attribute
+      const artifactContainers = await messageElement
+        .locator('[class*="artifact"], [data-artifact-type]')
+        .all();
+
+      for (const container of artifactContainers) {
+        try {
+          // Extract artifact metadata
+          const artifactType = (await container.getAttribute('data-artifact-type')) || 'text';
+          const artifactId = (await container.getAttribute('data-artifact-id')) || undefined;
+          const content = (await container.textContent()) || '';
+
+          if (content.trim()) {
+            const artifact: CanvasMetadata = {
+              id: artifactId || `artifact-${artifacts.length + 1}`,
+              type: artifactType,
+              content: content.trim(),
+              createdAt: new Date().toISOString(),
+            };
+
+            artifacts.push(artifact);
+          }
+        } catch (error) {
+          console.error('Failed to extract artifact from container:', error);
+        }
+      }
+
+      // Strategy 3: Look for code blocks that may be artifacts
+      // Claude renders code in <pre><code> blocks that may be artifact content
+      const codeBlocks = await messageElement.locator('pre code').all();
+
+      for (const codeBlock of codeBlocks) {
+        try {
+          // Check if this code block is marked as an artifact
+          // Look for parent elements with artifact indicators
+          const parent = await codeBlock.evaluateHandle(el => el.closest('[data-artifact]'));
+          const isArtifact = await parent.evaluate(el => el !== null);
+
+          if (!isArtifact) {
+            continue; // Skip regular code blocks
+          }
+
+          const content = (await codeBlock.textContent()) || '';
+          if (!content.trim()) continue;
+
+          // Determine language/type from class attributes
+          const className = (await codeBlock.getAttribute('class')) || '';
+          let type = 'code';
+          let language: string | undefined;
+
+          // Parse language from class (e.g., "language-javascript", "lang-python")
+          const langMatch = className.match(/(?:language|lang)-(\w+)/);
+          if (langMatch) {
+            language = langMatch[1];
+            type = language;
+          }
+
+          // Create artifact metadata
+          const artifact: CanvasMetadata = {
+            id: `artifact-${artifacts.length + 1}`,
+            type,
+            content: content.trim(),
+            language,
+            createdAt: new Date().toISOString(),
+          };
+
+          artifacts.push(artifact);
+        } catch (error) {
+          console.error('Failed to extract artifact from code block:', error);
+        }
+      }
+
+      // Strategy 4: Look for interactive previews (iframe, shadow DOM)
+      // Artifacts with HTML/React may render in iframe
+      const artifactIframes = await messageElement
+        .locator('iframe[title*="Artifact"], iframe[data-artifact]')
+        .all();
+
+      for (const iframe of artifactIframes) {
+        try {
+          // Extract artifact content from iframe src or data attribute
+          const src = await iframe.getAttribute('src');
+          const artifactData = await iframe.getAttribute('data-artifact-content');
+
+          if (artifactData) {
+            // If artifact content is in data attribute, extract it
+            artifacts.push({
+              id: `artifact-${artifacts.length + 1}`,
+              type: 'html',
+              content: artifactData,
+              createdAt: new Date().toISOString(),
+            });
+          } else if (src) {
+            console.log('  Found artifact iframe:', src);
+            // Content extraction from iframe would require additional navigation
+            // This is a placeholder for future enhancement
+          }
+        } catch (error) {
+          console.error('Failed to extract artifact from iframe:', error);
+        }
+      }
+
+      // Strategy 5: Look for SVG or Mermaid diagrams
+      // These are common artifact types in Claude
+      const svgElements = await messageElement.locator('svg[data-artifact]').all();
+
+      for (const svg of svgElements) {
+        try {
+          // Extract SVG content
+          const svgContent = await svg.evaluate(el => el.outerHTML);
+
+          if (svgContent) {
+            artifacts.push({
+              id: `artifact-${artifacts.length + 1}`,
+              type: 'svg',
+              content: svgContent,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        } catch (error) {
+          console.error('Failed to extract SVG artifact:', error);
+        }
+      }
+
+      // Strategy 6: Look for Mermaid diagrams
+      // Mermaid diagrams may be in <pre class="mermaid"> or similar
+      const mermaidBlocks = await messageElement.locator('pre.mermaid, .mermaid-diagram').all();
+
+      for (const mermaid of mermaidBlocks) {
+        try {
+          const content = (await mermaid.textContent()) || '';
+
+          if (content.trim()) {
+            artifacts.push({
+              id: `artifact-${artifacts.length + 1}`,
+              type: 'mermaid',
+              content: content.trim(),
+              createdAt: new Date().toISOString(),
+            });
+          }
+        } catch (error) {
+          console.error('Failed to extract Mermaid artifact:', error);
+        }
+      }
+    } catch (error) {
+      console.error('Error extracting artifacts from Claude message:', error);
+    }
+
+    return artifacts;
   }
 }

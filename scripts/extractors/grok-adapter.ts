@@ -16,6 +16,7 @@ import type {
   ChatMetadata,
   ChatMessage,
   AttachmentMetadata,
+  CanvasMetadata,
 } from '../chat-export-interfaces';
 
 export class GrokAdapter implements IChatServiceAdapter {
@@ -350,7 +351,7 @@ export class GrokAdapter implements IChatServiceAdapter {
   async extractAttachments(
     page: Page,
     messageElement: Locator,
-    chatId: string,
+    _chatId: string,
   ): Promise<AttachmentMetadata[]> {
     const attachments: AttachmentMetadata[] = [];
 
@@ -421,5 +422,111 @@ export class GrokAdapter implements IChatServiceAdapter {
     }
 
     return attachments;
+  }
+
+  /**
+   * Extract Canvas/Workspace documents from a message element
+   *
+   * Grok Canvas Detection Strategy:
+   * - Research indicates Grok may have canvas or workspace features
+   * - Look for code blocks, interactive elements, or document editors
+   * - Check for embedded content or previews
+   *
+   * Note: As of the time of this implementation, Grok's canvas features
+   * are not as well-documented as ChatGPT Canvas or Claude Artifacts.
+   * This implementation provides a foundation that can be expanded as more
+   * information becomes available.
+   *
+   * Detection approach:
+   * 1. Check for code blocks that may represent canvas content
+   * 2. Look for interactive widgets or embedded documents
+   * 3. Extract substantial code content that seems like standalone documents
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element (container with Edit/Like buttons)
+   * @param chatId - Chat ID for organizing canvas files
+   * @returns Array of canvas metadata
+   */
+  async extractCanvas(
+    page: Page,
+    messageElement: Locator,
+    _chatId: string,
+  ): Promise<CanvasMetadata[]> {
+    const canvases: CanvasMetadata[] = [];
+
+    try {
+      // Strategy 1: Look for code blocks
+      // Grok may display code in <pre><code> blocks similar to other services
+      const codeBlocks = await messageElement.locator('pre code').all();
+
+      for (const codeBlock of codeBlocks) {
+        try {
+          const content = (await codeBlock.textContent()) || '';
+          if (!content.trim()) continue;
+
+          // Determine language/type from class attributes
+          const className = (await codeBlock.getAttribute('class')) || '';
+          let type = 'code';
+          let language: string | undefined;
+
+          // Parse language from class (e.g., "language-javascript", "lang-python")
+          const langMatch = className.match(/(?:language|lang)-(\w+)/);
+          if (langMatch) {
+            language = langMatch[1];
+            type = language;
+          }
+
+          // Only include longer code blocks (likely to be canvas/document content)
+          if (content.length > 100) {
+            canvases.push({
+              id: `canvas-${canvases.length + 1}`,
+              type,
+              content: content.trim(),
+              language,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        } catch (error) {
+          console.error('Failed to extract canvas code block:', error);
+        }
+      }
+
+      // Strategy 2: Look for canvas or interactive indicators
+      // Check for buttons or elements suggesting canvas functionality
+      const canvasIndicators = await messageElement
+        .locator('button:has-text("Canvas"), button:has-text("Open"), [data-canvas]')
+        .all();
+
+      if (canvasIndicators.length > 0) {
+        console.log(`  Found ${canvasIndicators.length} canvas indicator(s)`);
+        // Further extraction logic can be added here as Grok's features become clearer
+      }
+
+      // Strategy 3: Look for embedded documents or editors
+      // Grok may have specific containers for document content
+      const documentContainers = await messageElement
+        .locator('[class*="document"], [class*="editor"]')
+        .all();
+
+      for (const container of documentContainers) {
+        try {
+          const content = (await container.textContent()) || '';
+          if (content.trim() && content.length > 50) {
+            canvases.push({
+              id: `canvas-${canvases.length + 1}`,
+              type: 'text',
+              content: content.trim(),
+              createdAt: new Date().toISOString(),
+            });
+          }
+        } catch (error) {
+          console.error('Failed to extract document container:', error);
+        }
+      }
+    } catch (error) {
+      console.error('Error extracting canvas from Grok message:', error);
+    }
+
+    return canvases;
   }
 }

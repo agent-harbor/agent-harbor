@@ -16,6 +16,7 @@ import type {
   ChatMetadata,
   ChatMessage,
   AttachmentMetadata,
+  CanvasMetadata,
 } from '../chat-export-interfaces';
 
 export class ChatGPTAdapter implements IChatServiceAdapter {
@@ -202,7 +203,7 @@ export class ChatGPTAdapter implements IChatServiceAdapter {
   async extractAttachments(
     page: Page,
     messageElement: Locator,
-    chatId: string,
+    _chatId: string,
   ): Promise<AttachmentMetadata[]> {
     const attachments: AttachmentMetadata[] = [];
 
@@ -274,5 +275,147 @@ export class ChatGPTAdapter implements IChatServiceAdapter {
     }
 
     return attachments;
+  }
+
+  /**
+   * Extract Canvas documents from a message element
+   *
+   * ChatGPT Canvas Detection Strategy:
+   * - Canvas opens in a side-by-side view for code/text editing
+   * - Look for "Canvas" button or link in message
+   * - Canvas icon indicators
+   * - Code or document previews with edit capabilities
+   *
+   * Detection approach:
+   * 1. Check for "Open in Canvas" or "Canvas" buttons/links
+   * 2. Look for canvas-specific attributes or classes
+   * 3. Check for code blocks or document content within canvas UI
+   * 4. Extract content type from language indicators
+   *
+   * References:
+   * - https://openai.com/index/introducing-canvas/
+   * - https://the-decoder.com/openais-chatgpt-gets-a-major-canvas-upgrade-with-html-and-react-code-rendering/
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element
+   * @param chatId - Chat ID for organizing canvas files
+   * @returns Array of canvas metadata
+   */
+  async extractCanvas(
+    page: Page,
+    messageElement: Locator,
+    _chatId: string,
+  ): Promise<CanvasMetadata[]> {
+    const canvases: CanvasMetadata[] = [];
+
+    try {
+      // Strategy 1: Look for "Open in Canvas" or similar buttons
+      // These indicate that content can be opened in Canvas view
+      const canvasButtons = await messageElement
+        .locator('button:has-text("Canvas"), button:has-text("Open"), a:has-text("Canvas")')
+        .all();
+
+      if (canvasButtons.length > 0) {
+        console.log(`  Found ${canvasButtons.length} canvas indicator(s)`);
+
+        // Try to extract canvas content from the message
+        // Canvas content is often in code blocks or specific containers
+        const codeBlocks = await messageElement.locator('pre code, .code-block').all();
+
+        for (const codeBlock of codeBlocks) {
+          try {
+            // Extract content
+            const content = (await codeBlock.textContent()) || '';
+            if (!content.trim()) continue;
+
+            // Determine language/type from class attributes
+            const className = (await codeBlock.getAttribute('class')) || '';
+            let type = 'text';
+            let language: string | undefined;
+
+            // Parse language from class (e.g., "language-javascript", "lang-python")
+            const langMatch = className.match(/(?:language|lang)-(\w+)/);
+            if (langMatch) {
+              language = langMatch[1];
+              type = language;
+            }
+
+            // Check parent <pre> for language indicators
+            if (!language) {
+              const preElement = await codeBlock.evaluateHandle(el => el.parentElement);
+              if (preElement) {
+                const preClass = await preElement.evaluate(el => el?.className || '');
+                const preLangMatch = preClass.match(/(?:language|lang)-(\w+)/);
+                if (preLangMatch) {
+                  language = preLangMatch[1];
+                  type = language;
+                }
+              }
+            }
+
+            // Create canvas metadata
+            const canvas: CanvasMetadata = {
+              id: `canvas-${canvases.length + 1}`,
+              type,
+              content,
+              language,
+              createdAt: new Date().toISOString(),
+            };
+
+            canvases.push(canvas);
+          } catch (error) {
+            console.error('Failed to extract canvas content from code block:', error);
+          }
+        }
+      }
+
+      // Strategy 2: Look for canvas iframe or embedded editor
+      // Canvas may render in an iframe with specific attributes
+      const canvasIframes = await messageElement
+        .locator('iframe[title*="Canvas"], iframe[data-canvas]')
+        .all();
+
+      for (const iframe of canvasIframes) {
+        try {
+          // Try to extract content from iframe
+          // Note: This may be limited by same-origin policy
+          const src = await iframe.getAttribute('src');
+          if (src) {
+            console.log('  Found canvas iframe:', src);
+            // Content extraction from iframe would require additional navigation
+            // This is a placeholder for future enhancement
+          }
+        } catch (error) {
+          console.error('Failed to extract canvas from iframe:', error);
+        }
+      }
+
+      // Strategy 3: Look for canvas-specific data attributes
+      // ChatGPT may use data attributes to mark canvas content
+      const canvasElements = await messageElement.locator('[data-canvas-id]').all();
+
+      for (const element of canvasElements) {
+        try {
+          const canvasId = await element.getAttribute('data-canvas-id');
+          const content = (await element.textContent()) || '';
+          const type = (await element.getAttribute('data-canvas-type')) || 'text';
+
+          if (content.trim() && canvasId) {
+            canvases.push({
+              id: canvasId,
+              type,
+              content: content.trim(),
+              createdAt: new Date().toISOString(),
+            });
+          }
+        } catch (error) {
+          console.error('Failed to extract canvas from data attribute:', error);
+        }
+      }
+    } catch (error) {
+      console.error('Error extracting canvas from ChatGPT message:', error);
+    }
+
+    return canvases;
   }
 }
