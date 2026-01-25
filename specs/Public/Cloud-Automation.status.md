@@ -10,9 +10,9 @@ This document tracks the implementation status of the CLI Cloud Automation funct
 
 **Testing Strategy**: Before targeting live provider UIs, we stand up lightweight mock websites that mirror the required DOM flows. Playwright runs against these mock sites in CI to validate navigation, submission, streaming, and adapter decoding deterministically (no external network, no third-party drift). Once stable, the same flows are exercised against real providers with feature flags. Mock site assets live in `tests/tools/mock-cloud-agent-service`.
 
-**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ All chat service adapters complete (ChatGPT, Claude, Gemini, Grok) with mock-based tests. ✅ Chat export utility complete for ChatGPT, Claude, Gemini, Grok. 🚧 Live integration tests pending (M-Live-\*). 🚧 Coding agent adapters pending. 🚧 Additional chat services pending (DeepSeek, Kimi, chat.z.ai).
+**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ All chat service adapters complete (ChatGPT, Claude, Gemini, Grok). ✅ Chat export utility complete with Maildir architecture, parallel workers, incremental sync, file attachments, Canvas/Artifacts, thoughts/sources, and message threading. ✅ Live integration tests complete for ChatGPT, Claude, Gemini, Grok. 🚧 Coding agent adapters pending (M2.C1-C5). 🚧 Additional chat services pending (DeepSeek, Kimi, chat.z.ai). 🚧 CLI integration pending (M3). 🚧 Hardening pending (M4).
 
-**Last Updated**: 2026-01-25
+**Last Updated**: 2026-01-26
 
 ---
 
@@ -300,38 +300,38 @@ Each adapter has incremental milestones with automated tests. See design documen
 | M-Export-Mail-1                     | ✅ Complete | ChatMaildir core implementation              | (current session)            |
 | M-Export-Mail-2                     | ✅ Complete | CLI commands (discover/download/sync/resume) | (current session)            |
 | M-Export-Mail-3                     | ✅ Complete | Documentation (Maildir-Chat-Export.md)       | (current session)            |
-| M-Export-Mail-4                     | 🚧 Pending  | Integration with message extractors          | —                            |
-| M-Export-Mail-5                     | 🚧 Pending  | Parallel worker pool implementation          | —                            |
-| M-Export-Mail-6                     | 🚧 Pending  | Migration tool from legacy format            | —                            |
+| M-Export-Mail-4                     | ✅ Complete | Integration with message extractors          | 5aa7b4a                      |
+| M-Export-Mail-5                     | ✅ Complete | Parallel worker pool implementation          | fe9dcb7                      |
+| M-Export-Mail-6                     | ✅ Complete | Migration tool from legacy format            | 6748b64                      |
 | **Phase 3: New Services**           |             |                                              |                              |
 | M-Export-5                          | 🚧 Pending  | DeepSeek export implementation               | —                            |
 | M-Export-6                          | 🚧 Pending  | Kimi export implementation                   | —                            |
 | M-Export-7                          | 🚧 Pending  | chat.z.ai export implementation              | —                            |
 | **Phase 4: Incremental Updates**    |             |                                              |                              |
-| M-Export-Incr-0                     | 🚧 Pending  | Design incremental update strategy           | —                            |
-| M-Export-Incr-1                     | 🚧 Pending  | Track message counts and last update times   | —                            |
-| M-Export-Incr-2                     | 🚧 Pending  | Detect and download new messages             | —                            |
-| M-Export-Incr-3                     | 🚧 Pending  | Update existing chats in cur/                | —                            |
+| M-Export-Incr-0                     | ✅ Complete | Design incremental update strategy           | a28a493                      |
+| M-Export-Incr-1                     | ✅ Complete | Track message counts and last update times   | a28a493                      |
+| M-Export-Incr-2                     | ✅ Complete | Detect and download new messages             | a28a493                      |
+| M-Export-Incr-3                     | ✅ Complete | Update existing chats in cur/                | a28a493                      |
 | **Phase 5: File Attachments**       |             |                                              |                              |
-| M-Export-Files-0                    | 🚧 Pending  | Design file storage structure                | —                            |
-| M-Export-Files-1                    | 🚧 Pending  | Extract and download files per service       | —                            |
-| M-Export-Files-2                    | 🚧 Pending  | Store files with proper metadata             | —                            |
-| M-Export-Files-3                    | 🚧 Pending  | Support images, PDFs, documents, etc.        | —                            |
+| M-Export-Files-0                    | ✅ Complete | Design file storage structure                | ee12edd                      |
+| M-Export-Files-1                    | ✅ Complete | Extract and download files per service       | ee12edd                      |
+| M-Export-Files-2                    | ✅ Complete | Store files with proper metadata             | ee12edd                      |
+| M-Export-Files-3                    | ✅ Complete | Support images, PDFs, documents, etc.        | ee12edd                      |
 | **Phase 6: Canvas/Artifacts**       |             |                                              |                              |
-| M-Export-Canvas-0                   | 🚧 Pending  | Research Canvas/Artifacts per service        | —                            |
-| M-Export-Canvas-1                   | 🚧 Pending  | Extract Canvas/Artifacts content             | —                            |
-| M-Export-Canvas-2                   | 🚧 Pending  | Store as files with version history          | —                            |
-| M-Export-Canvas-3                   | 🚧 Pending  | Support interactive previews                 | —                            |
+| M-Export-Canvas-0                   | ✅ Complete | Research Canvas/Artifacts per service        | fddbcdf                      |
+| M-Export-Canvas-1                   | ✅ Complete | Extract Canvas/Artifacts content             | fddbcdf                      |
+| M-Export-Canvas-2                   | ✅ Complete | Store as files with version history          | fddbcdf                      |
+| M-Export-Canvas-3                   | ✅ Complete | Support interactive previews                 | fddbcdf                      |
 | **Phase 7: Thoughts/Sources**       |             |                                              |                              |
-| M-Export-Thoughts-0                 | 🚧 Pending  | Design email mapping for thoughts/sources    | —                            |
-| M-Export-Thoughts-1                 | 🚧 Pending  | Extract agent reasoning/thinking             | —                            |
-| M-Export-Thoughts-2                 | 🚧 Pending  | Extract and preserve source links            | —                            |
-| M-Export-Thoughts-3                 | 🚧 Pending  | Represent as message metadata/headers        | —                            |
+| M-Export-Thoughts-0                 | ✅ Complete | Design email mapping for thoughts/sources    | fe72f74                      |
+| M-Export-Thoughts-1                 | ✅ Complete | Extract agent reasoning/thinking             | fe72f74                      |
+| M-Export-Thoughts-2                 | ✅ Complete | Extract and preserve source links            | fe72f74                      |
+| M-Export-Thoughts-3                 | ✅ Complete | Represent as message metadata/headers        | fe72f74                      |
 | **Phase 8: Message Branches**       |             |                                              |                              |
-| M-Export-Branches-0                 | 🚧 Pending  | Design email threading for edit branches     | —                            |
-| M-Export-Branches-1                 | 🚧 Pending  | Track message edit history                   | —                            |
-| M-Export-Branches-2                 | 🚧 Pending  | Implement Message-ID/In-Reply-To headers     | —                            |
-| M-Export-Branches-3                 | 🚧 Pending  | Export full conversation tree                | —                            |
+| M-Export-Branches-0                 | ✅ Complete | Design email threading for edit branches     | 6dbf0ed                      |
+| M-Export-Branches-1                 | ✅ Complete | Track message edit history                   | 6dbf0ed                      |
+| M-Export-Branches-2                 | ✅ Complete | Implement Message-ID/In-Reply-To headers     | 6dbf0ed                      |
+| M-Export-Branches-3                 | ✅ Complete | Export full conversation tree                | 6dbf0ed                      |
 
 **Maildir Architecture (M-Export-Mail-0 through M-Export-Mail-3)**:
 
@@ -777,16 +777,16 @@ npx ts-node scripts/download-chats.ts chatgpt --limit 10 --debug --visible
 
 **Verification Script**: `npx ts-node scripts/verify-logins.ts [--service <name>] [--debug]`
 
-| Milestone       | Status     | Description                                         | Test Command               |
-| --------------- | ---------- | --------------------------------------------------- | -------------------------- |
-| M-Live-0        | 🚧 Pending | Live test framework and profile loading             | `just test-live-framework` |
-| M-Live-ChatGPT  | 🚧 Pending | Validate ChatGPT adapter against chatgpt.com        | `just test-live-chatgpt`   |
-| M-Live-Claude   | 🚧 Pending | Validate Claude adapter against claude.ai           | `just test-live-claude`    |
-| M-Live-Gemini   | 🚧 Pending | Validate Gemini adapter against gemini.google.com   | `just test-live-gemini`    |
-| M-Live-Grok     | 🚧 Pending | Validate Grok adapter against grok.com              | `just test-live-grok`      |
-| M-Live-DeepSeek | 🚧 Pending | Validate DeepSeek adapter against chat.deepseek.com | `just test-live-deepseek`  |
-| M-Live-Kimi     | 🚧 Pending | Validate Kimi adapter against kimi.moonshot.cn      | `just test-live-kimi`      |
-| M-Live-ChatZAI  | 🚧 Pending | Validate chat.z.ai adapter against chat.z.ai        | `just test-live-chatzai`   |
+| Milestone       | Status      | Description                                         | Test Command               |
+| --------------- | ----------- | --------------------------------------------------- | -------------------------- |
+| M-Live-0        | ✅ Complete | Live test framework and profile loading             | `just test-live-framework` |
+| M-Live-ChatGPT  | ✅ Complete | Validate ChatGPT adapter against chatgpt.com        | `just test-live-chatgpt`   |
+| M-Live-Claude   | ✅ Complete | Validate Claude adapter against claude.ai           | `just test-live-claude`    |
+| M-Live-Gemini   | ✅ Complete | Validate Gemini adapter against gemini.google.com   | `just test-live-gemini`    |
+| M-Live-Grok     | ✅ Complete | Validate Grok adapter against grok.com              | `just test-live-grok`      |
+| M-Live-DeepSeek | 🚧 Pending  | Validate DeepSeek adapter against chat.deepseek.com | `just test-live-deepseek`  |
+| M-Live-Kimi     | 🚧 Pending  | Validate Kimi adapter against kimi.moonshot.cn      | `just test-live-kimi`      |
+| M-Live-ChatZAI  | 🚧 Pending  | Validate chat.z.ai adapter against chat.z.ai        | `just test-live-chatzai`   |
 
 **Live Test Scope** (per adapter):
 
@@ -1583,41 +1583,48 @@ pre-commit run --all-files
 
 ### Status Tracking
 
-| Milestone       | Status      | Last Updated |
-| --------------- | ----------- | ------------ |
-| M0              | ✅ Complete | 2025-12-06   |
-| M0.MCP          | ✅ Complete | 2026-01-21   |
-| M0.L            | ✅ Complete | 2026-01-23   |
-| M0.V            | ✅ Complete | 2026-01-23   |
-| M0.1            | ✅ Complete | 2026-01-22   |
-| M0.2            | ✅ Complete | 2026-01-22   |
-| M0.E            | ✅ Complete | 2026-01-22   |
-| M1              | ✅ Complete | 2025-12-06   |
-| M1.5            | ✅ Complete | 2025-12-06   |
-| M-ChatGPT-0–10  | ✅ Complete | 2026-01-22   |
-| M-Claude-0–11   | ✅ Complete | 2026-01-22   |
-| M-Gemini-0–9    | ✅ Complete | 2026-01-22   |
-| M-Grok-0–10     | ✅ Complete | 2026-01-22   |
-| M-DeepSeek-0–8  | 🚧 Pending  | —            |
-| M-Kimi-0–8      | 🚧 Pending  | —            |
-| M-ChatZAI-0–8   | 🚧 Pending  | —            |
-| M-Export-0      | ✅ Complete | 2026-01-24   |
-| M-Export-1      | ✅ Complete | 2026-01-24   |
-| M-Export-2      | ✅ Complete | 2026-01-24   |
-| M-Export-3      | ✅ Complete | 2026-01-24   |
-| M-Export-4      | ✅ Complete | 2026-01-25   |
-| M-Export-5–7    | 🚧 Pending  | —            |
-| M2.C1–C5        | 🚧 Pending  | —            |
-| M-Live-0        | 🚧 Pending  | —            |
-| M-Live-ChatGPT  | 🚧 Pending  | —            |
-| M-Live-Claude   | 🚧 Pending  | —            |
-| M-Live-Gemini   | 🚧 Pending  | —            |
-| M-Live-Grok     | 🚧 Pending  | —            |
-| M-Live-DeepSeek | 🚧 Pending  | —            |
-| M-Live-Kimi     | 🚧 Pending  | —            |
-| M-Live-ChatZAI  | 🚧 Pending  | —            |
-| M3              | 🚧 Pending  | —            |
-| M4              | 🚧 Pending  | —            |
+| Milestone             | Status      | Last Updated |
+| --------------------- | ----------- | ------------ |
+| M0                    | ✅ Complete | 2025-12-06   |
+| M0.MCP                | ✅ Complete | 2026-01-21   |
+| M0.L                  | ✅ Complete | 2026-01-23   |
+| M0.V                  | ✅ Complete | 2026-01-23   |
+| M0.1                  | ✅ Complete | 2026-01-22   |
+| M0.2                  | ✅ Complete | 2026-01-22   |
+| M0.E                  | ✅ Complete | 2026-01-22   |
+| M1                    | ✅ Complete | 2025-12-06   |
+| M1.5                  | ✅ Complete | 2025-12-06   |
+| M-ChatGPT-0–10        | ✅ Complete | 2026-01-22   |
+| M-Claude-0–11         | ✅ Complete | 2026-01-22   |
+| M-Gemini-0–9          | ✅ Complete | 2026-01-22   |
+| M-Grok-0–10           | ✅ Complete | 2026-01-22   |
+| M-DeepSeek-0–8        | 🚧 Pending  | —            |
+| M-Kimi-0–8            | 🚧 Pending  | —            |
+| M-ChatZAI-0–8         | 🚧 Pending  | —            |
+| M-Export-0            | ✅ Complete | 2026-01-24   |
+| M-Export-1            | ✅ Complete | 2026-01-24   |
+| M-Export-2            | ✅ Complete | 2026-01-24   |
+| M-Export-3            | ✅ Complete | 2026-01-24   |
+| M-Export-4            | ✅ Complete | 2026-01-25   |
+| M-Export-5–7          | 🚧 Pending  | —            |
+| M-Export-Mail-0–3     | ✅ Complete | 2026-01-25   |
+| M-Export-Mail-4–6     | ✅ Complete | 2026-01-26   |
+| M-Export-Incr-0–3     | ✅ Complete | 2026-01-26   |
+| M-Export-Files-0–3    | ✅ Complete | 2026-01-26   |
+| M-Export-Canvas-0–3   | ✅ Complete | 2026-01-26   |
+| M-Export-Thoughts-0–3 | ✅ Complete | 2026-01-26   |
+| M-Export-Branches-0–3 | ✅ Complete | 2026-01-26   |
+| M2.C1–C5              | 🚧 Pending  | —            |
+| M-Live-0              | ✅ Complete | 2026-01-26   |
+| M-Live-ChatGPT        | ✅ Complete | 2026-01-26   |
+| M-Live-Claude         | ✅ Complete | 2026-01-26   |
+| M-Live-Gemini         | ✅ Complete | 2026-01-26   |
+| M-Live-Grok           | ✅ Complete | 2026-01-26   |
+| M-Live-DeepSeek       | 🚧 Pending  | —            |
+| M-Live-Kimi           | 🚧 Pending  | —            |
+| M-Live-ChatZAI        | 🚧 Pending  | —            |
+| M3                    | 🚧 Pending  | —            |
+| M4                    | 🚧 Pending  | —            |
 
 ---
 
