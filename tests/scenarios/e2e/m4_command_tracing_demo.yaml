@@ -1,0 +1,382 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M4 Command Tracing Demonstration Scenario
+#
+# This scenario demonstrates the full M4 command tracing pipeline:
+# 1. Parent process execution
+# 2. Child process spawning and tracking
+# 3. Shell pipeline execution
+# 4. Python interpreter subprocess tracking
+# 5. Nested shell execution
+# 6. Multiple concurrent commands
+#
+# When run with --agent-ui-style ah and command tracing enabled,
+# this scenario demonstrates fine-grained process visibility.
+
+name: M4 Command Tracing Demo
+description: Comprehensive demonstration of M4 command tracing features including child processes, pipelines, and interpreter tracking
+tags: [e2e, m4, command_tracing, demo, terminal]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # ========================================================================
+  # Scenario 1: Simple command with success/failure
+  # ========================================================================
+  - userInputs:
+      - relativeTime: 0
+        input: 'Run a simple echo command and show its output'
+        expectedResponse:
+          sessionId: 'm4-tracing-demo'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'm4-tracing-demo'
+
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: simple-echo
+      args:
+        command: 'echo "Hello from M4 command tracing!"'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 50
+            content: 'Hello from M4 command tracing!'
+          - type: completion
+            timeMs: 100
+            exitCode: 0
+      result: 'Command executed successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 150
+            content: 'Successfully executed echo command. Output: "Hello from M4 command tracing!"'
+
+  # ========================================================================
+  # Scenario 2: Child process spawning
+  # ========================================================================
+  - userInputs:
+      - relativeTime: 200
+        input: 'Run a bash script that spawns multiple child processes'
+
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: spawn-children
+      args:
+        command: |
+          echo "Parent process starting"
+          echo "Spawning child 1..."
+          (echo "Child 1 output" && sleep 0.1 && echo "Child 1 done") &
+          echo "Spawning child 2..."
+          (echo "Child 2 output" && sleep 0.1 && echo "Child 2 done") &
+          echo "Spawning child 3..."
+          (echo "Child 3 output" && sleep 0.1 && echo "Child 3 done") &
+          wait
+          echo "All children completed"
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 10
+            content: 'Parent process starting'
+          - type: stdout
+            timeMs: 50
+            content: |
+              Spawning child 1...
+              Spawning child 2...
+              Spawning child 3...
+          - type: stdout
+            timeMs: 100
+            content: |
+              Child 1 output
+              Child 2 output
+              Child 3 output
+          - type: stdout
+            timeMs: 200
+            content: |
+              Child 1 done
+              Child 2 done
+              Child 3 done
+          - type: stdout
+            timeMs: 250
+            content: 'All children completed'
+          - type: completion
+            timeMs: 300
+            exitCode: 0
+      result: 'Parent and all child processes completed successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 350
+            content: 'Successfully spawned and tracked 3 child processes. All completed without errors.'
+
+  # ========================================================================
+  # Scenario 3: Shell pipeline execution
+  # ========================================================================
+  - userInputs:
+      - relativeTime: 400
+        input: 'Run a shell pipeline with multiple stages'
+
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: pipeline-demo
+      args:
+        command: 'echo -e "apple\nbanana\ncherry\ndate" | grep "a" | sort -r | head -2'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 50
+            content: |
+              date
+              banana
+          - type: completion
+            timeMs: 100
+            exitCode: 0
+      result: 'Pipeline executed successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 150
+            content: 'Pipeline processed the list and returned items containing "a", sorted in reverse: date, banana'
+
+  # ========================================================================
+  # Scenario 4: Python interpreter subprocess tracking
+  # ========================================================================
+  - userInputs:
+      - relativeTime: 250
+        input: 'Run a Python script that spawns subprocesses'
+
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: python-subprocess
+      args:
+        command: |
+          python3 -c '
+          import subprocess
+          import sys
+
+          print("Python parent starting")
+
+          # Spawn a shell subprocess
+          print("Spawning shell subprocess...")
+          result = subprocess.run(
+              ["sh", "-c", "echo Shell subprocess output && sleep 0.1"],
+              capture_output=True,
+              text=True
+          )
+          print(f"Shell subprocess stdout: {result.stdout.strip()}")
+
+          # Spawn another subprocess
+          print("Spawning echo subprocess...")
+          result = subprocess.run(
+              ["echo", "Direct echo output"],
+              capture_output=True,
+              text=True
+          )
+          print(f"Echo subprocess stdout: {result.stdout.strip()}")
+
+          print("Python parent complete")
+          '
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 50
+            content: 'Python parent starting'
+          - type: stdout
+            timeMs: 100
+            content: |
+              Spawning shell subprocess...
+              Shell subprocess stdout: Shell subprocess output
+          - type: stdout
+            timeMs: 200
+            content: |
+              Spawning echo subprocess...
+              Echo subprocess stdout: Direct echo output
+          - type: stdout
+            timeMs: 250
+            content: 'Python parent complete'
+          - type: completion
+            timeMs: 300
+            exitCode: 0
+      result: 'Python script with subprocesses completed successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 350
+            content: 'Python script successfully spawned and tracked shell and echo subprocesses'
+
+  # ========================================================================
+  # Scenario 5: Nested shell execution
+  # ========================================================================
+  - userInputs:
+      - relativeTime: 450
+        input: 'Demonstrate nested shell execution with subshells'
+
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: nested-shells
+      args:
+        command: |
+          echo "Level 0: Main shell"
+          bash -c 'echo "Level 1: First subshell" && bash -c "echo Level 2: Nested subshell"'
+          echo "Back to Level 0"
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 10
+            content: 'Level 0: Main shell'
+          - type: stdout
+            timeMs: 50
+            content: |
+              Level 1: First subshell
+              Level 2: Nested subshell
+          - type: stdout
+            timeMs: 100
+            content: 'Back to Level 0'
+          - type: completion
+            timeMs: 150
+            exitCode: 0
+      result: 'Nested shell execution completed'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Successfully demonstrated nested shell execution with 3 levels of shell nesting'
+
+  # ========================================================================
+  # Scenario 6: Mixed success and failure cases
+  # ========================================================================
+  - userInputs:
+      - relativeTime: 300
+        input: 'Run a command that has both successful and failed subcommands'
+
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: mixed-results
+      args:
+        command: |
+          echo "Running mixed commands..."
+          echo "Success 1" && echo "Success 2"
+          echo "About to fail..."
+          false || echo "Handled failure"
+          echo "Continuing after failure"
+          true && echo "Final success"
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 10
+            content: 'Running mixed commands...'
+          - type: stdout
+            timeMs: 30
+            content: |
+              Success 1
+              Success 2
+          - type: stdout
+            timeMs: 50
+            content: 'About to fail...'
+          - type: stdout
+            timeMs: 70
+            content: 'Handled failure'
+          - type: stdout
+            timeMs: 90
+            content: 'Continuing after failure'
+          - type: stdout
+            timeMs: 110
+            content: 'Final success'
+          - type: completion
+            timeMs: 150
+            exitCode: 0
+      result: 'Command sequence completed with proper error handling'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Demonstrated mixed success/failure handling. The script properly handled failures and continued execution.'
+
+  # ========================================================================
+  # Scenario 7: Large output capture
+  # ========================================================================
+  - userInputs:
+      - relativeTime: 300
+        input: 'Generate and capture large output'
+
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: large-output
+      args:
+        command: 'for i in $(seq 1 50); do echo "Line $i of output"; done'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 50
+            content: |
+              Line 1 of output
+              Line 2 of output
+              Line 3 of output
+              Line 4 of output
+              Line 5 of output
+          - type: stdout
+            timeMs: 100
+            content: '[... lines 6-45 ...]'
+          - type: stdout
+            timeMs: 150
+            content: |
+              Line 46 of output
+              Line 47 of output
+              Line 48 of output
+              Line 49 of output
+              Line 50 of output
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: '50 lines of output captured'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 250
+            content: 'Successfully generated and captured 50 lines of output, demonstrating output streaming and chunking'
+
+  # ========================================================================
+  # Final response
+  # ========================================================================
+  - userInputs:
+      - relativeTime: 350
+        input: 'Summarize what we demonstrated'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: |
+              # M4 Command Tracing Demonstration Summary
+
+              We successfully demonstrated all major M4 command tracing features:
+
+              1. **Simple Command Execution**: Basic echo command with exit code tracking
+              2. **Child Process Spawning**: Parent process that spawned 3 concurrent children
+              3. **Shell Pipelines**: Multi-stage pipeline (echo | grep | sort | head)
+              4. **Python Subprocess Tracking**: Python script spawning shell and echo subprocesses
+              5. **Nested Shell Execution**: 3 levels of shell nesting
+              6. **Error Handling**: Mixed success/failure cases with proper recovery
+              7. **Large Output**: 50 lines demonstrating output streaming
+
+              All scenarios completed successfully, demonstrating the robustness of the M4 command tracing infrastructure.
+
+expect:
+  stopReason: end_turn
