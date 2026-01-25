@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Expand E2E tests to cover remaining scenarios S2-S3, S5-S12
   :last_updated: 2026-01-24
-  :current_milestone: Complete (M1-M4 implemented)
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -450,7 +450,7 @@
 
 ** M4: True E2E integration tests
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :END:
 
    Complete the E2E integration by wiring real command execution to TUI rendering.
@@ -465,12 +465,15 @@
     - test_name: test_trace_events_reach_tui
       description: Trace events emitted by real command execution reach the TUI
       status: passing
+      file: tests/e2e-tests/agent-activity-integration/tests/e2e_tracing_scenarios.rs
     - test_name: test_exit_code_colors_from_real_execution
       description: Real command execution renders correct exit code colors
       status: passing
+      file: tests/e2e-tests/agent-activity-integration/tests/e2e_command_scenarios.rs
     - test_name: test_pipeline_failure_propagation
       description: Failed pipeline execution renders failure states correctly
       status: passing
+      file: tests/e2e-tests/agent-activity-integration/tests/e2e_command_scenarios.rs
 
 *** Outstanding Tasks
 

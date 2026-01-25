@@ -61,18 +61,118 @@ This document provides an overview of the major components in the Agent Harbor s
 **Key Implementation Files:**
 
 - `crates/ah-core/` - Core business logic and orchestration
-- `crates/ah-cli/` - CLI command implementation
+- `crates/ah-cli/src/agent/start.rs` - CLI command implementation
+- `crates/ah-agents/src/acp.rs` - ACP agent executor
+- `crates/ah-agents/src/acp_session.rs` - ACP session management
+
+### ACP Agent Execution Flow
+
+When starting an ACP-compliant agent (`--agent acp`), the execution follows a specific architecture:
+
+1. **Standard Path** (without `--task-manager-socket`):
+   - `ah agent start --agent acp --acp-agent-cmd "agent-binary"` → ACP executor
+   - ACP executor's `prepare_launch()` creates command: `ah tui acp-client --acp-agent-cmd "agent-binary"`
+   - `exec()` replaces the process with `ah tui acp-client`
+   - `ah tui acp-client` spawns the actual ACP agent binary and manages the session
+
+2. **Socket Forwarding Path** (with `--task-manager-socket`):
+   - Used when recording sessions or forwarding events to task manager
+   - Spawns `AcpAgentSession` instead of exec'ing
+   - Forwards SessionEvents directly to Unix socket for real-time event streaming
+   - See `run_acp_with_socket_forwarding()` in `agent/start.rs:774-891`
+
+3. **Command Tracing Integration** (M4):
+   - When `--task-manager-socket` is provided, command tracing shim can be injected
+   - See [M4-Command-Tracing-Integration-Design.md](M4-Command-Tracing-Integration-Design.md) for details
+   - Provides fine-grained process visibility via LD_PRELOAD/DYLD_INSERT_LIBRARIES
 
 **Manual Testing:**
 
-- `just manual-test-agent-start [--agent AGENT_TYPE] [--prompt TEXT] [--scenario NAME]` - Starts an agent process in the foreground without any extra gizmos. This is useful for testing our handling of agent CLI flags, credentials, MCP and proxy configuration, etc.
+- `just manual-test-agent-start [--agent AGENT_TYPE] [--prompt TEXT] [--scenario NAME]` - Starts an agent process in the foreground without any extra gizmos. This is useful for testing our handling of agent CLI flags, credentials, MCP and proxy configuration, etc. For ACP agents, this internally launches `ah tui acp-client`.
 
 **Log Files:** See the [Log Files and Debugging](#log-files-and-debugging) section above for comprehensive logging information.
 
 **Communication:**
 
+- **ACP Agents:** Always exec into `ah tui acp-client` which manages the ACP session
+- **Non-ACP Agents:** Directly exec into the agent binary
 - **Sandbox Core:** Integrates with Linux sandboxing (`ah-sandbox`) for isolation
-- **Execs the Target Agent:** The agent starter process is very short-lived. It replaces itself with the target agent process through execve.
+- **Task Manager Socket:** Optional event forwarding for recording and monitoring
+
+## 3a. Agent Activity TUI (`ah tui acp-client` and Testing Modes)
+
+**Description:** Provides a structured activity view for ACP-compliant agents, displaying tool use, file edits, command execution, and agent thoughts in a terminal interface. Operates in multiple modes for both production use and testing.
+
+**See also:** [ACP.md](../specs/Public/ACP.md) for ACP protocol details.
+
+**Key Implementation Files:**
+
+- `crates/ah-tui/src/acp_client.rs` - ACP client TUI implementation
+- `crates/ah-tui/src/bin/mock_agent_session.rs` - Mock agent session viewer for testing
+- `crates/ah-agents/src/acp_session.rs` - ACP session management
+- `crates/ah-agents/src/tui_session.rs` - TUI session configuration
+
+### Execution Modes
+
+**1. Production Mode** (`ah tui acp-client`):
+
+- Launched automatically by `ah agent start --agent acp` (via ACP executor)
+- Spawns the actual ACP agent binary specified by `--acp-agent-cmd`
+- Manages stdio communication with the agent
+- Renders Agent Activity TUI with real-time updates
+- Supports command tracing integration (M4) when `--task-manager-socket` is provided
+
+**2. Scenario Playback Mode** (`just run-mock-agent-session`):
+
+- Direct TUI testing without spawning real agents
+- Loads scenario YAML files that define ACP event sequences
+- Converts scenario events to AgentActivity rows
+- Useful for UI development, visual regression testing, and demos
+- Example: `just run-mock-agent-session scenario=tests/scenarios/e2e/m4_command_tracing_demo.yaml`
+
+**3. Full Stack Testing** (`just manual-test-agent-start`):
+
+- Tests complete integration: `ah agent start` → `ah tui acp-client` → real/mock agent
+- Validates agent executor behavior, credential setup, MCP configuration
+- Can use `mock-agent` binary with `--scenario` flag for deterministic testing
+- Example: `just manual-test-agent-start --agent acp --acp-agent-cmd "mock-agent --scenario path.yaml"`
+
+### Command Tracing Demo (M4)
+
+A comprehensive demonstration scenario showcasing all M4 command tracing features:
+
+```bash
+just manual-test-agent-start \
+  --agent acp \
+  --acp-agent-cmd "mock-agent --scenario tests/scenarios/e2e/m4_command_tracing_demo.yaml" \
+  --agent-ui-style ah
+```
+
+This scenario demonstrates:
+
+- Simple command execution with success/failure tracking
+- Child process spawning and process tree tracking
+- Shell pipeline execution with individual process visibility
+- Python subprocess tracking
+- Nested shell execution (bash -c chains)
+- Mixed success/failure handling
+- Large output streaming and chunking
+
+See [M4-Deliverables-Summary.md](M4-Deliverables-Summary.md) for complete M4 testing details.
+
+**Manual Testing:**
+
+- `just run-mock-agent-session [scenario=PATH]` - Run Agent Activity TUI with mock scenario playback
+- `just manual-test-agent-start --agent acp [...]` - Full stack testing with real or mock ACP agents
+- Direct invocation: `ah tui acp-client --acp-agent-cmd "command" --prompt "text"`
+
+**Log Files:** ACP client logs are written to platform-standard locations (see [Log Files and Debugging](#log-files-and-debugging)).
+
+**Communication:**
+
+- **ACP Agent:** Stdio communication with JSON-RPC protocol
+- **Task Manager Socket:** Optional event forwarding for recording (when `--task-manager-socket` provided)
+- **Command Trace Bridge:** Optional fine-grained command tracking (M4 feature)
 
 ## 4. Agent Session Recorder (`ah agent record` command)
 
