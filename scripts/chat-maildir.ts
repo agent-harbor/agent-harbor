@@ -165,8 +165,19 @@ class ChatMaildir {
 
   /**
    * Complete a chat download (move from tmp/ to cur/)
+   *
+   * This method handles both the chat JSON file and any associated attachments.
+   * Attachments are stored in attachments/{chatid}/ directory alongside the chat file.
+   *
+   * @param filename - Filename in tmp/
+   * @param chatExport - Chat export data
+   * @param attachmentsSourceDir - Optional directory containing downloaded attachments
    */
-  completeChatDownload(filename: string, chatExport: ChatExport): void {
+  completeChatDownload(
+    filename: string,
+    chatExport: ChatExport,
+    attachmentsSourceDir?: string,
+  ): void {
     const tmpPath = path.join(this.baseDir, this.service, 'tmp', filename);
     const curPath = path.join(this.baseDir, this.service, 'cur', filename);
 
@@ -181,6 +192,45 @@ class ChatMaildir {
 
     // Write full export to tmp/
     fs.writeFileSync(tmpPath, JSON.stringify(chatExport, null, 2));
+
+    // Handle attachments if provided
+    if (attachmentsSourceDir && fs.existsSync(attachmentsSourceDir)) {
+      const curDir = path.join(this.baseDir, this.service, 'cur');
+      const attachmentsDestDir = path.join(curDir, 'attachments', chatExport.metadata.chatId);
+
+      // Ensure destination directory exists
+      if (!fs.existsSync(attachmentsDestDir)) {
+        fs.mkdirSync(attachmentsDestDir, { recursive: true });
+      }
+
+      // Move all files from source to destination
+      const files = fs.readdirSync(attachmentsSourceDir);
+      for (const file of files) {
+        const srcPath = path.join(attachmentsSourceDir, file);
+        const destPath = path.join(attachmentsDestDir, file);
+
+        // Skip directories - only process files
+        if (fs.statSync(srcPath).isDirectory()) {
+          continue;
+        }
+
+        // Copy file (use rename if on same filesystem, otherwise copy)
+        try {
+          fs.renameSync(srcPath, destPath);
+        } catch {
+          // If rename fails (cross-device), fall back to copy
+          fs.copyFileSync(srcPath, destPath);
+          fs.unlinkSync(srcPath);
+        }
+      }
+
+      // Remove source directory if empty
+      try {
+        fs.rmdirSync(attachmentsSourceDir);
+      } catch {
+        // Directory not empty or other error - ignore
+      }
+    }
 
     // Atomic move: tmp/ → cur/
     fs.renameSync(tmpPath, curPath);
@@ -338,8 +388,9 @@ class ChatMaildir {
    * 2. Rename to cur/ (overwrites old version)
    *
    * @param chatExport - Updated chat export
+   * @param attachmentsSourceDir - Optional directory containing downloaded attachments
    */
-  updateExistingChat(chatExport: ChatExport): void {
+  updateExistingChat(chatExport: ChatExport, attachmentsSourceDir?: string): void {
     const sanitizedId = chatExport.metadata.chatId.replace(/[/:]/g, '_');
     const curDir = path.join(this.baseDir, this.service, 'cur');
     const tmpDir = path.join(this.baseDir, this.service, 'tmp');
@@ -366,6 +417,44 @@ class ChatMaildir {
     // Write to tmp/ first
     const tmpPath = path.join(tmpDir, existingFile);
     fs.writeFileSync(tmpPath, JSON.stringify(chatExport, null, 2));
+
+    // Handle attachments if provided
+    if (attachmentsSourceDir && fs.existsSync(attachmentsSourceDir)) {
+      const attachmentsDestDir = path.join(curDir, 'attachments', chatExport.metadata.chatId);
+
+      // Ensure destination directory exists
+      if (!fs.existsSync(attachmentsDestDir)) {
+        fs.mkdirSync(attachmentsDestDir, { recursive: true });
+      }
+
+      // Move all files from source to destination
+      const files = fs.readdirSync(attachmentsSourceDir);
+      for (const file of files) {
+        const srcPath = path.join(attachmentsSourceDir, file);
+        const destPath = path.join(attachmentsDestDir, file);
+
+        // Skip directories - only process files
+        if (fs.statSync(srcPath).isDirectory()) {
+          continue;
+        }
+
+        // Copy file (use rename if on same filesystem, otherwise copy)
+        try {
+          fs.renameSync(srcPath, destPath);
+        } catch {
+          // If rename fails (cross-device), fall back to copy
+          fs.copyFileSync(srcPath, destPath);
+          fs.unlinkSync(srcPath);
+        }
+      }
+
+      // Remove source directory if empty
+      try {
+        fs.rmdirSync(attachmentsSourceDir);
+      } catch {
+        // Directory not empty or other error - ignore
+      }
+    }
 
     // Atomic rename: tmp/ → cur/ (overwrites old version)
     const curPath = path.join(curDir, existingFile);

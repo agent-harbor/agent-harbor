@@ -36,7 +36,7 @@ import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 
 // Import interfaces and adapters
-import type { IChatServiceAdapter } from './chat-export-interfaces.js';
+import type { IChatServiceAdapter, AttachmentMetadata } from './chat-export-interfaces.js';
 import { ChatGPTAdapter } from './extractors/chatgpt-adapter.js';
 import { ClaudeAdapter } from './extractors/claude-adapter.js';
 import { GeminiAdapter } from './extractors/gemini-adapter.js';
@@ -47,6 +47,7 @@ import {
   printMigrationSummary,
   type MigrationOptions,
 } from './migrate-legacy-exports.js';
+import { FileDownloader } from './file-downloader.js';
 
 // =============================================================================
 // Types
@@ -172,9 +173,14 @@ class ChatMaildir {
     return { filename, metadata };
   }
 
-  completeChatDownload(filename: string, chatExport: ChatExport): void {
+  completeChatDownload(
+    filename: string,
+    chatExport: ChatExport,
+    attachmentsSourceDir?: string,
+  ): void {
     const tmpPath = path.join(this.baseDir, this.service, 'tmp', filename);
     const curPath = path.join(this.baseDir, this.service, 'cur', filename);
+    const curDir = path.join(this.baseDir, this.service, 'cur');
 
     // Populate metadata fields for incremental sync
     chatExport.metadata.lastSyncedAt = new Date().toISOString();
@@ -185,6 +191,40 @@ class ChatMaildir {
     }
 
     fs.writeFileSync(tmpPath, JSON.stringify(chatExport, null, 2));
+
+    // Handle attachments if provided
+    if (attachmentsSourceDir && fs.existsSync(attachmentsSourceDir)) {
+      const attachmentsDestDir = path.join(curDir, 'attachments', chatExport.metadata.chatId);
+
+      // Ensure destination directory exists
+      if (!fs.existsSync(attachmentsDestDir)) {
+        fs.mkdirSync(attachmentsDestDir, { recursive: true });
+      }
+
+      // Move all files from source to destination
+      const files = fs.readdirSync(attachmentsSourceDir);
+      for (const file of files) {
+        const srcPath = path.join(attachmentsSourceDir, file);
+        const destPath = path.join(attachmentsDestDir, file);
+
+        // Copy file (use rename if on same filesystem, otherwise copy)
+        try {
+          fs.renameSync(srcPath, destPath);
+        } catch {
+          // If rename fails (cross-device), fall back to copy
+          fs.copyFileSync(srcPath, destPath);
+          fs.unlinkSync(srcPath);
+        }
+      }
+
+      // Remove source directory if empty
+      try {
+        fs.rmdirSync(attachmentsSourceDir);
+      } catch {
+        // Directory not empty or other error - ignore
+      }
+    }
+
     fs.renameSync(tmpPath, curPath);
   }
 
@@ -309,7 +349,7 @@ class ChatMaildir {
   /**
    * Update an existing chat in cur/ atomically
    */
-  updateExistingChat(chatExport: ChatExport): void {
+  updateExistingChat(chatExport: ChatExport, attachmentsSourceDir?: string): void {
     const sanitizedId = chatExport.metadata.chatId.replace(/[/:]/g, '_');
     const curDir = path.join(this.baseDir, this.service, 'cur');
     const tmpDir = path.join(this.baseDir, this.service, 'tmp');
@@ -333,6 +373,39 @@ class ChatMaildir {
 
     const tmpPath = path.join(tmpDir, existingFile);
     fs.writeFileSync(tmpPath, JSON.stringify(chatExport, null, 2));
+
+    // Handle attachments if provided
+    if (attachmentsSourceDir && fs.existsSync(attachmentsSourceDir)) {
+      const attachmentsDestDir = path.join(curDir, 'attachments', chatExport.metadata.chatId);
+
+      // Ensure destination directory exists
+      if (!fs.existsSync(attachmentsDestDir)) {
+        fs.mkdirSync(attachmentsDestDir, { recursive: true });
+      }
+
+      // Move all files from source to destination
+      const files = fs.readdirSync(attachmentsSourceDir);
+      for (const file of files) {
+        const srcPath = path.join(attachmentsSourceDir, file);
+        const destPath = path.join(attachmentsDestDir, file);
+
+        // Copy file (use rename if on same filesystem, otherwise copy)
+        try {
+          fs.renameSync(srcPath, destPath);
+        } catch {
+          // If rename fails (cross-device), fall back to copy
+          fs.copyFileSync(srcPath, destPath);
+          fs.unlinkSync(srcPath);
+        }
+      }
+
+      // Remove source directory if empty
+      try {
+        fs.rmdirSync(attachmentsSourceDir);
+      } catch {
+        // Directory not empty or other error - ignore
+      }
+    }
 
     const curPath = path.join(curDir, existingFile);
     fs.renameSync(tmpPath, curPath);
@@ -551,6 +624,7 @@ async function downloadChat(
   page: Page,
   adapter: IChatServiceAdapter,
   metadata: ChatMetadata,
+  attachmentsDir?: string,
 ): Promise<ChatMessage[]> {
   console.log(`  Downloading messages for ${metadata.chatId}...`);
 
@@ -560,7 +634,61 @@ async function downloadChat(
 
   // Use adapter to load and extract all messages with scrolling support
   // This ensures all messages are loaded before extraction (handles lazy loading)
-  return await adapter.loadAndExtractMessages(page, metadata);
+  const messages = await adapter.loadAndExtractMessages(page, metadata);
+
+  // Extract and download attachments if adapter supports it
+  if (adapter.extractAttachments && attachmentsDir) {
+    const downloader = new FileDownloader(page);
+
+    // Re-locate message elements to extract attachments
+    // The exact selector varies by service, so we use the adapter's config
+    const messageElements = await page.locator('[data-message-author-role]').all();
+
+    for (let i = 0; i < Math.min(messages.length, messageElements.length); i++) {
+      const message = messages[i];
+      const messageElement = messageElements[i];
+
+      try {
+        // Extract attachment metadata from message element
+        const attachmentInfos = await adapter.extractAttachments(
+          page,
+          messageElement,
+          metadata.chatId,
+        );
+
+        if (attachmentInfos.length > 0) {
+          // Download attachments
+          const downloadedAttachments: AttachmentMetadata[] = [];
+
+          for (const attachmentInfo of attachmentInfos) {
+            try {
+              const attachmentMetadata = await downloader.downloadAttachment(
+                attachmentInfo.url,
+                attachmentsDir,
+                attachmentInfo.filename,
+              );
+              downloadedAttachments.push(attachmentMetadata);
+            } catch (error) {
+              // Log error but continue with other attachments
+              console.error(
+                `    Failed to download attachment ${attachmentInfo.filename}: ${error}`,
+              );
+              // Store metadata even if download failed
+              downloadedAttachments.push(attachmentInfo);
+            }
+          }
+
+          // Add attachments to message
+          message.attachments = downloadedAttachments;
+        }
+      } catch (error) {
+        // Log error but continue with other messages
+        console.error(`    Failed to extract attachments for message ${i}: ${error}`);
+      }
+    }
+  }
+
+  return messages;
 }
 
 /**
@@ -755,8 +883,17 @@ async function downloadChatsSingle(service: string): Promise<void> {
         `[${processed}/${stats.new}] ${claimed.metadata.title}${isUpdate ? ' (update)' : ''}`,
       );
 
+      // Create temporary directory for attachments
+      const tmpAttachmentsDir = path.join(
+        os.tmpdir(),
+        `chat-attachments-${claimed.metadata.chatId}`,
+      );
+      if (!fs.existsSync(tmpAttachmentsDir)) {
+        fs.mkdirSync(tmpAttachmentsDir, { recursive: true });
+      }
+
       try {
-        const messages = await downloadChat(page, adapter, claimed.metadata);
+        const messages = await downloadChat(page, adapter, claimed.metadata, tmpAttachmentsDir);
 
         const chatExport: ChatExport = {
           metadata: claimed.metadata,
@@ -765,18 +902,36 @@ async function downloadChatsSingle(service: string): Promise<void> {
 
         if (isUpdate) {
           // Update existing chat atomically
-          maildir.updateExistingChat(chatExport);
+          maildir.updateExistingChat(chatExport, tmpAttachmentsDir);
           updated++;
           console.log(`  ✓ Updated ${messages.length} messages`);
         } else {
           // New download
-          maildir.completeChatDownload(claimed.filename, chatExport);
+          maildir.completeChatDownload(claimed.filename, chatExport, tmpAttachmentsDir);
           newDownloads++;
           console.log(`  ✓ Saved ${messages.length} messages`);
         }
-      } catch (error) {
+
+        // Clean up temp attachments directory
+        try {
+          if (fs.existsSync(tmpAttachmentsDir)) {
+            fs.rmSync(tmpAttachmentsDir, { recursive: true, force: true });
+          }
+        } catch {
+          // Ignore cleanup errors
+        }
+      } catch (error: any) {
         console.error(`  ✗ Failed: ${error}`);
         maildir.failChatDownload(claimed.filename);
+
+        // Clean up temp attachments directory on error
+        try {
+          if (fs.existsSync(tmpAttachmentsDir)) {
+            fs.rmSync(tmpAttachmentsDir, { recursive: true, force: true });
+          }
+        } catch {
+          // Ignore cleanup errors
+        }
       }
     }
 
