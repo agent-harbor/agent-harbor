@@ -13,6 +13,7 @@
  *   sync <service>              Discover + download in one go
  *   resume <service>            Move interrupted downloads (tmp/) back to new/
  *   stats <service>             Show Maildir statistics
+ *   migrate <service> [options] Migrate legacy exports to Maildir format
  *
  * Examples:
  *   npx ts-node scripts/chat-sync.ts discover chatgpt
@@ -20,6 +21,8 @@
  *   npx ts-node scripts/chat-sync.ts sync gemini
  *   npx ts-node scripts/chat-sync.ts resume grok
  *   npx ts-node scripts/chat-sync.ts stats claude
+ *   npx ts-node scripts/chat-sync.ts migrate chatgpt --dry-run
+ *   npx ts-node scripts/chat-sync.ts migrate claude --remove-legacy
  */
 
 import { chromium, type BrowserContext, type Page } from 'playwright';
@@ -37,6 +40,11 @@ import { ClaudeAdapter } from './extractors/claude-adapter.js';
 import { GeminiAdapter } from './extractors/gemini-adapter.js';
 import { GrokAdapter } from './extractors/grok-adapter.js';
 import type { WorkerConfig, WorkerMessage } from './download-worker.js';
+import {
+  migrateLegacyExports,
+  printMigrationSummary,
+  type MigrationOptions,
+} from './migrate-legacy-exports.js';
 
 // =============================================================================
 // Types
@@ -606,6 +614,72 @@ function showStats(service: string): void {
   console.log(`  Total discovered: ${stats.new + stats.tmp + stats.cur}`);
 }
 
+/**
+ * Migrate legacy exports to Maildir format
+ *
+ * This command converts old-format chat exports (JSON files directly in
+ * chat-exports/) to the new Maildir format (chat-exports/{service}/{cur}).
+ *
+ * Options:
+ *   --dry-run: Preview migration without modifying files
+ *   --remove-legacy: Remove legacy files after successful migration
+ *   --all: Migrate all services
+ *
+ * @param service - Service name or "--all" for all services
+ * @param args - Command line arguments
+ */
+function migrateExports(service: string | undefined, args: string[]): void {
+  const dryRun = args.includes('--dry-run');
+  const removeLegacy = args.includes('--remove-legacy');
+  const migrateAll = service === '--all' || args.includes('--all');
+
+  // Check if service is provided (or --all flag)
+  if (!service && !migrateAll) {
+    console.error('Error: Service name required');
+    console.log('Usage: chat-sync migrate <service> [options]');
+    console.log('       chat-sync migrate --all [options]');
+    console.log(`Available services: ${Object.keys(adapters).join(', ')}`);
+    process.exit(1);
+  }
+
+  // Safety check: prompt user if removing legacy files without dry-run
+  if (removeLegacy && !dryRun) {
+    console.log('WARNING: --remove-legacy will permanently delete legacy files!');
+    console.log('Recommendation: Run with --dry-run first to preview changes.\n');
+  }
+
+  // Determine services to migrate
+  const servicesToMigrate = migrateAll ? Object.keys(adapters) : [service!];
+
+  // Validate service names
+  for (const svc of servicesToMigrate) {
+    if (!adapters[svc.toLowerCase()]) {
+      console.error(`Unknown service: ${svc}`);
+      console.log(`Available: ${Object.keys(adapters).join(', ')}`);
+      process.exit(1);
+    }
+  }
+
+  // Migrate each service
+  for (const svc of servicesToMigrate) {
+    const options: MigrationOptions = {
+      service: svc,
+      exportsBase: EXPORTS_BASE,
+      dryRun,
+      removeLegacy,
+      verbose: true, // Always show progress for migrate command
+    };
+
+    const stats = migrateLegacyExports(options);
+    printMigrationSummary(svc, stats, dryRun);
+
+    // Add spacing between services if migrating multiple
+    if (servicesToMigrate.length > 1) {
+      console.log('\n' + '='.repeat(50) + '\n');
+    }
+  }
+}
+
 // =============================================================================
 // CLI
 // =============================================================================
@@ -620,8 +694,15 @@ async function main() {
     console.log('  chat-sync sync <service>');
     console.log('  chat-sync resume <service>');
     console.log('  chat-sync stats <service>');
+    console.log('  chat-sync migrate <service> [--dry-run] [--remove-legacy] [--all]');
     console.log('');
     console.log('Available services: ' + Object.keys(adapters).join(', '));
+    console.log('');
+    console.log('Migration examples:');
+    console.log('  chat-sync migrate chatgpt --dry-run    # Preview migration');
+    console.log('  chat-sync migrate claude                # Migrate (keep legacy files)');
+    console.log('  chat-sync migrate grok --remove-legacy  # Migrate and remove legacy');
+    console.log('  chat-sync migrate --all                 # Migrate all services');
     process.exit(1);
   }
 
@@ -651,6 +732,10 @@ async function main() {
 
     case 'stats':
       showStats(service);
+      break;
+
+    case 'migrate':
+      migrateExports(service, args);
       break;
 
     default:
