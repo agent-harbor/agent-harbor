@@ -1,0 +1,360 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * Download Worker - Parallel chat download worker thread
+ *
+ * This module implements a worker thread that can download chats in parallel.
+ * Workers coordinate through the Maildir atomic operations to ensure no conflicts.
+ *
+ * Architecture:
+ * - Main thread spawns N workers based on --workers parameter
+ * - Each worker has its own browser context for isolation
+ * - Workers claim chats atomically from Maildir (new/ → tmp/)
+ * - Workers complete or fail downloads atomically (tmp/ → cur/ or tmp/ → new/)
+ * - Main thread aggregates progress and manages worker lifecycle
+ *
+ * Thread Safety:
+ * - Maildir operations use filesystem atomic operations (rename)
+ * - Multiple workers can safely claim different chats concurrently
+ * - No shared memory between workers (message passing only)
+ */
+
+import { parentPort, workerData } from 'node:worker_threads';
+import { chromium, type BrowserContext, type Page } from 'playwright';
+import * as fs from 'fs';
+import * as path from 'path';
+import { execSync } from 'child_process';
+
+// Import interfaces and adapters
+import type {
+  IChatServiceAdapter,
+  ChatMetadata,
+  ChatMessage,
+  ChatExport,
+} from './chat-export-interfaces.js';
+import { ChatGPTAdapter } from './extractors/chatgpt-adapter.js';
+import { ClaudeAdapter } from './extractors/claude-adapter.js';
+import { GeminiAdapter } from './extractors/gemini-adapter.js';
+import { GrokAdapter } from './extractors/grok-adapter.js';
+
+// =============================================================================
+// Worker Configuration
+// =============================================================================
+
+/**
+ * Configuration passed from main thread to worker
+ */
+interface WorkerConfig {
+  workerId: number; // Unique worker ID (0-based)
+  service: string; // Service name (chatgpt, claude, etc.)
+  exportsBase: string; // Base directory for Maildir
+  profilesBase: string; // Base directory for browser profiles
+  profileName: string; // Browser profile name
+}
+
+/**
+ * Message sent from worker to main thread
+ */
+interface WorkerMessage {
+  type: 'ready' | 'progress' | 'complete' | 'error' | 'done';
+  workerId: number;
+  chatId?: string;
+  title?: string;
+  messageCount?: number;
+  error?: string;
+}
+
+// =============================================================================
+// Maildir Operations (Worker-side)
+// =============================================================================
+
+/**
+ * Worker-side Maildir interface
+ * Uses filesystem atomic operations for thread-safe coordination
+ */
+class WorkerMaildir {
+  private baseDir: string;
+  private service: string;
+
+  constructor(baseDir: string, service: string) {
+    this.baseDir = baseDir;
+    this.service = service;
+  }
+
+  /**
+   * Atomically claim a chat for download (new/ → tmp/)
+   * Returns null if no chats available or another worker claimed it first
+   */
+  claimChatForDownload(): { filename: string; metadata: ChatMetadata } | null {
+    const newDir = path.join(this.baseDir, this.service, 'new');
+    const tmpDir = path.join(this.baseDir, this.service, 'tmp');
+
+    if (!fs.existsSync(newDir)) return null;
+
+    const files = fs.readdirSync(newDir);
+    if (files.length === 0) return null;
+
+    // Try to claim the first available chat
+    // If another worker claims it first, the rename will fail
+    for (const filename of files) {
+      const srcPath = path.join(newDir, filename);
+      const destPath = path.join(tmpDir, filename);
+
+      try {
+        // Read metadata before moving
+        const metadata = JSON.parse(fs.readFileSync(srcPath, 'utf-8')) as ChatMetadata;
+
+        // Atomic move (new/ → tmp/)
+        // This will fail if another worker already claimed it
+        fs.renameSync(srcPath, destPath);
+
+        return { filename, metadata };
+      } catch {
+        // Another worker claimed this chat, try next one
+        // Or file was deleted/moved by another process
+        continue;
+      }
+    }
+
+    // No chats available
+    return null;
+  }
+
+  /**
+   * Atomically complete a chat download (tmp/ → cur/)
+   */
+  completeChatDownload(filename: string, chatExport: ChatExport): void {
+    const tmpPath = path.join(this.baseDir, this.service, 'tmp', filename);
+    const curPath = path.join(this.baseDir, this.service, 'cur', filename);
+
+    // Write the full export to tmp/ first
+    fs.writeFileSync(tmpPath, JSON.stringify(chatExport, null, 2));
+
+    // Atomic move (tmp/ → cur/)
+    fs.renameSync(tmpPath, curPath);
+  }
+
+  /**
+   * Atomically fail a chat download (tmp/ → new/)
+   * Returns chat to queue for retry
+   */
+  failChatDownload(filename: string): void {
+    const tmpPath = path.join(this.baseDir, this.service, 'tmp', filename);
+    const newPath = path.join(this.baseDir, this.service, 'new', filename);
+
+    if (fs.existsSync(tmpPath)) {
+      // Atomic move (tmp/ → new/)
+      fs.renameSync(tmpPath, newPath);
+    }
+  }
+}
+
+// =============================================================================
+// Browser Automation (Worker-side)
+// =============================================================================
+
+/**
+ * Configure compositor for headless mode
+ * Same as main thread but worker-specific
+ */
+function configureCompositor(): void {
+  if (process.env.WAYLAND_DISPLAY && !process.env.QT_QPA_PLATFORM) {
+    const output = execSync('ls -t /run/user/*/wayland-* 2>/dev/null || true', {
+      encoding: 'utf-8',
+    }).trim();
+    const sockets = output.split('\n').filter(s => s.includes('wayland-'));
+
+    if (sockets.length > 0) {
+      const match = sockets[0].match(/wayland-(\d+)/);
+      if (match) {
+        // Workers use the same compositor as main thread
+      }
+    }
+  }
+}
+
+/**
+ * Launch browser context for this worker
+ * Each worker gets its own isolated browser context
+ */
+async function launchBrowserContext(config: WorkerConfig): Promise<BrowserContext> {
+  configureCompositor();
+
+  const profilePath = path.join(config.profilesBase, config.profileName, 'browsers/chromium');
+
+  if (!fs.existsSync(profilePath)) {
+    throw new Error(`Profile directory not found: ${profilePath}`);
+  }
+
+  const chromiumPath =
+    process.env.CHROMIUM_PATH || execSync('which chromium', { encoding: 'utf-8' }).trim();
+
+  // Launch persistent context (each worker has its own)
+  return chromium.launchPersistentContext(profilePath, {
+    headless: true,
+    executablePath: chromiumPath,
+    timeout: 60000,
+    args: [
+      '--disable-blink-features=AutomationControlled',
+      '--disable-features=AutomationControlled',
+      '--no-first-run',
+      '--disable-infobars',
+    ],
+    ignoreDefaultArgs: ['--enable-automation'],
+    viewport: { width: 1280, height: 720 },
+  });
+}
+
+// =============================================================================
+// Chat Download Logic (Worker-side)
+// =============================================================================
+
+/**
+ * Download a single chat
+ * This is the core download logic extracted from the main thread
+ */
+async function downloadChat(
+  page: Page,
+  adapter: IChatServiceAdapter,
+  metadata: ChatMetadata,
+): Promise<ChatMessage[]> {
+  // Navigate to chat - use domcontentloaded for Gemini, networkidle for others
+  const waitUntil = adapter.config.name === 'Gemini' ? 'domcontentloaded' : 'networkidle';
+  await page.goto(metadata.url, { waitUntil, timeout: 60000 });
+
+  // Use adapter to load and extract all messages with scrolling support
+  return await adapter.loadAndExtractMessages(page, metadata);
+}
+
+// =============================================================================
+// Worker Main Loop
+// =============================================================================
+
+/**
+ * Main worker function
+ * Runs in a separate thread and processes chats from the Maildir queue
+ */
+async function workerMain(config: WorkerConfig): Promise<void> {
+  const { workerId, service, exportsBase } = config;
+
+  // Initialize adapter registry
+  const adapters: Record<string, IChatServiceAdapter> = {
+    chatgpt: new ChatGPTAdapter(),
+    claude: new ClaudeAdapter(),
+    gemini: new GeminiAdapter(),
+    grok: new GrokAdapter(),
+  };
+
+  const adapter = adapters[service.toLowerCase()];
+  if (!adapter) {
+    throw new Error(`Unknown service: ${service}`);
+  }
+
+  // Initialize Maildir
+  const maildir = new WorkerMaildir(exportsBase, service);
+
+  // Notify main thread that worker is ready
+  parentPort?.postMessage({
+    type: 'ready',
+    workerId,
+  } as WorkerMessage);
+
+  // Launch browser context (one per worker)
+  const context = await launchBrowserContext(config);
+  const page = await context.newPage();
+
+  try {
+    // Process chats until queue is empty
+    while (true) {
+      // Atomically claim a chat (thread-safe)
+      const claimed = maildir.claimChatForDownload();
+      if (!claimed) {
+        // No more chats available
+        break;
+      }
+
+      const { filename, metadata } = claimed;
+
+      // Notify main thread of progress
+      parentPort?.postMessage({
+        type: 'progress',
+        workerId,
+        chatId: metadata.chatId,
+        title: metadata.title,
+      } as WorkerMessage);
+
+      try {
+        // Download chat messages
+        const messages = await downloadChat(page, adapter, metadata);
+
+        // Create chat export
+        const chatExport: ChatExport = {
+          metadata,
+          messages,
+          exportedAt: new Date().toISOString(),
+          messageCount: messages.length,
+        };
+
+        // Atomically complete download (tmp/ → cur/)
+        maildir.completeChatDownload(filename, chatExport);
+
+        // Notify main thread of completion
+        parentPort?.postMessage({
+          type: 'complete',
+          workerId,
+          chatId: metadata.chatId,
+          title: metadata.title,
+          messageCount: messages.length,
+        } as WorkerMessage);
+      } catch (error) {
+        // Download failed, return chat to queue
+        maildir.failChatDownload(filename);
+
+        // Notify main thread of error
+        parentPort?.postMessage({
+          type: 'error',
+          workerId,
+          chatId: metadata.chatId,
+          title: metadata.title,
+          error: error instanceof Error ? error.message : String(error),
+        } as WorkerMessage);
+      }
+    }
+
+    // Notify main thread that worker is done
+    parentPort?.postMessage({
+      type: 'done',
+      workerId,
+    } as WorkerMessage);
+  } finally {
+    // Clean up browser context
+    await context.close();
+  }
+}
+
+// =============================================================================
+// Worker Entry Point
+// =============================================================================
+
+// Only run if we're in a worker thread
+if (parentPort && workerData) {
+  const config = workerData as WorkerConfig;
+
+  workerMain(config).catch(error => {
+    // Send fatal error to main thread
+    parentPort?.postMessage({
+      type: 'error',
+      workerId: config.workerId,
+      error: error instanceof Error ? error.message : String(error),
+    } as WorkerMessage);
+
+    // Exit with error code
+    process.exit(1);
+  });
+}
+
+// Export types for main thread
+export type { WorkerConfig, WorkerMessage };
