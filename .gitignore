@@ -198,3 +198,9 @@ out/
 
 # Persistent compositor state for live tests
 .live-test-compositor/
+
+# Chat export data (runtime artifacts)
+chat-exports/
+
+# Compiled TypeScript files in scripts directory
+scripts/*.js
