@@ -830,6 +830,7 @@ impl AgentStartArgs {
             backlog_size: 0,
             event_cache_size: 0,
             task_manager_socket: self.task_manager_socket.clone(),
+            agent_env_vars: Vec::new(),
         };
 
         // Create and start ACP session

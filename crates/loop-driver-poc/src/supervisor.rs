@@ -571,6 +571,7 @@ async fn run_supervisor_session(
         event_cache_size: 0,
         sandbox_config: None,
         task_manager_socket: None,
+        agent_env_vars: Vec::new(),
     };
 
     info!(session_id = %session_id, "Creating supervisor ACP session");

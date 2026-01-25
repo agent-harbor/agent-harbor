@@ -199,16 +199,21 @@ async fn test_s13_e2e_child_process_capture() {
     }
 
     // Verify CommandEnd for parent (optional - shim may not always capture this)
-    let has_parent_end = events.iter().any(|e| match e {
-        SessionEvent::CommandEnd {
-            exit_code: Some(0), ..
-        } => true,
-        _ => false,
+    let has_parent_end = events.iter().any(|e| {
+        matches!(
+            e,
+            SessionEvent::CommandEnd {
+                exit_code: Some(0),
+                ..
+            }
+        )
     });
     if has_parent_end {
         println!("CommandEnd event with exit code 0 was captured");
     } else {
-        println!("Note: CommandEnd event not captured (this may be expected depending on shim behavior)");
+        println!(
+            "Note: CommandEnd event not captured (this may be expected depending on shim behavior)"
+        );
     }
 
     // Note: Snapshot assertion skipped for this test because child process

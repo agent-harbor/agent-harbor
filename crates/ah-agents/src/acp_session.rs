@@ -111,6 +111,10 @@ pub struct AcpSessionConfig {
     /// When specified, SessionEvents will be forwarded to this socket for
     /// integration with LocalTaskManager or RestTaskManager
     pub task_manager_socket: Option<PathBuf>,
+
+    /// Optional environment variables to pass to the agent subprocess
+    /// Used for command tracing (LD_PRELOAD, AH_CMDTRACE_SOCKET) and other integrations
+    pub agent_env_vars: Vec<(String, String)>,
 }
 
 impl Default for AcpSessionConfig {
@@ -129,6 +133,7 @@ impl Default for AcpSessionConfig {
             backlog_size: 0,
             event_cache_size: 0,
             task_manager_socket: None,
+            agent_env_vars: Vec::new(),
         }
     }
 }
@@ -378,7 +383,8 @@ impl AcpAgentSession {
                 "mcpCapabilities": {"http": false, "sse": false},
                 "loadSession": false
             }))
-            .request_id(1);
+            .request_id(1)
+            .env_vars(self.config.agent_env_vars.clone());
 
         let mut init_result = spawn_and_initialize(&self.config.agent_command, &init_config)
             .await

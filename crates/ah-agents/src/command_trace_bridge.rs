@@ -444,7 +444,7 @@ mod tests {
             executable: b"/usr/bin/echo".to_vec(),
             args: vec![b"hello".to_vec(), b"world".to_vec()],
             env: vec![],
-            start_time_ns: 1700000000_000000000, // Some timestamp
+            start_time_ns: 1_700_000_000_000_000_000, // Some timestamp
         };
 
         let event = convert_command_start(&start);
@@ -479,7 +479,7 @@ mod tests {
             sequence_no: 1,
             data: b"output data".to_vec(),
             pty_offset: None,
-            timestamp_ns: 1700000000_000000000,
+            timestamp_ns: 1_700_000_000_000_000_000,
         };
 
         let event = convert_command_chunk(&chunk);
@@ -508,7 +508,7 @@ mod tests {
             sequence_no: 1,
             data: b"error data".to_vec(),
             pty_offset: None,
-            timestamp_ns: 1700000000_000000000,
+            timestamp_ns: 1_700_000_000_000_000_000,
         };
 
         let event = convert_command_chunk(&chunk);
@@ -526,7 +526,7 @@ mod tests {
         use chrono::Datelike;
 
         // 2023-11-14 22:13:20 UTC in nanoseconds
-        let ns = 1700000000_000000000u64;
+        let ns = 1_700_000_000_000_000_000u64;
         let dt = convert_ns_to_datetime(ns);
 
         assert_eq!(dt.year(), 2023);
@@ -581,7 +581,7 @@ mod tests {
             command_id: 12345,
             exit_code: 42,
             signal: 0, // No signal
-            end_time_ns: 1700000000_000000000,
+            end_time_ns: 1_700_000_000_000_000_000,
         };
 
         let event = convert_command_end(&end);
@@ -608,7 +608,7 @@ mod tests {
             command_id: 12345,
             exit_code: 0,
             signal: 9, // SIGKILL
-            end_time_ns: 1700000000_000000000,
+            end_time_ns: 1_700_000_000_000_000_000,
         };
 
         let event = convert_command_end(&end);
