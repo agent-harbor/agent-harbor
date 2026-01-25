@@ -44,6 +44,7 @@ rec {
   #   vncDisplay: VNC display number (default: 1, meaning port 5901)
   #   username: Account username (default: "admin")
   #   password: Account password (default: "admin")
+  #   allowImpure: Enable impure derivation mode (default: false)
   #
   # Returns: A derivation containing the macOS QCOW2 image and run script
   #
@@ -67,6 +68,7 @@ rec {
       vncDisplay ? 1,
       username ? "admin",
       password ? "admin",
+      allowImpure ? false,
     }:
     let
       # Minimum disk size check (40 GB required for macOS)
@@ -332,31 +334,34 @@ rec {
         exec ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 "''${args[@]}"
       '';
 
+      impureAttrs = lib.optionalAttrs allowImpure {
+        # Mark as impure for manual verification runs (requires impure-derivations feature).
+        # Keep this gated so default flake evaluation stays pure for nix develop/flake check.
+        __impure = true;
+      };
+
     in
     pkgs.runCommand name
-      {
-        nativeBuildInputs = [
-          pkgs.qemu_kvm
-          pkgs.xorriso
-          pkgs.socat
-          pkgs.openssh
-          pkgs.sshpass
-        ];
-
-        # Mark as impure for initial manual verification
-        # After verifying the build works, this can be converted to a
-        # fixed-output derivation with outputHash
-        __impure = true;
-
-        passthru = {
-          inherit
-            runScript
-            sshPort
-            username
-            password
-            ;
-        };
-      }
+      (
+        {
+          nativeBuildInputs = [
+            pkgs.qemu_kvm
+            pkgs.xorriso
+            pkgs.socat
+            pkgs.openssh
+            pkgs.sshpass
+          ];
+          passthru = {
+            inherit
+              runScript
+              sshPort
+              username
+              password
+              ;
+          };
+        }
+        // impureAttrs
+      )
       ''
         # Create output directory structure
         mkdir -p $out/bin

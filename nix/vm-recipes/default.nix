@@ -193,6 +193,8 @@
       # This VM boots macOS Ventura with SSH enabled on port 2225
       # User: admin / admin
       # Build time: ~30-60 minutes (includes macOS installation)
+      # Note: Set allowImpure = true in the builder if you need
+      # impure-derivations for manual verification runs.
       macos-ventura-vm =
         if isLinux && darwinVMBuilder != null then
           darwinVMBuilder.makeDarwinVM {

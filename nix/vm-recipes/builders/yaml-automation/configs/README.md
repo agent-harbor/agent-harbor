@@ -35,7 +35,8 @@ health_check:
 
 For complete examples, see:
 
-- `vendor/vm-research/cua/libs/lume/resources/unattended-sequoia.yml` (full macOS automation)
+- `vendor/vm-research/cua/libs/lume/resources/unattended-sequoia.yml`
+  (full macOS automation)
 - `vendor/vm-research/cua/libs/lume/resources/unattended-tahoe.yml` (macOS 15)
 
 ## Usage
@@ -108,7 +109,8 @@ Debug files are saved to `/tmp/unattended-<timestamp>/`
 
 ### Handling Duplicate Text
 
-When text appears multiple times (e.g., "Agree" in license text AND button), use `index`:
+When text appears multiple times (e.g., "Agree" in license text AND button),
+use `index`:
 
 ```yaml
 # Click last "Agree" (usually the button)
@@ -131,6 +133,7 @@ If OCR fails to recognize text, use coordinates:
 
 - Add `<delay N>` after clicks to wait for UI updates
 - Increase `timeout` for slow-loading screens:
+
   ```yaml
   - "<wait 'Loading...', timeout=300>"
   ```

@@ -1018,13 +1018,12 @@ impl SessionViewerViewModel {
         };
 
         // Get the task entry line position if we're in inline mode
-        let task_entry_line_position =
-            if self.task_entry_visible && self.current_snapshot_index.is_some() {
-                let snapshot_idx = self.current_snapshot_index.unwrap();
-                Some(recording_state.snapshot_line_index(snapshot_idx).as_usize())
-            } else {
-                None
-            };
+        let task_entry_line_position = if self.task_entry_visible {
+            self.current_snapshot_index
+                .map(|snapshot_idx| recording_state.snapshot_line_index(snapshot_idx).as_usize())
+        } else {
+            None
+        };
 
         let task_entry_height = if self.task_entry_visible {
             self.task_entry.full_height() as usize

@@ -6,22 +6,48 @@
 
   perSystem =
     { pkgs, self', ... }:
+    let
+      preCommitPkgs = pkgs.extend (
+        _final: prev: {
+          python39Packages = prev.python3Packages;
+        }
+      );
+      skipInNixBuild = hookName: ''
+        if [ -n "''${NIX_BUILD_TOP:-}" ]; then
+          echo "Skipping ${hookName} in nix build." >&2
+          exit 0
+        fi
+      '';
+      eslintBin = pkgs.writeShellScript "eslint-bin" ''
+        ${skipInNixBuild "eslint"}
+        exec yarn run -T eslint "$@"
+      '';
+      clippyBin = pkgs.writeShellScript "clippy-bin" ''
+        ${skipInNixBuild "clippy"}
+        exec ${self'.legacyPackages.rustToolchain}/bin/cargo clippy \
+          --workspace --exclude agent-client-protocol --tests --all-targets --all-features --no-deps -- -D warnings
+      '';
+    in
     {
       pre-commit = {
+        pkgs = preCommitPkgs;
         settings = {
+          settings = {
+            eslint = {
+              binPath = eslintBin;
+              extensions = "\\.[jt]s(x?)$";
+            };
+            prettier = {
+              write = true;
+              output = null;
+            };
+          };
           hooks = {
             nixfmt.enable = true;
 
             prettier = {
               enable = true;
               excludes = [ "\\.yarn" ];
-              settings = {
-                check = true;
-                write = true;
-                list-different = false;
-                ignore-unknown = true;
-                log-level = "warn";
-              };
             };
 
             eslint = {
@@ -31,10 +57,6 @@
                 ".yarn"
                 "electron-app"
               ];
-              settings = {
-                binPath = "yarn run -T eslint";
-                extensions = "\\.[jt]s(x?)$";
-              };
             };
 
             # Fast auto-fixers and sanity checks
@@ -64,7 +86,7 @@
             markdownlint-fix = {
               enable = true;
               name = "markdownlint-cli2 (fix)";
-              entry = "markdownlint-cli2 --fix";
+              entry = "${pkgs.nodePackages.markdownlint-cli2}/bin/markdownlint-cli2 --fix";
               language = "system";
               pass_filenames = true;
               files = "\\.md$";
@@ -78,7 +100,7 @@
               # The --no-globs flag disables the .markdownlint-cli2.yaml config's "specs/**/*.md" glob,
               # ensuring only the specific files passed by pre-commit are linted.
               # The justfile's lint-specs target calls pre-commit with --all-files for comprehensive checks.
-              entry = "markdownlint-cli2 --no-globs";
+              entry = "${pkgs.nodePackages.markdownlint-cli2}/bin/markdownlint-cli2 --no-globs";
               language = "system";
               pass_filenames = true;
               files = "\\.md$";
@@ -87,8 +109,7 @@
             # Spelling
             cspell = {
               enable = true;
-              name = "cspell (cached)";
-              entry = "cspell --no-progress --cache --config .cspell.json --exclude .obsidian/**";
+              entry = lib.mkForce "${pkgs.nodePackages.cspell}/bin/cspell --no-progress --cache --config .cspell.json --exclude .obsidian/**";
               language = "system";
               pass_filenames = true;
               files = "\\.(md)$";
@@ -98,7 +119,7 @@
             shfmt = {
               enable = true;
               name = "shfmt";
-              entry = "shfmt -w";
+              entry = lib.mkForce "${pkgs.shfmt}/bin/shfmt -w";
               language = "system";
               pass_filenames = true;
               files = "\\.(sh|bash)$";
@@ -108,7 +129,7 @@
             taplo-fmt = {
               enable = true;
               name = "taplo fmt";
-              entry = "taplo fmt";
+              entry = "${pkgs.taplo}/bin/taplo fmt";
               language = "system";
               pass_filenames = true;
               files = "\\.toml$";
@@ -141,6 +162,7 @@
                 extraArgs = "--workspace --exclude agent-client-protocol --tests --all-targets --no-deps";
                 offline = false;
               };
+              entry = lib.mkForce "${clippyBin}";
             };
 
             # License header check and insertion
@@ -202,7 +224,12 @@
             commitlint = {
               enable = true;
               name = "commitlint";
-              entry = "yarn run -T commitlint --edit";
+              entry = ''
+                bash -lc '
+                ${skipInNixBuild "commitlint"}
+                exec yarn run -T commitlint --edit "$@"
+                ' --
+              '';
               language = "system";
               stages = [ "commit-msg" ];
             };
@@ -238,10 +265,11 @@
 
           tools = {
             # Commands invoked by hooks or scripts they call
-            markdownlint-cli2 = pkgs.nodePackages.markdownlint-cli2;
-            inherit (pkgs) just; # for the lint-specs hook
-            rg = pkgs.ripgrep; # used by check-merge-conflict
-            mmdc = pkgs.nodePackages."@mermaid-js/mermaid-cli"; # used by md-mermaid-check via just lint-specs
+            rubocop = lib.mkForce pkgs.rubocop;
+            markdownlint-cli2 = lib.mkForce pkgs.nodePackages.markdownlint-cli2;
+            just = lib.mkForce pkgs.just; # for the lint-specs hook
+            rg = lib.mkForce pkgs.ripgrep; # used by check-merge-conflict
+            mmdc = lib.mkForce pkgs.nodePackages."@mermaid-js/mermaid-cli"; # used by md-mermaid-check via just lint-specs
           };
         };
       };
