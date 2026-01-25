@@ -30,6 +30,14 @@ import * as path from 'path';
 // This ensures consistency and allows using the enhanced metadata fields
 import type { ChatMetadata, ChatMessage, ChatExport } from './chat-export-interfaces';
 
+// Import threading utilities for EML export
+import {
+  generateEMLContent,
+  buildConversationTree,
+  generateTreeVisualization,
+  assignThreadingMetadata,
+} from './threading-exporter';
+
 // =============================================================================
 // Types (re-exported for backward compatibility)
 // =============================================================================
@@ -569,6 +577,159 @@ class ChatMaildir {
 
     // Write metadata stub
     fs.writeFileSync(filepath, JSON.stringify(metadata, null, 2));
+  }
+
+  /**
+   * Export chat with threading support (EML format)
+   *
+   * This creates a per-chat subdirectory with:
+   * - Individual EML files for each message (RFC 5322 format)
+   * - index.json with conversation tree structure
+   * - tree.txt with human-readable visualization
+   *
+   * Directory structure:
+   * ```
+   * cur/
+   * └── {chatid}/
+   *     ├── messages/
+   *     │   ├── msg-001.eml
+   *     │   ├── msg-002.eml
+   *     │   └── ...
+   *     ├── index.json
+   *     └── tree.txt
+   * ```
+   *
+   * This enables:
+   * - Full conversation tree visualization
+   * - Import to email clients (Thunderbird, Gmail, etc.)
+   * - Standard threading format (RFC 5322)
+   * - Preserves all message versions/edits
+   *
+   * @param chatExport - Chat export data
+   * @param assignThreading - Whether to auto-assign threading metadata (default: true)
+   * @returns Path to created directory
+   */
+  exportChatWithThreading(chatExport: ChatExport, assignThreading: boolean = true): string {
+    const curDir = path.join(this.baseDir, this.service, 'cur');
+    const sanitizedId = chatExport.metadata.chatId.replace(/[/:]/g, '_');
+    const chatDir = path.join(curDir, sanitizedId);
+    const messagesDir = path.join(chatDir, 'messages');
+
+    // Ensure directories exist
+    if (!fs.existsSync(messagesDir)) {
+      fs.mkdirSync(messagesDir, { recursive: true });
+    }
+
+    // Assign threading metadata if not present
+    let messages = chatExport.messages;
+    if (assignThreading) {
+      const hasThreading = messages.some(m => m.threading !== undefined);
+      if (!hasThreading) {
+        messages = assignThreadingMetadata(
+          messages,
+          chatExport.metadata.service,
+          chatExport.metadata.chatId,
+        );
+      }
+    }
+
+    // Export each message as individual EML file
+    for (let i = 0; i < messages.length; i++) {
+      const message = messages[i];
+
+      // Skip messages without threading metadata
+      if (!message.threading) {
+        console.warn(`Message ${i} has no threading metadata, skipping EML export`);
+        continue;
+      }
+
+      // Generate EML content
+      const emlContent = generateEMLContent(
+        message,
+        chatExport.metadata.service,
+        chatExport.metadata.title,
+      );
+
+      // Extract message ID components for filename
+      const messageId = message.threading.messageId;
+      // Remove angle brackets and sanitize for filename
+      const sanitizedMessageId = messageId.replace(/[<>@.]/g, '_');
+      const emlFilename = `${sanitizedMessageId}.eml`;
+      const emlPath = path.join(messagesDir, emlFilename);
+
+      // Write EML file
+      fs.writeFileSync(emlPath, emlContent, 'utf-8');
+    }
+
+    // Build conversation tree
+    const updatedExport = { ...chatExport, messages };
+    const tree = buildConversationTree(updatedExport);
+
+    // Export tree index as JSON
+    const indexPath = path.join(chatDir, 'index.json');
+    const indexData = {
+      chatId: tree.chatId,
+      service: tree.service,
+      title: chatExport.metadata.title,
+      rootMessages: tree.rootMessages,
+      threads: Object.fromEntries(tree.threads), // Convert Map to plain object
+      exportedAt: new Date().toISOString(),
+      messageCount: messages.length,
+    };
+    fs.writeFileSync(indexPath, JSON.stringify(indexData, null, 2), 'utf-8');
+
+    // Export human-readable tree visualization
+    const treePath = path.join(chatDir, 'tree.txt');
+    const treeText = generateTreeVisualization(updatedExport, tree);
+    fs.writeFileSync(treePath, treeText, 'utf-8');
+
+    return chatDir;
+  }
+
+  /**
+   * Check if chat has threading export (per-chat directory exists)
+   *
+   * @param chatId - Chat ID to check
+   * @returns True if chat has threading export
+   */
+  hasThreadingExport(chatId: string): boolean {
+    const curDir = path.join(this.baseDir, this.service, 'cur');
+    const sanitizedId = chatId.replace(/[/:]/g, '_');
+    const chatDir = path.join(curDir, sanitizedId);
+
+    return fs.existsSync(chatDir) && fs.statSync(chatDir).isDirectory();
+  }
+
+  /**
+   * Read threading export for a chat
+   *
+   * @param chatId - Chat ID to read
+   * @returns Thread index data or null if not found
+   */
+  readThreadingExport(chatId: string): {
+    chatId: string;
+    service: string;
+    title: string;
+    rootMessages: string[];
+    threads: Record<string, any>;
+    exportedAt: string;
+    messageCount: number;
+  } | null {
+    const curDir = path.join(this.baseDir, this.service, 'cur');
+    const sanitizedId = chatId.replace(/[/:]/g, '_');
+    const indexPath = path.join(curDir, sanitizedId, 'index.json');
+
+    if (!fs.existsSync(indexPath)) {
+      return null;
+    }
+
+    try {
+      const content = fs.readFileSync(indexPath, 'utf-8');
+      return JSON.parse(content);
+    } catch (error) {
+      console.error(`Failed to read threading export for ${chatId}:`, error);
+      return null;
+    }
   }
 }
 

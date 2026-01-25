@@ -237,7 +237,7 @@ export class ChatGPTAdapter implements IChatServiceAdapter {
         }
 
         // Build relative path (will be completed when downloading)
-        const relativePath = `attachments/${chatId}/${filename}`;
+        const relativePath = `attachments/${_chatId}/${filename}`;
 
         // Create metadata entry (size will be filled in during download)
         attachments.push({
@@ -266,7 +266,7 @@ export class ChatGPTAdapter implements IChatServiceAdapter {
         const filename = downloadAttr || href.split('/').pop() || 'file';
 
         // Build relative path
-        const relativePath = `attachments/${chatId}/${filename}`;
+        const relativePath = `attachments/${_chatId}/${filename}`;
 
         // Create metadata entry
         attachments.push({
@@ -484,6 +484,85 @@ export class ChatGPTAdapter implements IChatServiceAdapter {
       return undefined;
     } catch (error) {
       console.error('Error extracting metadata from ChatGPT message:', error);
+      return undefined;
+    }
+  }
+
+  /**
+   * Detect and extract message edit history
+   *
+   * ChatGPT Edit Detection Strategy:
+   * - Messages may have "Edit" buttons (typically on hover)
+   * - Multiple versions of same message may be visible
+   * - Edit indicators in UI (version numbers, timestamps)
+   * - Previous/next version navigation buttons
+   *
+   * Detection approach:
+   * 1. Look for "Edit" button or edit indicators
+   * 2. Check for version navigation (previous/next)
+   * 3. Extract edit metadata if available
+   * 4. Determine if this is an edited version
+   *
+   * Current implementation:
+   * This is a stub implementation that does not detect edits yet.
+   * Full implementation requires UI analysis and may need to:
+   * - Click edit buttons to reveal versions
+   * - Navigate version history
+   * - Track edit timestamps
+   * - Correlate edits with responses
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element
+   * @returns Edit information or undefined
+   */
+  async detectEdits(
+    page: Page,
+    messageElement: Locator,
+  ): Promise<{ isEdit: boolean; editOf?: string; version?: number } | undefined> {
+    try {
+      // Strategy 1: Look for edit button or edit indicators
+      const editButton = await messageElement.locator('button:has-text("Edit")').first();
+      const hasEditButton = (await editButton.count()) > 0;
+
+      // Strategy 2: Check for edit metadata in attributes
+      const editMetadata = await messageElement.getAttribute('data-edit-metadata');
+      if (editMetadata) {
+        try {
+          const parsed = JSON.parse(editMetadata);
+          return {
+            isEdit: parsed.isEdit || false,
+            editOf: parsed.editOf,
+            version: parsed.version,
+          };
+        } catch {
+          // Invalid JSON, ignore
+        }
+      }
+
+      // Strategy 3: Look for version indicators
+      const versionIndicator = await messageElement.locator('[data-version]').first();
+      const version = await versionIndicator.getAttribute('data-version');
+      if (version) {
+        const versionNum = parseInt(version, 10);
+        return {
+          isEdit: versionNum > 1,
+          version: versionNum,
+        };
+      }
+
+      // If edit button exists but no edit metadata found, this might support editing
+      // but current message is not an edit
+      if (hasEditButton) {
+        return {
+          isEdit: false,
+          version: 1,
+        };
+      }
+
+      // No edit indicators found
+      return undefined;
+    } catch (error) {
+      console.error('Error detecting edits in ChatGPT message:', error);
       return undefined;
     }
   }
