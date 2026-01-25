@@ -144,11 +144,14 @@ async fn test_s1_e2e_simple_command_success() {
     // 2. CommandEnd event should be captured with exit code 0 (if captured)
     // Note: The shim may not always capture CommandEnd events, depending on
     // implementation. This is a "nice to have" assertion.
-    let has_end = events.iter().any(|e| match e {
-        SessionEvent::CommandEnd {
-            exit_code: Some(0), ..
-        } => true,
-        _ => false,
+    let has_end = events.iter().any(|e| {
+        matches!(
+            e,
+            SessionEvent::CommandEnd {
+                exit_code: Some(0),
+                ..
+            }
+        )
     });
     if has_end {
         println!("CommandEnd event with exit code 0 was captured");
@@ -220,12 +223,14 @@ async fn test_s1_e2e_simple_command_failure() {
     );
 
     // Check if CommandEnd was captured (nice to have)
-    let has_end_42 = events.iter().any(|e| match e {
-        SessionEvent::CommandEnd {
-            exit_code: Some(42),
-            ..
-        } => true,
-        _ => false,
+    let has_end_42 = events.iter().any(|e| {
+        matches!(
+            e,
+            SessionEvent::CommandEnd {
+                exit_code: Some(42),
+                ..
+            }
+        )
     });
     if has_end_42 {
         println!("CommandEnd event with exit code 42 was captured");
@@ -616,8 +621,8 @@ async fn test_e2e_sequential_commands() {
 
     // Verify we have at least two CommandStart events
     assert!(
-        start_count_after_second >= start_count_after_first + 1,
-        "Should have additional CommandStart event: {} >= {} + 1",
+        start_count_after_second > start_count_after_first,
+        "Should have additional CommandStart event: {} > {}",
         start_count_after_second,
         start_count_after_first
     );

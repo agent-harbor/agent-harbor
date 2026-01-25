@@ -28,6 +28,12 @@ use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
+use ah_agents::command_trace_bridge::{
+    CommandTraceBridge, CommandTraceBridgeConfig, shim_environment_vars,
+};
+use anyhow::Context;
+use tempfile::TempDir;
+
 use crate::view_model::task_execution::AgentActivityRow;
 use crate::{
     agent_session_loop::{AgentActivityParams, run_agent_activity_on_thread},
@@ -902,6 +908,244 @@ async fn spawn_task_event_forwarder(
     Some(tx)
 }
 
+/// Find the command trace shim for development builds AND production installations.
+///
+/// This unified function works in all contexts:
+/// - Development: cargo run from target/debug or target/release
+/// - Testing: cargo test (Justfile pre-builds shim)
+/// - Production: installed binaries with shim in standard locations
+///
+/// Search order:
+/// 1. AH_COMMAND_TRACE_SHIM environment variable (explicit override)
+/// 2. Development build detection (if exe in target/debug or target/release)
+/// 3. Production installation (same dir as exe, then system lib paths)
+///
+/// Returns None if the shim is not found (graceful fallback, no build invocation).
+fn find_installed_shim() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    const SHIM_NAME: &str = "libah_command_trace_shim.so";
+    #[cfg(target_os = "macos")]
+    const SHIM_NAME: &str = "libah_command_trace_shim.dylib";
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const SHIM_NAME: &str = "libah_command_trace_shim.so";
+
+    // Prefix pattern for finding the shim in deps/ directory
+    // Cargo may append hash like: libah_command_trace_shim-abc123.so
+    #[cfg(target_os = "linux")]
+    const SHIM_PREFIX: &str = "libah_command_trace_shim";
+    #[cfg(target_os = "macos")]
+    const SHIM_PREFIX: &str = "libah_command_trace_shim";
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const SHIM_PREFIX: &str = "libah_command_trace_shim";
+
+    // 1. Check environment variable override (works in all contexts)
+    if let Ok(path) = std::env::var("AH_COMMAND_TRACE_SHIM") {
+        let shim_path = PathBuf::from(path);
+        if shim_path.exists() {
+            tracing::debug!(path = %shim_path.display(), "Found shim via AH_COMMAND_TRACE_SHIM");
+            return Some(shim_path);
+        }
+        tracing::warn!(
+            path = %shim_path.display(),
+            "AH_COMMAND_TRACE_SHIM set but file not found"
+        );
+    }
+
+    let exe_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::debug!(error = %e, "Could not determine current executable path");
+            return None;
+        }
+    };
+
+    let exe_dir = match exe_path.parent() {
+        Some(d) => d,
+        None => {
+            tracing::debug!("Could not determine executable directory");
+            return None;
+        }
+    };
+
+    // 2. Development build detection: check if exe is in target/debug or target/release
+    let exe_dir_name = exe_dir.file_name().and_then(|n| n.to_str());
+    let is_dev_build = matches!(exe_dir_name, Some("debug") | Some("release"));
+
+    if is_dev_build {
+        // In development, shim is in ./deps/ subdirectory
+        let deps_dir = exe_dir.join("deps");
+        if let Ok(entries) = std::fs::read_dir(&deps_dir) {
+            // Find shim by prefix (handles cargo hash suffixes)
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with(SHIM_PREFIX) && path.is_file() {
+                        tracing::debug!(
+                            path = %path.display(),
+                            "Found shim in development build deps/"
+                        );
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        tracing::debug!(
+            deps_dir = %deps_dir.display(),
+            "Development build detected but shim not found in deps/ - run 'cargo build -p ah-command-trace-shim'"
+        );
+    }
+
+    // 3. Production installation: check alongside executable
+    let shim_path = exe_dir.join(SHIM_NAME);
+    if shim_path.exists() {
+        tracing::debug!(path = %shim_path.display(), "Found shim alongside executable");
+        return Some(shim_path);
+    }
+
+    // 4. Check standard system library paths (production only)
+    #[cfg(target_os = "linux")]
+    let lib_dirs = vec![
+        PathBuf::from("/usr/lib"),
+        PathBuf::from("/usr/local/lib"),
+        PathBuf::from("/usr/lib/x86_64-linux-gnu"),
+    ];
+    #[cfg(target_os = "macos")]
+    let lib_dirs = vec![
+        PathBuf::from("/usr/local/lib"),
+        PathBuf::from("/opt/homebrew/lib"),
+    ];
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let lib_dirs: Vec<PathBuf> = vec![];
+
+    for dir in lib_dirs {
+        let shim_path = dir.join(SHIM_NAME);
+        if shim_path.exists() {
+            tracing::debug!(path = %shim_path.display(), "Found shim in system library path");
+            return Some(shim_path);
+        }
+    }
+
+    tracing::debug!(
+        exe_dir = %exe_dir.display(),
+        "Command trace shim not found - command tracing will be disabled"
+    );
+    None
+}
+
+/// Set up command tracing infrastructure if task_manager_socket is configured.
+///
+/// Returns (bridge, env_vars, event_rx, temp_dir):
+/// - bridge: CommandTraceBridge instance (or None if shim not found)
+/// - env_vars: Environment variables to pass to agent (LD_PRELOAD, etc.)
+/// - event_rx: Receiver for command trace events (or None if no bridge)
+/// - temp_dir: Temporary directory for socket (kept alive for bridge lifetime)
+async fn setup_command_tracing() -> anyhow::Result<(
+    Option<CommandTraceBridge>,
+    Vec<(String, String)>,
+    Option<tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>>,
+    Option<TempDir>,
+)> {
+    // Find shim library
+    let shim_path = match find_installed_shim() {
+        Some(path) => path,
+        None => {
+            tracing::debug!("Command trace shim not found, command tracing disabled");
+            return Ok((None, Vec::new(), None, None));
+        }
+    };
+
+    // Create temp directory for socket
+    let temp_dir =
+        TempDir::new().context("Failed to create temp directory for command trace socket")?;
+    let socket_path = temp_dir.path().join("cmdtrace.sock");
+
+    // Create broadcast channel for events
+    let (event_tx, event_rx) = tokio::sync::broadcast::channel(1024);
+
+    // Start CommandTraceBridge
+    let config = CommandTraceBridgeConfig {
+        socket_path: socket_path.clone(),
+    };
+    let bridge = CommandTraceBridge::start(config, event_tx).await?;
+
+    // Get shim environment variables
+    let shim_vars = shim_environment_vars(&socket_path, &shim_path);
+
+    tracing::info!(
+        socket_path = %socket_path.display(),
+        shim_path = %shim_path.display(),
+        "Command tracing enabled"
+    );
+
+    Ok((Some(bridge), shim_vars, Some(event_rx), Some(temp_dir)))
+}
+
+/// Spawn a forwarder task that forwards CommandTrace events to the task manager socket.
+///
+/// This function follows the same pattern as spawn_task_event_forwarder but for
+/// command trace events from the shim.
+fn spawn_command_trace_forwarder(
+    mut event_rx: tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>,
+    socket_path: String,
+    session_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        match tokio::net::UnixStream::connect(&socket_path).await {
+            Ok(stream) => {
+                let (mut reader, mut writer) = stream.into_split();
+
+                // Send session ID handshake
+                let len = session_id.len() as u32;
+                if writer.write_all(&len.to_le_bytes()).await.is_err()
+                    || writer.write_all(session_id.as_bytes()).await.is_err()
+                {
+                    tracing::warn!("command-trace forwarder failed to send session id handshake");
+                    return;
+                }
+
+                // Spawn reader task to handle server responses
+                tokio::spawn(async move {
+                    loop {
+                        match TaskManagerMessage::read_from(&mut reader).await {
+                            Ok(_) => continue,
+                            Err(err) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "command-trace forwarder reader ended"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                // Forward events from command trace bridge to task manager
+                while let Ok(core_event) = event_rx.recv().await {
+                    // Convert CoreSessionEvent to ah_rest_api_contract SessionEvent
+                    if let Some(session_event) =
+                        task_event_to_session_event(&session_id, &core_event)
+                    {
+                        let msg = TaskManagerMessage::SessionEvent(session_event);
+                        if let Err(err) = msg.write_to(&mut writer).await {
+                            tracing::warn!(error = %err, "failed to forward command trace event");
+                            break;
+                        }
+                    }
+                }
+
+                tracing::debug!("Command trace forwarder ended");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %socket_path,
+                    error = %err,
+                    "command-trace forwarder could not connect to task manager socket"
+                );
+            }
+        }
+    })
+}
+
 /// Run an ACP client session and replay the collected activity in the TUI.
 pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Avoid job-control stop signals when running in headless/test environments where the
@@ -1017,6 +1261,14 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         None
     };
 
+    // Set up command tracing if task_manager_socket is configured
+    let (command_trace_bridge, shim_env_vars, event_rx, _trace_temp_dir) =
+        if config.task_manager_socket.is_some() {
+            setup_command_tracing().await?
+        } else {
+            (None, Vec::new(), None, None)
+        };
+
     // Create TuiSessionConfig from AcpClientConfig
     let cwd = std::env::current_dir()?;
     let session_config = ah_agents::tui_session::TuiSessionConfig::builder()
@@ -1024,6 +1276,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         .workspace_dir(cwd.clone())
         .pty_cols(120)
         .pty_rows(40)
+        .agent_env_vars(shim_env_vars)
         .build();
 
     // Apply session_home if provided (for credential isolation)
@@ -1084,6 +1337,18 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     } else {
         None
     };
+
+    // Start command trace event forwarder if we have an event receiver
+    let _command_trace_forwarder =
+        if let (Some(event_rx), Some(socket_path)) = (event_rx, &config.task_manager_socket) {
+            Some(spawn_command_trace_forwarder(
+                event_rx,
+                socket_path.to_string_lossy().to_string(),
+                socket_session_id.clone(),
+            ))
+        } else {
+            None
+        };
 
     // Writer for basic-text mode that handles streaming output
     let mut basic_text_writer = BasicTextWriter::new();
@@ -1198,6 +1463,12 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Stop the session gracefully
     tracing::debug!("Stopping TuiAcpSession");
     session.stop().await?;
+
+    // Cleanup command trace bridge if it was started
+    if let Some(bridge) = command_trace_bridge {
+        tracing::debug!("Shutting down command trace bridge");
+        bridge.shutdown().await;
+    }
 
     // Drop activity sender to close the stream
     drop(activity_tx);

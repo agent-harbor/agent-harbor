@@ -262,6 +262,7 @@ impl SessionRunner {
             event_cache_size: 0,
             sandbox_config: self.config.sandbox_config.clone(),
             task_manager_socket: None,
+            agent_env_vars: Vec::new(),
         };
 
         info!(session_id = %session_id, "Creating ACP agent session");

@@ -76,6 +76,10 @@ pub struct TuiSessionConfig {
 
     /// ACP protocol version (default: 1)
     pub protocol_version: u64,
+
+    /// Optional environment variables to pass to the agent subprocess
+    /// Used for command tracing (LD_PRELOAD, AH_CMDTRACE_SOCKET) and other integrations
+    pub agent_env_vars: Vec<(String, String)>,
 }
 
 impl Default for TuiSessionConfig {
@@ -89,6 +93,7 @@ impl Default for TuiSessionConfig {
             pty_rows: 40,
             session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
             protocol_version: 1,
+            agent_env_vars: Vec::new(),
         }
     }
 }
@@ -114,6 +119,7 @@ impl TuiSessionConfig {
             backlog_size: 0,           // TUI doesn't need broadcast/backlog
             event_cache_size: 0,       // TUI consumes events directly
             task_manager_socket: None, // TUI doesn't use task manager socket by default
+            agent_env_vars: self.agent_env_vars.clone(),
         }
     }
 }
@@ -128,6 +134,7 @@ pub struct TuiSessionConfigBuilder {
     pty_rows: Option<u16>,
     session_socket_dir: Option<PathBuf>,
     protocol_version: Option<u64>,
+    agent_env_vars: Option<Vec<(String, String)>>,
 }
 
 impl TuiSessionConfigBuilder {
@@ -173,6 +180,12 @@ impl TuiSessionConfigBuilder {
         self
     }
 
+    /// Set environment variables to pass to the agent subprocess
+    pub fn agent_env_vars(mut self, vars: Vec<(String, String)>) -> Self {
+        self.agent_env_vars = Some(vars);
+        self
+    }
+
     /// Build the TuiSessionConfig
     pub fn build(self) -> TuiSessionConfig {
         let defaults = TuiSessionConfig::default();
@@ -184,6 +197,7 @@ impl TuiSessionConfigBuilder {
             pty_rows: self.pty_rows.unwrap_or(defaults.pty_rows),
             session_socket_dir: self.session_socket_dir.unwrap_or(defaults.session_socket_dir),
             protocol_version: self.protocol_version.unwrap_or(defaults.protocol_version),
+            agent_env_vars: self.agent_env_vars.unwrap_or(defaults.agent_env_vars),
         }
     }
 }

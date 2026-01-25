@@ -614,6 +614,7 @@ mod tests {
             session_socket_grace_period_ms: 5000,
             backlog_size: 0,
             event_cache_size: 0,
+            agent_env_vars: Vec::new(),
         }
     }
 

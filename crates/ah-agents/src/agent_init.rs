@@ -60,6 +60,10 @@ pub struct AgentInitConfig {
     /// Optional request ID for the initialize request (defaults to 99999)
     /// Some callers may want to use a specific ID for tracking purposes
     pub request_id: Option<i64>,
+
+    /// Optional environment variables to pass to the agent subprocess
+    /// Used for command tracing (LD_PRELOAD, AH_CMDTRACE_SOCKET) and other integrations
+    pub env_vars: Vec<(String, String)>,
 }
 
 impl AgentInitConfig {
@@ -69,6 +73,7 @@ impl AgentInitConfig {
     /// - Protocol version: 1
     /// - Client capabilities: basic ACP capabilities (no image/audio/embeddedContext)
     /// - Request ID: 99999
+    /// - Environment variables: empty
     pub fn new() -> Self {
         Self {
             protocol_version: 1,
@@ -78,6 +83,7 @@ impl AgentInitConfig {
                 "loadSession": false
             }),
             request_id: None,
+            env_vars: Vec::new(),
         }
     }
 
@@ -96,6 +102,12 @@ impl AgentInitConfig {
     /// Set a custom request ID for the initialize request.
     pub fn request_id(mut self, id: i64) -> Self {
         self.request_id = Some(id);
+        self
+    }
+
+    /// Set environment variables to pass to the agent subprocess.
+    pub fn env_vars(mut self, vars: Vec<(String, String)>) -> Self {
+        self.env_vars = vars;
         self
     }
 }
@@ -172,6 +184,7 @@ pub async fn spawn_and_initialize(
     // Spawn the agent subprocess with piped stdin/stdout
     let mut child = Command::new(&command.binary)
         .args(&command.args)
+        .envs(config.env_vars.iter().cloned())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
