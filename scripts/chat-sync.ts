@@ -21,6 +21,7 @@
  *   npx ts-node scripts/chat-sync.ts download chatgpt --workers 3
  *   npx ts-node scripts/chat-sync.ts sync gemini
  *   npx ts-node scripts/chat-sync.ts sync gemini --incremental --workers 2
+ *   npx ts-node scripts/chat-sync.ts sync deepseek
  *   npx ts-node scripts/chat-sync.ts resume grok
  *   npx ts-node scripts/chat-sync.ts stats claude
  *   npx ts-node scripts/chat-sync.ts migrate chatgpt --dry-run
@@ -41,6 +42,7 @@ import { ChatGPTAdapter } from './extractors/chatgpt-adapter.js';
 import { ClaudeAdapter } from './extractors/claude-adapter.js';
 import { GeminiAdapter } from './extractors/gemini-adapter.js';
 import { GrokAdapter } from './extractors/grok-adapter.js';
+import { DeepSeekAdapter } from './extractors/deepseek-adapter.js';
 import type { WorkerConfig, WorkerMessage } from './download-worker.js';
 import {
   migrateLegacyExports,
@@ -440,6 +442,7 @@ const adapters: Record<string, IChatServiceAdapter> = {
   claude: new ClaudeAdapter(),
   gemini: new GeminiAdapter(),
   grok: new GrokAdapter(),
+  deepseek: new DeepSeekAdapter(),
 };
 
 // =============================================================================
