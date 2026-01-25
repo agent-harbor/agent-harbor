@@ -763,9 +763,93 @@ M-Grok-0 (Login Verification)
     +---> M-Grok-9 (Grok Imagine)
 ```
 
+## Maildir Export Advanced Features
+
+The following advanced features extend the Maildir-based chat export system. See [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) for detailed specifications.
+
+### M-Grok-Export-Incr: Incremental Updates
+
+**Applicable**: ✅ Yes
+
+**Requirements**:
+
+- Track `messageCount` and `lastSyncedAt` in Maildir metadata
+- Detect new messages in existing conversations
+- Detect new conversation threads
+- Support `--incremental` flag in chat-sync.ts
+
+**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in Cloud-Automation.status.md
+
+---
+
+### M-Grok-Export-Files: File Attachments
+
+**Applicable**: ✅ Yes (FileUpload feature supported)
+
+**Requirements**:
+
+- Download images, PDFs, documents from conversation messages
+- Store in `attachments/{chatid}/` subdirectory
+- Include attachment metadata (filename, path, type, size, URL) in JSON
+- Handle inline images and document references
+
+**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in Cloud-Automation.status.md
+
+---
+
+### M-Grok-Export-Canvas: Canvas/Artifacts
+
+**Applicable**: ❌ No (Grok does not have Canvas or Artifacts features)
+
+**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in Cloud-Automation.status.md
+
+---
+
+### M-Grok-Export-Thoughts: Think Mode & DeepSearch Sources
+
+**Applicable**: ✅ Yes (ExtendedThinking and DeepResearch features)
+
+**Requirements**:
+
+- Extract Think Mode reasoning content ("quasarflux" thinking)
+- Extract DeepSearch source citations
+- Extract real-time X/Twitter data references
+- Map to email headers (X-Reasoning, X-Sources, X-Search-Query)
+- Include search queries and X data context in metadata
+
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+
+**Grok-Specific Notes**:
+
+- Think Mode available for free (uses "quasarflux" reasoning)
+- Shows step-by-step thinking process
+- DeepSearch provides multi-source search with citations
+- Real-time X/Twitter data integration unique to Grok
+- Access to recent posts, trending topics, user mentions
+- Think Mode can be toggled per conversation
+
+---
+
+### M-Grok-Export-Branches: Message Edit Branches
+
+**Applicable**: ✅ Yes (message editing supported)
+
+**Requirements**:
+
+- Track message edit history
+- Implement email threading model (Message-ID, In-Reply-To, References)
+- Store each message version as separate .eml file
+- Create index.json with conversation tree structure
+- Support multi-level branching
+
+**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in Cloud-Automation.status.md
+
+---
+
 ## References
 
 - [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
 - [Grok.status.md](../../../../../../specs/Public/Cloud-Providers/Grok.status.md) - Status tracking
+- [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) - Advanced export features
 - [xAI Grok](https://x.ai/grok) - Official Grok page
 - [Grok Model Card](https://data.x.ai/) - Model documentation

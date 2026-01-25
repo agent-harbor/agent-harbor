@@ -1005,9 +1005,119 @@ M-Claude-0 (Login Verification)
     +---> M-Claude-11 (Chat Export)
 ```
 
+## Maildir Export Advanced Features
+
+The following advanced features extend the Maildir-based chat export system. See [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) for detailed specifications.
+
+### M-Claude-Export-Incr: Incremental Updates
+
+**Applicable**: ✅ Yes
+
+**Requirements**:
+
+- Track `messageCount` and `lastSyncedAt` in Maildir metadata
+- Detect new messages in existing conversations
+- Detect new conversation threads
+- Support `--incremental` flag in chat-sync.ts
+
+**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in Cloud-Automation.status.md
+
+---
+
+### M-Claude-Export-Files: File Attachments
+
+**Applicable**: ✅ Yes (FileUpload feature supported)
+
+**Requirements**:
+
+- Download images, PDFs, documents from conversation messages
+- Store in `attachments/{chatid}/` subdirectory
+- Include attachment metadata (filename, path, type, size, URL) in JSON
+- Handle inline images and document references
+
+**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in Cloud-Automation.status.md
+
+---
+
+### M-Claude-Export-Artifacts: Artifacts
+
+**Applicable**: ✅ Yes (Artifacts feature supported)
+
+**Requirements**:
+
+- Detect Artifacts in conversation responses
+- Extract Artifact content and metadata (type, title, code, etc.)
+- Store in `artifacts/{chatid}/` subdirectory with version history
+- Link Artifacts to messages in JSON metadata
+- Support multiple Artifact types (code, documents, HTML, SVG, Mermaid, React)
+
+**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in Cloud-Automation.status.md
+
+**Claude-Specific Notes**:
+
+- Artifacts are split-screen previews (not editable like Canvas)
+- Available for all users (Free, Pro, Max)
+- Support multiple Artifact types:
+  - Code (syntax-highlighted)
+  - Documents (markdown)
+  - HTML/CSS/JS (interactive previews)
+  - SVG (vector graphics)
+  - Mermaid (diagrams)
+  - React (live component preview)
+- Track Artifact revisions within same conversation
+
+---
+
+### M-Claude-Export-Thoughts: Extended Thinking & Sources
+
+**Applicable**: ✅ Yes (ExtendedThinking feature for Pro/Max)
+
+**Requirements**:
+
+- Extract extended thinking content from responses
+- Extract source citations and references
+- Map to email headers (X-Reasoning, X-Sources, X-Tool-Use)
+- Include thinking budget information in metadata
+
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+
+**Claude-Specific Notes**:
+
+- Extended thinking available for Pro/Max users
+- Thinking shown in expandable "Thinking" section
+- Token budget configurable (1,024 - 128,000 tokens)
+- Claude 4 models return summarized thinking by default
+- Claude 3.7 Sonnet returns full thinking output
+- Streams `thinking_delta` events separately from `text_delta`
+
+---
+
+### M-Claude-Export-Branches: Message Edit Branches
+
+**Applicable**: ✅ Yes (message editing supported)
+
+**Requirements**:
+
+- Track message edit history
+- Implement email threading model (Message-ID, In-Reply-To, References)
+- Store each message version as separate .eml file
+- Create index.json with conversation tree structure
+- Support multi-level branching
+
+**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in Cloud-Automation.status.md
+
+**Claude-Specific Notes**:
+
+- Claude allows editing user messages
+- Edits create conversation branches
+- Each branch preserves full context
+
+---
+
 ## References
 
 - [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
 - [Claude-Code-Web.status.md](../../../../../../specs/Public/Cloud-Providers/Claude-Code-Web.status.md) - Status tracking
+- [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) - Advanced export features
 - [Claude Documentation](https://docs.claude.com) - Official documentation
 - [Extended Thinking](https://docs.claude.com/en/docs/build-with-claude/extended-thinking) - Thinking mode docs

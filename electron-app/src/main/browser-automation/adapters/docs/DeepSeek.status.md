@@ -234,6 +234,16 @@ npx ts-node scripts/chat-sync.ts sync deepseek --limit 3
 - Shared interfaces: `scripts/chat-export-interfaces.ts`
 - Investigation guide: `docs/Chat-Export-Investigation-Guide.md`
 
+**Advanced Export Features** (see [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) Phases 4-8):
+
+After basic chat export is working, implement these advanced features:
+
+1. **Incremental Updates** (M-Export-Incr): Track messageCount/lastSyncedAt, detect new messages and chats
+2. **File Attachments** (M-Export-Files): Download and archive files if DeepSeek supports file uploads
+3. **Canvas/Artifacts** (M-Export-Canvas): Not applicable (DeepSeek does not have this feature)
+4. **Thoughts/Sources** (M-Export-Thoughts): Extract reasoning/thinking if available, map to X-headers
+5. **Message Branches** (M-Export-Branches): Track message edit history using email threading model
+
 ---
 
 ## Technical Notes
