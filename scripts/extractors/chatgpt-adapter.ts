@@ -63,7 +63,7 @@ export class ChatGPTAdapter implements IChatServiceAdapter {
           service: this.config.name,
           discoveredAt: new Date().toISOString(),
         });
-      } catch (error) {
+      } catch {
         // Skip invalid links
       }
     }
@@ -74,7 +74,7 @@ export class ChatGPTAdapter implements IChatServiceAdapter {
   /**
    * Extract messages from a ChatGPT chat
    */
-  async extractMessages(page: Page, metadata: ChatMetadata): Promise<ChatMessage[]> {
+  async extractMessages(page: Page, _metadata: ChatMetadata): Promise<ChatMessage[]> {
     const messages: ChatMessage[] = [];
 
     const messageElements = page.locator('[data-message-author-role]');
@@ -96,5 +96,90 @@ export class ChatGPTAdapter implements IChatServiceAdapter {
     }
 
     return messages;
+  }
+
+  /**
+   * Scroll through chat to load all messages (handles lazy loading)
+   * Scrolls to top first to load oldest messages, then scrolls down to ensure all are loaded
+   */
+  private async scrollChatToLoadAllMessages(page: Page): Promise<void> {
+    console.log('  Scrolling to top of chat...');
+
+    let previousHeight = 0;
+    let stableIterations = 0;
+
+    // Scroll up to load older messages
+    for (let i = 0; i < 30; i++) {
+      const scrollHeight = (await page.evaluate(`
+        (() => {
+          const main = document.querySelector('main') || document.body;
+          main.scrollTop = 0;
+          return main.scrollHeight;
+        })()
+      `)) as number;
+
+      if (scrollHeight === previousHeight) {
+        stableIterations++;
+        if (stableIterations >= 3) {
+          break;
+        }
+      } else {
+        stableIterations = 0;
+      }
+
+      previousHeight = scrollHeight;
+      await page.waitForTimeout(1000);
+    }
+
+    // Now scroll down to ensure all messages are loaded
+    console.log('  Scrolling down through chat...');
+    previousHeight = 0;
+    stableIterations = 0;
+
+    for (let i = 0; i < 50; i++) {
+      const scrollHeight = (await page.evaluate(`
+        (() => {
+          const main = document.querySelector('main') || document.body;
+          main.scrollTop = main.scrollHeight;
+          return main.scrollHeight;
+        })()
+      `)) as number;
+
+      if (scrollHeight === previousHeight) {
+        stableIterations++;
+        if (stableIterations >= 3) {
+          break;
+        }
+      } else {
+        stableIterations = 0;
+      }
+
+      previousHeight = scrollHeight;
+      await page.waitForTimeout(1000);
+    }
+
+    // Final scroll to very top to reset view
+    await page.evaluate(`
+      (() => {
+        const main = document.querySelector('main') || document.body;
+        main.scrollTop = 0;
+      })()
+    `);
+    await page.waitForTimeout(500);
+  }
+
+  /**
+   * Load chat and extract all messages with proper scrolling support
+   * This ensures all messages are loaded before extraction
+   */
+  async loadAndExtractMessages(page: Page, metadata: ChatMetadata): Promise<ChatMessage[]> {
+    // Wait for initial hydration
+    await page.waitForTimeout(2000);
+
+    // Scroll through the chat to load all messages (handles lazy loading / infinite scroll)
+    await this.scrollChatToLoadAllMessages(page);
+
+    // Extract messages
+    return await this.extractMessages(page, metadata);
   }
 }
