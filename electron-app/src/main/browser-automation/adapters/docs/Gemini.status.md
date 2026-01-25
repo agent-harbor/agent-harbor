@@ -629,8 +629,104 @@ M-Gemini-0 (Login Verification)
     +---> M-Gemini-9 (Workspace Integration)
 ```
 
+## Maildir Export Advanced Features
+
+The following advanced features extend the Maildir-based chat export system. See [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) for detailed specifications.
+
+### M-Gemini-Export-Incr: Incremental Updates
+
+**Applicable**: ✅ Yes
+
+**Requirements**:
+
+- Track `messageCount` and `lastSyncedAt` in Maildir metadata
+- Detect new messages in existing conversations
+- Detect new conversation threads
+- Support `--incremental` flag in chat-sync.ts
+
+**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in Cloud-Automation.status.md
+
+---
+
+### M-Gemini-Export-Files: File Attachments
+
+**Applicable**: ✅ Yes (FileUpload feature supported)
+
+**Requirements**:
+
+- Download images, PDFs, documents from conversation messages
+- Store in `attachments/{chatid}/` subdirectory
+- Include attachment metadata (filename, path, type, size, URL) in JSON
+- Handle inline images and document references
+
+**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in Cloud-Automation.status.md
+
+---
+
+### M-Gemini-Export-Canvas: Canvas Documents
+
+**Applicable**: ✅ Yes (Canvas feature for Advanced tier)
+
+**Requirements**:
+
+- Detect Canvas documents in conversation responses
+- Extract Canvas content and metadata
+- Store in `canvas/{chatid}/` subdirectory with version history
+- Link Canvas documents to messages in JSON metadata
+
+**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in Cloud-Automation.status.md
+
+**Gemini-Specific Notes**:
+
+- Canvas available for Advanced tier users
+- Supports collaborative editing similar to ChatGPT Canvas
+
+---
+
+### M-Gemini-Export-Thoughts: Deep Think & Research Sources
+
+**Applicable**: ✅ Yes (ExtendedThinking and DeepResearch features)
+
+**Requirements**:
+
+- Extract Deep Think reasoning content
+- Extract Deep Research plan and progress
+- Extract source citations from searches
+- Map to email headers (X-Reasoning, X-Sources, X-Research-Plan)
+- Include search queries and research steps in metadata
+
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+
+**Gemini-Specific Notes**:
+
+- Deep Think mode available for Advanced/Ultra tiers
+- Deep Research creates multi-step research plans
+- Shows thinking panel with progress
+- Streams questions and answers iteratively
+- Provides extensive source citations
+- Can run in background mode
+
+---
+
+### M-Gemini-Export-Branches: Message Edit Branches
+
+**Applicable**: ✅ Yes (message editing supported)
+
+**Requirements**:
+
+- Track message edit history
+- Implement email threading model (Message-ID, In-Reply-To, References)
+- Store each message version as separate .eml file
+- Create index.json with conversation tree structure
+- Support multi-level branching
+
+**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in Cloud-Automation.status.md
+
+---
+
 ## References
 
 - [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
 - [Gemini.status.md](../../../../../../specs/Public/Cloud-Providers/Gemini.status.md) - Status tracking
+- [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) - Advanced export features
 - [Gemini Deep Research](https://ai.google.dev/gemini-api/docs/deep-research) - Deep Research API docs

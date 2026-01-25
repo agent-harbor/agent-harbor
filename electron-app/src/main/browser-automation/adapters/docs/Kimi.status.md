@@ -244,6 +244,22 @@ npx ts-node scripts/chat-sync.ts sync kimi --limit 3
 - Shared interfaces: `scripts/chat-export-interfaces.ts`
 - Investigation guide: `docs/Chat-Export-Investigation-Guide.md`
 
+**Advanced Export Features** (see [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) Phases 4-8):
+
+After basic chat export is working, implement these advanced features:
+
+1. **Incremental Updates** (M-Export-Incr): Track messageCount/lastSyncedAt, detect new messages and chats
+2. **File Attachments** (M-Export-Files): Download PDFs, DOCX, images, etc. (Kimi supports document upload)
+3. **Canvas/Artifacts** (M-Export-Canvas): Not applicable (Kimi does not have this feature)
+4. **Thoughts/Sources** (M-Export-Thoughts): Extract agent reasoning if available, web search sources, map to X-headers
+5. **Message Branches** (M-Export-Branches): Track message edit history using email threading model
+
+**Kimi-Specific Notes**:
+
+- Long-context messages (up to 200k tokens) must be preserved correctly
+- Chinese characters must be preserved in UTF-8 encoding
+- Web page analysis citations should be extracted as sources
+
 ---
 
 ## Technical Notes

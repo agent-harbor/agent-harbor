@@ -307,6 +307,31 @@ Each adapter has incremental milestones with automated tests. See design documen
 | M-Export-5                          | 🚧 Pending  | DeepSeek export implementation               | —                            |
 | M-Export-6                          | 🚧 Pending  | Kimi export implementation                   | —                            |
 | M-Export-7                          | 🚧 Pending  | chat.z.ai export implementation              | —                            |
+| **Phase 4: Incremental Updates**    |             |                                              |                              |
+| M-Export-Incr-0                     | 🚧 Pending  | Design incremental update strategy           | —                            |
+| M-Export-Incr-1                     | 🚧 Pending  | Track message counts and last update times   | —                            |
+| M-Export-Incr-2                     | 🚧 Pending  | Detect and download new messages             | —                            |
+| M-Export-Incr-3                     | 🚧 Pending  | Update existing chats in cur/                | —                            |
+| **Phase 5: File Attachments**       |             |                                              |                              |
+| M-Export-Files-0                    | 🚧 Pending  | Design file storage structure                | —                            |
+| M-Export-Files-1                    | 🚧 Pending  | Extract and download files per service       | —                            |
+| M-Export-Files-2                    | 🚧 Pending  | Store files with proper metadata             | —                            |
+| M-Export-Files-3                    | 🚧 Pending  | Support images, PDFs, documents, etc.        | —                            |
+| **Phase 6: Canvas/Artifacts**       |             |                                              |                              |
+| M-Export-Canvas-0                   | 🚧 Pending  | Research Canvas/Artifacts per service        | —                            |
+| M-Export-Canvas-1                   | 🚧 Pending  | Extract Canvas/Artifacts content             | —                            |
+| M-Export-Canvas-2                   | 🚧 Pending  | Store as files with version history          | —                            |
+| M-Export-Canvas-3                   | 🚧 Pending  | Support interactive previews                 | —                            |
+| **Phase 7: Thoughts/Sources**       |             |                                              |                              |
+| M-Export-Thoughts-0                 | 🚧 Pending  | Design email mapping for thoughts/sources    | —                            |
+| M-Export-Thoughts-1                 | 🚧 Pending  | Extract agent reasoning/thinking             | —                            |
+| M-Export-Thoughts-2                 | 🚧 Pending  | Extract and preserve source links            | —                            |
+| M-Export-Thoughts-3                 | 🚧 Pending  | Represent as message metadata/headers        | —                            |
+| **Phase 8: Message Branches**       |             |                                              |                              |
+| M-Export-Branches-0                 | 🚧 Pending  | Design email threading for edit branches     | —                            |
+| M-Export-Branches-1                 | 🚧 Pending  | Track message edit history                   | —                            |
+| M-Export-Branches-2                 | 🚧 Pending  | Implement Message-ID/In-Reply-To headers     | —                            |
+| M-Export-Branches-3                 | 🚧 Pending  | Export full conversation tree                | —                            |
 
 **Maildir Architecture (M-Export-Mail-0 through M-Export-Mail-3)**:
 
@@ -381,6 +406,262 @@ Core interfaces used by all chat exporters:
 - Implementation: `scripts/chat-sync.ts`
 - Investigation Guide: `docs/Chat-Export-Investigation-Guide.md`
 - Maildir spec: <https://cr.yp.to/proto/maildir.html>
+
+---
+
+**Phase 4: Incremental Updates (M-Export-Incr-0 through M-Export-Incr-3)**:
+
+Support incremental synchronization to detect and download new content without re-downloading entire chat histories.
+
+**Goals**:
+
+- **New chat threads**: Discover chats created since last sync
+- **New messages**: Detect messages added to existing conversations
+- **Efficient updates**: Only download what changed, not full re-export
+
+**Approach**:
+
+1. Store `lastSyncedAt` timestamp and `messageCount` in chat metadata (in `cur/`)
+2. During discovery, check if chat exists in `cur/` via `ChatMaildir.isChatDownloaded()`
+3. For existing chats: Compare current message count with stored count
+4. If counts differ: Re-download and update chat in `cur/` (atomic replace)
+5. Track update history for auditability
+
+**Example Workflow**:
+
+```bash
+# Initial sync
+npx ts-node scripts/chat-sync.ts sync chatgpt
+
+# Later: incremental update (discovers new chats + updates existing)
+npx ts-node scripts/chat-sync.ts sync chatgpt --incremental
+```
+
+---
+
+**Phase 5: File Attachments (M-Export-Files-0 through M-Export-Files-3)**:
+
+Download and archive file attachments shared in chat conversations.
+
+**Goals**:
+
+- **Extract file metadata**: URLs, names, types, sizes from chat UI
+- **Download files**: Fetch and store locally alongside chat export
+- **Reference in metadata**: Link files to messages in JSON structure
+- **Support common types**: Images (PNG, JPG), PDFs, documents (DOCX, TXT), code files
+
+**Storage Structure**:
+
+```
+chat-exports/
+└── chatgpt/
+    └── cur/
+        ├── 1234567.chatid.chatgpt                    # Chat JSON
+        └── attachments/
+            └── chatid/
+                ├── image1.png
+                ├── document.pdf
+                └── code.py
+```
+
+**Metadata Format**:
+
+```json
+{
+  "metadata": { ... },
+  "messages": [
+    {
+      "role": "user",
+      "content": "Here's the image",
+      "attachments": [
+        {
+          "filename": "image1.png",
+          "path": "attachments/chatid/image1.png",
+          "type": "image/png",
+          "size": 102400,
+          "url": "https://..."
+        }
+      ]
+    }
+  ]
+}
+```
+
+---
+
+**Phase 6: Canvas/Artifacts (M-Export-Canvas-0 through M-Export-Canvas-3)**:
+
+Export interactive Canvas documents (ChatGPT) and Artifacts (Claude) as standalone files.
+
+**Background**:
+
+- **ChatGPT Canvas** ([launched Oct 2024](https://medium.com/@cognidownunder/chatgpt-4-0-canvas-vs-claude-3-5-artifacts-a-deep-dive-into-ai-workspaces-6afeecb1e093)): Side-by-side editing interface for text/code with version control
+- **Claude Artifacts** ([launched July 2024](https://altar.io/next-gen-of-human-ai-collaboration/)): Split-screen view with live code preview and interactive elements
+
+Both create **secondary documents** alongside the chat that should be exported as separate files.
+
+**Goals**:
+
+- **Detect Canvas/Artifacts**: Identify when chat contains Canvas/Artifact content
+- **Extract content**: Pull document/code with full formatting
+- **Store as files**: Save as `.html`, `.md`, `.py`, etc. based on content type
+- **Version history**: Track edits if service provides version history
+- **Link to messages**: Reference Canvas/Artifact from originating message
+
+**Storage Structure**:
+
+```
+chat-exports/
+└── chatgpt/
+    └── cur/
+        ├── 1234567.chatid.chatgpt                    # Chat JSON
+        └── canvas/
+            └── chatid/
+                ├── canvas-001.md                      # Markdown document
+                ├── canvas-001-v2.md                   # Version 2
+                └── canvas-002.html                    # HTML artifact
+```
+
+**Metadata Example**:
+
+```json
+{
+  "role": "assistant",
+  "content": "I've created a document for you",
+  "canvas": {
+    "id": "canvas-001",
+    "type": "markdown",
+    "path": "canvas/chatid/canvas-001.md",
+    "versions": [
+      { "version": 1, "path": "canvas/chatid/canvas-001.md" },
+      { "version": 2, "path": "canvas/chatid/canvas-001-v2.md" }
+    ]
+  }
+}
+```
+
+**References**:
+
+- [ChatGPT Canvas vs Claude Artifacts](https://medium.com/@cognidownunder/chatgpt-4-0-canvas-vs-claude-3-5-artifacts-a-deep-dive-into-ai-workspaces-6afeecb1e093)
+- [Canvas for coding comparison](https://blog.getbind.co/2024/10/04/what-is-chatgpt-canvas-how-does-it-compare-to-claude-ai-alternatives/)
+- [Next Gen AI Collaboration](https://altar.io/next-gen-of-human-ai-collaboration/)
+
+---
+
+**Phase 7: Thoughts/Sources (M-Export-Thoughts-0 through M-Export-Thoughts-3)**:
+
+Extract agent reasoning (thinking process) and sources used during response generation.
+
+**Background**:
+
+Many AI services show additional context when you click "Sources" or "Thinking" below messages:
+
+- **Claude**: Shows reasoning steps and web sources used
+- **ChatGPT**: Displays search results and references
+- **Perplexity**: Lists all sources with citations
+
+This is similar to **email threading metadata** (References, In-Reply-To headers) and **quoted text**.
+
+**Email Mapping**:
+
+| AI Concept     | Email Equivalent      | Implementation                                   |
+| -------------- | --------------------- | ------------------------------------------------ |
+| Agent thinking | X-Reasoning header    | Custom header with reasoning text                |
+| Sources        | References/See-Also   | List of URLs in X-Sources header                 |
+| Citations      | Quoted text (>)       | Inline citations in message content              |
+| Search queries | X-Search-Query header | Queries used to find information                 |
+| Tool calls     | X-Tool-Use header     | JSON of tool invocations (calculator, web, etc.) |
+
+**Metadata Example**:
+
+```json
+{
+  "role": "assistant",
+  "content": "Based on my research...",
+  "metadata": {
+    "thinking": "Let me search for the latest information on this topic...",
+    "sources": [
+      { "url": "https://example.com/article", "title": "Article Title" },
+      { "url": "https://research.org/paper", "title": "Research Paper" }
+    ],
+    "searches": ["latest AI developments 2025"],
+    "tools": [{ "name": "web_search", "query": "AI news" }]
+  }
+}
+```
+
+---
+
+**Phase 8: Message Branches (M-Export-Branches-0 through M-Export-Branches-3)**:
+
+Support message editing and conversation branches using email threading concepts.
+
+**Background**:
+
+AI chat services allow editing messages, which creates **conversation branches**:
+
+1. User sends message A
+2. Assistant responds with B
+3. User edits A → creates A', which gets response B'
+4. Now there are two branches: A→B and A'→B'
+5. Each branch can have further edits, creating a tree structure
+
+This maps **perfectly to email threading**!
+
+**Email Threading Model**:
+
+```
+Message-ID: <msg-001@chatgpt.com>        # Original message A
+Content: Original user question
+
+Message-ID: <msg-002@chatgpt.com>        # Assistant response B
+In-Reply-To: <msg-001@chatgpt.com>
+References: <msg-001@chatgpt.com>
+Content: Assistant answer based on A
+
+Message-ID: <msg-003@chatgpt.com>        # Edited version A'
+In-Reply-To: <msg-001@chatgpt.com>       # Child of A
+References: <msg-001@chatgpt.com>
+X-Edit-Of: <msg-001@chatgpt.com>         # Indicates this is an edit
+Content: Edited user question
+
+Message-ID: <msg-004@chatgpt.com>        # New response B'
+In-Reply-To: <msg-003@chatgpt.com>       # Child of A'
+References: <msg-001@chatgpt.com> <msg-003@chatgpt.com>
+Content: Assistant answer based on A'
+```
+
+**Maildir Storage**:
+
+Each message version is a **separate file** with proper threading headers:
+
+```
+chat-exports/
+└── chatgpt/
+    └── cur/
+        └── chatid/
+            ├── msg-001.eml     # Original message A
+            ├── msg-002.eml     # Response B (thread: A)
+            ├── msg-003.eml     # Edit A' (thread: A)
+            ├── msg-004.eml     # Response B' (thread: A → A')
+            └── index.json      # Thread index with tree structure
+```
+
+**Benefits**:
+
+- ✅ **Natural tree visualization**: Email clients show thread trees perfectly
+- ✅ **Standard format**: Uses RFC 5322 Message-ID/References headers
+- ✅ **Import to email**: Can import to Thunderbird, Gmail, etc.
+- ✅ **Preserves all versions**: No data loss from edits
+
+**Example Thread Tree** (as seen in email client):
+
+```
+└─ Original question (msg-001)
+   ├─ Assistant response (msg-002)
+   └─ Edited question (msg-003) [Edit]
+      └─ New assistant response (msg-004)
+```
 
 ---
 
