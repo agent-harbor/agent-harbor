@@ -17,7 +17,15 @@ import type {
   ChatMessage,
   AttachmentMetadata,
   CanvasMetadata,
+  MessageMetadata,
 } from '../chat-export-interfaces';
+import {
+  extractThinking,
+  extractSources,
+  extractSearchQueries,
+  extractToolInvocations,
+  extractInlineCitations,
+} from '../metadata-extractor';
 
 export class ClaudeAdapter implements IChatServiceAdapter {
   readonly config: ServiceConfig = {
@@ -548,5 +556,75 @@ export class ClaudeAdapter implements IChatServiceAdapter {
     }
 
     return artifacts;
+  }
+
+  /**
+   * Extract message metadata (thinking, sources, citations, tools)
+   *
+   * Claude Metadata Detection Strategy:
+   * - Thinking: Extended thinking mode (Claude Pro/Max), expandable sections
+   * - Sources: Source links shown in responses, expandable "View sources" sections
+   * - Citations: Numbered citations linking to sources
+   * - Search queries: May be shown in thinking sections
+   * - Tools: Analysis tool, web search capabilities
+   *
+   * Detection approach:
+   * 1. Look for thinking/reasoning indicators
+   *    - Extended thinking mode shows detailed reasoning
+   *    - May have "Thinking..." or "Analyzing..." text
+   *    - Expandable sections with thinking content
+   * 2. Extract sources from message
+   *    - Look for source links (URLs cited in response)
+   *    - Check for "View sources" or "Sources" sections
+   *    - May be inline or in separate expandable section
+   * 3. Parse citations from content
+   *    - Claude uses numbered citations
+   *    - Match citations to source list
+   * 4. Detect tool usage
+   *    - Analysis tool indicators
+   *    - Code execution (if enabled)
+   *
+   * References:
+   * - Extended thinking: https://www.anthropic.com/news/extended-thinking
+   * - Claude thinking process: https://docs.anthropic.com/en/docs/build-with-claude/thinking
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element
+   * @returns Message metadata or undefined
+   */
+  async extractMetadata(page: Page, messageElement: Locator): Promise<MessageMetadata | undefined> {
+    try {
+      // Extract all metadata components
+      const thinking = await extractThinking(page, messageElement);
+      const sources = await extractSources(page, messageElement);
+      const searches = await extractSearchQueries(page, messageElement);
+      const tools = await extractToolInvocations(page, messageElement);
+
+      // Extract inline citations from message content
+      const content = (await messageElement.textContent()) || '';
+      const citations = extractInlineCitations(content);
+
+      // Only return metadata if at least one field is present
+      if (
+        thinking ||
+        sources.length > 0 ||
+        searches.length > 0 ||
+        tools.length > 0 ||
+        citations.length > 0
+      ) {
+        return {
+          thinking,
+          sources: sources.length > 0 ? sources : undefined,
+          searches: searches.length > 0 ? searches : undefined,
+          tools: tools.length > 0 ? tools : undefined,
+          citations: citations.length > 0 ? citations : undefined,
+        };
+      }
+
+      return undefined;
+    } catch (error) {
+      console.error('Error extracting metadata from Claude message:', error);
+      return undefined;
+    }
   }
 }
