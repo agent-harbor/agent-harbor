@@ -10,9 +10,9 @@ This document tracks the implementation status of the CLI Cloud Automation funct
 
 **Testing Strategy**: Before targeting live provider UIs, we stand up lightweight mock websites that mirror the required DOM flows. Playwright runs against these mock sites in CI to validate navigation, submission, streaming, and adapter decoding deterministically (no external network, no third-party drift). Once stable, the same flows are exercised against real providers with feature flags. Mock site assets live in `tests/tools/mock-cloud-agent-service`.
 
-**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ All chat service adapters complete (ChatGPT, Claude, Gemini, Grok) with mock-based tests. 🚧 Live integration tests pending (M-Live-\*). 🚧 Coding agent adapters pending.
+**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ All chat service adapters complete (ChatGPT, Claude, Gemini, Grok) with mock-based tests. ✅ Chat export utility complete for ChatGPT, Claude, Gemini, Grok. 🚧 Live integration tests pending (M-Live-\*). 🚧 Coding agent adapters pending. 🚧 Additional chat services pending (DeepSeek, Kimi, chat.z.ai).
 
-**Last Updated**: 2026-01-23
+**Last Updated**: 2026-01-25
 
 ---
 
@@ -24,12 +24,15 @@ This infrastructure supports automation of two categories of AI services:
 
 Used by the research agent in [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) for external AI queries.
 
-| Service           | Domain            | Status File                                                                                         |
-| ----------------- | ----------------- | --------------------------------------------------------------------------------------------------- |
-| **ChatGPT**       | chatgpt.com       | [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) |
-| **Claude.ai**     | claude.ai         | [Claude.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md)   |
-| **Google Gemini** | gemini.google.com | [Gemini.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md)   |
-| **xAI Grok**      | grok.com          | [Grok.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md)       |
+| Service           | Domain            | Status File                                                                                           |
+| ----------------- | ----------------- | ----------------------------------------------------------------------------------------------------- |
+| **ChatGPT**       | chatgpt.com       | [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md)   |
+| **Claude.ai**     | claude.ai         | [Claude.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md)     |
+| **Google Gemini** | gemini.google.com | [Gemini.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md)     |
+| **xAI Grok**      | grok.com          | [Grok.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md)         |
+| **DeepSeek**      | chat.deepseek.com | [DeepSeek.status.md](../../electron-app/src/main/browser-automation/adapters/docs/DeepSeek.status.md) |
+| **Kimi**          | kimi.moonshot.cn  | [Kimi.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Kimi.status.md)         |
+| **chat.z.ai**     | chat.z.ai         | [ChatZAI.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatZAI.status.md)   |
 
 #### Coding Agents (for task execution)
 
@@ -220,6 +223,48 @@ Each adapter has incremental milestones with automated tests. See design documen
 | M-Grok-9  | ✅ Complete | Grok Imagine (Premium) | `test_grok_imagine`            |
 | M-Grok-10 | ✅ Complete | Real-time X data       | `test_grok_realtime_data`      |
 
+**DeepSeek Adapter (M2.4.x)**
+
+| Milestone    | Status     | Description           | Test                               |
+| ------------ | ---------- | --------------------- | ---------------------------------- |
+| M-DeepSeek-0 | 🚧 Pending | Login verification    | `test_deepseek_login_verification` |
+| M-DeepSeek-1 | 🚧 Pending | Chat history listing  | `test_deepseek_list_chats`         |
+| M-DeepSeek-2 | 🚧 Pending | Load chat messages    | `test_deepseek_load_chat_messages` |
+| M-DeepSeek-3 | 🚧 Pending | New chat creation     | `test_deepseek_new_chat`           |
+| M-DeepSeek-4 | 🚧 Pending | Prompt submission     | `test_deepseek_submit_prompt`      |
+| M-DeepSeek-5 | 🚧 Pending | Streaming observation | `test_deepseek_streaming`          |
+| M-DeepSeek-6 | 🚧 Pending | Model selection       | `test_deepseek_model_selection`    |
+| M-DeepSeek-7 | 🚧 Pending | Feature capabilities  | `test_deepseek_features`           |
+| M-DeepSeek-8 | 🚧 Pending | Chat export           | Manual verification                |
+
+**Kimi Adapter (M2.5.x)**
+
+| Milestone | Status     | Description             | Test                           |
+| --------- | ---------- | ----------------------- | ------------------------------ |
+| M-Kimi-0  | 🚧 Pending | Login verification      | `test_kimi_login_verification` |
+| M-Kimi-1  | 🚧 Pending | Chat history listing    | `test_kimi_list_chats`         |
+| M-Kimi-2  | 🚧 Pending | Load chat messages      | `test_kimi_load_chat_messages` |
+| M-Kimi-3  | 🚧 Pending | New chat creation       | `test_kimi_new_chat`           |
+| M-Kimi-4  | 🚧 Pending | Prompt submission       | `test_kimi_submit_prompt`      |
+| M-Kimi-5  | 🚧 Pending | Streaming observation   | `test_kimi_streaming`          |
+| M-Kimi-6  | 🚧 Pending | Model/context selection | `test_kimi_model_selection`    |
+| M-Kimi-7  | 🚧 Pending | Feature capabilities    | `test_kimi_features`           |
+| M-Kimi-8  | 🚧 Pending | Chat export             | Manual verification            |
+
+**chat.z.ai Adapter (M2.6.x)**
+
+| Milestone   | Status     | Description           | Test                              |
+| ----------- | ---------- | --------------------- | --------------------------------- |
+| M-ChatZAI-0 | 🚧 Pending | Login verification    | `test_chatzai_login_verification` |
+| M-ChatZAI-1 | 🚧 Pending | Chat history listing  | `test_chatzai_list_chats`         |
+| M-ChatZAI-2 | 🚧 Pending | Load chat messages    | `test_chatzai_load_chat_messages` |
+| M-ChatZAI-3 | 🚧 Pending | New chat creation     | `test_chatzai_new_chat`           |
+| M-ChatZAI-4 | 🚧 Pending | Prompt submission     | `test_chatzai_submit_prompt`      |
+| M-ChatZAI-5 | 🚧 Pending | Streaming observation | `test_chatzai_streaming`          |
+| M-ChatZAI-6 | 🚧 Pending | Model selection       | `test_chatzai_model_selection`    |
+| M-ChatZAI-7 | 🚧 Pending | Feature capabilities  | `test_chatzai_features`           |
+| M-ChatZAI-8 | 🚧 Pending | Chat export           | Manual verification               |
+
 **Coding Agent Adapters (Existing)**
 
 | Milestone | Status     | Description            |
@@ -229,6 +274,184 @@ Each adapter has incremental milestones with automated tests. See design documen
 | M2.C3     | 🚧 Pending | Google Jules adapter   |
 | M2.C4     | 🚧 Pending | GitHub Copilot adapter |
 | M2.C5     | 🚧 Pending | Cursor Web adapter     |
+
+#### Phase 2.7: Chat Export Utility
+
+**Purpose**: Standalone utility (`scripts/download-chats.ts`) for exporting full chat history from AI chat services to JSON files with markdown preservation. This supports data portability, backup, and analysis workflows.
+
+**Repository**: Files are saved to `./chat-exports/` in JSON format with metadata and message arrays.
+
+**Architecture**: Uses Playwright with persistent browser profiles for authenticated access. Each service has custom DOM selectors and message extraction logic.
+
+**Architecture**: Maildir-based (inspired by email Maildir standard)
+
+**Milestones**:
+
+| Milestone                           | Status      | Description                                  | Git Commits                  |
+| ----------------------------------- | ----------- | -------------------------------------------- | ---------------------------- |
+| **Phase 1: Direct Export (Legacy)** |             |                                              |                              |
+| M-Export-0                          | ✅ Complete | Chat export framework and CLI                | Initial commit               |
+| M-Export-1                          | ✅ Complete | ChatGPT export implementation                | Initial commit               |
+| M-Export-2                          | ✅ Complete | Claude export implementation                 | Initial commit               |
+| M-Export-3                          | ✅ Complete | Gemini export implementation                 | e2f3d0e7, 46b10e9f, fb4d3e1d |
+| M-Export-4                          | ✅ Complete | Grok export with infinite scroll             | (current session)            |
+| **Phase 2: Maildir Architecture**   |             |                                              |                              |
+| M-Export-Mail-0                     | ✅ Complete | Maildir architecture design and interfaces   | (current session)            |
+| M-Export-Mail-1                     | ✅ Complete | ChatMaildir core implementation              | (current session)            |
+| M-Export-Mail-2                     | ✅ Complete | CLI commands (discover/download/sync/resume) | (current session)            |
+| M-Export-Mail-3                     | ✅ Complete | Documentation (Maildir-Chat-Export.md)       | (current session)            |
+| M-Export-Mail-4                     | 🚧 Pending  | Integration with message extractors          | —                            |
+| M-Export-Mail-5                     | 🚧 Pending  | Parallel worker pool implementation          | —                            |
+| M-Export-Mail-6                     | 🚧 Pending  | Migration tool from legacy format            | —                            |
+| **Phase 3: New Services**           |             |                                              |                              |
+| M-Export-5                          | 🚧 Pending  | DeepSeek export implementation               | —                            |
+| M-Export-6                          | 🚧 Pending  | Kimi export implementation                   | —                            |
+| M-Export-7                          | 🚧 Pending  | chat.z.ai export implementation              | —                            |
+
+**Maildir Architecture (M-Export-Mail-0 through M-Export-Mail-3)**:
+
+The chat export system now uses the **Maildir standard** (from email systems) for reliable, lock-free state management:
+
+**Directory Structure**:
+
+```
+chat-exports/
+└── {service}/           # chatgpt, claude, gemini, grok
+    ├── new/             # Chats discovered but not yet downloaded
+    ├── tmp/             # Chats currently being downloaded
+    └── cur/             # Chats fully downloaded
+```
+
+**Benefits**:
+
+- ✅ **Atomic operations** - All state transitions use atomic filesystem operations
+- ✅ **Parallel downloads** - Multiple workers can download concurrently without locks
+- ✅ **Resume capability** - Interrupted downloads can be resumed
+- ✅ **Incremental sync** - Only download new chats on subsequent runs
+- ✅ **Crash-safe** - Process crashes leave state recoverable
+
+**Workflow**:
+
+1. **Discovery**: List all chats → create metadata stubs in `new/`
+2. **Download**: Claim chat from `new/` → download messages → move to `cur/`
+3. **Resume**: Move incomplete downloads from `tmp/` back to `new/`
+
+**New Commands** (`scripts/chat-sync.ts`):
+
+```bash
+# Discover all chats (adds to new/)
+npx ts-node scripts/chat-sync.ts discover chatgpt
+
+# Download chats from new/ to cur/
+npx ts-node scripts/chat-sync.ts download chatgpt
+
+# Combined discover + download
+npx ts-node scripts/chat-sync.ts sync gemini
+
+# Resume interrupted downloads
+npx ts-node scripts/chat-sync.ts resume grok
+
+# Show statistics
+npx ts-node scripts/chat-sync.ts stats claude
+```
+
+**Shared Abstractions** (`scripts/chat-export-interfaces.ts`):
+
+Core interfaces used by all chat exporters:
+
+- **`ChatMetadata`** - Chat discovery metadata (chatId, url, title, service, discoveredAt)
+- **`ChatMessage`** - Individual message (role, content, timestamp)
+- **`ChatExport`** - Complete chat export (metadata + messages)
+- **`ServiceConfig`** - Service-specific configuration (URLs, selectors, patterns)
+- **`IChatServiceAdapter`** - Interface for service-specific extractors
+  - `listChats(page)` - Discover all chats from service
+  - `extractMessages(page, metadata)` - Extract messages from a chat
+  - Optional: `navigateToChatList()`, `handleInfiniteScroll()`
+- **`IMaildirManager`** - Interface for Maildir state management
+  - `addDiscoveredChat()`, `claimChatForDownload()`, `completeChatDownload()`
+  - `failChatDownload()`, `resumeInterrupted()`, `getStats()`
+- **`MessageExtractionPattern`** - Enum of extraction strategies
+  - `CUSTOM_ELEMENTS` (Gemini), `DATA_ATTRIBUTES` (ChatGPT)
+  - `BUTTON_PROXIMITY` (Grok), `ARIA_ARTICLES` (Claude), `CLASS_BASED`
+
+**References**:
+
+- Architecture: `docs/Maildir-Chat-Export.md`
+- Interfaces: `scripts/chat-export-interfaces.ts`
+- Implementation: `scripts/chat-sync.ts`
+- Investigation Guide: `docs/Chat-Export-Investigation-Guide.md`
+- Maildir spec: <https://cr.yp.to/proto/maildir.html>
+
+---
+
+**Legacy Direct Export (M-Export-0 through M-Export-4)**:
+
+The original `download-chats.ts` script downloads chats directly without state management. It remains functional but will be deprecated in favor of the Maildir architecture.
+
+**Key Features**:
+
+- [x] **Service abstraction**: `ServiceConfig` interface for URL patterns, selectors, extraction logic
+- [x] **Authentication**: Uses persistent browser profiles from `~/.local/share/agent-browser-profiles/`
+- [x] **Anti-detection**: Proper flags to bypass Cloudflare CAPTCHA
+- [x] **Infinite scroll**: Automatic loading of full chat history via scroll detection
+- [x] **Special UI handling**: Command menu dialogs (Grok), custom elements (Gemini), shadow DOM
+- [x] **Markdown preservation**: Extracts message content with formatting intact
+- [x] **JSON export format**:
+  ```json
+  {
+    "metadata": {
+      "service": "grok",
+      "chatId": "abc123",
+      "title": "Chat Title",
+      "url": "https://grok.com/c/abc123",
+      "exportedAt": "2026-01-25T12:00:00Z",
+      "messageCount": 42
+    },
+    "messages": [
+      { "role": "user", "content": "..." },
+      { "role": "assistant", "content": "..." }
+    ]
+  }
+  ```
+
+**Implementation Details**:
+
+- **ChatGPT** (M-Export-1): Uses `data-message-author-role` attributes for message detection
+- **Claude** (M-Export-2): Button-based detection (Edit for user, feedback for assistant)
+- **Gemini** (M-Export-3): Custom elements (`user-query`, `model-response`), `domcontentloaded` wait
+- **Grok** (M-Export-4): Command menu dialog with infinite scroll, button proximity detection
+
+**Usage**:
+
+```bash
+# Export all chats from a service
+npx ts-node scripts/download-chats.ts gemini
+
+# Export specific chat
+npx ts-node scripts/download-chats.ts grok --chat "https://grok.com/c/abc123"
+
+# Limit export with debug mode
+npx ts-node scripts/download-chats.ts chatgpt --limit 10 --debug --visible
+```
+
+**Export Statistics (as of 2026-01-25)**:
+
+| Service | Chats Exported | Notes                                          |
+| ------- | -------------- | ---------------------------------------------- |
+| ChatGPT | 775            | Full history (legacy format)                   |
+| Claude  | 9              | Full history (legacy format)                   |
+| Gemini  | 14             | Custom elements extraction (legacy format)     |
+| Grok    | 207/396 (52%)  | Infinite scroll, background export in progress |
+
+**Note**: Legacy exports use direct download format. Future exports will use Maildir architecture.
+
+**References**:
+
+- Script: `scripts/download-chats.ts`
+- Profile setup: [Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md)
+- Compositor detection: Auto-detects nested Wayland compositor for GUI environments
+
+---
 
 #### Phase 2.5: Live Integration Testing
 
@@ -273,13 +496,16 @@ Each adapter has incremental milestones with automated tests. See design documen
 
 **Verification Script**: `npx ts-node scripts/verify-logins.ts [--service <name>] [--debug]`
 
-| Milestone      | Status     | Description                                       | Test Command               |
-| -------------- | ---------- | ------------------------------------------------- | -------------------------- |
-| M-Live-0       | 🚧 Pending | Live test framework and profile loading           | `just test-live-framework` |
-| M-Live-ChatGPT | 🚧 Pending | Validate ChatGPT adapter against chatgpt.com      | `just test-live-chatgpt`   |
-| M-Live-Claude  | 🚧 Pending | Validate Claude adapter against claude.ai         | `just test-live-claude`    |
-| M-Live-Gemini  | 🚧 Pending | Validate Gemini adapter against gemini.google.com | `just test-live-gemini`    |
-| M-Live-Grok    | 🚧 Pending | Validate Grok adapter against grok.com            | `just test-live-grok`      |
+| Milestone       | Status     | Description                                         | Test Command               |
+| --------------- | ---------- | --------------------------------------------------- | -------------------------- |
+| M-Live-0        | 🚧 Pending | Live test framework and profile loading             | `just test-live-framework` |
+| M-Live-ChatGPT  | 🚧 Pending | Validate ChatGPT adapter against chatgpt.com        | `just test-live-chatgpt`   |
+| M-Live-Claude   | 🚧 Pending | Validate Claude adapter against claude.ai           | `just test-live-claude`    |
+| M-Live-Gemini   | 🚧 Pending | Validate Gemini adapter against gemini.google.com   | `just test-live-gemini`    |
+| M-Live-Grok     | 🚧 Pending | Validate Grok adapter against grok.com              | `just test-live-grok`      |
+| M-Live-DeepSeek | 🚧 Pending | Validate DeepSeek adapter against chat.deepseek.com | `just test-live-deepseek`  |
+| M-Live-Kimi     | 🚧 Pending | Validate Kimi adapter against kimi.moonshot.cn      | `just test-live-kimi`      |
+| M-Live-ChatZAI  | 🚧 Pending | Validate chat.z.ai adapter against chat.z.ai        | `just test-live-chatzai`   |
 
 **Live Test Scope** (per adapter):
 
@@ -1076,29 +1302,41 @@ pre-commit run --all-files
 
 ### Status Tracking
 
-| Milestone      | Status      | Last Updated |
-| -------------- | ----------- | ------------ |
-| M0             | ✅ Complete | 2025-12-06   |
-| M0.MCP         | ✅ Complete | 2026-01-21   |
-| M0.L           | ✅ Complete | 2026-01-23   |
-| M0.V           | ✅ Complete | 2026-01-23   |
-| M0.1           | ✅ Complete | 2026-01-22   |
-| M0.2           | ✅ Complete | 2026-01-22   |
-| M0.E           | ✅ Complete | 2026-01-22   |
-| M1             | ✅ Complete | 2025-12-06   |
-| M1.5           | ✅ Complete | 2025-12-06   |
-| M-ChatGPT-0–10 | ✅ Complete | 2026-01-22   |
-| M-Claude-0–11  | ✅ Complete | 2026-01-22   |
-| M-Gemini-0–9   | ✅ Complete | 2026-01-22   |
-| M-Grok-0–10    | ✅ Complete | 2026-01-22   |
-| M2.C1–C5       | 🚧 Pending  | —            |
-| M-Live-0       | 🚧 Pending  | —            |
-| M-Live-ChatGPT | 🚧 Pending  | —            |
-| M-Live-Claude  | 🚧 Pending  | —            |
-| M-Live-Gemini  | 🚧 Pending  | —            |
-| M-Live-Grok    | 🚧 Pending  | —            |
-| M3             | 🚧 Pending  | —            |
-| M4             | 🚧 Pending  | —            |
+| Milestone       | Status      | Last Updated |
+| --------------- | ----------- | ------------ |
+| M0              | ✅ Complete | 2025-12-06   |
+| M0.MCP          | ✅ Complete | 2026-01-21   |
+| M0.L            | ✅ Complete | 2026-01-23   |
+| M0.V            | ✅ Complete | 2026-01-23   |
+| M0.1            | ✅ Complete | 2026-01-22   |
+| M0.2            | ✅ Complete | 2026-01-22   |
+| M0.E            | ✅ Complete | 2026-01-22   |
+| M1              | ✅ Complete | 2025-12-06   |
+| M1.5            | ✅ Complete | 2025-12-06   |
+| M-ChatGPT-0–10  | ✅ Complete | 2026-01-22   |
+| M-Claude-0–11   | ✅ Complete | 2026-01-22   |
+| M-Gemini-0–9    | ✅ Complete | 2026-01-22   |
+| M-Grok-0–10     | ✅ Complete | 2026-01-22   |
+| M-DeepSeek-0–8  | 🚧 Pending  | —            |
+| M-Kimi-0–8      | 🚧 Pending  | —            |
+| M-ChatZAI-0–8   | 🚧 Pending  | —            |
+| M-Export-0      | ✅ Complete | 2026-01-24   |
+| M-Export-1      | ✅ Complete | 2026-01-24   |
+| M-Export-2      | ✅ Complete | 2026-01-24   |
+| M-Export-3      | ✅ Complete | 2026-01-24   |
+| M-Export-4      | ✅ Complete | 2026-01-25   |
+| M-Export-5–7    | 🚧 Pending  | —            |
+| M2.C1–C5        | 🚧 Pending  | —            |
+| M-Live-0        | 🚧 Pending  | —            |
+| M-Live-ChatGPT  | 🚧 Pending  | —            |
+| M-Live-Claude   | 🚧 Pending  | —            |
+| M-Live-Gemini   | 🚧 Pending  | —            |
+| M-Live-Grok     | 🚧 Pending  | —            |
+| M-Live-DeepSeek | 🚧 Pending  | —            |
+| M-Live-Kimi     | 🚧 Pending  | —            |
+| M-Live-ChatZAI  | 🚧 Pending  | —            |
+| M3              | 🚧 Pending  | —            |
+| M4              | 🚧 Pending  | —            |
 
 ---
 
