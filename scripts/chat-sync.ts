@@ -27,6 +27,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { execSync } from 'child_process';
+import { Worker } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
 
 // Import interfaces and adapters
 import type { IChatServiceAdapter } from './chat-export-interfaces.js';
@@ -34,6 +36,7 @@ import { ChatGPTAdapter } from './extractors/chatgpt-adapter.js';
 import { ClaudeAdapter } from './extractors/claude-adapter.js';
 import { GeminiAdapter } from './extractors/gemini-adapter.js';
 import { GrokAdapter } from './extractors/grok-adapter.js';
+import type { WorkerConfig, WorkerMessage } from './download-worker.js';
 
 // =============================================================================
 // Types
@@ -349,7 +352,11 @@ async function downloadChat(
   return await adapter.loadAndExtractMessages(page, metadata);
 }
 
-async function downloadChats(service: string, _workers: number = 1): Promise<void> {
+/**
+ * Download chats using parallel workers
+ * This is the new implementation that uses worker threads for parallel downloads
+ */
+async function downloadChatsParallel(service: string, numWorkers: number): Promise<void> {
   const adapter = adapters[service.toLowerCase()];
   if (!adapter) {
     console.error(`Unknown service: ${service}`);
@@ -360,7 +367,7 @@ async function downloadChats(service: string, _workers: number = 1): Promise<voi
   const maildir = new ChatMaildir(EXPORTS_BASE, service);
   const stats = maildir.getStats();
 
-  console.log(`Starting download for ${service}`);
+  console.log(`Starting parallel download for ${service} with ${numWorkers} workers`);
   console.log(`Maildir stats: new=${stats.new} tmp=${stats.tmp} cur=${stats.cur}`);
 
   if (stats.new === 0) {
@@ -368,8 +375,157 @@ async function downloadChats(service: string, _workers: number = 1): Promise<voi
     return;
   }
 
-  // For now, single-threaded download
-  // TODO: Implement parallel workers (_workers parameter reserved for future use)
+  // Cap workers at reasonable limits
+  const maxWorkers = Math.min(numWorkers, 8, stats.new);
+  console.log(`Spawning ${maxWorkers} workers...`);
+
+  // Get the worker script path
+  const __filename = fileURLToPath(import.meta.url);
+  const __dirname = path.dirname(__filename);
+  const workerPath = path.join(__dirname, 'download-worker.js');
+
+  // Check if worker script exists (compiled to .js)
+  if (!fs.existsSync(workerPath)) {
+    console.error(`Worker script not found: ${workerPath}`);
+    console.error('Please compile TypeScript first: npx tsc');
+    process.exit(1);
+  }
+
+  // Progress tracking
+  const workerStats = new Map<number, { processed: number; failed: number }>();
+  let totalProcessed = 0;
+  let totalFailed = 0;
+  const startTime = Date.now();
+
+  // Spawn workers
+  const workers: Worker[] = [];
+  const workerPromises: Promise<void>[] = [];
+
+  for (let i = 0; i < maxWorkers; i++) {
+    const config: WorkerConfig = {
+      workerId: i,
+      service,
+      exportsBase: EXPORTS_BASE,
+      profilesBase: PROFILES_BASE,
+      profileName: DEFAULT_PROFILE,
+    };
+
+    const worker = new Worker(workerPath, {
+      workerData: config,
+    });
+
+    workerStats.set(i, { processed: 0, failed: 0 });
+    workers.push(worker);
+
+    // Create promise for worker completion
+    const workerPromise = new Promise<void>((resolve, reject) => {
+      worker.on('message', (message: WorkerMessage) => {
+        const stats = workerStats.get(message.workerId)!;
+
+        switch (message.type) {
+          case 'ready':
+            console.log(`  Worker ${message.workerId} ready`);
+            break;
+
+          case 'progress':
+            console.log(
+              `[Worker ${message.workerId}] Downloading: ${message.title} (${message.chatId})`,
+            );
+            break;
+
+          case 'complete':
+            stats.processed++;
+            totalProcessed++;
+            console.log(
+              `[Worker ${message.workerId}] ✓ Completed: ${message.title} (${message.messageCount} messages)`,
+            );
+            break;
+
+          case 'error':
+            stats.failed++;
+            totalFailed++;
+            console.error(
+              `[Worker ${message.workerId}] ✗ Failed: ${message.title} - ${message.error}`,
+            );
+            break;
+
+          case 'done':
+            console.log(
+              `[Worker ${message.workerId}] Done (processed: ${stats.processed}, failed: ${stats.failed})`,
+            );
+            resolve();
+            break;
+        }
+      });
+
+      worker.on('error', error => {
+        console.error(`[Worker ${i}] Fatal error: ${error.message}`);
+        reject(error);
+      });
+
+      worker.on('exit', code => {
+        if (code !== 0) {
+          reject(new Error(`Worker ${i} exited with code ${code}`));
+        }
+      });
+    });
+
+    workerPromises.push(workerPromise);
+  }
+
+  // Wait for all workers to complete
+  try {
+    await Promise.all(workerPromises);
+
+    const duration = ((Date.now() - startTime) / 1000).toFixed(1);
+    const finalStats = maildir.getStats();
+
+    console.log('\n=== Download Summary ===');
+    console.log(`Duration: ${duration}s`);
+    console.log(`Total processed: ${totalProcessed}`);
+    console.log(`Total failed: ${totalFailed}`);
+    console.log(`Final stats: new=${finalStats.new} tmp=${finalStats.tmp} cur=${finalStats.cur}`);
+
+    // Show per-worker stats
+    console.log('\nPer-worker statistics:');
+    for (const [workerId, stats] of workerStats.entries()) {
+      console.log(`  Worker ${workerId}: ${stats.processed} completed, ${stats.failed} failed`);
+    }
+  } catch (error) {
+    console.error('Worker pool error:', error);
+
+    // Terminate all workers on error
+    for (const worker of workers) {
+      await worker.terminate();
+    }
+
+    throw error;
+  }
+}
+
+/**
+ * Download chats using single-threaded mode
+ * This is the legacy implementation, kept for backward compatibility
+ */
+async function downloadChatsSingle(service: string): Promise<void> {
+  const adapter = adapters[service.toLowerCase()];
+  if (!adapter) {
+    console.error(`Unknown service: ${service}`);
+    console.log(`Available: ${Object.keys(adapters).join(', ')}`);
+    process.exit(1);
+  }
+
+  const maildir = new ChatMaildir(EXPORTS_BASE, service);
+  const stats = maildir.getStats();
+
+  console.log(`Starting single-threaded download for ${service}`);
+  console.log(`Maildir stats: new=${stats.new} tmp=${stats.tmp} cur=${stats.cur}`);
+
+  if (stats.new === 0) {
+    console.log('No chats to download. Run "discover" first.');
+    return;
+  }
+
   const context = await launchBrowser(service);
   const page = await context.newPage();
 
@@ -404,6 +560,17 @@ async function downloadChats(service: string, _workers: number = 1): Promise<voi
     console.log(`Final stats: new=${finalStats.new} tmp=${finalStats.tmp} cur=${finalStats.cur}`);
   } finally {
     await context.close();
+  }
+}
+
+/**
+ * Download chats - dispatches to parallel or single-threaded implementation
+ */
+async function downloadChats(service: string, workers: number = 1): Promise<void> {
+  if (workers > 1) {
+    await downloadChatsParallel(service, workers);
+  } else {
+    await downloadChatsSingle(service);
   }
 }
 
