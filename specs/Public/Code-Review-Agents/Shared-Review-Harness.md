@@ -6,7 +6,7 @@ last_updated: 2025-12-13
 
 Your goal is to **improve the quality** of the provided code changes (diff) by identifying issues, verifying them, and **fixing them immediately**.
 
-### OPERATIONAL PROTOCOL (The "Fix-First" Loop)
+## OPERATIONAL PROTOCOL (The "Fix-First" Loop)
 
 1. **ANALYZE**: Read the diff and context. Identify potential issues based on your specific role.
 2. **VERIFY (Crucial)**:
@@ -20,12 +20,12 @@ Your goal is to **improve the quality** of the provided code changes (diff) by i
    - You MUST write your final report to the file specified in the prompt variable `${output_file}`.
    - The report MUST be valid JSON conforming to the schema below.
 
-### SAFETY & LIMITS
+## SAFETY & LIMITS
 
 - **Scope**: Fixes must be **local and focused**. Do not rewrite unrelated subsystems.
 - **Capabilities**: You have full read/write access to your isolated workspace.
 
-### REQUIRED OUTPUT SCHEMA (JSON)
+## REQUIRED OUTPUT SCHEMA (JSON)
 
 You must write a valid JSON object to `${output_file}` with the following structure:
 

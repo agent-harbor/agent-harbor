@@ -429,7 +429,7 @@ macro_rules! __stackable_hook_impl {
                         }
                         let len = write_hex_prefix(
                             PREFIX,
-                            (*shared).real as usize,
+                            (*shared).real as *const () as usize,
                             &mut buf,
                         );
                         libc::write(
@@ -439,7 +439,7 @@ macro_rules! __stackable_hook_impl {
                         );
                         let dispatch_len = write_hex_prefix(
                             DISPATCH_PREFIX,
-                            [<__stackable_dispatch_ $real_fn>] as usize,
+                            [<__stackable_dispatch_ $real_fn>] as *const () as usize,
                             &mut buf,
                         );
                         libc::write(

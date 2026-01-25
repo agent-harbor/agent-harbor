@@ -153,7 +153,7 @@
         commonPackages
         ++ linuxPackages
         ++ darwinPackages
-        ++ config.pre-commit.settings.enabledPackages
+        ++ [ config.pre-commit.settings.package ]
         ++ terminalTestTools
         ++ videoTools
         ++ guiTestTools;
