@@ -274,7 +274,7 @@ export class GeminiAdapter implements IChatServiceAdapter {
         }
 
         // Build relative path
-        const relativePath = `attachments/${chatId}/${filename}`;
+        const relativePath = `attachments/${_chatId}/${filename}`;
 
         // Create metadata entry
         attachments.push({
@@ -302,7 +302,7 @@ export class GeminiAdapter implements IChatServiceAdapter {
         const filename = downloadAttr || href.split('/').pop() || 'file';
 
         // Build relative path
-        const relativePath = `attachments/${chatId}/${filename}`;
+        const relativePath = `attachments/${_chatId}/${filename}`;
 
         // Create metadata entry
         attachments.push({
@@ -505,6 +505,80 @@ export class GeminiAdapter implements IChatServiceAdapter {
       return undefined;
     } catch (error) {
       console.error('Error extracting metadata from Gemini message:', error);
+      return undefined;
+    }
+  }
+
+  /**
+   * Detect and extract message edit history
+   *
+   * Gemini Edit Detection Strategy:
+   * - Edit functionality may vary by UI version
+   * - Look for edit indicators in message UI
+   * - Track conversation branching from edits
+   *
+   * Detection approach:
+   * 1. Look for edit buttons or indicators
+   * 2. Check for version metadata
+   * 3. Extract edit history if available
+   * 4. Determine branch relationships
+   *
+   * Current implementation:
+   * This is a stub implementation that does not detect edits yet.
+   * Full implementation requires UI analysis specific to Gemini's
+   * message editing interface and version history.
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element
+   * @returns Edit information or undefined
+   */
+  async detectEdits(
+    page: Page,
+    messageElement: Locator,
+  ): Promise<{ isEdit: boolean; editOf?: string; version?: number } | undefined> {
+    try {
+      // Strategy 1: Look for edit button
+      const editButton = await messageElement.locator('button:has-text("Edit")').first();
+      const hasEditButton = (await editButton.count()) > 0;
+
+      // Strategy 2: Check for edit metadata in attributes
+      const editMetadata = await messageElement.getAttribute('data-edit-metadata');
+      if (editMetadata) {
+        try {
+          const parsed = JSON.parse(editMetadata);
+          return {
+            isEdit: parsed.isEdit || false,
+            editOf: parsed.editOf,
+            version: parsed.version,
+          };
+        } catch {
+          // Invalid JSON, ignore
+        }
+      }
+
+      // Strategy 3: Look for version indicators
+      const versionIndicator = await messageElement.locator('[data-version]').first();
+      const version = await versionIndicator.getAttribute('data-version');
+      if (version) {
+        const versionNum = parseInt(version, 10);
+        return {
+          isEdit: versionNum > 1,
+          version: versionNum,
+        };
+      }
+
+      // If edit button exists but no edit metadata found
+      if (hasEditButton) {
+        return {
+          isEdit: false,
+          version: 1,
+        };
+      }
+
+      // No edit indicators found
+      return undefined;
+    } catch (error) {
+      console.error('Error detecting edits in Gemini message:', error);
       return undefined;
     }
   }

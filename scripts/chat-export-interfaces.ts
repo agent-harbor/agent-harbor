@@ -162,6 +162,69 @@ export interface MessageMetadata {
 }
 
 /**
+ * Threading metadata for message branching support
+ *
+ * AI chat services allow editing messages, which creates conversation branches.
+ * This maps perfectly to email threading using Message-ID and In-Reply-To headers.
+ *
+ * Email Threading Model:
+ * - messageId: RFC 5322 Message-ID header (unique identifier)
+ * - inReplyTo: RFC 5322 In-Reply-To header (parent message ID)
+ * - references: RFC 5322 References header (full thread path)
+ * - editOf: Custom X-Edit-Of header (indicates this is an edit)
+ * - version: Custom X-Version header (version number for edits)
+ * - branchId: Custom X-Branch-Id header (conversation branch identifier)
+ *
+ * Example thread structure:
+ * ```
+ * └─ Original question (msg-001)
+ *    ├─ Assistant response (msg-002)
+ *    └─ Edited question (msg-003) [Edit of msg-001]
+ *       └─ New assistant response (msg-004)
+ * ```
+ *
+ * References:
+ * - RFC 5322: Internet Message Format: https://tools.ietf.org/html/rfc5322
+ * - Email threading: https://www.jwz.org/doc/threading.html
+ */
+export interface ThreadingMetadata {
+  messageId: string; // Unique message ID in RFC 5322 format: <local-part@domain>
+  inReplyTo?: string; // Parent message ID (if this is a reply or edit)
+  references?: string[]; // Full thread path (all ancestor message IDs)
+  editOf?: string; // Original message ID (if this is an edit of another message)
+  version?: number; // Version number for edits (1 = original, 2+ = edits)
+  branchId?: string; // Conversation branch identifier
+}
+
+/**
+ * Thread node in conversation tree
+ *
+ * Represents a single message and its relationships in the thread tree.
+ * Used to build and navigate conversation branches.
+ */
+export interface ThreadNode {
+  messageId: string; // Unique message ID
+  parentId?: string; // Parent message ID (undefined for root messages)
+  children: string[]; // Child message IDs
+  isEdit: boolean; // True if this is an edit of another message
+  editOf?: string; // Original message ID (if isEdit is true)
+  version: number; // Version number (1 = original, 2+ = edits)
+}
+
+/**
+ * Conversation tree structure
+ *
+ * Complete representation of a conversation with all branches.
+ * Provides a navigable tree structure for thread visualization.
+ */
+export interface ConversationTree {
+  chatId: string; // Chat identifier
+  service: string; // Service name (ChatGPT, Claude, etc.)
+  rootMessages: string[]; // Root-level message IDs (no parent)
+  threads: Map<string, ThreadNode>; // Message ID → thread node mapping
+}
+
+/**
  * A single message in a chat
  */
 export interface ChatMessage {
@@ -171,6 +234,7 @@ export interface ChatMessage {
   attachments?: AttachmentMetadata[]; // Array of attached files
   canvas?: CanvasReference; // Optional reference to canvas/artifact document
   metadata?: MessageMetadata; // Optional metadata (thinking, sources, citations, tools)
+  threading?: ThreadingMetadata; // Optional threading metadata (for message branches)
 }
 
 /**
@@ -346,6 +410,37 @@ export interface IChatServiceAdapter {
    * @returns Message metadata (or undefined if none found)
    */
   extractMetadata?(page: Page, messageElement: any): Promise<MessageMetadata | undefined>;
+
+  /**
+   * Optional: Detect and extract message edit history
+   * Used to identify message branches created by editing
+   *
+   * AI chat services allow editing messages, creating conversation branches:
+   * 1. User sends message A
+   * 2. Assistant responds with B
+   * 3. User edits A → creates A', which gets response B'
+   * 4. Now there are two branches: A→B and A'→B'
+   *
+   * This method should:
+   * - Detect if a message has been edited (edit indicators, version numbers)
+   * - Extract all versions of a message
+   * - Determine parent-child relationships between versions
+   * - Return version information for threading
+   *
+   * Service-specific strategies:
+   * - ChatGPT: "Edit" buttons, multiple versions visible
+   * - Claude: Edit button on hover, previous versions shown
+   * - Gemini: Edit functionality detection
+   * - Grok: Edit UI elements and version tracking
+   *
+   * @param page - Playwright page
+   * @param messageElement - DOM element containing the message
+   * @returns Edit information (original message ID, version number, etc.)
+   */
+  detectEdits?(
+    page: Page,
+    messageElement: any,
+  ): Promise<{ isEdit: boolean; editOf?: string; version?: number } | undefined>;
 }
 
 // =============================================================================

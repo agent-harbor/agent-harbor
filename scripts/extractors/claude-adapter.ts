@@ -627,4 +627,83 @@ export class ClaudeAdapter implements IChatServiceAdapter {
       return undefined;
     }
   }
+
+  /**
+   * Detect and extract message edit history
+   *
+   * Claude Edit Detection Strategy:
+   * - User messages can be edited by clicking "Edit" button
+   * - Edit button visible on hover
+   * - Edits create new conversation branch
+   * - Previous versions may still be visible in UI
+   *
+   * Detection approach:
+   * 1. Look for "Edit" button on user messages
+   * 2. Check for edit indicators or version metadata
+   * 3. Extract edit history if available
+   * 4. Determine parent-child relationships
+   *
+   * Current implementation:
+   * This is a stub implementation that does not detect edits yet.
+   * Full implementation requires UI analysis and may need to:
+   * - Identify edit buttons and version indicators
+   * - Navigate edit history
+   * - Track which responses correspond to which edit
+   * - Build conversation tree from edit structure
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element
+   * @returns Edit information or undefined
+   */
+  async detectEdits(
+    page: Page,
+    messageElement: Locator,
+  ): Promise<{ isEdit: boolean; editOf?: string; version?: number } | undefined> {
+    try {
+      // Strategy 1: Look for edit button (typically on user messages)
+      const editButton = await messageElement.locator('button:has-text("Edit")').first();
+      const hasEditButton = (await editButton.count()) > 0;
+
+      // Strategy 2: Check for edit metadata in attributes
+      const editMetadata = await messageElement.getAttribute('data-edit-metadata');
+      if (editMetadata) {
+        try {
+          const parsed = JSON.parse(editMetadata);
+          return {
+            isEdit: parsed.isEdit || false,
+            editOf: parsed.editOf,
+            version: parsed.version,
+          };
+        } catch {
+          // Invalid JSON, ignore
+        }
+      }
+
+      // Strategy 3: Look for version indicators
+      const versionIndicator = await messageElement.locator('[data-version]').first();
+      const version = await versionIndicator.getAttribute('data-version');
+      if (version) {
+        const versionNum = parseInt(version, 10);
+        return {
+          isEdit: versionNum > 1,
+          version: versionNum,
+        };
+      }
+
+      // If edit button exists but no edit metadata found, this might support editing
+      // but current message is not an edit
+      if (hasEditButton) {
+        return {
+          isEdit: false,
+          version: 1,
+        };
+      }
+
+      // No edit indicators found
+      return undefined;
+    } catch (error) {
+      console.error('Error detecting edits in Claude message:', error);
+      return undefined;
+    }
+  }
 }
