@@ -26,28 +26,15 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
+// Import types from the central interfaces file
+// This ensures consistency and allows using the enhanced metadata fields
+import type { ChatMetadata, ChatMessage, ChatExport } from './chat-export-interfaces';
+
 // =============================================================================
-// Types
+// Types (re-exported for backward compatibility)
 // =============================================================================
 
-interface ChatMetadata {
-  chatId: string;
-  url: string;
-  title: string;
-  service: string;
-  discoveredAt: string;
-}
-
-interface ChatMessage {
-  role: 'user' | 'assistant';
-  content: string;
-  timestamp?: string;
-}
-
-interface ChatExport {
-  metadata: ChatMetadata;
-  messages: ChatMessage[];
-}
+export type { ChatMetadata, ChatMessage, ChatExport };
 
 // =============================================================================
 // ChatMaildir - Core Maildir implementation for chat exports
@@ -183,6 +170,15 @@ class ChatMaildir {
     const tmpPath = path.join(this.baseDir, this.service, 'tmp', filename);
     const curPath = path.join(this.baseDir, this.service, 'cur', filename);
 
+    // Populate metadata fields for incremental sync
+    chatExport.metadata.lastSyncedAt = new Date().toISOString();
+    chatExport.metadata.messageCount = chatExport.messages.length;
+
+    // If this is an initial download (not an update), set updatedAt = discoveredAt
+    if (!chatExport.metadata.updatedAt) {
+      chatExport.metadata.updatedAt = chatExport.metadata.discoveredAt;
+    }
+
     // Write full export to tmp/
     fs.writeFileSync(tmpPath, JSON.stringify(chatExport, null, 2));
 
@@ -268,10 +264,139 @@ class ChatMaildir {
 
     return chats;
   }
+
+  /**
+   * Read an existing chat export from cur/
+   * Returns null if chat not found or cannot be read
+   *
+   * @param chatId - Chat ID to read
+   * @returns ChatExport or null
+   */
+  readExistingChat(chatId: string): ChatExport | null {
+    const curDir = path.join(this.baseDir, this.service, 'cur');
+    if (!fs.existsSync(curDir)) return null;
+
+    const sanitizedId = chatId.replace(/[/:]/g, '_');
+    const files = fs.readdirSync(curDir);
+
+    // Find the file matching this chat ID
+    const file = files.find(f => {
+      try {
+        return this.parseFilename(f) === sanitizedId;
+      } catch {
+        return false;
+      }
+    });
+
+    if (!file) return null;
+
+    try {
+      const filepath = path.join(curDir, file);
+      const content = fs.readFileSync(filepath, 'utf-8');
+      return JSON.parse(content) as ChatExport;
+    } catch (error) {
+      console.error(`Failed to read existing chat ${chatId}:`, error);
+      return null;
+    }
+  }
+
+  /**
+   * Get stored message count for a chat
+   * Returns null if chat not found or count not available
+   *
+   * @param chatId - Chat ID
+   * @returns Message count or null
+   */
+  getStoredMessageCount(chatId: string): number | null {
+    const existingChat = this.readExistingChat(chatId);
+    if (!existingChat) return null;
+
+    // Try metadata.messageCount first (new format)
+    if (existingChat.metadata.messageCount !== undefined) {
+      return existingChat.metadata.messageCount;
+    }
+
+    // Fall back to counting messages array
+    if (existingChat.messages) {
+      return existingChat.messages.length;
+    }
+
+    // Fall back to top-level messageCount (deprecated format)
+    if (existingChat.messageCount !== undefined) {
+      return existingChat.messageCount;
+    }
+
+    return null;
+  }
+
+  /**
+   * Update an existing chat in cur/ atomically
+   * This is used for incremental sync to update chats that have changed
+   *
+   * Implementation follows Maildir atomic update pattern:
+   * 1. Write new version to tmp/
+   * 2. Rename to cur/ (overwrites old version)
+   *
+   * @param chatExport - Updated chat export
+   */
+  updateExistingChat(chatExport: ChatExport): void {
+    const sanitizedId = chatExport.metadata.chatId.replace(/[/:]/g, '_');
+    const curDir = path.join(this.baseDir, this.service, 'cur');
+    const tmpDir = path.join(this.baseDir, this.service, 'tmp');
+
+    // Find existing filename
+    const files = fs.readdirSync(curDir);
+    const existingFile = files.find(f => {
+      try {
+        return this.parseFilename(f) === sanitizedId;
+      } catch {
+        return false;
+      }
+    });
+
+    if (!existingFile) {
+      throw new Error(`Chat ${chatExport.metadata.chatId} not found in cur/`);
+    }
+
+    // Update metadata timestamps
+    chatExport.metadata.lastSyncedAt = new Date().toISOString();
+    chatExport.metadata.updatedAt = new Date().toISOString();
+    chatExport.metadata.messageCount = chatExport.messages.length;
+
+    // Write to tmp/ first
+    const tmpPath = path.join(tmpDir, existingFile);
+    fs.writeFileSync(tmpPath, JSON.stringify(chatExport, null, 2));
+
+    // Atomic rename: tmp/ → cur/ (overwrites old version)
+    const curPath = path.join(curDir, existingFile);
+    fs.renameSync(tmpPath, curPath);
+  }
+
+  /**
+   * Add a chat for update (used during incremental discovery)
+   * This queues an existing chat for re-download by adding it to new/
+   *
+   * Unlike addDiscoveredChat(), this doesn't skip if chat already exists in cur/
+   * because we want to update it.
+   *
+   * @param metadata - Chat metadata with updated information
+   */
+  addChatForUpdate(metadata: ChatMetadata): void {
+    const filename = this.generateFilename(metadata.chatId);
+    const filepath = path.join(this.baseDir, this.service, 'new', filename);
+
+    // Check if already queued (avoid duplicates in new/)
+    if (this.isChatQueued(metadata.chatId)) {
+      return;
+    }
+
+    // Write metadata stub
+    fs.writeFileSync(filepath, JSON.stringify(metadata, null, 2));
+  }
 }
 
 // =============================================================================
-// Export Functions
+// Export Class
 // =============================================================================
 
-export { ChatMaildir, ChatMetadata, ChatMessage, ChatExport };
+export { ChatMaildir };
