@@ -17,7 +17,15 @@ import type {
   ChatMessage,
   AttachmentMetadata,
   CanvasMetadata,
+  MessageMetadata,
 } from '../chat-export-interfaces';
+import {
+  extractThinking,
+  extractSources,
+  extractSearchQueries,
+  extractToolInvocations,
+  extractInlineCitations,
+} from '../metadata-extractor';
 
 export class GeminiAdapter implements IChatServiceAdapter {
   readonly config: ServiceConfig = {
@@ -428,5 +436,76 @@ export class GeminiAdapter implements IChatServiceAdapter {
     }
 
     return workspaces;
+  }
+
+  /**
+   * Extract message metadata (thinking, sources, citations, tools)
+   *
+   * Gemini Metadata Detection Strategy:
+   * - Thinking: Deep research mode shows thought process, reasoning indicators
+   * - Sources: Deep research cites sources with links, grounding citations
+   * - Citations: Inline numbered citations, grounding links
+   * - Search queries: May be shown in deep research mode
+   * - Tools: Code execution, web search, Google Workspace integration
+   *
+   * Detection approach:
+   * 1. Look for deep research indicators
+   *    - Research mode shows detailed analysis
+   *    - May have "Analyzing..." or "Researching..." text
+   *    - Multi-step reasoning visible
+   * 2. Extract grounding citations
+   *    - Gemini uses grounding to cite sources
+   *    - Look for citation indicators and links
+   *    - May be inline or in separate section
+   * 3. Parse search queries
+   *    - Deep research shows search steps
+   *    - Extract query strings if visible
+   * 4. Detect tool usage
+   *    - Code execution indicators
+   *    - Google Workspace access (if enabled)
+   *    - Web search indicators
+   *
+   * References:
+   * - Deep research: https://blog.google/products/gemini/google-gemini-deep-research/
+   * - Grounding: https://ai.google.dev/gemini-api/docs/grounding
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element
+   * @returns Message metadata or undefined
+   */
+  async extractMetadata(page: Page, messageElement: Locator): Promise<MessageMetadata | undefined> {
+    try {
+      // Extract all metadata components
+      const thinking = await extractThinking(page, messageElement);
+      const sources = await extractSources(page, messageElement);
+      const searches = await extractSearchQueries(page, messageElement);
+      const tools = await extractToolInvocations(page, messageElement);
+
+      // Extract inline citations from message content
+      const content = (await messageElement.textContent()) || '';
+      const citations = extractInlineCitations(content);
+
+      // Only return metadata if at least one field is present
+      if (
+        thinking ||
+        sources.length > 0 ||
+        searches.length > 0 ||
+        tools.length > 0 ||
+        citations.length > 0
+      ) {
+        return {
+          thinking,
+          sources: sources.length > 0 ? sources : undefined,
+          searches: searches.length > 0 ? searches : undefined,
+          tools: tools.length > 0 ? tools : undefined,
+          citations: citations.length > 0 ? citations : undefined,
+        };
+      }
+
+      return undefined;
+    } catch (error) {
+      console.error('Error extracting metadata from Gemini message:', error);
+      return undefined;
+    }
   }
 }

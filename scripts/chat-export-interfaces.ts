@@ -87,6 +87,81 @@ export interface CanvasReference {
 }
 
 /**
+ * Reference to a source cited in a message
+ * Links to web pages, articles, papers, or other external resources used
+ *
+ * Examples:
+ * - ChatGPT: Web search results shown with numbered citations
+ * - Claude: Source links in responses with expandable sections
+ * - Perplexity: Inline numbered citations linking to sources
+ * - Gemini: Deep research cites sources with links
+ * - Grok: DeepSearch results with X/Twitter data
+ */
+export interface SourceReference {
+  url: string; // Source URL
+  title?: string; // Source title or description
+  snippet?: string; // Relevant excerpt from the source
+  position?: number; // Citation number (e.g., [1], [2], etc.)
+  accessedAt?: string; // ISO timestamp when source was accessed
+}
+
+/**
+ * Tool invocation during response generation
+ * Records when AI used tools like web search, calculator, code interpreter, etc.
+ *
+ * Examples:
+ * - Web search: { name: "web_search", input: { query: "..." }, output: [...] }
+ * - Calculator: { name: "calculator", input: "2+2", output: "4" }
+ * - Code interpreter: { name: "python", input: "print('hello')", output: "hello" }
+ */
+export interface ToolInvocation {
+  name: string; // Tool name (web_search, calculator, python, etc.)
+  input?: any; // Tool input parameters (query, expression, code, etc.)
+  output?: any; // Tool output/result
+  timestamp?: string; // ISO timestamp when tool was invoked
+}
+
+/**
+ * Inline citation linking message content to sources
+ * Maps citations in message text (like [1], [2]) to SourceReference entries
+ *
+ * This helps preserve the relationship between cited text and its sources.
+ */
+export interface Citation {
+  text: string; // Cited text from message content
+  source?: number; // Index into sources array (0-based)
+  position?: number; // Character position in message content
+}
+
+/**
+ * Message metadata capturing AI reasoning and sources
+ * This data is analogous to email headers (References, In-Reply-To) and quoted text.
+ *
+ * Email Mapping:
+ * - thinking → X-Reasoning header (custom header with reasoning text)
+ * - sources → References/See-Also (list of URLs)
+ * - citations → Quoted text (> prefix)
+ * - searches → X-Search-Query header (queries used to find information)
+ * - tools → X-Tool-Use header (JSON of tool invocations)
+ *
+ * Many AI services show this context when you click "Sources" or "Thinking":
+ * - Claude: Shows reasoning steps and web sources
+ * - ChatGPT: Displays search results and references
+ * - Perplexity: Lists all sources with citations
+ * - Gemini: Deep research mode shows thought process
+ * - Grok: DeepSearch shows sources and reasoning
+ *
+ * This metadata preserves the complete context of how the AI arrived at its response.
+ */
+export interface MessageMetadata {
+  thinking?: string; // AI's reasoning process (extended thinking, chain of thought)
+  sources?: SourceReference[]; // Web sources cited in the response
+  searches?: string[]; // Search queries performed
+  tools?: ToolInvocation[]; // Tools invoked (web search, calculator, code, etc.)
+  citations?: Citation[]; // Inline citations linking to sources
+}
+
+/**
  * A single message in a chat
  */
 export interface ChatMessage {
@@ -95,6 +170,7 @@ export interface ChatMessage {
   timestamp?: string; // ISO timestamp (if available)
   attachments?: AttachmentMetadata[]; // Array of attached files
   canvas?: CanvasReference; // Optional reference to canvas/artifact document
+  metadata?: MessageMetadata; // Optional metadata (thinking, sources, citations, tools)
 }
 
 /**
@@ -242,6 +318,34 @@ export interface IChatServiceAdapter {
    * @returns Array of canvas metadata (without downloading/saving files)
    */
   extractCanvas?(page: Page, messageElement: any, chatId: string): Promise<CanvasMetadata[]>;
+
+  /**
+   * Optional: Extract message metadata (thinking, sources, citations, tools)
+   * Used to capture AI reasoning, web sources, search queries, and tool usage
+   *
+   * This preserves the context of how the AI arrived at its response.
+   * Many services show this information when you click "Sources" or "Thinking".
+   *
+   * Examples:
+   * - Claude: Shows reasoning steps and web sources
+   * - ChatGPT: Displays search results and references
+   * - Perplexity: Lists all sources with citations
+   * - Gemini: Deep research mode shows thought process
+   * - Grok: DeepSearch shows sources and reasoning
+   *
+   * Detection strategies:
+   * - Look for "Thinking...", "Reasoning...", or similar indicators
+   * - Check for "Sources", "References", "Citations" sections
+   * - Find expandable sections (may need clicking to reveal)
+   * - Parse numbered citations [1], [2], etc.
+   * - Extract search query indicators
+   * - Identify tool usage (web search, calculator, code interpreter)
+   *
+   * @param page - Playwright page
+   * @param messageElement - DOM element containing the message
+   * @returns Message metadata (or undefined if none found)
+   */
+  extractMetadata?(page: Page, messageElement: any): Promise<MessageMetadata | undefined>;
 }
 
 // =============================================================================

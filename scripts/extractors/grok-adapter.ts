@@ -17,7 +17,15 @@ import type {
   ChatMessage,
   AttachmentMetadata,
   CanvasMetadata,
+  MessageMetadata,
 } from '../chat-export-interfaces';
+import {
+  extractThinking,
+  extractSources,
+  extractSearchQueries,
+  extractToolInvocations,
+  extractInlineCitations,
+} from '../metadata-extractor';
 
 export class GrokAdapter implements IChatServiceAdapter {
   readonly config: ServiceConfig = {
@@ -528,5 +536,77 @@ export class GrokAdapter implements IChatServiceAdapter {
     }
 
     return canvases;
+  }
+
+  /**
+   * Extract message metadata (thinking, sources, citations, tools)
+   *
+   * Grok Metadata Detection Strategy:
+   * - Thinking: "Think mode" shows reasoning, DeepSearch shows research process
+   * - Sources: DeepSearch results with X (Twitter) data sources, web sources
+   * - Citations: Real-time information with source links
+   * - Search queries: DeepSearch shows search steps
+   * - Tools: X search, web search, real-time data access
+   *
+   * Detection approach:
+   * 1. Look for thinking mode indicators
+   *    - "Think mode" shows detailed reasoning
+   *    - May have "Thinking..." or "Analyzing..." text
+   *    - Step-by-step reasoning visible
+   * 2. Extract DeepSearch results
+   *    - DeepSearch shows sources and research process
+   *    - X (Twitter) posts as sources
+   *    - Web links with summaries
+   * 3. Parse real-time citations
+   *    - Grok cites real-time information
+   *    - Links to X posts, web articles
+   *    - May have timestamps for freshness
+   * 4. Detect tool usage
+   *    - X search (real-time posts)
+   *    - Web search (articles, news)
+   *    - Image generation (if enabled)
+   *
+   * References:
+   * - Grok Think mode: https://x.ai/blog/grok-3
+   * - DeepSearch: https://x.ai/blog/grok-deepsearch
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element
+   * @returns Message metadata or undefined
+   */
+  async extractMetadata(page: Page, messageElement: Locator): Promise<MessageMetadata | undefined> {
+    try {
+      // Extract all metadata components
+      const thinking = await extractThinking(page, messageElement);
+      const sources = await extractSources(page, messageElement);
+      const searches = await extractSearchQueries(page, messageElement);
+      const tools = await extractToolInvocations(page, messageElement);
+
+      // Extract inline citations from message content
+      const content = (await messageElement.textContent()) || '';
+      const citations = extractInlineCitations(content);
+
+      // Only return metadata if at least one field is present
+      if (
+        thinking ||
+        sources.length > 0 ||
+        searches.length > 0 ||
+        tools.length > 0 ||
+        citations.length > 0
+      ) {
+        return {
+          thinking,
+          sources: sources.length > 0 ? sources : undefined,
+          searches: searches.length > 0 ? searches : undefined,
+          tools: tools.length > 0 ? tools : undefined,
+          citations: citations.length > 0 ? citations : undefined,
+        };
+      }
+
+      return undefined;
+    } catch (error) {
+      console.error('Error extracting metadata from Grok message:', error);
+      return undefined;
+    }
   }
 }

@@ -17,7 +17,15 @@ import type {
   ChatMessage,
   AttachmentMetadata,
   CanvasMetadata,
+  MessageMetadata,
 } from '../chat-export-interfaces';
+import {
+  extractThinking,
+  extractSources,
+  extractSearchQueries,
+  extractToolInvocations,
+  extractInlineCitations,
+} from '../metadata-extractor';
 
 export class ChatGPTAdapter implements IChatServiceAdapter {
   readonly config: ServiceConfig = {
@@ -417,5 +425,66 @@ export class ChatGPTAdapter implements IChatServiceAdapter {
     }
 
     return canvases;
+  }
+
+  /**
+   * Extract message metadata (thinking, sources, citations, tools)
+   *
+   * ChatGPT Metadata Detection Strategy:
+   * - Thinking: "Thinking..." indicator, expandable sections, deep research mode
+   * - Sources: Web search results shown below message, numbered citations
+   * - Citations: Inline [1], [2], etc. with links to sources
+   * - Search queries: May be shown in thinking section
+   * - Tools: Web search, code interpreter indicators
+   *
+   * Detection approach:
+   * 1. Look for thinking indicators (buttons, sections)
+   * 2. Check for source/citation sections
+   * 3. Extract numbered citations from content
+   * 4. Parse search queries from metadata
+   * 5. Detect tool usage indicators
+   *
+   * References:
+   * - ChatGPT search: https://help.openai.com/en/articles/8077698-how-do-i-use-chatgpt-search
+   * - Deep research mode: https://openai.com/index/introducing-chatgpt-pro/
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element
+   * @returns Message metadata or undefined
+   */
+  async extractMetadata(page: Page, messageElement: Locator): Promise<MessageMetadata | undefined> {
+    try {
+      // Extract all metadata components
+      const thinking = await extractThinking(page, messageElement);
+      const sources = await extractSources(page, messageElement);
+      const searches = await extractSearchQueries(page, messageElement);
+      const tools = await extractToolInvocations(page, messageElement);
+
+      // Extract inline citations from message content
+      const content = (await messageElement.textContent()) || '';
+      const citations = extractInlineCitations(content);
+
+      // Only return metadata if at least one field is present
+      if (
+        thinking ||
+        sources.length > 0 ||
+        searches.length > 0 ||
+        tools.length > 0 ||
+        citations.length > 0
+      ) {
+        return {
+          thinking,
+          sources: sources.length > 0 ? sources : undefined,
+          searches: searches.length > 0 ? searches : undefined,
+          tools: tools.length > 0 ? tools : undefined,
+          citations: citations.length > 0 ? citations : undefined,
+        };
+      }
+
+      return undefined;
+    } catch (error) {
+      console.error('Error extracting metadata from ChatGPT message:', error);
+      return undefined;
+    }
   }
 }
