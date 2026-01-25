@@ -8,17 +8,19 @@
  * Chat Sync - Maildir-based chat export and synchronization
  *
  * Commands:
- *   discover <service>           List all chats and add to new/
- *   download <service> [--workers N]  Download chats from new/ to cur/
- *   sync <service>              Discover + download in one go
- *   resume <service>            Move interrupted downloads (tmp/) back to new/
- *   stats <service>             Show Maildir statistics
- *   migrate <service> [options] Migrate legacy exports to Maildir format
+ *   discover <service> [--incremental]  List all chats and add to new/
+ *   download <service> [--workers N]    Download chats from new/ to cur/
+ *   sync <service> [--incremental] [--workers N]  Discover + download in one go
+ *   resume <service>                    Move interrupted downloads (tmp/) back to new/
+ *   stats <service>                     Show Maildir statistics
+ *   migrate <service> [options]         Migrate legacy exports to Maildir format
  *
  * Examples:
  *   npx ts-node scripts/chat-sync.ts discover chatgpt
+ *   npx ts-node scripts/chat-sync.ts discover chatgpt --incremental
  *   npx ts-node scripts/chat-sync.ts download chatgpt --workers 3
  *   npx ts-node scripts/chat-sync.ts sync gemini
+ *   npx ts-node scripts/chat-sync.ts sync gemini --incremental --workers 2
  *   npx ts-node scripts/chat-sync.ts resume grok
  *   npx ts-node scripts/chat-sync.ts stats claude
  *   npx ts-node scripts/chat-sync.ts migrate chatgpt --dry-run
@@ -56,6 +58,9 @@ interface ChatMetadata {
   title: string;
   service: string;
   discoveredAt: string;
+  lastSyncedAt?: string; // ISO timestamp of last successful sync (for incremental updates)
+  messageCount?: number; // Number of messages in the chat (for change detection)
+  updatedAt?: string; // ISO timestamp of last update (if different from discoveredAt)
 }
 
 interface ChatMessage {
@@ -67,6 +72,8 @@ interface ChatMessage {
 interface ChatExport {
   metadata: ChatMetadata;
   messages: ChatMessage[];
+  exportedAt?: string; // ISO timestamp when export completed (deprecated - use metadata.lastSyncedAt)
+  messageCount?: number; // Number of messages (deprecated - use metadata.messageCount)
 }
 
 // =============================================================================
@@ -169,6 +176,14 @@ class ChatMaildir {
     const tmpPath = path.join(this.baseDir, this.service, 'tmp', filename);
     const curPath = path.join(this.baseDir, this.service, 'cur', filename);
 
+    // Populate metadata fields for incremental sync
+    chatExport.metadata.lastSyncedAt = new Date().toISOString();
+    chatExport.metadata.messageCount = chatExport.messages.length;
+
+    if (!chatExport.metadata.updatedAt) {
+      chatExport.metadata.updatedAt = chatExport.metadata.discoveredAt;
+    }
+
     fs.writeFileSync(tmpPath, JSON.stringify(chatExport, null, 2));
     fs.renameSync(tmpPath, curPath);
   }
@@ -236,6 +251,105 @@ class ChatMaildir {
     }
 
     return chats;
+  }
+
+  /**
+   * Read an existing chat export from cur/
+   * Returns null if chat not found or cannot be read
+   */
+  readExistingChat(chatId: string): ChatExport | null {
+    const curDir = path.join(this.baseDir, this.service, 'cur');
+    if (!fs.existsSync(curDir)) return null;
+
+    const sanitizedId = chatId.replace(/[/:]/g, '_');
+    const files = fs.readdirSync(curDir);
+
+    const file = files.find(f => {
+      try {
+        return this.parseFilename(f) === sanitizedId;
+      } catch {
+        return false;
+      }
+    });
+
+    if (!file) return null;
+
+    try {
+      const filepath = path.join(curDir, file);
+      const content = fs.readFileSync(filepath, 'utf-8');
+      return JSON.parse(content) as ChatExport;
+    } catch (error) {
+      console.error(`Failed to read existing chat ${chatId}:`, error);
+      return null;
+    }
+  }
+
+  /**
+   * Get stored message count for a chat
+   */
+  getStoredMessageCount(chatId: string): number | null {
+    const existingChat = this.readExistingChat(chatId);
+    if (!existingChat) return null;
+
+    if (existingChat.metadata.messageCount !== undefined) {
+      return existingChat.metadata.messageCount;
+    }
+
+    if (existingChat.messages) {
+      return existingChat.messages.length;
+    }
+
+    if (existingChat.messageCount !== undefined) {
+      return existingChat.messageCount;
+    }
+
+    return null;
+  }
+
+  /**
+   * Update an existing chat in cur/ atomically
+   */
+  updateExistingChat(chatExport: ChatExport): void {
+    const sanitizedId = chatExport.metadata.chatId.replace(/[/:]/g, '_');
+    const curDir = path.join(this.baseDir, this.service, 'cur');
+    const tmpDir = path.join(this.baseDir, this.service, 'tmp');
+
+    const files = fs.readdirSync(curDir);
+    const existingFile = files.find(f => {
+      try {
+        return this.parseFilename(f) === sanitizedId;
+      } catch {
+        return false;
+      }
+    });
+
+    if (!existingFile) {
+      throw new Error(`Chat ${chatExport.metadata.chatId} not found in cur/`);
+    }
+
+    chatExport.metadata.lastSyncedAt = new Date().toISOString();
+    chatExport.metadata.updatedAt = new Date().toISOString();
+    chatExport.metadata.messageCount = chatExport.messages.length;
+
+    const tmpPath = path.join(tmpDir, existingFile);
+    fs.writeFileSync(tmpPath, JSON.stringify(chatExport, null, 2));
+
+    const curPath = path.join(curDir, existingFile);
+    fs.renameSync(tmpPath, curPath);
+  }
+
+  /**
+   * Add a chat for update (used during incremental discovery)
+   */
+  addChatForUpdate(metadata: ChatMetadata): void {
+    const filename = this.generateFilename(metadata.chatId);
+    const filepath = path.join(this.baseDir, this.service, 'new', filename);
+
+    if (this.isChatQueued(metadata.chatId)) {
+      return;
+    }
+
+    fs.writeFileSync(filepath, JSON.stringify(metadata, null, 2));
   }
 }
 
@@ -309,7 +423,22 @@ async function launchBrowser(service: string): Promise<BrowserContext> {
 // Discovery - List all chats and add to new/
 // =============================================================================
 
-async function discoverChats(service: string): Promise<void> {
+/**
+ * Discover chats from a service
+ *
+ * Modes:
+ * - Full mode (incremental=false): Discover all chats, skip those already in cur/
+ * - Incremental mode (incremental=true): Discover all chats, detect changes in existing ones
+ *
+ * In incremental mode:
+ * - New chats: Add to new/ for download
+ * - Existing chats: Compare message counts, queue for update if different
+ * - Unchanged chats: Skip
+ *
+ * @param service - Service name
+ * @param incremental - Enable incremental sync mode
+ */
+async function discoverChats(service: string, incremental: boolean = false): Promise<void> {
   const adapter = adapters[service.toLowerCase()];
   if (!adapter) {
     console.error(`Unknown service: ${service}`);
@@ -326,15 +455,89 @@ async function discoverChats(service: string): Promise<void> {
     const chats = await adapter.listChats(page);
     console.log(`Found ${chats.length} chats`);
 
-    let added = 0;
-    for (const chat of chats) {
-      maildir.addDiscoveredChat(chat);
-      added++;
-    }
+    if (!incremental) {
+      // Full mode: Add all chats (skips those already in cur/)
+      let added = 0;
+      for (const chat of chats) {
+        maildir.addDiscoveredChat(chat);
+        added++;
+      }
 
-    const stats = maildir.getStats();
-    console.log(`\nAdded ${added} new chats`);
-    console.log(`Maildir stats: new=${stats.new} tmp=${stats.tmp} cur=${stats.cur}`);
+      const stats = maildir.getStats();
+      console.log(`\nAdded ${added} new chats`);
+      console.log(`Maildir stats: new=${stats.new} tmp=${stats.tmp} cur=${stats.cur}`);
+    } else {
+      // Incremental mode: Check existing chats for changes
+      console.log('Running incremental discovery...');
+
+      let newChats = 0;
+      let updatedChats = 0;
+      let unchangedChats = 0;
+      let skippedChats = 0;
+
+      for (const chat of chats) {
+        // Check if chat already exists in cur/
+        const isDownloaded = maildir.isChatDownloaded(chat.chatId);
+
+        if (!isDownloaded) {
+          // New chat: Add to queue
+          maildir.addDiscoveredChat(chat);
+          newChats++;
+          continue;
+        }
+
+        // Existing chat: Check if it has changed
+        const storedCount = maildir.getStoredMessageCount(chat.chatId);
+
+        // If we have message count from discovery (from chat.messageCount),
+        // use it to detect changes. Otherwise, we need to fetch it.
+        let currentCount: number | null = chat.messageCount ?? null;
+
+        if (currentCount === null && adapter.getQuickMetadata) {
+          // Adapter supports quick metadata fetch - use it
+          console.log(`  Checking ${chat.title}...`);
+          try {
+            await page.goto(chat.url, { waitUntil: 'networkidle', timeout: 60000 });
+            const updatedMetadata = await adapter.getQuickMetadata(page, chat);
+            currentCount = updatedMetadata.messageCount ?? null;
+          } catch (error) {
+            console.error(`  Failed to fetch metadata for ${chat.title}: ${error}`);
+            skippedChats++;
+            continue;
+          }
+        }
+
+        if (currentCount === null || storedCount === null) {
+          // Cannot determine if changed - skip
+          // This happens if:
+          // - Service doesn't expose message count in UI
+          // - Adapter doesn't implement getQuickMetadata
+          // - Existing export is old format without messageCount
+          unchangedChats++;
+          continue;
+        }
+
+        if (currentCount !== storedCount) {
+          // Message count changed - queue for update
+          console.log(
+            `  Update detected: ${chat.title} (${storedCount} → ${currentCount} messages)`,
+          );
+          maildir.addChatForUpdate(chat);
+          updatedChats++;
+        } else {
+          // No change
+          unchangedChats++;
+        }
+      }
+
+      const stats = maildir.getStats();
+      console.log(`\n=== Incremental Discovery Summary ===`);
+      console.log(`New chats: ${newChats}`);
+      console.log(`Updated chats: ${updatedChats}`);
+      console.log(`Unchanged chats: ${unchangedChats}`);
+      console.log(`Skipped chats: ${skippedChats}`);
+      console.log(`Maildir stats: new=${stats.new} tmp=${stats.tmp} cur=${stats.cur}`);
+    }
   } finally {
     await context.close();
   }
@@ -538,6 +741,8 @@ async function downloadChatsSingle(service: string): Promise<void> {
   const page = await context.newPage();
 
   let processed = 0;
+  let updated = 0;
+  let newDownloads = 0;
 
   try {
     while (true) {
@@ -545,7 +750,10 @@ async function downloadChatsSingle(service: string): Promise<void> {
       if (!claimed) break;
 
       processed++;
-      console.log(`[${processed}/${stats.new}] ${claimed.metadata.title}`);
+      const isUpdate = maildir.isChatDownloaded(claimed.metadata.chatId);
+      console.log(
+        `[${processed}/${stats.new}] ${claimed.metadata.title}${isUpdate ? ' (update)' : ''}`,
+      );
 
       try {
         const messages = await downloadChat(page, adapter, claimed.metadata);
@@ -555,8 +763,17 @@ async function downloadChatsSingle(service: string): Promise<void> {
           messages,
         };
 
-        maildir.completeChatDownload(claimed.filename, chatExport);
-        console.log(`  ✓ Saved ${messages.length} messages`);
+        if (isUpdate) {
+          // Update existing chat atomically
+          maildir.updateExistingChat(chatExport);
+          updated++;
+          console.log(`  ✓ Updated ${messages.length} messages`);
+        } else {
+          // New download
+          maildir.completeChatDownload(claimed.filename, chatExport);
+          newDownloads++;
+          console.log(`  ✓ Saved ${messages.length} messages`);
+        }
       } catch (error) {
         console.error(`  ✗ Failed: ${error}`);
         maildir.failChatDownload(claimed.filename);
@@ -564,7 +781,10 @@ async function downloadChatsSingle(service: string): Promise<void> {
     }
 
     const finalStats = maildir.getStats();
-    console.log(`\nDownload complete!`);
+    console.log(`\n=== Download Summary ===`);
+    console.log(`New downloads: ${newDownloads}`);
+    console.log(`Updates: ${updated}`);
+    console.log(`Total processed: ${processed}`);
     console.log(`Final stats: new=${finalStats.new} tmp=${finalStats.tmp} cur=${finalStats.cur}`);
   } finally {
     await context.close();
@@ -586,12 +806,23 @@ async function downloadChats(service: string, workers: number = 1): Promise<void
 // Other Commands
 // =============================================================================
 
-async function syncChats(service: string): Promise<void> {
+/**
+ * Sync chats: Discover + Download in one operation
+ *
+ * @param service - Service name
+ * @param incremental - Enable incremental sync mode
+ * @param workers - Number of parallel workers (default: 1)
+ */
+async function syncChats(
+  service: string,
+  incremental: boolean = false,
+  workers: number = 1,
+): Promise<void> {
   console.log('=== Discovery Phase ===');
-  await discoverChats(service);
+  await discoverChats(service, incremental);
 
   console.log('\n=== Download Phase ===');
-  await downloadChats(service, 1);
+  await downloadChats(service, workers);
 }
 
 function resumeChats(service: string): void {
@@ -689,14 +920,19 @@ async function main() {
 
   if (args.length < 1) {
     console.log('Usage:');
-    console.log('  chat-sync discover <service>');
+    console.log('  chat-sync discover <service> [--incremental]');
     console.log('  chat-sync download <service> [--workers N]');
-    console.log('  chat-sync sync <service>');
+    console.log('  chat-sync sync <service> [--incremental] [--workers N]');
     console.log('  chat-sync resume <service>');
     console.log('  chat-sync stats <service>');
     console.log('  chat-sync migrate <service> [--dry-run] [--remove-legacy] [--all]');
     console.log('');
     console.log('Available services: ' + Object.keys(adapters).join(', '));
+    console.log('');
+    console.log('Incremental sync examples:');
+    console.log('  chat-sync discover chatgpt --incremental       # Detect new/updated chats');
+    console.log('  chat-sync sync gemini --incremental            # Full incremental sync');
+    console.log('  chat-sync sync claude --incremental --workers 2 # Parallel incremental sync');
     console.log('');
     console.log('Migration examples:');
     console.log('  chat-sync migrate chatgpt --dry-run    # Preview migration');
@@ -708,10 +944,11 @@ async function main() {
 
   const command = args[0];
   const service = args[1];
+  const incremental = args.includes('--incremental');
 
   switch (command) {
     case 'discover':
-      await discoverChats(service);
+      await discoverChats(service, incremental);
       break;
 
     case 'download': {
@@ -722,9 +959,13 @@ async function main() {
       break;
     }
 
-    case 'sync':
-      await syncChats(service);
+    case 'sync': {
+      const workers = args.includes('--workers')
+        ? parseInt(args[args.indexOf('--workers') + 1])
+        : 1;
+      await syncChats(service, incremental, workers);
       break;
+    }
 
     case 'resume':
       resumeChats(service);

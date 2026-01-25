@@ -29,6 +29,9 @@ export interface ChatMetadata {
   title: string; // Chat title/name
   service: string; // Service name (ChatGPT, Claude, etc.)
   discoveredAt: string; // ISO timestamp when chat was discovered
+  lastSyncedAt?: string; // ISO timestamp of last successful sync (for incremental updates)
+  messageCount?: number; // Number of messages in the chat (for change detection)
+  updatedAt?: string; // ISO timestamp of last update (if different from discoveredAt)
 }
 
 /**
@@ -47,8 +50,8 @@ export interface ChatMessage {
 export interface ChatExport {
   metadata: ChatMetadata;
   messages: ChatMessage[];
-  exportedAt?: string; // ISO timestamp when export completed
-  messageCount?: number; // Number of messages (convenience)
+  exportedAt?: string; // ISO timestamp when export completed (deprecated - use metadata.lastSyncedAt)
+  messageCount?: number; // Number of messages (deprecated - use metadata.messageCount)
 }
 
 // =============================================================================
@@ -97,6 +100,10 @@ export interface IChatServiceAdapter {
    *
    * @param page - Playwright page (already navigated to service)
    * @returns Array of chat metadata
+   *
+   * Note: Adapters should populate messageCount in ChatMetadata if available
+   * from the chat list UI. This enables incremental sync to detect changes
+   * without downloading full chat content.
    */
   listChats(page: Page): Promise<ChatMetadata[]>;
 
@@ -135,6 +142,19 @@ export interface IChatServiceAdapter {
    * @returns Number of chats loaded
    */
   handleInfiniteScroll?(page: Page): Promise<number>;
+
+  /**
+   * Optional: Get quick metadata for a chat without full download
+   * Used for incremental sync to detect changes
+   *
+   * This method should navigate to the chat and extract basic info
+   * like message count without downloading all message content.
+   *
+   * @param page - Playwright page
+   * @param metadata - Basic chat metadata
+   * @returns Updated metadata with messageCount if available
+   */
+  getQuickMetadata?(page: Page, metadata: ChatMetadata): Promise<ChatMetadata>;
 }
 
 // =============================================================================
