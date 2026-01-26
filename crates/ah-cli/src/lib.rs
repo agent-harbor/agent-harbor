@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 
 pub mod acp;
 pub mod agent;
+pub mod cloud_coding;
 pub mod config;
 pub mod config_commands;
 pub mod credentials;
@@ -100,6 +101,8 @@ pub enum AgentCommands {
     Record(ah_tui::record::RecordArgs),
     Replay(ah_tui::replay::ReplayArgs),
     BranchPoints(ah_tui::record::BranchPointsArgs),
+    /// Follow and monitor a cloud coding task
+    FollowCloudTask(cloud_coding::FollowCloudTaskArgs),
 }
 
 impl ToJsonOverrides for Cli {

@@ -117,6 +117,26 @@ If an agent makes a mistake, don't restart. **Intervene.**
 3. Provide a correcting instruction (e.g., _"Don't use that deprecated API, use X instead"_).
 4. A new parallel timeline is created, and the agent resumes from that exact filesystem state.
 
+### 4\. Cloud Coding Agents (Optional)
+
+Agent Harbor also supports cloud-based coding agents like **Jules Cloud** and **Cursor Cloud**. These agents run asynchronously in cloud VMs and create pull requests:
+
+```bash
+# Submit task to Jules Cloud
+ah task cloud submit --agent jules-cloud --repo zah/dotfiles "Add vim-plug plugin manager"
+
+# Follow task progress
+ah agent follow-cloud-task ses_abc123
+
+# Check status
+ah task cloud status --agent jules-cloud ses_abc123
+
+# Pull results when complete
+ah task cloud pull --agent jules-cloud ses_abc123
+```
+
+See [Cloud Coding CLI Documentation](./docs/Cloud-Coding-CLI.md) for complete guide.
+
 ---
 
 ## Documentation
@@ -136,7 +156,8 @@ Agent Harbor unifies the interface for the most popular coding agents. You can s
 - **OpenAI Codex**: CLI / Cloud
 - **GitHub Copilot**: CLI
 - **Google Gemini**: CLI
-- **Cursor** : CLI / IDE
+- **Cursor** : CLI / IDE / Cloud
+- **Jules Cloud**: Cloud (async)
 
 </td><td>
 
