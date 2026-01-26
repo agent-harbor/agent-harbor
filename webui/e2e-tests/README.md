@@ -139,6 +139,62 @@ yarn workspace ah-webui-ssr-sidecar run start
 yarn workspace ah-webui-e2e-tests run test
 ```
 
+### Headless Compositor Testing (CI and Video Recording)
+
+For CI environments without a desktop session or for debugging with video recordings, use the headless compositor just targets:
+
+#### X11 Virtual Framebuffer (Xvfb)
+
+```bash
+# Run tests in headless X11 (recommended for CI)
+just webui-test-xvfb
+
+# Run tests with video recording (30 FPS, saves to test-output/)
+just webui-test-xvfb --record
+
+# Run tests with live streaming to mpv (for debugging)
+just webui-test-xvfb --stream
+```
+
+#### Wayland Compositor
+
+```bash
+# Run tests in headless Wayland (uses Weston by default)
+just webui-test-wayland
+
+# Run tests with video recording (uses Sway compositor with wlr-screencopy)
+just webui-test-wayland --record
+
+# Use specific compositor
+just webui-test-wayland --compositor sway    # Best for recording
+just webui-test-wayland --compositor weston  # Lightweight, good for basic tests
+just webui-test-wayland --compositor cage    # Kiosk mode
+```
+
+#### Convenience Targets
+
+```bash
+# CI mode: automatically record tests for debugging on failure
+just webui-test-ci
+
+# Direct recording (alias for xvfb --record)
+just webui-test-headless-record
+```
+
+#### Video Recordings
+
+When using `--record`, video files are saved to:
+
+- **Xvfb**: `test-output/recording-YYYY-MM-DD-HH-MM-SS.mp4` (30 FPS)
+- **Wayland**: `test-output/recording-YYYY-MM-DD-HH-MM-SS.mp4` (via wf-recorder)
+
+Recordings are useful for:
+
+- Debugging test failures in CI
+- Visual regression analysis
+- Understanding complex user interaction flows
+- Sharing test behavior with team members
+
 ### Scenario Testing
 
 The test suite includes comprehensive scenario testing that validates the mock server's ability to execute scenario files and stream events with correct timing.
