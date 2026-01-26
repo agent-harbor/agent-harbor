@@ -19,6 +19,12 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
   - M1.3: Added comprehensive tests (Commit: 0e304c3)
   - Result: Single source of truth, 289 tests passing, 18 StoryBook stories
 
+- [ ] MILESTONE 2: Standardize on Effect.ts for All Async (IN PROGRESS)
+  - M2.1: Replace setTimeout in auto-save (Commit: a9d9763) ✓
+  - M2.2: Convert LiveStore Promises to Effect.ts (TODO)
+  - M2.3: Replace setTimeout in DraftContext (TODO)
+  - M2.4: Verify TestClock everywhere (TODO)
+
 * Architecture Analysis Summary
 
 ** Current Issues Identified
@@ -65,13 +71,16 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 
     Commit: 0e304c3 - Comprehensive test coverage, 289 tests passing
 
-** MILESTONE 2: Standardize on Effect.ts for All Async [0/4]
+** MILESTONE 2: Standardize on Effect.ts for All Async [1/4]
    SCHEDULED: <2026-01-26>
 
-*** TODO M2.1: Replace raw setTimeout in auto-save with Effect.ts Clock
-    - [ ] Update useDraftPromptAutoSave to use Clock service
-    - [ ] Replace setTimeout/clearTimeout with clock.setTimeout/clearTimeout
-    - [ ] Add tests using TestClock for debounce verification
+*** DONE M2.1: Replace raw setTimeout in auto-save with Effect.ts Clock
+    CLOSED: [2026-01-26]
+    - [X] Update useDraftPromptAutoSave to use Clock service
+    - [X] Replace setTimeout/clearTimeout with clock.setTimeout/clearTimeout
+    - [X] Add tests using TestClock for debounce verification - 11 comprehensive tests
+
+    Commit: a9d9763 - Deterministic auto-save testing, 300 tests passing
 
 *** TODO M2.2: Replace raw Promises in LiveStore with Effect.ts
     - [ ] Convert LiveStore.createDraft to pure Effect.gen
