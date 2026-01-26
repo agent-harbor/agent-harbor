@@ -32,6 +32,7 @@ pub mod remote_workspace_files_enumerator;
 pub mod repositories_enumerator;
 pub mod rest_task_manager;
 pub mod session;
+pub mod session_forker;
 pub mod session_writer;
 pub mod shim_event_adapter;
 pub mod task;
@@ -194,3 +195,11 @@ pub use shim_event_adapter::ShimEventAdapter;
 pub use filtered_snapshot_policy::{
     FilteredSnapshotPolicy, MatchingConfig, SkipReason, SnapshotDecision, SnapshotPriority,
 };
+
+/// Session forking workflow for branching from snapshot points.
+///
+/// This module provides the [`SessionForker`] orchestrator that enables users to branch
+/// from any snapshot point and continue in a new direction. The forking workflow involves
+/// restoring filesystem state, generating trimmed session files, injecting user messages,
+/// and preparing launch configurations.
+pub use session_forker::{AgentLaunchConfig, ForkError, ForkedSession, SessionForker};
