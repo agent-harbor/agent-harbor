@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
+ "ah-agents",
  "ah-core",
  "ah-domain-types",
  "ah-mux-core",
