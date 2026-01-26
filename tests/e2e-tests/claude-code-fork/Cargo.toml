@@ -23,6 +23,11 @@ name = "fork_filesystem_state"
 path = "tests/fork_filesystem_state.rs"
 harness = true
 
+[[test]]
+name = "e2e_session_writer_structural_match"
+path = "tests/e2e_session_writer_structural_match.rs"
+harness = true
+
 [dependencies]
 ah-agents = { workspace = true }
 # Agent Harbor core
