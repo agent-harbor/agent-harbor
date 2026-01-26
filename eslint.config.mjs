@@ -43,6 +43,7 @@ export default defineConfig(
             'webui/app/.storybook/*.{js,jsx,ts,tsx}',
             'scripts/*.ts',
             'scripts/extractors/*.ts',
+            'scripts/cloud-agents/*.ts',
           ],
         },
       },
