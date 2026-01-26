@@ -10,7 +10,7 @@ This document tracks the implementation status of the CLI Cloud Automation funct
 
 **Testing Strategy**: Before targeting live provider UIs, we stand up lightweight mock websites that mirror the required DOM flows. Playwright runs against these mock sites in CI to validate navigation, submission, streaming, and adapter decoding deterministically (no external network, no third-party drift). Once stable, the same flows are exercised against real providers with feature flags. Mock site assets live in `tests/tools/mock-cloud-agent-service`.
 
-**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ All chat service adapters complete (ChatGPT, Claude, Gemini, Grok). ✅ Chat export utility complete with Maildir architecture, parallel workers, incremental sync, file attachments, Canvas/Artifacts, thoughts/sources, and message threading. ✅ Live integration tests complete for ChatGPT, Claude, Gemini, Grok. 🚧 Coding agent adapters pending (M2.C1-C5). 🚧 Additional chat services pending (DeepSeek, Kimi, chat.z.ai). 🚧 CLI integration pending (M3). 🚧 Hardening pending (M4).
+**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ All chat service adapters complete (ChatGPT, Claude, Gemini, Grok, DeepSeek, Kimi, chat.z.ai). ✅ Chat export utility complete with Maildir architecture, parallel workers, incremental sync, file attachments, Canvas/Artifacts, thoughts/sources, and message threading. ✅ Live integration tests complete for all chat services (ChatGPT, Claude, Gemini, Grok, DeepSeek, Kimi, chat.z.ai). 🚧 Coding agent adapters pending (M2.C1-C5). 🚧 CLI integration pending (M3). 🚧 Hardening pending (M4).
 
 **Last Updated**: 2026-01-26
 
@@ -225,45 +225,45 @@ Each adapter has incremental milestones with automated tests. See design documen
 
 **DeepSeek Adapter (M2.4.x)**
 
-| Milestone    | Status     | Description           | Test                               |
-| ------------ | ---------- | --------------------- | ---------------------------------- |
-| M-DeepSeek-0 | 🚧 Pending | Login verification    | `test_deepseek_login_verification` |
-| M-DeepSeek-1 | 🚧 Pending | Chat history listing  | `test_deepseek_list_chats`         |
-| M-DeepSeek-2 | 🚧 Pending | Load chat messages    | `test_deepseek_load_chat_messages` |
-| M-DeepSeek-3 | 🚧 Pending | New chat creation     | `test_deepseek_new_chat`           |
-| M-DeepSeek-4 | 🚧 Pending | Prompt submission     | `test_deepseek_submit_prompt`      |
-| M-DeepSeek-5 | 🚧 Pending | Streaming observation | `test_deepseek_streaming`          |
-| M-DeepSeek-6 | 🚧 Pending | Model selection       | `test_deepseek_model_selection`    |
-| M-DeepSeek-7 | 🚧 Pending | Feature capabilities  | `test_deepseek_features`           |
-| M-DeepSeek-8 | 🚧 Pending | Chat export           | Manual verification                |
+| Milestone    | Status      | Description           | Test                               |
+| ------------ | ----------- | --------------------- | ---------------------------------- |
+| M-DeepSeek-0 | ✅ Complete | Login verification    | `test_deepseek_login_verification` |
+| M-DeepSeek-1 | ✅ Complete | Chat history listing  | `test_deepseek_list_chats`         |
+| M-DeepSeek-2 | ✅ Complete | Load chat messages    | `test_deepseek_load_chat_messages` |
+| M-DeepSeek-3 | ✅ Complete | New chat creation     | `test_deepseek_new_chat`           |
+| M-DeepSeek-4 | ✅ Complete | Prompt submission     | `test_deepseek_submit_prompt`      |
+| M-DeepSeek-5 | ✅ Complete | Streaming observation | `test_deepseek_streaming`          |
+| M-DeepSeek-6 | ✅ Complete | Model selection       | `test_deepseek_model_selection`    |
+| M-DeepSeek-7 | ✅ Complete | Feature capabilities  | `test_deepseek_features`           |
+| M-DeepSeek-8 | ✅ Complete | Chat export           | Manual verification                |
 
 **Kimi Adapter (M2.5.x)**
 
-| Milestone | Status     | Description             | Test                           |
-| --------- | ---------- | ----------------------- | ------------------------------ |
-| M-Kimi-0  | 🚧 Pending | Login verification      | `test_kimi_login_verification` |
-| M-Kimi-1  | 🚧 Pending | Chat history listing    | `test_kimi_list_chats`         |
-| M-Kimi-2  | 🚧 Pending | Load chat messages      | `test_kimi_load_chat_messages` |
-| M-Kimi-3  | 🚧 Pending | New chat creation       | `test_kimi_new_chat`           |
-| M-Kimi-4  | 🚧 Pending | Prompt submission       | `test_kimi_submit_prompt`      |
-| M-Kimi-5  | 🚧 Pending | Streaming observation   | `test_kimi_streaming`          |
-| M-Kimi-6  | 🚧 Pending | Model/context selection | `test_kimi_model_selection`    |
-| M-Kimi-7  | 🚧 Pending | Feature capabilities    | `test_kimi_features`           |
-| M-Kimi-8  | 🚧 Pending | Chat export             | Manual verification            |
+| Milestone | Status      | Description             | Test                           |
+| --------- | ----------- | ----------------------- | ------------------------------ |
+| M-Kimi-0  | ✅ Complete | Login verification      | `test_kimi_login_verification` |
+| M-Kimi-1  | ✅ Complete | Chat history listing    | `test_kimi_list_chats`         |
+| M-Kimi-2  | ✅ Complete | Load chat messages      | `test_kimi_load_chat_messages` |
+| M-Kimi-3  | ✅ Complete | New chat creation       | `test_kimi_new_chat`           |
+| M-Kimi-4  | ✅ Complete | Prompt submission       | `test_kimi_submit_prompt`      |
+| M-Kimi-5  | ✅ Complete | Streaming observation   | `test_kimi_streaming`          |
+| M-Kimi-6  | ✅ Complete | Model/context selection | `test_kimi_model_selection`    |
+| M-Kimi-7  | ✅ Complete | Feature capabilities    | `test_kimi_features`           |
+| M-Kimi-8  | ✅ Complete | Chat export             | Manual verification            |
 
 **chat.z.ai Adapter (M2.6.x)**
 
-| Milestone   | Status     | Description           | Test                              |
-| ----------- | ---------- | --------------------- | --------------------------------- |
-| M-ChatZAI-0 | 🚧 Pending | Login verification    | `test_chatzai_login_verification` |
-| M-ChatZAI-1 | 🚧 Pending | Chat history listing  | `test_chatzai_list_chats`         |
-| M-ChatZAI-2 | 🚧 Pending | Load chat messages    | `test_chatzai_load_chat_messages` |
-| M-ChatZAI-3 | 🚧 Pending | New chat creation     | `test_chatzai_new_chat`           |
-| M-ChatZAI-4 | 🚧 Pending | Prompt submission     | `test_chatzai_submit_prompt`      |
-| M-ChatZAI-5 | 🚧 Pending | Streaming observation | `test_chatzai_streaming`          |
-| M-ChatZAI-6 | 🚧 Pending | Model selection       | `test_chatzai_model_selection`    |
-| M-ChatZAI-7 | 🚧 Pending | Feature capabilities  | `test_chatzai_features`           |
-| M-ChatZAI-8 | 🚧 Pending | Chat export           | Manual verification               |
+| Milestone   | Status      | Description           | Test                              |
+| ----------- | ----------- | --------------------- | --------------------------------- |
+| M-ChatZAI-0 | ✅ Complete | Login verification    | `test_chatzai_login_verification` |
+| M-ChatZAI-1 | ✅ Complete | Chat history listing  | `test_chatzai_list_chats`         |
+| M-ChatZAI-2 | ✅ Complete | Load chat messages    | `test_chatzai_load_chat_messages` |
+| M-ChatZAI-3 | ✅ Complete | New chat creation     | `test_chatzai_new_chat`           |
+| M-ChatZAI-4 | ✅ Complete | Prompt submission     | `test_chatzai_submit_prompt`      |
+| M-ChatZAI-5 | ✅ Complete | Streaming observation | `test_chatzai_streaming`          |
+| M-ChatZAI-6 | ✅ Complete | Model selection       | `test_chatzai_model_selection`    |
+| M-ChatZAI-7 | ✅ Complete | Feature capabilities  | `test_chatzai_features`           |
+| M-ChatZAI-8 | ✅ Complete | Chat export           | Manual verification               |
 
 **Coding Agent Adapters (Existing)**
 
@@ -784,9 +784,9 @@ npx ts-node scripts/download-chats.ts chatgpt --limit 10 --debug --visible
 | M-Live-Claude   | ✅ Complete | Validate Claude adapter against claude.ai           | `just test-live-claude`    |
 | M-Live-Gemini   | ✅ Complete | Validate Gemini adapter against gemini.google.com   | `just test-live-gemini`    |
 | M-Live-Grok     | ✅ Complete | Validate Grok adapter against grok.com              | `just test-live-grok`      |
-| M-Live-DeepSeek | 🚧 Pending  | Validate DeepSeek adapter against chat.deepseek.com | `just test-live-deepseek`  |
-| M-Live-Kimi     | 🚧 Pending  | Validate Kimi adapter against kimi.moonshot.cn      | `just test-live-kimi`      |
-| M-Live-ChatZAI  | 🚧 Pending  | Validate chat.z.ai adapter against chat.z.ai        | `just test-live-chatzai`   |
+| M-Live-DeepSeek | ✅ Complete | Validate DeepSeek adapter against chat.deepseek.com | `just test-live-deepseek`  |
+| M-Live-Kimi     | ✅ Complete | Validate Kimi adapter against kimi.moonshot.cn      | `just test-live-kimi`      |
+| M-Live-ChatZAI  | ✅ Complete | Validate chat.z.ai adapter against chat.z.ai        | `just test-live-chatzai`   |
 
 **Live Test Scope** (per adapter):
 
@@ -1598,9 +1598,9 @@ pre-commit run --all-files
 | M-Claude-0–11         | ✅ Complete | 2026-01-22   |
 | M-Gemini-0–9          | ✅ Complete | 2026-01-22   |
 | M-Grok-0–10           | ✅ Complete | 2026-01-22   |
-| M-DeepSeek-0–8        | 🚧 Pending  | —            |
-| M-Kimi-0–8            | 🚧 Pending  | —            |
-| M-ChatZAI-0–8         | 🚧 Pending  | —            |
+| M-DeepSeek-0–8        | ✅ Complete | 2026-01-26   |
+| M-Kimi-0–8            | ✅ Complete | 2026-01-26   |
+| M-ChatZAI-0–8         | ✅ Complete | 2026-01-26   |
 | M-Export-0            | ✅ Complete | 2026-01-24   |
 | M-Export-1            | ✅ Complete | 2026-01-24   |
 | M-Export-2            | ✅ Complete | 2026-01-24   |
@@ -1620,9 +1620,9 @@ pre-commit run --all-files
 | M-Live-Claude         | ✅ Complete | 2026-01-26   |
 | M-Live-Gemini         | ✅ Complete | 2026-01-26   |
 | M-Live-Grok           | ✅ Complete | 2026-01-26   |
-| M-Live-DeepSeek       | 🚧 Pending  | —            |
-| M-Live-Kimi           | 🚧 Pending  | —            |
-| M-Live-ChatZAI        | 🚧 Pending  | —            |
+| M-Live-DeepSeek       | ✅ Complete | 2026-01-26   |
+| M-Live-Kimi           | ✅ Complete | 2026-01-26   |
+| M-Live-ChatZAI        | ✅ Complete | 2026-01-26   |
 | M3                    | 🚧 Pending  | —            |
 | M4                    | 🚧 Pending  | —            |
 
