@@ -32,22 +32,19 @@
       pre-commit = {
         pkgs = preCommitPkgs;
         settings = {
-          settings = {
-            eslint = {
-              binPath = eslintBin;
-              extensions = "\\.[jt]s(x?)$";
-            };
-            prettier = {
-              write = true;
-              output = null;
-            };
-          };
           hooks = {
             nixfmt.enable = true;
 
             prettier = {
               enable = true;
               excludes = [ "\\.yarn" ];
+              settings = {
+                check = true;
+                write = true;
+                list-different = false;
+                ignore-unknown = true;
+                log-level = "warn";
+              };
             };
 
             eslint = {
@@ -57,6 +54,10 @@
                 ".yarn"
                 "electron-app"
               ];
+              settings = {
+                binPath = eslintBin;
+                extensions = "\\.[jt]s(x?)$";
+              };
             };
 
             # Fast auto-fixers and sanity checks
