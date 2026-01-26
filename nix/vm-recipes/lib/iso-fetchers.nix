@@ -14,6 +14,7 @@
 {
   pkgs,
   osx-kvm ? null,
+  fetchInstallAssistantScript,
 }:
 
 {
@@ -279,49 +280,65 @@
     # and read the results, or use a different approach with IFD.
     validationScript;
 
-  # Fetch macOS InstallAssistant.pkg and convert to ISO
+  # Fetch macOS InstallAssistant.pkg dynamically from Apple's Software Update Catalog
+  #
+  # This function uses fetch-installassistant.py to dynamically discover and download
+  # the latest InstallAssistant.pkg for a specified macOS version, then converts it to ISO.
   #
   # Parameters:
-  #   url: Direct URL to InstallAssistant.pkg on Apple CDN
-  #   sha256: Expected SHA256 hash of the .pkg file
-  #   version: macOS version string for naming (e.g., "13.7.4")
+  #   majorVersion: macOS major version number (e.g., 14 for Sonoma, 13 for Ventura)
+  #   sha256: Expected SHA256 hash of the resulting ISO file
   #
   # Returns: A derivation containing the InstallAssistant as an ISO image
   #
   # Example usage:
   #   fetchMacOSInstallAssistant {
-  #     url = "https://swcdn.apple.com/content/downloads/08/22/072-83845-A_XJNKWES8K3/95bsibbbgdt0eyfr278z60061tw15x7g40/InstallAssistant.pkg";
-  #     sha256 = "sha256-iw7unRm3iKcwVbpJbQ740Fsg6rVAR88fDGXuB01zS9g=";
-  #     version = "13.7.4";
+  #     majorVersion = 14;  # Sonoma
+  #     sha256 = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
   #   }
   #
   # The InstallAssistant.pkg contains the full macOS installer and is required
   # for automated VM installation. We convert it to ISO format for QEMU.
   #
+  # This approach is more robust than hardcoded URLs since it dynamically fetches
+  # current URLs from Apple's software update catalog, similar to how fetch-macOS-v2.py
+  # works for BaseSystem images.
+  #
   # References:
   # - NixThePlanet: vendor/vm-research/NixThePlanet/makeDarwinImage/default.nix
-  # - Apple CDN URLs can be found via fetch-macOS-v2.py or softwareupdate catalog
+  # - Apple Software Update Catalog: https://swscan.apple.com/
   fetchMacOSInstallAssistant =
     {
-      url,
+      majorVersion,
       sha256,
-      version,
     }:
-    let
-      # Fetch the raw .pkg file from Apple CDN
-      installAssistantPkg = pkgs.fetchurl {
-        inherit url sha256;
-        name = "InstallAssistant-${version}.pkg";
-      };
-    in
-    # Convert .pkg to ISO using mkisofs/genisoimage
-    pkgs.runCommand "InstallAssistant-${version}.iso"
+    pkgs.runCommand "InstallAssistant-macos${toString majorVersion}.iso"
       {
-        nativeBuildInputs = [ pkgs.cdrkit ];
+        nativeBuildInputs = [
+          pkgs.python3
+          pkgs.cdrkit
+        ];
+        outputHashAlgo = "sha256";
+        outputHash = sha256;
+        outputHashMode = "flat";
       }
       ''
-        # Copy the .pkg file to a writable location
-        cp --no-preserve=mode ${installAssistantPkg} ./InstallAssistant.pkg
+        # Copy and make executable our fetch script
+        cp --no-preserve=mode ${fetchInstallAssistantScript} ./fetch-installassistant.py
+        chmod +x ./fetch-installassistant.py
+        ${pkgs.python3}/bin/python3 ./fetch-installassistant.py --version ${toString majorVersion} --output-dir . > download-log.txt 2>&1
+
+        # The script outputs the path to the downloaded .pkg file
+        PKG_FILE=$(tail -1 download-log.txt)
+
+        if [ ! -f "$PKG_FILE" ]; then
+          echo "Error: InstallAssistant.pkg not found"
+          cat download-log.txt
+          exit 1
+        fi
+
+        echo "Downloaded: $PKG_FILE"
+        ls -lh "$PKG_FILE"
 
         # Create ISO image containing the .pkg file
         # Options:
@@ -332,6 +349,9 @@
         #   -iso-level 3: Required for files > 4GB
         #   -V: Volume label
         mkisofs -allow-limited-size -l -J -r -iso-level 3 \
-          -V InstallAssistant -o $out ./InstallAssistant.pkg
+          -V InstallAssistant -o $out "$PKG_FILE"
+
+        echo "Created ISO: $out"
+        ls -lh $out
       '';
 }

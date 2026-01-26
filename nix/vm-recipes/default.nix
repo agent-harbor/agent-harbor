@@ -37,6 +37,7 @@
       isoFetchers = import ./lib/iso-fetchers.nix {
         inherit pkgs;
         inherit (inputs) osx-kvm;
+        fetchInstallAssistantScript = ./lib/fetch-installassistant.py;
       };
 
       # Ubuntu 24.04 (Noble Numbat) cloud image
@@ -77,30 +78,31 @@
         else
           null;
 
-      # macOS Ventura BaseSystem image
-      # Downloaded from Apple CDN via fetch-macOS-v2.py from OSX-KVM
-      # SHA256 verified from NixThePlanet reference implementation
-      # Version: macOS Ventura 13.x
-      macos-ventura-basesystem =
+      # macOS Sonoma BaseSystem image
+      # Downloaded dynamically from Apple CDN via fetch-macOS-v2.py from OSX-KVM
+      # Version: macOS Sonoma 14.x (latest)
+      macos-sonoma-basesystem =
         if isLinux then
           isoFetchers.fetchMacOSBaseSystem {
-            release = "ventura";
-            sha256 = "sha256-Qy9Whu8pqHo+m6wHnCIqURAR53LYQKc0r87g9eHgnS4=";
+            release = "sonoma";
+            # Hash of BaseSystem.img (output), not BaseSystem.dmg (input)
+            # Sonoma 14.x BaseSystem from Apple CDN (as of 2026-01-27)
+            sha256 = "sha256-phlpwNTYhugqX2KGljqxpbfGtCFDgggQPzB7U29XSmM=";
           }
         else
           null;
 
-      # macOS Ventura InstallAssistant ISO
+      # macOS Sonoma InstallAssistant ISO
       # Contains the full macOS installer for automated VM setup
-      # URL and SHA256 from NixThePlanet reference implementation
-      # Version: 13.7.4 (22H420)
-      macos-ventura-installassistant =
+      # Dynamically fetched from Apple's Software Update Catalog
+      # Version: 14.x (latest available - currently 14.8.3 as of 2026-01-08)
+      macos-sonoma-installassistant =
         if isLinux then
           isoFetchers.fetchMacOSInstallAssistant {
-            # Version 13.7.4 (22H420) - verified working with NixThePlanet
-            url = "https://swcdn.apple.com/content/downloads/08/22/072-83845-A_XJNKWES8K3/95bsibbbgdt0eyfr278z60061tw15x7g40/InstallAssistant.pkg";
-            sha256 = "sha256-iw7unRm3iKcwVbpJbQ740Fsg6rVAR88fDGXuB01zS9g=";
-            version = "13.7.4";
+            majorVersion = 14;  # Sonoma
+            # Hash of InstallAssistant ISO (output)
+            # This will be computed on first build
+            sha256 = lib.fakeHash;
           }
         else
           null;
@@ -193,19 +195,19 @@
         ahFollowerdPath = "${config.legacyPackages.ah-followerd}/bin/ah-followerd";
       };
 
-      # macOS Ventura VM with automated OOBE setup
-      # This VM boots macOS Ventura with SSH enabled on port 2225
+      # macOS Sonoma VM with automated OOBE setup (M14)
+      # This VM boots macOS Sonoma with SSH enabled on port 2225
       # User: admin / admin
       # Build time: ~30-60 minutes (includes macOS installation)
       # Note: Set allowImpure = true in the builder if you need
       # impure-derivations for manual verification runs.
-      macos-ventura-vm =
+      macos-sonoma-vm =
         if isLinux && darwinVMBuilder != null then
           darwinVMBuilder.makeDarwinVM {
-            name = "macos-ventura-vm";
-            baseSystemImg = macos-ventura-basesystem;
-            installAssistantIso = macos-ventura-installassistant;
-            automationConfig = ./configs/macos/unattended-ventura.yml;
+            name = "macos-sonoma-vm";
+            baseSystemImg = macos-sonoma-basesystem;
+            installAssistantIso = macos-sonoma-installassistant;
+            automationConfig = ./configs/macos/unattended-sonoma.yml;
             diskSizeBytes = 50000000000; # 50 GB
             memoryMB = 4096;
             sshPort = 2225;
@@ -215,14 +217,14 @@
         else
           null;
 
-      # macOS Ventura VM Cached Boot Test (M15)
+      # macOS Sonoma VM Cached Boot Test (M15)
       # This test verifies a pre-built macOS VM can boot from its cached
       # QCOW2 image and respond to SSH health checks.
-      # Requires: macos-ventura-vm to be built first
-      macos-ventura-vm-test =
-        if isLinux && darwinVMBuilder != null && macos-ventura-vm != null then
+      # Requires: macos-sonoma-vm to be built first
+      macos-sonoma-vm-test =
+        if isLinux && darwinVMBuilder != null && macos-sonoma-vm != null then
           darwinVMBuilder.makeDarwinCachedBootTest {
-            vmDir = macos-ventura-vm;
+            vmDir = macos-sonoma-vm;
             sshPort = 2225;
             memoryMB = 6144;
             cpuCores = 2;
@@ -274,10 +276,10 @@
       }
       // lib.optionalAttrs isLinux {
         inherit
-          macos-ventura-basesystem
-          macos-ventura-installassistant
-          macos-ventura-vm
-          macos-ventura-vm-test
+          macos-sonoma-basesystem
+          macos-sonoma-installassistant
+          macos-sonoma-vm
+          macos-sonoma-vm-test
           run-darwin-vm
           run-windows-vm
           ubuntu-2404-vm
