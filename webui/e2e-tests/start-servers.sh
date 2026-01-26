@@ -38,8 +38,9 @@ SSR_PID=$!
 echo "Started SSR server (PID: $SSR_PID)"
 
 # Wait for SSR server port to be ready (using nc from Nix)
+# Build takes ~22s + dev server startup, so allow 60s total
 echo "Waiting for SSR server to be ready..."
-for i in {1..30}; do
+for i in {1..60}; do
   if nc -z localhost 3002; then
     echo "SSR server ready!"
     break
