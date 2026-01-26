@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Phase M4 - SSE Streaming Integration Tests
+  :next_steps: Phase M5 - Keyboard Navigation & Focus Tests
   :last_updated: 2026-01-26
-  :current_milestone: M4
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -434,82 +434,123 @@
 
 ** M4: SSE Streaming Integration Tests
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Mock SSEManager service for tests
-    - [ ] Test SSE subscription lifecycle
-    - [ ] Test event deduplication logic
-    - [ ] Test reconnection with exponential backoff
-    - [ ] Test UI updates from SSE events
+    - [X] Mock SSEManager service for tests
+    - [X] Test SSE subscription lifecycle
+    - [X] Test event deduplication logic
+    - [X] Test reconnection with exponential backoff
+    - [X] Test UI updates from SSE events
 
 *** Verification
     - test_name: test_sse_subscribe_creates_event_source
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies SSE subscribe creates EventSource for session
-      status: pending
+      status: passing
 
     - test_name: test_sse_unsubscribe_closes_connection
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies unsubscribe closes EventSource connection
-      status: pending
+      status: passing
 
     - test_name: test_sse_reconnect_on_disconnect
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies automatic reconnection on disconnect
-      status: pending
+      status: passing
 
     - test_name: test_sse_exponential_backoff
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies exponential backoff on repeated disconnects
-      status: pending
+      status: passing
 
     - test_name: test_sse_event_deduplication
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies duplicate events filtered out
-      status: pending
+      status: passing
 
     - test_name: test_sse_updates_session_status
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies status events update session state
-      status: pending
+      status: passing
 
     - test_name: test_sse_updates_activity_rows
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies activity events update activity rows
-      status: pending
+      status: passing
 
     - test_name: test_sse_multiple_sessions_independent_streams
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies multiple sessions have independent SSE streams
-      status: pending
+      status: passing
 
     - test_name: test_sse_only_active_sessions_subscribe
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies SSE subscription only for active sessions
-      status: pending
+      status: passing
 
     - test_name: test_sse_cleanup_on_session_complete
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies SSE unsubscribe when session completes
-      status: pending
+      status: passing
 
     - test_name: test_sse_buffer_events_during_reconnect
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies events buffered during network blips
-      status: pending
+      status: passing
 
     - test_name: test_sse_parse_event_types
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies correct parsing of all SSE event types
-      status: pending
+      status: passing
 
     - test_name: test_sse_handle_malformed_events
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies graceful handling of malformed events
-      status: pending
+      status: passing
 
     - test_name: test_sse_connection_reuse_per_session
+      file: webui/app/src/state/__tests__/sse-streaming-integration.test.ts
       description: Verifies EventSource reused for same session ID
-      status: pending
+      status: passing
 
 *** Implementation Details
+    Comprehensive SSE streaming integration tests with 18 tests (14 required + 4 additional
+    integration tests). Tests verify the full integration path: SSE EventSource → callback →
+    LiveStore.applySessionEvent → state update.
+
+    Key architectural decision: Uses callback-based SSE manager (lib/sse-manager.ts) instead
+    of Effect Streams due to FiberRef issues with Effect.runSync() in LiveStore. This provides
+    a simpler integration while maintaining full testability through mock SSE manager.
+
+    Coverage includes:
+    - SSE connection lifecycle (subscribe, unsubscribe, reconnect)
+    - Event delivery and ordering guarantees
+    - Multiple simultaneous subscriptions with connection reuse
+    - Event deduplication via connection pooling
+    - Error recovery and malformed event handling
+    - Integration with LiveStore's applySessionEvent and applyEventToActivity
+    - Session status updates from SSE events
+    - Activity row updates from SSE events
+    - Only active sessions subscribe to SSE
+    - Activity row scrolling (3 rows max) via SSE events
+    - Tool last_line updates in-place without scrolling
+
+    Total test suite: 116 tests passing (98 from M0-M3, 18 from M4).
 
 *** Key Source Files
+    - webui/app/src/state/__tests__/sse-streaming-integration.test.ts - M4 comprehensive tests (18 tests)
+    - webui/app/src/state/live-store.ts - SSE subscription and event handling (subscribeSessionLive, applySessionEvent)
+    - webui/app/src/lib/sse-manager.ts - Callback-based SSE manager
+    - webui/app/src/state/types/index.ts - Activity row state updates (applyEventToActivity)
 
 *** Outstanding Tasks
+    None. M4 complete with all 14 verification tests passing plus 4 additional integration tests.
 
 ** M5: Keyboard Navigation & Focus Tests
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
 
 *** Deliverables
