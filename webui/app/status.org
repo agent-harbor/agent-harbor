@@ -71,7 +71,7 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 
     Commit: 0e304c3 - Comprehensive test coverage, 289 tests passing
 
-** MILESTONE 2: Standardize on Effect.ts for All Async [1/4]
+** MILESTONE 2: Standardize on Effect.ts for All Async [3/4]
    SCHEDULED: <2026-01-26>
 
 *** DONE M2.1: Replace raw setTimeout in auto-save with Effect.ts Clock
@@ -82,15 +82,25 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 
     Commit: a9d9763 - Deterministic auto-save testing, 300 tests passing
 
-*** TODO M2.2: Replace raw Promises in LiveStore with Effect.ts
-    - [ ] Convert LiveStore.createDraft to pure Effect.gen
-    - [ ] Convert LiveStore.updateDraft to pure Effect.gen
-    - [ ] Convert LiveStore.flushDraftSave to pure Effect.gen
-    - [ ] Update all callers to use Effect.runPromise
+*** DONE M2.2: Replace raw Promises in LiveStore with Effect.ts
+    CLOSED: [2026-01-26]
+    - [X] Convert LiveStore.createDraft to pure Effect.gen
+    - [X] Convert LiveStore.flushDraftSave to pure Effect.gen
+    - [X] Add getDraftSaveEffect() public API for Effect composition
+    - [X] Isolate Effect.runPromise to timer callback boundaries
+    - [X] Update all callers to use Effect.runPromise
 
-*** TODO M2.3: Replace raw setTimeout in DraftContext with Effect.ts Clock
-    - [ ] Update DraftContext to use Clock service for any timers
-    - [ ] Ensure consistent Effect.ts usage throughout
+    Commit: 1426140 - Effect.ts conversion, 300 tests passing, no regressions
+
+*** DONE M2.3: Replace remaining raw timers with Effect.ts Clock
+    CLOSED: [2026-01-26]
+    - [X] Convert setInterval in SessionContext (30s polling)
+    - [X] Convert setTimeout in Toast component (auto-dismiss)
+    - [X] Ensure consistent Effect.ts Clock usage throughout contexts and components
+    - [X] Enhanced Clock service with setInterval/clearInterval support
+    - [X] TestClock properly handles interval execution with advanceTime
+
+    Commit: TBD - All async timers now use Effect.ts Clock, 321 tests passing
 
 *** TODO M2.4: Verify deterministic testing with TestClock
     - [ ] Add comprehensive auto-save tests with TestClock

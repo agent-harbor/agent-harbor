@@ -14,10 +14,12 @@ import {
   onCleanup,
   onMount,
 } from 'solid-js';
+import { Effect } from 'effect';
 
 import { useToast } from './ToastContext';
 import { apiClient, type Session } from '../lib/api.js';
 import { type SessionsResponse } from '../lib/server-data';
+import { getLiveClock } from '~/services/clock';
 
 const STATUS_OPTIONS = [
   { value: '', label: 'All Sessions' },
@@ -115,12 +117,15 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   });
 
   onMount(() => {
-    const interval = setInterval(() => {
-      requestSessionsRefresh();
-    }, 30000);
+    const clock = getLiveClock();
+    const interval = Effect.runSync(
+      clock.setInterval(() => {
+        requestSessionsRefresh();
+      }, 30000),
+    );
 
     onCleanup(() => {
-      clearInterval(interval);
+      Effect.runSync(clock.clearInterval(interval));
     });
   });
 

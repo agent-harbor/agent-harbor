@@ -35,6 +35,24 @@ export interface Clock {
    * @returns Effect that clears the timeout
    */
   readonly clearTimeout: (handle: TimeoutHandle) => Effect.Effect<void>;
+
+  /**
+   * Schedules a callback to execute repeatedly at the specified interval in milliseconds.
+   * Returns a handle that can be used to cancel the interval.
+   *
+   * @param callback - The function to execute at each interval
+   * @param intervalMs - The interval in milliseconds
+   * @returns Effect that yields an interval handle for cancellation
+   */
+  readonly setInterval: (callback: () => void, intervalMs: number) => Effect.Effect<IntervalHandle>;
+
+  /**
+   * Cancels a previously scheduled interval.
+   *
+   * @param handle - The interval handle returned from setInterval
+   * @returns Effect that clears the interval
+   */
+  readonly clearInterval: (handle: IntervalHandle) => Effect.Effect<void>;
 }
 
 /**
@@ -43,6 +61,13 @@ export interface Clock {
  * In TestClock, this is a unique identifier.
  */
 export type TimeoutHandle = NodeJS.Timeout | number;
+
+/**
+ * Type representing an interval handle.
+ * In LiveClock, this is NodeJS.Timeout.
+ * In TestClock, this is a unique identifier.
+ */
+export type IntervalHandle = NodeJS.Timeout | number;
 
 /**
  * Clock service context tag for dependency injection.
@@ -60,6 +85,10 @@ const LiveClockImpl = {
     Effect.sync(() => setTimeout(callback, delayMs)),
   clearTimeout: (handle: TimeoutHandle) =>
     Effect.sync(() => clearTimeout(handle as NodeJS.Timeout)),
+  setInterval: (callback: () => void, intervalMs: number) =>
+    Effect.sync(() => setInterval(callback, intervalMs)),
+  clearInterval: (handle: IntervalHandle) =>
+    Effect.sync(() => clearInterval(handle as NodeJS.Timeout)),
 };
 
 /**
@@ -90,6 +119,7 @@ export const getLiveClock = (): Clock => LiveClockImpl as Clock;
 const testClockState = {
   time: 0,
   timeouts: new Map<number, { time: number; callback: () => void }>(),
+  intervals: new Map<number, { intervalMs: number; callback: () => void; nextFireTime: number }>(),
   nextTimeoutId: 1,
 };
 
@@ -115,6 +145,24 @@ export const TestClockImpl = {
     Effect.sync(() => {
       testClockState.timeouts.delete(handle as number);
     }),
+  setInterval: (callback: () => void, intervalMs: number) =>
+    Effect.sync(() => {
+      const currentTime = testClockState.time;
+      const id = testClockState.nextTimeoutId++;
+
+      // Schedule the interval
+      testClockState.intervals.set(id, {
+        intervalMs,
+        callback,
+        nextFireTime: currentTime + intervalMs,
+      });
+
+      return id as IntervalHandle;
+    }),
+  clearInterval: (handle: IntervalHandle) =>
+    Effect.sync(() => {
+      testClockState.intervals.delete(handle as number);
+    }),
 };
 
 /**
@@ -125,7 +173,7 @@ export const TestClock: Layer.Layer<Clock> = Layer.succeed(Clock, TestClockImpl 
 
 /**
  * Advances test time by the specified amount and executes any scheduled timeouts
- * that should fire during this period.
+ * and intervals that should fire during this period.
  *
  * @param deltaMs - The amount of time to advance in milliseconds
  * @returns Effect that advances time and executes scheduled callbacks
@@ -142,6 +190,14 @@ export const advanceTime = (deltaMs: number): Effect.Effect<void> =>
       if (time <= newTime) {
         toExecute.push(callback);
         testClockState.timeouts.delete(id);
+      }
+    }
+
+    // Execute any intervals that should fire
+    for (const [_id, interval] of testClockState.intervals.entries()) {
+      while (interval.nextFireTime <= newTime) {
+        toExecute.push(interval.callback);
+        interval.nextFireTime += interval.intervalMs;
       }
     }
 
@@ -162,5 +218,6 @@ export const resetTestTime = (time = 0): Effect.Effect<void> =>
   Effect.sync(() => {
     testClockState.time = time;
     testClockState.timeouts.clear();
+    testClockState.intervals.clear();
     testClockState.nextTimeoutId = 1;
   });

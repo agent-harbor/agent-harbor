@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 import { createSignal, onMount, onCleanup, For } from 'solid-js';
+import { Effect } from 'effect';
+
+import { getLiveClock } from '~/services/clock';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
 
@@ -29,13 +32,18 @@ const ToastItem = (props: ToastItemProps) => {
   const [isVisible, setIsVisible] = createSignal(true);
 
   onMount(() => {
+    const clock = getLiveClock();
     const duration = props.toast.duration ?? 5000;
-    const timer = setTimeout(() => {
-      setIsVisible(false);
-      setTimeout(() => props.onRemove(props.toast.id), 300);
-    }, duration);
+    const timer = Effect.runSync(
+      clock.setTimeout(() => {
+        setIsVisible(false);
+        Effect.runSync(clock.setTimeout(() => props.onRemove(props.toast.id), 300));
+      }, duration),
+    );
 
-    onCleanup(() => clearTimeout(timer));
+    onCleanup(() => {
+      Effect.runSync(clock.clearTimeout(timer));
+    });
   });
 
   const getToastStyles = (type: ToastType) => {
