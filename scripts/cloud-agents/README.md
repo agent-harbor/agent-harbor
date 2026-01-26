@@ -51,21 +51,56 @@ if (status.status === 'completed') {
 }
 ```
 
+### Cursor Cloud Adapter
+
+**Status**: Implemented
+**File**: `cursor-cloud-adapter.ts`
+**Service**: Cursor Cloud (<https://cursor.com/agents>)
+
+Cursor's cloud-based coding agent with browser automation for task management. Unlike Jules which provides a CLI, Cursor cloud tasks are managed through the web UI, requiring Playwright for programmatic access.
+
+**Key Features**:
+
+- Cloud execution (no local resources used)
+- Browser automation via Playwright
+- Asynchronous operation (submit and check back later)
+- GitHub integration (automatic PR creation)
+- Persistent authentication (browser profile saves login)
+- Flexible selectors with fallback strategies
+
+**Authentication**: Requires manual login to cursor.com/agents (one-time setup per machine)
+
+**Documentation**: See `docs/CURSOR_CLOUD_ADAPTER.md`
+
+**Example Usage**:
+
+```typescript
+import { CursorCloudAdapter } from './cursor-cloud-adapter.js';
+
+const cursor = new CursorCloudAdapter({
+  headless: true, // Run in background
+});
+
+// Submit task
+const result = await cursor.submitTask({
+  repo: 'username/repo',
+  prompt: 'Add fuzzy finder integration',
+});
+
+// Check status
+const status = await cursor.getTaskStatus(result.sessionId);
+
+// Pull results when completed
+if (status.status === 'completed') {
+  const results = await cursor.pullResults(result.sessionId);
+  console.log('PR:', results.prUrl);
+}
+
+// Cleanup
+await cursor.cleanup();
+```
+
 ### Future Adapters
-
-#### Cursor Cloud (Planned)
-
-**Status**: Not yet implemented
-**Service**: Cursor Cloud (<https://cursor.com>)
-
-Cursor's cloud-based coding agent for remote task execution.
-
-**Features** (planned):
-
-- Cloud execution
-- VS Code integration
-- Multi-file editing
-- Context-aware suggestions
 
 #### Other Cloud Agents (Potential)
 
@@ -209,6 +244,14 @@ Each adapter has a test file that verifies interface compliance without making a
 node scripts/test-jules-cloud-adapter.js
 # or
 tsx scripts/test-jules-cloud-adapter.ts
+```
+
+**Run Cursor tests**:
+
+```bash
+node scripts/test-cursor-cloud-adapter.js
+# or
+tsx scripts/test-cursor-cloud-adapter.ts
 ```
 
 **Test coverage**:
