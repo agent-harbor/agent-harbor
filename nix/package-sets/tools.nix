@@ -148,8 +148,7 @@
 
         # AI-powered coding assistants and related tools
         # Includes both nixpkgs packages and external flake inputs
-        aiCodingAgents = [
-          pkgs.goose-cli
+        aiCodingAgents = lib.optional (pkgs ? goose-cli) pkgs.goose-cli ++ [
           pkgs.claude-code
           pkgs.gemini-cli
           pkgs.opencode
