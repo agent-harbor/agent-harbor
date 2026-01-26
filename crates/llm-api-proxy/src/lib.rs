@@ -31,5 +31,8 @@ pub use expected_events::{
     StreamingToolCallAccumulator, extract_anthropic_complete, extract_openai_complete,
 };
 
-/// SSZ notification protocol types for expected events
-pub use notification_socket::{ExpectedEventData, ExpectedEventRequest, ExpectedEventResponse};
+/// SSZ notification protocol types and server for expected events
+pub use notification_socket::{
+    ExpectedEventData, ExpectedEventRequest, ExpectedEventResponse, NotificationSocketServer,
+    send_expected_event, signature_types, source_formats,
+};
