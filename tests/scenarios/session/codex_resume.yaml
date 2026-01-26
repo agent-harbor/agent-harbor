@@ -1,0 +1,131 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Codex Session Resume Test Scenario
+#
+# This scenario tests the loadSession capability for Codex CLI by splitting
+# a conversation at the sessionStart boundary:
+# - Historical events (before sessionStart): Written to .rollout.jsonl session file
+# - Live events (after sessionStart): Served by LLM proxy
+#
+# The test validates that when Codex resumes from the generated session file,
+# its first LLM request contains the historical conversation context.
+
+name: codex_resume_test
+description: 'Codex resume test - validates session resume with historical context'
+tags:
+  - session
+  - resume
+  - codex
+  - integration
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # ========================================================================
+  # HISTORICAL EVENTS - These become the .rollout.jsonl session file
+  # ========================================================================
+
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  # User's original request
+  - userInputs:
+      - relativeTime: 0
+        input: 'Check the current git status'
+
+  # Assistant's response
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll check the git status for you."
+
+  # Shell command execution
+  - agentToolUse:
+      toolName: Bash
+      args:
+        command: 'git status'
+      result: |
+        On branch main
+        Your branch is up to date with 'origin/main'.
+
+        Changes not staged for commit:
+          modified:   src/lib.rs
+
+        no changes added to commit
+      status: success
+
+  # Assistant's summary
+  - llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: |
+              The git status shows:
+              - You're on the `main` branch
+              - The branch is up to date with origin
+              - There's a modified file: src/lib.rs
+              - No changes are staged for commit yet
+
+  # ========================================================================
+  # SESSION BOUNDARY - Marks the split between historical and live events
+  # ========================================================================
+
+  - sessionStart:
+      sessionId: 'codex-resume-test-001'
+      expectedPromptResponse:
+        sessionId: 'codex-resume-test-001'
+        stopReason: end_turn
+
+  # ========================================================================
+  # LIVE EVENTS - These are served by the proxy after resume
+  # ========================================================================
+
+  # User's continuation request (first prompt after resume)
+  - userInputs:
+      - relativeTime: 0
+        input: 'Show me the diff for src/lib.rs'
+
+  # Assistant's response to the continuation
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll show you the diff for src/lib.rs."
+
+  - agentToolUse:
+      toolName: Bash
+      args:
+        command: 'git diff src/lib.rs'
+      result: |
+        diff --git a/src/lib.rs b/src/lib.rs
+        index 1234567..abcdefg 100644
+        --- a/src/lib.rs
+        +++ b/src/lib.rs
+        @@ -1,3 +1,5 @@
+         pub fn add(a: i32, b: i32) -> i32 {
+        -    a + b
+        +    // Add two numbers together
+        +    let result = a + b;
+        +    result
+         }
+      status: success
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 400
+            content: |
+              Here's the diff for src/lib.rs:
+
+              The changes show that the `add` function was modified:
+              - Added a comment explaining the function
+              - Changed from a direct return to using an intermediate variable
+
+              The logic remains the same, just with improved readability.
+
+  - complete: true

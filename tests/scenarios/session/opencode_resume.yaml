@@ -1,0 +1,141 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# OpenCode Session Resume Test Scenario
+#
+# This scenario tests the loadSession capability for OpenCode by splitting
+# a conversation at the sessionStart boundary:
+# - Historical events (before sessionStart): Written to .json session file
+# - Live events (after sessionStart): Served by LLM proxy
+#
+# The test validates that when OpenCode resumes from the generated session file,
+# its first LLM request contains the historical conversation context.
+
+name: opencode_resume_test
+description: 'OpenCode resume test - validates session resume with historical context'
+tags:
+  - session
+  - resume
+  - opencode
+  - integration
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # ========================================================================
+  # HISTORICAL EVENTS - These become the .json session file
+  # ========================================================================
+
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  # User's original request
+  - userInputs:
+      - relativeTime: 0
+        input: 'Find all TODO comments in the codebase'
+
+  # Assistant's response
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll search for TODO comments in the codebase."
+
+  # Search for TODOs
+  - agentToolUse:
+      toolName: Grep
+      args:
+        pattern: 'TODO'
+        path: '.'
+      result: |
+        src/main.rs:15:    // TODO: Add error handling
+        src/lib.rs:42:    // TODO: Implement caching
+        tests/integration.rs:8:    // TODO: Add more test cases
+      status: success
+
+  # Assistant's summary
+  - llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: |
+              I found 3 TODO comments in the codebase:
+
+              1. **src/main.rs:15** - Add error handling
+              2. **src/lib.rs:42** - Implement caching
+              3. **tests/integration.rs:8** - Add more test cases
+
+              Would you like me to address any of these?
+
+  # ========================================================================
+  # SESSION BOUNDARY - Marks the split between historical and live events
+  # ========================================================================
+
+  - sessionStart:
+      sessionId: 'opencode-resume-test-001'
+      expectedPromptResponse:
+        sessionId: 'opencode-resume-test-001'
+        stopReason: end_turn
+
+  # ========================================================================
+  # LIVE EVENTS - These are served by the proxy after resume
+  # ========================================================================
+
+  # User's continuation request (first prompt after resume)
+  - userInputs:
+      - relativeTime: 0
+        input: 'Show me the context around the first TODO in src/main.rs'
+
+  # Assistant's response to the continuation
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll show you the context around the TODO in src/main.rs."
+
+  - agentToolUse:
+      toolName: Read
+      args:
+        file_path: 'src/main.rs'
+        offset: 10
+        limit: 10
+      result: |
+        10: fn process_data(input: &str) -> Result<String, Error> {
+        11:     let parsed = parse_input(input)?;
+        12:     let validated = validate(parsed)?;
+        13:
+        14:     // Process the validated data
+        15:     // TODO: Add error handling
+        16:     let result = transform(validated);
+        17:
+        18:     Ok(result)
+        19: }
+      status: success
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 400
+            content: |
+              Here's the context around the TODO at line 15:
+
+              ```rust
+              fn process_data(input: &str) -> Result<String, Error> {
+                  let parsed = parse_input(input)?;
+                  let validated = validate(parsed)?;
+
+                  // Process the validated data
+                  // TODO: Add error handling
+                  let result = transform(validated);
+
+                  Ok(result)
+              }
+              ```
+
+              The TODO suggests adding error handling for the `transform()` call.
+              Currently it doesn't handle potential errors from that function.
+
+  - complete: true
