@@ -237,11 +237,6 @@ pub enum TaskCommands {
     Create(Box<TaskCreateArgs>),
     /// Get and display the current task with workflow processing
     Get(TaskGetArgs),
-    /// Cloud coding agent task commands
-    Cloud {
-        #[command(subcommand)]
-        subcommand: crate::cloud_coding::CloudCodingCommands,
-    },
 }
 
 /// Arguments for getting/displaying the current task
@@ -432,7 +427,6 @@ impl TaskCommands {
                 (*args).run(global_config, repo_override, fs_snapshots).await
             }
             TaskCommands::Get(args) => args.run(global_config).await,
-            TaskCommands::Cloud { subcommand } => subcommand.run().await,
         }
     }
 }

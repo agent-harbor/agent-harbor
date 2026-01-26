@@ -103,6 +103,8 @@ pub enum AgentCommands {
     BranchPoints(ah_tui::record::BranchPointsArgs),
     /// Follow and monitor a cloud coding task
     FollowCloudTask(cloud_coding::FollowCloudTaskArgs),
+    /// Submit research brief to AI chat service and get expert feedback
+    AskExpert(cloud_coding::AskExpertArgs),
 }
 
 impl ToJsonOverrides for Cli {

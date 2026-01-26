@@ -136,14 +136,19 @@ impl From<AgentSoftware> for AgentType {
     /// Convert from the canonical AgentSoftware type to the test-specific AgentType.
     ///
     /// Note: AgentSoftware variants that don't have test implementations (like Copilot,
-    /// Gemini, Qwen, CursorCli, Acp) will map to OpenCode as a fallback since we
-    /// don't have specific test implementations for them yet.
+    /// Gemini, Qwen, CursorCli, Acp, and cloud agents) will map to OpenCode as a
+    /// fallback since we don't have specific test implementations for them yet.
     fn from(software: AgentSoftware) -> Self {
         match software {
             AgentSoftware::Opencode => AgentType::OpenCode,
             AgentSoftware::Codex => AgentType::Codex,
             AgentSoftware::Claude => AgentType::ClaudeCode,
             AgentSoftware::Goose => AgentType::Goose,
+            // Cloud agents map to their local equivalents for testing purposes
+            AgentSoftware::CloudCodex => AgentType::Codex,
+            AgentSoftware::CloudCopilot => AgentType::OpenCode,
+            AgentSoftware::CloudCursor => AgentType::OpenCode,
+            AgentSoftware::CloudJules => AgentType::OpenCode,
             // Agents without specific test implementations fallback to OpenCode
             AgentSoftware::Copilot
             | AgentSoftware::Gemini

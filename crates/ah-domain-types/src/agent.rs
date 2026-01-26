@@ -32,6 +32,14 @@ pub enum AgentSoftware {
     Goose,
     /// ACP client (bridges to external ACP agents)
     Acp,
+    /// Cloud-based Codex (via browser automation)
+    CloudCodex,
+    /// Cloud-based Copilot (via browser automation)
+    CloudCopilot,
+    /// Cloud-based Cursor (via browser automation)
+    CloudCursor,
+    /// Cloud-based Jules (via browser automation)
+    CloudJules,
 }
 
 impl std::fmt::Display for AgentSoftware {
@@ -87,6 +95,10 @@ impl AgentSoftware {
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Goose => "goose",
             AgentSoftware::Acp => "acp",
+            AgentSoftware::CloudCodex => "cloud-codex",
+            AgentSoftware::CloudCopilot => "cloud-copilot",
+            AgentSoftware::CloudCursor => "cloud-cursor",
+            AgentSoftware::CloudJules => "cloud-jules",
         }
     }
 
@@ -124,6 +136,10 @@ impl AgentSoftware {
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Goose => "goose",
             AgentSoftware::Acp => "acp-client", // Generic ACP client
+            AgentSoftware::CloudCodex => "cloud-codex-adapter",
+            AgentSoftware::CloudCopilot => "cloud-copilot-adapter",
+            AgentSoftware::CloudCursor => "cloud-cursor-adapter",
+            AgentSoftware::CloudJules => "cloud-jules-adapter",
         }
     }
 
@@ -141,6 +157,10 @@ impl AgentSoftware {
             AgentSoftware::Qwen => &[],  // Placeholder
             AgentSoftware::CursorCli => &[], // Placeholder
             AgentSoftware::Acp => &["stdio"], // Generic ACP mode
+            AgentSoftware::CloudCodex => &[], // Cloud adapters launch directly in ACP mode
+            AgentSoftware::CloudCopilot => &[], // Cloud adapters launch directly in ACP mode
+            AgentSoftware::CloudCursor => &[], // Cloud adapters launch directly in ACP mode
+            AgentSoftware::CloudJules => &[], // Cloud adapters launch directly in ACP mode
         }
     }
 
@@ -152,6 +172,10 @@ impl AgentSoftware {
                 | AgentSoftware::Claude
                 | AgentSoftware::Opencode
                 | AgentSoftware::Goose
+                | AgentSoftware::CloudCodex
+                | AgentSoftware::CloudCopilot
+                | AgentSoftware::CloudCursor
+                | AgentSoftware::CloudJules
         )
     }
 
@@ -170,6 +194,10 @@ impl AgentSoftware {
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Goose => "goose",
             AgentSoftware::Acp => "acp",
+            AgentSoftware::CloudCodex => "cloud-codex",
+            AgentSoftware::CloudCopilot => "cloud-copilot",
+            AgentSoftware::CloudCursor => "cloud-cursor",
+            AgentSoftware::CloudJules => "cloud-jules",
         }
     }
 
@@ -197,6 +225,10 @@ impl AgentSoftware {
             AgentSoftware::CursorCli => "Cursor CLI",
             AgentSoftware::Goose => "Goose",
             AgentSoftware::Acp => "ACP Client",
+            AgentSoftware::CloudCodex => "Cloud Codex",
+            AgentSoftware::CloudCopilot => "Cloud Copilot",
+            AgentSoftware::CloudCursor => "Cloud Cursor",
+            AgentSoftware::CloudJules => "Cloud Jules",
         }
     }
 
@@ -214,6 +246,10 @@ impl AgentSoftware {
             "cursor" | "cursorcli" => Some(AgentSoftware::CursorCli),
             "goose" => Some(AgentSoftware::Goose),
             "acp" | "acpclient" => Some(AgentSoftware::Acp),
+            "cloudcodex" => Some(AgentSoftware::CloudCodex),
+            "cloudcopilot" => Some(AgentSoftware::CloudCopilot),
+            "cloudcursor" => Some(AgentSoftware::CloudCursor),
+            "cloudjules" => Some(AgentSoftware::CloudJules),
             _ => None,
         }
     }
@@ -230,6 +266,10 @@ impl AgentSoftware {
             AgentSoftware::CursorCli,
             AgentSoftware::Goose,
             AgentSoftware::Acp,
+            AgentSoftware::CloudCodex,
+            AgentSoftware::CloudCopilot,
+            AgentSoftware::CloudCursor,
+            AgentSoftware::CloudJules,
         ]
     }
 
@@ -240,6 +280,10 @@ impl AgentSoftware {
             AgentSoftware::Claude,
             AgentSoftware::Opencode,
             AgentSoftware::Goose,
+            AgentSoftware::CloudCodex,
+            AgentSoftware::CloudCopilot,
+            AgentSoftware::CloudCursor,
+            AgentSoftware::CloudJules,
         ]
     }
 }
