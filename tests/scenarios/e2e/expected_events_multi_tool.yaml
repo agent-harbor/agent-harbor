@@ -1,0 +1,40 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# E2E scenario for expected events multi-tool test (M1)
+# This scenario provides multiple tool_use blocks in a single LLM response
+# to verify correct extraction ordering and may_modify_fs flags.
+# Note: No sessionStart boundary - direct playback mode
+
+name: Expected Events Multi-Tool
+description: Scenario with multiple tool_use blocks for expected events testing
+tags: [e2e, m1, expected_events, multi_tool]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read config and run cargo build'
+        expectedResponse:
+          stopReason: tool_use
+  # LLM response with multiple tool_use blocks
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll read the config file first, then build the project."
+  # First tool: read_file (may_modify_fs = false)
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: toolu_multi_001
+      args:
+        path: 'Cargo.toml'
+      status: ok
+      result: '[package]\nname = "test"'
+  # Second tool: runCmd (may_modify_fs = true)
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: toolu_multi_002
+      args:
+        cmd: 'cargo build'
+      status: ok
+      result: 'Build successful'
+expect:
+  stopReason: tool_use
