@@ -539,7 +539,7 @@ This status document tracks the implementation of multi-repository support in Ag
   - [ ] Open repository selector
   - [ ] Show repository menu
 - [ ] Add keyboard hint
-  - [ ] "Ctrl+P: Switch Repo"
+  - [ ] "Ctrl+R: Switch Repo"
   - [ ] Context-sensitive display
 - [ ] Write tests
 

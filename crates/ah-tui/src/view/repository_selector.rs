@@ -13,9 +13,17 @@
 //! - Fuzzy search match highlighting
 //! - Responsive layout for various terminal sizes
 //! - Keyboard hint display
+//!
+//! ## Styling
+//!
+//! This modal uses the same styling as the Agent Selection modal:
+//! - Rounded borders with focused border color
+//! - Shadow effect
+//! - Title with delimiters (┤ Title ├)
+//! - Centered keyboard hints in footer
 
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 
 use super::Theme;
 use crate::view::HitTestRegistry;
@@ -26,7 +34,7 @@ use crate::view_model::{
 /// Render the repository selector modal
 ///
 /// This renders a centered modal overlay with the repository list,
-/// search input, and navigation hints.
+/// search input, and navigation hints. Styled to match the Agent Selection modal.
 pub fn render_repository_selector(
     frame: &mut Frame,
     view_model: &RepositorySelectorViewModel,
@@ -34,196 +42,292 @@ pub fn render_repository_selector(
     theme: &Theme,
     hit_registry: &mut HitTestRegistry<MouseAction>,
 ) {
-    // Calculate modal dimensions (centered, responsive to terminal size)
-    let modal_width = (area.width as f32 * 0.7).clamp(40.0, 80.0) as u16;
-    let modal_height = (area.height as f32 * 0.7).clamp(10.0, 30.0) as u16;
+    // Calculate modal dimensions - match agent selection modal sizing
+    let modal_width = 70.min(area.width - 4);
+    let modal_height = 20.min(area.height - 4);
 
-    let modal_x = (area.width.saturating_sub(modal_width)) / 2;
-    let modal_y = (area.height.saturating_sub(modal_height)) / 2;
+    let modal_area = Rect {
+        x: (area.width - modal_width) / 2,
+        y: (area.height - modal_height) / 2,
+        width: modal_width,
+        height: modal_height,
+    };
 
-    let modal_area = Rect::new(modal_x, modal_y, modal_width, modal_height);
+    // Shadow effect (same as agent selection modal)
+    let mut shadow_area = modal_area;
+    shadow_area.x += 1;
+    shadow_area.y += 1;
+    let shadow = Block::default().style(Style::default().bg(theme.shadow));
+    frame.render_widget(Clear, shadow_area);
+    frame.render_widget(shadow, shadow_area);
 
-    // Clear the modal area
-    frame.render_widget(Clear, modal_area);
+    // Main modal with title formatted like agent selection (┤ Title ├)
+    let title_line = Line::from(vec![
+        Span::raw("┤").fg(theme.primary),
+        Span::raw(" Select Repository ")
+            .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+        Span::raw("├").fg(theme.primary),
+    ]);
 
-    // Render modal container
     let modal_block = Block::default()
+        .title(title_line)
+        .title_alignment(Alignment::Left)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_focused))
-        .title(" Select Repository ")
-        .title_style(Style::default().fg(theme.primary).add_modifier(Modifier::BOLD))
-        .padding(Padding::horizontal(1));
+        .padding(Padding::new(1, 1, 0, 0))
+        .style(Style::default().bg(theme.surface));
 
+    frame.render_widget(Clear, modal_area);
     let inner_area = modal_block.inner(modal_area);
     frame.render_widget(modal_block, modal_area);
 
-    // Layout: search input at top, list in middle, hints at bottom
-    let chunks = Layout::default()
+    // Split into sections: input, separator, options, footer (same layout as agent selection)
+    let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Search input
-            Constraint::Min(3),    // Repository list
-            Constraint::Length(2), // Status/hints
+            Constraint::Length(3), // Input area with separator
+            Constraint::Min(0),    // Options area
+            Constraint::Length(2), // Footer for keyboard shortcuts
         ])
         .split(inner_area);
 
-    // Render search input
-    render_search_input(frame, view_model, chunks[0], theme);
+    // Input section with separator (same as agent selection)
+    let input_block = Block::default()
+        .borders(Borders::BOTTOM)
+        .border_style(Style::default().fg(theme.border));
+    frame.render_widget(input_block, layout[0]);
 
-    // Render repository list
-    render_repository_list(frame, view_model, chunks[1], theme, hit_registry);
-
-    // Render status/hints bar
-    render_hints_bar(frame, view_model, chunks[2], theme);
-}
-
-/// Render the search input field
-fn render_search_input(
-    frame: &mut Frame,
-    view_model: &RepositorySelectorViewModel,
-    area: Rect,
-    theme: &Theme,
-) {
-    let search_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border_focused))
-        .title(" 🔍 Search ");
-
-    let inner = search_block.inner(area);
-    frame.render_widget(search_block, area);
-
-    let search_text = if view_model.search_query.is_empty() {
-        Span::styled("Type to search...", Style::default().fg(theme.muted))
-    } else {
-        Span::styled(&view_model.search_query, Style::default().fg(theme.text))
+    let input_area = Rect {
+        x: layout[0].x,
+        y: layout[0].y + 1,
+        width: layout[0].width.saturating_sub(2),
+        height: 1,
     };
 
-    let search_paragraph = Paragraph::new(search_text);
-    frame.render_widget(search_paragraph, inner);
+    // Render input with placeholder text when empty (same style as agent selection)
+    let input_text = if view_model.search_query.is_empty() {
+        Span::styled(
+            "Type to search repositories...",
+            Style::default().fg(theme.muted),
+        )
+    } else {
+        Span::styled(
+            view_model.search_query.as_str(),
+            Style::default().fg(theme.text),
+        )
+    };
+    let input_paragraph = Paragraph::new(input_text);
+    frame.render_widget(input_paragraph, input_area);
+
+    // Set cursor position at the end of the input text
+    let cursor_x = input_area.x + view_model.search_query.len() as u16;
+    let cursor_y = input_area.y;
+    frame.set_cursor_position((cursor_x, cursor_y));
+
+    // Options section
+    let options_area = layout[1];
+
+    // Show loading message if repositories are being loaded
+    if view_model.is_loading {
+        let loading_text = "Loading repositories...";
+        let loading_paragraph = Paragraph::new(loading_text)
+            .style(Style::default().fg(theme.muted))
+            .alignment(Alignment::Center);
+        let loading_rect = Rect {
+            x: options_area.x,
+            y: options_area.y + (options_area.height / 2),
+            width: options_area.width,
+            height: 1,
+        };
+        frame.render_widget(loading_paragraph, loading_rect);
+    } else if view_model.filtered_repositories.is_empty() {
+        let empty_msg = if view_model.all_repositories.is_empty() {
+            "No repositories in catalog."
+        } else {
+            "No repositories match your search."
+        };
+        let empty_paragraph = Paragraph::new(empty_msg)
+            .style(Style::default().fg(theme.muted))
+            .alignment(Alignment::Center);
+        let empty_rect = Rect {
+            x: options_area.x,
+            y: options_area.y + (options_area.height / 2),
+            width: options_area.width,
+            height: 1,
+        };
+        frame.render_widget(empty_paragraph, empty_rect);
+    } else {
+        // Render repository list without scrollbar (same as agent selection)
+        render_repository_list(frame, view_model, options_area, theme, hit_registry);
+    }
+
+    // Render keyboard shortcuts footer (same style as agent selection)
+    let footer_area = layout[2];
+    let footer_text = Line::from(vec![
+        Span::styled(
+            "↑/↓",
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Navigate  ", Style::default().fg(theme.text)),
+        Span::styled(
+            "Enter",
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Select  ", Style::default().fg(theme.text)),
+        Span::styled(
+            "Esc",
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Cancel", Style::default().fg(theme.text)),
+    ]);
+    let footer_paragraph = Paragraph::new(footer_text).alignment(Alignment::Center);
+    let footer_rect = Rect {
+        x: footer_area.x,
+        y: footer_area.y + 1,
+        width: footer_area.width,
+        height: 1,
+    };
+    frame.render_widget(footer_paragraph, footer_rect);
 }
 
-/// Render the repository list with virtual scrolling
+/// Render the repository list with virtual scrolling (no scrollbar, matching agent selection style)
 fn render_repository_list(
     frame: &mut Frame,
     view_model: &RepositorySelectorViewModel,
     area: Rect,
     theme: &Theme,
-    _hit_registry: &mut HitTestRegistry<MouseAction>,
+    hit_registry: &mut HitTestRegistry<MouseAction>,
 ) {
-    if view_model.is_loading {
-        let loading = Paragraph::new("Loading repositories...")
-            .style(Style::default().fg(theme.muted))
-            .alignment(Alignment::Center);
-        frame.render_widget(loading, area);
-        return;
-    }
+    // Calculate visible range - show all items if they fit, otherwise scroll to keep selected visible
+    let total_items = view_model.filtered_repositories.len();
+    let available_height = area.height as usize;
 
-    if view_model.filtered_repositories.is_empty() {
-        let empty_msg = if view_model.all_repositories.is_empty() {
-            "No repositories in catalog. Use 'ah repo scan' to discover repositories."
+    let (start_index, end_index) = if total_items <= available_height {
+        // All items fit, show them all
+        (0, total_items)
+    } else {
+        // Need to scroll - ensure selected item is visible
+        let half_window = available_height / 2;
+        let start = view_model.selected_index.saturating_sub(half_window);
+        let end = (start + available_height).min(total_items);
+
+        // Adjust start if we're near the end
+        let start = if end == total_items {
+            end.saturating_sub(available_height)
         } else {
-            "No repositories match your search."
+            start
         };
-        let empty = Paragraph::new(empty_msg)
-            .style(Style::default().fg(theme.muted))
-            .alignment(Alignment::Center);
-        frame.render_widget(empty, area);
-        return;
-    }
 
-    // Build list items for visible range
-    let visible_items = view_model.get_visible_items();
-    let list_items: Vec<ListItem> = visible_items
+        (start, end)
+    };
+
+    let visible_items: Vec<(usize, &RepositoryDisplayItem)> = view_model
+        .filtered_repositories
         .iter()
         .enumerate()
-        .map(|(i, item)| {
-            let actual_index = view_model.scroll_offset + i;
-            let is_selected = actual_index == view_model.selected_index;
-            render_repository_item(item, is_selected, theme)
-        })
+        .skip(start_index)
+        .take(end_index - start_index)
         .collect();
 
-    let list = List::new(list_items);
-    frame.render_widget(list, area);
+    for (i, (global_idx, item)) in visible_items.into_iter().enumerate() {
+        let y = area.y + i as u16;
+        let is_selected = global_idx == view_model.selected_index;
 
-    // Render scrollbar indicator if needed
-    if view_model.filtered_repositories.len() > view_model.visible_count {
-        render_scrollbar(frame, view_model, area, theme);
+        render_repository_row(frame, item, is_selected, area.x, y, area.width, theme);
+
+        // Register hit region for mouse selection
+        let row_rect = Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height: 1,
+        };
+        hit_registry.register(row_rect, MouseAction::ModalSelectOption(global_idx));
     }
 }
 
-/// Render a single repository list item
-fn render_repository_item(
+/// Render a single repository row (matching agent selection item style)
+fn render_repository_row(
+    frame: &mut Frame,
     item: &RepositoryDisplayItem,
     is_selected: bool,
+    x: u16,
+    y: u16,
+    width: u16,
     theme: &Theme,
-) -> ListItem<'static> {
+) {
     // Icon with appropriate styling
     let icon_char = item.icon.as_char();
-    let icon_style = match item.icon {
-        RepositoryIcon::Local => Style::default().fg(Color::Green),
-        RepositoryIcon::Remote => Style::default().fg(Color::Blue),
-        RepositoryIcon::Dirty => Style::default().fg(Color::Yellow),
-        RepositoryIcon::Inaccessible => Style::default().fg(Color::Red),
-        RepositoryIcon::Pinned => Style::default().fg(Color::Magenta),
-        RepositoryIcon::Unknown => Style::default().fg(Color::Gray),
+    let icon_color = match item.icon {
+        RepositoryIcon::Local => Color::Green,
+        RepositoryIcon::Remote => Color::Blue,
+        RepositoryIcon::Dirty => Color::Yellow,
+        RepositoryIcon::Inaccessible => Color::Red,
+        RepositoryIcon::Pinned => Color::Magenta,
+        RepositoryIcon::Unknown => Color::Gray,
     };
 
-    // Build name with optional match highlighting
-    let name_spans = if item.match_ranges.is_empty() {
-        vec![Span::styled(
-            item.name.clone(),
-            if is_selected {
-                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text)
-            },
-        )]
-    } else {
-        highlight_matches(&item.name, &item.match_ranges, is_selected, theme)
-    };
-
-    // Branch indicator
-    let branch_text = item.branch.as_ref().map(|b| format!(" ({})", b)).unwrap_or_default();
-
-    // Compose the line
-    let mut spans = vec![Span::styled(format!("{} ", icon_char), icon_style)];
-    spans.extend(name_spans);
-    spans.push(Span::styled(branch_text, Style::default().fg(theme.muted)));
-
-    // Add selection indicator
-    let prefix = if is_selected { "▸ " } else { "  " };
-
-    let line_style = if is_selected {
-        Style::default().bg(theme.surface)
-    } else {
-        Style::default()
-    };
-
-    let mut final_spans = vec![Span::styled(prefix, line_style)];
-    final_spans.extend(spans);
-
-    ListItem::new(Line::from(final_spans)).style(line_style)
-}
-
-/// Highlight matched characters in text
-fn highlight_matches(
-    text: &str,
-    ranges: &[(usize, usize)],
-    is_selected: bool,
-    theme: &Theme,
-) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut last_end = 0;
-
-    let normal_style = if is_selected {
-        Style::default().fg(theme.primary)
+    // Base style for selected/unselected state (matching agent selection)
+    let base_style = if is_selected {
+        Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.text)
     };
 
+    // Icon style - use base colors unless selected
+    let icon_style = if is_selected {
+        base_style
+    } else {
+        Style::default().fg(icon_color)
+    };
+
+    // Build the row content
+    let icon_span = Span::styled(format!("{} ", icon_char), icon_style);
+
+    // Repository name with optional match highlighting
+    let name_spans = if item.match_ranges.is_empty() || is_selected {
+        vec![Span::styled(item.name.clone(), base_style)]
+    } else {
+        highlight_matches(&item.name, &item.match_ranges, theme)
+    };
+
+    // Branch indicator
+    let branch_text = item.branch.as_ref().map(|b| format!(" ({})", b)).unwrap_or_default();
+    let branch_style = if is_selected {
+        base_style
+    } else {
+        Style::default().fg(theme.muted)
+    };
+
+    // Compose the line
+    let mut spans = vec![icon_span];
+    spans.extend(name_spans);
+    spans.push(Span::styled(branch_text, branch_style));
+
+    // Pad to full width for consistent selection highlighting
+    let current_len: usize = spans.iter().map(|s| s.content.len()).sum();
+    let padding_needed = (width as usize).saturating_sub(current_len);
+    if padding_needed > 0 {
+        spans.push(Span::styled(" ".repeat(padding_needed), base_style));
+    }
+
+    let line = Line::from(spans);
+    let rect = Rect {
+        x,
+        y,
+        width,
+        height: 1,
+    };
+    frame.render_widget(Paragraph::new(line), rect);
+}
+
+/// Highlight matched characters in text
+fn highlight_matches(text: &str, ranges: &[(usize, usize)], theme: &Theme) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut last_end = 0;
+
+    let normal_style = Style::default().fg(theme.text);
     let highlight_style = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
 
     for &(start, end) in ranges {
@@ -249,97 +353,12 @@ fn highlight_matches(
     spans
 }
 
-/// Render a simple scrollbar indicator
-fn render_scrollbar(
-    frame: &mut Frame,
-    view_model: &RepositorySelectorViewModel,
-    area: Rect,
-    theme: &Theme,
-) {
-    let total = view_model.filtered_repositories.len();
-    let visible = view_model.visible_count;
-    let offset = view_model.scroll_offset;
-
-    if total <= visible || area.height < 3 {
-        return;
-    }
-
-    // Calculate scrollbar position
-    let scrollbar_height = area.height.saturating_sub(2) as usize;
-    let thumb_height = ((visible as f32 / total as f32) * scrollbar_height as f32)
-        .max(1.0)
-        .min(scrollbar_height as f32) as usize;
-    let thumb_pos = ((offset as f32 / (total - visible) as f32)
-        * (scrollbar_height - thumb_height) as f32) as usize;
-
-    // Render scrollbar track on the right edge
-    let scrollbar_x = area.x + area.width.saturating_sub(1);
-
-    for i in 0..scrollbar_height {
-        let y = area.y + 1 + i as u16;
-        let char = if i >= thumb_pos && i < thumb_pos + thumb_height {
-            "█"
-        } else {
-            "░"
-        };
-        let style = Style::default().fg(theme.muted);
-
-        if y < area.y + area.height {
-            frame.render_widget(
-                Paragraph::new(char).style(style),
-                Rect::new(scrollbar_x, y, 1, 1),
-            );
-        }
-    }
-}
-
-/// Render the hints/status bar at the bottom
-fn render_hints_bar(
-    frame: &mut Frame,
-    view_model: &RepositorySelectorViewModel,
-    area: Rect,
-    theme: &Theme,
-) {
-    let count_text = format!(
-        "{}/{} repositories",
-        view_model.filtered_count(),
-        view_model.total_count()
-    );
-
-    let hints = [
-        ("↑↓", "Navigate"),
-        ("Enter", "Select"),
-        ("Esc", "Cancel"),
-        ("F5", "Refresh"),
-    ];
-
-    let hints_text: String =
-        hints.iter().map(|(key, action)| format!("{}: {} ", key, action)).collect();
-
-    let layout = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(area);
-
-    // Left: count
-    let count = Paragraph::new(count_text)
-        .style(Style::default().fg(theme.muted))
-        .alignment(Alignment::Left);
-    frame.render_widget(count, layout[0]);
-
-    // Right: hints
-    let hints_widget = Paragraph::new(hints_text)
-        .style(Style::default().fg(theme.muted))
-        .alignment(Alignment::Right);
-    frame.render_widget(hints_widget, layout[1]);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::SystemTime;
 
-    fn make_test_item(name: &str, pinned: bool) -> RepositoryDisplayItem {
+    fn make_test_item(name: &str, _pinned: bool) -> RepositoryDisplayItem {
         RepositoryDisplayItem {
             id: name.to_string(),
             name: name.to_string(),
@@ -351,42 +370,29 @@ mod tests {
             is_selected: false,
             match_ranges: Vec::new(),
             last_accessed: SystemTime::now(),
-            is_pinned: pinned,
+            is_pinned: false,
         }
     }
 
     #[test]
     fn test_highlight_matches_single_range() {
         let theme = Theme::default();
-        let spans = highlight_matches("hello world", &[(6, 11)], false, &theme);
+        let spans = highlight_matches("hello world", &[(6, 11)], &theme);
         assert_eq!(spans.len(), 2); // "hello " + "world"
     }
 
     #[test]
     fn test_highlight_matches_multiple_ranges() {
         let theme = Theme::default();
-        let spans = highlight_matches("abc", &[(0, 1), (2, 3)], false, &theme);
+        let spans = highlight_matches("abc", &[(0, 1), (2, 3)], &theme);
         assert_eq!(spans.len(), 3); // "a" + "b" + "c"
     }
 
     #[test]
-    fn test_render_repository_item_basic() {
-        let theme = Theme::default();
+    fn test_make_test_item() {
+        // Verify test helper works correctly
         let item = make_test_item("test-repo", false);
-        let list_item = render_repository_item(&item, false, &theme);
-        // Verify rendering completes without panic and returns a valid ListItem
-        // The ListItem type doesn't expose its internal state for inspection,
-        // so we verify by ensuring the function completes successfully
-        let _ = list_item;
-    }
-
-    #[test]
-    fn test_render_repository_item_selected() {
-        let theme = Theme::default();
-        let item = make_test_item("test-repo", false);
-        let list_item = render_repository_item(&item, true, &theme);
-        // Verify rendering with selection state completes without panic
-        // Selected items should have different styling (handled internally)
-        let _ = list_item;
+        assert_eq!(item.name, "test-repo");
+        assert_eq!(item.branch, Some("main".to_string()));
     }
 }

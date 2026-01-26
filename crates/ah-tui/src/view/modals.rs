@@ -17,6 +17,7 @@ use super::dialogs::{
     FuzzySearchModal, render_fuzzy_modal, render_model_selection_modal_with_hit_regions,
     render_settings_dialog,
 };
+use super::repository_selector::render_repository_selector;
 use crate::view_model::agents_selector_model::FilteredOption;
 use crate::view_model::{ModalState, ViewModel};
 
@@ -52,8 +53,11 @@ pub fn render_modals(
             // No modal to render
         }
         ModalState::RepositorySearch => {
-            // Render repository search modal with mouse click support
-            if let Some(modal) = &view_model.active_modal {
+            // Render repository selector using the specialized view that matches the spec design
+            if let Some(repo_selector) = &view_model.repository_selector {
+                render_repository_selector(frame, repo_selector, area, theme, hit_registry);
+            } else if let Some(modal) = &view_model.active_modal {
+                // Fallback to generic fuzzy modal if repository_selector is not initialized
                 render_fuzzy_modal_with_mouse_support(
                     frame,
                     modal,

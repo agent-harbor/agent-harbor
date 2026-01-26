@@ -90,11 +90,13 @@ use tracing::{debug, trace};
 use uuid;
 
 /// Type alias for repository data returned from async loading:
-/// A tuple of (display names, display-to-info mapping where info = (actual_name, id)).
+/// A tuple of (display names, display-to-info mapping where info = (actual_name, id), raw repos).
 /// The display string is used in the modal, while actual_name is the real repo path/name.
+/// The raw repositories are used for the specialized RepositorySelectorViewModel.
 type RepositoryLoadResult = (
     Vec<String>,
     std::collections::HashMap<String, (String, String)>,
+    Vec<ah_domain_types::Repository>,
 );
 
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
@@ -673,6 +675,41 @@ impl ViewModel {
             return false;
         }
 
+        // Handle navigation for the specialized RepositorySelectorViewModel
+        if self.modal_state == ModalState::RepositorySearch {
+            if let Some(repo_selector) = self.repository_selector.as_mut() {
+                let count = repo_selector.filtered_repositories.len();
+                if count == 0 {
+                    return false;
+                }
+                match direction {
+                    NavigationDirection::Next => {
+                        repo_selector.selected_index = (repo_selector.selected_index + 1) % count;
+                    }
+                    NavigationDirection::Previous => {
+                        if repo_selector.selected_index == 0 {
+                            repo_selector.selected_index = count - 1;
+                        } else {
+                            repo_selector.selected_index -= 1;
+                        }
+                    }
+                }
+                // Update is_selected flag on display items
+                for (idx, item) in repo_selector.filtered_repositories.iter_mut().enumerate() {
+                    item.is_selected = idx == repo_selector.selected_index;
+                }
+
+                // Sync the selected_index to active_modal for backwards compatibility
+                // with tests and other code that checks active_modal.selected_index
+                if let Some(modal) = self.active_modal.as_mut() {
+                    modal.selected_index = repo_selector.selected_index;
+                }
+
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+
         let Some(modal) = self.active_modal.as_mut() else {
             return false;
         };
@@ -1119,6 +1156,24 @@ impl ViewModel {
 
     /// Handle character input in focused text areas
     pub fn handle_char_input(&mut self, ch: char) -> bool {
+        // Handle specialized RepositorySelectorViewModel input
+        if self.modal_state == ModalState::RepositorySearch {
+            if let Some(repo_selector) = self.repository_selector.as_mut() {
+                // Build new query with the typed character
+                let new_query = format!("{}{}", repo_selector.search_query, ch);
+                repo_selector.set_search_query(&new_query);
+
+                // Sync the search query to active_modal.input_value for backwards compatibility
+                // with tests and other code that checks active_modal.input_value
+                if let Some(modal) = self.active_modal.as_mut() {
+                    modal.input_value = new_query;
+                }
+
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+
         // Handle modal input when a modal is active
         if let Some(ref mut modal) = self.active_modal.as_mut() {
             match &modal.modal_type {
@@ -1300,6 +1355,27 @@ impl ViewModel {
 
     /// Handle backspace in focused text areas and modals
     pub fn handle_backspace(&mut self) -> bool {
+        // Handle backspace for the specialized RepositorySelectorViewModel
+        if self.modal_state == ModalState::RepositorySearch {
+            if let Some(repo_selector) = self.repository_selector.as_mut() {
+                if !repo_selector.search_query.is_empty() {
+                    // Remove the last character from the search query
+                    let mut new_query = repo_selector.search_query.clone();
+                    new_query.pop();
+                    repo_selector.set_search_query(&new_query);
+
+                    // Sync the search query to active_modal.input_value for backwards compatibility
+                    // with tests and other code that checks active_modal.input_value
+                    if let Some(modal) = self.active_modal.as_mut() {
+                        modal.input_value = new_query;
+                    }
+
+                    self.needs_redraw = true;
+                    return true;
+                }
+            }
+        }
+
         // Handle modal backspace when a modal is active
         if let Some(ref mut modal) = self.active_modal {
             match &modal.modal_type {
@@ -2623,6 +2699,10 @@ pub struct ViewModel {
     // Modals
     pub active_modal: Option<ModalViewModel>,
 
+    /// Repository selector view model - used for the specialized repository selector UI.
+    /// This is populated when the RepositorySearch modal is opened.
+    pub repository_selector: Option<crate::view_model::RepositorySelectorViewModel>,
+
     // Settings Dialog State
     pub settings_dialog: Option<crate::view_model::settings_dialog::SettingsDialogState>,
 
@@ -2689,6 +2769,9 @@ pub struct ViewModel {
 
     // Domain state - available options
     pub available_repositories: Vec<String>,
+    /// Raw repository data loaded from the enumerator.
+    /// Used to populate the RepositorySelectorViewModel with full repository metadata.
+    pub raw_repositories: Vec<ah_domain_types::Repository>,
     /// Maps repository display string to (actual_name, id) for setting repository fields on draft cards.
     /// The display string may include icons and formatting, while actual_name is the real repo path.
     pub repository_display_to_info: std::collections::HashMap<String, (String, String)>,
@@ -2942,6 +3025,7 @@ impl ViewModel {
 
             // Domain state
             available_repositories: available_repositories.clone(),
+            raw_repositories: Vec::new(),
             repository_display_to_info: repository_display_to_info.clone(),
             available_branches: available_branches.clone(),
             available_models: available_models.clone(),
@@ -2976,6 +3060,7 @@ impl ViewModel {
             selected_card: 0,
             last_textarea_area: None,
             active_modal: active_modal.clone(),
+            repository_selector: None,
             settings_dialog: None,
             footer: footer.clone(),
             status_bar: status_bar.clone(),
@@ -4048,6 +4133,19 @@ impl ViewModel {
             // Text editing operations for modal input
             KeyboardOperation::DeleteCharacterBackward => self.handle_delete(),
             KeyboardOperation::DeleteToEndOfLine => {
+                // Handle specialized RepositorySelectorViewModel input clearing
+                if self.modal_state == ModalState::RepositorySearch {
+                    if let Some(repo_selector) = self.repository_selector.as_mut() {
+                        repo_selector.set_search_query("");
+                        // Sync to active_modal.input_value for backwards compatibility
+                        if let Some(modal) = self.active_modal.as_mut() {
+                            modal.input_value.clear();
+                        }
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                }
+
                 if let Some(modal) = self.active_modal.as_mut() {
                     modal.input_value.clear();
                     // Inline update logic for AgentSelection: rebuild tree view
@@ -4752,6 +4850,38 @@ impl ViewModel {
                     return true;
                 }
                 _ => {}
+            }
+        }
+
+        // Handle Enter key for specialized RepositorySelectorViewModel
+        if self.modal_state == ModalState::RepositorySearch
+            && operation == KeyboardOperation::ActivateCurrentItem
+        {
+            if let Some(repo_selector) = &self.repository_selector {
+                if let Some(selected_item) =
+                    repo_selector.filtered_repositories.get(repo_selector.selected_index)
+                {
+                    // Get the corresponding display string from available_repositories
+                    // We need to find the matching entry to pass to apply_modal_selection
+                    // The display string is formatted with emoji, name, and branch
+                    let display_string = self
+                        .repository_display_to_info
+                        .iter()
+                        .find(|(_, (path, id))| {
+                            *id == selected_item.id || *path == selected_item.full_path
+                        })
+                        .map(|(display, _)| display.clone())
+                        .unwrap_or_else(|| selected_item.full_path.clone());
+
+                    // Apply the selection and close the modal
+                    self.apply_modal_selection(
+                        ModalType::Search {
+                            placeholder: String::new(),
+                        },
+                        display_string,
+                    );
+                    return true;
+                }
             }
         }
 
@@ -6366,7 +6496,7 @@ impl ViewModel {
                     let mut display_to_info: std::collections::HashMap<String, (String, String)> =
                         std::collections::HashMap::with_capacity(repositories.len());
 
-                    for repo in repositories {
+                    for repo in &repositories {
                         // Choose icon based on whether repo has a remote URL
                         let icon = if repo.url.is_empty() { "📁" } else { "🌐" };
 
@@ -6405,8 +6535,8 @@ impl ViewModel {
                             .insert(display.clone(), (repo.path.clone(), repo.id.clone()));
                         repository_names.push(display);
                     }
-                    // Send the loaded repositories and mapping back via the channel
-                    let _ = sender.send((repository_names, display_to_info));
+                    // Send the loaded repositories, mapping, and raw repos back via the channel
+                    let _ = sender.send((repository_names, display_to_info, repositories));
                 });
             }
         }
@@ -6488,9 +6618,10 @@ impl ViewModel {
 
         // Check if repositories have been loaded
         if let Some(receiver) = self.repositories_receiver.as_mut() {
-            if let Ok((repositories, display_to_info)) = receiver.try_recv() {
+            if let Ok((repositories, display_to_info, raw_repos)) = receiver.try_recv() {
                 self.available_repositories = repositories;
                 self.repository_display_to_info = display_to_info;
+                self.raw_repositories = raw_repos;
                 self.loading_repositories = false;
                 self.repositories_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
@@ -7318,6 +7449,24 @@ impl ViewModel {
             }
         }
 
+        // Initialize repository selector if opening RepositorySearch modal
+        if matches!(modal_state, ModalState::RepositorySearch) {
+            // Get current repository ID from the focused draft card (if any)
+            let current_repo_id =
+                self.get_focused_draft_card().and_then(|card| card.repository_id.clone());
+
+            // Create the specialized RepositorySelectorViewModel from raw repositories
+            self.repository_selector = Some(
+                crate::view_model::RepositorySelectorViewModel::from_simple_repositories(
+                    self.raw_repositories.clone(),
+                    current_repo_id.as_deref(),
+                ),
+            );
+        } else {
+            // Clear repository selector for other modals
+            self.repository_selector = None;
+        }
+
         self.active_modal = create_modal_view_model(
             modal_state,
             &self.available_repositories,
@@ -7479,7 +7628,7 @@ impl ViewModel {
             let mut display_to_info: std::collections::HashMap<String, (String, String)> =
                 std::collections::HashMap::with_capacity(repositories.len());
 
-            for repo in repositories {
+            for repo in &repositories {
                 // Format repository display strings with emoji, name and branch
                 let icon = if repo.url.is_empty() { "📁" } else { "🌐" };
                 let branch = if repo.default_branch.is_empty() {
@@ -7510,7 +7659,8 @@ impl ViewModel {
                 display_to_info.insert(display.clone(), (repo.path.clone(), repo.id.clone()));
                 repository_names.push(display);
             }
-            let _ = sender.send((repository_names, display_to_info));
+            // Send the loaded repositories, mapping, and raw repos back via the channel
+            let _ = sender.send((repository_names, display_to_info, repositories));
         });
 
         self.needs_redraw = true;

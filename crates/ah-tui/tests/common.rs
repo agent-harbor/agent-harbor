@@ -234,5 +234,34 @@ pub fn build_view_model_with_repos() -> ViewModel {
         "feature/auth".to_string(),
     ];
 
+    // Also populate raw_repositories for the specialized RepositorySelectorViewModel
+    // used when opening RepositorySearch modal
+    vm.raw_repositories = vec![
+        ah_domain_types::Repository {
+            id: "repo-1".to_string(),
+            name: "myapp/backend".to_string(),
+            path: "/home/test/repos/myapp/backend".to_string(),
+            url: "https://github.com/myapp/backend".to_string(),
+            default_branch: "main".to_string(),
+            last_accessed: 1000,
+        },
+        ah_domain_types::Repository {
+            id: "repo-2".to_string(),
+            name: "myapp/frontend".to_string(),
+            path: "/home/test/repos/myapp/frontend".to_string(),
+            url: "https://github.com/myapp/frontend".to_string(),
+            default_branch: "main".to_string(),
+            last_accessed: 900,
+        },
+        ah_domain_types::Repository {
+            id: "repo-3".to_string(),
+            name: "myapp/mobile".to_string(),
+            path: "/home/test/repos/myapp/mobile".to_string(),
+            url: "https://github.com/myapp/mobile".to_string(),
+            default_branch: "develop".to_string(),
+            last_accessed: 800,
+        },
+    ];
+
     vm
 }
