@@ -5,7 +5,7 @@
 //
 // Uses portable-pty for cross-platform PTY support and vt100 for terminal state tracking
 
-use crate::format::{REC_SNAPSHOT, RecData, RecHeader, RecResize, RecSnapshot, Record};
+use crate::format::{RecData, RecResize, RecSnapshot, Record};
 use crate::writer::{AhrWriter, now_ns};
 use anyhow::{Context, Result};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -677,24 +677,25 @@ impl RecordingSession {
 
         // Update TerminalState with snapshot if available
         if let Some(ref rts) = self.recording_terminal_state {
-            let snapshot = crate::AhrSnapshot {
-                ts_ns,
-                label: label.map(|s| s.to_string()),
-            };
+            let mut snapshot = crate::AhrSnapshot::new(ts_ns)
+                .with_pty_byte_offset(current_offset)
+                .with_snapshot_id(snapshot_id);
+            if let Some(l) = label {
+                snapshot = snapshot.with_label(l.to_string());
+            }
             rts.borrow_mut().record_snapshot(snapshot);
         }
 
         // Write snapshot record to AHR file (synchronously for strong guarantees)
-        let snapshot_record = RecSnapshot {
-            header: RecHeader {
-                tag: REC_SNAPSHOT,
-                pad: [0; 3],
-                ts_ns,
-            },
-            anchor_byte: current_offset,
+        // Note: We use new_without_events for backward compatibility with existing code paths
+        // that don't yet provide event indices. When event tracking is integrated,
+        // this should be updated to use RecSnapshot::new with proper event indices.
+        let snapshot_record = RecSnapshot::new_without_events(
+            ts_ns,
             snapshot_id,
-            label: label.unwrap_or_default().to_string(),
-        };
+            current_offset,
+            label.unwrap_or_default().to_string(),
+        );
         self.append_record_sync(Record::Snapshot(snapshot_record))?;
 
         Ok(())

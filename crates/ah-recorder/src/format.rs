@@ -326,10 +326,32 @@ impl RecMark {
     }
 }
 
+/// Sentinel value indicating no expected event is associated with this snapshot.
+///
+/// Used in the binary format to represent `Option::None` for the expected_event_idx field.
+pub const SNAPSHOT_NO_EXPECTED_EVENT: u32 = 0xFFFFFFFF;
+
 /// Filesystem snapshot record
 ///
 /// Written when `ah agent fs snapshot` notifies the recorder of a new snapshot.
 /// Links the snapshot ID to a specific PTY byte offset for time-travel integration.
+///
+/// # Event Association Fields
+///
+/// The `expected_event_idx` and `observed_event_idx` fields enable correlation between
+/// snapshots and tool executions:
+///
+/// - `expected_event_idx`: Index into ExpectedEventTimeline (planned tool calls).
+///   Use `SNAPSHOT_NO_EXPECTED_EVENT` (0xFFFFFFFF) when not associated with a planned event.
+///
+/// - `observed_event_idx`: Index into ObservedEventTimeline (actual tool executions).
+///   Every snapshot should have an observed event index since snapshots are only taken
+///   when actual execution occurs.
+///
+/// # Backward Compatibility
+///
+/// When reading older AHR files that don't contain event indices, both fields will be
+/// set to their default values (SNAPSHOT_NO_EXPECTED_EVENT and 0 respectively).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecSnapshot {
     pub header: RecHeader,
@@ -337,24 +359,77 @@ pub struct RecSnapshot {
     pub snapshot_id: u64,
     /// PTY byte offset at snapshot time (for anchoring)
     pub anchor_byte: u64,
+    /// Index into ExpectedEventTimeline, or SNAPSHOT_NO_EXPECTED_EVENT if not applicable
+    pub expected_event_idx: u32,
+    /// Index into ObservedEventTimeline
+    pub observed_event_idx: u32,
     /// Optional UTF-8 label for the snapshot
     pub label: String,
 }
 
 impl RecSnapshot {
-    pub fn new(ts_ns: u64, snapshot_id: u64, anchor_byte: u64, label: String) -> Self {
+    /// Create a new snapshot record with event association.
+    ///
+    /// # Arguments
+    ///
+    /// * `ts_ns` - Timestamp in nanoseconds since UNIX epoch
+    /// * `snapshot_id` - Unique identifier for the filesystem snapshot
+    /// * `anchor_byte` - PTY byte offset at snapshot time
+    /// * `expected_event_idx` - Index into ExpectedEventTimeline, or None
+    /// * `observed_event_idx` - Index into ObservedEventTimeline
+    /// * `label` - Human-readable label for the snapshot
+    pub fn new(
+        ts_ns: u64,
+        snapshot_id: u64,
+        anchor_byte: u64,
+        expected_event_idx: Option<u32>,
+        observed_event_idx: u32,
+        label: String,
+    ) -> Self {
         Self {
             header: RecHeader::new(REC_SNAPSHOT, ts_ns),
             snapshot_id,
             anchor_byte,
+            expected_event_idx: expected_event_idx.unwrap_or(SNAPSHOT_NO_EXPECTED_EVENT),
+            observed_event_idx,
             label,
         }
+    }
+
+    /// Create a snapshot record without event indices (for backward compatibility).
+    ///
+    /// This creates a snapshot with no expected event and observed_event_idx = 0.
+    pub fn new_without_events(
+        ts_ns: u64,
+        snapshot_id: u64,
+        anchor_byte: u64,
+        label: String,
+    ) -> Self {
+        Self::new(ts_ns, snapshot_id, anchor_byte, None, 0, label)
+    }
+
+    /// Get the expected event index as an Option.
+    ///
+    /// Returns None if the raw value is SNAPSHOT_NO_EXPECTED_EVENT.
+    pub fn expected_event_index(&self) -> Option<u32> {
+        if self.expected_event_idx == SNAPSHOT_NO_EXPECTED_EVENT {
+            None
+        } else {
+            Some(self.expected_event_idx)
+        }
+    }
+
+    /// Check if this snapshot has an associated expected event.
+    pub fn has_expected_event(&self) -> bool {
+        self.expected_event_idx != SNAPSHOT_NO_EXPECTED_EVENT
     }
 
     pub fn write_to<W: Write>(&self, mut w: W) -> io::Result<()> {
         self.header.write_to(&mut w)?;
         w.write_u64::<LittleEndian>(self.snapshot_id)?;
         w.write_u64::<LittleEndian>(self.anchor_byte)?;
+        w.write_u32::<LittleEndian>(self.expected_event_idx)?;
+        w.write_u32::<LittleEndian>(self.observed_event_idx)?;
 
         // Write label length and bytes
         let label_bytes = self.label.as_bytes();
@@ -367,6 +442,8 @@ impl RecSnapshot {
     pub fn read_from<R: Read>(mut r: R, header: RecHeader) -> io::Result<Self> {
         let snapshot_id = r.read_u64::<LittleEndian>()?;
         let anchor_byte = r.read_u64::<LittleEndian>()?;
+        let expected_event_idx = r.read_u32::<LittleEndian>()?;
+        let observed_event_idx = r.read_u32::<LittleEndian>()?;
 
         // Read label
         let label_len = r.read_u16::<LittleEndian>()? as usize;
@@ -383,6 +460,8 @@ impl RecSnapshot {
             header,
             snapshot_id,
             anchor_byte,
+            expected_event_idx,
+            observed_event_idx,
             label,
         })
     }
@@ -522,7 +601,14 @@ mod tests {
     /// Verifies RecSnapshot serialization and deserialization preserves id, anchor, and label.
     #[test]
     fn test_rec_snapshot_roundtrip() {
-        let snapshot = RecSnapshot::new(1234567890, 42, 1000, "checkpoint-after-build".to_string());
+        let snapshot = RecSnapshot::new(
+            1234567890,
+            42,
+            1000,
+            Some(5),
+            10,
+            "checkpoint-after-build".to_string(),
+        );
 
         let mut buf = Vec::new();
         snapshot.write_to(&mut buf).unwrap();
@@ -534,13 +620,17 @@ mod tests {
         assert_eq!(snapshot, decoded);
         assert_eq!(decoded.snapshot_id, 42);
         assert_eq!(decoded.anchor_byte, 1000);
+        assert_eq!(decoded.expected_event_idx, 5);
+        assert_eq!(decoded.observed_event_idx, 10);
         assert_eq!(decoded.label, "checkpoint-after-build");
+        assert!(decoded.has_expected_event());
+        assert_eq!(decoded.expected_event_index(), Some(5));
     }
 
     /// Verifies RecSnapshot handles empty label strings correctly.
     #[test]
     fn test_rec_snapshot_empty_label() {
-        let snapshot = RecSnapshot::new(1111111111, 99, 5000, String::new());
+        let snapshot = RecSnapshot::new_without_events(1111111111, 99, 5000, String::new());
 
         let mut buf = Vec::new();
         snapshot.write_to(&mut buf).unwrap();
@@ -551,6 +641,34 @@ mod tests {
 
         assert_eq!(snapshot, decoded);
         assert_eq!(decoded.label, "");
+        assert!(!decoded.has_expected_event());
+        assert_eq!(decoded.expected_event_index(), None);
+    }
+
+    /// Verifies RecSnapshot with no expected event uses sentinel value correctly.
+    #[test]
+    fn test_rec_snapshot_no_expected_event() {
+        let snapshot = RecSnapshot::new(
+            2222222222,
+            77,
+            3000,
+            None, // No expected event
+            15,
+            "manual-snapshot".to_string(),
+        );
+
+        let mut buf = Vec::new();
+        snapshot.write_to(&mut buf).unwrap();
+
+        let mut cursor = Cursor::new(buf);
+        let header = RecHeader::read_from(&mut cursor).unwrap();
+        let decoded = RecSnapshot::read_from(&mut cursor, header).unwrap();
+
+        assert_eq!(snapshot, decoded);
+        assert_eq!(decoded.expected_event_idx, SNAPSHOT_NO_EXPECTED_EVENT);
+        assert_eq!(decoded.observed_event_idx, 15);
+        assert!(!decoded.has_expected_event());
+        assert_eq!(decoded.expected_event_index(), None);
     }
 
     /// Verifies all Record variants serialize and deserialize correctly.
@@ -561,7 +679,14 @@ mod tests {
             Record::Resize(RecResize::new(200, 80, 24)),
             Record::Input(RecInput::new(300, b"abc".to_vec())),
             Record::Mark(RecMark::new(400, 1, 2)),
-            Record::Snapshot(RecSnapshot::new(500, 1, 2000, "test-snapshot".to_string())),
+            Record::Snapshot(RecSnapshot::new(
+                500,
+                1,
+                2000,
+                Some(3),
+                7,
+                "test-snapshot".to_string(),
+            )),
         ];
 
         for record in records {

@@ -201,10 +201,9 @@ fn feed_lines(view_model: &mut SessionViewerViewModel, lines: &[&str]) {
 /// Helper function to create and record a snapshot
 fn record_snapshot(view_model: &mut SessionViewerViewModel, label: &str) -> Snapshot {
     let mut terminal_state = view_model.recording_terminal_state.borrow_mut();
-    let snapshot = AhrSnapshot {
-        ts_ns: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64,
-        label: Some(label.to_string()),
-    };
+    let snapshot =
+        AhrSnapshot::new(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64)
+            .with_label(label.to_string());
     terminal_state.record_snapshot(snapshot)
 }
 
