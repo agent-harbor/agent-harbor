@@ -1215,6 +1215,25 @@ manual-test-tui-remote-mock *args:
 test-manual-remote-smoke:
     ./scripts/manual-test-remote.py --mode mock --smoke
 
+# Run WebUI scenario tests (with Rust mock-server)
+webui-test-scenario:
+    cd webui/app && yarn test:run src/test/__tests__/
+
+# Run all WebUI E2E tests with Playwright
+webui-test-e2e:
+    cd webui/e2e-tests && ./start-servers.sh
+
+# Run WebUI accessibility tests only
+webui-test-a11y:
+    cd webui/e2e-tests && ./start-servers.sh --project=browser-tests --grep "@accessibility"
+
+# Run WebUI performance tests only
+webui-test-perf:
+    cd webui/e2e-tests && ./start-servers.sh tests/performance-tests.spec.ts
+
+# Run all WebUI test suites (unit, scenario, E2E, a11y, perf)
+webui-test-all: webui-test-unit webui-test-scenario webui-test-e2e
+
 # Run WebUI E2E tests in headed mode (visible browser)
 webui-test-headed:
     yarn workspace ah-webui-e2e-tests run test:headed
