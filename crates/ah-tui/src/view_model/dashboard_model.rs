@@ -5530,7 +5530,6 @@ impl ViewModel {
                 // Update status bar with progress
                 let status_msg = match &status {
                     PrCreationStatus::Starting => "Starting PR creation...".to_string(),
-                    PrCreationStatus::CreatingBranch => "Creating branch...".to_string(),
                     PrCreationStatus::CommittingChanges => "Committing changes...".to_string(),
                     PrCreationStatus::PushingBranch => "Pushing branch to remote...".to_string(),
                     PrCreationStatus::CreatingPr => "Creating pull request...".to_string(),
