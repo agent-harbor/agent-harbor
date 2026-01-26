@@ -8,6 +8,8 @@ import { defineConfig } from '@playwright/test';
 export default defineConfig({
   testDir: './',
   testMatch: ['tests/**/*.spec.ts', 'src/**/__tests__/**/*.test.ts'],
+  // Ignore live tests by default (they require manual login and may use API credits)
+  testIgnore: ['**/live-*.test.ts'],
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
@@ -28,6 +30,13 @@ export default defineConfig({
     {
       name: 'unit',
       testMatch: 'src/**/__tests__/**/*.test.ts',
+      testIgnore: ['**/live-*.test.ts'],
+    },
+    {
+      name: 'live',
+      testMatch: 'src/**/live-*.test.ts',
+      timeout: 60000, // Live tests need more time for page load and API responses
+      retries: 0, // Don't retry live tests (to avoid API rate limits)
     },
   ],
 });
