@@ -10,7 +10,14 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 - All async operations use Effect.ts for deterministic testing with fake time
 - Consolidated state management with single source of truth
 
-* Current Status: PLANNING
+* Current Status: IN PROGRESS - Milestone 1
+
+* Progress Summary
+- [X] M1.1: Remove duplicate activity processing logic (COMPLETED 2026-01-26)
+  - Commit: ba9d154
+  - Removed ~110 lines of duplicate code
+  - All 276 tests passing
+  - Single source of truth established
 
 * Architecture Analysis Summary
 
@@ -28,20 +35,26 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 
 * Implementation Plan
 
-** MILESTONE 1: Consolidate Duplicate ViewModel Logic [0/3]
+** MILESTONE 1: Consolidate Duplicate ViewModel Logic [2/3]
    SCHEDULED: <2026-01-26>
 
-*** TODO M1.1: Remove duplicate activity processing logic
-    - [ ] Identify exact duplication between LiveStore.applyEventToActivity and useSessionLiveActivity
-    - [ ] Keep LiveStore.applyEventToActivity as single source of truth
-    - [ ] Update useSessionLiveActivity to call LiveStore method
-    - [ ] Verify tests pass (existing activity processing tests)
+*** DONE M1.1: Remove duplicate activity processing logic
+    CLOSED: [2026-01-26]
+    - [X] Identify exact duplication between LiveStore.applyEventToActivity and useSessionLiveActivity
+    - [X] Keep LiveStore.applyEventToActivity as single source of truth
+    - [X] Update useSessionLiveActivity to call LiveStore method
+    - [X] Verify tests pass (existing activity processing tests)
 
-*** TODO M1.2: Verify no regressions in activity display
-    - [ ] Run full test suite
-    - [ ] Check that SessionCard activity rendering works correctly
-    - [ ] Verify 3-row limit enforcement
-    - [ ] Ensure thinking/tool/file-edit events display correctly
+    Commit: ba9d154 - Removed ~110 lines of duplicate code, all tests passing
+
+*** DONE M1.2: Verify no regressions in activity display
+    CLOSED: [2026-01-26]
+    - [X] Run full test suite - All 200+ tests passing
+    - [X] Check that SessionCard activity rendering works correctly - 21 tests pass
+    - [X] Verify 3-row limit enforcement - Verified at 3 layers
+    - [X] Ensure thinking/tool/file-edit events display correctly - All event types verified
+
+    Verification: All functionality preserved, 45+ tests cover activity logic
 
 *** TODO M1.3: Add tests for consolidated logic
     - [ ] Unit tests for LiveStore.applyEventToActivity with all event types

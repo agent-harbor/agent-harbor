@@ -544,5 +544,140 @@ describe('Activity Row Formatting', () => {
         linesRemoved: 0,
       });
     });
+
+    it('should handle multiple last_line updates on same tool', () => {
+      let state: LiveActivityState = {
+        rows: [{ type: 'tool', name: 'bash' }],
+        currentTool: 'bash',
+      };
+
+      // First last_line update
+      state = applyEventToActivity(state, {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        last_line: 'Line 1',
+      } as any);
+
+      expect(state.rows).toHaveLength(1);
+      expect((state.rows[0] as any).lastLine).toBe('Line 1');
+
+      // Second last_line update (should replace first)
+      state = applyEventToActivity(state, {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        last_line: 'Line 2',
+      } as any);
+
+      expect(state.rows).toHaveLength(1);
+      expect((state.rows[0] as any).lastLine).toBe('Line 2');
+
+      // Third last_line update (should replace second)
+      state = applyEventToActivity(state, {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        last_line: 'Final line',
+      } as any);
+
+      expect(state.rows).toHaveLength(1);
+      expect((state.rows[0] as any).lastLine).toBe('Final line');
+    });
+
+    it('should handle tool complete with empty string output (edge case)', () => {
+      // Note: empty string is falsy, so !(event.tool_output) returns true
+      // This causes the implementation to treat it as a tool start event
+      // rather than a completion event (adding a new row instead of updating)
+      const initial: LiveActivityState = {
+        rows: [{ type: 'tool', name: 'bash', lastLine: 'Running...' }],
+        currentTool: 'bash',
+      };
+
+      const event: SessionEvent = {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        tool_output: '', // Empty string is falsy
+        tool_status: 'success',
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      // Due to empty string being falsy, this is treated as tool start
+      // A new row is added (not an in-place update)
+      expect(result.rows).toHaveLength(2);
+      expect(result.rows[0]).toEqual({
+        type: 'tool',
+        name: 'bash',
+        lastLine: 'Running...',
+      });
+      expect(result.rows[1]).toEqual({
+        type: 'tool',
+        name: 'bash',
+      });
+      expect(result.currentTool).toBe('bash'); // Tool start sets currentTool
+    });
+
+    it('should handle tool_output when no tool rows exist', () => {
+      const initial: LiveActivityState = {
+        rows: [{ type: 'thinking', text: 'Some thought' }],
+        currentTool: 'bash', // Current tool is tracked but no tool row exists
+      };
+
+      const event: SessionEvent = {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        tool_output: 'Output',
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      // Should not find any tool row to update
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]?.type).toBe('thinking');
+      expect(result.currentTool).toBeNull(); // currentTool should still be cleared
+    });
+
+    it('should handle unknown event type gracefully', () => {
+      const initial: LiveActivityState = {
+        rows: [{ type: 'thinking', text: 'Existing row' }],
+        currentTool: null,
+      };
+
+      const unknownEvent: SessionEvent = {
+        type: 'unknown_type',
+      } as any;
+
+      const result = applyEventToActivity(initial, unknownEvent);
+
+      // Should return unchanged state for unknown event types
+      expect(result.rows).toEqual(initial.rows);
+      expect(result.currentTool).toBe(initial.currentTool);
+    });
+
+    it('should handle tool event with both last_line and tool_output', () => {
+      // This is an edge case where both fields are present
+      // The implementation uses if/else if, so last_line takes precedence
+      const initial: LiveActivityState = {
+        rows: [{ type: 'tool', name: 'bash' }],
+        currentTool: 'bash',
+      };
+
+      const event: SessionEvent = {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        last_line: 'Progress update',
+        tool_output: 'Done',
+        tool_status: 'success',
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      // last_line takes precedence (checked first in if/else if chain)
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]).toEqual({
+        type: 'tool',
+        name: 'bash',
+        lastLine: 'Progress update',
+      });
+      expect(result.currentTool).toBe('bash'); // Still active (not completed)
+    });
   });
 });

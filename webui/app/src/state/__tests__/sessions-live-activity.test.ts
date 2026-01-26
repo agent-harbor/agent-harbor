@@ -109,4 +109,214 @@ describe('LiveStore - Sessions live activity', () => {
       'File edits: src/x.ts (+1 -0)',
     ]);
   });
+
+  it('handles status events without affecting activity rows', async () => {
+    const services = await createTestRuntime();
+    const store = new LiveStore(services);
+    store.initialize({
+      sessions: [
+        {
+          ...baseSession,
+          status: 'running',
+          recent_events: [{ thought: 'Working' }],
+        } as any,
+      ],
+    });
+
+    const unsub = store.subscribeSessionLive('s1');
+    const sse: any = await import('~/lib/sse-manager');
+
+    // Verify initial activity
+    expect(store.getLiveActivityLines('s1')).toEqual(['', '', 'Thoughts: Working']);
+
+    // Status event should not affect activity rows
+    // (Status is handled at the hook level via useSessionLiveActivity)
+    sse.__emit({ type: 'status', status: 'completed' });
+
+    // Activity rows should remain unchanged
+    expect(store.getLiveActivityLines('s1')).toEqual(['', '', 'Thoughts: Working']);
+
+    unsub();
+  });
+
+  it('handles rapid event sequence without losing events', async () => {
+    const services = await createTestRuntime();
+    const store = new LiveStore(services);
+    store.initialize({ sessions: [{ ...baseSession, recent_events: [] } as any] });
+
+    const unsub = store.subscribeSessionLive('s1');
+    const sse: any = await import('~/lib/sse-manager');
+
+    // Emit 5 events rapidly
+    sse.__emit({ type: 'thinking', thought: 'Event 1' });
+    sse.__emit({ type: 'thinking', thought: 'Event 2' });
+    sse.__emit({ type: 'thinking', thought: 'Event 3' });
+    sse.__emit({ type: 'thinking', thought: 'Event 4' });
+    sse.__emit({ type: 'thinking', thought: 'Event 5' });
+
+    // Should keep only last 3 (enforcing 3-row limit)
+    expect(store.getLiveActivityLines('s1')).toEqual([
+      'Thoughts: Event 3',
+      'Thoughts: Event 4',
+      'Thoughts: Event 5',
+    ]);
+
+    unsub();
+  });
+
+  it('handles unsubscribe correctly', async () => {
+    const services = await createTestRuntime();
+    const store = new LiveStore(services);
+    store.initialize({ sessions: [{ ...baseSession, recent_events: [] } as any] });
+
+    const unsub = store.subscribeSessionLive('s1');
+    const sse: any = await import('~/lib/sse-manager');
+
+    // Emit event while subscribed
+    sse.__emit({ type: 'thinking', thought: 'Subscribed' });
+    expect(store.getLiveActivityLines('s1')).toEqual(['', '', 'Thoughts: Subscribed']);
+
+    // Unsubscribe
+    unsub();
+
+    // Emit event after unsubscribe - should not update
+    sse.__emit({ type: 'thinking', thought: 'Unsubscribed' });
+    // Should still show the old event since we unsubscribed
+    expect(store.getLiveActivityLines('s1')).toEqual(['', '', 'Thoughts: Subscribed']);
+  });
+
+  it('handles session with no recent_events (empty initial state)', async () => {
+    const services = await createTestRuntime();
+    const store = new LiveStore(services);
+    store.initialize({ sessions: [{ ...baseSession, recent_events: undefined } as any] });
+
+    // Should return 3 empty lines
+    expect(store.getLiveActivityLines('s1')).toEqual(['', '', '']);
+
+    const unsub = store.subscribeSessionLive('s1');
+    const sse: any = await import('~/lib/sse-manager');
+
+    // Add first event
+    sse.__emit({ type: 'thinking', thought: 'First event' });
+    expect(store.getLiveActivityLines('s1')).toEqual(['', '', 'Thoughts: First event']);
+
+    unsub();
+  });
+
+  it('handles session with more than 3 recent_events (should take last 3)', async () => {
+    const services = await createTestRuntime();
+    const store = new LiveStore(services);
+    store.initialize({
+      sessions: [
+        {
+          ...baseSession,
+          recent_events: [
+            { thought: 'Event 1' },
+            { thought: 'Event 2' },
+            { thought: 'Event 3' },
+            { thought: 'Event 4' },
+            { thought: 'Event 5' },
+          ],
+        } as any,
+      ],
+    });
+
+    // Should only show last 3
+    expect(store.getLiveActivityLines('s1')).toEqual([
+      'Thoughts: Event 3',
+      'Thoughts: Event 4',
+      'Thoughts: Event 5',
+    ]);
+  });
+
+  it('formats activity lines with proper padding to 3 lines', async () => {
+    const services = await createTestRuntime();
+    const store = new LiveStore(services);
+
+    // Test with 0 recent events
+    store.initialize({ sessions: [{ ...baseSession, recent_events: [] } as any] });
+    expect(store.getLiveActivityLines('s1')).toEqual(['', '', '']);
+
+    // Test with 1 recent event
+    store.initialize({
+      sessions: [{ ...baseSession, recent_events: [{ thought: 'One' }] } as any],
+    });
+    expect(store.getLiveActivityLines('s1')).toEqual(['', '', 'Thoughts: One']);
+
+    // Test with 2 recent events
+    store.initialize({
+      sessions: [
+        { ...baseSession, recent_events: [{ thought: 'One' }, { thought: 'Two' }] } as any,
+      ],
+    });
+    expect(store.getLiveActivityLines('s1')).toEqual(['', 'Thoughts: One', 'Thoughts: Two']);
+
+    // Test with 3 recent events (full)
+    store.initialize({
+      sessions: [
+        {
+          ...baseSession,
+          recent_events: [{ thought: 'One' }, { thought: 'Two' }, { thought: 'Three' }],
+        } as any,
+      ],
+    });
+    expect(store.getLiveActivityLines('s1')).toEqual([
+      'Thoughts: One',
+      'Thoughts: Two',
+      'Thoughts: Three',
+    ]);
+  });
+
+  it('handles tool with last_line that spans multiple lines in formatting', async () => {
+    const services = await createTestRuntime();
+    const store = new LiveStore(services);
+    store.initialize({ sessions: [{ ...baseSession, recent_events: [] } as any] });
+
+    const unsub = store.subscribeSessionLive('s1');
+    const sse: any = await import('~/lib/sse-manager');
+
+    // Start tool
+    sse.__emit({ type: 'tool_execution', tool_name: 'bash' });
+
+    // Update with last_line - this produces 2 formatted lines from 1 row
+    sse.__emit({ type: 'tool_execution', tool_name: 'bash', last_line: 'Output line' });
+
+    const lines = store.getLiveActivityLines('s1');
+    // Should be: ['', 'Tool usage: bash', '  Output line']
+    expect(lines).toEqual(['', 'Tool usage: bash', '  Output line']);
+    expect(lines).toHaveLength(3);
+
+    unsub();
+  });
+
+  it('handles mixed event types in sequence', async () => {
+    const services = await createTestRuntime();
+    const store = new LiveStore(services);
+    store.initialize({ sessions: [{ ...baseSession, recent_events: [] } as any] });
+
+    const unsub = store.subscribeSessionLive('s1');
+    const sse: any = await import('~/lib/sse-manager');
+
+    // Thinking
+    sse.__emit({ type: 'thinking', thought: 'Planning' });
+    expect(store.getLiveActivityLines('s1')).toEqual(['', '', 'Thoughts: Planning']);
+
+    // Tool
+    sse.__emit({ type: 'tool_execution', tool_name: 'read' });
+    expect(store.getLiveActivityLines('s1')).toEqual([
+      '',
+      'Thoughts: Planning',
+      'Tool usage: read',
+    ]);
+
+    // File edit
+    sse.__emit({ type: 'file_edit', file_path: 'src/app.ts', lines_added: 5, lines_removed: 2 });
+    expect(store.getLiveActivityLines('s1')).toEqual([
+      'Thoughts: Planning',
+      'Tool usage: read',
+      'File edits: src/app.ts (+5 -2)',
+    ]);
+
+    unsub();
+  });
 });
