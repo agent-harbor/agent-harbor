@@ -7,6 +7,9 @@ import { defineConfig, devices } from '@playwright/test';
 
 /**
  * @see https://playwright.dev/docs/test-configuration
+ *
+ * NOTE: Nix browsers currently have version mismatch issues (chromium-1181 vs chromium-1200).
+ * Playwright will use locally installed browsers until Nix flake is updated.
  */
 export default defineConfig({
   testDir: './tests',
@@ -68,8 +71,9 @@ export default defineConfig({
         browserName: 'chromium',
         ...devices['Desktop Chrome'],
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
-        // Force use of Nix browser (platform-specific path set by Nix devshell)
-        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+        // Note: Not using findChromiumExecutable() because Nix browsers have version mismatches
+        // between regular chrome and headless shell. Let Playwright use its own browsers for now.
+        // TODO: Fix Nix flake to keep browser versions in sync
       },
       testMatch: [
         '**/layout-navigation.spec.ts',
