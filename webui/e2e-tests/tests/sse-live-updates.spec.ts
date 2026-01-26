@@ -119,16 +119,11 @@ test.describe('SSE Live Updates', () => {
       '[data-testid="task-card"]:has([aria-label="Status: provisioning"])',
     );
 
-    const activeCards = page.locator('[data-testid="task-card"]').filter(async card => {
-      const statusEl = card.locator('[aria-label^="Status:"]');
-      const label = await statusEl.getAttribute('aria-label');
-      return (
-        label?.includes('running') ||
-        label?.includes('queued') ||
-        label?.includes('provisioning') ||
-        false
-      );
-    });
+    const activeCards = page.locator(
+      '[data-testid="task-card"]:has([aria-label*="running"]), ' +
+        '[data-testid="task-card"]:has([aria-label*="queued"]), ' +
+        '[data-testid="task-card"]:has([aria-label*="provisioning"])',
+    );
 
     const activeCount = await activeCards.count();
 

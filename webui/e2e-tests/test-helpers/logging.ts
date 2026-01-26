@@ -21,9 +21,10 @@ export function setupLogging(page: Page, testInfo: TestInfo) {
     console.log(`[BROWSER_CONSOLE_${type.toUpperCase()}] ${text}`);
 
     // Also log location if available
-    if (msg.location) {
+    const location = msg.location();
+    if (location) {
       console.log(
-        `[BROWSER_LOCATION] ${msg.location.url}:${msg.location.lineNumber}:${msg.location.columnNumber}`,
+        `[BROWSER_LOCATION] ${location.url}:${location.lineNumber}:${location.columnNumber}`,
       );
     }
   });
