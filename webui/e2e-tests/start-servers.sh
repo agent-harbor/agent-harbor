@@ -75,6 +75,13 @@ if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
   echo "   For reproducible tests, run inside Nix dev shell (direnv allow)"
 fi
 
+# Fix chromium path if pointing to old version or wrong directory structure
+# Playwright 1.54+ uses chromium-1200 with chrome-linux64 directory (not chrome-linux)
+if [[ "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" == *"chromium-1181"* ]] || [[ "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" == *"chrome-linux/chrome" ]]; then
+  export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${PLAYWRIGHT_BROWSERS_PATH}/chromium-1200/chrome-linux64/chrome"
+  echo "⚠️  Updated PLAYWRIGHT_CHROMIUM_EXECUTABLE to chromium-1200/chrome-linux64"
+fi
+
 echo "🧪 Running tests... (server logs captured to $TEST_RUN_DIR)"
 echo "   📄 View server logs: cat $TEST_RUN_DIR/*.log"
 echo ""

@@ -79,9 +79,16 @@ export default defineConfig({
         browserName: 'chromium',
         ...devices['Desktop Chrome'],
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
-        // Note: Not using findChromiumExecutable() because Nix browsers have version mismatches
-        // between regular chrome and headless shell. Let Playwright use its own browsers for now.
-        // TODO: Fix Nix flake to keep browser versions in sync
+        // Use Nix-provided chromium executable for consistent behavior across environments
+        // The Nix flake sets PLAYWRIGHT_CHROMIUM_EXECUTABLE to point to the chrome binary
+        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+          ? {
+              launchOptions: {
+                executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+                args: process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : [],
+              },
+            }
+          : {}),
       },
       testMatch: [
         '**/layout-navigation.spec.ts',
@@ -115,7 +122,13 @@ export default defineConfig({
         ...devices['Desktop Chrome'],
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
         // Force use of Nix browser for consistent rendering
-        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+          ? {
+              launchOptions: {
+                executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+              },
+            }
+          : {}),
         // Visual regression specific settings
         screenshot: 'on', // Capture screenshots for all tests
         video: 'off', // No video for snapshot tests
@@ -135,7 +148,13 @@ export default defineConfig({
         ...devices['Desktop Chrome'],
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
         // Force use of Nix browser for consistent performance metrics
-        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+          ? {
+              launchOptions: {
+                executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+              },
+            }
+          : {}),
         // Performance testing specific settings
         screenshot: 'only-on-failure',
         video: 'off',
