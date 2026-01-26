@@ -56,11 +56,13 @@
   "dependencies": {
     "@agent-harbor/rest-client": "workspace:*",
     "@agent-harbor/sse-client": "workspace:*",
+    "@effect/platform": "^0.75.3",
     "@livestore/livestore": "^0.3.0",
     "@livestore/solid": "^0.3.0",
     "@solidjs/meta": "^0.29.4",
     "@solidjs/router": "^0.15.0",
     "@solidjs/start": "^1.1.0",
+    "effect": "^3.13.5",
     "solid-js": "^1.9.5",
     "tom-select": "^2.4.3",
     "vinxi": "^0.5.8"
