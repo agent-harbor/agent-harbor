@@ -24,14 +24,11 @@ const logger = {
 // SSR code calls back to itself (localhost:3002) to leverage the proxy
 const API_BASE_URL = process.env['SSR_SERVER_URL'] || 'http://localhost:3001';
 
+// Response format matching ah-rest-api-contract SessionListResponse
 export interface SessionsResponse {
   items: Session[];
-  pagination: {
-    page: number;
-    perPage: number;
-    total: number;
-    totalPages: number;
-  };
+  nextPage?: string;  // Optional next page cursor
+  total?: number;     // Total number of sessions
 }
 
 /**
@@ -78,12 +75,7 @@ export const getSessions = cache(
       // Return empty result on error to prevent SSR failure
       return {
         items: [],
-        pagination: {
-          page: 1,
-          perPage: 20,
-          total: 0,
-          totalPages: 0,
-        },
+        total: 0,
       };
     }
   },

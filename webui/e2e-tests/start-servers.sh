@@ -22,20 +22,29 @@ mkdir -p "$TEST_RUN_DIR"
 # Kill any existing server processes
 echo "Killing any existing server processes..."
 pkill -f "yarn.*dev" || true
-pkill -f "node.*mock-api-server" || true
+pkill -f "mock_server.*3001" || true
 sleep 2
 
-# Start mock API server (port 3001)
-# TODO: Replace with Rust mock-server (ah-rest-client-mock + HTTP server)
-echo "Starting mock API server..."
-QUIET_MODE=true node ./mock-api-server.js >"$TEST_RUN_DIR/mock-api-server.log" 2>&1 &
+# Start Rust mock server (port 3001)
+# This server simulates the Agent Harbor REST API using scenario-driven playback
+# Scenarios are loaded from tests/scenarios/webui and matched via round-robin
+# (TODO: implement Levenshtein distance matching for prompt-based selection)
+echo "Starting Rust mock REST API server..."
+cd ../..
+./target/debug/mock_server \
+  --bind 127.0.0.1:3001 \
+  --cors \
+  --scenario tests/scenarios/webui \
+  --log-level info \
+  >"$TEST_RUN_DIR/mock-api-server.log" 2>&1 &
 MOCK_API_PID=$!
-echo "Started mock API server (PID: $MOCK_API_PID)"
+cd webui/e2e-tests
+echo "Started mock REST API server (PID: $MOCK_API_PID)"
 
 # Wait for mock API server to be ready
 for i in {1..10}; do
-  if curl -s http://localhost:3001/health >/dev/null 2>&1; then
-    echo "Mock API server ready!"
+  if curl -s http://localhost:3001/api/v1/sessions >/dev/null 2>&1; then
+    echo "Mock REST API server ready!"
     break
   fi
   sleep 1

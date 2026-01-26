@@ -15,6 +15,7 @@ import {
   onCleanup,
   onMount,
 } from 'solid-js';
+import { isServer } from 'solid-js/web';
 
 import type { DraftTask, DraftCreate, DraftUpdate, CreateTaskRequest } from '../lib/api';
 import { useFocus } from './FocusContext';
@@ -76,7 +77,13 @@ interface DraftProviderProps {
 
 export const DraftProvider: Component<DraftProviderProps> = props => {
   const [error, setError] = createSignal<string | null>(null);
-  const [store] = createResource(async () => await getLiveStore());
+  // Initialize LiveStore (client-only - skip during SSR)
+  const [store] = createResource(async () => {
+    if (isServer) {
+      return undefined;
+    }
+    return await getLiveStore();
+  });
   const [refreshTrigger, setRefreshTrigger] = createSignal(0);
   let draftCallbacks: {
     onTaskCreated?: (taskId: string) => void;

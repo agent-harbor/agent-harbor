@@ -12,6 +12,7 @@ import {
   createResource,
   createMemo,
 } from 'solid-js';
+import { isServer } from 'solid-js/web';
 
 import type { DraftTask, Session } from '../lib/api';
 import { getLiveStore, type LiveStore } from '~/state/live-store';
@@ -44,8 +45,13 @@ interface FocusContextValue {
 const FocusContext = createContext<FocusContextValue>();
 
 export const FocusProvider: Component<{ children: JSX.Element }> = props => {
-  // Load LiveStore as the single source of truth for focus state
-  const [store] = createResource<LiveStore>(async () => await getLiveStore());
+  // Load LiveStore as the single source of truth for focus state (client-only - skip during SSR)
+  const [store] = createResource<LiveStore | undefined>(async () => {
+    if (isServer) {
+      return undefined;
+    }
+    return await getLiveStore();
+  });
 
   // Reactivity trigger to force recomputation when LiveStore focus changes
   const [focusTrigger, setFocusTrigger] = createSignal(0);

@@ -51,9 +51,9 @@ export const TaskFeedSessionsSection = () => {
             {announcementText()}
           </div>
 
-          <Show when={sessionsInfo().pagination.totalPages > 1}>
+          <Show when={(sessionsInfo().total ?? 0) > filteredSessions().length}>
             <div class="mt-4 text-center text-sm text-gray-500" role="status">
-              Showing {filteredSessions().length} of {sessionsInfo().pagination.total} sessions
+              Showing {filteredSessions().length} of {sessionsInfo().total ?? 0} sessions
             </div>
           </Show>
         </div>
