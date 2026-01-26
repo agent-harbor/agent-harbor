@@ -23,6 +23,7 @@
 //! - Integration with `RepositoryRegistry` for data
 
 use ah_core::RepositoryInfo;
+use ah_domain_types::Repository;
 use std::time::SystemTime;
 
 /// Display item for a single repository in the selector list
@@ -192,6 +193,86 @@ impl RepositorySelectorViewModel {
 
         vm.apply_sort();
         vm
+    }
+
+    /// Create view model from a list of simple Repository objects (from ah_domain_types).
+    ///
+    /// This is used when the TUI loads repositories via `RepositoriesEnumerator`,
+    /// which returns the simpler `Repository` type rather than full `RepositoryInfo`.
+    pub fn from_simple_repositories(repos: Vec<Repository>, current_repo_id: Option<&str>) -> Self {
+        let display_items: Vec<RepositoryDisplayItem> = repos
+            .into_iter()
+            .map(|repo| Self::simple_repository_to_display_item(&repo, current_repo_id))
+            .collect();
+
+        let mut vm = Self {
+            all_repositories: display_items.clone(),
+            filtered_repositories: display_items,
+            current_repository_id: current_repo_id.map(String::from),
+            ..Default::default()
+        };
+
+        vm.apply_sort();
+        vm
+    }
+
+    /// Convert simple Repository to RepositoryDisplayItem
+    fn simple_repository_to_display_item(
+        repo: &Repository,
+        current_repo_id: Option<&str>,
+    ) -> RepositoryDisplayItem {
+        let is_current = current_repo_id.map(|id| id == repo.id).unwrap_or(false);
+
+        // Determine icon based on whether repo has a remote URL
+        let icon = if repo.url.is_empty() {
+            RepositoryIcon::Local
+        } else {
+            RepositoryIcon::Remote
+        };
+
+        // Truncate path for display (keep last 40 chars or so)
+        let full_path = repo.path.clone();
+        let path = if full_path.len() > 40 {
+            format!("...{}", &full_path[full_path.len() - 37..])
+        } else {
+            full_path.clone()
+        };
+
+        // Branch - use default_branch if available
+        let branch = if repo.default_branch.is_empty() {
+            None
+        } else {
+            Some(repo.default_branch.clone())
+        };
+
+        // Remote URL - use url if not empty
+        let remote_url = if repo.url.is_empty() {
+            None
+        } else {
+            Some(repo.url.clone())
+        };
+
+        // Convert last_accessed from unix timestamp to SystemTime
+        let last_accessed = if repo.last_accessed > 0 {
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(repo.last_accessed.unsigned_abs())
+        } else {
+            SystemTime::UNIX_EPOCH
+        };
+
+        RepositoryDisplayItem {
+            id: repo.id.clone(),
+            name: repo.name.clone(),
+            path,
+            full_path,
+            branch,
+            remote_url,
+            icon,
+            is_selected: is_current,
+            match_ranges: Vec::new(),
+            last_accessed,
+            is_pinned: false, // Simple repos don't have metadata for pinning
+        }
     }
 
     /// Convert RepositoryInfo to RepositoryDisplayItem
