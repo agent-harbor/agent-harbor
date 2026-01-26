@@ -1765,362 +1765,542 @@ cargo test -p ah-harness-vm macos_lifecycle
 
 ---
 
-## M17 — Cross-OS Fleet Test (3 VMs)
+## M17 — Windows Cross-Compilation Setup
 
 **Status**: ❌ Not Started
-**Depends**: M6 (Ubuntu enrollment), M11 (Windows harness), M16 (macOS harness)
+**Depends**: M11 (Windows VM infrastructure)
 
-**Goal**: Start all 3 VMs simultaneously and verify basic fleet operations.
+**Goal**: Enable building Windows binaries (ah-followerd, ah-access-pointd, ah-fleetctl) from Linux using cross-compilation.
 
 ### Deliverables
 
-- Test: `crates/ah-harness-vm/tests/cross_os_fleet.rs`
-- Starts Ubuntu + Windows + macOS in parallel
-- All 3 VMs enroll with mock access point
-- **Port allocation scheme** documented and enforced in VMConfig
+- Nix cross-compilation setup for Windows targets
+  - `pkgs.pkgsCross.mingwW64` for x86_64-windows builds
+  - Cargo configuration for Windows cross-compilation
+- `.cargo/config.toml` with Windows linker settings
+  - mingw-w64 toolchain integration
+  - Windows-specific dependencies (windows-sys, etc.)
+- Nix packages for Windows cross-compiled binaries:
+  - `packages.x86_64-linux.ah-followerd-windows`
+  - `packages.x86_64-linux.ah-access-pointd-windows`
+  - `packages.x86_64-linux.ah-fleetctl-windows`
+- Just commands for cross-compilation:
+  - `just build-windows-binaries` - Cross-compile all Windows binaries
+  - `just test-windows-binary <name>` - Test binary on Windows VM
 
 ### Implementation Notes
 
-**Port Allocation Strategy**:
-To avoid conflicts when running multiple VMs simultaneously, use consistent port assignments:
+**Cross-Compilation Toolchain**:
+
+- Use `mingw-w64` for x86_64-pc-windows-gnu target
+- Nix provides pre-configured cross-compilation environment
+- rustls instead of OpenSSL for easier Windows cross-compilation (no OpenSSL dependencies)
+
+**Cargo Configuration** (`.cargo/config.toml`):
+
+```toml
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+ar = "x86_64-w64-mingw32-ar"
+
+[target.x86_64-pc-windows-gnu.dependencies]
+# Use rustls to avoid OpenSSL cross-compilation complexity
+```
+
+**Nix Cross-Compilation Package** (`nix/packages.nix`):
+
+```nix
+ah-followerd-windows = pkgs.pkgsCross.mingwW64.callPackage ./crates/ah-followerd {
+  # Windows-specific build configuration
+  # Strip debug symbols for smaller binary size
+  # Include required DLLs if needed
+};
+```
+
+**Alternative Approaches**:
+
+1. **Native Windows builds**: Build on Windows CI runners (slower developer workflow)
+2. **Docker-based cross-compilation**: Use pre-configured Docker image with mingw-w64
+3. **macOS cross-compilation**: Not needed - macOS binaries built on macOS only (signing requirements)
+
+**Challenges**:
+
+- Windows-specific Rust dependencies must support cross-compilation
+- Some crates may require conditional compilation (`#[cfg(windows)]`)
+- Testing cross-compiled binaries requires Windows VM or wine
+
+### Verification
+
+```bash
+# Build Windows binary from Linux
+nix build .#ah-followerd-windows
+file ./result/bin/ah-followerd.exe
+# Success: PE32+ executable (console) x86-64, for MS Windows
+
+# Or with Cargo directly
+cargo build --target x86_64-pc-windows-gnu --release -p ah-followerd
+file target/x86_64-pc-windows-gnu/release/ah-followerd.exe
+# Success: PE32+ executable
+
+# Test on Windows VM (requires M10 - cached Windows VM)
+just start-test-vm --os windows
+scp -P 2223 ./result/bin/ah-followerd.exe agent@localhost:
+ssh -p 2223 agent@localhost './ah-followerd.exe --version'
+# Success: prints version
+
+# Cross-compile all binaries at once
+just build-windows-binaries
+ls -lh nix/store/*-windows/bin/*.exe
+# Success: ah-followerd.exe, ah-access-pointd.exe, ah-fleetctl.exe
+```
+
+**Acceptance**: Windows binaries build successfully from Linux, run on Windows VM, cross-compilation integrated into development workflow.
+
+---
+
+
+## M18 — Test Agent Package
+
+**Status**: ❌ Not Started
+**Depends**: M17 (Windows cross-compilation)
+
+**Goal**: Package the "test agent" services that enable fast binary deployment to VMs without restart.
+
+### Deliverables
+
+- Test agent functionality integrated into ah-followerd itself (no separate package)
+  - ah-followerd runs as systemd service (Linux) or launchd (macOS) or Windows Service
+  - Service can be restarted without VM reboot
+  - Binary deployment via rsync/scp
+  - Health check endpoint (HTTP or simple file-based)
+- Installation scripts for manual machines:
+  - `scripts/install-test-agent-linux.sh` - Install on any Ubuntu/Debian
+  - `scripts/install-test-agent-macos.sh` - Install on any macOS machine
+  - `scripts/install-test-agent-windows.ps1` - Install on any Windows machine
+- Service management helpers:
+  - Systemd unit files for Linux
+  - launchd plist for macOS
+  - Windows Service wrapper or scheduled task
+- Firewall configuration for required ports (SSH 22, optional HTTP health check)
+
+### Verification
+
+```bash
+# Install on any Ubuntu machine (not just recipe VMs)
+ssh user@192.168.1.10 'bash -s' < scripts/install-test-agent-linux.sh
+
+# Verify agent is running
+ssh user@192.168.1.10 'systemctl status ah-followerd'
+# Success: active (running)
+
+# Test deployment works (will be used in M20)
+scp -P 22 ./target/release/ah-followerd user@192.168.1.10:/tmp/
+ssh user@192.168.1.10 'sudo systemctl stop ah-followerd && sudo cp /tmp/ah-followerd /usr/local/bin/ && sudo systemctl start ah-followerd'
+ssh user@192.168.1.10 '/usr/local/bin/ah-followerd --version'
+# Success: new version deployed
+```
+
+**Acceptance**: Test agent (ah-followerd as service) can be installed on any machine (recipe VM or manual), binaries can be deployed and service restarted without VM reboot.
+
+---
+
+## M19 — VM Cache & Lifecycle Management
+
+**Status**: ❌ Not Started
+**Depends**: M18, M9 (Windows VM), M14 (macOS VM)
+
+**Goal**: Cached VMs managed like `ah-fs-snapshots-daemon` with Just commands, fast start/stop.
+
+### Deliverables
+
+- Update M9 (Windows VM) and M14 (macOS VM) to include ah-followerd as pre-installed service
+- Cache VMs in Nix store with fixed-output derivations (after manual verification completes)
+  - Upload to Cachix for team sharing
+  - Hash added to Nix definitions for reproducible fetching
+- Just commands for VM lifecycle:
+  - `just start-test-vm --os linux|windows|macos` - Start cached VM in background (daemonized)
+  - `just stop-test-vm --os linux|windows|macos` - Graceful shutdown
+  - `just restart-test-vm --os <os>` - Stop + start
+  - `just test-vm-status` - Show running VMs (PID, ports, uptime)
+  - `just test-vm-logs --os <os>` - Tail VM logs
+- VM state management:
+  - PID files in `./tmp/test-vms/<os>.pid`
+  - Log files in `./logs/test-vms/<os>.log`
+  - Port allocation: Linux 2224, Windows 2223, macOS 2225 (consistent with M1-M16)
+- `.env` support for manual machines (skips VM start):
+  ```
+  # Use cached VMs (default - no config needed)
+
+  # OR use manual machines
+  AH_TEST_LINUX_HOST=192.168.1.10
+  AH_TEST_WINDOWS_HOST=192.168.1.11
+  AH_TEST_MACOS_HOST=192.168.1.12
+  ```
+
+### Verification
+
+```bash
+# Start cached Ubuntu VM
+just start-test-vm --os linux
+just test-vm-status
+# Output: linux VM running (PID 12345, SSH port 2224, uptime 5s)
+
+# SSH to VM
+ssh -p 2224 agent@localhost
+
+# Check logs
+just test-vm-logs --os linux
+# Shows QEMU and VM boot messages
+
+# Stop VM
+just stop-test-vm --os linux
+just test-vm-status
+# Output: No VMs running
+
+# Start all 3 VMs
+just start-test-vm --os linux
+just start-test-vm --os windows
+just start-test-vm --os macos
+just test-vm-status
+# Output: 3 VMs running on ports 2224, 2223, 2225
+
+# Use manual machine instead
+export AH_TEST_LINUX_HOST=192.168.1.10
+just start-test-vm --os linux
+# Output: Using manual machine at 192.168.1.10 (skipping VM start)
+```
+
+**Acceptance**: VMs can be started/stopped like daemons, status tracked, logs accessible, manual machines supported via .env.
+
+---
+
+## M20 — Binary Deployment Without Restart
+
+**Status**: ❌ Not Started
+**Depends**: M19 (VM lifecycle), M17 (Windows cross-compilation)
+
+**Goal**: Deploy ah-followerd/ah-access-pointd binaries to running VM without reboot, fast iteration.
+
+### Deliverables
+
+- `scripts/deploy-to-vm.sh` script (or Rust binary `ah-deploy`):
+  - `./scripts/deploy-to-vm.sh --os linux --binary ah-followerd` - Deploy specific binary
+  - `./scripts/deploy-to-vm.sh --os windows --binary ah-followerd` - Cross-compiled Windows binary
+  - `./scripts/deploy-to-vm.sh --all --binary ah-followerd` - Deploy to all configured hosts
+  - Supports both Nix store sync (Linux/macOS with Nix) and binary copy (Windows, or non-Nix machines)
+  - Service restart: systemd (`systemctl restart`), launchd (`launchctl`), Windows (`Restart-Service`)
+  - Verification: Binary deployed → service restarted → health check passed
+- Integration with ah-harness-vm to detect .env hosts vs cached VMs
+- Just command wrappers:
+  - `just deploy --os <os> --binary <binary>` - Deploy to specific OS
+  - `just deploy-all --binary <binary>` - Deploy to all running VMs or .env hosts
+
+### Implementation Notes
+
+**Deployment Strategies**:
+
+1. **Linux with Nix**: `rsync` entire closure to preserve /nix/store paths
+2. **Linux without Nix**: `scp` binary to `/usr/local/bin/`, restart service
+3. **macOS**: Same as Linux (may or may not have Nix)
+4. **Windows**: `scp` .exe file, `ssh powershell Restart-Service ah-followerd`
+
+**Service Restart**:
+
+```bash
+# Linux (systemd)
+ssh user@host 'sudo systemctl stop ah-followerd && sudo cp /tmp/ah-followerd /usr/local/bin/ && sudo systemctl start ah-followerd'
+
+# macOS (launchd)
+ssh user@host 'launchctl stop com.agent-harbor.followerd && cp /tmp/ah-followerd /usr/local/bin/ && launchctl start com.agent-harbor.followerd'
+
+# Windows (PowerShell)
+ssh user@host 'Stop-Service ah-followerd; Copy-Item C:\temp\ah-followerd.exe C:\Program` Files\AgentHarbor\; Start-Service ah-followerd'
+```
+
+### Verification
+
+```bash
+# Deploy to running cached VM
+just start-test-vm --os linux
+cargo build -p ah-followerd --release
+just deploy --os linux --binary ah-followerd
+
+# Verify deployment (no VM restart)
+ssh -p 2224 agent@localhost '/usr/local/bin/ah-followerd --version'
+# Success: Shows new version
+
+# Deploy to manual machine
+export AH_TEST_LINUX_HOST=192.168.1.10
+cargo build -p ah-followerd --release
+just deploy --os linux --binary ah-followerd
+# Success: Binary deployed to 192.168.1.10, service restarted
+
+# Deploy Windows binary (cross-compiled)
+just start-test-vm --os windows
+just build-windows-binaries  # From M17
+just deploy --os windows --binary ah-followerd
+ssh -p 2223 agent@localhost 'C:\Program` Files\AgentHarbor\ah-followerd.exe --version'
+# Success: Cross-compiled binary running on Windows
+
+# Deploy to all VMs at once
+just deploy-all --binary ah-followerd
+# Deploys to linux (2224), windows (2223), macos (2225)
+```
+
+**Acceptance**: Binaries deploy in seconds, services restart without VM reboot, works with cached VMs and manual machines.
+
+---
+
+## M21 — Single-OS Integration Test with Deployment
+
+**Status**: ❌ Not Started
+**Depends**: M20 (binary deployment)
+
+**Goal**: Full integration test on one OS with binary deployment in the test loop.
+
+### Deliverables
+
+- Test: `crates/ah-harness-vm/tests/integration_with_deployment.rs`
+  - Detects if .env host is set (use it) OR starts/reuses cached VM
+  - Builds ah-followerd and ah-access-pointd locally (debug or release mode)
+  - Deploys both binaries to VM using M20 deployment script
+  - Runs enrollment test (ah-followerd enrolls with ah-access-pointd)
+  - Runs exec test (ah-fleetctl exec command via access point)
+  - Leaves VM running for next iteration (developer workflow)
+- Test harness helper: `TestVMManager::get_or_start(os: OS) -> VMHandle`
+  - Checks if .env host configured → use it
+  - Checks if VM already running (from previous test) → reuse it
+  - Otherwise starts cached VM → save PID for reuse
+- Fast iteration: Second run deploys + tests in <10 seconds (VM already running)
+
+### Verification
+
+```bash
+# First run: Start VM, deploy, test
+cargo test -p ah-harness-vm integration_with_deployment -- --test-threads=1
+# Output:
+# - Starting cached Linux VM (60s)
+# - Building ah-followerd, ah-access-pointd (30s)
+# - Deploying binaries (5s)
+# - Running enrollment test (5s)
+# - Running exec test (5s)
+# - VM left running for next iteration
+# Total: ~105 seconds
+
+# Second run: VM already running, just redeploy and test
+cargo test -p ah-harness-vm integration_with_deployment -- --test-threads=1
+# Output:
+# - VM already running, reusing (0s)
+# - Building binaries (30s)
+# - Deploying binaries (5s)
+# - Running tests (10s)
+# - VM left running
+# Total: ~45 seconds
+
+# With manual machine (even faster, no VM overhead)
+export AH_TEST_LINUX_HOST=192.168.1.10
+cargo test -p ah-harness-vm integration_with_deployment
+# Output:
+# - Using manual machine (0s)
+# - Building binaries (30s)
+# - Deploying (5s)
+# - Testing (10s)
+# Total: ~45 seconds
+
+# Stop VM when done
+just stop-test-vm --os linux
+```
+
+**Acceptance**: Full integration test with real binaries completes in <2 minutes on first run, <1 minute on subsequent runs, works with cached VMs and manual machines.
+
+---
+
+## M22 — Cross-OS Fleet Test with Deployment
+
+**Status**: ❌ Not Started
+**Depends**: M21 (single-OS test), M17 (Windows cross-compilation)
+
+**Goal**: All 3 VMs running simultaneously with fleet operations and binary deployment.
+
+### Deliverables
+
+- Test: `crates/ah-harness-vm/tests/cross_os_fleet_with_deployment.rs`
+  - Start 3 VMs (or use .env hosts for any subset)
+  - Deploy binaries to all 3 (including cross-compiled Windows binary)
+  - Run fleet enrollment (3 followers: linux, windows, macos)
+  - `ah-fleetctl exec --all -- echo ok` → All 3 respond
+  - `ah-fleetctl exec --tag os=linux -- uname` → Only Linux responds
+  - `ah-fleetctl exec --host macos-follower -- sw_vers` → Only macOS responds
+  - Aggregate exit codes on failure (any non-zero → aggregate non-zero)
+- Port allocation validation (2224, 2223, 2225 don't conflict)
+- **Port Allocation Scheme** (formalized from M1-M16):
 
 | OS Type | SSH Port | VNC Port | QEMU Monitor Socket    | Notes                                       |
 | ------- | -------- | -------- | ---------------------- | ------------------------------------------- |
-| macOS   | 2222     | 5900     | `qemu-monitor-macos`   | Lowest port (first in boot order)           |
-| Windows | 2223     | 5901     | `qemu-monitor-windows` | Middle port                                 |
-| Ubuntu  | 2224     | 5902     | `qemu-monitor-ubuntu`  | Highest port (already implemented in M1-M4) |
-
-**VMConfig Validation** (add to `crates/ah-harness-vm/src/lib.rs`):
-
-```rust
-/// Port allocation for different VM types
-impl VMConfig {
-    /// Get the default SSH port for this OS type
-    pub fn default_ssh_port(&self) -> u16 {
-        match self.os_type {
-            OSType::MacOS => 2222,
-            OSType::Windows => 2223,
-            OSType::Linux => 2224,
-        }
-    }
-
-    /// Get the default VNC port for this OS type
-    pub fn default_vnc_port(&self) -> u16 {
-        match self.os_type {
-            OSType::MacOS => 5900,
-            OSType::Windows => 5901,
-            OSType::Linux => 5902,
-        }
-    }
-
-    /// Validate that ports don't conflict with other VMs
-    pub fn validate_ports(&self, other_vms: &[VMConfig]) -> Result<(), VMError> {
-        for other in other_vms {
-            if self.ssh_port == other.ssh_port && self.id != other.id {
-                return Err(VMError::PortConflict {
-                    port: self.ssh_port,
-                    vm1: self.id.clone(),
-                    vm2: other.id.clone(),
-                });
-            }
-        }
-        Ok(())
-    }
-}
-```
-
-**Test Implementation Pattern**:
-
-```rust
-#[test]
-fn cross_os_fleet() -> Result<(), Box<dyn Error>> {
-    let temp_dir = TempDir::new()?;
-    let log_file = create_test_log_file("cross_os_fleet")?;
-
-    // Start mock access point
-    let ap = MockAccessPoint::start(8080)?;
-
-    // Configure 3 VMs with correct ports
-    let macos_vm = VMInstance::new(VMConfig {
-        os_type: OSType::MacOS,
-        ssh_port: 2222,  // Default for macOS
-        vnc_port: Some(5900),
-        monitor_socket: Some("qemu-monitor-macos".into()),
-        ..Default::default()
-    })?;
-
-    let windows_vm = VMInstance::new(VMConfig {
-        os_type: OSType::Windows,
-        ssh_port: 2223,  // Default for Windows
-        vnc_port: Some(5901),
-        monitor_socket: Some("qemu-monitor-windows".into()),
-        ..Default::default()
-    })?;
-
-    let ubuntu_vm = VMInstance::new(VMConfig {
-        os_type: OSType::Linux,
-        ssh_port: 2224,  // Default for Ubuntu (already used in M1-M4)
-        vnc_port: Some(5902),
-        monitor_socket: Some("qemu-monitor-ubuntu".into()),
-        ..Default::default()
-    })?;
-
-    // Validate no port conflicts
-    let vms = vec![&macos_vm.config, &windows_vm.config, &ubuntu_vm.config];
-    for vm in &vms {
-        vm.validate_ports(&vms.iter().map(|v| (*v).clone()).collect::<Vec<_>>())?;
-    }
-
-    // Start all VMs in parallel
-    let mut handles = vec![];
-    handles.push(std::thread::spawn(move || macos_vm.start()));
-    handles.push(std::thread::spawn(move || windows_vm.start()));
-    handles.push(std::thread::spawn(move || ubuntu_vm.start()));
-
-    // Wait for all to boot
-    for handle in handles {
-        handle.join().unwrap()?;
-    }
-
-    // Enroll all VMs
-    // ... enrollment logic ...
-
-    Ok(())
-}
-```
+| macOS   | 2225     | 5901     | `qemu-monitor-macos`   | M14-M16 implementation                      |
+| Windows | 2223     | 5902     | `qemu-monitor-windows` | M7-M11 implementation                       |
+| Ubuntu  | 2224     | 5900     | `qemu-monitor-ubuntu`  | M1-M6 implementation                        |
 
 ### Verification
 
 ```bash
-# Automated test
-cargo test -p ah-harness-vm cross_os_fleet
-# Test does:
-# 1. Start mock ah-access-pointd
-# 2. Start 3 VMs in parallel (different ports: 2222, 2223, 2224)
-# 3. Validate no port conflicts via VMConfig::validate_ports()
-# 4. Each VM enrolls successfully
-# 5. Query access point: verify 3 followers present
-# 6. Stop all VMs cleanly
-# Success: all 3 VMs boot, enroll, no crashes
-# Success: test completes in <5 minutes
+# All automated VMs (first run: start VMs)
+cargo test -p ah-harness-vm cross_os_fleet_with_deployment -- --test-threads=1
+# Output:
+# - Starting 3 cached VMs (180s total, parallel)
+# - Building binaries for all platforms (60s)
+# - Deploying to all 3 (15s)
+# - Running fleet tests (30s)
+# - VMs left running
+# Total: ~285 seconds (~5 minutes)
 
-# Verify port allocation in VMConfig
-cargo test -p ah-harness-vm test_default_ports
-# Test does:
-# 1. Create VMConfig for each OS type
-# 2. Verify macOS → 2222, Windows → 2223, Ubuntu → 2224
-# 3. Verify VNC ports: macOS → 5900, Windows → 5901, Ubuntu → 5902
-# Success: all assertions pass
+# Second run: VMs already running
+cargo test -p ah-harness-vm cross_os_fleet_with_deployment
+# Output:
+# - VMs already running (0s)
+# - Building/deploying (75s)
+# - Testing (30s)
+# Total: ~105 seconds (~2 minutes)
 
-# Verify port conflict detection
-cargo test -p ah-harness-vm test_port_conflict_detection
-# Test does:
-# 1. Create two VMs with same SSH port
-# 2. Call validate_ports()
-# 3. Verify VMError::PortConflict returned
-# Success: conflict detected correctly
+# Mixed: 2 cached VMs + 1 manual machine
+export AH_TEST_MACOS_HOST=192.168.1.12
+cargo test -p ah-harness-vm cross_os_fleet_with_deployment
+# Starts Linux + Windows cached, uses manual macOS
+
+# All manual machines (developer's lab setup)
+export AH_TEST_LINUX_HOST=192.168.1.10
+export AH_TEST_WINDOWS_HOST=192.168.1.11
+export AH_TEST_MACOS_HOST=192.168.1.12
+cargo test -p ah-harness-vm cross_os_fleet_with_deployment
+# No VM startup overhead, just deploy + test (~2 minutes)
+
+# Stop all VMs when done
+just stop-test-vm --all
 ```
 
-**Acceptance**: 3 VMs boot simultaneously, all enroll, no port conflicts (validated at config level), clean shutdown, port allocation scheme documented in code.
+**Acceptance**: 3 VMs boot simultaneously (or use manual machines), fleet operations work (exec --all, --tag, --host), aggregate exit codes correct, fast iteration (<2 min after VMs running).
 
 ---
 
-## M18 — Fleet Exec Command (Mock)
+## M23 — CI Nightly VM Image Builds
 
 **Status**: ❌ Not Started
-**Depends**: M17
+**Depends**: M22 (fleet tests passing)
 
-**Goal**: Execute mock command across all 3 VMs using ah-fleetctl.
-
-### Deliverables
-
-- Integration with ah-fleetctl (or mock equivalent)
-- Test verifies command execution across fleet
-
-### Verification
-
-```bash
-# Automated test
-cargo test -p ah-harness-vm fleet_exec_all
-# Test does:
-# 1. Start 3 VMs + mock access point
-# 2. All VMs enroll
-# 3. Run: ah-fleetctl exec --all -- echo "ok"
-# 4. Verify 3 results returned:
-#    - ubuntu-2404-follower: "ok"
-#    - windows-11-follower: "ok"
-#    - macos-ventura-follower: "ok"
-# 5. Aggregate exit code = 0
-# Success: all assertions pass
-```
-
-**Acceptance**: Command executes on all 3 VMs, results aggregated, exit code correct.
-
----
-
-## M19 — Fleet Exec Tag Filtering
-
-**Status**: ❌ Not Started
-**Depends**: M18
-
-**Goal**: Execute commands on subset of fleet using --tag selector.
-
-### Deliverables
-
-- Tag-based filtering in fleet exec
-- Test verifies only matching VMs receive command
-
-### Verification
-
-```bash
-# Automated test
-cargo test -p ah-harness-vm fleet_exec_tag_filter
-# Test does:
-# 1. Start 3 VMs (tagged: os=linux, os=windows, os=darwin)
-# 2. Run: ah-fleetctl exec --tag os=darwin -- uname
-# 3. Verify only macOS VM returns result: "Darwin"
-# 4. Run: ah-fleetctl exec --tag os=windows -- hostname
-# 5. Verify only Windows VM returns result
-# Success: tag filtering works correctly
-```
-
-**Acceptance**: Only VMs matching tag selector execute command.
-
----
-
-## M20 — Fleet Exec Host Filtering
-
-**Status**: ❌ Not Started
-**Depends**: M18
-
-**Goal**: Execute commands on specific host by name.
-
-### Deliverables
-
-- Host-based filtering in fleet exec
-- Test verifies single VM execution
-
-### Verification
-
-```bash
-# Automated test
-cargo test -p ah-harness-vm fleet_exec_host_filter
-# Test does:
-# 1. Start 3 VMs (named: ubuntu-follower, win11-follower, macos-follower)
-# 2. Run: ah-fleetctl exec --host win11-follower -- hostname
-# 3. Verify only Windows VM returns result
-# Success: correct single host targeted
-```
-
-**Acceptance**: Only specified host executes command.
-
----
-
-## M21 — Fleet Exec Failure Aggregation
-
-**Status**: ❌ Not Started
-**Depends**: M18
-
-**Goal**: Aggregate exit codes correctly when some commands fail.
-
-### Deliverables
-
-- Exit code aggregation logic
-- Test verifies non-zero aggregate on partial failure
-
-### Verification
-
-```bash
-# Automated test
-cargo test -p ah-harness-vm fleet_exec_failure
-# Test does:
-# 1. Start 3 VMs
-# 2. Run: ah-fleetctl exec --all -- /bin/false (command fails)
-# 3. Verify aggregate exit code != 0
-# 4. Run: ah-fleetctl exec --all -- echo ok (command succeeds)
-# 5. Verify aggregate exit code = 0
-# 6. Inject failure on 1 VM only
-# 7. Verify aggregate exit code != 0
-# Success: aggregation logic correct
-```
-
-**Acceptance**: Aggregate exit code reflects any failures in fleet.
-
----
-
-## M22 — CI Nightly VM Image Builds
-
-**Status**: ❌ Not Started
-**Depends**: M9 (Windows cached), M14 (macOS cached)
-
-**Goal**: GitHub Actions workflow builds all 3 VM images nightly.
+**Goal**: GitHub Actions workflow builds all 3 VM images nightly and uploads to Cachix.
 
 ### Deliverables
 
 - `.github/workflows/build-vm-images.yml`
 - Workflow runs on self-hosted systemd runner (defined in ../infra)
-- Images pushed to Cachix
+  - Runner has KVM enabled for VM builds
+  - Runner has access to Cachix credentials
+  - Runner has sufficient disk space (~100GB for all 3 VMs)
+- Build process:
+  - M9 Windows VM build (30-40 min, requires Windows ISO)
+  - M14 macOS VM build (40-60 min, fetches from Apple CDN)
+  - M1 Ubuntu VM (cached, <5 min)
+- Images pushed to Cachix with output hashes recorded
+- Nightly schedule (runs at 2 AM UTC)
+- Manual trigger support (`workflow_dispatch`)
 
 ### Verification
 
 ```bash
-# Manual trigger (then automated on schedule)
+# Manual trigger for testing
 gh workflow run build-vm-images.yml
-# Wait for completion (~60 min first run, <10 min cached)
-# Verify: Ubuntu image in Cachix
-# Verify: Windows image in Cachix
-# Verify: macOS image in Cachix
+# Wait for completion (~90 min first run, ~10 min if cached)
+
+# Verify all images uploaded to Cachix
 cachix use agent-harbor
 nix build .#ubuntu-2404-vm  # Fetches from cache, <1 min
+nix build .#windows-11-vm   # Fetches from cache, <2 min
+nix build .#macos-ventura-vm # Fetches from cache, <3 min
+
+# Verify images work
+just start-test-vm --os linux
+just start-test-vm --os windows
+just start-test-vm --os macos
+just test-vm-status
+# Success: All 3 VMs running from cached images
 ```
 
-**Acceptance**: Workflow completes successfully, all 3 images pushed to Cachix, subsequent builds use cache.
+**Acceptance**: Workflow completes successfully, all 3 images pushed to Cachix, subsequent builds use cache, nightly schedule working.
 
 ---
 
-## M23 — CI VM Fleet Tests
+## M24 — CI Fleet Tests on Every PR
 
 **Status**: ❌ Not Started
-**Depends**: M21 (fleet exec tests), M22 (nightly builds)
+**Depends**: M23 (nightly builds producing cached images)
 
-**Goal**: GitHub Actions runs M17-M21 tests on every PR.
+**Goal**: GitHub Actions runs M21-M22 tests on every PR using cached VM images.
 
 ### Deliverables
 
 - `.github/workflows/vm-fleet-tests.yml`
 - Workflow runs on self-hosted microvm runner (defined in ../infra)
-- Uses cached VM images from M22
+  - Fresh microvm per test run (isolation)
+  - Uses cached VM images from M23
+  - KVM enabled for nested virtualization
+- Test execution:
+  - Fetch cached VMs from Cachix (<5 min)
+  - Run `cargo test -p ah-harness-vm integration_with_deployment` (single-OS)
+  - Run `cargo test -p ah-harness-vm cross_os_fleet_with_deployment` (fleet)
+  - Stop VMs, cleanup
+- Triggered on: Pull requests, push to main
+- Test results published as PR comment (pass/fail, duration, logs)
 
 ### Verification
 
 ```bash
 # Triggered on PR
 gh pr create --title "Test change"
-# Wait for CI (~10 min)
-# Verify: cross_os_fleet test passes
-# Verify: fleet_exec_all test passes
-# Verify: fleet_exec_tag_filter test passes
-# Verify: fleet_exec_host_filter test passes
-# Verify: fleet_exec_failure test passes
+# Wait for CI (~15 min)
+
+# Verify tests ran
+gh pr checks
+# Output:
+# ✓ integration_with_deployment (Linux) - passed (2m 30s)
+# ✓ cross_os_fleet_with_deployment - passed (5m 15s)
+# ✓ All VM fleet tests passed
+
+# Check logs
+gh run view --log
+# Shows: Fetched cached VMs, deployed binaries, ran tests, stopped VMs
+
 # All tests pass → PR mergeable
 ```
 
-**Acceptance**: All VM fleet tests pass in CI using cached images, test run completes in <15 min.
+**Acceptance**: All VM fleet tests pass in CI using cached images, test run completes in <15 min, PRs blocked on test failures.
 
 ---
 
-## M24 — Documentation
+## M25 — Documentation
 
 **Status**: ❌ Not Started
-**Depends**: M23 (CI working)
+**Depends**: M24 (CI working)
 
-**Goal**: User-facing documentation for VM testing.
+**Goal**: User-facing documentation for VM testing and deployment workflow.
 
 ### Deliverables
 
 - `docs/VM-Testing-Guide.md`: How to run VM tests locally
+  - Using cached VMs (default workflow)
+  - Using manual machines (.env configuration)
+  - Fast iteration with deployment (M20-M21)
 - `docs/VM-Development.md`: How to add new OS variants
+  - Creating new VM recipes
+  - Cross-compilation setup
+  - Integration with test harness
 - `docs/Windows-ISO-Setup.md`: How to obtain Windows ISOs legally
+  - Microsoft evaluation ISOs
+  - MSDN subscriber downloads
+  - Volume licensing
+- `docs/Deployment-Workflow.md`: Binary deployment best practices (NEW)
+  - When to use cached VMs vs manual machines
+  - Debugging deployment issues
+  - Service restart troubleshooting
 
 ### Verification
 
@@ -2129,10 +2309,14 @@ gh pr create --title "Test change"
 lychee docs/*.md  # No broken links
 markdownlint-cli2 docs/*.md  # Lint passes
 cspell "docs/**/*.md"  # No typos
+
 # Manual review by 2 team members
+# - Verify accuracy
+# - Test commands work
+# - Check clarity and completeness
 ```
 
-**Acceptance**: Documentation reviewed and approved, all automated checks pass.
+**Acceptance**: Documentation reviewed and approved, all automated checks pass, developers can onboard using docs.
 
 ---
 
@@ -2157,28 +2341,32 @@ cspell "docs/**/*.md"  # No typos
 | M14       | macOS VM Install         | ✅ Complete    | **Manual** (one-time, then cached) |
 | M15       | macOS VM Cached Boot     | ✅ Complete    | Automated (SSH test)               |
 | M16       | Rust Harness + macOS     | ✅ Complete    | Automated (cargo test)             |
-| M17       | Cross-OS Fleet Boot      | ❌ Not Started | Automated (cargo test)             |
-| M18       | Fleet Exec All           | ❌ Not Started | Automated (cargo test)             |
-| M19       | Fleet Exec Tag Filter    | ❌ Not Started | Automated (cargo test)             |
-| M20       | Fleet Exec Host Filter   | ❌ Not Started | Automated (cargo test)             |
-| M21       | Fleet Exec Failure Agg   | ❌ Not Started | Automated (cargo test)             |
-| M22       | CI Nightly Builds        | ❌ Not Started | Automated (GH Actions)             |
-| M23       | CI Fleet Tests           | ❌ Not Started | Automated (GH Actions)             |
-| M24       | Documentation            | ❌ Not Started | Automated + Manual Review          |
+| M17       | Windows Cross-Compile    | ❌ Not Started | Automated (cargo build)            |
+| M18       | Test Agent Package       | ❌ Not Started | Automated (install script)         |
+| M19       | VM Cache & Lifecycle     | ❌ Not Started | Automated (just commands)          |
+| M20       | Binary Deployment        | ❌ Not Started | Automated (deployment script)      |
+| M21       | Single-OS Integration    | ❌ Not Started | Automated (cargo test)             |
+| M22       | Cross-OS Fleet Test      | ❌ Not Started | Automated (cargo test)             |
+| M23       | CI Nightly VM Builds     | ❌ Not Started | Automated (GH Actions)             |
+| M24       | CI Fleet Tests on PR     | ❌ Not Started | Automated (GH Actions)             |
+| M25       | Documentation            | ❌ Not Started | Automated + Manual Review          |
 
-**Total**: 25 milestones
-**Completed**: 16 milestones (64%)
-**Remaining**: 9 milestones (36%)
-**Automated Tests**: 23 milestones (92%)
+**Total**: 26 milestones (added M17 for Windows cross-compilation)
+**Completed**: 16 milestones (62%)
+**Remaining**: 10 milestones (38%)
+**Automated Tests**: 24 milestones (92%)
 **Manual Verification**: 2 milestones (M9, M14) - implementation complete, manual verification pending
 
-**Progress Update (2026-01-26)**:
+**Progress Update (2026-01-27)**:
 
 - **Track 1 (Ubuntu)**: ✅ M0-M6 Complete (7/7)
 - **Track 2 (Windows)**: ✅ M7-M11 Complete (5/5)
 - **Track 3 (macOS)**: ✅ M12-M16 Complete (5/5)
-- **Track 4 (Fleet Integration)**: ⏳ M17-M21 Not Started (0/5)
-- **Track 5 (CI/CD)**: ⏳ M22-M24 Not Started (0/3)
+- **Track 4 (Deployment & Integration)**: ⏳ M17-M22 Not Started (0/6)
+  - M17: Windows cross-compilation setup
+  - M18-M20: Fast deployment workflow (no VM restart)
+  - M21-M22: Integration tests with deployment
+- **Track 5 (CI/CD)**: ⏳ M23-M25 Not Started (0/3)
 
 ---
 
@@ -2189,10 +2377,15 @@ Milestones can be worked on in parallel:
 **Track 1: Ubuntu VM** (M0 → M1 → M2 → M3 → M4 → M5 → M6)
 **Track 2: Windows VM** (M7 → M8 → M9 → M10 → M11)
 **Track 3: macOS VM** (M12 → M13 → M14 → M15 → M16)
-**Track 4: Fleet Integration** (M17 → M18 → M19 → M20 → M21) - requires all tracks
-**Track 5: CI/CD** (M22 → M23 → M24) - requires Track 4
+**Track 4: Deployment & Integration** (M17 → M18 → M19 → M20 → M21 → M22) - requires all tracks
+  - M17: Windows cross-compilation (enables M20 Windows deployment)
+  - M18-M19: Infrastructure for fast deployment
+  - M20-M22: Integration tests with real deployment
+**Track 5: CI/CD** (M23 → M24 → M25) - requires Track 4
 
 **Critical Path**: Track 1 → Track 4 → Track 5 (longest dependency chain)
+
+**Key Design Principle**: Fast iteration through binary deployment without VM restart. VMs boot once (cached), then tests deploy + run in seconds. Supports both automated VMs and manual machines via .env configuration.
 
 ---
 
@@ -2200,21 +2393,23 @@ Milestones can be worked on in parallel:
 
 This implementation provides infrastructure for:
 
-- **Multi-OS-Testing M5**: Cross-platform VM harness (satisfied by M17-M21)
-- **Multi-OS-Testing M8**: Real SSH + Mutagen sync (deferred to post-M24)
+- **Multi-OS-Testing M5**: Cross-platform VM harness (satisfied by M17-M22)
+  - M21-M22 provide single-OS and cross-OS integration tests
+  - Fast deployment workflow enables rapid iteration
+- **Multi-OS-Testing M8**: Real SSH + Mutagen sync (deferred to post-M25)
 
 ---
 
 ## Self-Hosted Runner Requirements
 
-**Systemd Runner** (for M22 - nightly VM builds):
+**Systemd Runner** (for M23 - nightly VM builds):
 
 - Location: `../infra/services/github-runners/vm-builder-systemd.nix`
 - Resources: 16 GB RAM, 8 cores, 200 GB disk
 - KVM enabled
 - Purpose: Long-running VM image builds
 
-**MicroVM Runner** (for M23 - fleet tests):
+**MicroVM Runner** (for M24 - fleet tests on PR):
 
 - Location: `../infra/services/github-runners/vm-tester-microvm.nix`
 - Resources: 32 GB RAM, 12 cores, 100 GB ephemeral disk
