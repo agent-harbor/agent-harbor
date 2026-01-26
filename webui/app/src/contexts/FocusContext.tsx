@@ -3,9 +3,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Component, JSX, createContext, createSignal, useContext } from 'solid-js';
+import {
+  Component,
+  JSX,
+  createContext,
+  createSignal,
+  useContext,
+  createResource,
+  createMemo,
+} from 'solid-js';
 
 import type { DraftTask, Session } from '../lib/api';
+import { getLiveStore } from '~/state/live-store';
 
 interface FocusState {
   focusedElement: 'draft-textarea' | 'session-card' | 'none';
@@ -37,7 +46,19 @@ interface FocusContextValue {
 const FocusContext = createContext<FocusContextValue>();
 
 export const FocusProvider: Component<{ children: JSX.Element }> = props => {
-  const [focusState, setFocusState] = createSignal<FocusState>({ focusedElement: 'none' });
+  // Load LiveStore as the single source of truth for focus state
+  const [store] = createResource(async () => await getLiveStore());
+
+  // Reactivity trigger to force recomputation when LiveStore focus changes
+  const [focusTrigger, setFocusTrigger] = createSignal(0);
+
+  // Derive focus state from LiveStore (single source of truth)
+  const focusState = createMemo(() => {
+    focusTrigger(); // Subscribe to trigger
+    return store()?.getFocusState() ?? { focusedElement: 'none' };
+  });
+
+  // UI-specific state (keyboard navigation index)
   const [keyboardSelectedIndex, setKeyboardSelectedIndex] = createSignal(-1);
   const [draftsAccessor, setDraftsAccessor] = createSignal<() => DraftTask[]>(() => []);
   const [sessionsAccessor, setSessionsAccessor] = createSignal<() => Session[]>(() => []);
@@ -51,19 +72,24 @@ export const FocusProvider: Component<{ children: JSX.Element }> = props => {
     createSignal<(sessionId?: string) => void>(noopSessionFocus);
 
   const setDraftFocus = (draftId: string, agentCount?: number) => {
-    setFocusState({
-      focusedElement: 'draft-textarea',
-      focusedDraftId: draftId,
-      ...(agentCount !== undefined && { focusedDraftAgentCount: agentCount }),
-    });
+    // Delegate to LiveStore as single source of truth
+    store()?.setDraftFocus(draftId, agentCount);
+    // Trigger reactivity to update derived focusState
+    setFocusTrigger(prev => prev + 1);
   };
 
   const setSessionFocus = (sessionId: string) => {
-    setFocusState({ focusedElement: 'session-card', focusedSessionId: sessionId });
+    // Delegate to LiveStore as single source of truth
+    store()?.setSessionFocus(sessionId);
+    // Trigger reactivity to update derived focusState
+    setFocusTrigger(prev => prev + 1);
   };
 
   const clearFocus = () => {
-    setFocusState({ focusedElement: 'none' });
+    // Delegate to LiveStore as single source of truth
+    store()?.clearFocus();
+    // Trigger reactivity to update derived focusState
+    setFocusTrigger(prev => prev + 1);
   };
 
   const isDraftFocused = (draftId: string) => {
@@ -77,12 +103,16 @@ export const FocusProvider: Component<{ children: JSX.Element }> = props => {
   };
 
   const updateDraftAgentCount = (draftId: string, agentCount: number) => {
-    setFocusState(prev => {
-      if (prev.focusedElement === 'draft-textarea' && prev.focusedDraftId === draftId) {
-        return { ...prev, focusedDraftAgentCount: agentCount };
-      }
-      return prev;
-    });
+    // Update agent count through LiveStore if draft is focused
+    const currentFocus = store()?.getFocusState();
+    if (
+      currentFocus?.focusedElement === 'draft-textarea' &&
+      currentFocus?.focusedDraftId === draftId
+    ) {
+      store()?.setDraftFocus(draftId, agentCount);
+      // Trigger reactivity to update derived focusState
+      setFocusTrigger(prev => prev + 1);
+    }
   };
 
   const registerCollections: FocusContextValue['registerCollections'] = ({
