@@ -1,0 +1,222 @@
+#+TITLE: WebUI MVVM Architecture Refactoring
+#+AUTHOR: Claude Code
+#+DATE: 2026-01-26
+
+* Project Goal
+
+Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
+- ViewModels contain ONLY logical state (focus_element, save_state, is_enabled)
+- Views derive presentation (CSS classes, animations) from logical state
+- All async operations use Effect.ts for deterministic testing with fake time
+- Consolidated state management with single source of truth
+
+* Current Status: PLANNING
+
+* Architecture Analysis Summary
+
+** Current Issues Identified
+1. CRITICAL: Duplicate ViewModel logic (LiveStore.applyEventToActivity vs useSessionLiveActivity)
+2. HIGH: Fragmented ViewModel implementations across LiveStore, Contexts, and Hooks
+3. HIGH: Mixed async patterns (Effect.ts + raw Promises + setTimeout)
+4. MEDIUM: I/O scattered across 5 different layers
+5. MEDIUM: Presentation logic scattered across components
+
+** What Works Well
+1. Logical state type definitions (DraftSaveState, FocusState, LiveActivityState)
+2. View components correctly derive CSS from logical state
+3. ApiClient service properly uses Effect.ts
+
+* Implementation Plan
+
+** MILESTONE 1: Consolidate Duplicate ViewModel Logic [0/3]
+   SCHEDULED: <2026-01-26>
+
+*** TODO M1.1: Remove duplicate activity processing logic
+    - [ ] Identify exact duplication between LiveStore.applyEventToActivity and useSessionLiveActivity
+    - [ ] Keep LiveStore.applyEventToActivity as single source of truth
+    - [ ] Update useSessionLiveActivity to call LiveStore method
+    - [ ] Verify tests pass (existing activity processing tests)
+
+*** TODO M1.2: Verify no regressions in activity display
+    - [ ] Run full test suite
+    - [ ] Check that SessionCard activity rendering works correctly
+    - [ ] Verify 3-row limit enforcement
+    - [ ] Ensure thinking/tool/file-edit events display correctly
+
+*** TODO M1.3: Add tests for consolidated logic
+    - [ ] Unit tests for LiveStore.applyEventToActivity with all event types
+    - [ ] Integration tests for useSessionLiveActivity hook
+    - [ ] StoryBook stories for different activity states
+
+** MILESTONE 2: Standardize on Effect.ts for All Async [0/4]
+   SCHEDULED: <2026-01-26>
+
+*** TODO M2.1: Replace raw setTimeout in auto-save with Effect.ts Clock
+    - [ ] Update useDraftPromptAutoSave to use Clock service
+    - [ ] Replace setTimeout/clearTimeout with clock.setTimeout/clearTimeout
+    - [ ] Add tests using TestClock for debounce verification
+
+*** TODO M2.2: Replace raw Promises in LiveStore with Effect.ts
+    - [ ] Convert LiveStore.createDraft to pure Effect.gen
+    - [ ] Convert LiveStore.updateDraft to pure Effect.gen
+    - [ ] Convert LiveStore.flushDraftSave to pure Effect.gen
+    - [ ] Update all callers to use Effect.runPromise
+
+*** TODO M2.3: Replace raw setTimeout in DraftContext with Effect.ts Clock
+    - [ ] Update DraftContext to use Clock service for any timers
+    - [ ] Ensure consistent Effect.ts usage throughout
+
+*** TODO M2.4: Verify deterministic testing with TestClock
+    - [ ] Add comprehensive auto-save tests with TestClock
+    - [ ] Test rapid typing scenario (verify single save)
+    - [ ] Test debounce timing (400ms no save, 500ms saves)
+    - [ ] Test save failure recovery
+
+** MILESTONE 3: Centralize I/O in Model Layer [0/4]
+   SCHEDULED: <2026-01-26>
+
+*** TODO M3.1: Move I/O from DraftContext to LiveStore
+    - [ ] Identify all API calls in DraftContext
+    - [ ] Move to LiveStore as Effect.ts operations
+    - [ ] Update DraftContext to observe LiveStore state
+    - [ ] Remove direct API client usage from Context
+
+*** TODO M3.2: Move I/O from hooks to LiveStore
+    - [ ] Identify all API calls in useDraftPromptAutoSave
+    - [ ] Move to LiveStore with proper Effect.ts handling
+    - [ ] Update hooks to call LiveStore methods
+    - [ ] Remove direct API client usage from hooks
+
+*** TODO M3.3: Ensure single source of truth for state updates
+    - [ ] All state mutations go through LiveStore
+    - [ ] Contexts observe LiveStore state changes
+    - [ ] Hooks derive state from LiveStore
+    - [ ] No parallel state updates
+
+*** TODO M3.4: Add integration tests for centralized I/O
+    - [ ] Test draft creation flow (LiveStore → Context → Component)
+    - [ ] Test auto-save flow with mocked API client
+    - [ ] Test SSE subscription lifecycle
+    - [ ] Verify no race conditions with concurrent operations
+
+** MILESTONE 4: Extract Presentation Utilities [0/3]
+   SCHEDULED: <2026-01-26>
+
+*** TODO M4.1: Extract status→CSS mapping to utility functions
+    - [ ] Create src/view/presentation-utils.ts
+    - [ ] Extract getStatusConfig from SaveStatus component
+    - [ ] Extract focus→CSS mapping from components
+    - [ ] Create reusable presentation helpers
+
+*** TODO M4.2: Update components to use presentation utilities
+    - [ ] Update SaveStatus to use utility
+    - [ ] Update DraftTaskCard to use focus utilities
+    - [ ] Update SessionCard to use status utilities
+    - [ ] Ensure consistent theming
+
+*** TODO M4.3: Add StoryBook stories for all presentation states
+    - [ ] SaveStatus: all states (unsaved, saving, saved, error)
+    - [ ] DraftTaskCard: all focus states
+    - [ ] SessionCard: all status states (running, paused, completed)
+    - [ ] Verify visual consistency across stories
+
+** MILESTONE 5: Expand StoryBook Coverage [0/3]
+   SCHEDULED: <2026-01-26>
+
+*** TODO M5.1: Create comprehensive DraftTaskCard stories
+    - [ ] Default state
+    - [ ] All focus states (textarea, repository, branch, model, go button)
+    - [ ] All save states (unsaved, saving, saved, error)
+    - [ ] Edge cases (empty draft, invalid state, disabled controls)
+
+*** TODO M5.2: Create comprehensive SessionCard stories
+    - [ ] Active session with 0, 1, 2, 3 activity rows
+    - [ ] Completed session (compact view)
+    - [ ] Merged session (compact view)
+    - [ ] Error states
+
+*** TODO M5.3: Create TaskFeed stories
+    - [ ] Multiple drafts with different states
+    - [ ] Multiple active sessions
+    - [ ] Mix of active and completed sessions
+    - [ ] Empty state
+
+** MILESTONE 6: Documentation and Testing [0/3]
+   SCHEDULED: <2026-01-26>
+
+*** TODO M6.1: Update architecture documentation
+    - [ ] Document final ViewModel structure
+    - [ ] Document Effect.ts usage patterns
+    - [ ] Document testing approach (TestClock, StoryBook)
+    - [ ] Add architecture diagrams
+
+*** TODO M6.2: Ensure comprehensive test coverage
+    - [ ] ViewModel unit tests: >90% coverage
+    - [ ] Integration tests: all critical flows
+    - [ ] StoryBook stories: all major UI states
+    - [ ] E2E tests: key user journeys
+
+*** TODO M6.3: Final verification
+    - [ ] All tests passing (unit, integration, E2E)
+    - [ ] No ignored/skipped tests
+    - [ ] No regressions in existing functionality
+    - [ ] StoryBook builds successfully
+    - [ ] Documentation is complete and accurate
+
+* Testing Requirements
+
+** Unit Tests
+- All ViewModel state transitions must have unit tests
+- Use TestClock for deterministic async testing
+- No browser rendering required
+- Tests must complete in <1s per suite
+
+** Integration Tests
+- Test full flows (user action → ViewModel → Model → View)
+- Mock API client with Effect.ts
+- Use TestClock for time-dependent behavior
+- Verify no race conditions
+
+** StoryBook Stories
+- Hard-coded ViewModel instances for each UI state
+- Visual regression testing baseline
+- Serves as living documentation
+- All major components covered
+
+** E2E Tests
+- Key user journeys only
+- Use Playwright for browser automation
+- Can use real or mocked backend
+- Focus on critical paths
+
+* Success Criteria
+
+1. [_] All ViewModel logic consolidated in LiveStore (no duplication)
+2. [_] All async operations use Effect.ts (no raw Promises/setTimeout)
+3. [_] All I/O centralized in Model layer (LiveStore or services)
+4. [_] ViewModels contain only logical state (no CSS classes/animations)
+5. [_] Views derive all presentation from logical state
+6. [_] Comprehensive StoryBook coverage (20+ stories)
+7. [_] All tests passing (unit, integration, E2E)
+8. [_] Zero ignored/skipped tests
+9. [_] Documentation complete and accurate
+10. [_] No regressions in existing functionality
+
+* Notes
+
+** Architecture Principles
+- ViewModel = Logical State Only (focus_element, save_state, is_enabled)
+- View = Pure Function (ViewModel → JSX with CSS)
+- Model = Domain Logic + I/O (all async via Effect.ts)
+- Effect.ts = All Async Operations (deterministic testing with TestClock)
+
+** Testing Principles
+- ViewModel tests are pure unit tests (no mocking, instant execution)
+- Use TestClock for all time-dependent behavior
+- StoryBook for visual regression testing
+- E2E only for critical user journeys
+
+** Reference Documents
+- Architecture Clarification: specs/Public/WebUI-MVVM-Architecture-Clarification.md
+- Implementation Plan v2: ~/.claude/plans/webui-mvvm-testing-architecture-v2.md
+- TUI Reference: crates/tui/src/view_model/
