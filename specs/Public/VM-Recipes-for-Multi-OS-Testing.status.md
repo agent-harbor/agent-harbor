@@ -682,8 +682,9 @@ file ./result  # Should be ISO 9660 CD-ROM filesystem image
 
 ## M9 — Windows VM Installs (Manual Verification Only)
 
-**Status**: ✅ Complete
-**Completed**: 2026-01-24
+**Status**: 🚧 Implementation Complete, Manual Verification Pending
+**Implementation Completed**: 2026-01-24
+**Manual Verification**: Not yet performed (requires 30-40 min build)
 **Depends**: M7, M8
 
 **Goal**: Windows installation completes unattended (this milestone is manually verified due to 30+ min install time).
@@ -1342,8 +1343,9 @@ grep "Mac-7BA5B2D9E42DDD94" ./result/bin/install-macos  # Ventura board
 
 ## M14 — macOS VM Installs (Manual Verification Only)
 
-**Status**: ✅ Complete
-**Completed**: 2026-01-24
+**Status**: 🚧 Implementation Complete, Manual Verification Pending
+**Implementation Completed**: 2026-01-24
+**Manual Verification**: Not yet performed (requires 40-60 min build)
 **Depends**: M12, M13
 
 **Goal**: macOS Ventura installs fully automated via OCR (manually verified due to 40-60 min build time).
@@ -2333,14 +2335,14 @@ cspell "docs/**/*.md"  # No typos
 | M6        | Ubuntu VM Enrollment     | ✅ Complete    | Automated (cargo test)             |
 | M7        | Windows ISO Fetcher      | ✅ Complete    | Automated (nix build)              |
 | M8        | Windows Unattended XML   | ✅ Complete    | Automated (xmllint)                |
-| M9        | Windows VM Install       | ✅ Complete    | **Manual** (one-time, then cached) |
-| M10       | Windows VM Cached Boot   | ✅ Complete    | Automated (SSH test)               |
-| M11       | Rust Harness + Windows   | ✅ Complete    | Automated (cargo test)             |
+| M9        | Windows VM Install       | 🚧 Pending     | **Manual** (one-time, then cached) |
+| M10       | Windows VM Cached Boot   | ⏸️ Blocked     | Automated (SSH test) - needs M9    |
+| M11       | Rust Harness + Windows   | ⏸️ Blocked     | Automated (cargo test) - needs M10 |
 | M12       | macOS BaseSystem Fetcher | ✅ Complete    | Automated (nix build)              |
 | M13       | macOS YAML Automation    | ✅ Complete    | Automated (YAML validation)        |
-| M14       | macOS VM Install         | ✅ Complete    | **Manual** (one-time, then cached) |
-| M15       | macOS VM Cached Boot     | ✅ Complete    | Automated (SSH test)               |
-| M16       | Rust Harness + macOS     | ✅ Complete    | Automated (cargo test)             |
+| M14       | macOS VM Install         | 🚧 Pending     | **Manual** (one-time, then cached) |
+| M15       | macOS VM Cached Boot     | ⏸️ Blocked     | Automated (SSH test) - needs M14   |
+| M16       | Rust Harness + macOS     | ⏸️ Blocked     | Automated (cargo test) - needs M15 |
 | M17       | Windows Cross-Compile    | ❌ Not Started | Automated (cargo build)            |
 | M18       | Test Agent Package       | ❌ Not Started | Automated (install script)         |
 | M19       | VM Cache & Lifecycle     | ❌ Not Started | Automated (just commands)          |
@@ -2352,21 +2354,28 @@ cspell "docs/**/*.md"  # No typos
 | M25       | Documentation            | ❌ Not Started | Automated + Manual Review          |
 
 **Total**: 26 milestones (added M17 for Windows cross-compilation)
-**Completed**: 16 milestones (62%)
-**Remaining**: 10 milestones (38%)
+**Completed**: 13 milestones (50%) - M0-M8, M12-M13
+**Implementation Complete, Pending Manual Verification**: 2 milestones (M9, M14) - 30-60 min builds
+**Blocked by Manual Verification**: 4 milestones (M10-M11, M15-M16) - need VM images from M9/M14
+**Not Started**: 7 milestones (M17-M25)
 **Automated Tests**: 24 milestones (92%)
-**Manual Verification**: 2 milestones (M9, M14) - implementation complete, manual verification pending
 
 **Progress Update (2026-01-27)**:
 
 - **Track 1 (Ubuntu)**: ✅ M0-M6 Complete (7/7)
-- **Track 2 (Windows)**: ✅ M7-M11 Complete (5/5)
-- **Track 3 (macOS)**: ✅ M12-M16 Complete (5/5)
+- **Track 2 (Windows)**: 🚧 M7-M8 Complete (2/5), M9 Pending Manual Verification, M10-M11 Blocked
+  - M9: Implementation complete, requires 30-40 min build with Windows ISO
+  - M10-M11: Ready once M9 VM is built
+- **Track 3 (macOS)**: 🚧 M12-M13 Complete (2/5), M14 Pending Manual Verification, M15-M16 Blocked
+  - M14: Implementation complete, requires 40-60 min build
+  - M15-M16: Ready once M14 VM is built
 - **Track 4 (Deployment & Integration)**: ⏳ M17-M22 Not Started (0/6)
   - M17: Windows cross-compilation setup
   - M18-M20: Fast deployment workflow (no VM restart)
   - M21-M22: Integration tests with deployment
 - **Track 5 (CI/CD)**: ⏳ M23-M25 Not Started (0/3)
+
+**Critical Path to Unblock**: Manual verification of M9 (Windows) and M14 (macOS) will unblock 4 additional milestones (M10-M11, M15-M16) and enable Track 4 work to begin.
 
 ---
 
