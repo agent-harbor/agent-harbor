@@ -150,6 +150,94 @@ export class LiveStore {
     return ['queued', 'provisioning', 'running', 'paused'].includes(s.status);
   }
 
+  /**
+   * Refreshes sessions from the server and updates local state.
+   *
+   * This method fetches all sessions from the server and replaces the local
+   * session state with the fetched data. For each session, activity state
+   * is initialized from recent events.
+   *
+   * Following M2.2 pattern, this method returns an Effect for the caller to execute.
+   *
+   * @returns Effect that completes when sessions are refreshed
+   */
+  refreshSessions(): Effect.Effect<void, Error> {
+    return Effect.gen(this, function* () {
+      // Fetch sessions from API
+      const response = yield* this.apiClient.listSessions({ perPage: 50 });
+
+      // Clear existing sessions state
+      this.sessionMap.clear();
+
+      // Update with fetched sessions
+      for (const session of response.items) {
+        const rec: SessionRecord = {
+          session,
+          activity: initialActivityFromRecentEvents(session.recent_events as any),
+        };
+        this.sessionMap.set(session.id, rec);
+      }
+    });
+  }
+
+  /**
+   * Stops a running session.
+   *
+   * This method calls the API to stop a session and updates the local session
+   * status to 'paused' or appropriate status. The actual status will be confirmed
+   * via SSE events if the session is being tracked.
+   *
+   * Following M2.2 pattern, this method returns an Effect for the caller to execute.
+   *
+   * @param sessionId - Session ID to stop
+   * @returns Effect that completes when session is stopped
+   */
+  stopSession(sessionId: string): Effect.Effect<void, Error> {
+    return Effect.gen(this, function* () {
+      // Call API to stop session
+      yield* this.apiClient.stopSession(sessionId);
+
+      // Update local session status optimistically
+      const rec = this.sessionMap.get(sessionId);
+      if (rec) {
+        rec.session = { ...rec.session, status: 'stopping' };
+        this.sessionMap.set(sessionId, rec);
+      }
+    });
+  }
+
+  /**
+   * Cancels a session.
+   *
+   * This method calls the API to cancel a session, updates the local session
+   * status to 'cancelled', and unsubscribes from SSE for that session if active.
+   *
+   * Following M2.2 pattern, this method returns an Effect for the caller to execute.
+   *
+   * @param sessionId - Session ID to cancel
+   * @returns Effect that completes when session is cancelled
+   */
+  cancelSession(sessionId: string): Effect.Effect<void, Error> {
+    return Effect.gen(this, function* () {
+      // Call API to cancel session
+      yield* this.apiClient.cancelSession(sessionId);
+
+      // Update local session status
+      const rec = this.sessionMap.get(sessionId);
+      if (rec) {
+        rec.session = { ...rec.session, status: 'cancelled' };
+        this.sessionMap.set(sessionId, rec);
+      }
+
+      // Unsubscribe from SSE for this session
+      const unsub = this.sseUnsubscribers.get(sessionId);
+      if (unsub) {
+        unsub();
+        this.sseUnsubscribers.delete(sessionId);
+      }
+    });
+  }
+
   subscribeSessionLive(sessionId: string): () => void {
     const rec = this.sessionMap.get(sessionId);
     if (!rec) return () => {};

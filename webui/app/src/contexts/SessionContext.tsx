@@ -13,13 +13,15 @@ import {
   createMemo,
   onCleanup,
   onMount,
+  createResource,
 } from 'solid-js';
 import { Effect } from 'effect';
 
 import { useToast } from './ToastContext';
-import { apiClient, type Session } from '../lib/api.js';
+import { type Session } from '../lib/api.js';
 import { type SessionsResponse } from '../lib/server-data';
 import { getLiveClock } from '~/services/clock';
+import { getLiveStore } from '~/state/live-store';
 
 const STATUS_OPTIONS = [
   { value: '', label: 'All Sessions' },
@@ -60,19 +62,29 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   const { addToast, addToastWithActions } = useToast();
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | undefined>();
   const [statusFilter, setStatusFilter] = createSignal('');
-  const [clientSessions, setClientSessions] = createSignal<SessionsResponse>({
-    items: [],
-    pagination: { page: 1, perPage: 50, total: 0, totalPages: 0 },
-  });
   const [refreshTrigger, setRefreshTrigger] = createSignal(0);
 
+  // Initialize LiveStore
+  const [store] = createResource(async () => await getLiveStore());
+
+  // Derive sessions from LiveStore
   const sessionsData = createMemo<SessionsResponse>(() => {
-    const data = clientSessions();
+    if (!store()) {
+      return { items: [], pagination: { page: 1, perPage: 50, total: 0, totalPages: 0 } };
+    }
+
+    // Trigger recomputation when refresh is requested
+    refreshTrigger();
+
+    const items = store()!.listSessions();
     return {
-      ...data,
-      items: [...data.items].sort(
-        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-      ),
+      items,
+      pagination: {
+        page: 1,
+        perPage: 50,
+        total: items.length,
+        totalPages: Math.ceil(items.length / 50),
+      },
     };
   });
 
@@ -86,8 +98,9 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   });
 
   const setInitialSessions = (data: SessionsResponse | undefined) => {
-    if (data) {
-      setClientSessions(data);
+    if (data && store()) {
+      // Initialize LiveStore with server-side rendered sessions
+      store()!.initialize({ sessions: data.items });
     }
   };
 
@@ -96,13 +109,15 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   };
 
   const refetchSessions = async () => {
-    if (typeof window === 'undefined') {
+    if (typeof window === 'undefined' || !store()) {
       return;
     }
 
     try {
-      const data = await apiClient.listSessions({ perPage: 50 });
-      setClientSessions(data);
+      // Use LiveStore's refreshSessions method
+      await Effect.runPromise(store()!.refreshSessions());
+      // Trigger recomputation of derived state
+      setRefreshTrigger(prev => prev + 1);
     } catch (error) {
       console.error('Failed to refresh sessions:', error);
       addToast('error', 'Failed to refresh session list. Please try again.');
@@ -130,9 +145,13 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   });
 
   const stopSession = async (sessionId: string) => {
+    if (!store()) return;
+
     try {
-      await apiClient.stopSession(sessionId);
-      requestSessionsRefresh();
+      // Use LiveStore's stopSession method
+      await Effect.runPromise(store()!.stopSession(sessionId));
+      // Trigger recomputation of derived state
+      setRefreshTrigger(prev => prev + 1);
     } catch (error) {
       console.error('Failed to stop session:', error);
       addToast('error', 'Failed to stop session. Please try again.');
@@ -140,13 +159,17 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   };
 
   const cancelSession = (sessionId: string) => {
+    if (!store()) return;
+
     addToastWithActions('warning', 'Cancel session?', [
       {
         label: 'Cancel Session',
         onClick: async () => {
           try {
-            await apiClient.cancelSession(sessionId);
-            requestSessionsRefresh();
+            // Use LiveStore's cancelSession method
+            await Effect.runPromise(store()!.cancelSession(sessionId));
+            // Trigger recomputation of derived state
+            setRefreshTrigger(prev => prev + 1);
             addToast('success', 'Session cancelled successfully');
           } catch (error) {
             console.error('Failed to cancel session:', error);
