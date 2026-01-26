@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Context, Effect, Layer, FiberRef } from 'effect';
+import { Context, Effect, Layer } from 'effect';
 
 /**
  * Clock service interface providing time-related operations.
@@ -26,10 +26,7 @@ export interface Clock {
    * @param delayMs - The delay in milliseconds
    * @returns Effect that yields a timeout handle for cancellation
    */
-  readonly setTimeout: (
-    callback: () => void,
-    delayMs: number,
-  ) => Effect.Effect<TimeoutHandle>;
+  readonly setTimeout: (callback: () => void, delayMs: number) => Effect.Effect<TimeoutHandle>;
 
   /**
    * Cancels a previously scheduled timeout.
@@ -72,52 +69,43 @@ const LiveClockImpl = {
 export const LiveClock: Layer.Layer<Clock> = Layer.succeed(Clock, LiveClockImpl as any);
 
 /**
- * FiberRef for managing test time across fibers.
- * This allows deterministic time management in tests.
+ * Shared mutable state for TestClock.
+ *
+ * IMPORTANT: We use simple mutable state instead of FiberRefs because LiveStore
+ * calls Effect.runSync() from outside an Effect context. Each runSync() call creates
+ * a new fiber with its own FiberRef values, which would be disconnected from the test's
+ * fiber state. Using shared mutable state ensures all operations (from tests and from
+ * LiveStore) access the same time and timeout state.
+ *
+ * This is safe because TestClock is only used in single-threaded test environments.
  */
-const TestTime = FiberRef.unsafeMake<number>(0);
-
-/**
- * FiberRef for tracking scheduled timeouts in tests.
- * Maps timeout IDs to their scheduled execution time and callback.
- */
-const TestTimeouts = FiberRef.unsafeMake<Map<number, { time: number; callback: () => void }>>(
-  new Map(),
-);
-
-/**
- * FiberRef for generating unique timeout IDs in tests.
- */
-const NextTimeoutId = FiberRef.unsafeMake<number>(1);
+const testClockState = {
+  time: 0,
+  timeouts: new Map<number, { time: number; callback: () => void }>(),
+  nextTimeoutId: 1,
+};
 
 /**
  * TestClock implementation for deterministic testing.
- * Time is managed via FiberRef and advanced explicitly via advanceTime.
+ * Time is managed via shared mutable state and advanced explicitly via advanceTime.
+ *
+ * Uses mutable state instead of FiberRefs to work with LiveStore's Effect.runSync() calls.
  */
 export const TestClockImpl = {
-  now: FiberRef.get(TestTime),
+  now: Effect.sync(() => testClockState.time),
   setTimeout: (callback: () => void, delayMs: number) =>
-    Effect.gen(function* () {
-      const currentTime = yield* FiberRef.get(TestTime);
-      const timeouts = yield* FiberRef.get(TestTimeouts);
-      const id = yield* FiberRef.get(NextTimeoutId);
+    Effect.sync(() => {
+      const currentTime = testClockState.time;
+      const id = testClockState.nextTimeoutId++;
 
       // Schedule the timeout
-      const newTimeouts = new Map(timeouts);
-      newTimeouts.set(id, { time: currentTime + delayMs, callback });
-      yield* FiberRef.set(TestTimeouts, newTimeouts);
-
-      // Increment the ID counter
-      yield* FiberRef.set(NextTimeoutId, id + 1);
+      testClockState.timeouts.set(id, { time: currentTime + delayMs, callback });
 
       return id as TimeoutHandle;
     }),
   clearTimeout: (handle: TimeoutHandle) =>
-    Effect.gen(function* () {
-      const timeouts = yield* FiberRef.get(TestTimeouts);
-      const newTimeouts = new Map(timeouts);
-      newTimeouts.delete(handle as number);
-      yield* FiberRef.set(TestTimeouts, newTimeouts);
+    Effect.sync(() => {
+      testClockState.timeouts.delete(handle as number);
     }),
 };
 
@@ -135,26 +123,21 @@ export const TestClock: Layer.Layer<Clock> = Layer.succeed(Clock, TestClockImpl 
  * @returns Effect that advances time and executes scheduled callbacks
  */
 export const advanceTime = (deltaMs: number): Effect.Effect<void> =>
-  Effect.gen(function* () {
-    const currentTime = yield* FiberRef.get(TestTime);
-    const newTime = currentTime + deltaMs;
-    yield* FiberRef.set(TestTime, newTime);
+  Effect.sync(() => {
+    const newTime = testClockState.time + deltaMs;
+    testClockState.time = newTime;
 
     // Execute any timeouts that should fire
-    const timeouts = yield* FiberRef.get(TestTimeouts);
     const toExecute: Array<() => void> = [];
-    const newTimeouts = new Map(timeouts);
 
-    for (const [id, { time, callback }] of timeouts.entries()) {
+    for (const [id, { time, callback }] of testClockState.timeouts.entries()) {
       if (time <= newTime) {
         toExecute.push(callback);
-        newTimeouts.delete(id);
+        testClockState.timeouts.delete(id);
       }
     }
 
-    yield* FiberRef.set(TestTimeouts, newTimeouts);
-
-    // Execute callbacks (outside the Effect to maintain synchronicity)
+    // Execute callbacks synchronously
     for (const callback of toExecute) {
       callback();
     }
@@ -168,8 +151,8 @@ export const advanceTime = (deltaMs: number): Effect.Effect<void> =>
  * @returns Effect that resets the test time
  */
 export const resetTestTime = (time = 0): Effect.Effect<void> =>
-  Effect.gen(function* () {
-    yield* FiberRef.set(TestTime, time);
-    yield* FiberRef.set(TestTimeouts, new Map());
-    yield* FiberRef.set(NextTimeoutId, 1);
+  Effect.sync(() => {
+    testClockState.time = time;
+    testClockState.timeouts.clear();
+    testClockState.nextTimeoutId = 1;
   });

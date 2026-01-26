@@ -166,7 +166,7 @@ export function createApiClientService(client: typeof defaultApiClient) {
     createTask: (data: CreateTaskRequest) =>
       Effect.tryPromise({
         try: () => client.createTask(data),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     listSessions: (params?: {
@@ -177,79 +177,79 @@ export function createApiClientService(client: typeof defaultApiClient) {
     }) =>
       Effect.tryPromise({
         try: () => client.listSessions(params),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     getSession: (sessionId: string) =>
       Effect.tryPromise({
         try: () => client.getSession(sessionId),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     stopSession: (sessionId: string) =>
       Effect.tryPromise({
         try: () => client.stopSession(sessionId),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     cancelSession: (sessionId: string) =>
       Effect.tryPromise({
         try: () => client.cancelSession(sessionId),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     getSessionLogs: (sessionId: string, tail?: number) =>
       Effect.tryPromise({
         try: () => client.getSessionLogs(sessionId, tail),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     listRepositories: () =>
       Effect.tryPromise({
         try: () => client.listRepositories(),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     getRepository: (repoId: string) =>
       Effect.tryPromise({
         try: () => client.getRepository(repoId),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     listAgents: () =>
       Effect.tryPromise({
         try: () => client.listAgents(),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     listRuntimes: () =>
       Effect.tryPromise({
         try: () => client.listRuntimes(),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     createDraft: (data: DraftCreate) =>
       Effect.tryPromise({
         try: () => client.createDraft(data),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     updateDraft: (id: string, data: DraftUpdate) =>
       Effect.tryPromise({
         try: () => client.updateDraft(id, data),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     deleteDraft: (id: string) =>
       Effect.tryPromise({
         try: () => client.deleteDraft(id),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     listDrafts: () =>
       Effect.tryPromise({
         try: () => client.listDrafts(),
-        catch: (error) => error as Error,
+        catch: error => error as Error,
       }),
 
     getClient: () => Effect.succeed(client),
@@ -274,7 +274,9 @@ export const LiveApiClient: Layer.Layer<ApiClient> = Layer.succeed(
  * @param mockClient - Mock REST client implementation
  * @returns Layer providing the mock ApiClient service
  */
-export function TestApiClient(mockClient: Partial<typeof defaultApiClient>): Layer.Layer<ApiClient> {
+export function TestApiClient(
+  mockClient: Partial<typeof defaultApiClient>,
+): Layer.Layer<ApiClient> {
   // Create a proxy that throws for unimplemented methods
   const fullClient = new Proxy(mockClient as typeof defaultApiClient, {
     get(target, prop) {

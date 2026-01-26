@@ -159,9 +159,7 @@ export const applyEventToActivity = (
       // Only update if we have a current tool being tracked
       if (current.currentTool) {
         next.rows = current.rows.map(row =>
-          row.type === 'tool' && row.name === current.currentTool
-            ? { ...row, lastLine }
-            : row,
+          row.type === 'tool' && row.name === current.currentTool ? { ...row, lastLine } : row,
         );
       }
       // If no current tool, ignore the last_line event

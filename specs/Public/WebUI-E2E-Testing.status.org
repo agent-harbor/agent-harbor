@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Phase M3 - Draft Autosave Logic Tests
+  :next_steps: Phase M4 - SSE Streaming Integration Tests
   :last_updated: 2026-01-26
-  :current_milestone: M3
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -301,94 +301,136 @@
 
 ** M3: Draft Autosave Logic Tests
    :PROPERTIES:
-   :status: current
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Test debounce timing (500ms default, configurable)
-    - [ ] Test request invalidation on new edits
-    - [ ] Test save state machine (unsaved → saving → saved → error)
-    - [ ] Test concurrent typing protection (no text truncation)
-    - [ ] Test network failure handling
+    - [X] Test debounce timing (500ms default, configurable)
+    - [X] Test request invalidation on new edits
+    - [X] Test save state machine (unsaved → saving → saved → error)
+    - [X] Test concurrent typing protection (no text truncation)
+    - [X] Test network failure handling
 
 *** Verification
     - test_name: test_draft_autosave_debounce_500ms
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies save request sent after 500ms of inactivity
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_multiple_edits_single_save
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies multiple rapid edits result in single save after debounce
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_request_invalidation_on_new_edit
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies in-flight request invalidated when user types during save
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_state_unsaved_on_edit
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies state transitions to "unsaved" on local edit
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_state_saving_on_flush
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies state transitions to "saving" when request sent
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_state_saved_on_success
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies state transitions to "saved" on successful response
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_state_error_on_failure
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies state transitions to "error" on failed response
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_ignore_invalidated_response
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies invalidated request responses are ignored
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_concurrent_typing_no_truncation
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies user typing during save does not truncate text
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_network_error_retry
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies network errors can be retried by editing again
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_optimistic_ui_indicator
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies UI indicator shows correct state during save
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_debounce_custom_timing
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies custom debounce timing via options
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_multiple_drafts_independent
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies multiple drafts save independently
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_clear_timer_on_save
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies debounce timer cleared after save triggered
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_updated_at_timestamp
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies updatedAt timestamp updated on local edit
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_server_merge_on_success
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies server response merged into local draft
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_last_error_on_failure
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies lastError field populated on save failure
-      status: pending
+      status: passing
 
     - test_name: test_draft_autosave_indicator_position_overlay
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Verifies save indicator overlays textarea corner without affecting layout
-      status: pending
+      status: passing
 
 *** Implementation Details
+    Comprehensive draft autosave test suite with 21 tests (18 required + 3 migrated from
+    vi.useFakeTimers()). All tests use Effect TestClock for deterministic time advancement.
+
+    Key architectural fix: Migrated TestClock from FiberRef-based state to shared mutable
+    state to work with LiveStore's Effect.runSync() calls. FiberRefs are fiber-local and
+    don't work when LiveStore creates new fibers via runSync() outside an Effect context.
+    The shared mutable state ensures all operations (from tests and from LiveStore) access
+    the same clock state.
+
+    Coverage includes:
+    - Debouncing with default 500ms and custom timing
+    - Save state machine transitions (unsaved → saving → saved → error)
+    - Request invalidation when user types during in-flight saves
+    - Concurrent typing protection (no text truncation)
+    - Error handling and retry logic
+    - Multiple independent drafts
+    - Timestamp and server field merging
+
+    Total test suite: 98 tests passing (77 from M0-M2, 21 from M3).
 
 *** Key Source Files
+    - webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts - M3 comprehensive tests (21 tests)
+    - webui/app/src/state/live-store.ts - Draft autosave implementation (updateDraftLocal, flushDraftSave)
+    - webui/app/src/services/clock.ts - TestClock implementation (fixed for LiveStore compatibility)
+    - webui/app/src/state/types/index.ts - DraftSaveState types
 
 *** Outstanding Tasks
+    None. M3 complete with all 18 verification tests passing plus 3 migrated tests.
 
 ** M4: SSE Streaming Integration Tests
    :PROPERTIES:
