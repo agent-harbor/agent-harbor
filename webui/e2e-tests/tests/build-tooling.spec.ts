@@ -73,9 +73,8 @@ test.describe('Build and Tooling Tests', () => {
     await runCommandWithLogging('cd ../app && npm run build', [], 'App SSR server build');
   });
 
-  test('Mock server builds successfully with TypeScript strict mode', async () => {
-    await runCommandWithLogging('cd ../mock-server && npm run build', [], 'Mock server build');
-  });
+  // Note: Mock server removed in M11 - E2E tests now use mocked API responses
+  // or can optionally use Rust mock-agent if needed
 
   test('E2E tests build successfully with TypeScript strict mode', async () => {
     await runCommandWithLogging('yarn', ['exec', 'tsc', '--noEmit'], 'E2E TypeScript compilation');
