@@ -4,6 +4,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { createTestRuntime } from '~/test/TestRuntime';
 
 vi.mock('~/lib/sse-manager', () => {
   let cb: ((e: any) => void) | null = null;
@@ -37,7 +38,8 @@ describe('LiveStore - Sessions live activity', () => {
   });
 
   it('initializes activity from recent_events and formats to 3 lines', async () => {
-    const store = new LiveStore();
+    const services = await createTestRuntime();
+    const store = new LiveStore(services);
     store.initialize({
       sessions: [
         {
@@ -60,7 +62,8 @@ describe('LiveStore - Sessions live activity', () => {
   });
 
   it('applies SSE events with last_line updates and tool_output replacement', async () => {
-    const store = new LiveStore();
+    const services = await createTestRuntime();
+    const store = new LiveStore(services);
     store.initialize({ sessions: [{ ...baseSession, recent_events: [] } as any] });
 
     // Start SSE subscription

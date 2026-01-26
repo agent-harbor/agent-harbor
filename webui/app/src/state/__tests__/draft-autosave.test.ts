@@ -4,17 +4,11 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { createTestRuntime } from '~/test/TestRuntime';
 
 const hoisted = vi.hoisted(() => ({
   updateDraftMock: vi.fn(),
   createDraftMock: vi.fn(),
-}));
-
-vi.mock('~/lib/api', () => ({
-  apiClient: {
-    updateDraft: hoisted.updateDraftMock,
-    createDraft: hoisted.createDraftMock,
-  },
 }));
 
 import { LiveStore } from '../live-store';
@@ -37,7 +31,13 @@ describe('LiveStore - Draft autosave', () => {
   } as any;
 
   it('debounces saves and marks status transitions correctly', async () => {
-    const store = new LiveStore({ now: () => 0 });
+    const services = await createTestRuntime({
+      mockApiClient: {
+        updateDraft: hoisted.updateDraftMock,
+        createDraft: hoisted.createDraftMock,
+      },
+    });
+    const store = new LiveStore(services);
     store.initialize({ drafts: [draft] });
 
     // stage local edit
@@ -61,7 +61,13 @@ describe('LiveStore - Draft autosave', () => {
   });
 
   it('invalidates in-flight save when new edits occur', async () => {
-    const store = new LiveStore({ now: () => 0 });
+    const services = await createTestRuntime({
+      mockApiClient: {
+        updateDraft: hoisted.updateDraftMock,
+        createDraft: hoisted.createDraftMock,
+      },
+    });
+    const store = new LiveStore(services);
     store.initialize({ drafts: [draft] });
 
     // First edit -> triggers save after 500ms
@@ -93,7 +99,13 @@ describe('LiveStore - Draft autosave', () => {
   });
 
   it('marks error on failed save for latest request only', async () => {
-    const store = new LiveStore({ now: () => 0 });
+    const services = await createTestRuntime({
+      mockApiClient: {
+        updateDraft: hoisted.updateDraftMock,
+        createDraft: hoisted.createDraftMock,
+      },
+    });
+    const store = new LiveStore(services);
     store.initialize({ drafts: [draft] });
 
     // First edit -> schedule save
