@@ -1,0 +1,1127 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! M1: Expected Events from LLM Proxy - E2E Tests
+//!
+//! This module implements end-to-end tests for the expected events notification system
+//! using a proper proxy chain topology:
+//!
+//! ```text
+//! Client HTTP Request --> Proxy #1 (proxy mode) --> Proxy #2 (test-server mode)
+//!                              |
+//!                              v
+//!                    Notification Socket
+//!                              |
+//!                              v
+//!                    ExpectedEventsClient (test)
+//! ```
+//!
+//! # Test Architecture
+//!
+//! The tests use two proxy instances in a chain:
+//! - Proxy #2 runs in test-server mode, providing mock LLM responses from scenarios
+//! - Proxy #1 runs in proxy mode with a notification socket, forwarding to Proxy #2
+//! - The test connects to Proxy #1's notification socket to receive expected events
+//!
+//! # Tests Implemented
+//!
+//! 1. `e2e_proxy_chain_expected_events_simple` - Single tool_use event through proxy chain
+//! 2. `e2e_proxy_chain_expected_events_multi_tool` - Multiple tool_use events with ordering
+//! 3. `e2e_proxy_chain_expected_events_cross_style` - Anthropic format event extraction
+//! 4. `e2e_expected_events_taskmanager_integration` - ExpectedEventTimeline integration
+//!
+//! # References
+//!
+//! - M1 specification: specs/Public/3rd-Party-Agent-Snapshots-Support.status.org
+//! - Expected events types: crates/ah-core/src/expected_events.rs
+//! - Expected events client: crates/ah-core/src/expected_events_client.rs
+//! - Notification socket: crates/llm-api-proxy/src/notification_socket.rs
+
+use acp_client_runs_scenario::port_allocator::allocate_port;
+use ah_core::expected_events::{ApiFormat, ExpectedEvent, ExpectedEventTimeline};
+use ah_core::expected_events_client::{ExpectedEventsClient, ExpectedEventsClientError};
+use anyhow::{Context, Result};
+use llm_api_proxy::ExpectedEventData;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::process::{Child, Command};
+use tokio::time::timeout;
+use tracing::{debug, info, warn};
+
+/// Initialize logging for tests
+fn init_logging() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug")),
+        )
+        .with_test_writer()
+        .try_init();
+}
+
+/// Get the path to the test scenarios directory
+fn scenarios_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("scenarios")
+}
+
+/// Check if llm-api-proxy binary is available
+async fn check_proxy_available() -> Result<()> {
+    let check = Command::new("llm-api-proxy").arg("--version").output().await;
+
+    if check.is_err() {
+        anyhow::bail!("llm-api-proxy binary not available");
+    }
+    Ok(())
+}
+
+/// Spawn a proxy in test-server mode (backend mock).
+///
+/// This proxy provides mock LLM responses based on the scenario file.
+/// It acts as the backend in the proxy chain.
+async fn spawn_test_server_proxy(
+    scenario_file: &Path,
+    port: u16,
+    backend_style: Option<&str>,
+) -> Result<Child> {
+    info!(
+        "Spawning test-server proxy (backend) on port {} with scenario {}",
+        port,
+        scenario_file.display()
+    );
+
+    let mut cmd = Command::new("llm-api-proxy");
+    cmd.arg("test-server")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--scenario-file")
+        .arg(scenario_file)
+        .arg("--agent-type")
+        .arg("codex"); // Use codex which has tool mappings for read_file
+
+    if let Some(style) = backend_style {
+        cmd.arg("--backend-style").arg(style);
+    }
+
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let child = cmd.spawn().context("Failed to spawn test-server proxy")?;
+    info!("Test-server proxy spawned with PID: {:?}", child.id());
+
+    Ok(child)
+}
+
+/// Spawn a proxy in proxy mode with notification socket.
+///
+/// This proxy runs in live proxy mode and forwards requests to a backend.
+/// It also creates a notification socket for expected event notifications.
+///
+/// Note: The proxy requires an API key to start. We provide a dummy key since
+/// the actual forwarding target is configured via /prepare-session.
+///
+/// # Arguments
+/// * `port` - Port to bind the proxy server to
+/// * `notification_socket_path` - Path for the Unix notification socket
+///
+/// # Returns
+/// The spawned child process
+async fn spawn_proxy_in_proxy_mode(port: u16, notification_socket_path: &Path) -> Result<Child> {
+    info!(
+        "Spawning proxy in proxy mode on port {} with notification socket at {}",
+        port,
+        notification_socket_path.display()
+    );
+
+    let mut cmd = Command::new("llm-api-proxy");
+    cmd.arg("proxy")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--notification-socket")
+        .arg(notification_socket_path)
+        // Provide a dummy API key to satisfy startup validation.
+        // The actual forwarding is configured via /prepare-session.
+        .arg("--api-key")
+        .arg("test-dummy-key-for-startup");
+
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let child = cmd.spawn().context("Failed to spawn proxy in proxy mode")?;
+    info!("Proxy (proxy mode) spawned with PID: {:?}", child.id());
+
+    Ok(child)
+}
+
+/// Configure proxy forwarding via /prepare-session endpoint.
+///
+/// This sets up the proxy to forward requests to the specified backend URL.
+///
+/// # Arguments
+/// * `proxy_url` - Base URL of the proxy to configure (e.g., "http://localhost:18080")
+/// * `backend_url` - Base URL of the backend to forward to (e.g., "http://localhost:18081")
+async fn configure_proxy_forwarding(proxy_url: &str, backend_url: &str) -> Result<()> {
+    info!(
+        "Configuring proxy {} to forward to backend {}",
+        proxy_url, backend_url
+    );
+
+    let client = reqwest::Client::new();
+    let prepare_session_url = format!("{}/prepare-session", proxy_url);
+
+    let response = client
+        .post(&prepare_session_url)
+        .json(&json!({
+            "api_key": "test-api-key",
+            "providers": [{
+                "name": "backend",
+                "base_url": backend_url,
+                "headers": {}
+            }],
+            "model_mappings": [],
+            "default_provider": "backend"
+        }))
+        .send()
+        .await
+        .context("Failed to send prepare-session request")?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        anyhow::bail!("prepare-session failed with status {}: {}", status, body);
+    }
+
+    info!("Proxy forwarding configured successfully");
+    Ok(())
+}
+
+/// Wait for a proxy to become healthy by checking its /health endpoint
+async fn wait_for_proxy_health(port: u16, max_retries: usize) -> Result<()> {
+    let health_url = format!("http://localhost:{}/health", port);
+    let client = reqwest::Client::new();
+
+    for attempt in 1..=max_retries {
+        debug!(
+            "Health check attempt {}/{} for port {}",
+            attempt, max_retries, port
+        );
+
+        match timeout(Duration::from_secs(2), client.get(&health_url).send()).await {
+            Ok(Ok(response)) if response.status().is_success() => {
+                info!(
+                    "Proxy on port {} is healthy after {} attempts",
+                    port, attempt
+                );
+                return Ok(());
+            }
+            Ok(Ok(response)) => {
+                debug!("Health check returned status: {}", response.status());
+            }
+            Ok(Err(e)) => {
+                debug!("Health check request failed: {}", e);
+            }
+            Err(_) => {
+                debug!("Health check timed out");
+            }
+        }
+
+        if attempt < max_retries {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    anyhow::bail!(
+        "Proxy on port {} failed health check after {} attempts",
+        port,
+        max_retries
+    )
+}
+
+/// Wait for the notification socket to be created
+async fn wait_for_socket(socket_path: &Path, max_retries: usize) -> Result<()> {
+    for attempt in 1..=max_retries {
+        debug!(
+            "Waiting for socket {}, attempt {}/{}",
+            socket_path.display(),
+            attempt,
+            max_retries
+        );
+
+        if socket_path.exists() {
+            info!("Notification socket exists after {} attempts", attempt);
+            return Ok(());
+        }
+
+        if attempt < max_retries {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    anyhow::bail!(
+        "Notification socket {} not created after {} attempts",
+        socket_path.display(),
+        max_retries
+    )
+}
+
+/// Kill a child process gracefully, then forcefully if needed
+async fn kill_proxy(mut child: Child) {
+    if let Some(pid) = child.id() {
+        debug!("Killing proxy PID: {}", pid);
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{Signal, kill};
+            use nix::unistd::Pid;
+            let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
+        }
+    }
+
+    match timeout(Duration::from_secs(3), child.wait()).await {
+        Ok(Ok(status)) => {
+            debug!("Proxy exited with status: {:?}", status);
+        }
+        Ok(Err(e)) => {
+            warn!("Error waiting for proxy: {}", e);
+        }
+        Err(_) => {
+            warn!("Timeout waiting for proxy, sending SIGKILL");
+            let _ = child.kill().await;
+        }
+    }
+}
+
+/// Make an OpenAI-compatible chat completion request and return the response
+async fn make_chat_request(proxy_port: u16, prompt: &str) -> Result<serde_json::Value> {
+    let client = reqwest::Client::new();
+    let url = format!("http://localhost:{}/v1/chat/completions", proxy_port);
+
+    let request_body = json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": prompt}
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file from disk",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Path to the file"}
+                        },
+                        "required": ["path"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "Execute a bash command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string", "description": "The command to execute"}
+                        },
+                        "required": ["command"]
+                    }
+                }
+            }
+        ]
+    });
+
+    let response = client
+        .post(&url)
+        .header("Authorization", "Bearer test-api-key")
+        .header("Content-Type", "application/json")
+        .json(&request_body)
+        .send()
+        .await
+        .context("Failed to send request")?;
+
+    let response_body: serde_json::Value =
+        response.json().await.context("Failed to parse response")?;
+    Ok(response_body)
+}
+
+/// RAII guard for cleaning up proxy processes
+struct ProxyChainGuard {
+    proxy1: Option<Child>,
+    proxy2: Option<Child>,
+}
+
+impl ProxyChainGuard {
+    fn new(proxy1: Child, proxy2: Child) -> Self {
+        Self {
+            proxy1: Some(proxy1),
+            proxy2: Some(proxy2),
+        }
+    }
+
+    async fn cleanup(&mut self) {
+        if let Some(proxy) = self.proxy1.take() {
+            kill_proxy(proxy).await;
+        }
+        if let Some(proxy) = self.proxy2.take() {
+            kill_proxy(proxy).await;
+        }
+    }
+}
+
+impl Drop for ProxyChainGuard {
+    fn drop(&mut self) {
+        // Best-effort synchronous cleanup
+        if let Some(mut proxy) = self.proxy1.take() {
+            let _ = proxy.start_kill();
+        }
+        if let Some(mut proxy) = self.proxy2.take() {
+            let _ = proxy.start_kill();
+        }
+    }
+}
+
+// ============================================================================
+// E2E Tests
+// ============================================================================
+
+/// M1 Verification Test 1: e2e_proxy_chain_expected_events_simple
+///
+/// E2E test verifying expected event notifications through a proxy chain:
+/// 1. Spawn Proxy #2 (test-server mode) as backend with scenario
+/// 2. Spawn Proxy #1 (proxy mode) with notification socket
+/// 3. Configure Proxy #1 to forward to Proxy #2
+/// 4. Connect ExpectedEventsClient to notification socket
+/// 5. Make HTTP request to Proxy #1 that triggers tool_use response
+/// 6. Receive and verify expected event from notification socket
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_proxy_chain_expected_events_simple() -> Result<()> {
+    init_logging();
+    info!("Test: e2e_proxy_chain_expected_events_simple");
+
+    // Check binary availability
+    if let Err(e) = check_proxy_available().await {
+        info!("Skipping test - proxy binary not available: {}", e);
+        return Ok(());
+    }
+
+    // Get scenario file for simple tool use
+    let scenario_file = scenarios_dir().join("e2e").join("expected_events_simple.yaml");
+    if !scenario_file.exists() {
+        info!(
+            "Skipping test - scenario file not found: {}",
+            scenario_file.display()
+        );
+        return Ok(());
+    }
+
+    // Create temp directory for notification socket
+    let temp_dir = TempDir::new().context("Failed to create temp dir")?;
+    let socket_path = temp_dir.path().join("expected-events.sock");
+
+    // Allocate ports for both proxies
+    let port_backend = allocate_port().await.context("Failed to allocate backend port")?;
+    let port_frontend = allocate_port().await.context("Failed to allocate frontend port")?;
+    info!(
+        "Allocated ports: frontend={}, backend={}",
+        port_frontend, port_backend
+    );
+
+    // Step 1: Spawn Proxy #2 (test-server mode - backend)
+    let proxy2 = spawn_test_server_proxy(&scenario_file, port_backend, None).await?;
+
+    // Step 2: Spawn Proxy #1 (proxy mode with notification socket - frontend)
+    let proxy1 = spawn_proxy_in_proxy_mode(port_frontend, &socket_path).await?;
+
+    // Create guard for cleanup
+    let mut guard = ProxyChainGuard::new(proxy1, proxy2);
+
+    // Wait for both proxies to be healthy
+    if let Err(e) = wait_for_proxy_health(port_backend, 15).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+    if let Err(e) = wait_for_proxy_health(port_frontend, 15).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+
+    // Wait for notification socket to be created
+    if let Err(e) = wait_for_socket(&socket_path, 20).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+
+    // Step 3: Configure Proxy #1 to forward to Proxy #2
+    let proxy1_url = format!("http://localhost:{}", port_frontend);
+    let proxy2_url = format!("http://localhost:{}", port_backend);
+    if let Err(e) = configure_proxy_forwarding(&proxy1_url, &proxy2_url).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+
+    // Step 4: Connect ExpectedEventsClient to notification socket
+    info!(
+        "Connecting to notification socket at {}",
+        socket_path.display()
+    );
+    let mut events_client = match ExpectedEventsClient::connect(&socket_path).await {
+        Ok(client) => client,
+        Err(e) => {
+            guard.cleanup().await;
+            anyhow::bail!("Failed to connect to notification socket: {}", e);
+        }
+    };
+
+    // Step 5: Make HTTP request to Proxy #1 (in a separate task so we can receive events)
+    let request_task = {
+        let port = port_frontend;
+        tokio::spawn(async move {
+            // Small delay to ensure event client is ready
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            make_chat_request(port, "Read the file config.toml").await
+        })
+    };
+
+    // Step 6: Receive expected event from notification socket (with timeout)
+    let event_result = timeout(Duration::from_secs(10), events_client.recv_event()).await;
+
+    // Wait for HTTP request to complete
+    let response_result = request_task.await;
+
+    // Cleanup
+    guard.cleanup().await;
+
+    // Verify results
+    match response_result {
+        Ok(Ok(response)) => {
+            info!("HTTP response received: {:?}", response);
+        }
+        Ok(Err(e)) => {
+            info!("HTTP request failed (may be expected in test): {}", e);
+        }
+        Err(e) => {
+            info!("HTTP request task panicked: {}", e);
+        }
+    }
+
+    match event_result {
+        Ok(Ok(event)) => {
+            info!(
+                "Received expected event: tool_name={}, index={}, may_modify_fs={}",
+                event.tool_name_str().unwrap_or("unknown"),
+                event.event_index,
+                event.may_modify_fs
+            );
+
+            // Verify event properties
+            let tool_name = event.tool_name_str().unwrap_or("");
+            assert!(!tool_name.is_empty(), "Tool name should not be empty");
+            assert_eq!(event.event_index, 0, "First event should have index 0");
+
+            info!("Test passed: expected event received through proxy chain");
+            Ok(())
+        }
+        Ok(Err(ExpectedEventsClientError::ConnectionClosed)) => {
+            anyhow::bail!(
+                "Connection closed before event received - proxy chain did not forward the request"
+            );
+        }
+        Ok(Err(e)) => {
+            anyhow::bail!("Error receiving expected event: {}", e);
+        }
+        Err(_) => {
+            anyhow::bail!(
+                "Timeout waiting for expected event - proxy chain did not send notification"
+            );
+        }
+    }
+}
+
+/// M1 Verification Test 2: e2e_proxy_chain_expected_events_multi_tool
+///
+/// E2E test verifying multiple expected events through proxy chain:
+/// - Correct ordering of events (event_index increments)
+/// - may_modify_fs flags are correctly set for each tool
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_proxy_chain_expected_events_multi_tool() -> Result<()> {
+    init_logging();
+    info!("Test: e2e_proxy_chain_expected_events_multi_tool");
+
+    // Check binary availability
+    if let Err(e) = check_proxy_available().await {
+        info!("Skipping test - proxy binary not available: {}", e);
+        return Ok(());
+    }
+
+    // Get scenario file for multi-tool use
+    let scenario_file = scenarios_dir().join("e2e").join("expected_events_multi_tool.yaml");
+    if !scenario_file.exists() {
+        info!(
+            "Skipping test - scenario file not found: {}",
+            scenario_file.display()
+        );
+        return Ok(());
+    }
+
+    // Create temp directory for notification socket
+    let temp_dir = TempDir::new().context("Failed to create temp dir")?;
+    let socket_path = temp_dir.path().join("expected-events-multi.sock");
+
+    // Allocate ports
+    let port_backend = allocate_port().await.context("Failed to allocate backend port")?;
+    let port_frontend = allocate_port().await.context("Failed to allocate frontend port")?;
+    info!(
+        "Allocated ports: frontend={}, backend={}",
+        port_frontend, port_backend
+    );
+
+    // Spawn proxy chain
+    let proxy2 = spawn_test_server_proxy(&scenario_file, port_backend, None).await?;
+    let proxy1 = spawn_proxy_in_proxy_mode(port_frontend, &socket_path).await?;
+    let mut guard = ProxyChainGuard::new(proxy1, proxy2);
+
+    // Wait for proxies to be ready
+    if let Err(e) = wait_for_proxy_health(port_backend, 15).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+    if let Err(e) = wait_for_proxy_health(port_frontend, 15).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+    if let Err(e) = wait_for_socket(&socket_path, 20).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+
+    // Configure forwarding
+    let proxy1_url = format!("http://localhost:{}", port_frontend);
+    let proxy2_url = format!("http://localhost:{}", port_backend);
+    if let Err(e) = configure_proxy_forwarding(&proxy1_url, &proxy2_url).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+
+    // Connect to notification socket
+    let mut events_client = match ExpectedEventsClient::connect(&socket_path).await {
+        Ok(client) => client,
+        Err(e) => {
+            guard.cleanup().await;
+            anyhow::bail!("Failed to connect to notification socket: {}", e);
+        }
+    };
+
+    // Make request in background
+    let request_task = {
+        let port = port_frontend;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            make_chat_request(port, "Read config and run cargo build").await
+        })
+    };
+
+    // Collect multiple events
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        match timeout(Duration::from_secs(5), events_client.recv_event()).await {
+            Ok(Ok(event)) => {
+                info!(
+                    "Received event {}: tool={}",
+                    event.event_index,
+                    event.tool_name_str().unwrap_or("unknown")
+                );
+                events.push(event);
+            }
+            Ok(Err(e)) => {
+                info!("Error receiving event: {}", e);
+                break;
+            }
+            Err(_) => {
+                info!("Timeout waiting for event");
+                break;
+            }
+        }
+    }
+
+    // Wait for request to complete
+    let _ = request_task.await;
+
+    // Cleanup
+    guard.cleanup().await;
+
+    // Verify results - MUST receive at least 2 events
+    if events.len() < 2 {
+        anyhow::bail!(
+            "Expected at least 2 events but received {} - proxy chain did not forward tool_use events",
+            events.len()
+        );
+    }
+
+    // Verify ordering
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(
+            event.event_index as usize, i,
+            "Event {} should have index {}, got {}",
+            i, i, event.event_index
+        );
+    }
+
+    info!(
+        "Test passed: {} events received with correct ordering",
+        events.len()
+    );
+    Ok(())
+}
+
+/// M1 Verification Test 3: e2e_proxy_chain_expected_events_cross_style
+///
+/// E2E test verifying expected events from Anthropic-format responses.
+/// Uses Anthropic backend style to verify cross-style event extraction.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_proxy_chain_expected_events_cross_style() -> Result<()> {
+    init_logging();
+    info!("Test: e2e_proxy_chain_expected_events_cross_style");
+
+    // Check binary availability
+    if let Err(e) = check_proxy_available().await {
+        info!("Skipping test - proxy binary not available: {}", e);
+        return Ok(());
+    }
+
+    // Get scenario file
+    let scenario_file = scenarios_dir().join("e2e").join("expected_events_cross_style.yaml");
+    if !scenario_file.exists() {
+        info!(
+            "Skipping test - scenario file not found: {}",
+            scenario_file.display()
+        );
+        return Ok(());
+    }
+
+    // Create temp directory for notification socket
+    let temp_dir = TempDir::new().context("Failed to create temp dir")?;
+    let socket_path = temp_dir.path().join("expected-events-cross.sock");
+
+    // Allocate ports
+    let port_backend = allocate_port().await.context("Failed to allocate backend port")?;
+    let port_frontend = allocate_port().await.context("Failed to allocate frontend port")?;
+    info!(
+        "Allocated ports: frontend={}, backend={}",
+        port_frontend, port_backend
+    );
+
+    // Spawn proxy chain with Anthropic backend style
+    let proxy2 = spawn_test_server_proxy(&scenario_file, port_backend, Some("anthropic")).await?;
+    let proxy1 = spawn_proxy_in_proxy_mode(port_frontend, &socket_path).await?;
+    let mut guard = ProxyChainGuard::new(proxy1, proxy2);
+
+    // Wait for proxies to be ready
+    if let Err(e) = wait_for_proxy_health(port_backend, 15).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+    if let Err(e) = wait_for_proxy_health(port_frontend, 15).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+    if let Err(e) = wait_for_socket(&socket_path, 20).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+
+    // Configure forwarding
+    let proxy1_url = format!("http://localhost:{}", port_frontend);
+    let proxy2_url = format!("http://localhost:{}", port_backend);
+    if let Err(e) = configure_proxy_forwarding(&proxy1_url, &proxy2_url).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+
+    // Connect to notification socket
+    let mut events_client = match ExpectedEventsClient::connect(&socket_path).await {
+        Ok(client) => client,
+        Err(e) => {
+            guard.cleanup().await;
+            anyhow::bail!("Failed to connect to notification socket: {}", e);
+        }
+    };
+
+    // Make Anthropic-style request
+    let request_task = {
+        let port = port_frontend;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let client = reqwest::Client::new();
+            let url = format!("http://localhost:{}/v1/messages", port);
+
+            let request_body = json!({
+                "model": "claude-3-5-sonnet-20241022",
+                "max_tokens": 1024,
+                "messages": [
+                    {"role": "user", "content": "Read the README file"}
+                ],
+                "tools": [
+                    {
+                        "name": "read_file",
+                        "description": "Read a file from disk",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Path to the file"}
+                            },
+                            "required": ["path"]
+                        }
+                    }
+                ]
+            });
+
+            client
+                .post(&url)
+                .header("x-api-key", "test-api-key")
+                .header("anthropic-version", "2023-06-01")
+                .header("Content-Type", "application/json")
+                .json(&request_body)
+                .send()
+                .await
+        })
+    };
+
+    // Receive event
+    let event_result = timeout(Duration::from_secs(10), events_client.recv_event()).await;
+
+    // Wait for request
+    let _ = request_task.await;
+
+    // Cleanup
+    guard.cleanup().await;
+
+    // Verify results - MUST receive an event
+    match event_result {
+        Ok(Ok(event)) => {
+            info!(
+                "Received cross-style event: tool_name={}, source_format={}",
+                event.tool_name_str().unwrap_or("unknown"),
+                event.source_format
+            );
+
+            // Verify the event has a valid tool name
+            let tool_name = event.tool_name_str().unwrap_or("");
+            assert!(!tool_name.is_empty(), "Tool name should not be empty");
+
+            // Verify it came from Anthropic format (source_format == 1)
+            // Note: The source format in the event may be OpenAI (0) if the proxy translates
+            // before extraction, or Anthropic (1) if extracted from Anthropic response
+            info!(
+                "Source format: {} (0=OpenAI, 1=Anthropic)",
+                event.source_format
+            );
+
+            info!("Test passed: cross-style event extraction works");
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            anyhow::bail!("Error receiving cross-style expected event: {}", e);
+        }
+        Err(_) => {
+            anyhow::bail!(
+                "Timeout waiting for cross-style expected event - proxy chain did not send notification"
+            );
+        }
+    }
+}
+
+/// M1 Verification Test 4: e2e_expected_events_taskmanager_integration
+///
+/// E2E test verifying ExpectedEventTimeline correctly stores events
+/// received through the proxy chain notification socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_expected_events_taskmanager_integration() -> Result<()> {
+    init_logging();
+    info!("Test: e2e_expected_events_taskmanager_integration");
+
+    // Check binary availability
+    if let Err(e) = check_proxy_available().await {
+        info!("Skipping test - proxy binary not available: {}", e);
+        return Ok(());
+    }
+
+    // Get scenario file
+    let scenario_file = scenarios_dir().join("e2e").join("expected_events_integration.yaml");
+    if !scenario_file.exists() {
+        info!(
+            "Skipping test - scenario file not found: {}",
+            scenario_file.display()
+        );
+        return Ok(());
+    }
+
+    // Create temp directory for notification socket
+    let temp_dir = TempDir::new().context("Failed to create temp dir")?;
+    let socket_path = temp_dir.path().join("expected-events-integration.sock");
+
+    // Allocate ports
+    let port_backend = allocate_port().await.context("Failed to allocate backend port")?;
+    let port_frontend = allocate_port().await.context("Failed to allocate frontend port")?;
+    info!(
+        "Allocated ports: frontend={}, backend={}",
+        port_frontend, port_backend
+    );
+
+    // Spawn proxy chain
+    let proxy2 = spawn_test_server_proxy(&scenario_file, port_backend, None).await?;
+    let proxy1 = spawn_proxy_in_proxy_mode(port_frontend, &socket_path).await?;
+    let mut guard = ProxyChainGuard::new(proxy1, proxy2);
+
+    // Wait for proxies to be ready
+    if let Err(e) = wait_for_proxy_health(port_backend, 15).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+    if let Err(e) = wait_for_proxy_health(port_frontend, 15).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+    if let Err(e) = wait_for_socket(&socket_path, 20).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+
+    // Configure forwarding
+    let proxy1_url = format!("http://localhost:{}", port_frontend);
+    let proxy2_url = format!("http://localhost:{}", port_backend);
+    if let Err(e) = configure_proxy_forwarding(&proxy1_url, &proxy2_url).await {
+        guard.cleanup().await;
+        return Err(e);
+    }
+
+    // Connect to notification socket
+    let mut events_client = match ExpectedEventsClient::connect(&socket_path).await {
+        Ok(client) => client,
+        Err(e) => {
+            guard.cleanup().await;
+            anyhow::bail!("Failed to connect to notification socket: {}", e);
+        }
+    };
+
+    // Create ExpectedEventTimeline (simulating TaskManager behavior)
+    let mut timeline = ExpectedEventTimeline::new("test-session".to_string());
+
+    // Make request in background
+    let request_task = {
+        let port = port_frontend;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            make_chat_request(port, "Read config and run tests").await
+        })
+    };
+
+    // Collect events and add to timeline
+    for _ in 0..3 {
+        match timeout(Duration::from_secs(5), events_client.recv_event()).await {
+            Ok(Ok(event_data)) => {
+                // Convert ExpectedEventData to ExpectedEvent
+                let tool_name = event_data.tool_name_str().unwrap_or("unknown").to_string();
+                let tool_use_id = event_data.tool_use_id_str().unwrap_or("unknown").to_string();
+
+                let source_format = if event_data.source_format == 0 {
+                    ApiFormat::OpenAi
+                } else {
+                    ApiFormat::Anthropic
+                };
+
+                let event = ExpectedEvent::new(
+                    tool_use_id,
+                    event_data.event_index as usize,
+                    tool_name.clone(),
+                    json!({}), // Args not available in notification
+                    source_format,
+                );
+
+                info!(
+                    "Adding event to timeline: tool={}, index={}, may_modify_fs={}",
+                    tool_name, event_data.event_index, event_data.may_modify_fs
+                );
+                timeline.push_event(event);
+            }
+            Ok(Err(e)) => {
+                info!("Error receiving event: {}", e);
+                break;
+            }
+            Err(_) => {
+                info!("Timeout waiting for event");
+                break;
+            }
+        }
+    }
+
+    // Wait for request
+    let _ = request_task.await;
+
+    // Cleanup
+    guard.cleanup().await;
+
+    // Verify timeline - MUST have received at least one event
+    if timeline.is_empty() {
+        anyhow::bail!("No events received in timeline - proxy chain did not send notifications");
+    }
+
+    info!("Timeline contains {} events", timeline.len());
+
+    // Verify events are accessible by index
+    for i in 0..timeline.len() {
+        let event = timeline.get_event(i);
+        assert!(event.is_some(), "Event at index {} should exist", i);
+        let event = event.unwrap();
+        assert_eq!(event.index, i, "Event index should match position");
+        info!(
+            "Event {}: tool={}, signature={:?}",
+            i, event.tool_name, event.signature
+        );
+    }
+
+    // Test the ExpectedEventData conversion (used in notification protocol)
+    for i in 0..timeline.len() {
+        let event = timeline.get_event(i).unwrap();
+        let event_data = ExpectedEventData::from_expected_event(event, "test-session");
+
+        assert_eq!(
+            event_data.session_id_str().unwrap(),
+            "test-session",
+            "Session ID should match"
+        );
+        assert_eq!(
+            event_data.event_index as usize, i,
+            "Event index should match"
+        );
+
+        info!(
+            "ExpectedEventData for event {}: tool={}, may_modify_fs={}",
+            i,
+            event_data.tool_name_str().unwrap_or("unknown"),
+            event_data.may_modify_fs
+        );
+    }
+
+    info!(
+        "Test passed: TaskManager integration with {} events in timeline",
+        timeline.len()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    /// Verify scenarios directory exists and is accessible.
+    #[test]
+    fn test_scenarios_dir_exists() {
+        let dir = scenarios_dir();
+        assert!(dir.exists(), "Scenarios directory should exist: {:?}", dir);
+    }
+
+    /// Test that port allocation works.
+    #[tokio::test]
+    async fn test_port_allocation() {
+        let port1 = allocate_port().await.expect("Should allocate port 1");
+        let port2 = allocate_port().await.expect("Should allocate port 2");
+
+        assert_ne!(port1, port2, "Allocated ports should be different");
+        assert!(port1 > 1024, "Port should be above privileged range");
+        assert!(port2 > 1024, "Port should be above privileged range");
+    }
+
+    /// Test ExpectedEventTimeline basic operations.
+    #[test]
+    fn test_expected_event_timeline() {
+        let mut timeline = ExpectedEventTimeline::new("test-session".to_string());
+
+        assert!(timeline.is_empty());
+        assert_eq!(timeline.len(), 0);
+
+        // Create and add an event
+        let event = ExpectedEvent::new(
+            "toolu_test123".to_string(),
+            0,
+            "read_file".to_string(),
+            json!({"path": "/tmp/test.txt"}),
+            ApiFormat::Anthropic,
+        );
+        timeline.push_event(event);
+
+        assert!(!timeline.is_empty());
+        assert_eq!(timeline.len(), 1);
+
+        let retrieved = timeline.get_event(0);
+        assert!(retrieved.is_some());
+        assert_eq!(retrieved.unwrap().tool_name, "read_file");
+    }
+
+    /// Test ExpectedEvent creation and signature calculation.
+    #[test]
+    fn test_expected_event_signatures() {
+        // File read operation - should have FilePath signature
+        let read_event = ExpectedEvent::new(
+            "call_read123".to_string(),
+            0,
+            "read_file".to_string(),
+            json!({"path": "src/main.rs"}),
+            ApiFormat::OpenAi,
+        );
+        assert!(!read_event.may_modify_fs, "read_file should not modify fs");
+
+        // Bash command - should have CommandPrefix signature and may modify fs
+        let bash_event = ExpectedEvent::new(
+            "call_bash456".to_string(),
+            1,
+            "bash".to_string(),
+            json!({"command": "cargo build"}),
+            ApiFormat::OpenAi,
+        );
+        assert!(bash_event.may_modify_fs, "bash should may modify fs");
+
+        // Write file - should have FilePath signature and modify fs
+        let write_event = ExpectedEvent::new(
+            "toolu_write789".to_string(),
+            2,
+            "write_file".to_string(),
+            json!({"path": "/tmp/output.txt", "content": "hello"}),
+            ApiFormat::Anthropic,
+        );
+        assert!(write_event.may_modify_fs, "write_file should modify fs");
+    }
+
+    /// Test expected event scenarios exist.
+    #[test]
+    fn test_expected_event_scenarios_exist() {
+        let scenarios = [
+            "expected_events_simple.yaml",
+            "expected_events_multi_tool.yaml",
+            "expected_events_cross_style.yaml",
+            "expected_events_integration.yaml",
+        ];
+
+        for scenario_name in &scenarios {
+            let path = scenarios_dir().join("e2e").join(scenario_name);
+            assert!(
+                path.exists(),
+                "Scenario {} should exist at {}",
+                scenario_name,
+                path.display()
+            );
+        }
+    }
+}

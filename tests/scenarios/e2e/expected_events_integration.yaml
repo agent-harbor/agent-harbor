@@ -1,0 +1,40 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# E2E scenario for expected events TaskManager integration test (M1)
+# This scenario provides tool_use blocks for testing the full integration
+# where events flow through the notification socket to TaskManager and
+# populate an ExpectedEventTimeline.
+# Note: No sessionStart boundary - direct playback mode
+
+name: Expected Events Integration
+description: Scenario for TaskManager integration testing with expected events
+tags: [e2e, m1, expected_events, taskmanager, integration]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read config and run tests'
+        expectedResponse:
+          stopReason: tool_use
+  # First tool_use: read_file (non-modifying)
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll read the config first, then run the tests."
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: toolu_int_001
+      args:
+        path: 'config.toml'
+      status: ok
+      result: '[config]\ntest = true'
+  # Second tool_use: runCmd (modifying)
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: toolu_int_002
+      args:
+        cmd: 'cargo test'
+      status: ok
+      result: 'test result: ok. 10 passed; 0 failed'
+expect:
+  stopReason: tool_use

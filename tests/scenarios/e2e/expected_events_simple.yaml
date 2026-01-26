@@ -1,0 +1,31 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# E2E scenario for expected events simple test (M1)
+# This scenario provides a single tool_use response that will be extracted
+# by the proxy's expected events system.
+# Note: No sessionStart boundary - direct playback mode
+
+name: Expected Events Simple
+description: Simple scenario with single tool_use for expected events testing
+tags: [e2e, m1, expected_events]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read the file config.toml'
+        expectedResponse:
+          stopReason: tool_use
+  # LLM response with a single tool_use block
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll read that file for you."
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: toolu_simple_001
+      args:
+        path: 'config.toml'
+      status: ok
+      result: '[file contents]'
+expect:
+  stopReason: tool_use

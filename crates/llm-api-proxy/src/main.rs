@@ -4,6 +4,7 @@
 //! LLM API Proxy - Library usage and test server
 
 use axum::extract::Path;
+use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{
@@ -316,15 +317,16 @@ async fn run_proxy_server(
     let app = Router::new()
         .route(
             "/v1/chat/completions",
-            post(move |body| {
-                handle_chat_completion(proxy_for_chat.clone(), body, event_tx_chat.clone())
+            post(move |headers: HeaderMap, body| {
+                handle_chat_completion(proxy_for_chat.clone(), headers, body, event_tx_chat.clone())
             }),
         )
         .route(
             "/v1/responses",
-            post(move |body| {
+            post(move |headers: HeaderMap, body| {
                 handle_openai_responses(
                     proxy_for_responses.clone(),
+                    headers,
                     body,
                     event_tx_responses.clone(),
                 )
@@ -338,9 +340,10 @@ async fn run_proxy_server(
         )
         .route(
             "/v1/messages",
-            post(move |body| {
+            post(move |headers: HeaderMap, body| {
                 handle_anthropic_messages(
                     proxy_for_messages.clone(),
+                    headers,
                     body,
                     event_tx_messages.clone(),
                 )
@@ -462,11 +465,15 @@ async fn run_test_server(
     let app = Router::new()
         .route(
             "/v1/chat/completions",
-            post(move |body| handle_chat_completion(proxy_for_chat.clone(), body, None)),
+            post(move |headers: HeaderMap, body| {
+                handle_chat_completion(proxy_for_chat.clone(), headers, body, None)
+            }),
         )
         .route(
             "/v1/responses",
-            post(move |body| handle_openai_responses(proxy_for_responses.clone(), body, None)),
+            post(move |headers: HeaderMap, body| {
+                handle_openai_responses(proxy_for_responses.clone(), headers, body, None)
+            }),
         )
         .route(
             "/v1/responses/{id}/events",
@@ -476,7 +483,9 @@ async fn run_test_server(
         )
         .route(
             "/v1/messages",
-            post(move |body| handle_anthropic_messages(proxy_for_messages.clone(), body, None)),
+            post(move |headers: HeaderMap, body| {
+                handle_anthropic_messages(proxy_for_messages.clone(), headers, body, None)
+            }),
         )
         .route("/health", axum::routing::get(|| async { "OK" }))
         .fallback(|req: axum::http::Request<axum::body::Body>| async move {
@@ -527,6 +536,27 @@ fn proxy_response_to_axum_response(response: ProxyResponse) -> Response {
     axum::response::Json(response.payload).into_response()
 }
 
+/// Convert Axum HeaderMap to HashMap for use in ProxyRequest.
+///
+/// Extracts relevant headers for API key lookup and authentication.
+/// Header names are converted to lowercase for case-insensitive matching.
+fn extract_headers_for_proxy(headers: &HeaderMap) -> std::collections::HashMap<String, String> {
+    let mut result = std::collections::HashMap::new();
+
+    // Extract headers that are relevant for session lookup and authentication
+    let relevant_headers = ["authorization", "api-key", "x-api-key", "anthropic-version"];
+
+    for header_name in relevant_headers {
+        if let Some(value) = headers.get(header_name) {
+            if let Ok(value_str) = value.to_str() {
+                result.insert(header_name.to_string(), value_str.to_string());
+            }
+        }
+    }
+
+    result
+}
+
 /// Handle OpenAI chat completion requests.
 ///
 /// When `event_tx` is provided, this handler extracts tool_use blocks from the
@@ -535,6 +565,7 @@ fn proxy_response_to_axum_response(response: ProxyResponse) -> Response {
 /// anticipated filesystem modifications.
 async fn handle_chat_completion(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    headers: HeaderMap,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
     event_tx: EventSender,
 ) -> Response {
@@ -548,6 +579,9 @@ async fn handle_chat_completion(
         llm_api_proxy::proxy::ProxyMode::Live
     };
 
+    // Extract relevant headers for session lookup
+    let request_headers = extract_headers_for_proxy(&headers);
+
     // Create a proxy request from the incoming body
     let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
@@ -555,7 +589,7 @@ async fn handle_chat_completion(
         client_format: llm_api_proxy::converters::ApiFormat::OpenAI,
         mode,
         payload: body,
-        headers: std::collections::HashMap::new(), // TODO: Extract headers from request
+        headers: request_headers,
         request_id: request_id.clone(),
         streaming,
     };
@@ -759,6 +793,7 @@ async fn handle_end_session(
 /// See: https://platform.openai.com/docs/api-reference/responses-streaming
 async fn handle_openai_responses(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    headers: HeaderMap,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
     event_tx: EventSender,
 ) -> Response {
@@ -772,6 +807,9 @@ async fn handle_openai_responses(
         llm_api_proxy::proxy::ProxyMode::Live
     };
 
+    // Extract relevant headers for session lookup
+    let request_headers = extract_headers_for_proxy(&headers);
+
     // OpenAI Responses API always uses streaming
     let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(true);
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
@@ -779,7 +817,7 @@ async fn handle_openai_responses(
         client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
         mode,
         payload: body,
-        headers: std::collections::HashMap::new(),
+        headers: request_headers,
         request_id: request_id.clone(),
         streaming,
     };
@@ -865,6 +903,7 @@ async fn handle_openai_responses_stream(
 /// response to the client.
 async fn handle_anthropic_messages(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    headers: HeaderMap,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
     event_tx: EventSender,
 ) -> Response {
@@ -878,6 +917,9 @@ async fn handle_anthropic_messages(
         llm_api_proxy::proxy::ProxyMode::Live
     };
 
+    // Extract relevant headers for session lookup
+    let request_headers = extract_headers_for_proxy(&headers);
+
     // Create a proxy request from the incoming body
     let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
@@ -885,7 +927,7 @@ async fn handle_anthropic_messages(
         client_format: llm_api_proxy::converters::ApiFormat::Anthropic,
         mode,
         payload: body,
-        headers: std::collections::HashMap::new(), // TODO: Extract headers from request
+        headers: request_headers,
         request_id: request_id.clone(),
         streaming,
     };

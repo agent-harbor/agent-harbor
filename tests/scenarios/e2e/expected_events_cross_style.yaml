@@ -1,0 +1,32 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# E2E scenario for expected events cross-style test (M1)
+# This scenario is designed to be served in Anthropic format (via --backend-style anthropic)
+# but consumed by an agent using OpenAI format. The expected events extraction
+# should work on the response regardless of format translation.
+# Note: No sessionStart boundary - direct playback mode
+
+name: Expected Events Cross-Style
+description: Anthropic-format scenario for cross-style expected events testing
+tags: [e2e, m1, expected_events, cross_style, anthropic]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read the README file'
+        expectedResponse:
+          stopReason: tool_use
+  # LLM response with tool_use block (will be in Anthropic format internally)
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll read the README file for you."
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: toolu_cross_001
+      args:
+        path: 'README.md'
+      status: ok
+      result: '# Project README\n\nThis is a test project.'
+expect:
+  stopReason: tool_use

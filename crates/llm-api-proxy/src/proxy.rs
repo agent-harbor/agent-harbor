@@ -445,8 +445,17 @@ impl LlmApiProxy {
             return self.send_openrouter_request(provider, request).await;
         }
 
-        // Default HTTP implementation for other providers
-        let url = format!("{}/chat/completions", provider.base_url);
+        // Construct URL: if base_url already contains a path (e.g., /v1), use it directly
+        // Otherwise, append the standard /chat/completions path for OpenAI-compatible APIs
+        let url = if provider.base_url.contains("/v1") || provider.base_url.ends_with('/') {
+            format!(
+                "{}chat/completions",
+                provider.base_url.trim_end_matches('/').to_string() + "/"
+            )
+        } else {
+            // For base URLs without /v1, try adding /v1/chat/completions for OpenAI compatibility
+            format!("{}/v1/chat/completions", provider.base_url)
+        };
 
         let mut request_builder =
             self.http_client.post(&url).header("Content-Type", "application/json");
