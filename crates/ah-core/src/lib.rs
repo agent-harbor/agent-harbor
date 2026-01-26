@@ -19,6 +19,7 @@ pub mod editor;
 pub mod error;
 pub mod event_matching;
 pub mod expected_events;
+pub mod expected_events_client;
 pub mod local_branches_enumerator;
 pub mod local_repositories_enumerator;
 pub mod local_task_manager;
@@ -146,6 +147,17 @@ pub use observed_events::{
 /// from LLM responses BEFORE the agent executes them, enabling predictive filtering
 /// and verification.
 pub use expected_events::{ApiFormat, ExpectedEvent, ExpectedEventTimeline, ToolArgsSignature};
+
+/// Client for receiving expected event notifications from llm-api-proxy.
+///
+/// This module provides a client that connects to the notification socket and
+/// receives events as they are extracted from LLM responses.
+pub use expected_events_client::{
+    ExpectedEventData as ClientExpectedEventData,
+    ExpectedEventRequest as ClientExpectedEventRequest,
+    ExpectedEventResponse as ClientExpectedEventResponse, ExpectedEventsClient,
+    ExpectedEventsClientError,
+};
 
 /// Event matching infrastructure for correlating expected and observed events.
 ///

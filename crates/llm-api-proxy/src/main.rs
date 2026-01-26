@@ -12,6 +12,7 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use futures::stream;
+use llm_api_proxy::notification_socket::NotificationSocketServer;
 use llm_api_proxy::proxy::ProxyResponse;
 use llm_api_proxy::proxy::{ModelMapping, ProviderDefinition};
 use llm_api_proxy::{LlmApiProxy, ProxyConfig};
@@ -19,6 +20,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
+use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 
 #[derive(Parser)]
@@ -64,6 +66,12 @@ enum Commands {
         /// Minimize JSON logs (default: false, pretty-print by default)
         #[arg(long)]
         minimize_logs: bool,
+
+        /// Unix socket path for sending expected event notifications.
+        /// When set, the proxy extracts tool_use blocks from LLM responses
+        /// and broadcasts them to connected clients.
+        #[arg(long = "notification-socket")]
+        notification_socket: Option<PathBuf>,
     },
     /// Run a test server for integration testing
     TestServer {
@@ -133,6 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             log_body,
             log_responses,
             minimize_logs,
+            notification_socket,
         } => {
             run_proxy_server(
                 port,
@@ -143,6 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 log_body,
                 log_responses,
                 minimize_logs,
+                notification_socket,
             )
             .await?;
         }
@@ -192,6 +202,7 @@ async fn run_proxy_server(
     log_body: bool,
     log_responses: bool,
     minimize_logs: bool,
+    notification_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy server on port {}", port);
     tracing::info!("Mode: Live proxy to real LLM APIs");
@@ -260,6 +271,35 @@ async fn run_proxy_server(
         }
     };
     let proxy = std::sync::Arc::new(tokio::sync::RwLock::new(proxy));
+
+    // Start notification socket server if configured
+    // The event sender can be used to broadcast expected events to connected clients
+    let _notification_event_tx: Option<broadcast::Sender<llm_api_proxy::ExpectedEventData>> =
+        if let Some(socket_path) = notification_socket {
+            tracing::info!("Starting notification socket server at {:?}", socket_path);
+            match NotificationSocketServer::bind(&socket_path).await {
+                Ok(server) => {
+                    let event_tx = server.event_sender();
+                    // Spawn server task in background
+                    tokio::spawn(async move {
+                        if let Err(e) = server.run().await {
+                            tracing::error!("Notification socket server error: {}", e);
+                        }
+                    });
+                    Some(event_tx)
+                }
+                Err(e) => {
+                    tracing::error!("Failed to bind notification socket: {}", e);
+                    return Err(e.into());
+                }
+            }
+        } else {
+            None
+        };
+
+    // TODO: Pass _notification_event_tx to request handlers to broadcast expected events
+    // when tool_use blocks are extracted from LLM responses. This will be implemented
+    // in M1.3 (Integrate Event Extraction with Proxy Response Path).
 
     // Create Axum router for HTTP endpoints (same as test server)
     let proxy_for_chat = proxy.clone();

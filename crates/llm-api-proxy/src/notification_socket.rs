@@ -57,13 +57,22 @@
 //! let encoded = request.as_ssz_bytes();
 //! ```
 
-use ssz_derive::{Decode, Encode};
+use ssz::Encode;
+use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::broadcast;
+use tracing::{debug, error, info, warn};
 
 /// Expected event notification sent from proxy to listeners.
 ///
 /// This is the top-level message type sent over the notification socket.
 /// Each variant represents a different type of notification.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 #[ssz(enum_behaviour = "union")]
 pub enum ExpectedEventRequest {
     /// A new expected event was extracted from an LLM response.
@@ -79,7 +88,7 @@ pub enum ExpectedEventRequest {
 /// This structure contains all the information needed for listeners to
 /// understand what tool execution is expected and whether it may modify
 /// the filesystem.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct ExpectedEventData {
     /// Session identifier (UTF-8 encoded)
     pub session_id: Vec<u8>,
@@ -115,7 +124,7 @@ pub struct ExpectedEventData {
 }
 
 /// Response from listeners acknowledging expected event notifications.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 #[ssz(enum_behaviour = "union")]
 pub enum ExpectedEventResponse {
     /// Acknowledgement of a received event.
@@ -209,10 +218,257 @@ impl ExpectedEventData {
     }
 }
 
+/// Server that sends expected event notifications to connected clients.
+///
+/// The server listens on a Unix domain socket and broadcasts expected events
+/// to all connected clients. Events are sent in length-prefixed SSZ format.
+///
+/// # Protocol
+///
+/// The wire protocol uses length-prefixed SSZ encoding:
+/// - Message format: [4-byte little-endian length][raw SSZ bytes]
+/// - Server sends `ExpectedEventRequest` messages
+/// - Clients respond with `ExpectedEventResponse` messages
+///
+/// # Example
+///
+/// ```rust,ignore
+/// use llm_api_proxy::notification_socket::NotificationSocketServer;
+/// use std::path::Path;
+///
+/// // Create and start the server
+/// let server = NotificationSocketServer::bind(Path::new("/tmp/llm-proxy-events.sock")).await?;
+/// let event_tx = server.event_sender();
+///
+/// // Spawn the server task
+/// tokio::spawn(async move {
+///     server.run().await.unwrap();
+/// });
+///
+/// // Send events from elsewhere in the application
+/// let event_data = ExpectedEventData { /* ... */ };
+/// event_tx.send(event_data)?;
+/// ```
+pub struct NotificationSocketServer {
+    /// Unix socket listener for accepting client connections
+    listener: UnixListener,
+    /// Broadcast channel for publishing events to all connection handlers
+    event_tx: broadcast::Sender<ExpectedEventData>,
+    /// Shutdown flag for graceful termination
+    shutdown: Arc<AtomicBool>,
+    /// Path to the socket file (for cleanup)
+    socket_path: std::path::PathBuf,
+}
+
+impl NotificationSocketServer {
+    /// Create a new notification socket server at the given path.
+    ///
+    /// This binds to the specified Unix socket path. If a socket already exists
+    /// at the path, it will be removed before binding.
+    ///
+    /// # Arguments
+    ///
+    /// * `socket_path` - Path where the Unix socket will be created
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The parent directory doesn't exist and can't be created
+    /// - The socket can't be bound (e.g., permission issues)
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let server = NotificationSocketServer::bind(Path::new("/tmp/events.sock")).await?;
+    /// ```
+    pub async fn bind(socket_path: &Path) -> Result<Self, io::Error> {
+        // Remove existing socket if present (stale from previous run)
+        if socket_path.exists() {
+            let _ = std::fs::remove_file(socket_path);
+        }
+
+        // Create parent directory if needed
+        if let Some(parent) = socket_path.parent() {
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        let listener = UnixListener::bind(socket_path)?;
+        // 256 channel capacity provides good buffer for bursty tool calls
+        let (event_tx, _) = broadcast::channel(256);
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        info!("Notification socket server bound to {:?}", socket_path);
+
+        Ok(Self {
+            listener,
+            event_tx,
+            shutdown,
+            socket_path: socket_path.to_path_buf(),
+        })
+    }
+
+    /// Get a sender for publishing events to connected clients.
+    ///
+    /// The returned sender can be cloned and used from multiple tasks to
+    /// publish events. Events are broadcast to all connected clients.
+    ///
+    /// # Returns
+    ///
+    /// A broadcast sender that can be used to publish `ExpectedEventData` events.
+    pub fn event_sender(&self) -> broadcast::Sender<ExpectedEventData> {
+        self.event_tx.clone()
+    }
+
+    /// Run the server, accepting connections and forwarding events.
+    ///
+    /// This method runs until the server is shut down. It accepts incoming
+    /// connections and spawns handler tasks for each client.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the listener encounters an unrecoverable error.
+    pub async fn run(self) -> Result<(), io::Error> {
+        info!("Notification socket server starting accept loop");
+
+        loop {
+            if self.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+
+            tokio::select! {
+                accept_result = self.listener.accept() => {
+                    match accept_result {
+                        Ok((stream, _addr)) => {
+                            debug!("Notification socket accepted new connection");
+                            let event_rx = self.event_tx.subscribe();
+                            let shutdown = self.shutdown.clone();
+
+                            tokio::spawn(async move {
+                                if let Err(e) = handle_client_connection(stream, event_rx, shutdown).await {
+                                    // Don't log connection reset as error - it's normal when client disconnects
+                                    if e.kind() != io::ErrorKind::ConnectionReset {
+                                        error!("Error handling notification client: {}", e);
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            error!("Error accepting notification connection: {}", e);
+                            // Continue accepting on transient errors
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {
+                    // Periodic check for shutdown flag
+                }
+            }
+        }
+
+        // Cleanup socket file
+        let _ = std::fs::remove_file(&self.socket_path);
+        info!("Notification socket server shut down");
+
+        Ok(())
+    }
+
+    /// Signal the server to shut down.
+    ///
+    /// This sets the shutdown flag, which will cause the `run` method to
+    /// complete after the current accept timeout.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Handle a single client connection.
+///
+/// Receives events from the broadcast channel and forwards them to the client
+/// using length-prefixed SSZ encoding. Optionally waits for acknowledgments.
+async fn handle_client_connection(
+    stream: UnixStream,
+    mut event_rx: broadcast::Receiver<ExpectedEventData>,
+    shutdown: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let mut reader = BufReader::new(stream);
+
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // Wait for an event to send
+        let event = match event_rx.recv().await {
+            Ok(event) => event,
+            Err(broadcast::error::RecvError::Lagged(count)) => {
+                // Client is too slow, skip missed events
+                warn!("Notification client lagged, missed {} events", count);
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                // Channel closed, server is shutting down
+                break;
+            }
+        };
+
+        // Wrap in ExpectedEventRequest
+        let request = ExpectedEventRequest::Event(event);
+
+        // Encode to SSZ
+        let request_bytes = request.as_ssz_bytes();
+        let request_len = request_bytes.len() as u32;
+
+        // Send length-prefixed message
+        let stream = reader.get_mut();
+        stream.write_all(&request_len.to_le_bytes()).await?;
+        stream.write_all(&request_bytes).await?;
+        stream.flush().await?;
+
+        // Optionally read acknowledgment (non-blocking with timeout)
+        // For now, we use fire-and-forget semantics for performance
+        // A full implementation would wait for acks with timeout
+    }
+
+    Ok(())
+}
+
+/// Send an expected event through the broadcast channel.
+///
+/// This is a convenience function for publishing events. It handles the
+/// case where there are no subscribers (which returns an error from send).
+///
+/// # Arguments
+///
+/// * `tx` - The broadcast sender from `NotificationSocketServer::event_sender()`
+/// * `event` - The event data to send
+///
+/// # Returns
+///
+/// `Ok(())` if the event was sent successfully or if there are no subscribers.
+/// `Err` is never returned since no-subscriber is treated as success.
+pub fn send_expected_event(
+    tx: &broadcast::Sender<ExpectedEventData>,
+    event: ExpectedEventData,
+) -> Result<(), broadcast::error::SendError<ExpectedEventData>> {
+    match tx.send(event) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // No subscribers is not an error condition - just means nobody is listening
+            if tx.receiver_count() == 0 {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ssz::{Decode, Encode};
+    use ssz::Decode;
+    use tokio::io::AsyncReadExt;
 
     /// Test SSZ encoding and decoding of ExpectedEventData.
     #[test]
@@ -411,5 +667,143 @@ mod tests {
         // The total data size is around 60 bytes, SSZ adds minimal overhead
         assert!(encoded.len() < 200, "Encoded size should be compact");
         assert!(encoded.len() > 50, "Encoded size should contain all data");
+    }
+
+    /// Test that NotificationSocketServer can bind to a socket path.
+    #[tokio::test]
+    async fn test_notification_socket_server_bind() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let socket_path = temp_dir.path().join("test-events.sock");
+
+        // Server should bind successfully
+        let server = NotificationSocketServer::bind(&socket_path)
+            .await
+            .expect("Failed to bind server");
+
+        // Socket file should exist
+        assert!(socket_path.exists(), "Socket file should exist after bind");
+
+        // Get a sender - should work
+        let _sender = server.event_sender();
+
+        // Shutdown and cleanup
+        server.shutdown();
+    }
+
+    /// Test that binding to an existing socket replaces it.
+    #[tokio::test]
+    async fn test_notification_socket_server_replaces_existing() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let socket_path = temp_dir.path().join("test-events-replace.sock");
+
+        // Create first server
+        let server1 = NotificationSocketServer::bind(&socket_path)
+            .await
+            .expect("Failed to bind first server");
+        server1.shutdown();
+
+        // Creating second server should succeed (replaces stale socket)
+        let server2 = NotificationSocketServer::bind(&socket_path)
+            .await
+            .expect("Failed to bind second server (should replace existing)");
+        server2.shutdown();
+    }
+
+    /// Test server-client roundtrip communication.
+    #[tokio::test]
+    async fn test_notification_socket_roundtrip() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let socket_path = temp_dir.path().join("test-roundtrip.sock");
+
+        // Create and start server
+        let server = NotificationSocketServer::bind(&socket_path)
+            .await
+            .expect("Failed to bind server");
+        let event_tx = server.event_sender();
+
+        // Start server in background
+        let server_handle = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+
+        // Give server time to start accepting
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+        // Connect a client
+        let mut client = UnixStream::connect(&socket_path).await.expect("Failed to connect client");
+
+        // Wait for the server to accept the connection and set up the subscriber.
+        // The connection handler spawns a task that subscribes to the broadcast channel.
+        // We need to give it time to subscribe before sending events.
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+        // Create test event
+        let test_event = ExpectedEventData {
+            session_id: b"test-session".to_vec(),
+            event_index: 0,
+            tool_name: b"read_file".to_vec(),
+            tool_use_id: b"toolu_roundtrip".to_vec(),
+            signature_type: signature_types::FILE_PATH,
+            signature_value: b"test.rs".to_vec(),
+            may_modify_fs: false,
+            source_format: source_formats::ANTHROPIC,
+            received_at_ns: 1_000_000_000,
+        };
+
+        // Send event - there should now be a subscriber
+        let send_result = event_tx.send(test_event.clone());
+        assert!(
+            send_result.is_ok(),
+            "Failed to send event: {:?}",
+            send_result.err()
+        );
+
+        // Read from client
+        let mut len_buf = [0u8; 4];
+        client.read_exact(&mut len_buf).await.expect("Failed to read length");
+        let msg_len = u32::from_le_bytes(len_buf) as usize;
+
+        let mut msg_buf = vec![0u8; msg_len];
+        client.read_exact(&mut msg_buf).await.expect("Failed to read message");
+
+        // Decode and verify
+        let request =
+            ExpectedEventRequest::from_ssz_bytes(&msg_buf).expect("Failed to decode request");
+
+        match request {
+            ExpectedEventRequest::Event(data) => {
+                assert_eq!(data.session_id, test_event.session_id);
+                assert_eq!(data.tool_name, test_event.tool_name);
+                assert_eq!(data.tool_use_id, test_event.tool_use_id);
+                assert_eq!(data.event_index, test_event.event_index);
+            }
+            _ => panic!("Expected Event variant"),
+        }
+
+        // Cleanup
+        server_handle.abort();
+    }
+
+    /// Test send_expected_event helper function.
+    #[test]
+    fn test_send_expected_event_no_subscribers() {
+        let (tx, _) = broadcast::channel::<ExpectedEventData>(16);
+
+        // Drop the receiver so there are no subscribers
+        let test_event = ExpectedEventData {
+            session_id: b"test".to_vec(),
+            event_index: 0,
+            tool_name: b"test".to_vec(),
+            tool_use_id: b"id".to_vec(),
+            signature_type: 0,
+            signature_value: b"val".to_vec(),
+            may_modify_fs: false,
+            source_format: 0,
+            received_at_ns: 0,
+        };
+
+        // Should succeed even with no subscribers
+        let result = send_expected_event(&tx, test_event);
+        assert!(result.is_ok());
     }
 }
