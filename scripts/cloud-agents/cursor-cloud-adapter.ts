@@ -37,6 +37,10 @@ import type {
   ServiceConfig,
 } from '../cloud-coding-interfaces.js';
 import { CloudCodingAgentError, ErrorCode, TaskStatus } from '../cloud-coding-interfaces.js';
+import { launchPersistentBrowser, getHydrationWaitTime } from './anti-detection.js';
+import { humanTypeText, humanClick, waitRandom } from './human-timing.js';
+import { globalPerformanceMonitor, MetricType } from './performance-monitor.js';
+import { retryWithBackoff, RETRY_PRESETS } from './retry-utils.js';
 
 /**
  * Cursor Cloud configuration
@@ -92,6 +96,8 @@ export class CursorCloudAdapter implements ICloudCodingAgent {
   private browser: Browser | null = null;
   private context: BrowserContext | null = null;
   private page: Page | null = null;
+  private lastAuthCheck: Date | null = null;
+  private authCheckIntervalMs = 300000; // Check auth every 5 minutes
 
   constructor(config?: CursorCloudConfig) {
     // Default configuration
@@ -113,57 +119,83 @@ export class CursorCloudAdapter implements ICloudCodingAgent {
    * Initialize browser and navigate to Cursor agents page
    *
    * This method:
-   * 1. Launches Chromium browser (or reuses existing)
+   * 1. Launches Chromium browser (or reuses existing) with anti-detection measures
    * 2. Creates/reuses persistent context with authentication
-   * 3. Navigates to cursor.com/agents
-   * 4. Checks if user is authenticated
+   * 3. Navigates to cursor.com/agents with retry logic
+   * 4. Waits for JavaScript hydration
+   * 5. Checks if user is authenticated
    *
    * @throws CloudCodingAgentError if browser initialization fails
    */
   private async initBrowser(): Promise<Page> {
-    // Reuse existing page if available
-    if (this.page && this.config.reuseBrowserContext) {
-      try {
-        // Verify page is still valid
-        await this.page.title();
-        return this.page;
-      } catch {
-        // Page is closed or invalid, recreate
-        this.page = null;
-        this.context = null;
-        this.browser = null;
-      }
-    }
+    const endTiming = globalPerformanceMonitor.startTiming(
+      MetricType.NAVIGATION,
+      'Cursor browser init',
+      { service: 'Cursor' },
+    );
 
     try {
-      // Launch browser if needed
-      if (!this.browser) {
-        this.browser = await chromium.launch({
-          headless: this.config.headless,
-        });
+      // Reuse existing page if available
+      if (this.page && this.config.reuseBrowserContext) {
+        try {
+          // Verify page is still valid
+          await this.page.title();
+          endTiming({ success: true });
+          return this.page;
+        } catch {
+          // Page is closed or invalid, recreate
+          this.page = null;
+          this.context = null;
+          this.browser = null;
+        }
       }
 
-      // Create persistent context if needed (preserves auth)
-      if (!this.context) {
-        this.context = await this.browser.newContext({
-          // Use persistent storage for authentication
-          storageState: undefined, // Will be loaded from profile if available
-        });
+      // Launch browser with anti-detection measures and retry logic
+      const result = await retryWithBackoff(
+        async () => {
+          // Launch browser if needed (using anti-detection config)
+          if (!this.browser) {
+            const launchResult = await launchPersistentBrowser(chromium, {
+              profilePath: this.config.browserProfile,
+              headless: this.config.headless,
+              timeout: this.config.navigationTimeout,
+            });
+            this.context = launchResult.context;
+          }
 
-        // Set navigation timeout
-        this.context.setDefaultNavigationTimeout(this.config.navigationTimeout);
-      }
+          // Create page if needed
+          if (!this.page && this.context) {
+            this.page = await this.context.newPage();
+            this.page.setDefaultNavigationTimeout(this.config.navigationTimeout);
+          }
 
-      // Create page if needed
-      if (!this.page) {
-        this.page = await this.context.newPage();
-      }
+          if (!this.page) {
+            throw new Error('Failed to create page');
+          }
 
-      // Navigate to Cursor agents page
-      await this.page.goto(this.config.baseUrl, { waitUntil: 'networkidle' });
+          // Navigate to Cursor agents page
+          await this.page.goto(this.config.baseUrl, { waitUntil: 'networkidle' });
 
-      return this.page;
+          // Wait for JavaScript hydration (Cursor uses SPA framework)
+          const hydrationWait = getHydrationWaitTime('Cursor');
+          await this.page.waitForTimeout(hydrationWait);
+
+          return this.page;
+        },
+        {
+          ...RETRY_PRESETS.STANDARD,
+          onRetry: (attempt, error, delay) => {
+            console.warn(
+              `Retrying Cursor browser init (attempt ${attempt}) after ${delay}ms: ${error.message}`,
+            );
+          },
+        },
+      );
+
+      endTiming({ success: true });
+      return result;
     } catch (error) {
+      endTiming({ success: false, error: error instanceof Error ? error.message : String(error) });
       throw new CloudCodingAgentError(
         `Failed to initialize browser: ${error instanceof Error ? error.message : String(error)}`,
         ErrorCode.NETWORK_ERROR,
@@ -301,22 +333,46 @@ export class CursorCloudAdapter implements ICloudCodingAgent {
   /**
    * Check if user is authenticated with Cursor cloud
    *
-   * Opens browser and checks if user is logged in to cursor.com/agents
+   * Opens browser and checks if user is logged in to cursor.com/agents.
+   * Caches result for authCheckIntervalMs to avoid excessive checks.
    *
+   * @param forceCheck - Force authentication check even if recently checked
    * @returns true if authenticated
    */
-  async isAuthenticated(): Promise<boolean> {
+  async isAuthenticated(forceCheck: boolean = false): Promise<boolean> {
+    const endTiming = globalPerformanceMonitor.startTiming(
+      MetricType.AUTH_CHECK,
+      'Cursor auth check',
+      { service: 'Cursor' },
+    );
+
     try {
+      // Use cached result if available and not forcing check
+      if (!forceCheck && this.lastAuthCheck) {
+        const timeSinceCheck = Date.now() - this.lastAuthCheck.getTime();
+        if (timeSinceCheck < this.authCheckIntervalMs) {
+          endTiming({ success: true });
+          return true; // Assume still authenticated
+        }
+      }
+
       const page = await this.initBrowser();
       const isAuth = await this.checkAuthentication(page);
+
+      // Update last check time if authenticated
+      if (isAuth) {
+        this.lastAuthCheck = new Date();
+      }
 
       // Don't close browser if reusing context
       if (!this.config.reuseBrowserContext) {
         await this.closeBrowser();
       }
 
+      endTiming({ success: isAuth });
       return isAuth;
-    } catch {
+    } catch (error) {
+      endTiming({ success: false, error: error instanceof Error ? error.message : String(error) });
       return false;
     }
   }
@@ -358,11 +414,19 @@ export class CursorCloudAdapter implements ICloudCodingAgent {
    * @throws CloudCodingAgentError if submission fails
    */
   async submitTask(options: TaskSubmitOptions): Promise<TaskSubmitResult> {
+    const endTiming = globalPerformanceMonitor.startTiming(
+      MetricType.TASK_SUBMIT,
+      'Cursor task submit',
+      { service: 'Cursor' },
+    );
+
     // Validate inputs
     if (!options.repo) {
+      endTiming({ success: false, error: 'Repository name is required' });
       throw new CloudCodingAgentError('Repository name is required', ErrorCode.SUBMIT_FAILED);
     }
     if (!options.prompt) {
+      endTiming({ success: false, error: 'Task prompt is required' });
       throw new CloudCodingAgentError('Task prompt is required', ErrorCode.SUBMIT_FAILED);
     }
 
@@ -370,6 +434,7 @@ export class CursorCloudAdapter implements ICloudCodingAgent {
     try {
       page = await this.initBrowser();
     } catch (error) {
+      endTiming({ success: false, error: error instanceof Error ? error.message : String(error) });
       throw new CloudCodingAgentError(
         `Failed to initialize browser: ${error instanceof Error ? error.message : String(error)}`,
         ErrorCode.NETWORK_ERROR,
@@ -406,14 +471,14 @@ export class CursorCloudAdapter implements ICloudCodingAgent {
         try {
           const element = page.locator(selector).first();
           if (await element.isVisible({ timeout: 2000 })) {
-            // Click to open dropdown
-            await element.click();
+            // Click to open dropdown with human-like timing
+            await humanClick(element);
 
             // Try to select the repository
             // Look for list item or option matching repo name
             const repoOption = page.locator(`text="${options.repo}"`).first();
             if (await repoOption.isVisible({ timeout: 2000 })) {
-              await repoOption.click();
+              await humanClick(repoOption);
               repoSelected = true;
               break;
             }
@@ -422,6 +487,8 @@ export class CursorCloudAdapter implements ICloudCodingAgent {
             const optionElement = page.locator(`option:has-text("${options.repo}")`).first();
             if (await optionElement.isVisible({ timeout: 2000 })) {
               await element.selectOption({ label: options.repo });
+              // Add small delay after selection
+              await waitRandom(page, 100, 300);
               repoSelected = true;
               break;
             }
@@ -461,7 +528,8 @@ export class CursorCloudAdapter implements ICloudCodingAgent {
         try {
           const element = page.locator(selector).first();
           if (await element.isVisible({ timeout: 2000 })) {
-            await element.fill(options.prompt);
+            // Use human-like typing with proper event triggering
+            await humanTypeText(element, options.prompt);
             inputFilled = true;
             break;
           }
@@ -498,7 +566,8 @@ export class CursorCloudAdapter implements ICloudCodingAgent {
         try {
           const element = page.locator(selector).first();
           if (await element.isVisible({ timeout: 2000 })) {
-            await element.click();
+            // Use human-like click with timing
+            await humanClick(element);
             submitClicked = true;
             break;
           }
@@ -554,7 +623,7 @@ export class CursorCloudAdapter implements ICloudCodingAgent {
         sessionId = url.split('/').pop() || `cursor_${Date.now()}`;
       }
 
-      return {
+      const result = {
         sessionId,
         status: TaskStatus.QUEUED,
         repo: options.repo,
@@ -562,7 +631,11 @@ export class CursorCloudAdapter implements ICloudCodingAgent {
         message: 'Task submitted successfully to Cursor cloud',
         submittedAt: new Date().toISOString(),
       };
+
+      endTiming({ success: true });
+      return result;
     } catch (error) {
+      endTiming({ success: false, error: error instanceof Error ? error.message : String(error) });
       if (error instanceof CloudCodingAgentError) {
         throw error;
       }

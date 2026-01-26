@@ -33,6 +33,8 @@ import type {
   ServiceConfig,
 } from '../cloud-coding-interfaces.js';
 import { CloudCodingAgentError, ErrorCode } from '../cloud-coding-interfaces.js';
+import { globalPerformanceMonitor, MetricType } from './performance-monitor.js';
+import { retryWithBackoff, RETRY_PRESETS } from './retry-utils.js';
 
 /**
  * Jules Cloud Adapter
@@ -55,73 +57,107 @@ export class JulesCloudAdapter implements ICloudCodingAgent {
   }
 
   /**
-   * Execute a CLI command and return the result
+   * Execute a CLI command and return the result with retry logic
    *
    * @param args - Command arguments
    * @param timeout - Optional timeout in milliseconds
+   * @param metricName - Optional metric name for performance tracking
    * @returns CLI execution result
    */
-  private async executeCli(args: string[], timeout?: number): Promise<CliResult> {
-    return new Promise((resolve, reject) => {
-      const timeoutMs = timeout || this.config.defaultTimeout || 60000;
-      let stdout = '';
-      let stderr = '';
-      let timedOut = false;
+  private async executeCli(
+    args: string[],
+    timeout?: number,
+    metricName?: string,
+  ): Promise<CliResult> {
+    const endTiming = metricName
+      ? globalPerformanceMonitor.startTiming(MetricType.CUSTOM, metricName, {
+          service: 'Jules',
+        })
+      : null;
 
-      // Spawn the jules process
-      const proc = spawn(this.config.cliCommand, args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+    try {
+      const result = await retryWithBackoff(
+        async () => {
+          return new Promise<CliResult>((resolve, reject) => {
+            const timeoutMs = timeout || this.config.defaultTimeout || 60000;
+            let stdout = '';
+            let stderr = '';
+            let timedOut = false;
 
-      // Set timeout
-      const timer = setTimeout(() => {
-        timedOut = true;
-        proc.kill('SIGTERM');
-        reject(
-          new CloudCodingAgentError(
-            `Jules CLI command timed out after ${timeoutMs}ms`,
-            ErrorCode.NETWORK_ERROR,
-          ),
-        );
-      }, timeoutMs);
+            // Spawn the jules process
+            const proc = spawn(this.config.cliCommand, args, {
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
 
-      // Capture stdout
-      proc.stdout?.on('data', data => {
-        stdout += data.toString();
-      });
+            // Set timeout
+            const timer = setTimeout(() => {
+              timedOut = true;
+              proc.kill('SIGTERM');
+              reject(
+                new CloudCodingAgentError(
+                  `Jules CLI command timed out after ${timeoutMs}ms`,
+                  ErrorCode.NETWORK_ERROR,
+                ),
+              );
+            }, timeoutMs);
 
-      // Capture stderr
-      proc.stderr?.on('data', data => {
-        stderr += data.toString();
-      });
+            // Capture stdout
+            proc.stdout?.on('data', data => {
+              stdout += data.toString();
+            });
 
-      // Handle process exit
-      proc.on('close', code => {
-        clearTimeout(timer);
-        if (!timedOut) {
-          resolve({
-            exitCode: code || 0,
-            stdout,
-            stderr,
-            success: code === 0,
+            // Capture stderr
+            proc.stderr?.on('data', data => {
+              stderr += data.toString();
+            });
+
+            // Handle process exit
+            proc.on('close', code => {
+              clearTimeout(timer);
+              if (!timedOut) {
+                resolve({
+                  exitCode: code || 0,
+                  stdout,
+                  stderr,
+                  success: code === 0,
+                });
+              }
+            });
+
+            // Handle process error
+            proc.on('error', err => {
+              clearTimeout(timer);
+              if (!timedOut) {
+                reject(
+                  new CloudCodingAgentError(
+                    `Failed to execute Jules CLI: ${err.message}`,
+                    ErrorCode.CLI_NOT_INSTALLED,
+                    err,
+                  ),
+                );
+              }
+            });
           });
-        }
-      });
+        },
+        {
+          ...RETRY_PRESETS.STANDARD,
+          onRetry: (attempt, error, delay) => {
+            console.warn(
+              `Retrying Jules CLI command (attempt ${attempt}) after ${delay}ms: ${error.message}`,
+            );
+          },
+        },
+      );
 
-      // Handle process error
-      proc.on('error', err => {
-        clearTimeout(timer);
-        if (!timedOut) {
-          reject(
-            new CloudCodingAgentError(
-              `Failed to execute Jules CLI: ${err.message}`,
-              ErrorCode.CLI_NOT_INSTALLED,
-              err,
-            ),
-          );
-        }
+      endTiming?.({ success: result.success });
+      return result;
+    } catch (error) {
+      endTiming?.({
+        success: false,
+        error: error instanceof Error ? error.message : String(error),
       });
-    });
+      throw error;
+    }
   }
 
   /**
@@ -205,10 +241,10 @@ export class JulesCloudAdapter implements ICloudCodingAgent {
       args.push('--parallel', options.parallel.toString());
     }
 
-    // Execute CLI command
+    // Execute CLI command with performance tracking
     let result: CliResult;
     try {
-      result = await this.executeCli(args);
+      result = await this.executeCli(args, undefined, 'Jules task submit');
     } catch (error) {
       throw new CloudCodingAgentError(
         `Failed to submit task: ${error instanceof Error ? error.message : String(error)}`,
@@ -282,10 +318,14 @@ export class JulesCloudAdapter implements ICloudCodingAgent {
       throw new CloudCodingAgentError('Session ID is required', ErrorCode.INVALID_SESSION);
     }
 
-    // Execute CLI command
+    // Execute CLI command with performance tracking
     let result: CliResult;
     try {
-      result = await this.executeCli(['remote', 'status', '--session', sessionId]);
+      result = await this.executeCli(
+        ['remote', 'status', '--session', sessionId],
+        undefined,
+        'Jules status query',
+      );
     } catch (error) {
       throw new CloudCodingAgentError(
         `Failed to get task status: ${error instanceof Error ? error.message : String(error)}`,
@@ -354,10 +394,10 @@ export class JulesCloudAdapter implements ICloudCodingAgent {
    * @throws CloudCodingAgentError if listing fails
    */
   async listTasks(): Promise<TaskListEntry[]> {
-    // Execute CLI command
+    // Execute CLI command with performance tracking
     let result: CliResult;
     try {
-      result = await this.executeCli(['remote', 'list']);
+      result = await this.executeCli(['remote', 'list'], undefined, 'Jules task list');
     } catch (error) {
       throw new CloudCodingAgentError(
         `Failed to list tasks: ${error instanceof Error ? error.message : String(error)}`,
@@ -411,10 +451,14 @@ export class JulesCloudAdapter implements ICloudCodingAgent {
       throw new CloudCodingAgentError('Session ID is required', ErrorCode.INVALID_SESSION);
     }
 
-    // Execute CLI command
+    // Execute CLI command with performance tracking
     let result: CliResult;
     try {
-      result = await this.executeCli(['remote', 'pull', '--session', sessionId]);
+      result = await this.executeCli(
+        ['remote', 'pull', '--session', sessionId],
+        undefined,
+        'Jules results pull',
+      );
     } catch (error) {
       throw new CloudCodingAgentError(
         `Failed to pull results: ${error instanceof Error ? error.message : String(error)}`,
@@ -732,7 +776,8 @@ export class JulesCloudAdapter implements ICloudCodingAgent {
     const files: string[] = [];
 
     // Look for "Files modified:" line followed by file list
-    const filesPattern = /Files modified:\s*(.+?)(?:\n\n|$)/is;
+    // Note: Using non-greedy match with multiline and case-insensitive flags
+    const filesPattern = /Files modified:\s*([\s\S]+?)(?:\n\n|$)/i;
     const match = output.match(filesPattern);
 
     if (match && match[1]) {

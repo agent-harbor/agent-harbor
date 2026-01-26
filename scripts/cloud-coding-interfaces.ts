@@ -298,6 +298,21 @@ export interface ServiceConfig {
 
   /** Default repository (if not specified in task) */
   defaultRepo?: string;
+
+  /** Enable performance monitoring (default: true) */
+  enablePerformanceMonitoring?: boolean;
+
+  /** Enable retry logic with exponential backoff (default: true) */
+  enableRetry?: boolean;
+
+  /** Maximum retry attempts for transient failures (default: 3) */
+  maxRetryAttempts?: number;
+
+  /** Enable resource limit enforcement (default: true) */
+  enableResourceLimits?: boolean;
+
+  /** Maximum concurrent sessions (default: 5) */
+  maxConcurrentSessions?: number;
 }
 
 // =============================================================================
