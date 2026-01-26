@@ -15,6 +15,7 @@ import {
   onMount,
   createResource,
 } from 'solid-js';
+import { isServer } from 'solid-js/web';
 import { Effect } from 'effect';
 
 import { useToast } from './ToastContext';
@@ -64,13 +65,18 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   const [statusFilter, setStatusFilter] = createSignal('');
   const [refreshTrigger, setRefreshTrigger] = createSignal(0);
 
-  // Initialize LiveStore
-  const [store] = createResource(async () => await getLiveStore());
+  // Initialize LiveStore (client-only - skip during SSR)
+  const [store] = createResource(async () => {
+    if (isServer) {
+      return undefined;
+    }
+    return await getLiveStore();
+  });
 
   // Derive sessions from LiveStore
   const sessionsData = createMemo<SessionsResponse>(() => {
     if (!store()) {
-      return { items: [], pagination: { page: 1, perPage: 50, total: 0, totalPages: 0 } };
+      return { items: [], total: 0 };
     }
 
     // Trigger recomputation when refresh is requested
@@ -79,12 +85,7 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
     const items = store()!.listSessions();
     return {
       items,
-      pagination: {
-        page: 1,
-        perPage: 50,
-        total: items.length,
-        totalPages: Math.ceil(items.length / 50),
-      },
+      total: items.length,
     };
   });
 
