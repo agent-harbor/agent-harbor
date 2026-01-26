@@ -69,4 +69,12 @@ pub struct WorkspacePrepareOutput {
     pub provider: String,
     /// An optional cleanup token that can be used to clean up the workspace later.
     pub cleanup_token: Option<String>,
+    /// The git branch created for this task (if --task-id was provided).
+    ///
+    /// When a task ID is provided during workspace preparation, a git branch with
+    /// that name is created and checked out in the prepared workspace. This ensures
+    /// the agent works on an isolated branch from the start, enabling easier PR
+    /// creation and task tracking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_branch: Option<String>,
 }
