@@ -15,13 +15,19 @@ use futures::stream;
 use llm_api_proxy::notification_socket::NotificationSocketServer;
 use llm_api_proxy::proxy::ProxyResponse;
 use llm_api_proxy::proxy::{ModelMapping, ProviderDefinition};
-use llm_api_proxy::{LlmApiProxy, ProxyConfig};
+use llm_api_proxy::{ExpectedEventData, LlmApiProxy, ProxyConfig};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
+
+/// Type alias for the optional expected event notification sender.
+/// When present, handlers will extract tool_use from LLM responses and
+/// broadcast them to connected listeners (e.g., the snapshot daemon).
+type EventSender = Option<Arc<broadcast::Sender<ExpectedEventData>>>;
 
 #[derive(Parser)]
 #[command(name = "llm-api-proxy")]
@@ -272,34 +278,30 @@ async fn run_proxy_server(
     };
     let proxy = std::sync::Arc::new(tokio::sync::RwLock::new(proxy));
 
-    // Start notification socket server if configured
-    // The event sender can be used to broadcast expected events to connected clients
-    let _notification_event_tx: Option<broadcast::Sender<llm_api_proxy::ExpectedEventData>> =
-        if let Some(socket_path) = notification_socket {
-            tracing::info!("Starting notification socket server at {:?}", socket_path);
-            match NotificationSocketServer::bind(&socket_path).await {
-                Ok(server) => {
-                    let event_tx = server.event_sender();
-                    // Spawn server task in background
-                    tokio::spawn(async move {
-                        if let Err(e) = server.run().await {
-                            tracing::error!("Notification socket server error: {}", e);
-                        }
-                    });
-                    Some(event_tx)
-                }
-                Err(e) => {
-                    tracing::error!("Failed to bind notification socket: {}", e);
-                    return Err(e.into());
-                }
+    // Start notification socket server if configured.
+    // The event sender is wrapped in Arc for sharing across request handlers.
+    // Handlers extract tool_use blocks from LLM responses and broadcast them.
+    let notification_event_tx: EventSender = if let Some(socket_path) = notification_socket {
+        tracing::info!("Starting notification socket server at {:?}", socket_path);
+        match NotificationSocketServer::bind(&socket_path).await {
+            Ok(server) => {
+                let event_tx = Arc::new(server.event_sender());
+                // Spawn server task in background
+                tokio::spawn(async move {
+                    if let Err(e) = server.run().await {
+                        tracing::error!("Notification socket server error: {}", e);
+                    }
+                });
+                Some(event_tx)
             }
-        } else {
-            None
-        };
-
-    // TODO: Pass _notification_event_tx to request handlers to broadcast expected events
-    // when tool_use blocks are extracted from LLM responses. This will be implemented
-    // in M1.3 (Integrate Event Extraction with Proxy Response Path).
+            Err(e) => {
+                tracing::error!("Failed to bind notification socket: {}", e);
+                return Err(e.into());
+            }
+        }
+    } else {
+        None
+    };
 
     // Create Axum router for HTTP endpoints (same as test server)
     let proxy_for_chat = proxy.clone();
@@ -308,14 +310,25 @@ async fn run_proxy_server(
     let proxy_for_messages = proxy.clone();
     let proxy_for_prepare_session = proxy.clone();
     let proxy_for_end_session = proxy.clone();
+    let event_tx_chat = notification_event_tx.clone();
+    let event_tx_responses = notification_event_tx.clone();
+    let event_tx_messages = notification_event_tx.clone();
     let app = Router::new()
         .route(
             "/v1/chat/completions",
-            post(move |body| handle_chat_completion(proxy_for_chat.clone(), body)),
+            post(move |body| {
+                handle_chat_completion(proxy_for_chat.clone(), body, event_tx_chat.clone())
+            }),
         )
         .route(
             "/v1/responses",
-            post(move |body| handle_openai_responses(proxy_for_responses.clone(), body)),
+            post(move |body| {
+                handle_openai_responses(
+                    proxy_for_responses.clone(),
+                    body,
+                    event_tx_responses.clone(),
+                )
+            }),
         )
         .route(
             "/v1/responses/{id}/events",
@@ -325,7 +338,13 @@ async fn run_proxy_server(
         )
         .route(
             "/v1/messages",
-            post(move |body| handle_anthropic_messages(proxy_for_messages.clone(), body)),
+            post(move |body| {
+                handle_anthropic_messages(
+                    proxy_for_messages.clone(),
+                    body,
+                    event_tx_messages.clone(),
+                )
+            }),
         )
         .route(
             "/prepare-session",
@@ -435,6 +454,7 @@ async fn run_test_server(
     let proxy = std::sync::Arc::new(tokio::sync::RwLock::new(proxy));
 
     // Create Axum router for HTTP endpoints
+    // Test server does not use notification socket, so pass None for event sender
     let proxy_for_chat = proxy.clone();
     let proxy_for_responses = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
@@ -442,11 +462,11 @@ async fn run_test_server(
     let app = Router::new()
         .route(
             "/v1/chat/completions",
-            post(move |body| handle_chat_completion(proxy_for_chat.clone(), body)),
+            post(move |body| handle_chat_completion(proxy_for_chat.clone(), body, None)),
         )
         .route(
             "/v1/responses",
-            post(move |body| handle_openai_responses(proxy_for_responses.clone(), body)),
+            post(move |body| handle_openai_responses(proxy_for_responses.clone(), body, None)),
         )
         .route(
             "/v1/responses/{id}/events",
@@ -456,7 +476,7 @@ async fn run_test_server(
         )
         .route(
             "/v1/messages",
-            post(move |body| handle_anthropic_messages(proxy_for_messages.clone(), body)),
+            post(move |body| handle_anthropic_messages(proxy_for_messages.clone(), body, None)),
         )
         .route("/health", axum::routing::get(|| async { "OK" }))
         .fallback(|req: axum::http::Request<axum::body::Body>| async move {
@@ -507,10 +527,16 @@ fn proxy_response_to_axum_response(response: ProxyResponse) -> Response {
     axum::response::Json(response.payload).into_response()
 }
 
-/// Handle OpenAI chat completion requests
+/// Handle OpenAI chat completion requests.
+///
+/// When `event_tx` is provided, this handler extracts tool_use blocks from the
+/// LLM response and broadcasts them as expected events before returning the
+/// response to the client. This enables the snapshot daemon to prepare for
+/// anticipated filesystem modifications.
 async fn handle_chat_completion(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
+    event_tx: EventSender,
 ) -> Response {
     tracing::info!("Received OpenAI chat completion request");
     let proxy_guard = proxy.read().await;
@@ -524,18 +550,25 @@ async fn handle_chat_completion(
 
     // Create a proxy request from the incoming body
     let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    let request_id = format!("req-{}", uuid::Uuid::new_v4());
     let proxy_request = llm_api_proxy::proxy::ProxyRequest {
         client_format: llm_api_proxy::converters::ApiFormat::OpenAI,
         mode,
         payload: body,
         headers: std::collections::HashMap::new(), // TODO: Extract headers from request
-        request_id: format!("req-{}", uuid::Uuid::new_v4()),
+        request_id: request_id.clone(),
         streaming,
     };
 
     // Process the request through the proxy
     match proxy_guard.proxy_request(proxy_request).await {
-        Ok(response) => proxy_response_to_axum_response(response),
+        Ok(response) => {
+            // Extract and broadcast expected events from the response
+            if let Some(tx) = &event_tx {
+                extract_and_broadcast_openai_events(&response.payload, &request_id, tx);
+            }
+            proxy_response_to_axum_response(response)
+        }
         Err(e) => {
             tracing::error!("Proxy error: {}", e);
             axum::response::Json(serde_json::json!({
@@ -712,7 +745,7 @@ async fn handle_end_session(
     }
 }
 
-/// Handle OpenAI Responses API requests
+/// Handle OpenAI Responses API requests.
 ///
 /// The OpenAI Responses API uses SSE streaming with typed events like:
 /// - response.created
@@ -720,10 +753,14 @@ async fn handle_end_session(
 /// - response.output_item.done
 /// - response.completed
 ///
+/// When `event_tx` is provided, this handler extracts function_call items from
+/// the response and broadcasts them as expected events.
+///
 /// See: https://platform.openai.com/docs/api-reference/responses-streaming
 async fn handle_openai_responses(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
+    event_tx: EventSender,
 ) -> Response {
     tracing::info!("Received OpenAI Responses API request");
     let proxy_guard = proxy.read().await;
@@ -737,18 +774,34 @@ async fn handle_openai_responses(
 
     // OpenAI Responses API always uses streaming
     let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(true);
+    let request_id = format!("req-{}", uuid::Uuid::new_v4());
     let proxy_request = llm_api_proxy::proxy::ProxyRequest {
         client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
         mode,
         payload: body,
         headers: std::collections::HashMap::new(),
-        request_id: format!("req-{}", uuid::Uuid::new_v4()),
+        request_id: request_id.clone(),
         streaming,
     };
 
     // Process through the proxy and return the response (including SSE data)
     match proxy_guard.proxy_request(proxy_request).await {
-        Ok(response) => proxy_response_to_axum_response(response),
+        Ok(response) => {
+            // Extract and broadcast expected events from SSE data or JSON payload.
+            // For Responses API, we need to handle both streaming SSE and non-streaming JSON.
+            if let Some(tx) = &event_tx {
+                if let Some(sse_data) = &response.sse_data {
+                    extract_and_broadcast_openai_responses_sse_events(sse_data, &request_id, tx);
+                } else {
+                    extract_and_broadcast_openai_responses_events(
+                        &response.payload,
+                        &request_id,
+                        tx,
+                    );
+                }
+            }
+            proxy_response_to_axum_response(response)
+        }
         Err(e) => {
             tracing::error!("Proxy error: {}", e);
             // Return error in OpenAI Responses API format
@@ -805,10 +858,15 @@ async fn handle_openai_responses_stream(
     Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(5)))
 }
 
-/// Handle Anthropic messages requests
+/// Handle Anthropic messages requests.
+///
+/// When `event_tx` is provided, this handler extracts tool_use blocks from the
+/// LLM response and broadcasts them as expected events before returning the
+/// response to the client.
 async fn handle_anthropic_messages(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
+    event_tx: EventSender,
 ) -> Response {
     tracing::info!("Received Anthropic messages request");
     let proxy_guard = proxy.read().await;
@@ -822,18 +880,31 @@ async fn handle_anthropic_messages(
 
     // Create a proxy request from the incoming body
     let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    let request_id = format!("req-{}", uuid::Uuid::new_v4());
     let proxy_request = llm_api_proxy::proxy::ProxyRequest {
         client_format: llm_api_proxy::converters::ApiFormat::Anthropic,
         mode,
         payload: body,
         headers: std::collections::HashMap::new(), // TODO: Extract headers from request
-        request_id: format!("req-{}", uuid::Uuid::new_v4()),
+        request_id: request_id.clone(),
         streaming,
     };
 
     // Process the request through the proxy
     match proxy_guard.proxy_request(proxy_request).await {
-        Ok(response) => proxy_response_to_axum_response(response),
+        Ok(response) => {
+            // Extract and broadcast expected events from the response.
+            // For streaming responses, SSE data contains the events; for non-streaming,
+            // the payload contains the complete message with tool_use blocks.
+            if let Some(tx) = &event_tx {
+                if let Some(sse_data) = &response.sse_data {
+                    extract_and_broadcast_anthropic_sse_events(sse_data, &request_id, tx);
+                } else {
+                    extract_and_broadcast_anthropic_events(&response.payload, &request_id, tx);
+                }
+            }
+            proxy_response_to_axum_response(response)
+        }
         Err(e) => {
             tracing::error!("Proxy error: {}", e);
             axum::response::Json(serde_json::json!({
@@ -844,5 +915,340 @@ async fn handle_anthropic_messages(
             }))
             .into_response()
         }
+    }
+}
+
+// ============================================================================
+// Expected Event Extraction and Broadcasting
+// ============================================================================
+//
+// These functions extract tool_use/function_call blocks from LLM responses
+// and broadcast them through the notification socket for the snapshot daemon.
+
+/// Extract tool calls from OpenAI Chat Completions response and broadcast as expected events.
+///
+/// OpenAI Chat Completions format has tool_calls in:
+/// `response.choices[].message.tool_calls[]`
+///
+/// Each tool_call has: `{id, type: "function", function: {name, arguments}}`
+fn extract_and_broadcast_openai_events(
+    payload: &serde_json::Value,
+    session_id: &str,
+    tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+) {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let Some(choices) = payload.get("choices").and_then(|c| c.as_array()) else {
+        return;
+    };
+
+    let mut event_index = 0u32;
+    for choice in choices {
+        let Some(message) = choice.get("message") else {
+            continue;
+        };
+        let Some(tool_calls) = message.get("tool_calls").and_then(|t| t.as_array()) else {
+            continue;
+        };
+
+        for tool_call in tool_calls {
+            let id = tool_call.get("id").and_then(|i| i.as_str()).unwrap_or("unknown").to_string();
+            let function = tool_call.get("function");
+            let name = function
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let args_str = function
+                .and_then(|f| f.get("arguments"))
+                .and_then(|a| a.as_str())
+                .unwrap_or("{}");
+            let args: serde_json::Value =
+                serde_json::from_str(args_str).unwrap_or(serde_json::json!({}));
+
+            // Create ExpectedEvent using the existing infrastructure
+            let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::OpenAi);
+
+            // Convert to SSZ notification format
+            let event_data = ExpectedEventData::from_expected_event(&event, session_id);
+
+            // Broadcast to listeners (ignore send errors - no subscribers is OK)
+            if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data)
+            {
+                tracing::warn!("Failed to broadcast expected event: {:?}", e);
+            } else {
+                tracing::debug!(
+                    "Broadcasted expected event: tool={}, id={}, session={}",
+                    event.tool_name,
+                    event.id,
+                    session_id
+                );
+            }
+
+            event_index += 1;
+        }
+    }
+}
+
+/// Extract function_call items from OpenAI Responses API SSE data.
+///
+/// In the Responses API streaming format, function calls appear as
+/// `response.output_item.done` events with item type `function_call`.
+fn extract_and_broadcast_openai_responses_sse_events(
+    sse_data: &str,
+    session_id: &str,
+    tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+) {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let mut event_index = 0u32;
+
+    // Parse SSE events looking for response.output_item.done with function_call
+    for line in sse_data.lines() {
+        if !line.starts_with("data: ") {
+            continue;
+        }
+        let data = &line[6..]; // Skip "data: " prefix
+        if data == "[DONE]" {
+            continue;
+        }
+
+        let Ok(event_json) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+
+        // Check if this is a response.output_item.done event
+        let event_type = event_json.get("type").and_then(|t| t.as_str());
+        if event_type != Some("response.output_item.done") {
+            continue;
+        }
+
+        let Some(item) = event_json.get("item") else {
+            continue;
+        };
+        let item_type = item.get("type").and_then(|t| t.as_str());
+        if item_type != Some("function_call") {
+            continue;
+        }
+
+        // Extract function call details
+        let id = item
+            .get("call_id")
+            .or_else(|| item.get("id"))
+            .and_then(|i| i.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("unknown").to_string();
+        let args_str = item.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}");
+        let args: serde_json::Value =
+            serde_json::from_str(args_str).unwrap_or(serde_json::json!({}));
+
+        let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::OpenAi);
+        let event_data = ExpectedEventData::from_expected_event(&event, session_id);
+
+        if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data) {
+            tracing::warn!("Failed to broadcast expected event: {:?}", e);
+        } else {
+            tracing::debug!(
+                "Broadcasted expected event from SSE: tool={}, id={}, session={}",
+                event.tool_name,
+                event.id,
+                session_id
+            );
+        }
+
+        event_index += 1;
+    }
+}
+
+/// Extract function_call items from non-streaming OpenAI Responses API payload.
+fn extract_and_broadcast_openai_responses_events(
+    payload: &serde_json::Value,
+    session_id: &str,
+    tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+) {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let Some(output) = payload.get("output").and_then(|o| o.as_array()) else {
+        return;
+    };
+
+    let mut event_index = 0u32;
+    for item in output {
+        let item_type = item.get("type").and_then(|t| t.as_str());
+
+        // Handle function_call items directly in output array
+        if item_type == Some("function_call") {
+            let id = item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(|i| i.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("unknown").to_string();
+            let args_str = item.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}");
+            let args: serde_json::Value =
+                serde_json::from_str(args_str).unwrap_or(serde_json::json!({}));
+
+            let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::OpenAi);
+            let event_data = ExpectedEventData::from_expected_event(&event, session_id);
+
+            if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data)
+            {
+                tracing::warn!("Failed to broadcast expected event: {:?}", e);
+            }
+            event_index += 1;
+        }
+
+        // Handle tool_use inside message content array
+        if item_type == Some("message") {
+            if let Some(content) = item.get("content").and_then(|c| c.as_array()) {
+                for block in content {
+                    let block_type = block.get("type").and_then(|t| t.as_str());
+                    if block_type == Some("tool_use") {
+                        let id = block
+                            .get("id")
+                            .and_then(|i| i.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let name = block
+                            .get("name")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let args = block.get("input").cloned().unwrap_or(serde_json::json!({}));
+
+                        let event = ExpectedEvent::new(
+                            id,
+                            event_index as usize,
+                            name,
+                            args,
+                            ApiFormat::OpenAi,
+                        );
+                        let event_data = ExpectedEventData::from_expected_event(&event, session_id);
+
+                        if let Err(e) =
+                            llm_api_proxy::notification_socket::send_expected_event(tx, event_data)
+                        {
+                            tracing::warn!("Failed to broadcast expected event: {:?}", e);
+                        }
+                        event_index += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract tool_use blocks from Anthropic Messages API response.
+///
+/// Anthropic format has content blocks in:
+/// `response.content[]` where each block has `{type: "tool_use", id, name, input}`
+fn extract_and_broadcast_anthropic_events(
+    payload: &serde_json::Value,
+    session_id: &str,
+    tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+) {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let Some(content) = payload.get("content").and_then(|c| c.as_array()) else {
+        return;
+    };
+
+    let mut event_index = 0u32;
+    for block in content {
+        let block_type = block.get("type").and_then(|t| t.as_str());
+        if block_type != Some("tool_use") {
+            continue;
+        }
+
+        let id = block.get("id").and_then(|i| i.as_str()).unwrap_or("unknown").to_string();
+        let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("unknown").to_string();
+        let args = block.get("input").cloned().unwrap_or(serde_json::json!({}));
+
+        let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::Anthropic);
+        let event_data = ExpectedEventData::from_expected_event(&event, session_id);
+
+        if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data) {
+            tracing::warn!("Failed to broadcast expected event: {:?}", e);
+        } else {
+            tracing::debug!(
+                "Broadcasted expected event: tool={}, id={}, session={}",
+                event.tool_name,
+                event.id,
+                session_id
+            );
+        }
+
+        event_index += 1;
+    }
+}
+
+/// Extract tool_use blocks from Anthropic streaming SSE data.
+///
+/// In Anthropic streaming, tool_use blocks appear in content_block_start events
+/// with the full tool_use data (id, name, input).
+fn extract_and_broadcast_anthropic_sse_events(
+    sse_data: &str,
+    session_id: &str,
+    tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+) {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let mut event_index = 0u32;
+
+    // Parse SSE events looking for content_block_start with tool_use
+    for line in sse_data.lines() {
+        if !line.starts_with("data: ") {
+            continue;
+        }
+        let data = &line[6..]; // Skip "data: " prefix
+
+        let Ok(event_json) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+
+        // Check if this is a content_block_start event
+        let event_type = event_json.get("type").and_then(|t| t.as_str());
+        if event_type != Some("content_block_start") {
+            continue;
+        }
+
+        let Some(content_block) = event_json.get("content_block") else {
+            continue;
+        };
+        let block_type = content_block.get("type").and_then(|t| t.as_str());
+        if block_type != Some("tool_use") {
+            continue;
+        }
+
+        // Extract tool_use details
+        let id = content_block
+            .get("id")
+            .and_then(|i| i.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let name = content_block
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let args = content_block.get("input").cloned().unwrap_or(serde_json::json!({}));
+
+        let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::Anthropic);
+        let event_data = ExpectedEventData::from_expected_event(&event, session_id);
+
+        if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data) {
+            tracing::warn!("Failed to broadcast expected event from SSE: {:?}", e);
+        } else {
+            tracing::debug!(
+                "Broadcasted expected event from SSE: tool={}, id={}, session={}",
+                event.tool_name,
+                event.id,
+                session_id
+            );
+        }
+
+        event_index += 1;
     }
 }

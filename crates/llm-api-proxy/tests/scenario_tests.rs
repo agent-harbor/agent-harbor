@@ -2489,3 +2489,364 @@ expect:
     assert_eq!(response3.status, 200);
     // Should be minimal response since the first userInputs block was already consumed
 }
+
+// ============================================================================
+// Expected Events Notification Tests
+// ============================================================================
+//
+// These tests verify that the expected events extraction and broadcast
+// functionality works correctly. The extraction functions are defined in
+// main.rs and extract tool_use blocks from LLM responses.
+
+/// Unit test for extracting expected events from OpenAI Chat Completions response.
+#[tokio::test]
+async fn test_extract_openai_tool_calls() {
+    use llm_api_proxy::ExpectedEventData;
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
+
+    // Create a broadcast channel to capture events
+    let (tx, mut rx) = broadcast::channel::<ExpectedEventData>(16);
+    let tx = Arc::new(tx);
+
+    // OpenAI response with tool calls
+    let response_payload = serde_json::json!({
+        "id": "chatcmpl-ABC123",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "call_abc123",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": "{\"path\": \"/tmp/test.txt\", \"content\": \"hello\"}"
+                        }
+                    },
+                    {
+                        "id": "call_def456",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": "{\"command\": \"ls -la\"}"
+                        }
+                    }
+                ]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+
+    // Extract using the same logic as in main.rs
+    extract_openai_events_for_test(&response_payload, "test-session", &tx);
+
+    // Verify we received both events
+    // Note: ExpectedEventData uses Vec<u8> for strings (SSZ requirement)
+    let event1 = rx.try_recv().expect("Should receive first event");
+    assert_eq!(String::from_utf8_lossy(&event1.tool_name), "write_file");
+    assert_eq!(String::from_utf8_lossy(&event1.tool_use_id), "call_abc123");
+    assert_eq!(String::from_utf8_lossy(&event1.session_id), "test-session");
+    assert!(event1.may_modify_fs); // write_file modifies fs
+
+    let event2 = rx.try_recv().expect("Should receive second event");
+    assert_eq!(String::from_utf8_lossy(&event2.tool_name), "bash");
+    assert_eq!(String::from_utf8_lossy(&event2.tool_use_id), "call_def456");
+    assert!(event2.may_modify_fs); // bash may modify fs
+}
+
+/// Unit test for extracting expected events from Anthropic Messages response.
+#[tokio::test]
+async fn test_extract_anthropic_tool_use() {
+    use llm_api_proxy::ExpectedEventData;
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
+
+    // Create a broadcast channel to capture events
+    let (tx, mut rx) = broadcast::channel::<ExpectedEventData>(16);
+    let tx = Arc::new(tx);
+
+    // Anthropic response with tool_use blocks
+    let response_payload = serde_json::json!({
+        "id": "msg_01ABC123",
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            {
+                "type": "text",
+                "text": "I'll read the file for you."
+            },
+            {
+                "type": "tool_use",
+                "id": "toolu_01ABC123",
+                "name": "read_file",
+                "input": {"path": "/home/user/test.txt"}
+            },
+            {
+                "type": "tool_use",
+                "id": "toolu_01DEF456",
+                "name": "search",
+                "input": {"pattern": "TODO", "path": "."}
+            }
+        ],
+        "stop_reason": "tool_use"
+    });
+
+    // Extract using the same logic as in main.rs
+    extract_anthropic_events_for_test(&response_payload, "anthropic-session", &tx);
+
+    // Verify we received both events
+    // Note: ExpectedEventData uses Vec<u8> for strings (SSZ requirement)
+    let event1 = rx.try_recv().expect("Should receive first event");
+    assert_eq!(String::from_utf8_lossy(&event1.tool_name), "read_file");
+    assert_eq!(
+        String::from_utf8_lossy(&event1.tool_use_id),
+        "toolu_01ABC123"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&event1.session_id),
+        "anthropic-session"
+    );
+    assert!(!event1.may_modify_fs); // read_file does not modify fs
+
+    let event2 = rx.try_recv().expect("Should receive second event");
+    assert_eq!(String::from_utf8_lossy(&event2.tool_name), "search");
+    assert_eq!(
+        String::from_utf8_lossy(&event2.tool_use_id),
+        "toolu_01DEF456"
+    );
+    assert!(!event2.may_modify_fs); // search does not modify fs
+}
+
+/// Unit test for extracting events from Anthropic streaming SSE data.
+#[tokio::test]
+async fn test_extract_anthropic_sse_tool_use() {
+    use llm_api_proxy::ExpectedEventData;
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
+
+    // Create a broadcast channel to capture events
+    let (tx, mut rx) = broadcast::channel::<ExpectedEventData>(16);
+    let tx = Arc::new(tx);
+
+    // SSE data with content_block_start events containing tool_use
+    let sse_data = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_123","type":"message","role":"assistant"}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_stream_001","name":"edit_file","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_stop
+data: {"type":"message_stop"}
+"#;
+
+    // Extract events from SSE data
+    extract_anthropic_sse_events_for_test(sse_data, "sse-session", &tx);
+
+    // Verify we received the tool_use event
+    // Note: ExpectedEventData uses Vec<u8> for strings (SSZ requirement)
+    let event = rx.try_recv().expect("Should receive tool_use event from SSE");
+    assert_eq!(String::from_utf8_lossy(&event.tool_name), "edit_file");
+    assert_eq!(
+        String::from_utf8_lossy(&event.tool_use_id),
+        "toolu_stream_001"
+    );
+    assert_eq!(String::from_utf8_lossy(&event.session_id), "sse-session");
+    assert!(event.may_modify_fs); // edit_file modifies fs
+}
+
+/// Verifies no events are extracted from responses without tool calls.
+#[tokio::test]
+async fn test_no_events_for_text_only_response() {
+    use llm_api_proxy::ExpectedEventData;
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
+
+    // Create a broadcast channel to capture events
+    let (tx, mut rx) = broadcast::channel::<ExpectedEventData>(16);
+    let tx = Arc::new(tx);
+
+    // OpenAI response with just text, no tool calls
+    let openai_response = serde_json::json!({
+        "id": "chatcmpl-ABC123",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "Hello! How can I help you?"
+            },
+            "finish_reason": "stop"
+        }]
+    });
+
+    extract_openai_events_for_test(&openai_response, "test", &tx);
+
+    // Should not receive any events
+    assert!(
+        rx.try_recv().is_err(),
+        "Should not receive events for text-only response"
+    );
+
+    // Anthropic response with just text
+    let anthropic_response = serde_json::json!({
+        "id": "msg_123",
+        "type": "message",
+        "role": "assistant",
+        "content": [{
+            "type": "text",
+            "text": "I'll help you with that."
+        }]
+    });
+
+    extract_anthropic_events_for_test(&anthropic_response, "test", &tx);
+
+    // Should not receive any events
+    assert!(
+        rx.try_recv().is_err(),
+        "Should not receive events for text-only Anthropic response"
+    );
+}
+
+// Helper functions that mirror the extraction logic in main.rs
+// These are duplicated here for testing purposes to avoid making main.rs
+// functions public just for testing.
+
+fn extract_openai_events_for_test(
+    payload: &serde_json::Value,
+    session_id: &str,
+    tx: &std::sync::Arc<tokio::sync::broadcast::Sender<llm_api_proxy::ExpectedEventData>>,
+) {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let Some(choices) = payload.get("choices").and_then(|c| c.as_array()) else {
+        return;
+    };
+
+    let mut event_index = 0u32;
+    for choice in choices {
+        let Some(message) = choice.get("message") else {
+            continue;
+        };
+        let Some(tool_calls) = message.get("tool_calls").and_then(|t| t.as_array()) else {
+            continue;
+        };
+
+        for tool_call in tool_calls {
+            let id = tool_call.get("id").and_then(|i| i.as_str()).unwrap_or("unknown").to_string();
+            let function = tool_call.get("function");
+            let name = function
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let args_str = function
+                .and_then(|f| f.get("arguments"))
+                .and_then(|a| a.as_str())
+                .unwrap_or("{}");
+            let args: serde_json::Value =
+                serde_json::from_str(args_str).unwrap_or(serde_json::json!({}));
+
+            let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::OpenAi);
+            let event_data =
+                llm_api_proxy::ExpectedEventData::from_expected_event(&event, session_id);
+
+            let _ = llm_api_proxy::notification_socket::send_expected_event(tx, event_data);
+            event_index += 1;
+        }
+    }
+}
+
+fn extract_anthropic_events_for_test(
+    payload: &serde_json::Value,
+    session_id: &str,
+    tx: &std::sync::Arc<tokio::sync::broadcast::Sender<llm_api_proxy::ExpectedEventData>>,
+) {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let Some(content) = payload.get("content").and_then(|c| c.as_array()) else {
+        return;
+    };
+
+    let mut event_index = 0u32;
+    for block in content {
+        let block_type = block.get("type").and_then(|t| t.as_str());
+        if block_type != Some("tool_use") {
+            continue;
+        }
+
+        let id = block.get("id").and_then(|i| i.as_str()).unwrap_or("unknown").to_string();
+        let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("unknown").to_string();
+        let args = block.get("input").cloned().unwrap_or(serde_json::json!({}));
+
+        let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::Anthropic);
+        let event_data = llm_api_proxy::ExpectedEventData::from_expected_event(&event, session_id);
+
+        let _ = llm_api_proxy::notification_socket::send_expected_event(tx, event_data);
+        event_index += 1;
+    }
+}
+
+fn extract_anthropic_sse_events_for_test(
+    sse_data: &str,
+    session_id: &str,
+    tx: &std::sync::Arc<tokio::sync::broadcast::Sender<llm_api_proxy::ExpectedEventData>>,
+) {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let mut event_index = 0u32;
+
+    for line in sse_data.lines() {
+        if !line.starts_with("data: ") {
+            continue;
+        }
+        let data = &line[6..];
+
+        let Ok(event_json) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+
+        let event_type = event_json.get("type").and_then(|t| t.as_str());
+        if event_type != Some("content_block_start") {
+            continue;
+        }
+
+        let Some(content_block) = event_json.get("content_block") else {
+            continue;
+        };
+        let block_type = content_block.get("type").and_then(|t| t.as_str());
+        if block_type != Some("tool_use") {
+            continue;
+        }
+
+        let id = content_block
+            .get("id")
+            .and_then(|i| i.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let name = content_block
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let args = content_block.get("input").cloned().unwrap_or(serde_json::json!({}));
+
+        let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::Anthropic);
+        let event_data = llm_api_proxy::ExpectedEventData::from_expected_event(&event, session_id);
+
+        let _ = llm_api_proxy::notification_socket::send_expected_event(tx, event_data);
+        event_index += 1;
+    }
+}
