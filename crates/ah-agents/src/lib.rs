@@ -110,6 +110,12 @@ pub mod claude_code;
 // Codex session writer
 pub mod codex_session;
 
+// Goose session writer
+pub mod goose;
+
+// OpenCode session writer
+pub mod opencode_session;
+
 // Public re-exports
 pub mod acp_pool;
 pub mod acp_session;
@@ -176,6 +182,15 @@ pub use claude_code::{ClaudeCodeSessionWriter, ClaudeSessionEntry};
 
 // Re-export Codex session writer
 pub use codex_session::{CodexRolloutLine, CodexSessionWriter};
+
+// Re-export Goose session writer
+pub use goose::{GooseContentBlock, GooseHeader, GooseMessage, GooseSessionWriter};
+
+// Re-export OpenCode session writer
+pub use opencode_session::{
+    OpenCodeFunction, OpenCodeMessage, OpenCodeMetadata, OpenCodeSession, OpenCodeSessionWriter,
+    OpenCodeToolCall,
+};
 pub use task_manager_sink::TaskManagerSink;
 pub use tui_session::{TuiAcpSession, TuiSessionConfig};
 
