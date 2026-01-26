@@ -20,6 +20,7 @@ pub mod error;
 pub mod event_matching;
 pub mod expected_events;
 pub mod expected_events_client;
+pub mod filtered_snapshot_policy;
 pub mod local_branches_enumerator;
 pub mod local_repositories_enumerator;
 pub mod local_task_manager;
@@ -183,3 +184,13 @@ pub use session_writer::{AgentSessionWriter, SessionFileContent};
 /// (from `ah-command-trace-proto`) to the high-level event timeline used by Agent Harbor's
 /// observability system.
 pub use shim_event_adapter::ShimEventAdapter;
+
+/// Filtered snapshot policy for non-ACP mode.
+///
+/// This module provides the policy for deciding whether observed events should trigger
+/// filesystem snapshots. In non-ACP mode, third-party agents may execute commands internally
+/// that are NOT requested by the LLM. The filtered snapshot policy filters these out by
+/// comparing observed events against expected events from LLM responses.
+pub use filtered_snapshot_policy::{
+    FilteredSnapshotPolicy, MatchingConfig, SkipReason, SnapshotDecision, SnapshotPriority,
+};
