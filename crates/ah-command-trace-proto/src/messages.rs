@@ -43,6 +43,8 @@ pub enum CommandTraceMessage {
     CommandChunk(CommandChunk),
     /// Command execution ended
     CommandEnd(CommandEnd),
+    /// File write detected
+    FileWrite(FileWrite),
 }
 
 /// Handshake message sent by shim on initialization
@@ -116,12 +118,46 @@ pub struct CommandEnd {
     pub end_time_ns: u64,
 }
 
+/// File write event detected by shim.
+///
+/// This event is generated when the shim intercepts a file write operation,
+/// allowing the recorder to track file modifications made by commands.
+/// The shim captures this by intercepting libc functions like `write()`,
+/// `pwrite()`, or `writev()` on file descriptors opened for writing.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct FileWrite {
+    /// Command ID that wrote the file (0 if unknown/unattributable).
+    ///
+    /// This allows correlating file writes with specific command executions.
+    /// A value of 0 indicates the write could not be attributed to a tracked command.
+    pub command_id: u64,
+    /// Full path to the file written.
+    ///
+    /// This is the resolved absolute path at the time of the write operation.
+    /// Stored as bytes to handle non-UTF8 paths on Unix systems.
+    pub path: Vec<u8>,
+    /// Number of bytes written in this operation.
+    ///
+    /// For multiple write operations to the same file, each generates a separate
+    /// FileWrite event. The total bytes written is the sum of all events.
+    pub bytes_written: u64,
+    /// Whether this was a file creation (true) or modification of existing file (false).
+    ///
+    /// This is determined by checking if the file existed before the write operation.
+    pub is_create: bool,
+    /// Timestamp when write completed (nanoseconds since Unix epoch).
+    ///
+    /// Uses the same time source as other timestamp fields in the protocol.
+    pub timestamp_ns: u64,
+}
+
 /// Legacy enum for backward compatibility (used in domain types)
 #[derive(Clone, Debug, PartialEq)]
 pub enum CommandEvent {
     Start(CommandStart),
     Chunk(CommandChunk),
     End(CommandEnd),
+    FileWrite(FileWrite),
 }
 
 impl From<CommandStart> for CommandEvent {
@@ -139,5 +175,11 @@ impl From<CommandChunk> for CommandEvent {
 impl From<CommandEnd> for CommandEvent {
     fn from(event: CommandEnd) -> Self {
         CommandEvent::End(event)
+    }
+}
+
+impl From<FileWrite> for CommandEvent {
+    fn from(event: FileWrite) -> Self {
+        CommandEvent::FileWrite(event)
     }
 }
