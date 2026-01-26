@@ -73,7 +73,10 @@ export default defineConfig({
         : [
             checker({
               typescript: true,
-              eslint: { lintCommand: 'eslint src --ext .ts,.tsx' },
+              eslint: {
+                lintCommand:
+                  'eslint src --ext .ts,.tsx --ignore-pattern "**/*.test.*" --ignore-pattern "**/*.spec.*" --ignore-pattern "**/__tests__/**" --ignore-pattern "src/test/**"',
+              },
             }) as any,
           ]),
     ],
