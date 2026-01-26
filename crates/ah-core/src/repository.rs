@@ -318,20 +318,20 @@ impl<T> CacheEntry<T> {
 ///     let db = Database::open_in_memory()?;
 ///     let config = RepositoryRegistryConfig::default();
 ///     let registry = RepositoryRegistry::new(db, config)?;
-///     
+///
 ///     // List all repositories
 ///     let repos = registry.list_all().await?;
-///     
+///
 ///     // Get by ID
 ///     if let Some(repo) = registry.get_by_id("repo-123").await? {
 ///         println!("Found: {}", repo.name);
 ///     }
-///     
+///
 ///     // Get by path
 ///     if let Some(repo) = registry.get_by_path("/path/to/repo").await? {
 ///         println!("Found at path: {}", repo.name);
 ///     }
-///     
+///
 ///     Ok(())
 /// }
 /// ```

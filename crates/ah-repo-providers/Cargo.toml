@@ -15,10 +15,12 @@ ah-repo = { path = "../ah-repo" }
 
 # Async runtime
 async-trait = "0.1"
+futures = "0.3"
 tokio = { version = "1", features = ["full"] }
 
 # Error handling
 anyhow = "1.0"
+thiserror = "1.0"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -29,6 +31,7 @@ tracing = "0.1"
 
 # Filesystem and pattern matching
 globset = "0.4"
+regex = "1.10"
 walkdir = "2.5"
 
 # Parallel processing
@@ -40,8 +43,10 @@ shellexpand = "3.1"
 # Hashing for ID generation
 md5 = "0.7"
 
-[dev-dependencies]
+# Test helpers (used by other crates)
 tempfile = "3.0"
+
+[dev-dependencies]
 tokio-test = "0.4"
 tracing-subscriber = "0.3"
 
