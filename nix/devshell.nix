@@ -160,8 +160,8 @@
       exportLinuxEnvVars =
         if isLinux then
           ''
-            export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-linux/chrome"
-            export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-linux/chrome"
+            export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-1200/chrome-linux64/chrome"
+            export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1200/chrome-linux64/chrome"
             export PUPPETEER_EXECUTABLE_PATH="${pkgs.chromium}/bin/chromium"
             # VAAPI driver path for hardware video encoding (used by wl-screenrec and other tools)
             export LIBVA_DRIVERS_PATH="${pkgs.intel-media-driver}/lib/dri"
@@ -175,8 +175,8 @@
             # Clean up environment variables that might point to wrong tools
             unset DEVELOPER_DIR
             unset SDKROOT
-            export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-mac/Chromium.app/Contents/MacOS/Chromium"
-            export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-mac/Chromium.app/Contents/MacOS/Chromium"
+            export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-1200/chrome-mac/Chromium.app/Contents/MacOS/Chromium"
+            export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1200/chrome-mac/Chromium.app/Contents/MacOS/Chromium"
             export PUPPETEER_EXECUTABLE_PATH="${pkgs.google-chrome}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
             # SIP-safe sandbox tools for DYLD_INSERT_LIBRARIES injection
