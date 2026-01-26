@@ -6,6 +6,10 @@
 //! This command prepares an isolated workspace and outputs the path to stdout.
 //! It's designed to be called by task managers before launching agents to ensure
 //! all processes (agent, lazygit, editors) run in the same isolated workspace.
+//!
+//! When a `--task-id` is provided, a git branch with that name is created and
+//! checked out in the prepared workspace. This ensures the agent works on an
+//! isolated branch from the start, enabling easier PR creation and task tracking.
 
 use crate::tui::FsSnapshotsType;
 use ah_domain_types::WorkspacePrepareOutput;
@@ -13,7 +17,8 @@ use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Workspace management commands
 #[derive(Args, Clone)]
@@ -46,6 +51,14 @@ pub struct WorkspacePrepareArgs {
     /// Output result as JSON for scripting
     #[arg(long)]
     pub json: bool,
+
+    /// Task ID to use as git branch name.
+    ///
+    /// When provided, a git branch with this name will be created and checked out
+    /// in the prepared workspace. This ensures the agent works on an isolated
+    /// branch from the start, enabling easier PR creation and task tracking.
+    #[arg(long)]
+    pub task_id: Option<String>,
 }
 
 impl WorkspaceArgs {
@@ -72,12 +85,33 @@ impl WorkspacePrepareArgs {
 
             tracing::info!("Using in-place workspace mode at: {}", cwd.display());
 
+            // Create task branch if task_id is provided (with warning for in-place mode)
+            let task_branch = if let Some(ref task_id) = self.task_id {
+                tracing::warn!(
+                    task_id = %task_id,
+                    "Creating task branch in in-place mode. Note: This modifies the original repository."
+                );
+                match ensure_task_branch(&cwd, task_id) {
+                    Ok(()) => {
+                        tracing::info!(task_id = %task_id, "Created/checked out task branch");
+                        Some(task_id.clone())
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, task_id = %task_id, "Failed to create task branch");
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
+
             if self.json {
                 let result = WorkspacePrepareOutput {
                     exec_path: cwd.clone(),
                     working_copy: "in_place".to_string(),
                     provider: "none".to_string(),
                     cleanup_token: None,
+                    task_branch,
                 };
                 writeln!(io::stdout(), "{}", serde_json::to_string(&result)?)?;
             } else {
@@ -85,6 +119,9 @@ impl WorkspacePrepareArgs {
                 writeln!(io::stdout(), "Working copy mode: in_place")?;
                 writeln!(io::stdout(), "Provider: none")?;
                 writeln!(io::stdout(), "Cleanup token: (none)")?;
+                if let Some(ref branch) = self.task_id {
+                    writeln!(io::stdout(), "Task branch: {}", branch)?;
+                }
             }
             return Ok(());
         }
@@ -230,12 +267,41 @@ impl WorkspacePrepareArgs {
             }
         };
 
+        // Create task branch if task_id is provided
+        let task_branch = if let Some(ref task_id) = self.task_id {
+            tracing::info!(
+                task_id = %task_id,
+                workspace_path = %workspace.exec_path.display(),
+                "Creating task branch in prepared workspace"
+            );
+            match ensure_task_branch(&workspace.exec_path, task_id) {
+                Ok(()) => {
+                    tracing::info!(
+                        task_id = %task_id,
+                        "Successfully created/checked out task branch"
+                    );
+                    Some(task_id.clone())
+                }
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        task_id = %task_id,
+                        "Failed to create task branch"
+                    );
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+
         if self.json {
             let result = WorkspacePrepareOutput {
                 exec_path: workspace.exec_path.clone(),
                 working_copy: workspace.working_copy.as_str().to_string(),
                 provider: format!("{:?}", workspace.provider).to_lowercase(),
                 cleanup_token: Some(workspace.cleanup_token.clone()),
+                task_branch,
             };
             writeln!(io::stdout(), "{}", serde_json::to_string(&result)?)?;
         } else {
@@ -256,10 +322,86 @@ impl WorkspacePrepareArgs {
                 format!("{:?}", workspace.provider).to_lowercase()
             )?;
             writeln!(io::stdout(), "Cleanup token: {}", workspace.cleanup_token)?;
+            if let Some(ref branch) = self.task_id {
+                writeln!(io::stdout(), "Task branch: {}", branch)?;
+            }
         }
 
         // Note: Structured output now goes to stdout, tracing provides additional context
 
         Ok(())
     }
+}
+
+/// Ensure a git branch for the task exists and is checked out.
+///
+/// This function creates a new branch with the given task_id as name if it doesn't
+/// exist, or checks out the existing branch if it does. This ensures the agent
+/// works on an isolated branch from the start.
+///
+/// # Arguments
+/// * `working_dir` - The directory containing the git repository
+/// * `task_id` - The task ID to use as the branch name
+///
+/// # Returns
+/// * `Ok(())` if the branch was successfully created/checked out
+/// * `Err` if git operations failed
+fn ensure_task_branch(working_dir: &Path, task_id: &str) -> anyhow::Result<()> {
+    tracing::debug!(
+        working_dir = %working_dir.display(),
+        task_id = %task_id,
+        "Ensuring task branch exists"
+    );
+
+    // First, check if we're in a git repository
+    let git_check = Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .current_dir(working_dir)
+        .output()
+        .context("Failed to run git rev-parse")?;
+
+    if !git_check.status.success() {
+        anyhow::bail!("Not a git repository: {}", working_dir.display());
+    }
+
+    // Check if the branch already exists (locally or remotely)
+    let branch_exists = Command::new("git")
+        .args(["rev-parse", "--verify", &format!("refs/heads/{}", task_id)])
+        .current_dir(working_dir)
+        .output()
+        .context("Failed to check if branch exists")?;
+
+    if branch_exists.status.success() {
+        // Branch exists, check it out
+        tracing::debug!(task_id = %task_id, "Branch already exists, checking out");
+        let checkout = Command::new("git")
+            .args(["checkout", task_id])
+            .current_dir(working_dir)
+            .output()
+            .context("Failed to checkout existing branch")?;
+
+        if !checkout.status.success() {
+            let stderr = String::from_utf8_lossy(&checkout.stderr);
+            anyhow::bail!("Failed to checkout branch '{}': {}", task_id, stderr);
+        }
+
+        tracing::info!(task_id = %task_id, "Checked out existing task branch");
+    } else {
+        // Branch doesn't exist, create and checkout
+        tracing::debug!(task_id = %task_id, "Creating new branch");
+        let create = Command::new("git")
+            .args(["checkout", "-b", task_id])
+            .current_dir(working_dir)
+            .output()
+            .context("Failed to create new branch")?;
+
+        if !create.status.success() {
+            let stderr = String::from_utf8_lossy(&create.stderr);
+            anyhow::bail!("Failed to create branch '{}': {}", task_id, stderr);
+        }
+
+        tracing::info!(task_id = %task_id, "Created and checked out new task branch");
+    }
+
+    Ok(())
 }
