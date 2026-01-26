@@ -4,7 +4,14 @@
  */
 
 import { Effect } from 'effect';
-import type { DraftTask, DraftUpdate, Session, SessionEvent } from '~/lib/api';
+import type {
+  CreateTaskRequest,
+  CreateTaskResponse,
+  DraftTask,
+  DraftUpdate,
+  Session,
+  SessionEvent,
+} from '~/lib/api';
 import { subscribeToSession as subscribeToSessionSSE } from '~/lib/sse-manager';
 import { Clock, type TimeoutHandle } from '~/services/clock';
 import { ApiClient } from '~/services/api-client';
@@ -317,6 +324,94 @@ export class LiveStore {
    */
   getDraftSaveEffect(id: string): Effect.Effect<void, never> {
     return this.flushDraftSave(id);
+  }
+
+  /**
+   * Removes a draft from local state and deletes it from the server.
+   *
+   * This method removes the draft from the local state Map, clears any pending
+   * debounce timer, and calls the API to delete the draft from the server.
+   *
+   * Following M2.2 pattern, this method returns an Effect for the caller to execute.
+   *
+   * @param id - The draft ID to remove
+   * @returns Effect that completes when draft is removed
+   */
+  removeDraft(id: string): Effect.Effect<void, Error> {
+    return Effect.gen(this, function* () {
+      // Clear any pending debounce timer
+      const existingTimer = this.draftDebounceTimer.get(id);
+      if (existingTimer) {
+        yield* this.clock.clearTimeout(existingTimer);
+        this.draftDebounceTimer.delete(id);
+      }
+
+      // Call API to delete draft
+      yield* this.apiClient.deleteDraft(id);
+
+      // Remove from local state
+      this.drafts.delete(id);
+      this.draftSaveState.delete(id);
+    });
+  }
+
+  /**
+   * Creates a task from a draft and automatically removes the draft after success.
+   *
+   * This method calls the API to create a task with the provided data, then
+   * automatically removes the draft from local state upon successful creation.
+   *
+   * Following M2.2 pattern, this method returns an Effect for the caller to execute.
+   *
+   * @param draftId - The draft ID to remove after task creation
+   * @param taskData - The task creation request data
+   * @returns Effect that yields task creation response with session IDs
+   */
+  createTask(
+    draftId: string,
+    taskData: CreateTaskRequest,
+  ): Effect.Effect<CreateTaskResponse, Error> {
+    return Effect.gen(this, function* () {
+      // Create the task via API
+      const response = yield* this.apiClient.createTask(taskData);
+
+      // Automatically remove the draft after successful task creation
+      yield* this.removeDraft(draftId);
+
+      return response;
+    });
+  }
+
+  /**
+   * Refreshes drafts from the server and updates local state.
+   *
+   * This method fetches all drafts from the server and replaces the local
+   * state with the fetched data. Draft save states are updated to 'saved'
+   * for all fetched drafts.
+   *
+   * Following M2.2 pattern, this method returns an Effect for the caller to execute.
+   *
+   * @returns Effect that completes when drafts are refreshed
+   */
+  refreshDrafts(): Effect.Effect<void, Error> {
+    return Effect.gen(this, function* () {
+      // Fetch drafts from API
+      const response = yield* this.apiClient.listDrafts();
+
+      // Clear existing state
+      this.drafts.clear();
+      this.draftSaveState.clear();
+
+      // Update with fetched drafts
+      for (const draft of response.items) {
+        this.drafts.set(draft.id, draft);
+        this.draftSaveState.set(draft.id, {
+          status: 'saved',
+          lastError: null,
+          nextRequestId: 1,
+        });
+      }
+    });
   }
 
   private flushDraftSave(id: string): Effect.Effect<void, never> {
