@@ -32,6 +32,7 @@ pub mod repositories_enumerator;
 pub mod rest_task_manager;
 pub mod session;
 pub mod session_writer;
+pub mod shim_event_adapter;
 pub mod task;
 pub mod task_config;
 pub mod task_manager;
@@ -175,3 +176,10 @@ pub use event_matching::{
 /// session files from observed event timelines. Each agent type has its own session
 /// file format.
 pub use session_writer::{AgentSessionWriter, SessionFileContent};
+
+/// Shim event adapter for converting command trace protocol events to ObservedEvents.
+///
+/// This module provides the adapter that bridges the low-level command tracing protocol
+/// (from `ah-command-trace-proto`) to the high-level event timeline used by Agent Harbor's
+/// observability system.
+pub use shim_event_adapter::ShimEventAdapter;

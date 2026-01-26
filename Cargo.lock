@@ -785,6 +785,7 @@ dependencies = [
 name = "ah-core"
 version = "0.1.0"
 dependencies = [
+ "ah-command-trace-proto",
  "ah-domain-types",
  "ah-local-db",
  "ah-mux",
