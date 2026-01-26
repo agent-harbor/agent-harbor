@@ -34,6 +34,9 @@
     "**/*.spec.ts",
     "**/*.spec.tsx",
     "src/test/**",
-    "**/__tests__/**"
+    "**/__tests__/**",
+    "dist/**",
+    ".vinxi/**",
+    "node_modules/**"
   ]
 }

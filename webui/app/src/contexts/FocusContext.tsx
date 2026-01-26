@@ -14,14 +14,12 @@ import {
 } from 'solid-js';
 
 import type { DraftTask, Session } from '../lib/api';
-import { getLiveStore } from '~/state/live-store';
+import { getLiveStore, type LiveStore } from '~/state/live-store';
+import type { FocusState } from '~/state/types';
 
-interface FocusState {
-  focusedElement: 'draft-textarea' | 'session-card' | 'none';
-  focusedDraftId?: string;
-  focusedSessionId?: string;
-  focusedDraftAgentCount?: number;
-}
+const DEFAULT_FOCUS_STATE: FocusState = {
+  focusedElement: 'none',
+};
 
 interface FocusContextValue {
   focusState: () => FocusState;
@@ -47,7 +45,7 @@ const FocusContext = createContext<FocusContextValue>();
 
 export const FocusProvider: Component<{ children: JSX.Element }> = props => {
   // Load LiveStore as the single source of truth for focus state
-  const [store] = createResource(async () => await getLiveStore());
+  const [store] = createResource<LiveStore>(async () => await getLiveStore());
 
   // Reactivity trigger to force recomputation when LiveStore focus changes
   const [focusTrigger, setFocusTrigger] = createSignal(0);
@@ -55,7 +53,7 @@ export const FocusProvider: Component<{ children: JSX.Element }> = props => {
   // Derive focus state from LiveStore (single source of truth)
   const focusState = createMemo(() => {
     focusTrigger(); // Subscribe to trigger
-    return store()?.getFocusState() ?? { focusedElement: 'none' };
+    return store()?.getFocusState() ?? DEFAULT_FOCUS_STATE;
   });
 
   // UI-specific state (keyboard navigation index)
