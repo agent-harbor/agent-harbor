@@ -20,7 +20,10 @@
     "pretest": "npm run build:dev",
     "test": "playwright test",
     "test:headed": "playwright test --headed",
-    "test:debug": "playwright test --debug"
+    "test:debug": "playwright test --debug",
+    "test:live": "playwright test --project=live",
+    "test:live:headed": "playwright test --project=live --headed",
+    "test:live:write": "RUN_WRITE_TESTS=true playwright test --project=live"
   },
   "dependencies": {
     "electron-store": "^10.0.0",
