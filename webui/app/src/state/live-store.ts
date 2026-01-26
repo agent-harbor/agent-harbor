@@ -196,9 +196,9 @@ export class LiveStore {
 
   createDraft(
     draft: Omit<DraftTask, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
-  ): Promise<DraftTask> {
+  ): Effect.Effect<DraftTask, Error> {
     // Use ApiClient service
-    const program = Effect.gen(this, function* () {
+    return Effect.gen(this, function* () {
       const created = yield* this.apiClient.createDraft({
         prompt: draft.prompt,
         repo: draft.repo,
@@ -216,10 +216,32 @@ export class LiveStore {
 
       return created;
     });
-
-    return Effect.runPromise(program);
   }
 
+  /**
+   * Updates a draft's local state and schedules a debounced save to the server.
+   *
+   * This method is **purely synchronous** for immediate UI updates - it only updates
+   * local state and registers a timer. The actual async save operation is executed
+   * later when the debounce timer fires.
+   *
+   * **Architectural Pattern - Effect Execution at Event Boundaries:**
+   *
+   * The setTimeout callback represents an **event boundary** where Effect execution
+   * occurs. This is an acceptable pattern in Effect.ts architecture because:
+   *
+   * 1. Event callbacks (timers, DOM events, etc.) are natural "edges" of the system
+   * 2. The Effect execution is isolated to the callback - it doesn't leak into caller logic
+   * 3. The debounced save is an internal implementation detail, not exposed to callers
+   * 4. Alternative patterns (returning Effects to callers) would break the synchronous
+   *    API contract needed for immediate UI updates and test determinism
+   *
+   * This pattern follows the principle: "Effects should be executed at system boundaries"
+   * where timer callbacks qualify as boundaries in event-driven architectures.
+   *
+   * @param id - The draft ID to update
+   * @param updates - Partial draft updates to apply
+   */
   updateDraftLocal(id: string, updates: Partial<DraftUpdate>) {
     const d = this.drafts.get(id);
     if (!d) return;
@@ -249,16 +271,58 @@ export class LiveStore {
     }
 
     // Schedule new timeout using Clock service
+    // The callback executes flushDraftSaveSync at the timer event boundary (an "edge")
     const timer = Effect.runSync(
-      this.clock.setTimeout(() => this.flushDraftSave(id), this.saveDebounceMs),
+      this.clock.setTimeout(() => {
+        this.flushDraftSaveSync(id);
+      }, this.saveDebounceMs),
     );
     this.draftDebounceTimer.set(id, timer);
   }
 
-  private async flushDraftSave(id: string) {
+  /**
+   * Executes the draft save Effect at an event boundary (timer callback).
+   *
+   * **Effect Execution Edge:**
+   * This method is called from setTimeout callbacks, which are considered acceptable
+   * "edges" for Effect execution in event-driven architectures. The Effect.runPromise
+   * call here is isolated to the event handler and doesn't leak into business logic.
+   *
+   * The flushDraftSave Effect handles all save logic including state management and
+   * error handling, keeping the async complexity contained.
+   *
+   * @param id - The draft ID to save
+   */
+  private flushDraftSaveSync(id: string): void {
+    // Execute Effect at event boundary (timer callback edge)
+    // This is an acceptable pattern: timer callbacks are system edges where Effect
+    // execution is unavoidable for auto-save functionality. Alternative patterns
+    // (returning Effects to callers) would break the debounced autosave contract.
+    void Effect.runPromise(this.getDraftSaveEffect(id));
+  }
+
+  /**
+   * Returns an Effect that saves a draft to the server.
+   *
+   * **Public API for Effect Composition:**
+   * This method exposes the save operation as an Effect, allowing callers to compose
+   * it with other Effects or execute it explicitly at their call sites. This follows
+   * the Effect.ts architectural pattern of returning Effects from methods.
+   *
+   * For automatic debounced saves, use `updateDraftLocal()` which schedules this
+   * Effect to execute after the debounce period.
+   *
+   * @param id - The draft ID to save
+   * @returns Effect that performs the draft save operation
+   */
+  getDraftSaveEffect(id: string): Effect.Effect<void, never> {
+    return this.flushDraftSave(id);
+  }
+
+  private flushDraftSave(id: string): Effect.Effect<void, never> {
     this.draftDebounceTimer.delete(id);
     const draft = this.drafts.get(id);
-    if (!draft) return;
+    if (!draft) return Effect.void;
 
     const state = this.draftSaveState.get(id) ?? { status: 'unsaved', nextRequestId: 1 };
     const requestId = state.nextRequestId++;
@@ -267,16 +331,14 @@ export class LiveStore {
     this.draftSaveState.set(id, state);
 
     // Use ApiClient service
-    const program = this.apiClient.updateDraft(id, {
-      prompt: draft.prompt,
-      repo: draft.repo,
-      agents: draft.agents,
-      runtime: draft.runtime,
-      delivery: draft.delivery,
-    } as any);
-
-    try {
-      const res = await Effect.runPromise(program);
+    const program = Effect.gen(this, function* () {
+      const res = yield* this.apiClient.updateDraft(id, {
+        prompt: draft.prompt,
+        repo: draft.repo,
+        agents: draft.agents,
+        runtime: draft.runtime,
+        delivery: draft.delivery,
+      } as any);
 
       const current = this.draftSaveState.get(id);
       if (!current) return;
@@ -294,16 +356,21 @@ export class LiveStore {
       delete current.inFlightRequestId;
       current.lastError = null;
       this.draftSaveState.set(id, current);
-    } catch (err: any) {
-      const current = this.draftSaveState.get(id) ?? { status: 'unsaved', nextRequestId: 1 };
-      // Only mark error if this response pertains to the latest in-flight request
-      if (current.inFlightRequestId === requestId) {
-        current.status = 'error';
-        current.lastError = err?.message || 'Failed to save draft';
-        delete current.inFlightRequestId;
-        this.draftSaveState.set(id, current);
-      }
-    }
+    });
+
+    // Handle errors by catching them and updating state
+    return Effect.catchAll(program, (err: any) =>
+      Effect.sync(() => {
+        const current = this.draftSaveState.get(id) ?? { status: 'unsaved', nextRequestId: 1 };
+        // Only mark error if this response pertains to the latest in-flight request
+        if (current.inFlightRequestId === requestId) {
+          current.status = 'error';
+          current.lastError = err?.message || 'Failed to save draft';
+          delete current.inFlightRequestId;
+          this.draftSaveState.set(id, current);
+        }
+      }),
+    );
   }
 
   // UI/Focus and footer shortcuts

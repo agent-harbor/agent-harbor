@@ -98,12 +98,14 @@ describe('M12: E2E Scenario Tests', () => {
       store.initialize({ sessions: [], drafts: [] });
 
       // Create a draft
-      const draft = await store.createDraft({
-        prompt: 'Say hello',
-        repo: 'test-repo',
-        branch: 'main',
-        agents: ['claude-sonnet-4.5'],
-      });
+      const draft = await Effect.runPromise(
+        store.createDraft({
+          prompt: 'Say hello',
+          repo: 'test-repo',
+          branch: 'main',
+          agents: ['claude-sonnet-4.5'],
+        }),
+      );
 
       expect(draft.id).toBeDefined();
       expect(draft.prompt).toBe('Say hello');
@@ -191,12 +193,14 @@ describe('M12: E2E Scenario Tests', () => {
       store.initialize({ sessions: [], drafts: [] });
 
       // Create draft
-      const draft = await store.createDraft({
-        prompt: 'Initial prompt',
-        repo: 'test-repo',
-        branch: 'main',
-        agents: ['claude-sonnet-4.5'],
-      });
+      const draft = await Effect.runPromise(
+        store.createDraft({
+          prompt: 'Initial prompt',
+          repo: 'test-repo',
+          branch: 'main',
+          agents: ['claude-sonnet-4.5'],
+        }),
+      );
 
       // Get initial save state
       let saveState = store.getDraftSaveState(draft.id);
@@ -238,12 +242,14 @@ describe('M12: E2E Scenario Tests', () => {
       // Mock network failure
       mockApiClient.updateDraft.mockRejectedValueOnce(new Error('Network error'));
 
-      const draft = await store.createDraft({
-        prompt: 'Initial',
-        repo: 'test-repo',
-        branch: 'main',
-        agents: ['claude-sonnet-4.5'],
-      });
+      const draft = await Effect.runPromise(
+        store.createDraft({
+          prompt: 'Initial',
+          repo: 'test-repo',
+          branch: 'main',
+          agents: ['claude-sonnet-4.5'],
+        }),
+      );
 
       // Update draft to trigger autosave
       await store.updateDraftLocal(draft.id, { prompt: 'Updated' });
@@ -342,12 +348,14 @@ describe('M12: E2E Scenario Tests', () => {
       store.initialize({ sessions: [], drafts: [] });
 
       // Create draft with multiple agents
-      const draft = await store.createDraft({
-        prompt: 'Multi-agent task',
-        repo: 'test-repo',
-        branch: 'main',
-        agents: ['claude-sonnet-4.5', 'claude-opus-4.5'],
-      });
+      const draft = await Effect.runPromise(
+        store.createDraft({
+          prompt: 'Multi-agent task',
+          repo: 'test-repo',
+          branch: 'main',
+          agents: ['claude-sonnet-4.5', 'claude-opus-4.5'],
+        }),
+      );
 
       expect(draft.agents).toHaveLength(2);
       expect(draft.agents).toContain('claude-sonnet-4.5');
@@ -738,12 +746,14 @@ describe('M12: E2E Scenario Tests', () => {
 
       // Attempt to create draft (should fail)
       await expect(
-        store.createDraft({
-          prompt: 'Test',
-          repo: 'invalid-repo',
-          branch: 'main',
-          agents: ['claude'],
-        }),
+        Effect.runPromise(
+          store.createDraft({
+            prompt: 'Test',
+            repo: 'invalid-repo',
+            branch: 'main',
+            agents: ['claude'],
+          }),
+        ),
       ).rejects.toThrow('API Error: Invalid repo');
 
       // In a real implementation, this would trigger a toast notification
