@@ -69,6 +69,14 @@ const LiveClockImpl = {
 export const LiveClock: Layer.Layer<Clock> = Layer.succeed(Clock, LiveClockImpl as any);
 
 /**
+ * Gets the live Clock instance for use in non-Effect contexts (e.g., React/SolidJS hooks).
+ * This allows hooks and components to access Clock without creating an Effect Runtime.
+ *
+ * @returns LiveClockImpl instance that can be used directly
+ */
+export const getLiveClock = (): Clock => LiveClockImpl as Clock;
+
+/**
  * Shared mutable state for TestClock.
  *
  * IMPORTANT: We use simple mutable state instead of FiberRefs because LiveStore

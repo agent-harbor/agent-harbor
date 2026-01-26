@@ -42,6 +42,7 @@ export default defineConfig(
             'packages/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
             'webui/app/.storybook/*.{js,jsx,ts,tsx}',
             'webui/app/src/state/__tests__/*.{ts,tsx}',
+            'webui/app/src/components/task-feed/draft/__tests__/*.{ts,tsx}',
             'webui/app/vitest.config.ts',
             'scripts/*.ts',
             'scripts/extractors/*.ts',

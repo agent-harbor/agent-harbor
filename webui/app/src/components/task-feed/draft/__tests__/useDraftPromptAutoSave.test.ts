@@ -1,0 +1,347 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { createSignal } from 'solid-js';
+import { Effect } from 'effect';
+import { TestClockImpl, advanceTime, resetTestTime } from '~/services/clock';
+import { useDraftPromptAutoSave } from '../useDraftPromptAutoSave';
+
+describe('useDraftPromptAutoSave', () => {
+  beforeEach(async () => {
+    // Reset test time before each test
+    await Effect.runPromise(resetTestTime(0));
+  });
+
+  describe('debounce behavior with TestClock', () => {
+    it('should debounce rapid changes and save once after debounce period', async () => {
+      const [initialPrompt] = createSignal('initial');
+      const onSave = vi.fn().mockResolvedValue(undefined);
+
+      const autoSave = useDraftPromptAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 500,
+        clock: TestClockImpl,
+      });
+
+      // Simulate rapid typing
+      autoSave.scheduleAutoSave('a');
+      autoSave.scheduleAutoSave('ab');
+      autoSave.scheduleAutoSave('abc');
+
+      // Status should be 'unsaved' immediately
+      expect(autoSave.saveStatus()).toBe('unsaved');
+      expect(onSave).not.toHaveBeenCalled();
+
+      // Advance time by 499ms - should not trigger save yet
+      await Effect.runPromise(advanceTime(499));
+      expect(onSave).not.toHaveBeenCalled();
+
+      // Advance time by 1ms more (total 500ms) - should trigger save
+      await Effect.runPromise(advanceTime(1));
+
+      // Wait for async save to complete
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      // Should have saved exactly once with the final value
+      expect(onSave).toHaveBeenCalledTimes(1);
+      expect(onSave).toHaveBeenCalledWith('abc');
+      expect(autoSave.saveStatus()).toBe('saved');
+    });
+
+    it('should reset debounce timer on new input', async () => {
+      const [initialPrompt] = createSignal('');
+      const onSave = vi.fn().mockResolvedValue(undefined);
+
+      const autoSave = useDraftPromptAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 500,
+        clock: TestClockImpl,
+      });
+
+      // First change
+      autoSave.scheduleAutoSave('first');
+
+      // Advance time by 400ms (not enough to trigger)
+      await Effect.runPromise(advanceTime(400));
+      expect(onSave).not.toHaveBeenCalled();
+
+      // Second change - should reset the timer
+      autoSave.scheduleAutoSave('second');
+
+      // Advance time by another 400ms (total 800ms since first change, but only 400ms since second)
+      await Effect.runPromise(advanceTime(400));
+      expect(onSave).not.toHaveBeenCalled();
+
+      // Advance by 100ms more (500ms since second change)
+      await Effect.runPromise(advanceTime(100));
+
+      // Wait for async save to complete
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      // Should only save the second value
+      expect(onSave).toHaveBeenCalledTimes(1);
+      expect(onSave).toHaveBeenCalledWith('second');
+    });
+
+    it('should cancel pending save when new input arrives', async () => {
+      const [initialPrompt] = createSignal('');
+      const onSave = vi.fn().mockResolvedValue(undefined);
+
+      const autoSave = useDraftPromptAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 500,
+        clock: TestClockImpl,
+      });
+
+      // Schedule first save
+      autoSave.scheduleAutoSave('first');
+
+      // Advance time by 300ms
+      await Effect.runPromise(advanceTime(300));
+
+      // Schedule second save - this should cancel the first
+      autoSave.scheduleAutoSave('second');
+
+      // Advance by 500ms from the second change
+      await Effect.runPromise(advanceTime(500));
+
+      // Wait for async save to complete
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      // Should only have called onSave once with 'second'
+      expect(onSave).toHaveBeenCalledTimes(1);
+      expect(onSave).toHaveBeenCalledWith('second');
+    });
+  });
+
+  describe('save status transitions', () => {
+    it('should transition from unsaved -> saving -> saved', async () => {
+      const [initialPrompt] = createSignal('');
+      const onSave = vi.fn().mockResolvedValue(undefined);
+
+      const autoSave = useDraftPromptAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 500,
+        clock: TestClockImpl,
+      });
+
+      // Initial state should be saved
+      expect(autoSave.saveStatus()).toBe('saved');
+
+      // Make a change
+      autoSave.scheduleAutoSave('changed');
+
+      // Should be unsaved immediately
+      expect(autoSave.saveStatus()).toBe('unsaved');
+
+      // Advance time to trigger save
+      await Effect.runPromise(advanceTime(500));
+
+      // Wait for async save to complete
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      // Should be saved
+      expect(autoSave.saveStatus()).toBe('saved');
+    });
+
+    it('should handle concurrent save requests correctly', async () => {
+      const [initialPrompt] = createSignal('');
+      const saveDelay = 0;
+      const onSave = vi
+        .fn()
+        .mockImplementation(() => new Promise(resolve => setTimeout(resolve, saveDelay)));
+
+      const autoSave = useDraftPromptAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 500,
+        clock: TestClockImpl,
+      });
+
+      // First change
+      autoSave.scheduleAutoSave('first');
+
+      // Advance to trigger first save
+      await Effect.runPromise(advanceTime(500));
+
+      // Immediately make another change while first save is in flight
+      autoSave.scheduleAutoSave('second');
+
+      // Wait for first save to complete
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      // Status should be unsaved because there's a pending change
+      expect(autoSave.saveStatus()).toBe('unsaved');
+
+      // Advance time to trigger second save
+      await Effect.runPromise(advanceTime(500));
+
+      // Wait for second save to complete
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      expect(onSave).toHaveBeenCalledTimes(2);
+      expect(onSave).toHaveBeenNthCalledWith(1, 'first');
+      expect(onSave).toHaveBeenNthCalledWith(2, 'second');
+      expect(autoSave.saveStatus()).toBe('saved');
+    });
+  });
+
+  describe('error handling', () => {
+    it('should mark as saved even when save fails (optimistic)', async () => {
+      const [initialPrompt] = createSignal('');
+      const onSave = vi.fn().mockRejectedValue(new Error('Network error'));
+
+      const autoSave = useDraftPromptAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 500,
+        clock: TestClockImpl,
+      });
+
+      autoSave.scheduleAutoSave('test');
+
+      // Advance time to trigger save
+      await Effect.runPromise(advanceTime(500));
+
+      // Wait for async save to complete
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      // Should optimistically mark as saved despite error
+      expect(autoSave.saveStatus()).toBe('saved');
+      expect(onSave).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('no-op scenarios', () => {
+    it('should not save if value equals last saved value', async () => {
+      const [initialPrompt] = createSignal('initial');
+      const onSave = vi.fn().mockResolvedValue(undefined);
+
+      const autoSave = useDraftPromptAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 500,
+        clock: TestClockImpl,
+      });
+
+      // Change to same value as initial
+      autoSave.scheduleAutoSave('initial');
+
+      // Should immediately mark as saved without scheduling timeout
+      expect(autoSave.saveStatus()).toBe('saved');
+
+      // Advance time
+      await Effect.runPromise(advanceTime(500));
+
+      // Wait for any potential async operations
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      // Should never call onSave
+      expect(onSave).not.toHaveBeenCalled();
+    });
+
+    it('should clear pending timeout when value changes to last saved value', async () => {
+      const [initialPrompt] = createSignal('initial');
+      const onSave = vi.fn().mockResolvedValue(undefined);
+
+      const autoSave = useDraftPromptAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 500,
+        clock: TestClockImpl,
+      });
+
+      // Make a change
+      autoSave.scheduleAutoSave('changed');
+      expect(autoSave.saveStatus()).toBe('unsaved');
+
+      // Change back to initial value
+      autoSave.scheduleAutoSave('initial');
+      expect(autoSave.saveStatus()).toBe('saved');
+
+      // Advance time
+      await Effect.runPromise(advanceTime(500));
+
+      // Wait for any potential async operations
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      // Should never call onSave
+      expect(onSave).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('prompt value synchronization', () => {
+    it('should expose current prompt value', () => {
+      const [initialPrompt] = createSignal('initial');
+      const onSave = vi.fn();
+
+      const autoSave = useDraftPromptAutoSave({
+        initialPrompt,
+        onSave,
+        clock: TestClockImpl,
+      });
+
+      expect(autoSave.prompt()).toBe('initial');
+
+      autoSave.scheduleAutoSave('updated');
+      expect(autoSave.prompt()).toBe('updated');
+    });
+  });
+
+  describe('custom debounce timing', () => {
+    it('should respect custom debounce delay', async () => {
+      const [initialPrompt] = createSignal('');
+      const onSave = vi.fn().mockResolvedValue(undefined);
+
+      const autoSave = useDraftPromptAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 1000, // Custom 1s delay
+        clock: TestClockImpl,
+      });
+
+      autoSave.scheduleAutoSave('test');
+
+      // Advance by 500ms - should not save
+      await Effect.runPromise(advanceTime(500));
+      expect(onSave).not.toHaveBeenCalled();
+
+      // Advance by another 500ms (total 1000ms) - should save
+      await Effect.runPromise(advanceTime(500));
+
+      // Wait for async save to complete
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      expect(onSave).toHaveBeenCalledTimes(1);
+    });
+
+    it('should use default 500ms debounce when not specified', async () => {
+      const [initialPrompt] = createSignal('');
+      const onSave = vi.fn().mockResolvedValue(undefined);
+
+      const autoSave = useDraftPromptAutoSave({
+        initialPrompt,
+        onSave,
+        // debounceMs not specified - should default to 500
+        clock: TestClockImpl,
+      });
+
+      autoSave.scheduleAutoSave('test');
+
+      // Advance by 500ms - should save
+      await Effect.runPromise(advanceTime(500));
+
+      // Wait for async save to complete
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      expect(onSave).toHaveBeenCalledTimes(1);
+    });
+  });
+});
