@@ -494,6 +494,18 @@ where
                 cmd_args.push(fs_snapshots.to_string());
             }
 
+            // Add task-id parameter for branch creation
+            // This ensures the agent works on an isolated branch from the start
+            let task_id = params.task_id();
+            if !task_id.is_empty() {
+                cmd_args.push("--task-id".to_string());
+                cmd_args.push(task_id.to_string());
+                tracing::debug!(
+                    task_id = %task_id,
+                    "Passing task ID for branch creation in prepared workspace"
+                );
+            }
+
             tracing::debug!("Executing workspace prepare command: {:?}", cmd_args);
 
             // Execute the workspace prepare command and capture output
@@ -538,10 +550,15 @@ where
             };
 
             tracing::info!(
-                "Prepared isolated workspace at: {} (mode: {}, provider: {})",
+                "Prepared isolated workspace at: {} (mode: {}, provider: {}{})",
                 workspace_output.exec_path.display(),
                 workspace_output.working_copy,
-                workspace_output.provider
+                workspace_output.provider,
+                workspace_output
+                    .task_branch
+                    .as_ref()
+                    .map(|b| format!(", task_branch: {}", b))
+                    .unwrap_or_default()
             );
             workspace_output.exec_path
         } else {
