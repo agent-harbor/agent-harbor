@@ -1,10 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Claude Code session file format support.
+//! Claude Code session file format and hook support.
 //!
-//! This module provides the [`ClaudeCodeSessionWriter`] implementation for generating,
-//! trimming, and modifying Claude Code session files from observed event timelines.
+//! This module provides:
+//! - [`ClaudeCodeSessionWriter`] for generating, trimming, and modifying session files
+//! - [`ClaudeCodeHookHandler`] for processing Claude Code hooks and building event timelines
 //!
 //! # Claude Code Session Format
 //!
@@ -36,7 +37,16 @@
 //! - Each subsequent entry's `parentUuid` points to the previous entry's `uuid`
 //! - Tool result entries' `parentUuid` points to the corresponding tool_use entry
 //!
-//! # Example
+//! # Claude Code Hooks
+//!
+//! Claude Code provides hooks (PreToolUse, PostToolUse, SessionStart, SessionEnd) that
+//! execute external commands at key moments. The [`hooks`] module provides handlers for
+//! these hooks to:
+//! - Capture tool execution events via PostToolUse
+//! - Build an [`ObservedEventTimeline`](ah_core::observed_events::ObservedEventTimeline) from hook events
+//! - Capture the transcript_path for session comparison
+//!
+//! # Example: Session Writer
 //!
 //! ```rust,ignore
 //! use ah_agents::claude_code::ClaudeCodeSessionWriter;
@@ -50,9 +60,37 @@
 //! let content = writer.generate_session_file(&timeline, timeline.len(), &metadata)?;
 //! println!("Generated {} bytes of JSONL", content.len());
 //! ```
+//!
+//! # Example: Hook Handler
+//!
+//! ```rust,ignore
+//! use ah_agents::claude_code::hooks::{ClaudeCodeHookHandler, PostToolUseInput};
+//!
+//! // Create handler for processing hooks
+//! let mut handler = ClaudeCodeHookHandler::new();
+//!
+//! // Parse hook input from stdin
+//! let input: PostToolUseInput = serde_json::from_reader(std::io::stdin())?;
+//!
+//! // Process the hook event
+//! let response = handler.handle_post_tool_use(input)?;
+//!
+//! // Output response to stdout
+//! serde_json::to_writer(std::io::stdout(), &response)?;
+//!
+//! // Access the observed timeline
+//! let timeline = handler.get_observed_timeline();
+//! ```
 
+pub mod hooks;
 mod session_writer;
 
 pub use session_writer::{
     ClaudeCodeSessionWriter, ClaudeContent, ClaudeContentBlock, ClaudeMessage, ClaudeSessionEntry,
+};
+
+// Re-export commonly used hook types at the module level for convenience
+pub use hooks::{
+    ClaudeCodeHookHandler, ClaudeHookInput, HookError, HookInputKind, HookResponse, HookResult,
+    PostToolUseInput, SessionEndInput,
 };
