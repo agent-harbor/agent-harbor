@@ -11,8 +11,8 @@ import { ApiClient } from '~/services/api-client';
 import {
   type DraftSaveState,
   type FocusState,
-  type LiveActivityState,
   type SessionRecord,
+  applyEventToActivity,
   formatActivityRow,
   initialActivityFromRecentEvents,
   isActiveStatus,
@@ -173,63 +173,14 @@ export class LiveStore {
     const rec = this.sessionMap.get(sessionId);
     if (!rec) return;
 
+    // Handle status events separately
     if (event.type === 'status') {
       rec.session = { ...rec.session, status: (event as any).status };
       return;
     }
 
-    const current = rec.activity;
-    const next: LiveActivityState = { ...current, rows: current.rows.slice() };
-
-    if (event.type === 'thinking') {
-      next.rows = [
-        ...current.rows,
-        { type: 'thinking' as const, text: (event as any).thought as string },
-      ].slice(-3);
-    } else if (
-      event.type === 'tool_execution' &&
-      !(event as any).tool_output &&
-      !(event as any).last_line
-    ) {
-      next.rows = [
-        ...current.rows,
-        { type: 'tool' as const, name: (event as any).tool_name as string },
-      ].slice(-3);
-      next.currentTool = (event as any).tool_name;
-    } else if (event.type === 'tool_execution') {
-      const lastLine = (event as any).last_line as string | undefined;
-      const toolOutput = (event as any).tool_output as string | undefined;
-      const toolStatus = (event as any).tool_status as string | undefined;
-      if (typeof lastLine === 'string') {
-        next.rows = current.rows.map(row =>
-          row.type === 'tool' && row.name === current.currentTool ? { ...row, lastLine } : row,
-        );
-      } else if (typeof toolOutput === 'string') {
-        next.rows = current.rows.map(row =>
-          row.type === 'tool' && row.name === current.currentTool
-            ? {
-                type: 'tool',
-                name: row.name,
-                output: toolOutput,
-                ...(toolStatus ? { status: toolStatus } : {}),
-              }
-            : row,
-        );
-        next.currentTool = null;
-      }
-    } else if (event.type === 'file_edit') {
-      next.rows = [
-        ...current.rows,
-        {
-          type: 'file' as const,
-          path: (event as any).file_path as string,
-          linesAdded: ((event as any).lines_added as number) || 0,
-          linesRemoved: ((event as any).lines_removed as number) || 0,
-        },
-      ].slice(-3);
-    }
-
-    rec.activity = next;
+    // Apply event to activity state using pure function
+    rec.activity = applyEventToActivity(rec.activity, event);
     this.sessionMap.set(sessionId, rec);
   }
 

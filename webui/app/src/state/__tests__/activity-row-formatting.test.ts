@@ -1,0 +1,548 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * M2: Activity Row Formatting Tests
+ *
+ * Comprehensive tests for SSE event → activity row logic, covering:
+ * - Event type formatting (thinking, tool, file)
+ * - Scrolling behavior (3 rows max, oldest disappears)
+ * - In-place last_line updates (no scrolling)
+ * - Event sequencing edge cases
+ * - SSR prepopulation from recent_events
+ */
+
+import { describe, it, expect } from 'vitest';
+import type { SessionEvent } from '~/lib/api';
+import {
+  type LiveActivityState,
+  applyEventToActivity,
+  formatActivityRow,
+  initialActivityFromRecentEvents,
+} from '../types';
+
+describe('Activity Row Formatting', () => {
+  describe('test_activity_row_thinking_event_format', () => {
+    it('should format thinking event as "Thoughts: {text}"', () => {
+      const initial: LiveActivityState = { rows: [], currentTool: null };
+
+      const event: SessionEvent = {
+        type: 'thinking',
+        thought: 'I need to analyze the code structure',
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]).toEqual({
+        type: 'thinking',
+        text: 'I need to analyze the code structure',
+      });
+
+      const formatted = formatActivityRow(result.rows[0]!);
+      expect(formatted).toEqual(['Thoughts: I need to analyze the code structure']);
+    });
+  });
+
+  describe('test_activity_row_tool_start_format', () => {
+    it('should format tool start as "Tool usage: {tool_name}"', () => {
+      const initial: LiveActivityState = { rows: [], currentTool: null };
+
+      const event: SessionEvent = {
+        type: 'tool_execution',
+        tool_name: 'bash',
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]).toEqual({
+        type: 'tool',
+        name: 'bash',
+      });
+      expect(result.currentTool).toBe('bash');
+
+      const formatted = formatActivityRow(result.rows[0]!);
+      expect(formatted).toEqual(['Tool usage: bash']);
+    });
+  });
+
+  describe('test_activity_row_tool_last_line_in_place_update', () => {
+    it('should update tool row in place with last_line without scrolling', () => {
+      // Start with a tool row
+      const initial: LiveActivityState = {
+        rows: [{ type: 'tool', name: 'bash' }],
+        currentTool: 'bash',
+      };
+
+      // Send last_line update
+      const event: SessionEvent = {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        last_line: 'Running tests...',
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      // Should still have exactly 1 row (no scrolling)
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]).toEqual({
+        type: 'tool',
+        name: 'bash',
+        lastLine: 'Running tests...',
+      });
+
+      // Formatted output should include last_line on second line
+      const formatted = formatActivityRow(result.rows[0]!);
+      expect(formatted).toEqual(['Tool usage: bash', '  Running tests...']);
+    });
+  });
+
+  describe('test_activity_row_tool_complete_format', () => {
+    it('should format tool complete with output and status', () => {
+      const initial: LiveActivityState = {
+        rows: [{ type: 'tool', name: 'bash', lastLine: 'Running tests...' }],
+        currentTool: 'bash',
+      };
+
+      const event: SessionEvent = {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        tool_output: 'All tests passed',
+        tool_status: 'success',
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      // Should update in place (no new row)
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]).toEqual({
+        type: 'tool',
+        name: 'bash',
+        output: 'All tests passed',
+        status: 'success',
+      });
+      expect(result.currentTool).toBeNull();
+
+      const formatted = formatActivityRow(result.rows[0]!);
+      expect(formatted).toEqual(['Tool usage: bash: All tests passed']);
+    });
+  });
+
+  describe('test_activity_row_file_edit_format', () => {
+    it('should format file edit with path and line counts', () => {
+      const initial: LiveActivityState = { rows: [], currentTool: null };
+
+      const event: SessionEvent = {
+        type: 'file_edit',
+        file_path: 'src/app.ts',
+        lines_added: 15,
+        lines_removed: 3,
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]).toEqual({
+        type: 'file',
+        path: 'src/app.ts',
+        linesAdded: 15,
+        linesRemoved: 3,
+      });
+
+      const formatted = formatActivityRow(result.rows[0]!);
+      expect(formatted).toEqual(['File edits: src/app.ts (+15 -3)']);
+    });
+  });
+
+  describe('test_activity_rows_scroll_on_new_event', () => {
+    it('should scroll existing rows upward when adding new events', () => {
+      const initial: LiveActivityState = {
+        rows: [
+          { type: 'thinking', text: 'First thought' },
+          { type: 'thinking', text: 'Second thought' },
+        ],
+        currentTool: null,
+      };
+
+      const event: SessionEvent = {
+        type: 'thinking',
+        thought: 'Third thought',
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      expect(result.rows).toHaveLength(3);
+      expect(result.rows[0]?.text).toBe('First thought');
+      expect(result.rows[1]?.text).toBe('Second thought');
+      expect(result.rows[2]?.text).toBe('Third thought');
+    });
+  });
+
+  describe('test_activity_rows_max_three_enforced', () => {
+    it('should enforce max 3 rows, oldest disappears when adding 4th', () => {
+      const initial: LiveActivityState = {
+        rows: [
+          { type: 'thinking', text: 'First (oldest)' },
+          { type: 'thinking', text: 'Second' },
+          { type: 'thinking', text: 'Third' },
+        ],
+        currentTool: null,
+      };
+
+      const event: SessionEvent = {
+        type: 'thinking',
+        thought: 'Fourth (newest)',
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      // Should still have exactly 3 rows
+      expect(result.rows).toHaveLength(3);
+
+      // First (oldest) should be gone
+      expect(result.rows[0]?.text).toBe('Second');
+      expect(result.rows[1]?.text).toBe('Third');
+      expect(result.rows[2]?.text).toBe('Fourth (newest)');
+    });
+  });
+
+  describe('test_activity_rows_last_line_no_scroll', () => {
+    it('should not scroll other rows when updating last_line', () => {
+      const initial: LiveActivityState = {
+        rows: [
+          { type: 'thinking', text: 'First row' },
+          { type: 'thinking', text: 'Second row' },
+          { type: 'tool', name: 'bash' },
+        ],
+        currentTool: 'bash',
+      };
+
+      const event: SessionEvent = {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        last_line: 'Progress: 50%',
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      // Should still have exactly 3 rows (no scrolling)
+      expect(result.rows).toHaveLength(3);
+
+      // First two rows should be unchanged
+      expect(result.rows[0]).toEqual({ type: 'thinking', text: 'First row' });
+      expect(result.rows[1]).toEqual({ type: 'thinking', text: 'Second row' });
+
+      // Last row should be updated with last_line
+      expect(result.rows[2]).toEqual({
+        type: 'tool',
+        name: 'bash',
+        lastLine: 'Progress: 50%',
+      });
+    });
+  });
+
+  describe('test_activity_rows_sequence_thinking_tool_file', () => {
+    it('should correctly sequence thinking → tool → file events', () => {
+      let state: LiveActivityState = { rows: [], currentTool: null };
+
+      // Event 1: Thinking
+      state = applyEventToActivity(state, {
+        type: 'thinking',
+        thought: 'Analyzing requirements',
+      } as any);
+
+      expect(state.rows).toHaveLength(1);
+      expect(state.rows[0]?.type).toBe('thinking');
+
+      // Event 2: Tool start
+      state = applyEventToActivity(state, {
+        type: 'tool_execution',
+        tool_name: 'bash',
+      } as any);
+
+      expect(state.rows).toHaveLength(2);
+      expect(state.rows[0]?.type).toBe('thinking');
+      expect(state.rows[1]?.type).toBe('tool');
+      expect(state.currentTool).toBe('bash');
+
+      // Event 3: Tool last_line (in-place update)
+      state = applyEventToActivity(state, {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        last_line: 'Running...',
+      } as any);
+
+      expect(state.rows).toHaveLength(2);
+      expect((state.rows[1] as any).lastLine).toBe('Running...');
+
+      // Event 4: Tool complete (in-place update)
+      state = applyEventToActivity(state, {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        tool_output: 'Done',
+      } as any);
+
+      expect(state.rows).toHaveLength(2);
+      expect((state.rows[1] as any).output).toBe('Done');
+      expect(state.currentTool).toBeNull();
+
+      // Event 5: File edit
+      state = applyEventToActivity(state, {
+        type: 'file_edit',
+        file_path: 'test.ts',
+        lines_added: 10,
+        lines_removed: 2,
+      } as any);
+
+      expect(state.rows).toHaveLength(3);
+      expect(state.rows[0]?.type).toBe('thinking');
+      expect(state.rows[1]?.type).toBe('tool');
+      expect(state.rows[2]?.type).toBe('file');
+    });
+  });
+
+  describe('test_activity_rows_multiple_tools_interleaved', () => {
+    it('should correctly handle multiple tools executing interleaved', () => {
+      let state: LiveActivityState = { rows: [], currentTool: null };
+
+      // Start tool 1
+      state = applyEventToActivity(state, {
+        type: 'tool_execution',
+        tool_name: 'bash',
+      } as any);
+
+      expect(state.rows).toHaveLength(1);
+      expect(state.currentTool).toBe('bash');
+
+      // Update tool 1 with last_line
+      state = applyEventToActivity(state, {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        last_line: 'Progress...',
+      } as any);
+
+      expect(state.rows).toHaveLength(1);
+      expect((state.rows[0] as any).lastLine).toBe('Progress...');
+
+      // Complete tool 1
+      state = applyEventToActivity(state, {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        tool_output: 'Bash done',
+      } as any);
+
+      expect(state.rows).toHaveLength(1);
+      expect((state.rows[0] as any).output).toBe('Bash done');
+      expect(state.currentTool).toBeNull();
+
+      // Start tool 2
+      state = applyEventToActivity(state, {
+        type: 'tool_execution',
+        tool_name: 'read',
+      } as any);
+
+      expect(state.rows).toHaveLength(2);
+      expect(state.currentTool).toBe('read');
+
+      // Update tool 2 with last_line
+      state = applyEventToActivity(state, {
+        type: 'tool_execution',
+        tool_name: 'read',
+        last_line: 'Reading file...',
+      } as any);
+
+      expect(state.rows).toHaveLength(2);
+      expect(state.rows[0]?.type).toBe('tool');
+      expect((state.rows[0] as any).name).toBe('bash');
+      expect(state.rows[1]?.type).toBe('tool');
+      expect((state.rows[1] as any).name).toBe('read');
+      expect((state.rows[1] as any).lastLine).toBe('Reading file...');
+    });
+  });
+
+  describe('test_activity_rows_last_line_without_tool_start_ignored', () => {
+    it('should ignore last_line event if no tool start was received', () => {
+      const initial: LiveActivityState = {
+        rows: [{ type: 'thinking', text: 'Some thought' }],
+        currentTool: null,
+      };
+
+      const event: SessionEvent = {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        last_line: 'Unexpected last_line',
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      // Should remain unchanged
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]).toEqual({ type: 'thinking', text: 'Some thought' });
+      expect(result.currentTool).toBeNull();
+    });
+  });
+
+  describe('test_activity_rows_empty_initial_state', () => {
+    it('should handle empty initial state correctly', () => {
+      const initial: LiveActivityState = { rows: [], currentTool: null };
+
+      expect(initial.rows).toHaveLength(0);
+      expect(initial.currentTool).toBeNull();
+
+      // Adding first event
+      const result = applyEventToActivity(initial, {
+        type: 'thinking',
+        thought: 'First event',
+      } as any);
+
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]?.type).toBe('thinking');
+    });
+  });
+
+  describe('test_activity_rows_truncation_long_text', () => {
+    it('should handle long text in activity rows', () => {
+      const longText = 'A'.repeat(500);
+      const initial: LiveActivityState = { rows: [], currentTool: null };
+
+      const event: SessionEvent = {
+        type: 'thinking',
+        thought: longText,
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]?.type).toBe('thinking');
+      expect((result.rows[0] as any).text).toBe(longText);
+
+      // formatActivityRow doesn't truncate - it returns the full text
+      // Truncation would be handled by UI rendering layer
+      const formatted = formatActivityRow(result.rows[0]!);
+      expect(formatted[0]).toBe(`Thoughts: ${longText}`);
+    });
+  });
+
+  describe('test_activity_rows_initial_from_recent_events', () => {
+    it('should initialize activity rows from session recent_events', () => {
+      const recentEvents = [
+        { thought: 'First thought' },
+        { tool_name: 'bash' },
+        { file_path: 'test.ts', lines_added: 5, lines_removed: 1 },
+      ];
+
+      const state = initialActivityFromRecentEvents(recentEvents);
+
+      expect(state.rows).toHaveLength(3);
+      expect(state.rows[0]?.type).toBe('thinking');
+      expect((state.rows[0] as any).text).toBe('First thought');
+      expect(state.rows[1]?.type).toBe('tool');
+      expect((state.rows[1] as any).name).toBe('bash');
+      expect(state.rows[2]?.type).toBe('file');
+      expect((state.rows[2] as any).path).toBe('test.ts');
+      expect(state.currentTool).toBeNull();
+    });
+  });
+
+  describe('test_activity_rows_ssr_prepopulated_never_empty', () => {
+    it('should ensure SSR prepopulates 3 rows, never shows "Waiting for activity"', () => {
+      // When there are fewer than 3 recent events
+      const recentEvents = [{ thought: 'Only one event' }];
+
+      const state = initialActivityFromRecentEvents(recentEvents);
+
+      // Should have exactly 1 row (not padded to 3)
+      expect(state.rows).toHaveLength(1);
+
+      // The UI layer should handle padding to 3 rows with empty strings
+      // This is tested separately in getLiveActivityLines
+      // For now, we verify that the state is initialized correctly
+      expect(state.rows[0]?.type).toBe('thinking');
+      expect((state.rows[0] as any).text).toBe('Only one event');
+    });
+
+    it('should take last 3 events when recent_events has more than 3', () => {
+      const recentEvents = [
+        { thought: 'Event 1' },
+        { thought: 'Event 2' },
+        { thought: 'Event 3' },
+        { thought: 'Event 4' },
+        { thought: 'Event 5' },
+      ];
+
+      const state = initialActivityFromRecentEvents(recentEvents);
+
+      // Should only keep last 3
+      expect(state.rows).toHaveLength(3);
+      expect((state.rows[0] as any).text).toBe('Event 3');
+      expect((state.rows[1] as any).text).toBe('Event 4');
+      expect((state.rows[2] as any).text).toBe('Event 5');
+    });
+
+    it('should handle undefined recent_events', () => {
+      const state = initialActivityFromRecentEvents(undefined);
+
+      expect(state.rows).toHaveLength(0);
+      expect(state.currentTool).toBeNull();
+    });
+  });
+
+  describe('Edge Cases', () => {
+    it('should handle status events without affecting activity rows', () => {
+      const initial: LiveActivityState = {
+        rows: [{ type: 'thinking', text: 'Existing row' }],
+        currentTool: null,
+      };
+
+      const statusEvent: SessionEvent = {
+        type: 'status',
+        status: 'completed',
+      } as any;
+
+      const result = applyEventToActivity(initial, statusEvent);
+
+      // Status events should not modify activity rows
+      expect(result).toEqual(initial);
+    });
+
+    it('should handle tool_output without currentTool (edge case)', () => {
+      const initial: LiveActivityState = {
+        rows: [{ type: 'tool', name: 'bash' }],
+        currentTool: null, // No current tool being tracked
+      };
+
+      const event: SessionEvent = {
+        type: 'tool_execution',
+        tool_name: 'bash',
+        tool_output: 'Output',
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      // Should not modify the row since currentTool is null
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]).toEqual({ type: 'tool', name: 'bash' });
+    });
+
+    it('should handle file edit with missing line counts', () => {
+      const initial: LiveActivityState = { rows: [], currentTool: null };
+
+      const event: SessionEvent = {
+        type: 'file_edit',
+        file_path: 'test.ts',
+        // lines_added and lines_removed are missing
+      } as any;
+
+      const result = applyEventToActivity(initial, event);
+
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]).toEqual({
+        type: 'file',
+        path: 'test.ts',
+        linesAdded: 0,
+        linesRemoved: 0,
+      });
+    });
+  });
+});

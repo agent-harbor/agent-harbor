@@ -107,3 +107,92 @@ export const initialActivityFromRecentEvents = (
     .slice(-3);
   return { rows, currentTool: null };
 };
+
+/**
+ * Pure function to apply a SessionEvent to the current LiveActivityState.
+ *
+ * This function encapsulates all activity row update logic including:
+ * - Adding new rows for thinking, tool start, and file edit events
+ * - In-place updates for last_line (no scrolling)
+ * - In-place updates for tool_output (completion)
+ * - Enforcing max 3 rows (oldest disappears when adding new rows)
+ *
+ * @param current - Current activity state
+ * @param event - SSE event to apply
+ * @returns New activity state after applying the event
+ */
+export const applyEventToActivity = (
+  current: LiveActivityState,
+  event: SessionEvent,
+): LiveActivityState => {
+  // Status events don't affect activity rows
+  if (event.type === 'status') {
+    return current;
+  }
+
+  const next: LiveActivityState = { ...current, rows: current.rows.slice() };
+
+  if (event.type === 'thinking') {
+    // Thinking event: add new row and scroll (keep last 3)
+    next.rows = [
+      ...current.rows,
+      { type: 'thinking' as const, text: (event as any).thought as string },
+    ].slice(-3);
+  } else if (
+    event.type === 'tool_execution' &&
+    !(event as any).tool_output &&
+    !(event as any).last_line
+  ) {
+    // Tool start: add new row and scroll (keep last 3)
+    next.rows = [
+      ...current.rows,
+      { type: 'tool' as const, name: (event as any).tool_name as string },
+    ].slice(-3);
+    next.currentTool = (event as any).tool_name;
+  } else if (event.type === 'tool_execution') {
+    const lastLine = (event as any).last_line as string | undefined;
+    const toolOutput = (event as any).tool_output as string | undefined;
+    const toolStatus = (event as any).tool_status as string | undefined;
+
+    if (typeof lastLine === 'string') {
+      // last_line: update tool row in place (no scrolling)
+      // Only update if we have a current tool being tracked
+      if (current.currentTool) {
+        next.rows = current.rows.map(row =>
+          row.type === 'tool' && row.name === current.currentTool
+            ? { ...row, lastLine }
+            : row,
+        );
+      }
+      // If no current tool, ignore the last_line event
+    } else if (typeof toolOutput === 'string') {
+      // tool_output: update tool row in place with output (no scrolling)
+      if (current.currentTool) {
+        next.rows = current.rows.map(row =>
+          row.type === 'tool' && row.name === current.currentTool
+            ? {
+                type: 'tool',
+                name: row.name,
+                output: toolOutput,
+                ...(toolStatus ? { status: toolStatus } : {}),
+              }
+            : row,
+        );
+        next.currentTool = null;
+      }
+    }
+  } else if (event.type === 'file_edit') {
+    // File edit: add new row and scroll (keep last 3)
+    next.rows = [
+      ...current.rows,
+      {
+        type: 'file' as const,
+        path: (event as any).file_path as string,
+        linesAdded: ((event as any).lines_added as number) || 0,
+        linesRemoved: ((event as any).lines_removed as number) || 0,
+      },
+    ].slice(-3);
+  }
+
+  return next;
+};
