@@ -1,11 +1,10 @@
 # YAML Automation Schema
 
-This document defines the native YAML schema for VM automation configs.
+This document defines the YAML schema for VM automation configs.
 
 ## Overview
 
-Previous format used a nested DSL with strings like `<wait 'text'>`.
-New format uses native YAML structures for better validation, IDE support, and maintainability.
+Uses native YAML structures for type safety, validation, IDE support, and maintainability.
 
 ## Top-Level Structure
 
@@ -222,39 +221,21 @@ The automation runner should validate:
 5. **modifiers** are from the allowed list
 6. **keys** are from the allowed list (enter, tab, space, a-z, 0-9, f1-f12, arrows, etc.)
 
-## Backwards Compatibility
-
-The old `<command>` string format will be deprecated but supported during transition:
-
-- Parser should try native YAML structure first
-- Fall back to string parsing if the command is a string
-- Emit deprecation warning for string format
-
 ## Parser Implementation Notes
 
 For the nixos-modules yaml-automation-runner Python implementation:
 
 ```python
 def parse_command(cmd):
-    """Parse a command from YAML (dict or legacy string)."""
+    """Parse a command from YAML dict."""
 
-    # Native YAML format (dict)
-    if isinstance(cmd, dict):
-        return parse_native_command(cmd)
+    if not isinstance(cmd, dict):
+        raise ValueError(f"Invalid command type: {type(cmd)}. Expected dict.")
 
-    # Legacy string format (backwards compatibility)
-    if isinstance(cmd, str):
-        warnings.warn("String command format is deprecated, use native YAML")
-        return parse_legacy_command(cmd)
+    return _parse_native_command(cmd)
 
-    # Simple key press (string key name)
-    if isinstance(cmd, str) and cmd in SPECIAL_KEYS:
-        return KeyPress(key=cmd)
-
-    raise ValueError(f"Invalid command format: {cmd}")
-
-def parse_native_command(cmd):
-    """Parse native YAML command dict."""
+def _parse_native_command(cmd):
+    """Parse YAML command dict into normalized command format."""
 
     # Single-key commands: {key: value}
     if len(cmd) == 1:
@@ -283,34 +264,4 @@ def parse_native_command(cmd):
             return MoveMouse(**params)
 
     raise ValueError(f"Unknown command type: {cmd}")
-```
-
-## Migration Guide
-
-To migrate from old format to new format:
-
-**Old:**
-
-```yaml
-- "<wait 'Continue', timeout=300>"
-- '<delay 5>'
-- '<shift+cmd+t>'
-- "<type 'hello'>"
-- "<click 'Agree', index=-1>"
-```
-
-**New:**
-
-```yaml
-- wait:
-    text: 'Continue'
-    timeout: 300
-- delay: 5
-- hotkey:
-    modifiers: [shift, cmd]
-    key: t
-- type: 'hello'
-- click:
-    text: 'Agree'
-    index: -1
 ```
