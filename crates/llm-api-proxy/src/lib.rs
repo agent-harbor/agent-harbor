@@ -4,7 +4,9 @@
 pub mod config;
 pub mod converters;
 pub mod error;
+pub mod expected_events;
 pub mod metrics;
+pub mod notification_socket;
 pub mod openai_responses_types;
 pub mod proxy;
 pub mod routing;
@@ -23,3 +25,11 @@ pub use config::ProviderConfig;
 /// Re-export commonly used types
 pub use converters::{ApiFormat, ConversionRequest, ConversionResponse};
 pub use scenario::ScenarioPlayer;
+
+/// Expected event extraction from LLM responses
+pub use expected_events::{
+    StreamingToolCallAccumulator, extract_anthropic_complete, extract_openai_complete,
+};
+
+/// SSZ notification protocol types for expected events
+pub use notification_socket::{ExpectedEventData, ExpectedEventRequest, ExpectedEventResponse};

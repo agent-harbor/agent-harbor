@@ -17,6 +17,8 @@ pub mod db;
 pub mod devshell;
 pub mod editor;
 pub mod error;
+pub mod event_matching;
+pub mod expected_events;
 pub mod local_branches_enumerator;
 pub mod local_repositories_enumerator;
 pub mod local_task_manager;
@@ -136,4 +138,20 @@ pub use remote_branches_enumerator::RemoteBranchesEnumerator;
 pub use observed_events::{
     AgentType, FileModificationType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
     SessionMetadata, ToolResult,
+};
+
+/// Expected events infrastructure for capturing tool_use blocks from LLM responses.
+///
+/// This module provides data structures for capturing "expected events" that are extracted
+/// from LLM responses BEFORE the agent executes them, enabling predictive filtering
+/// and verification.
+pub use expected_events::{ApiFormat, ExpectedEvent, ExpectedEventTimeline, ToolArgsSignature};
+
+/// Event matching infrastructure for correlating expected and observed events.
+///
+/// This module provides logic for matching observed events (actual tool executions)
+/// against expected events (tool_use blocks from LLM responses).
+pub use event_matching::{
+    MatchResult, MatchType, batch_match, find_unmatched_expected, match_observed_to_expected,
+    signatures_match,
 };

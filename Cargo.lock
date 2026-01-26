@@ -6089,6 +6089,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 name = "llm-api-proxy"
 version = "0.1.0"
 dependencies = [
+ "ah-core",
  "ah-domain-types",
  "ah-scenario-format",
  "anthropic-ai-sdk",
@@ -6099,6 +6100,8 @@ dependencies = [
  "chrono",
  "clap",
  "config 0.15.19",
+ "ethereum_ssz",
+ "ethereum_ssz_derive",
  "futures",
  "hyper 1.8.1",
  "pretty_assertions",
