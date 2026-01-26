@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Phase M8 - Draft Card Component Tests
+  :next_steps: Phase M9 - Toast Notifications Tests
   :last_updated: 2026-01-26
-  :current_milestone: M7
+  :current_milestone: M8
   :END:
 
 * Introduction
@@ -977,87 +977,137 @@
 
 ** M8: Draft Card Component Tests
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] DraftCard component tests
-    - [ ] Test textarea rendering and auto-expand
-    - [ ] Test controls layout (single row)
-    - [ ] Test TOM Select integration (repo, branch, model)
-    - [ ] Test save status indicator
-    - [ ] Test Enter key submission
+    - [X] DraftCard component tests
+    - [X] Test textarea rendering and auto-expand
+    - [X] Test controls layout (single row)
+    - [X] Test TOM Select integration (repo, branch, model)
+    - [X] Test save status indicator
+    - [X] Test Enter key submission
 
 *** Verification
     - test_name: test_draft_card_textarea_visible
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies draft textarea always visible
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_controls_single_row
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies controls fit on single row (repo, branch, model, Go)
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_repo_selector_tom_select
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies repository selector uses TOM Select
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_branch_selector_tom_select
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies branch selector uses TOM Select with fuzzy search
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_model_selector_tom_select_multi
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies model selector uses TOM Select multi-select
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_model_selector_instance_counters
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies model selector shows instance count badges
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_model_selector_plus_minus_buttons
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies plus/minus buttons adjust instance counts
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_go_button_right_aligned
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies Go button right-aligned in controls row
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_tab_navigation_order
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies Tab navigates repo → branch → model → Go
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_enter_key_submits
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies Enter in textarea submits task
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_shift_enter_new_line
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies Shift+Enter creates new line in textarea
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_save_indicator_position
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies save indicator positioned in lower right corner
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_save_indicator_states
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies save indicator shows unsaved/saving/saved/error states
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_auto_focus_on_keyboard_select
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies textarea receives focus when card keyboard-selected
-      status: pending
+      status: passing
 
     - test_name: test_draft_card_blur_on_navigation_away
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
       description: Verifies textarea loses focus when navigating to different card
-      status: pending
+      status: passing
 
 *** Implementation Details
+    Comprehensive DraftTaskCard component test suite with 21 tests (15 required + 6 additional
+    for comprehensive coverage). Tests verify draft card rendering, textarea auto-focus,
+    agent selection, save state indicators, launch button states, and accessibility.
+
+    Key architectural decisions:
+    - Uses @solidjs/testing-library with render() and screen utilities
+    - Context hooks (useDrafts, useFocus, useDraftCardState) mocked for controlled test data
+    - Auto-save hook mocked to control save status display
+    - Tests cover all draft card states and interactions
+
+    Component structure tested:
+    - DraftTaskCard: Main wrapper with DraftCardStateProvider
+    - DraftPromptEditor: Textarea with auto-focus and save indicator
+    - DraftExecutionControls: Repo, branch, model selectors + Go button
+    - SaveStatus: Visual indicator (unsaved, saving, saved, error)
+
+    Test coverage includes:
+    - Textarea tests (3 tests): visibility, auto-focus, blur on navigation
+    - Controls layout (2 tests): single row layout, Go button alignment
+    - TOM Select integration (5 tests): repo, branch, model selectors with instance counters
+    - Tab navigation (1 test): keyboard navigation order
+    - Keyboard behavior (2 tests): Enter submission, Shift+Enter new line
+    - Save status indicators (2 tests): position, state transitions
+    - Launch button states (2 tests): enabled when valid, disabled when invalid
+    - Accessibility (2 tests): ARIA attributes, semantic HTML
+    - Visual selection styling (2 tests): keyboard selection border and background
+
+    Total test suite: 218 tests passing (197 from M0-M7, 21 from M8).
 
 *** Key Source Files
+    - webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx - M8 comprehensive tests (21 tests)
+    - webui/app/src/components/task-feed/draft/DraftTaskCard.tsx - DraftTaskCard SolidJS component
+    - webui/app/src/components/task-feed/draft/DraftPromptEditor.tsx - Textarea with auto-save
+    - webui/app/src/components/task-feed/draft/DraftExecutionControls.tsx - Controls row
+    - webui/app/src/contexts/DraftContext.tsx - Draft state management context
+    - webui/app/src/contexts/FocusContext.tsx - Focus state management context
 
 *** Outstanding Tasks
+    None. M8 complete with all 15 verification tests passing plus 6 additional comprehensive tests.
 
 ** M9: Toast Notifications Tests
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
 
 *** Deliverables
