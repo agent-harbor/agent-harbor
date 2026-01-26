@@ -96,6 +96,26 @@ export default defineConfig({
         '**/tom-select-upward-positioning.spec.ts',
       ],
     },
+    {
+      name: 'visual-regression-tests',
+      use: {
+        browserName: 'chromium',
+        ...devices['Desktop Chrome'],
+        baseURL: process.env.BASE_URL || 'http://localhost:3002',
+        // Force use of Nix browser for consistent rendering
+        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+        // Visual regression specific settings
+        screenshot: 'on', // Capture screenshots for all tests
+        video: 'off', // No video for snapshot tests
+      },
+      testMatch: '**/visual-regression.spec.ts',
+      // Snapshot tolerance for minor rendering differences across platforms
+      expect: {
+        toMatchSnapshot: {
+          maxDiffPixels: 100, // Allow up to 100 pixels difference for font rendering
+        },
+      },
+    },
   ],
 
   /* Note: Servers are started via start-servers.sh script for reliable orchestration */
