@@ -44,6 +44,7 @@ import { GeminiAdapter } from './extractors/gemini-adapter.js';
 import { GrokAdapter } from './extractors/grok-adapter.js';
 import { DeepSeekAdapter } from './extractors/deepseek-adapter.js';
 import { KimiAdapter } from './extractors/kimi-adapter.js';
+import { ChatZAIAdapter } from './extractors/chatzai-adapter.js';
 import type { WorkerConfig, WorkerMessage } from './download-worker.js';
 import {
   migrateLegacyExports,
@@ -445,6 +446,7 @@ const adapters: Record<string, IChatServiceAdapter> = {
   grok: new GrokAdapter(),
   deepseek: new DeepSeekAdapter(),
   kimi: new KimiAdapter(),
+  chatzai: new ChatZAIAdapter(),
 };
 
 // =============================================================================
