@@ -9,8 +9,10 @@
 
 pub mod executor;
 mod handlers;
+pub mod session_writer;
 
 pub use executor::{AcpTranscript, ScenarioAgent, ScenarioExecutor};
+pub use session_writer::{MockAgentSessionWriter, SessionEntry, SessionToolResult};
 
 use ah_scenario_format::{Scenario, TimelineEvent};
 use anyhow::Result;

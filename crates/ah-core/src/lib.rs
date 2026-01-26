@@ -31,6 +31,7 @@ pub mod remote_workspace_files_enumerator;
 pub mod repositories_enumerator;
 pub mod rest_task_manager;
 pub mod session;
+pub mod session_writer;
 pub mod task;
 pub mod task_config;
 pub mod task_manager;
@@ -167,3 +168,10 @@ pub use event_matching::{
     MatchResult, MatchType, batch_match, find_unmatched_expected, match_observed_to_expected,
     signatures_match,
 };
+
+/// Session writer abstraction for generating agent session files.
+///
+/// This module provides the trait and types for generating, trimming, and modifying
+/// session files from observed event timelines. Each agent type has its own session
+/// file format.
+pub use session_writer::{AgentSessionWriter, SessionFileContent};
