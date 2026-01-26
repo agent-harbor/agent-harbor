@@ -71,7 +71,7 @@ const LiveStorageImpl = {
         }
         return window.localStorage.getItem(key);
       },
-      catch: (error) => new Error(`Failed to get item from storage: ${error}`),
+      catch: error => new Error(`Failed to get item from storage: ${error}`),
     }),
 
   setItem: (key: string, value: string) =>
@@ -82,7 +82,7 @@ const LiveStorageImpl = {
         }
         window.localStorage.setItem(key, value);
       },
-      catch: (error) => new Error(`Failed to set item in storage: ${error}`),
+      catch: error => new Error(`Failed to set item in storage: ${error}`),
     }),
 
   removeItem: (key: string) =>
@@ -93,7 +93,7 @@ const LiveStorageImpl = {
         }
         window.localStorage.removeItem(key);
       },
-      catch: (error) => new Error(`Failed to remove item from storage: ${error}`),
+      catch: error => new Error(`Failed to remove item from storage: ${error}`),
     }),
 
   clear: () =>
@@ -104,7 +104,7 @@ const LiveStorageImpl = {
         }
         window.localStorage.clear();
       },
-      catch: (error) => new Error(`Failed to clear storage: ${error}`),
+      catch: error => new Error(`Failed to clear storage: ${error}`),
     }),
 
   keys: () =>
@@ -115,7 +115,7 @@ const LiveStorageImpl = {
         }
         return Object.keys(window.localStorage);
       },
-      catch: (error) => new Error(`Failed to get storage keys: ${error}`),
+      catch: error => new Error(`Failed to get storage keys: ${error}`),
     }),
 };
 
@@ -190,7 +190,7 @@ export const getJSON = <T>(key: string): Effect.Effect<T | null, Error, Storage>
 
     return yield* Effect.try({
       try: () => JSON.parse(value) as T,
-      catch: (error) => new Error(`Failed to parse JSON from storage: ${error}`),
+      catch: error => new Error(`Failed to parse JSON from storage: ${error}`),
     });
   });
 
@@ -206,7 +206,7 @@ export const setJSON = <T>(key: string, value: T): Effect.Effect<void, Error, St
     const storage = yield* Storage;
     const serialized = yield* Effect.try({
       try: () => JSON.stringify(value),
-      catch: (error) => new Error(`Failed to serialize JSON: ${error}`),
+      catch: error => new Error(`Failed to serialize JSON: ${error}`),
     });
 
     return yield* storage.setItem(key, serialized);

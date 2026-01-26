@@ -5,11 +5,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { Effect, Stream } from 'effect';
-import {
-  SSEManager,
-  TestSSEManager,
-  createMockEventSourceFactory,
-} from './sse-manager';
+import { SSEManager, TestSSEManager, createMockEventSourceFactory } from './sse-manager';
 import type { SessionEvent } from '~/lib/api';
 
 describe('SSEManager Service', () => {
@@ -25,7 +21,7 @@ describe('SSEManager Service', () => {
         const stream = manager.subscribe('session-123');
 
         // Take first 3 events from the stream
-        yield* Stream.runForEach(Stream.take(stream, 3), (event) =>
+        yield* Stream.runForEach(Stream.take(stream, 3), event =>
           Effect.sync(() => {
             events.push(event);
           }),
@@ -36,7 +32,7 @@ describe('SSEManager Service', () => {
       const fiber = Effect.runFork(Effect.provide(program, testLayer));
 
       // Wait a bit for subscription to be established
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise(resolve => setTimeout(resolve, 10));
 
       // Emit events
       mock.emit('session-123', { type: 'thinking', thought: 'Event 1' } as SessionEvent);
@@ -65,7 +61,7 @@ describe('SSEManager Service', () => {
         const stream = manager.subscribe('session-123');
 
         yield* Effect.timeout(
-          Stream.runForEach(Stream.take(stream, 2), (event) =>
+          Stream.runForEach(Stream.take(stream, 2), event =>
             Effect.sync(() => {
               events1.push(event);
             }),
@@ -79,7 +75,7 @@ describe('SSEManager Service', () => {
         const stream = manager.subscribe('session-123');
 
         yield* Effect.timeout(
-          Stream.runForEach(Stream.take(stream, 2), (event) =>
+          Stream.runForEach(Stream.take(stream, 2), event =>
             Effect.sync(() => {
               events2.push(event);
             }),
@@ -93,7 +89,7 @@ describe('SSEManager Service', () => {
       const fiber2 = Effect.runFork(Effect.provide(program2, testLayer));
 
       // Wait for subscriptions to be established
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise(resolve => setTimeout(resolve, 10));
 
       // Check stats - should have 2 subscribers for the same session
       const statsProgram = Effect.gen(function* () {
@@ -129,7 +125,7 @@ describe('SSEManager Service', () => {
         const manager = yield* SSEManager;
         const stream = manager.subscribe('session-1');
 
-        yield* Stream.runForEach(Stream.take(stream, 2), (event) =>
+        yield* Stream.runForEach(Stream.take(stream, 2), event =>
           Effect.sync(() => {
             session1Events.push(event);
           }),
@@ -140,7 +136,7 @@ describe('SSEManager Service', () => {
         const manager = yield* SSEManager;
         const stream = manager.subscribe('session-2');
 
-        yield* Stream.runForEach(Stream.take(stream, 2), (event) =>
+        yield* Stream.runForEach(Stream.take(stream, 2), event =>
           Effect.sync(() => {
             session2Events.push(event);
           }),
@@ -152,7 +148,7 @@ describe('SSEManager Service', () => {
       const fiber2 = Effect.runFork(Effect.provide(program2, testLayer));
 
       // Wait for subscriptions
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise(resolve => setTimeout(resolve, 10));
 
       // Emit events to different sessions
       mock.emit('session-1', { type: 'thinking', thought: 'Session 1 Event 1' } as SessionEvent);
@@ -182,13 +178,16 @@ describe('SSEManager Service', () => {
         const stream = manager.subscribe('session-123');
 
         // Take only 1 event then stop
-        yield* Effect.timeout(Stream.runForEach(Stream.take(stream, 1), () => Effect.void), 1000);
+        yield* Effect.timeout(
+          Stream.runForEach(Stream.take(stream, 1), () => Effect.void),
+          1000,
+        );
       });
 
       const fiber = Effect.runFork(Effect.provide(program, testLayer));
 
       // Wait for subscription
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise(resolve => setTimeout(resolve, 10));
 
       // Emit event
       mock.emit('session-123', { type: 'thinking', thought: 'Event 1' } as SessionEvent);
@@ -197,7 +196,7 @@ describe('SSEManager Service', () => {
       await Effect.runPromise(fiber.await);
 
       // Give cleanup a moment to run
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise(resolve => setTimeout(resolve, 10));
 
       // Check that connection was cleaned up
       const statsProgram = Effect.gen(function* () {
@@ -225,13 +224,13 @@ describe('SSEManager Service', () => {
       Effect.runFork(Effect.provide(program, testLayer));
 
       // Wait for subscription to be established
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise(resolve => setTimeout(resolve, 10));
 
       // Emit an error - this should cause the first subscriber's stream to fail
       mock.error('session-123', new Error('Connection failed'));
 
       // Wait a bit for the error to propagate
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise(resolve => setTimeout(resolve, 10));
 
       // Run a new subscription and verify it fails on error
       const program2 = Effect.gen(function* () {
@@ -244,7 +243,7 @@ describe('SSEManager Service', () => {
       const fiber2 = Effect.runFork(Effect.provide(program2, testLayer));
 
       // Wait for subscription
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise(resolve => setTimeout(resolve, 10));
 
       // Emit error to this new session
       mock.error('session-456', new Error('Connection lost'));
@@ -269,7 +268,7 @@ describe('SSEManager Service', () => {
       const fiber = Effect.runFork(Effect.provide(program, testLayer));
 
       // Wait for subscription
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise(resolve => setTimeout(resolve, 10));
 
       // Check stats
       const statsProgram = Effect.gen(function* () {

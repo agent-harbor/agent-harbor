@@ -91,7 +91,7 @@ function createSSEManagerService(eventSourceFactory: EventSourceFactory) {
 
   return {
     subscribe: (sessionId: string) =>
-      Stream.async<SessionEvent, Error>((emit) => {
+      Stream.async<SessionEvent, Error>(emit => {
         // Reserved for future backpressure handling
         // const queue: SessionEvent[] = [];
         let closed = false;
@@ -183,9 +183,7 @@ export const LiveSSEManager: Layer.Layer<SSEManager> = Layer.succeed(
  * @param eventSourceFactory - Mock EventSource factory
  * @returns Layer providing the test SSEManager service
  */
-export function TestSSEManager(
-  eventSourceFactory: EventSourceFactory,
-): Layer.Layer<SSEManager> {
+export function TestSSEManager(eventSourceFactory: EventSourceFactory): Layer.Layer<SSEManager> {
   return Layer.succeed(SSEManager, createSSEManagerService(eventSourceFactory) as any);
 }
 

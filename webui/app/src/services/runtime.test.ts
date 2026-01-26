@@ -18,7 +18,11 @@ describe('Runtime Composition', () => {
         createTask: vi.fn().mockResolvedValue({
           session_ids: ['session-1'],
           status: 'queued',
-          links: { self: '/api/v1/tasks/1', events: '/api/v1/tasks/1/events', logs: '/api/v1/tasks/1/logs' },
+          links: {
+            self: '/api/v1/tasks/1',
+            events: '/api/v1/tasks/1/events',
+            logs: '/api/v1/tasks/1/logs',
+          },
         }),
         listSessions: vi.fn().mockResolvedValue({ sessions: [] }),
       };
@@ -93,11 +97,7 @@ describe('Runtime Composition', () => {
         }),
       };
 
-      const testRuntime = Layer.mergeAll(
-        TestClock,
-        TestApiClient(mockApiClient),
-        TestStorage(),
-      );
+      const testRuntime = Layer.mergeAll(TestClock, TestApiClient(mockApiClient), TestStorage());
 
       const testLayer = testRuntime;
 
@@ -185,11 +185,7 @@ describe('Runtime Composition', () => {
         getSession: vi.fn().mockRejectedValue(new Error('API error')),
       };
 
-      const testRuntime = Layer.mergeAll(
-        TestClock,
-        TestApiClient(mockApiClient),
-        TestStorage(),
-      );
+      const testRuntime = Layer.mergeAll(TestClock, TestApiClient(mockApiClient), TestStorage());
 
       const testLayer = testRuntime;
 
@@ -205,25 +201,25 @@ describe('Runtime Composition', () => {
 
     it('should support concurrent operations across services', async () => {
       const mockApiClient = {
-        createTask: vi.fn().mockImplementation((data) => {
+        createTask: vi.fn().mockImplementation(data => {
           return Promise.resolve({
             session_ids: ['session-' + data.prompt],
             status: 'queued',
-            links: { self: '/api/v1/tasks/1', events: '/api/v1/tasks/1/events', logs: '/api/v1/tasks/1/logs' },
+            links: {
+              self: '/api/v1/tasks/1',
+              events: '/api/v1/tasks/1/events',
+              logs: '/api/v1/tasks/1/logs',
+            },
           });
         }),
       };
 
-      const testRuntime = Layer.mergeAll(
-        TestClock,
-        TestApiClient(mockApiClient),
-        TestStorage(),
-      );
+      const testRuntime = Layer.mergeAll(TestClock, TestApiClient(mockApiClient), TestStorage());
 
       const testLayer = testRuntime;
 
       // Create multiple concurrent tasks
-      const programs = [1, 2, 3].map((i) =>
+      const programs = [1, 2, 3].map(i =>
         Effect.gen(function* () {
           const api = yield* ApiClient;
           const storage = yield* Storage;

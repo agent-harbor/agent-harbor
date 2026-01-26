@@ -87,10 +87,7 @@ export class LiveStore {
    * @param services - Object containing Clock and ApiClient services
    * @param opts - Optional configuration (debounce timing, etc.)
    */
-  constructor(
-    services: { clock: Clock; apiClient: ApiClient },
-    opts?: LiveStoreOptions,
-  ) {
+  constructor(services: { clock: Clock; apiClient: ApiClient }, opts?: LiveStoreOptions) {
     this.saveDebounceMs = opts?.saveDebounceMs ?? 500;
     this.clock = services.clock;
     this.apiClient = services.apiClient;
@@ -252,7 +249,9 @@ export class LiveStore {
     }
 
     // Schedule new timeout using Clock service
-    const timer = Effect.runSync(this.clock.setTimeout(() => this.flushDraftSave(id), this.saveDebounceMs));
+    const timer = Effect.runSync(
+      this.clock.setTimeout(() => this.flushDraftSave(id), this.saveDebounceMs),
+    );
     this.draftDebounceTimer.set(id, timer);
   }
 

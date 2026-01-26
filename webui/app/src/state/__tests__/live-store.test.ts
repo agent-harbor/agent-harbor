@@ -20,7 +20,7 @@ vi.mock('~/lib/sse-manager', () => ({
   }),
   getConnectionStats: vi.fn(() => ({
     activeSessions: mockSseCallbacks.size,
-    sessions: Array.from(mockSseCallbacks.keys()).map((sessionId) => ({
+    sessions: Array.from(mockSseCallbacks.keys()).map(sessionId => ({
       sessionId,
       subscriberCount: 1,
     })),
@@ -165,7 +165,7 @@ describe('LiveStore', () => {
       const unsubscribe = store.subscribeSessionLive('session-1');
 
       // Wait for subscription to be ready
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       // Emit thinking event
       const thinkingEvent: SessionEvent = {
@@ -176,10 +176,10 @@ describe('LiveStore', () => {
       emitSSEEvent('session-1', thinkingEvent);
 
       // Give time for async processing
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       const lines = store.getLiveActivityLines('session-1');
-      expect(lines.some((line) => line.includes('Thoughts: Analyzing the problem'))).toBe(true);
+      expect(lines.some(line => line.includes('Thoughts: Analyzing the problem'))).toBe(true);
 
       unsubscribe();
     });
@@ -200,7 +200,7 @@ describe('LiveStore', () => {
       store.initialize({ sessions: [session] });
 
       const unsubscribe = store.subscribeSessionLive('session-1');
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       // Emit tool start event
       const toolEvent: SessionEvent = {
@@ -210,10 +210,10 @@ describe('LiveStore', () => {
 
       emitSSEEvent('session-1', toolEvent);
 
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       const lines = store.getLiveActivityLines('session-1');
-      expect(lines.some((line) => line.includes('Tool usage: grep'))).toBe(true);
+      expect(lines.some(line => line.includes('Tool usage: grep'))).toBe(true);
 
       unsubscribe();
     });
@@ -233,11 +233,11 @@ describe('LiveStore', () => {
 
       store.initialize({ sessions: [session] });
       const unsubscribe = store.subscribeSessionLive('session-1');
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       // Emit tool start
       emitSSEEvent('session-1', { type: 'tool_execution', tool_name: 'grep' } as any);
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       const recordBefore = store.getSessionRecord('session-1');
       const rowCountBefore = recordBefore?.activity.rows.length || 0;
@@ -248,7 +248,7 @@ describe('LiveStore', () => {
         tool_name: 'grep',
         last_line: 'Searching files...',
       } as any);
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       const recordAfter = store.getSessionRecord('session-1');
       const rowCountAfter = recordAfter?.activity.rows.length || 0;
@@ -257,7 +257,7 @@ describe('LiveStore', () => {
       expect(rowCountAfter).toBe(rowCountBefore);
 
       const lines = store.getLiveActivityLines('session-1');
-      expect(lines.some((line) => line.includes('Searching files...'))).toBe(true);
+      expect(lines.some(line => line.includes('Searching files...'))).toBe(true);
 
       unsubscribe();
     });
@@ -278,11 +278,11 @@ describe('LiveStore', () => {
       store.initialize({ sessions: [session] });
       const unsubscribe = store.subscribeSessionLive('session-1');
 
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       // Start tool
       emitSSEEvent('session-1', { type: 'tool_execution', tool_name: 'grep' } as any);
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       // Complete tool
       emitSSEEvent('session-1', {
@@ -291,10 +291,10 @@ describe('LiveStore', () => {
         tool_output: 'Found 5 matches',
         tool_status: 'success',
       } as any);
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       const lines = store.getLiveActivityLines('session-1');
-      expect(lines.some((line) => line.includes('Found 5 matches'))).toBe(true);
+      expect(lines.some(line => line.includes('Found 5 matches'))).toBe(true);
 
       unsubscribe();
     });
@@ -314,7 +314,7 @@ describe('LiveStore', () => {
 
       store.initialize({ sessions: [session] });
       const unsubscribe = store.subscribeSessionLive('session-1');
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       // Emit file edit event
       emitSSEEvent('session-1', {
@@ -323,11 +323,11 @@ describe('LiveStore', () => {
         lines_added: 10,
         lines_removed: 5,
       } as any);
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       const lines = store.getLiveActivityLines('session-1');
-      expect(lines.some((line) => line.includes('src/index.ts'))).toBe(true);
-      expect(lines.some((line) => line.includes('+10 -5'))).toBe(true);
+      expect(lines.some(line => line.includes('src/index.ts'))).toBe(true);
+      expect(lines.some(line => line.includes('+10 -5'))).toBe(true);
 
       unsubscribe();
     });
@@ -347,7 +347,7 @@ describe('LiveStore', () => {
 
       store.initialize({ sessions: [session] });
       const unsubscribe = store.subscribeSessionLive('session-1');
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       // Emit 5 events
       for (let i = 1; i <= 5; i++) {
@@ -355,7 +355,7 @@ describe('LiveStore', () => {
           type: 'thinking',
           thought: `Thought ${i}`,
         } as any);
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        await new Promise(resolve => setTimeout(resolve, 20));
       }
 
       const record = store.getSessionRecord('session-1');
