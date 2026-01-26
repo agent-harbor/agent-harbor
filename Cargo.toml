@@ -88,6 +88,7 @@ members = [
   "crates/cloud-providers",
   "crates/config-core",
   # LLM API proxy
+  "crates/libah-expected-events-notifier",
   "crates/llm-api-proxy",
   # Loop driver crates
   "crates/loop-driver-poc",
@@ -225,6 +226,7 @@ e2e-shim-b = { path = "./tests/e2e-shim-b" }
 e2e-stackable-hooks = { path = "./tests/e2e-stackable-hooks" }
 e2e-stackable-hooks-b = { path = "./tests/e2e-stackable-hooks-b" }
 fs-snapshots-test-harness = { path = "./tests/fs-snapshots-test-harness" }
+libah-expected-events-notifier = { path = "./crates/libah-expected-events-notifier" }
 llm-api-proxy = { path = "./crates/llm-api-proxy" }
 loop-driver-poc = { path = "./crates/loop-driver-poc" }
 mock-agent = { path = "./crates/mock-agent" }
