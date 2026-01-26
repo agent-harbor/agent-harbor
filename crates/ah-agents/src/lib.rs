@@ -104,6 +104,9 @@
 //! }
 //! ```
 
+// Claude Code session writer
+pub mod claude_code;
+
 // Public re-exports
 pub mod acp_pool;
 pub mod acp_session;
@@ -164,6 +167,9 @@ pub use acp_pool::AcpAgentPool;
 pub use acp_session::{AcpAgentSession, AcpSessionConfig};
 pub use process_pool::ProcessPool;
 pub use session_entry::{UnifiedSessionEntry, UnifiedSessionEntryBuilder};
+
+// Re-export Claude Code session writer
+pub use claude_code::{ClaudeCodeSessionWriter, ClaudeSessionEntry};
 pub use task_manager_sink::TaskManagerSink;
 pub use tui_session::{TuiAcpSession, TuiSessionConfig};
 

@@ -1,0 +1,1609 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Claude Code session writer implementation.
+//!
+//! This module provides [`ClaudeCodeSessionWriter`] that generates session files
+//! in the JSONL format used by Claude Code. The format features UUID-based threading
+//! where each entry points to its parent via `parentUuid`, forming a linked list of
+//! conversation entries.
+//!
+//! # Session File Structure
+//!
+//! Claude Code session files are stored at:
+//! ```text
+//! ~/.claude/projects/<encoded-path>/<session-id>.jsonl
+//! ```
+//!
+//! The path is encoded by replacing `/` with `-`, e.g., `/home/user/project` becomes
+//! `-home-user-project`.
+//!
+//! # Entry Types
+//!
+//! - **User messages**: `type: "user"` with `message.role: "user"` and string content
+//! - **Assistant messages**: `type: "assistant"` with `message.role: "assistant"` and
+//!   content array containing text blocks and/or tool_use blocks
+//! - **Tool use**: Part of assistant message content as `{"type": "tool_use", "id": "toolu_...", ...}`
+//! - **Tool result**: User message with content array containing `{"type": "tool_result", ...}`
+//!
+//! # References
+//!
+//! - Claude Code session format: Based on reverse engineering of Claude Code CLI session files
+//! - UUID v4 specification: RFC 4122 (https://tools.ietf.org/html/rfc4122)
+
+use ah_core::{
+    AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
+    SessionFileContent, SessionMetadata,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// MIME type for JSONL files.
+const JSONL_MIME_TYPE: &str = "application/x-jsonlines";
+
+/// File extension for Claude Code session files.
+const FILE_EXTENSION: &str = "jsonl";
+
+/// Default Claude Code version string used when version is unknown.
+const DEFAULT_VERSION: &str = "1.0.0";
+
+/// User type for external users (the default for Claude Code sessions).
+const USER_TYPE_EXTERNAL: &str = "external";
+
+/// Claude Code session entry representing a single line in the JSONL file.
+///
+/// Each entry in a Claude Code session file contains these fields along with
+/// a message payload. Entries are linked via UUID threading where each entry's
+/// `parentUuid` points to the previous entry's `uuid`.
+///
+/// # Claude Code Format Details
+///
+/// The format is based on Claude Code CLI's internal session storage format.
+/// Key characteristics:
+/// - UUIDs are v4 format strings
+/// - Timestamps are ISO 8601 with millisecond precision
+/// - Content can be a string (for user messages) or array of blocks (for assistant)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeSessionEntry {
+    /// UUID of the parent entry (null for the first entry in a session).
+    /// Forms a linked list structure for conversation threading.
+    pub parent_uuid: Option<String>,
+
+    /// Whether this entry is part of a side conversation (branch from main).
+    /// Typically false for linear conversations.
+    pub is_sidechain: bool,
+
+    /// Type of user making the request ("external" for CLI users).
+    pub user_type: String,
+
+    /// Current working directory at the time of this entry.
+    pub cwd: String,
+
+    /// Unique session identifier.
+    pub session_id: String,
+
+    /// Claude Code version string.
+    pub version: String,
+
+    /// Git branch active at the time of this entry (if in a git repository).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+
+    /// Entry type: "user" for user messages, "assistant" for agent responses.
+    #[serde(rename = "type")]
+    pub entry_type: String,
+
+    /// The message payload containing role and content.
+    pub message: ClaudeMessage,
+
+    /// Unique identifier for this entry.
+    pub uuid: String,
+
+    /// ISO 8601 timestamp with millisecond precision.
+    pub timestamp: String,
+
+    /// Tool use result data (for entries that are tool results).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_use_result: Option<serde_json::Value>,
+
+    /// Request ID for tracking API requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+impl ClaudeSessionEntry {
+    /// Create a new user message entry.
+    ///
+    /// # Arguments
+    ///
+    /// * `content` - The user's message text
+    /// * `session_id` - The session identifier
+    /// * `cwd` - Current working directory
+    /// * `version` - Claude Code version string
+    /// * `git_branch` - Optional git branch name
+    /// * `parent_uuid` - UUID of the parent entry (None for first entry)
+    ///
+    /// # Returns
+    ///
+    /// A new `ClaudeSessionEntry` configured as a user message.
+    pub fn user_message(
+        content: String,
+        session_id: String,
+        cwd: String,
+        version: String,
+        git_branch: Option<String>,
+        parent_uuid: Option<String>,
+    ) -> Self {
+        Self {
+            parent_uuid,
+            is_sidechain: false,
+            user_type: USER_TYPE_EXTERNAL.to_string(),
+            cwd,
+            session_id,
+            version,
+            git_branch,
+            entry_type: "user".to_string(),
+            message: ClaudeMessage {
+                role: "user".to_string(),
+                content: ClaudeContent::Text(content),
+                id: None,
+                message_type: None,
+                model: None,
+            },
+            uuid: Uuid::new_v4().to_string(),
+            timestamp: format_timestamp(Utc::now()),
+            tool_use_result: None,
+            request_id: None,
+        }
+    }
+
+    /// Create a new assistant message entry with text content.
+    ///
+    /// # Arguments
+    ///
+    /// * `content` - The assistant's message text
+    /// * `session_id` - The session identifier
+    /// * `cwd` - Current working directory
+    /// * `version` - Claude Code version string
+    /// * `git_branch` - Optional git branch name
+    /// * `parent_uuid` - UUID of the parent entry
+    /// * `model` - Optional model identifier
+    ///
+    /// # Returns
+    ///
+    /// A new `ClaudeSessionEntry` configured as an assistant message.
+    pub fn assistant_message(
+        content: String,
+        session_id: String,
+        cwd: String,
+        version: String,
+        git_branch: Option<String>,
+        parent_uuid: Option<String>,
+        model: Option<String>,
+    ) -> Self {
+        Self {
+            parent_uuid,
+            is_sidechain: false,
+            user_type: USER_TYPE_EXTERNAL.to_string(),
+            cwd,
+            session_id,
+            version,
+            git_branch,
+            entry_type: "assistant".to_string(),
+            message: ClaudeMessage {
+                role: "assistant".to_string(),
+                content: ClaudeContent::Blocks(vec![ClaudeContentBlock::Text { text: content }]),
+                id: Some(format!("msg_{}", Uuid::new_v4())),
+                message_type: Some("message".to_string()),
+                model,
+            },
+            uuid: Uuid::new_v4().to_string(),
+            timestamp: format_timestamp(Utc::now()),
+            tool_use_result: None,
+            request_id: None,
+        }
+    }
+
+    /// Create an assistant message entry with a tool_use block.
+    ///
+    /// # Arguments
+    ///
+    /// * `tool_name` - Name of the tool being used
+    /// * `tool_id` - Unique identifier for this tool use (typically "toolu_...")
+    /// * `input` - Tool input arguments as JSON
+    /// * `session_id` - The session identifier
+    /// * `cwd` - Current working directory
+    /// * `version` - Claude Code version string
+    /// * `git_branch` - Optional git branch name
+    /// * `parent_uuid` - UUID of the parent entry
+    /// * `model` - Optional model identifier
+    ///
+    /// # Returns
+    ///
+    /// A new `ClaudeSessionEntry` configured as an assistant message with tool use.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_use(
+        tool_name: String,
+        tool_id: String,
+        input: serde_json::Value,
+        session_id: String,
+        cwd: String,
+        version: String,
+        git_branch: Option<String>,
+        parent_uuid: Option<String>,
+        model: Option<String>,
+    ) -> Self {
+        Self {
+            parent_uuid,
+            is_sidechain: false,
+            user_type: USER_TYPE_EXTERNAL.to_string(),
+            cwd,
+            session_id,
+            version,
+            git_branch,
+            entry_type: "assistant".to_string(),
+            message: ClaudeMessage {
+                role: "assistant".to_string(),
+                content: ClaudeContent::Blocks(vec![ClaudeContentBlock::ToolUse {
+                    id: tool_id,
+                    name: tool_name,
+                    input,
+                }]),
+                id: Some(format!("msg_{}", Uuid::new_v4())),
+                message_type: Some("message".to_string()),
+                model,
+            },
+            uuid: Uuid::new_v4().to_string(),
+            timestamp: format_timestamp(Utc::now()),
+            tool_use_result: None,
+            request_id: None,
+        }
+    }
+
+    /// Create a user message entry containing a tool result.
+    ///
+    /// # Arguments
+    ///
+    /// * `tool_use_id` - ID of the tool_use this result corresponds to
+    /// * `content` - The tool result content
+    /// * `is_error` - Whether the tool execution resulted in an error
+    /// * `session_id` - The session identifier
+    /// * `cwd` - Current working directory
+    /// * `version` - Claude Code version string
+    /// * `git_branch` - Optional git branch name
+    /// * `parent_uuid` - UUID of the parent entry (should be the tool_use entry)
+    ///
+    /// # Returns
+    ///
+    /// A new `ClaudeSessionEntry` configured as a tool result.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_result(
+        tool_use_id: String,
+        content: String,
+        is_error: bool,
+        session_id: String,
+        cwd: String,
+        version: String,
+        git_branch: Option<String>,
+        parent_uuid: Option<String>,
+    ) -> Self {
+        Self {
+            parent_uuid,
+            is_sidechain: false,
+            user_type: USER_TYPE_EXTERNAL.to_string(),
+            cwd,
+            session_id,
+            version,
+            git_branch,
+            entry_type: "user".to_string(),
+            message: ClaudeMessage {
+                role: "user".to_string(),
+                content: ClaudeContent::Blocks(vec![ClaudeContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                }]),
+                id: None,
+                message_type: None,
+                model: None,
+            },
+            uuid: Uuid::new_v4().to_string(),
+            timestamp: format_timestamp(Utc::now()),
+            tool_use_result: None,
+            request_id: None,
+        }
+    }
+}
+
+/// Message payload in a Claude session entry.
+///
+/// Contains the role (user/assistant), content, and optional metadata
+/// for API-level tracking.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClaudeMessage {
+    /// Message role: "user" or "assistant"
+    pub role: String,
+
+    /// Message content (string for user messages, array for assistant)
+    pub content: ClaudeContent,
+
+    /// Message ID for assistant messages (format: "msg_<uuid>")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+
+    /// Message type for assistant messages ("message")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "type")]
+    pub message_type: Option<String>,
+
+    /// Model identifier for assistant messages
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Content of a Claude message.
+///
+/// Can be either a simple text string (for user messages) or an array
+/// of content blocks (for assistant messages with tool use).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum ClaudeContent {
+    /// Simple text content (typically for user messages)
+    Text(String),
+
+    /// Array of content blocks (for assistant messages)
+    Blocks(Vec<ClaudeContentBlock>),
+}
+
+/// Individual content block within a Claude message.
+///
+/// Used in assistant messages to represent text, tool use, or tool results.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type")]
+pub enum ClaudeContentBlock {
+    /// Text content block
+    #[serde(rename = "text")]
+    Text {
+        /// The text content
+        text: String,
+    },
+
+    /// Tool use block indicating the assistant wants to use a tool
+    #[serde(rename = "tool_use")]
+    ToolUse {
+        /// Unique identifier for this tool use (format: "toolu_<id>")
+        id: String,
+        /// Name of the tool to use
+        name: String,
+        /// Tool input arguments as JSON
+        input: serde_json::Value,
+    },
+
+    /// Tool result block containing the result of a tool execution
+    #[serde(rename = "tool_result")]
+    ToolResult {
+        /// ID of the corresponding tool_use block
+        tool_use_id: String,
+        /// Result content (output or error message)
+        content: String,
+        /// Whether the tool execution resulted in an error
+        is_error: bool,
+    },
+}
+
+/// Format a DateTime<Utc> as an ISO 8601 timestamp string with millisecond precision.
+///
+/// Claude Code uses this format for all timestamps in session files.
+fn format_timestamp(dt: DateTime<Utc>) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+/// Encode a project path for use in Claude Code's session storage directory.
+///
+/// Claude Code encodes project paths by replacing `/` with `-` for use in
+/// directory names. For example, `/home/user/project` becomes `-home-user-project`.
+///
+/// # Arguments
+///
+/// * `path` - The project path to encode
+///
+/// # Returns
+///
+/// The encoded path string suitable for use in a directory name.
+fn encode_project_path(path: &Path) -> String {
+    // Convert path to string and replace / with -
+    let path_str = path.to_string_lossy();
+    path_str.replace('/', "-")
+}
+
+/// Generate a tool use ID in the Claude format.
+///
+/// Claude Code uses IDs in the format "toolu_<random_alphanumeric>".
+fn generate_tool_id() -> String {
+    let uuid = Uuid::new_v4();
+    // Use the first 24 characters of the UUID hex without hyphens
+    let hex = uuid.as_simple().to_string();
+    format!("toolu_{}", &hex[..24])
+}
+
+/// Claude Code session writer implementation.
+///
+/// This writer generates session files in the JSONL format used by Claude Code,
+/// with proper UUID threading where each entry's `parentUuid` points to the
+/// previous entry's `uuid`.
+///
+/// # Thread Safety
+///
+/// This type is `Send + Sync` and can be safely shared across threads.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// use ah_agents::claude_code::ClaudeCodeSessionWriter;
+/// use ah_core::{AgentSessionWriter, AgentType};
+///
+/// let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+/// assert_eq!(writer.agent_type(), AgentType::ClaudeCode);
+/// assert_eq!(writer.file_extension(), "jsonl");
+/// ```
+#[derive(Debug, Clone)]
+pub struct ClaudeCodeSessionWriter {
+    /// Claude Code version string for session entries.
+    version: String,
+}
+
+impl Default for ClaudeCodeSessionWriter {
+    fn default() -> Self {
+        Self::new(DEFAULT_VERSION.to_string())
+    }
+}
+
+impl ClaudeCodeSessionWriter {
+    /// Create a new Claude Code session writer.
+    ///
+    /// # Arguments
+    ///
+    /// * `version` - Claude Code version string to include in session entries
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use ah_agents::claude_code::ClaudeCodeSessionWriter;
+    ///
+    /// let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+    /// ```
+    pub fn new(version: String) -> Self {
+        Self { version }
+    }
+
+    /// Serialize session entries to JSONL bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `entries` - Iterator of session entries to serialize
+    ///
+    /// # Returns
+    ///
+    /// A vector of bytes containing the JSONL content.
+    fn entries_to_jsonl<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a ClaudeSessionEntry>,
+    ) -> std::result::Result<Vec<u8>, serde_json::Error> {
+        let mut bytes = Vec::new();
+
+        for entry in entries {
+            let json = serde_json::to_string(entry)?;
+            bytes.extend_from_slice(json.as_bytes());
+            bytes.push(b'\n');
+        }
+
+        Ok(bytes)
+    }
+
+    /// Parse a JSONL file into session entries.
+    ///
+    /// # Arguments
+    ///
+    /// * `content` - The JSONL content as a byte slice
+    ///
+    /// # Returns
+    ///
+    /// A vector of session entries parsed from the content.
+    fn parse_jsonl(
+        &self,
+        content: &[u8],
+    ) -> std::result::Result<Vec<ClaudeSessionEntry>, anyhow::Error> {
+        let reader = BufReader::new(content);
+        let mut entries = Vec::new();
+
+        for (line_num, line_result) in reader.lines().enumerate() {
+            let line = line_result?;
+            if line.trim().is_empty() {
+                continue;
+            }
+
+            let entry: ClaudeSessionEntry = serde_json::from_str(&line).map_err(|e| {
+                anyhow::anyhow!("Failed to parse JSONL line {}: {}", line_num + 1, e)
+            })?;
+            entries.push(entry);
+        }
+
+        Ok(entries)
+    }
+
+    /// Convert observed events to Claude session entries with proper UUID threading.
+    ///
+    /// This method handles the conversion of observed events to Claude Code session
+    /// format, maintaining proper parent-child UUID relationships:
+    /// - First entry has `parentUuid: null`
+    /// - Subsequent entries point to the previous entry's UUID
+    /// - Tool results point to their corresponding tool_use entry
+    ///
+    /// # Arguments
+    ///
+    /// * `timeline` - The event timeline to convert
+    /// * `up_to_event_index` - Convert events up to (but not including) this index
+    /// * `session_metadata` - Session metadata for entry fields
+    ///
+    /// # Returns
+    ///
+    /// A vector of Claude session entries with proper UUID threading.
+    fn events_to_entries(
+        &self,
+        timeline: &ObservedEventTimeline,
+        up_to_event_index: usize,
+        session_metadata: &SessionMetadata,
+    ) -> Vec<ClaudeSessionEntry> {
+        let mut entries: Vec<ClaudeSessionEntry> = Vec::new();
+
+        for event in timeline.events.iter().take(up_to_event_index) {
+            let parent_uuid = entries.last().map(|e| e.uuid.clone());
+            let session_id = session_metadata.session_id.clone();
+            let cwd = session_metadata.cwd.to_string_lossy().to_string();
+            let version = self.version.clone();
+            let git_branch = session_metadata.git_branch.clone();
+            let model = session_metadata.model.clone();
+
+            match &event.kind {
+                ObservedEventKind::AgentMessage {
+                    content,
+                    is_thinking,
+                } => {
+                    // Skip thinking messages for session reconstruction
+                    // (they are typically not stored in session files)
+                    if *is_thinking {
+                        continue;
+                    }
+
+                    let entry = ClaudeSessionEntry::assistant_message(
+                        content.clone(),
+                        session_id,
+                        cwd,
+                        version,
+                        git_branch,
+                        parent_uuid,
+                        model,
+                    );
+                    entries.push(entry);
+                }
+
+                ObservedEventKind::ToolExecution {
+                    tool_name,
+                    args,
+                    result,
+                    ..
+                } => {
+                    // Create tool_use entry (assistant message)
+                    let tool_id = generate_tool_id();
+                    let tool_use_entry = ClaudeSessionEntry::tool_use(
+                        tool_name.clone(),
+                        tool_id.clone(),
+                        args.clone(),
+                        session_id.clone(),
+                        cwd.clone(),
+                        version.clone(),
+                        git_branch.clone(),
+                        parent_uuid,
+                        model.clone(),
+                    );
+                    let tool_use_uuid = tool_use_entry.uuid.clone();
+                    entries.push(tool_use_entry);
+
+                    // Create tool_result entry (user message) with parentUuid pointing to tool_use
+                    let tool_result_entry = ClaudeSessionEntry::tool_result(
+                        tool_id,
+                        result.content.clone(),
+                        result.is_error,
+                        session_id,
+                        cwd,
+                        version,
+                        git_branch,
+                        Some(tool_use_uuid),
+                    );
+                    entries.push(tool_result_entry);
+                }
+
+                ObservedEventKind::FileModification { .. }
+                | ObservedEventKind::TerminalCommand { .. } => {
+                    // These event types don't directly map to Claude session entries
+                    // They are typically observed as side effects of tool executions
+                    continue;
+                }
+            }
+        }
+
+        entries
+    }
+}
+
+impl AgentSessionWriter for ClaudeCodeSessionWriter {
+    fn agent_type(&self) -> AgentType {
+        AgentType::ClaudeCode
+    }
+
+    fn generate_session_file(
+        &self,
+        timeline: &ObservedEventTimeline,
+        up_to_event_index: usize,
+        session_metadata: &SessionMetadata,
+    ) -> AhResult<SessionFileContent> {
+        // Validate the event index
+        if up_to_event_index > timeline.len() {
+            return Err(ah_core::Error::generic(format!(
+                "Event index {} is out of bounds (timeline has {} events)",
+                up_to_event_index,
+                timeline.len()
+            )));
+        }
+
+        // Convert observed events to session entries
+        let entries = self.events_to_entries(timeline, up_to_event_index, session_metadata);
+
+        // Serialize to JSONL
+        let bytes = self.entries_to_jsonl(entries.iter()).map_err(|e| {
+            ah_core::Error::generic(format!("Failed to serialize session entries: {}", e))
+        })?;
+
+        Ok(SessionFileContent::with_auto_checksum(
+            bytes,
+            JSONL_MIME_TYPE,
+        ))
+    }
+
+    fn trim_session_file(
+        &self,
+        original_path: &Path,
+        up_to_event_index: usize,
+        timeline: &ObservedEventTimeline,
+    ) -> AhResult<SessionFileContent> {
+        // Read the original file
+        let content = std::fs::read(original_path).map_err(|e| {
+            ah_core::Error::generic(format!(
+                "Failed to read session file '{}': {}",
+                original_path.display(),
+                e
+            ))
+        })?;
+
+        // Parse the JSONL content
+        let entries = self.parse_jsonl(&content).map_err(|e| {
+            ah_core::Error::generic(format!(
+                "Failed to parse session file '{}': {}",
+                original_path.display(),
+                e
+            ))
+        })?;
+
+        // Validate that the file has enough entries to match the timeline
+        // We use the minimum of the requested index and available entries
+        let entry_count = std::cmp::min(up_to_event_index, entries.len());
+
+        // Also validate against the timeline if it has fewer events
+        let actual_count = std::cmp::min(entry_count, timeline.len());
+
+        // Trim to the specified event boundary
+        let trimmed_entries: Vec<&ClaudeSessionEntry> = entries.iter().take(actual_count).collect();
+
+        // Serialize back to JSONL
+        let bytes = self.entries_to_jsonl(trimmed_entries.into_iter()).map_err(|e| {
+            ah_core::Error::generic(format!("Failed to serialize trimmed session: {}", e))
+        })?;
+
+        Ok(SessionFileContent::with_auto_checksum(
+            bytes,
+            JSONL_MIME_TYPE,
+        ))
+    }
+
+    fn inject_message(
+        &self,
+        session_content: &mut SessionFileContent,
+        message: &str,
+    ) -> AhResult<()> {
+        // Parse existing entries to get the last UUID for threading
+        let existing_entries = self.parse_jsonl(&session_content.bytes).map_err(|e| {
+            ah_core::Error::generic(format!("Failed to parse session content: {}", e))
+        })?;
+
+        // Get parent UUID and session context from the last entry
+        let (parent_uuid, session_id, cwd, version, git_branch) = existing_entries
+            .last()
+            .map(|e| {
+                (
+                    Some(e.uuid.clone()),
+                    e.session_id.clone(),
+                    e.cwd.clone(),
+                    e.version.clone(),
+                    e.git_branch.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                // If empty, create default context
+                (
+                    None,
+                    Uuid::new_v4().to_string(),
+                    ".".to_string(),
+                    self.version.clone(),
+                    None,
+                )
+            });
+
+        // Create a user message entry
+        let entry = ClaudeSessionEntry::user_message(
+            message.to_string(),
+            session_id,
+            cwd,
+            version,
+            git_branch,
+            parent_uuid,
+        );
+
+        // Serialize the entry
+        let entry_json = serde_json::to_string(&entry).map_err(|e| {
+            ah_core::Error::generic(format!("Failed to serialize user message: {}", e))
+        })?;
+
+        // Append to the content (with newline)
+        session_content.bytes.extend_from_slice(entry_json.as_bytes());
+        session_content.bytes.push(b'\n');
+
+        // Update the checksum
+        session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
+
+        Ok(())
+    }
+
+    fn file_extension(&self) -> &'static str {
+        FILE_EXTENSION
+    }
+
+    fn storage_pattern(&self, project_path: &Path) -> PathBuf {
+        // Claude Code stores sessions at: ~/.claude/projects/<encoded-path>/
+        let home = dirs_home();
+        let encoded_path = encode_project_path(project_path);
+        home.join(".claude").join("projects").join(encoded_path)
+    }
+}
+
+/// Get the user's home directory.
+///
+/// Falls back to /tmp if home directory cannot be determined.
+fn dirs_home() -> PathBuf {
+    // Try to get home directory from environment
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_core::{ObservedEvent, ObservedEventKind, ToolResult as AhToolResult};
+    use std::path::PathBuf;
+
+    /// Helper to create a test timeline with sample events.
+    fn create_test_timeline() -> ObservedEventTimeline {
+        let metadata = SessionMetadata::new(
+            "test-session-001".to_string(),
+            PathBuf::from("/home/user/project"),
+        )
+        .with_git_branch("main")
+        .with_model("claude-3-opus-20240229");
+
+        let mut timeline = ObservedEventTimeline::new(AgentType::ClaudeCode, metadata);
+
+        // Add an agent message event
+        timeline.push_event(ObservedEvent::new(
+            "event-001".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "I'll help you with that task.".to_string(),
+                is_thinking: false,
+            },
+            0,
+        ));
+
+        // Add a tool execution event
+        timeline.push_event(ObservedEvent::new(
+            "event-002".to_string(),
+            ObservedEventKind::ToolExecution {
+                tool_name: "Read".to_string(),
+                args: serde_json::json!({"file_path": "/home/user/project/src/main.rs"}),
+                result: AhToolResult::success("fn main() {\n    println!(\"Hello, world!\");\n}"),
+                duration_ms: 15,
+            },
+            100,
+        ));
+
+        // Add another agent message
+        timeline.push_event(ObservedEvent::new(
+            "event-003".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "I found the main function in your code.".to_string(),
+                is_thinking: false,
+            },
+            200,
+        ));
+
+        timeline
+    }
+
+    /// Test that generated sessions have correct parent-child UUID links.
+    ///
+    /// This verifies:
+    /// 1. First entry has parentUuid: null
+    /// 2. Each subsequent entry's parentUuid points to the previous entry's uuid
+    /// 3. Tool result's parentUuid points to the tool_use entry
+    #[test]
+    fn test_claude_session_uuid_threading() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        // Generate session file with all events
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("Failed to generate session file");
+
+        // Parse the entries
+        let entries = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
+
+        // Verify we have entries (agent message, tool_use, tool_result, agent message)
+        assert_eq!(entries.len(), 4, "Should have 4 entries");
+
+        // First entry should have no parent
+        assert!(
+            entries[0].parent_uuid.is_none(),
+            "First entry should have no parent UUID"
+        );
+
+        // Second entry (tool_use) should point to first entry
+        assert_eq!(
+            entries[1].parent_uuid,
+            Some(entries[0].uuid.clone()),
+            "Tool use entry should point to previous entry"
+        );
+
+        // Third entry (tool_result) should point to tool_use entry
+        assert_eq!(
+            entries[2].parent_uuid,
+            Some(entries[1].uuid.clone()),
+            "Tool result entry should point to tool_use entry"
+        );
+
+        // Fourth entry should point to tool_result
+        assert_eq!(
+            entries[3].parent_uuid,
+            Some(entries[2].uuid.clone()),
+            "Fourth entry should point to previous entry"
+        );
+
+        // Verify UUID format (should be valid UUIDs)
+        for entry in &entries {
+            assert!(
+                Uuid::parse_str(&entry.uuid).is_ok(),
+                "Entry UUID should be valid: {}",
+                entry.uuid
+            );
+        }
+    }
+
+    /// Test that tool_use entries match Claude Code format.
+    ///
+    /// Verifies:
+    /// 1. Entry type is "assistant"
+    /// 2. Message role is "assistant"
+    /// 3. Content is an array with a tool_use block
+    /// 4. Tool use has correct id, name, and input fields
+    #[test]
+    fn test_claude_session_tool_use_format() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("Failed to generate session file");
+
+        let entries = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
+
+        // Find the tool_use entry (second entry)
+        let tool_use_entry = &entries[1];
+
+        // Verify entry type
+        assert_eq!(
+            tool_use_entry.entry_type, "assistant",
+            "Tool use entry should be 'assistant' type"
+        );
+
+        // Verify message role
+        assert_eq!(
+            tool_use_entry.message.role, "assistant",
+            "Tool use message role should be 'assistant'"
+        );
+
+        // Verify content is blocks array with tool_use
+        match &tool_use_entry.message.content {
+            ClaudeContent::Blocks(blocks) => {
+                assert_eq!(blocks.len(), 1, "Should have one content block");
+                match &blocks[0] {
+                    ClaudeContentBlock::ToolUse { id, name, input } => {
+                        assert!(
+                            id.starts_with("toolu_"),
+                            "Tool ID should start with 'toolu_'"
+                        );
+                        assert_eq!(name, "Read", "Tool name should match");
+                        assert!(
+                            input.get("file_path").is_some(),
+                            "Input should contain file_path"
+                        );
+                    }
+                    _ => panic!("Expected ToolUse block, got {:?}", blocks[0]),
+                }
+            }
+            ClaudeContent::Text(_) => {
+                panic!("Expected Blocks content for tool use, got Text")
+            }
+        }
+
+        // Verify message metadata
+        assert!(
+            tool_use_entry.message.id.is_some(),
+            "Tool use should have message ID"
+        );
+        assert!(
+            tool_use_entry.message.id.as_ref().unwrap().starts_with("msg_"),
+            "Message ID should start with 'msg_'"
+        );
+        assert_eq!(
+            tool_use_entry.message.message_type,
+            Some("message".to_string()),
+            "Message type should be 'message'"
+        );
+    }
+
+    /// Test that tool_result entries match Claude Code format.
+    ///
+    /// Verifies:
+    /// 1. Entry type is "user"
+    /// 2. Message role is "user"
+    /// 3. Content is an array with a tool_result block
+    /// 4. Tool result has correct tool_use_id, content, and is_error fields
+    #[test]
+    fn test_claude_session_tool_result_format() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("Failed to generate session file");
+
+        let entries = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
+
+        // Find the tool_result entry (third entry)
+        let tool_result_entry = &entries[2];
+
+        // Verify entry type
+        assert_eq!(
+            tool_result_entry.entry_type, "user",
+            "Tool result entry should be 'user' type"
+        );
+
+        // Verify message role
+        assert_eq!(
+            tool_result_entry.message.role, "user",
+            "Tool result message role should be 'user'"
+        );
+
+        // Verify content is blocks array with tool_result
+        match &tool_result_entry.message.content {
+            ClaudeContent::Blocks(blocks) => {
+                assert_eq!(blocks.len(), 1, "Should have one content block");
+                match &blocks[0] {
+                    ClaudeContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } => {
+                        assert!(
+                            tool_use_id.starts_with("toolu_"),
+                            "Tool use ID should start with 'toolu_'"
+                        );
+                        assert!(
+                            content.contains("fn main()"),
+                            "Content should contain file contents"
+                        );
+                        assert!(!is_error, "Should not be an error");
+                    }
+                    _ => panic!("Expected ToolResult block, got {:?}", blocks[0]),
+                }
+            }
+            ClaudeContent::Text(_) => {
+                panic!("Expected Blocks content for tool result, got Text")
+            }
+        }
+
+        // Verify tool_use_id matches the tool_use entry
+        let tool_use_entry = &entries[1];
+        if let ClaudeContent::Blocks(tool_blocks) = &tool_use_entry.message.content {
+            if let ClaudeContentBlock::ToolUse { id, .. } = &tool_blocks[0] {
+                if let ClaudeContent::Blocks(result_blocks) = &tool_result_entry.message.content {
+                    if let ClaudeContentBlock::ToolResult { tool_use_id, .. } = &result_blocks[0] {
+                        assert_eq!(
+                            tool_use_id, id,
+                            "Tool result should reference the correct tool_use ID"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Test that ClaudeCodeSessionWriter generates valid session files.
+    #[test]
+    fn test_claude_code_session_writer_generation() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        // Generate session file with all events
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("Failed to generate session file");
+
+        // Verify MIME type
+        assert_eq!(content.mime_type, "application/x-jsonlines");
+
+        // Verify content is not empty
+        assert!(!content.is_empty());
+
+        // Verify checksum is valid
+        assert!(content.verify_checksum());
+
+        // Parse the content and verify each line is valid JSON
+        let content_str = content.as_str().expect("Content should be valid UTF-8");
+        for (i, line) in content_str.lines().enumerate() {
+            let parsed: serde_json::Result<ClaudeSessionEntry> = serde_json::from_str(line);
+            assert!(
+                parsed.is_ok(),
+                "Line {} should be valid JSON: {}",
+                i + 1,
+                line
+            );
+        }
+    }
+
+    /// Test trimming to event index works correctly.
+    #[test]
+    fn test_claude_session_writer_trim_to_event() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        // Generate full session first
+        let full_content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("Failed to generate full session file");
+
+        // Write to a temp file
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let temp_file = temp_dir.path().join("session.jsonl");
+        std::fs::write(&temp_file, &full_content.bytes).expect("Failed to write temp file");
+
+        // Trim to first 2 entries
+        let trimmed = writer
+            .trim_session_file(&temp_file, 2, &timeline)
+            .expect("Failed to trim session file");
+
+        // Verify trimmed content
+        let trimmed_str = trimmed.as_str().expect("Trimmed content should be valid UTF-8");
+        let lines: Vec<&str> = trimmed_str.lines().collect();
+        assert_eq!(lines.len(), 2, "Should have 2 entries after trimming");
+
+        // Verify checksum is valid
+        assert!(trimmed.verify_checksum());
+    }
+
+    /// Test message injection works correctly.
+    #[test]
+    fn test_claude_session_writer_inject_message() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        // Generate a session file
+        let mut content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("Failed to generate session file");
+
+        let original_len = content.len();
+        let original_checksum = content.checksum.clone();
+
+        // Inject a user message
+        writer
+            .inject_message(&mut content, "Please continue with the analysis.")
+            .expect("Failed to inject message");
+
+        // Verify content grew
+        assert!(content.len() > original_len);
+
+        // Verify checksum changed
+        assert_ne!(content.checksum, original_checksum);
+
+        // Verify new checksum is valid
+        assert!(content.verify_checksum());
+
+        // Parse and verify the injected message
+        let content_str = content.as_str().expect("Content should be valid UTF-8");
+        let lines: Vec<&str> = content_str.lines().collect();
+        assert_eq!(lines.len(), 5, "Should have 5 entries after injection");
+
+        // Verify last entry is the injected user message
+        let last_entry: ClaudeSessionEntry =
+            serde_json::from_str(lines[4]).expect("Failed to parse last entry");
+        assert_eq!(last_entry.entry_type, "user");
+        assert_eq!(last_entry.message.role, "user");
+        match &last_entry.message.content {
+            ClaudeContent::Text(text) => {
+                assert_eq!(text, "Please continue with the analysis.");
+            }
+            _ => panic!("Expected Text content for user message"),
+        }
+
+        // Verify parent UUID points to previous entry
+        let prev_entry: ClaudeSessionEntry =
+            serde_json::from_str(lines[3]).expect("Failed to parse previous entry");
+        assert_eq!(
+            last_entry.parent_uuid,
+            Some(prev_entry.uuid.clone()),
+            "Injected message should point to previous entry"
+        );
+    }
+
+    /// Test generating partial session file.
+    #[test]
+    fn test_generate_partial_session() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        // Generate session with only first event (agent message)
+        let content = writer
+            .generate_session_file(&timeline, 1, &timeline.session)
+            .expect("Failed to generate partial session file");
+
+        let content_str = content.as_str().expect("Content should be valid UTF-8");
+        let lines: Vec<&str> = content_str.lines().collect();
+        assert_eq!(lines.len(), 1, "Should have 1 entry");
+
+        let entry: ClaudeSessionEntry =
+            serde_json::from_str(lines[0]).expect("Failed to parse entry");
+        assert_eq!(entry.entry_type, "assistant");
+    }
+
+    /// Test generating empty session file.
+    #[test]
+    fn test_generate_empty_session() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        // Generate session with no events
+        let content = writer
+            .generate_session_file(&timeline, 0, &timeline.session)
+            .expect("Failed to generate empty session file");
+
+        assert!(content.is_empty());
+        assert!(content.verify_checksum());
+    }
+
+    /// Test error handling for out-of-bounds event index.
+    #[test]
+    fn test_generate_session_out_of_bounds() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        // Try to generate with index beyond timeline length
+        let result = writer.generate_session_file(&timeline, 100, &timeline.session);
+
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("out of bounds"));
+    }
+
+    /// Test file extension.
+    #[test]
+    fn test_file_extension() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        assert_eq!(writer.file_extension(), "jsonl");
+    }
+
+    /// Test storage pattern with various paths.
+    #[test]
+    fn test_storage_pattern() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+
+        // Test typical project path
+        let pattern = writer.storage_pattern(Path::new("/home/user/project"));
+        let pattern_str = pattern.to_string_lossy();
+        assert!(pattern_str.ends_with(".claude/projects/-home-user-project"));
+
+        // Test root path
+        let pattern = writer.storage_pattern(Path::new("/"));
+        let pattern_str = pattern.to_string_lossy();
+        assert!(pattern_str.ends_with(".claude/projects/-"));
+
+        // Test path with multiple levels
+        let pattern = writer.storage_pattern(Path::new("/home/user/code/my-project"));
+        let pattern_str = pattern.to_string_lossy();
+        assert!(pattern_str.ends_with(".claude/projects/-home-user-code-my-project"));
+    }
+
+    /// Test agent type.
+    #[test]
+    fn test_agent_type() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        assert_eq!(writer.agent_type(), AgentType::ClaudeCode);
+    }
+
+    /// Test Default implementation.
+    #[test]
+    fn test_default() {
+        let writer: ClaudeCodeSessionWriter = Default::default();
+        assert_eq!(writer.agent_type(), AgentType::ClaudeCode);
+    }
+
+    /// Test Clone implementation.
+    #[test]
+    fn test_clone() {
+        let writer1 = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let writer2 = writer1.clone();
+        assert_eq!(writer1.agent_type(), writer2.agent_type());
+        assert_eq!(writer1.version, writer2.version);
+    }
+
+    /// Test ClaudeSessionEntry serialization round-trip.
+    #[test]
+    fn test_session_entry_serialization() {
+        let entries = vec![
+            ClaudeSessionEntry::user_message(
+                "Hello, Claude!".to_string(),
+                "session-123".to_string(),
+                "/workspace".to_string(),
+                "2.0.15".to_string(),
+                Some("main".to_string()),
+                None,
+            ),
+            ClaudeSessionEntry::assistant_message(
+                "Hello! How can I help you today?".to_string(),
+                "session-123".to_string(),
+                "/workspace".to_string(),
+                "2.0.15".to_string(),
+                Some("main".to_string()),
+                Some("prev-uuid".to_string()),
+                Some("claude-3-opus".to_string()),
+            ),
+            ClaudeSessionEntry::tool_use(
+                "Read".to_string(),
+                "toolu_abc123".to_string(),
+                serde_json::json!({"file_path": "test.txt"}),
+                "session-123".to_string(),
+                "/workspace".to_string(),
+                "2.0.15".to_string(),
+                Some("main".to_string()),
+                Some("prev-uuid-2".to_string()),
+                Some("claude-3-opus".to_string()),
+            ),
+            ClaudeSessionEntry::tool_result(
+                "toolu_abc123".to_string(),
+                "File contents here".to_string(),
+                false,
+                "session-123".to_string(),
+                "/workspace".to_string(),
+                "2.0.15".to_string(),
+                Some("main".to_string()),
+                Some("prev-uuid-3".to_string()),
+            ),
+        ];
+
+        for entry in &entries {
+            let json = serde_json::to_string(entry).expect("Failed to serialize");
+            let deserialized: ClaudeSessionEntry =
+                serde_json::from_str(&json).expect("Failed to deserialize");
+
+            // Compare key fields (UUIDs are generated, so we compare structure)
+            assert_eq!(entry.entry_type, deserialized.entry_type);
+            assert_eq!(entry.session_id, deserialized.session_id);
+            assert_eq!(entry.cwd, deserialized.cwd);
+            assert_eq!(entry.version, deserialized.version);
+            assert_eq!(entry.message.role, deserialized.message.role);
+        }
+    }
+
+    /// Test ClaudeContent variants serialization.
+    #[test]
+    fn test_claude_content_serialization() {
+        // Test Text variant
+        let text_content = ClaudeContent::Text("Hello, world!".to_string());
+        let json = serde_json::to_string(&text_content).expect("Failed to serialize");
+        let deserialized: ClaudeContent =
+            serde_json::from_str(&json).expect("Failed to deserialize");
+        assert_eq!(text_content, deserialized);
+
+        // Test Blocks variant with various block types
+        let blocks_content = ClaudeContent::Blocks(vec![
+            ClaudeContentBlock::Text {
+                text: "Some text".to_string(),
+            },
+            ClaudeContentBlock::ToolUse {
+                id: "toolu_123".to_string(),
+                name: "Read".to_string(),
+                input: serde_json::json!({"path": "test.txt"}),
+            },
+        ]);
+        let json = serde_json::to_string(&blocks_content).expect("Failed to serialize");
+        let deserialized: ClaudeContent =
+            serde_json::from_str(&json).expect("Failed to deserialize");
+        assert_eq!(blocks_content, deserialized);
+    }
+
+    /// Test thinking messages are skipped.
+    #[test]
+    fn test_thinking_messages_skipped() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+
+        let metadata =
+            SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+        let mut timeline = ObservedEventTimeline::new(AgentType::ClaudeCode, metadata);
+
+        // Add a thinking message (should be skipped)
+        timeline.push_event(ObservedEvent::new(
+            "event-001".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "Let me think about this...".to_string(),
+                is_thinking: true,
+            },
+            0,
+        ));
+
+        // Add a regular message (should be included)
+        timeline.push_event(ObservedEvent::new(
+            "event-002".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "Here is my response.".to_string(),
+                is_thinking: false,
+            },
+            100,
+        ));
+
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("Failed to generate session file");
+
+        let entries = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
+
+        // Only one entry (the non-thinking message)
+        assert_eq!(entries.len(), 1);
+        match &entries[0].message.content {
+            ClaudeContent::Blocks(blocks) => {
+                if let ClaudeContentBlock::Text { text } = &blocks[0] {
+                    assert_eq!(text, "Here is my response.");
+                }
+            }
+            ClaudeContent::Text(_) => {
+                panic!("Expected Blocks content for assistant message");
+            }
+        }
+    }
+
+    /// Test encode_project_path function.
+    #[test]
+    fn test_encode_project_path() {
+        assert_eq!(
+            encode_project_path(Path::new("/home/user/project")),
+            "-home-user-project"
+        );
+        assert_eq!(encode_project_path(Path::new("/")), "-");
+        assert_eq!(encode_project_path(Path::new("/tmp")), "-tmp");
+        assert_eq!(
+            encode_project_path(Path::new("/home/user/my-project/src")),
+            "-home-user-my-project-src"
+        );
+    }
+
+    /// Test generate_tool_id format.
+    #[test]
+    fn test_generate_tool_id_format() {
+        let tool_id = generate_tool_id();
+        assert!(
+            tool_id.starts_with("toolu_"),
+            "Tool ID should start with 'toolu_'"
+        );
+        assert!(
+            tool_id.len() > 6,
+            "Tool ID should have content after prefix"
+        );
+
+        // Generate multiple to ensure uniqueness
+        let tool_id2 = generate_tool_id();
+        assert_ne!(tool_id, tool_id2, "Generated tool IDs should be unique");
+    }
+
+    /// Test error tool result format.
+    #[test]
+    fn test_error_tool_result() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+
+        let metadata =
+            SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+        let mut timeline = ObservedEventTimeline::new(AgentType::ClaudeCode, metadata);
+
+        // Add a tool execution with error result
+        timeline.push_event(ObservedEvent::new(
+            "event-001".to_string(),
+            ObservedEventKind::ToolExecution {
+                tool_name: "Read".to_string(),
+                args: serde_json::json!({"file_path": "/nonexistent/file.txt"}),
+                result: AhToolResult::error("File not found: /nonexistent/file.txt"),
+                duration_ms: 5,
+            },
+            0,
+        ));
+
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("Failed to generate session file");
+
+        let entries = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
+
+        // Should have tool_use and tool_result entries
+        assert_eq!(entries.len(), 2);
+
+        // Check tool_result entry
+        let tool_result_entry = &entries[1];
+        match &tool_result_entry.message.content {
+            ClaudeContent::Blocks(blocks) => {
+                if let ClaudeContentBlock::ToolResult {
+                    is_error, content, ..
+                } = &blocks[0]
+                {
+                    assert!(*is_error, "Should be marked as error");
+                    assert!(
+                        content.contains("File not found"),
+                        "Should contain error message"
+                    );
+                }
+            }
+            _ => panic!("Expected Blocks content"),
+        }
+    }
+
+    /// Test injecting message into empty session.
+    #[test]
+    fn test_inject_into_empty_session() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        let mut content = writer
+            .generate_session_file(&timeline, 0, &timeline.session)
+            .expect("Failed to generate empty session");
+
+        assert!(content.is_empty());
+
+        writer
+            .inject_message(&mut content, "First message")
+            .expect("Should inject into empty session");
+
+        let content_str = content.as_str().expect("Should be valid UTF-8");
+        let lines: Vec<&str> = content_str.lines().collect();
+        assert_eq!(lines.len(), 1);
+
+        let entry: ClaudeSessionEntry = serde_json::from_str(lines[0]).expect("Should parse");
+        assert_eq!(entry.entry_type, "user");
+        assert!(
+            entry.parent_uuid.is_none(),
+            "First entry should have no parent"
+        );
+    }
+
+    /// Test trimming with fewer entries than requested.
+    #[test]
+    fn test_trim_with_fewer_entries() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        // Create a file with only 2 entries
+        let partial = writer
+            .generate_session_file(&timeline, 1, &timeline.session)
+            .expect("Failed to generate partial session");
+
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let temp_file = temp_dir.path().join("session.jsonl");
+        std::fs::write(&temp_file, &partial.bytes).expect("Failed to write temp file");
+
+        // Request trimming to 10 events (more than available)
+        let trimmed = writer
+            .trim_session_file(&temp_file, 10, &timeline)
+            .expect("Should handle fewer entries gracefully");
+
+        let trimmed_str = trimmed.as_str().expect("Should be valid UTF-8");
+        let lines: Vec<&str> = trimmed_str.lines().collect();
+        // Should get 1 entry (the minimum of file entries, requested, and timeline)
+        assert_eq!(lines.len(), 1);
+    }
+
+    /// Test trimming file that doesn't exist.
+    #[test]
+    fn test_trim_nonexistent_file() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        let result =
+            writer.trim_session_file(Path::new("/nonexistent/path/session.jsonl"), 5, &timeline);
+
+        assert!(result.is_err());
+    }
+
+    /// Test session entry fields are populated correctly.
+    #[test]
+    fn test_session_entry_fields() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let timeline = create_test_timeline();
+
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("Failed to generate session file");
+
+        let entries = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
+
+        // Check common fields
+        for entry in &entries {
+            assert_eq!(entry.session_id, "test-session-001");
+            assert_eq!(entry.cwd, "/home/user/project");
+            assert_eq!(entry.version, "2.0.15");
+            assert_eq!(entry.git_branch, Some("main".to_string()));
+            assert!(!entry.is_sidechain);
+            assert_eq!(entry.user_type, "external");
+
+            // Verify timestamp format (ISO 8601 with milliseconds)
+            assert!(entry.timestamp.contains("T"));
+            assert!(entry.timestamp.ends_with("Z"));
+        }
+    }
+
+    /// Test format_timestamp produces valid ISO 8601 format.
+    #[test]
+    fn test_format_timestamp() {
+        let now = Utc::now();
+        let formatted = format_timestamp(now);
+
+        // Should match pattern: YYYY-MM-DDTHH:MM:SS.mmmZ
+        assert!(formatted.len() > 20);
+        assert!(formatted.contains("T"));
+        assert!(formatted.ends_with("Z"));
+
+        // Should be parseable back
+        let parsed = chrono::DateTime::parse_from_rfc3339(&formatted);
+        assert!(
+            parsed.is_ok(),
+            "Timestamp should be valid RFC 3339: {}",
+            formatted
+        );
+    }
+}
