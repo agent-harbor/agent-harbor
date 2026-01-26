@@ -187,6 +187,16 @@ name = "codex_integration"
 path = "tests/codex_integration.rs"
 harness = true
 
+[[test]]
+name = "goose_session_writer"
+path = "tests/goose_session_writer.rs"
+harness = true
+
+[[test]]
+name = "opencode_session_writer"
+path = "tests/opencode_session_writer.rs"
+harness = true
+
 [dependencies]
 # ACP protocol support
 agent-client-protocol = { workspace = true }
