@@ -1,0 +1,1308 @@
+#+TITLE: WebUI E2E Testing Architecture Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Phase M1 - Refactor LiveStore to accept Effect Runtime instead of constructor-injected functions
+  :last_updated: 2026-01-26
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement comprehensive MVVM testing architecture for WebUI with 300+ tests covering all PRD features using class-based stores, Effect.ts services, and scenario-driven testing
+  :related_specs: [[file:TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]], [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][E2E Tests DESIGN.md]], [[file:WebUI-PRD.md][WebUI-PRD.md]]
+  :END:
+
+  This initiative brings comprehensive test coverage to the WebUI, mirroring the TUI's proven
+  testing architecture while preserving the existing class-based store pattern. Uses Effect.ts
+  for dependency injection (not reducers), enabling deterministic scenario-driven tests that
+  can run without a browser (jsdom) or with browser (Playwright).
+
+  Architecture: Class-based stores (LiveStore pattern) receive Effect Runtime for accessing
+  injectable services (Clock, ApiClient, SSEManager, Storage). Tests inject TestRuntime with
+  mock services for deterministic, fast execution.
+
+  Mock server strategy: Remove TypeScript mock-server (webui/mock-server/). Use Effect.ts
+  Layers for in-process mocking (unit tests) and Rust mock-server for HTTP integration tests.
+
+  Targets 300+ comprehensive tests across 16 milestones covering all WebUI-PRD features.
+
+* Milestones
+
+** M0: Effect.ts Services Foundation
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [ ] Add Effect.ts dependencies (effect, @effect/platform) to webui/app/package.json
+    - [ ] Implement Clock service interface with Live/Test layers
+    - [ ] Wrap existing ApiClient from @agent-harbor/rest-client in Effect service
+    - [ ] Create SSEManager service with Stream-based API
+    - [ ] Implement Storage service for draft persistence
+    - [ ] Write unit tests for each service
+
+*** Verification
+    - test_name: test_clock_live_returns_real_time
+      file: webui/app/src/services/clock.test.ts
+      description: Verifies LiveClock service returns real Date.now() time
+      status: passing
+
+    - test_name: test_clock_test_advances_deterministically
+      file: webui/app/src/services/clock.test.ts
+      description: Verifies TestClock advances time via FiberRef without side effects
+      status: passing
+
+    - test_name: test_api_client_wraps_fetch
+      file: webui/app/src/services/api-client.test.ts
+      description: Verifies ApiClient service wraps existing REST client methods correctly
+      status: passing
+
+    - test_name: test_sse_manager_creates_streams
+      file: webui/app/src/services/sse-manager.test.ts
+      description: Verifies SSEManager creates Effect Streams for session events
+      status: passing
+
+    - test_name: test_storage_persists_drafts
+      file: webui/app/src/services/storage.test.ts
+      description: Verifies Storage service saves and loads drafts correctly
+      status: passing
+
+    - test_name: test_runtime_composes_services
+      file: webui/app/src/services/runtime.test.ts
+      description: Verifies Effect Runtime composes all services via Layers
+      status: passing
+
+*** Implementation Details
+    Implemented Effect.ts service layer with dependency injection pattern. All services
+    use Context.Tag for type-safe service resolution. Services provide Live and Test
+    layer implementations enabling deterministic testing. Clock service uses FiberRef
+    for test time management. Total of 48 tests implemented (43 core + 5 additional).
+
+*** Key Source Files
+    - webui/app/src/services/clock.ts - Clock service with Live/Test layers
+    - webui/app/src/services/api-client.ts - ApiClient Effect wrapper
+    - webui/app/src/services/sse-manager.ts - SSEManager with Effect Streams
+    - webui/app/src/services/storage.ts - Storage service abstraction
+    - webui/app/src/services/*.test.ts - Service unit tests (48 tests)
+
+*** Outstanding Tasks
+
+** M1: Store Architecture Migration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Refactor LiveStore to accept Effect Runtime instead of constructor-injected functions
+    - [ ] Replace nowFn, setTimeoutFn with Clock service
+    - [ ] Replace apiClient imports with ApiClient service
+    - [ ] Create TestRuntime factory for tests
+    - [ ] Migrate existing LiveStore tests to use TestRuntime
+    - [ ] Document store + Runtime pattern
+
+*** Verification
+    - test_name: test_live_store_initialization
+      file: webui/app/src/stores/LiveStore.test.ts
+      description: Verifies LiveStore initializes with sessions and drafts
+      status: pending
+
+    - test_name: test_live_store_list_sessions_sorted
+      file: webui/app/src/stores/LiveStore.test.ts
+      description: Verifies listSessions returns sessions sorted by createdAt descending
+      status: pending
+
+    - test_name: test_live_store_subscribe_sse_for_active_session
+      file: webui/app/src/stores/LiveStore.test.ts
+      description: Verifies SSE subscription only for active sessions
+      status: pending
+
+    - test_name: test_live_store_apply_thinking_event
+      file: webui/app/src/stores/LiveStore.test.ts
+      description: Verifies thinking SSE event adds activity row
+      status: pending
+
+    - test_name: test_live_store_apply_tool_event
+      file: webui/app/src/stores/LiveStore.test.ts
+      description: Verifies tool_execution event adds tool activity row
+      status: pending
+
+    - test_name: test_live_store_apply_last_line_updates_in_place
+      file: webui/app/src/stores/LiveStore.test.ts
+      description: Verifies last_line updates existing tool row without scrolling
+      status: pending
+
+    - test_name: test_live_store_apply_tool_complete_event
+      file: webui/app/src/stores/LiveStore.test.ts
+      description: Verifies tool_output event replaces last_line row
+      status: pending
+
+    - test_name: test_live_store_apply_file_edit_event
+      file: webui/app/src/stores/LiveStore.test.ts
+      description: Verifies file_edit event adds file activity row
+      status: pending
+
+    - test_name: test_live_store_activity_rows_max_three
+      file: webui/app/src/stores/LiveStore.test.ts
+      description: Verifies activity rows never exceed 3 items
+      status: pending
+
+    - test_name: test_live_store_draft_local_update_marks_unsaved
+      file: webui/app/src/stores/LiveStore.test.ts
+      description: Verifies updateDraftLocal marks draft as unsaved
+      status: pending
+
+    - test_name: test_live_store_footer_shortcuts_draft_focused
+      file: webui/app/src/stores/LiveStore.test.ts
+      description: Verifies footer shortcuts when draft textarea focused
+      status: pending
+
+    - test_name: test_live_store_footer_shortcuts_session_focused
+      file: webui/app/src/stores/LiveStore.test.ts
+      description: Verifies footer shortcuts when session card focused
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M2: Activity Row Formatting Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Extract activity row formatting to pure functions
+    - [ ] Comprehensive tests for all event types (thinking, tool, last_line, file)
+    - [ ] Test scrolling behavior (3 rows max, oldest disappears)
+    - [ ] Test in-place last_line updates (no scrolling)
+    - [ ] Test event sequencing edge cases
+
+*** Verification
+    - test_name: test_activity_row_thinking_event_format
+      description: Verifies thinking event formatted as "Thoughts: {text}"
+      status: pending
+
+    - test_name: test_activity_row_tool_start_format
+      description: Verifies tool start formatted as "Tool usage: {tool_name}"
+      status: pending
+
+    - test_name: test_activity_row_tool_last_line_in_place_update
+      description: Verifies last_line updates tool row in place without scrolling
+      status: pending
+
+    - test_name: test_activity_row_tool_complete_format
+      description: Verifies tool complete formatted with output and status
+      status: pending
+
+    - test_name: test_activity_row_file_edit_format
+      description: Verifies file edit formatted with path and line counts
+      status: pending
+
+    - test_name: test_activity_rows_scroll_on_new_event
+      description: Verifies new events scroll existing rows upward
+      status: pending
+
+    - test_name: test_activity_rows_max_three_enforced
+      description: Verifies only 3 rows displayed, oldest disappears
+      status: pending
+
+    - test_name: test_activity_rows_last_line_no_scroll
+      description: Verifies last_line update does not scroll other rows
+      status: pending
+
+    - test_name: test_activity_rows_sequence_thinking_tool_file
+      description: Verifies correct sequence of thinking → tool → file events
+      status: pending
+
+    - test_name: test_activity_rows_multiple_tools_interleaved
+      description: Verifies multiple tools executing interleaved correctly
+      status: pending
+
+    - test_name: test_activity_rows_last_line_without_tool_start_ignored
+      description: Verifies last_line without tool start is ignored
+      status: pending
+
+    - test_name: test_activity_rows_empty_initial_state
+      description: Verifies initial empty state handling
+      status: pending
+
+    - test_name: test_activity_rows_truncation_long_text
+      description: Verifies long text truncated with ellipsis
+      status: pending
+
+    - test_name: test_activity_rows_initial_from_recent_events
+      description: Verifies activity rows initialized from session recent_events
+      status: pending
+
+    - test_name: test_activity_rows_ssr_prepopulated_never_empty
+      description: Verifies SSR prepopulates 3 rows, never shows "Waiting for activity"
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M3: Draft Autosave Logic Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Test debounce timing (500ms default, configurable)
+    - [ ] Test request invalidation on new edits
+    - [ ] Test save state machine (unsaved → saving → saved → error)
+    - [ ] Test concurrent typing protection (no text truncation)
+    - [ ] Test network failure handling
+
+*** Verification
+    - test_name: test_draft_autosave_debounce_500ms
+      description: Verifies save request sent after 500ms of inactivity
+      status: pending
+
+    - test_name: test_draft_autosave_multiple_edits_single_save
+      description: Verifies multiple rapid edits result in single save after debounce
+      status: pending
+
+    - test_name: test_draft_autosave_request_invalidation_on_new_edit
+      description: Verifies in-flight request invalidated when user types during save
+      status: pending
+
+    - test_name: test_draft_autosave_state_unsaved_on_edit
+      description: Verifies state transitions to "unsaved" on local edit
+      status: pending
+
+    - test_name: test_draft_autosave_state_saving_on_flush
+      description: Verifies state transitions to "saving" when request sent
+      status: pending
+
+    - test_name: test_draft_autosave_state_saved_on_success
+      description: Verifies state transitions to "saved" on successful response
+      status: pending
+
+    - test_name: test_draft_autosave_state_error_on_failure
+      description: Verifies state transitions to "error" on failed response
+      status: pending
+
+    - test_name: test_draft_autosave_ignore_invalidated_response
+      description: Verifies invalidated request responses are ignored
+      status: pending
+
+    - test_name: test_draft_autosave_concurrent_typing_no_truncation
+      description: Verifies user typing during save does not truncate text
+      status: pending
+
+    - test_name: test_draft_autosave_network_error_retry
+      description: Verifies network errors can be retried by editing again
+      status: pending
+
+    - test_name: test_draft_autosave_optimistic_ui_indicator
+      description: Verifies UI indicator shows correct state during save
+      status: pending
+
+    - test_name: test_draft_autosave_debounce_custom_timing
+      description: Verifies custom debounce timing via options
+      status: pending
+
+    - test_name: test_draft_autosave_multiple_drafts_independent
+      description: Verifies multiple drafts save independently
+      status: pending
+
+    - test_name: test_draft_autosave_clear_timer_on_save
+      description: Verifies debounce timer cleared after save triggered
+      status: pending
+
+    - test_name: test_draft_autosave_updated_at_timestamp
+      description: Verifies updatedAt timestamp updated on local edit
+      status: pending
+
+    - test_name: test_draft_autosave_server_merge_on_success
+      description: Verifies server response merged into local draft
+      status: pending
+
+    - test_name: test_draft_autosave_last_error_on_failure
+      description: Verifies lastError field populated on save failure
+      status: pending
+
+    - test_name: test_draft_autosave_indicator_position_overlay
+      description: Verifies save indicator overlays textarea corner without affecting layout
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M4: SSE Streaming Integration Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Mock SSEManager service for tests
+    - [ ] Test SSE subscription lifecycle
+    - [ ] Test event deduplication logic
+    - [ ] Test reconnection with exponential backoff
+    - [ ] Test UI updates from SSE events
+
+*** Verification
+    - test_name: test_sse_subscribe_creates_event_source
+      description: Verifies SSE subscribe creates EventSource for session
+      status: pending
+
+    - test_name: test_sse_unsubscribe_closes_connection
+      description: Verifies unsubscribe closes EventSource connection
+      status: pending
+
+    - test_name: test_sse_reconnect_on_disconnect
+      description: Verifies automatic reconnection on disconnect
+      status: pending
+
+    - test_name: test_sse_exponential_backoff
+      description: Verifies exponential backoff on repeated disconnects
+      status: pending
+
+    - test_name: test_sse_event_deduplication
+      description: Verifies duplicate events filtered out
+      status: pending
+
+    - test_name: test_sse_updates_session_status
+      description: Verifies status events update session state
+      status: pending
+
+    - test_name: test_sse_updates_activity_rows
+      description: Verifies activity events update activity rows
+      status: pending
+
+    - test_name: test_sse_multiple_sessions_independent_streams
+      description: Verifies multiple sessions have independent SSE streams
+      status: pending
+
+    - test_name: test_sse_only_active_sessions_subscribe
+      description: Verifies SSE subscription only for active sessions
+      status: pending
+
+    - test_name: test_sse_cleanup_on_session_complete
+      description: Verifies SSE unsubscribe when session completes
+      status: pending
+
+    - test_name: test_sse_buffer_events_during_reconnect
+      description: Verifies events buffered during network blips
+      status: pending
+
+    - test_name: test_sse_parse_event_types
+      description: Verifies correct parsing of all SSE event types
+      status: pending
+
+    - test_name: test_sse_handle_malformed_events
+      description: Verifies graceful handling of malformed events
+      status: pending
+
+    - test_name: test_sse_connection_reuse_per_session
+      description: Verifies EventSource reused for same session ID
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M5: Keyboard Navigation & Focus Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Keyboard navigation state machine
+    - [ ] Arrow key navigation between cards (drafts first, then sessions newest first)
+    - [ ] Enter key actions (draft submit, session details)
+    - [ ] Tab navigation in draft controls
+    - [ ] Auto-focus textarea on selection
+    - [ ] Viewport scrolling on navigation
+
+*** Verification
+    - test_name: test_keyboard_arrow_down_selects_next_card
+      description: Verifies arrow down selects next card in sequence
+      status: pending
+
+    - test_name: test_keyboard_arrow_up_selects_previous_card
+      description: Verifies arrow up selects previous card in sequence
+      status: pending
+
+    - test_name: test_keyboard_navigation_wraps_at_boundaries
+      description: Verifies navigation wraps from last to first card
+      status: pending
+
+    - test_name: test_keyboard_enter_draft_submits_task
+      description: Verifies Enter in draft textarea submits task
+      status: pending
+
+    - test_name: test_keyboard_enter_session_opens_details
+      description: Verifies Enter on selected session opens details page
+      status: pending
+
+    - test_name: test_keyboard_tab_navigates_draft_controls
+      description: Verifies Tab navigates between draft controls
+      status: pending
+
+    - test_name: test_keyboard_selection_shows_blue_border
+      description: Verifies keyboard-selected card shows blue border
+      status: pending
+
+    - test_name: test_keyboard_selection_shows_blue_background
+      description: Verifies keyboard-selected card shows blue background
+      status: pending
+
+    - test_name: test_click_does_not_select_card
+      description: Verifies clicking card does NOT select it (only keyboard selects)
+      status: pending
+
+    - test_name: test_click_title_navigates_to_details
+      description: Verifies clicking task title navigates to details page
+      status: pending
+
+    - test_name: test_draft_textarea_auto_focus_on_selection
+      description: Verifies draft textarea receives focus when card selected
+      status: pending
+
+    - test_name: test_draft_textarea_blur_on_navigation_away
+      description: Verifies textarea loses focus when navigating away
+      status: pending
+
+    - test_name: test_focus_clears_on_different_card_selected
+      description: Verifies focus clears when different card selected
+      status: pending
+
+    - test_name: test_viewport_scrolls_to_selected_card
+      description: Verifies viewport scrolls to make selected card visible
+      status: pending
+
+    - test_name: test_keyboard_shortcuts_no_conflicts
+      description: Verifies keyboard shortcuts don't conflict with browser defaults
+      status: pending
+
+    - test_name: test_keyboard_navigation_draft_first_then_sessions
+      description: Verifies navigation order: drafts first, then sessions newest first
+      status: pending
+
+    - test_name: test_keyboard_navigation_sessions_newest_first
+      description: Verifies sessions sorted newest first in navigation
+      status: pending
+
+    - test_name: test_arrow_keys_work_when_textarea_not_focused
+      description: Verifies arrow keys navigate when textarea not focused
+      status: pending
+
+    - test_name: test_arrow_keys_blocked_when_textarea_focused
+      description: Verifies arrow keys blocked when textarea focused (normal editing)
+      status: pending
+
+    - test_name: test_escape_removes_selection
+      description: Verifies Escape key clears keyboard selection
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M6: Footer Shortcuts Dynamic UI Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Footer shortcuts as testable state in LiveStore
+    - [ ] Dynamic shortcuts based on focus state
+    - [ ] Singular/plural agent count in "Launch Agent(s)"
+    - [ ] New Task button with keyboard shortcut display
+    - [ ] Vitest unit tests for all footer states
+
+*** Verification
+    - test_name: test_footer_default_shortcuts
+      description: Verifies default shortcuts when no focus
+      status: pending
+
+    - test_name: test_footer_draft_focused_shortcuts
+      description: Verifies "Enter Launch Agent • Shift+Enter New Line" when draft focused
+      status: pending
+
+    - test_name: test_footer_draft_focused_agent_singular
+      description: Verifies "Launch Agent" (singular) when 1 agent selected
+      status: pending
+
+    - test_name: test_footer_draft_focused_agent_plural
+      description: Verifies "Launch Agent(s)" (plural) when multiple agents selected
+      status: pending
+
+    - test_name: test_footer_session_focused_shortcuts
+      description: Verifies "Enter Review Session Details" when session focused
+      status: pending
+
+    - test_name: test_footer_modal_open_shortcuts
+      description: Verifies "Esc Cancel • Tab Next" when modal open
+      status: pending
+
+    - test_name: test_footer_new_task_button_visible
+      description: Verifies "New Task" button visible in footer
+      status: pending
+
+    - test_name: test_footer_new_task_keyboard_shortcut_ctrl_n
+      description: Verifies Ctrl+N creates new draft on Windows/Linux
+      status: pending
+
+    - test_name: test_footer_new_task_keyboard_shortcut_cmd_n_mac
+      description: Verifies Cmd+N creates new draft on macOS
+      status: pending
+
+    - test_name: test_footer_no_duplicate_new_task_text
+      description: Verifies "New Task" appears only in button, not in left shortcuts
+      status: pending
+
+    - test_name: test_footer_shortcuts_state_driven
+      description: Verifies footer shortcuts derived from application state
+      status: pending
+
+    - test_name: test_footer_shortcuts_update_on_focus_change
+      description: Verifies footer shortcuts update immediately on focus change
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M7: Session Card Component Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] SessionCard component tests for all states
+    - [ ] Test compact layout (2 lines: merged/completed)
+    - [ ] Test full layout (5 lines: active with 3 activity rows)
+    - [ ] Test status icons (✓ completed, ● active, 🔀 merged)
+    - [ ] Test action buttons visibility
+    - [ ] Test keyboard selection styling
+
+*** Verification
+    - test_name: test_session_card_merged_compact_layout
+      description: Verifies merged sessions use 2-line compact layout
+      status: pending
+
+    - test_name: test_session_card_completed_compact_layout
+      description: Verifies completed sessions use 2-line compact layout
+      status: pending
+
+    - test_name: test_session_card_active_full_layout
+      description: Verifies active sessions use 5-line full layout
+      status: pending
+
+    - test_name: test_session_card_active_always_three_rows
+      description: Verifies active cards always show exactly 3 activity rows
+      status: pending
+
+    - test_name: test_session_card_status_icon_completed
+      description: Verifies completed status shows ✓ icon
+      status: pending
+
+    - test_name: test_session_card_status_icon_active
+      description: Verifies active status shows ● icon
+      status: pending
+
+    - test_name: test_session_card_status_icon_merged
+      description: Verifies merged status shows 🔀 icon
+      status: pending
+
+    - test_name: test_session_card_metadata_one_line
+      description: Verifies repo, branch, agent, timestamp fit on one line
+      status: pending
+
+    - test_name: test_session_card_action_buttons_contextual
+      description: Verifies action buttons shown based on session state
+      status: pending
+
+    - test_name: test_session_card_stop_button_visible_when_running
+      description: Verifies Stop button visible when session running
+      status: pending
+
+    - test_name: test_session_card_pause_button_visible_when_running
+      description: Verifies Pause button visible when session running
+      status: pending
+
+    - test_name: test_session_card_keyboard_selected_blue_border
+      description: Verifies blue border when keyboard-selected
+      status: pending
+
+    - test_name: test_session_card_keyboard_selected_blue_background
+      description: Verifies blue background when keyboard-selected
+      status: pending
+
+    - test_name: test_session_card_click_no_selection
+      description: Verifies clicking card body does not select it
+      status: pending
+
+    - test_name: test_session_card_title_link_navigation
+      description: Verifies clicking title navigates to session details
+      status: pending
+
+    - test_name: test_session_card_fixed_height_never_changes
+      description: Verifies card height fixed, never changes with content
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M8: Draft Card Component Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] DraftCard component tests
+    - [ ] Test textarea rendering and auto-expand
+    - [ ] Test controls layout (single row)
+    - [ ] Test TOM Select integration (repo, branch, model)
+    - [ ] Test save status indicator
+    - [ ] Test Enter key submission
+
+*** Verification
+    - test_name: test_draft_card_textarea_visible
+      description: Verifies draft textarea always visible
+      status: pending
+
+    - test_name: test_draft_card_controls_single_row
+      description: Verifies controls fit on single row (repo, branch, model, Go)
+      status: pending
+
+    - test_name: test_draft_card_repo_selector_tom_select
+      description: Verifies repository selector uses TOM Select
+      status: pending
+
+    - test_name: test_draft_card_branch_selector_tom_select
+      description: Verifies branch selector uses TOM Select with fuzzy search
+      status: pending
+
+    - test_name: test_draft_card_model_selector_tom_select_multi
+      description: Verifies model selector uses TOM Select multi-select
+      status: pending
+
+    - test_name: test_draft_card_model_selector_instance_counters
+      description: Verifies model selector shows instance count badges
+      status: pending
+
+    - test_name: test_draft_card_model_selector_plus_minus_buttons
+      description: Verifies plus/minus buttons adjust instance counts
+      status: pending
+
+    - test_name: test_draft_card_go_button_right_aligned
+      description: Verifies Go button right-aligned in controls row
+      status: pending
+
+    - test_name: test_draft_card_tab_navigation_order
+      description: Verifies Tab navigates repo → branch → model → Go
+      status: pending
+
+    - test_name: test_draft_card_enter_key_submits
+      description: Verifies Enter in textarea submits task
+      status: pending
+
+    - test_name: test_draft_card_shift_enter_new_line
+      description: Verifies Shift+Enter creates new line in textarea
+      status: pending
+
+    - test_name: test_draft_card_save_indicator_position
+      description: Verifies save indicator positioned in lower right corner
+      status: pending
+
+    - test_name: test_draft_card_save_indicator_states
+      description: Verifies save indicator shows unsaved/saving/saved/error states
+      status: pending
+
+    - test_name: test_draft_card_auto_focus_on_keyboard_select
+      description: Verifies textarea receives focus when card keyboard-selected
+      status: pending
+
+    - test_name: test_draft_card_blur_on_navigation_away
+      description: Verifies textarea loses focus when navigating to different card
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M9: Toast Notifications Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Toast component implementation and tests
+    - [ ] Toast queue management
+    - [ ] Auto-dismiss after 5 seconds
+    - [ ] ARIA live regions for screen readers
+    - [ ] Position (top-right) and styling
+
+*** Verification
+    - test_name: test_toast_error_red_background
+      description: Verifies error toasts show red background
+      status: pending
+
+    - test_name: test_toast_success_green_background
+      description: Verifies success toasts show green background
+      status: pending
+
+    - test_name: test_toast_info_blue_background
+      description: Verifies info toasts show blue background
+      status: pending
+
+    - test_name: test_toast_auto_dismiss_5s
+      description: Verifies toasts auto-dismiss after 5 seconds
+      status: pending
+
+    - test_name: test_toast_position_top_right
+      description: Verifies toasts positioned in top-right corner
+      status: pending
+
+    - test_name: test_toast_aria_live_region
+      description: Verifies toasts use ARIA live region for announcements
+      status: pending
+
+    - test_name: test_toast_queue_multiple_toasts
+      description: Verifies multiple toasts stack in queue
+      status: pending
+
+    - test_name: test_toast_user_friendly_messages
+      description: Verifies error messages user-friendly and actionable
+      status: pending
+
+    - test_name: test_toast_dismiss_on_click
+      description: Verifies clicking toast dismisses it immediately
+      status: pending
+
+    - test_name: test_toast_non_intrusive_no_modal_block
+      description: Verifies toasts don't block workflow (no modal overlay)
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M10: SSR & Progressive Enhancement Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Test SSR renders complete HTML without JavaScript
+    - [ ] Test SSR data fetching via route loaders
+    - [ ] Test client hydration preserves SSR content
+    - [ ] Test SPA navigation after hydration
+    - [ ] Test JavaScript-free functionality
+
+*** Verification
+    - test_name: test_ssr_renders_all_sessions
+      description: Verifies SSR includes all session cards in HTML
+      status: pending
+
+    - test_name: test_ssr_renders_all_drafts
+      description: Verifies SSR includes all draft cards in HTML
+      status: pending
+
+    - test_name: test_ssr_no_javascript_content_visible
+      description: Verifies content fully visible without JavaScript enabled
+      status: pending
+
+    - test_name: test_ssr_session_cards_fully_populated
+      description: Verifies session card metadata complete in SSR HTML
+      status: pending
+
+    - test_name: test_ssr_active_sessions_three_rows_prepopulated
+      description: Verifies active sessions show 3 activity rows in SSR HTML
+      status: pending
+
+    - test_name: test_ssr_metadata_complete_in_html
+      description: Verifies repo, branch, agent, timestamp in SSR HTML
+      status: pending
+
+    - test_name: test_ssr_route_loader_fetches_data
+      description: Verifies route loader fetches data during SSR
+      status: pending
+
+    - test_name: test_ssr_create_async_provides_props
+      description: Verifies createAsync provides data as props
+      status: pending
+
+    - test_name: test_ssr_no_client_side_data_fetching_on_mount
+      description: Verifies no data fetching on component mount (SSR provides all data)
+      status: pending
+
+    - test_name: test_hydration_preserves_ssr_content
+      description: Verifies hydration preserves SSR-rendered content
+      status: pending
+
+    - test_name: test_hydration_adds_interactivity
+      description: Verifies hydration adds event listeners and interactivity
+      status: pending
+
+    - test_name: test_spa_navigation_after_hydration
+      description: Verifies SPA navigation works after hydration
+      status: pending
+
+    - test_name: test_spa_navigation_fetch_json_update_dom
+      description: Verifies SPA nav fetches JSON and updates DOM
+      status: pending
+
+    - test_name: test_no_js_all_content_visible
+      description: Verifies all content visible without JavaScript
+      status: pending
+
+    - test_name: test_no_js_links_work_with_full_page_reload
+      description: Verifies links work with full page reload (no JS)
+      status: pending
+
+    - test_name: test_no_js_forms_work_with_post
+      description: Verifies forms work with POST (no JS)
+      status: pending
+
+    - test_name: test_ssr_proxy_api_calls
+      description: Verifies SSR server proxies /api/v1/* to access point
+      status: pending
+
+    - test_name: test_ssr_same_api_base_as_client
+      description: Verifies SSR uses same API base URL as client
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M11: Scenario Infrastructure
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Remove TypeScript mock-server at webui/mock-server/
+    - [ ] Implement YAML scenario loader
+    - [ ] Create ParsedScenario TypeScript types mirroring Rust format
+    - [ ] Implement ScenarioRunner with Effect.gen playback
+    - [ ] Add Rust mock-server process spawning utilities
+    - [ ] Write documentation for scenario format extensions
+
+*** Verification
+    - test_name: test_typescript_mock_server_removed
+      description: Verifies webui/mock-server/ directory deleted
+      status: pending
+
+    - test_name: test_scenario_loader_parses_yaml
+      description: Verifies scenario loader parses YAML from Rust e2e-tests
+      status: pending
+
+    - test_name: test_scenario_loader_validates_schema
+      description: Verifies scenario schema validation
+      status: pending
+
+    - test_name: test_scenario_runner_timeline_playback
+      description: Verifies ScenarioRunner executes timeline steps in order
+      status: pending
+
+    - test_name: test_scenario_runner_advances_clock
+      description: Verifies ScenarioRunner advances TestClock to step times
+      status: pending
+
+    - test_name: test_scenario_runner_sse_injection
+      description: Verifies ScenarioRunner injects SSE events into stream
+      status: pending
+
+    - test_name: test_scenario_runner_assertions
+      description: Verifies ScenarioRunner executes assertions at timeline points
+      status: pending
+
+    - test_name: test_rust_mock_server_spawn
+      description: Verifies Rust mock-server process spawns correctly
+      status: pending
+
+    - test_name: test_rust_mock_server_cleanup
+      description: Verifies Rust mock-server cleanup on test completion
+      status: pending
+
+    - test_name: test_rust_mock_server_port_allocation
+      description: Verifies dynamic port allocation for parallel tests
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M12: E2E Scenario Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Implement task creation happy path scenario
+    - [ ] Implement active session SSE stream scenario
+    - [ ] Implement draft autosave scenario
+    - [ ] Implement keyboard navigation scenario
+    - [ ] Implement multi-agent task scenario
+    - [ ] Implement session pause/resume scenario
+    - [ ] Implement tool execution with last_line scenario
+    - [ ] Implement HTTP integration with Rust mock-server
+
+*** Verification
+    - test_name: test_scenario_task_creation_happy_path
+      description: Runs task creation scenario end-to-end
+      status: pending
+
+    - test_name: test_scenario_active_session_sse_updates
+      description: Runs active session with SSE updates scenario
+      status: pending
+
+    - test_name: test_scenario_draft_autosave_debounce
+      description: Runs draft autosave with debouncing scenario
+      status: pending
+
+    - test_name: test_scenario_draft_autosave_network_failure
+      description: Runs draft autosave with network failure scenario
+      status: pending
+
+    - test_name: test_scenario_keyboard_navigation_flow
+      description: Runs keyboard navigation flow scenario
+      status: pending
+
+    - test_name: test_scenario_multi_agent_task_creation
+      description: Runs multi-agent task creation scenario
+      status: pending
+
+    - test_name: test_scenario_session_pause_resume
+      description: Runs session pause/resume scenario
+      status: pending
+
+    - test_name: test_scenario_session_stop_cancel
+      description: Runs session stop/cancel scenario
+      status: pending
+
+    - test_name: test_scenario_tool_execution_last_line
+      description: Runs tool execution with last_line updates scenario
+      status: pending
+
+    - test_name: test_scenario_file_edit_events
+      description: Runs file edit events scenario
+      status: pending
+
+    - test_name: test_scenario_thinking_events
+      description: Runs thinking events scenario
+      status: pending
+
+    - test_name: test_scenario_status_updates
+      description: Runs status update events scenario
+      status: pending
+
+    - test_name: test_scenario_activity_row_scrolling
+      description: Runs activity row scrolling behavior scenario
+      status: pending
+
+    - test_name: test_scenario_footer_shortcuts_dynamic
+      description: Runs footer shortcuts dynamic update scenario
+      status: pending
+
+    - test_name: test_scenario_toast_on_api_error
+      description: Runs toast notification on API error scenario
+      status: pending
+
+    - test_name: test_http_rust_mock_server_integration
+      description: Tests real HTTP communication with Rust mock-server
+      status: pending
+
+    - test_name: test_http_sse_via_rust_mock_server
+      description: Tests SSE streaming via Rust mock-server
+      status: pending
+
+    - test_name: test_http_task_creation_via_rust_mock_server
+      description: Tests task creation via Rust mock-server HTTP
+      status: pending
+
+    - test_name: test_scenario_deterministic_time
+      description: Verifies scenarios use deterministic time via TestClock
+      status: pending
+
+    - test_name: test_scenario_zero_flakiness
+      description: Verifies scenario tests pass consistently across 100 runs
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M13: Accessibility Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Integrate axe-core in Playwright tests
+    - [ ] Test keyboard-only navigation (all features)
+    - [ ] Test screen reader announcements
+    - [ ] Test ARIA labels and landmarks
+    - [ ] Test focus management
+    - [ ] Test high contrast mode
+
+*** Verification
+    - test_name: test_a11y_wcag_aa_compliance_task_feed
+      description: Verifies WCAG AA compliance on task feed page
+      status: pending
+
+    - test_name: test_a11y_wcag_aa_compliance_session_details
+      description: Verifies WCAG AA compliance on session details page
+      status: pending
+
+    - test_name: test_a11y_keyboard_only_task_creation
+      description: Verifies task creation works keyboard-only
+      status: pending
+
+    - test_name: test_a11y_keyboard_only_navigation
+      description: Verifies full keyboard navigation throughout app
+      status: pending
+
+    - test_name: test_a11y_keyboard_only_session_details
+      description: Verifies session details accessible keyboard-only
+      status: pending
+
+    - test_name: test_a11y_screen_reader_session_updates
+      description: Verifies screen reader announces SSE session updates
+      status: pending
+
+    - test_name: test_a11y_screen_reader_toast_announcements
+      description: Verifies screen reader announces toast notifications
+      status: pending
+
+    - test_name: test_a11y_aria_labels_all_buttons
+      description: Verifies all buttons have ARIA labels
+      status: pending
+
+    - test_name: test_a11y_aria_live_regions_sse_updates
+      description: Verifies ARIA live regions for SSE activity updates
+      status: pending
+
+    - test_name: test_a11y_focus_visible_indicators
+      description: Verifies focus indicators visible for keyboard navigation
+      status: pending
+
+    - test_name: test_a11y_focus_trap_in_modals
+      description: Verifies focus trapped in modal dialogs
+      status: pending
+
+    - test_name: test_a11y_tab_order_logical
+      description: Verifies tab order follows logical flow
+      status: pending
+
+    - test_name: test_a11y_skip_to_content_link
+      description: Verifies skip-to-content link for screen readers
+      status: pending
+
+    - test_name: test_a11y_high_contrast_mode
+      description: Verifies UI usable in high contrast mode
+      status: pending
+
+    - test_name: test_a11y_color_contrast_ratios
+      description: Verifies color contrast ratios meet WCAG AA
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M14: Visual Regression Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Set up Playwright screenshot configuration
+    - [ ] Create task feed snapshots (all states)
+    - [ ] Create session details page snapshots
+    - [ ] Create diff viewer snapshots
+    - [ ] Create light/dark theme snapshots
+    - [ ] Create toast notification snapshots
+
+*** Verification
+    - test_name: test_visual_task_feed_light_theme
+      description: Visual regression snapshot of task feed in light theme
+      status: pending
+
+    - test_name: test_visual_task_feed_dark_theme
+      description: Visual regression snapshot of task feed in dark theme
+      status: pending
+
+    - test_name: test_visual_draft_card
+      description: Visual regression snapshot of draft card
+      status: pending
+
+    - test_name: test_visual_active_session_card
+      description: Visual regression snapshot of active session card
+      status: pending
+
+    - test_name: test_visual_completed_session_card
+      description: Visual regression snapshot of completed session card
+      status: pending
+
+    - test_name: test_visual_session_details_page
+      description: Visual regression snapshot of session details page
+      status: pending
+
+    - test_name: test_visual_diff_viewer
+      description: Visual regression snapshot of diff viewer
+      status: pending
+
+    - test_name: test_visual_toast_error
+      description: Visual regression snapshot of error toast
+      status: pending
+
+    - test_name: test_visual_toast_success
+      description: Visual regression snapshot of success toast
+      status: pending
+
+    - test_name: test_visual_keyboard_selection_highlight
+      description: Visual regression snapshot of keyboard selection styling
+      status: pending
+
+    - test_name: test_visual_save_status_indicators
+      description: Visual regression snapshot of draft save indicators
+      status: pending
+
+    - test_name: test_visual_footer_shortcuts
+      description: Visual regression snapshot of footer shortcuts
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M15: Performance & Load Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] TTI measurement setup (target < 2s on 3G Fast)
+    - [ ] SSE latency measurement (target < 300ms)
+    - [ ] Virtual scrolling for 200+ sessions
+    - [ ] Memory profiling during SSE streaming
+    - [ ] Bundle size optimization and monitoring
+
+*** Verification
+    - test_name: test_perf_tti_under_2s_3g_fast
+      description: Verifies Time to Interactive under 2s on 3G Fast
+      status: pending
+
+    - test_name: test_perf_sse_latency_under_300ms
+      description: Verifies SSE event latency under 300ms
+      status: pending
+
+    - test_name: test_perf_virtual_scroll_200_sessions
+      description: Verifies virtual scrolling works with 200+ sessions
+      status: pending
+
+    - test_name: test_perf_memory_usage_sse_streaming
+      description: Verifies memory usage stable during long SSE streaming
+      status: pending
+
+    - test_name: test_perf_bundle_size_within_budget
+      description: Verifies bundle size within performance budget
+      status: pending
+
+    - test_name: test_perf_first_contentful_paint
+      description: Verifies First Contentful Paint performance
+      status: pending
+
+    - test_name: test_perf_largest_contentful_paint
+      description: Verifies Largest Contentful Paint performance
+      status: pending
+
+    - test_name: test_perf_cumulative_layout_shift
+      description: Verifies Cumulative Layout Shift within threshold
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M16: Documentation & CI Integration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Write comprehensive WebUI-Testing-Architecture.md specification
+    - [ ] Update webui/app/README.md with testing guidelines
+    - [ ] Add CI job for unit tests (target <10s)
+    - [ ] Add CI job for scenario tests (target <30s)
+    - [ ] Add CI job for E2E Playwright tests (target <2min)
+    - [ ] Add CI job for accessibility tests
+    - [ ] Document test writing workflow with examples
+
+*** Verification
+    - test_name: just webui-test-unit
+      file: Justfile
+      description: Runs all unit tests (Model/ViewModel/Service layers) under 10s
+      status: pending
+
+    - test_name: just webui-test-scenario
+      file: Justfile
+      description: Runs all scenario-driven tests under 30s
+      status: pending
+
+    - test_name: just webui-test-e2e
+      file: Justfile
+      description: Runs full E2E Playwright test suite under 2min
+      status: pending
+
+    - test_name: just webui-test-a11y
+      file: Justfile
+      description: Runs accessibility tests with axe-core
+      status: pending
+
+    - test_name: just webui-test-all
+      file: Justfile
+      description: Runs all test suites in sequence
+      status: pending
+
+    - test_name: test_ci_test_report_generation
+      description: Verifies CI generates test reports
+      status: pending
+
+* References
+  - Plan file v2: [[file:../../.claude/plans/jolly-plotting-rainbow-v2.md][jolly-plotting-rainbow-v2.md]]
+  - TUI Testing Architecture: [[file:TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]]
+  - E2E Tests Design: [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][E2E Tests DESIGN.md]]
+  - WebUI PRD: [[file:WebUI-PRD.md][WebUI-PRD.md]]
+  - Effect.ts Testing: https://effect.website/docs/testing/introduction
+  - SolidJS Testing: https://docs.solidjs.com/guides/testing

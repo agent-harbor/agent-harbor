@@ -23,6 +23,11 @@ class MinimalReporter implements Reporter {
   }
 
   onTestBegin(test: TestCase) {
+    // Ensure logs directory exists
+    if (!fs.existsSync(this.logsDir)) {
+      fs.mkdirSync(this.logsDir, { recursive: true });
+    }
+
     // Create unique log file for this test
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const testId = `${timestamp}-${++this.testCounter}`;
