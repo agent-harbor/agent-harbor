@@ -1172,6 +1172,50 @@ webui-test-unit:
 webui-test *args:
     cd webui/e2e-tests && ./start-servers.sh {{args}}
 
+# Run WebUI E2E tests in headless X11 (Xvfb)
+# Uses virtual framebuffer for running Playwright tests without a display
+# Supports video recording and live streaming
+# Usage: just webui-test-xvfb                    # Run tests in headless X11
+#        just webui-test-xvfb --record           # Run tests with video recording (30 FPS)
+#        just webui-test-xvfb --stream           # Run tests with live streaming to mpv
+webui-test-xvfb *args:
+    ./scripts/xvfb-run-test.sh {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+
+# Run WebUI E2E tests in headless Wayland
+# Uses nested Wayland compositor (Weston/Sway/Cage) for running Playwright tests
+# Chromium requires --ozone-platform=wayland flag (handled in playwright.config.ts)
+# Usage: just webui-test-wayland                    # Run tests in headless Wayland (Weston)
+#        just webui-test-wayland --record           # Run tests with video recording (Sway)
+#        just webui-test-wayland --compositor sway  # Force Sway compositor
+#        just webui-test-wayland --compositor cage  # Force Cage compositor
+webui-test-wayland *args:
+    ./scripts/wayland-run-test.sh {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+
+# Run WebUI tests in Wayland with specific compositor (convenience targets)
+# Sway: Has active render loop, best for recording (uses wlr-screencopy)
+# Weston: Lightweight, good for basic tests, no wlr-screencopy support
+# Cage: Kiosk mode, has damage-based rendering issues in headless mode
+webui-test-wayland-sway *args:
+    ./scripts/wayland-run-test.sh --compositor sway {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+
+webui-test-wayland-weston *args:
+    ./scripts/wayland-run-test.sh --compositor weston {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+
+webui-test-wayland-cage *args:
+    ./scripts/wayland-run-test.sh --compositor cage {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+
+# Run WebUI E2E tests with video recording (default: Xvfb)
+# Automatically enables recording and saves video to test-output/
+# Useful for debugging test failures and visual regression testing
+webui-test-headless-record *args:
+    ./scripts/xvfb-run-test.sh --record {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+
+# Run WebUI E2E tests in CI mode (headless with recording on failure)
+# This is the recommended target for CI/CD pipelines
+# Records video automatically for failed tests, keeps logs minimal on success
+webui-test-ci *args:
+    ./scripts/xvfb-run-test.sh --record {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+
 # Run only API contract tests (mock server only)
 webui-test-api: webui-build-mock
     process-compose up --tui=false --no-server api-tests

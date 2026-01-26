@@ -34,12 +34,20 @@ export default defineConfig({
     /* Collect trace when retrying the failed test. See https://playwright.dev/docs/trace-viewer */
     trace: 'on-first-retry',
 
-    /* Run tests in headless mode to prevent browser windows from opening */
-    headless: true,
+    /* Run tests in headless mode to prevent browser windows from opening
+     * Can be overridden via PLAYWRIGHT_HEADLESS=false for debugging */
+    headless: process.env.PLAYWRIGHT_HEADLESS !== 'false',
 
     /* Capture all browser activity to log files per AGENTS.md guidelines */
     screenshot: 'only-on-failure',
     video: 'off',
+
+    /* Wayland support: Enable Ozone platform for Chromium when running under Wayland
+     * The WAYLAND_DISPLAY environment variable is automatically set by wayland-run-test.sh
+     * This configuration is ignored when running under X11 (DISPLAY) */
+    launchOptions: {
+      args: process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : [],
+    },
   },
 
   /* Configure projects for different test types */
