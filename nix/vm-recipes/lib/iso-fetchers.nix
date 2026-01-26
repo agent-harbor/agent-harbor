@@ -315,7 +315,7 @@
     pkgs.runCommand "InstallAssistant-macos${toString majorVersion}.iso"
       {
         nativeBuildInputs = [
-          pkgs.python3
+          (pkgs.python3.withPackages (ps: [ ps.certifi ]))
           pkgs.cdrkit
         ];
         outputHashAlgo = "sha256";
