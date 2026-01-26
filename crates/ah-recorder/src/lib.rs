@@ -14,6 +14,7 @@ pub mod ipc;
 pub mod passthrough_recorder;
 pub mod pty;
 pub mod pty_utils;
+pub mod snapshot_association;
 pub mod snapshots;
 pub mod terminal_state;
 pub mod writer;
@@ -21,6 +22,7 @@ pub mod writer;
 // Re-export key types for convenience
 pub use format::{
     AhrBlockHeader, REC_DATA, REC_RESIZE, REC_SNAPSHOT, RecData, RecResize, RecSnapshot, Record,
+    SNAPSHOT_NO_EXPECTED_EVENT,
 };
 pub use ipc::{
     IpcClient, IpcCommand, IpcServer, IpcServerConfig, Request as IpcRequest,
@@ -42,6 +44,7 @@ pub use pty_utils::{
     send_pty_slave,
     setup_controlling_terminal,
 };
+pub use snapshot_association::{NO_EXPECTED_EVENT, SnapshotEventAssociation};
 pub use snapshots::{
     SharedSnapshotsWriter, Snapshot, SnapshotsReader, SnapshotsWriter, create_shared_writer,
 };
@@ -78,20 +81,18 @@ mod tests {
         terminal_state.process_data(b"Initial line 3\n");
 
         // Record first snapshot at current line (should be associated with line 3)
-        terminal_state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 1000000000,
-            label: Some("snapshot-1".to_string()),
-        });
+        terminal_state.record_snapshot(
+            crate::AhrSnapshot::new(1000000000).with_label("snapshot-1".to_string()),
+        );
 
         // Add more lines after the first snapshot
         terminal_state.process_data(b"Line after snapshot 1\n");
         terminal_state.process_data(b"Another line after snapshot 1\n");
 
         // Record second snapshot (should be associated with the current line)
-        terminal_state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 2000000000,
-            label: Some("snapshot-2".to_string()),
-        });
+        terminal_state.record_snapshot(
+            crate::AhrSnapshot::new(2000000000).with_label("snapshot-2".to_string()),
+        );
 
         // Add more lines
         terminal_state.process_data(b"Line after snapshot 2\n");
@@ -105,10 +106,9 @@ mod tests {
         terminal_state.process_data(b"\r\r\rOverwritten line 3\n");
 
         // Record third snapshot after the edits
-        terminal_state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 3000000000,
-            label: Some("snapshot-3".to_string()),
-        });
+        terminal_state.record_snapshot(
+            crate::AhrSnapshot::new(3000000000).with_label("snapshot-3".to_string()),
+        );
 
         // Add final lines
         terminal_state.process_data(b"Final line 1\n");
@@ -189,10 +189,9 @@ mod tests {
 
         // At this point, cursor should be at the beginning of an empty line
         // Take snapshot - should associate with the line containing "Taking snapshot..."
-        terminal_state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 1000000000,
-            label: Some("snapshot-1".to_string()),
-        });
+        terminal_state.record_snapshot(
+            crate::AhrSnapshot::new(1000000000).with_label("snapshot-1".to_string()),
+        );
 
         // The snapshot should be associated with the line where the cursor was when taken
         // In this case, it should be on line 2 (the empty line after "Taking snapshot..." + \n)

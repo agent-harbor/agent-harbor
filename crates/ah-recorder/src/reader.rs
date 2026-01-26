@@ -118,14 +118,32 @@ impl AhrReader {
                     cols: rec.cols,
                     rows: rec.rows,
                 },
-                Record::Snapshot(rec) => AhrEvent::Snapshot(AhrSnapshot {
-                    ts_ns: rec.header.ts_ns,
-                    label: if !rec.label.is_empty() {
-                        Some(rec.label)
-                    } else {
-                        None
-                    },
-                }),
+                Record::Snapshot(rec) => {
+                    // Extract the expected event index before moving rec fields
+                    let expected_event_idx = rec.expected_event_index();
+                    let has_expected_event = rec.has_expected_event();
+
+                    let mut snapshot = AhrSnapshot::new(rec.header.ts_ns)
+                        .with_pty_byte_offset(rec.anchor_byte)
+                        .with_snapshot_id(rec.snapshot_id);
+
+                    // Set label if present
+                    if !rec.label.is_empty() {
+                        snapshot = snapshot.with_label(rec.label);
+                    }
+
+                    // Set expected event index if present
+                    if let Some(idx) = expected_event_idx {
+                        snapshot = snapshot.with_expected_event(idx);
+                    }
+
+                    // Set observed event index (always present in newer files)
+                    if rec.observed_event_idx > 0 || has_expected_event {
+                        snapshot = snapshot.with_observed_event(rec.observed_event_idx);
+                    }
+
+                    AhrEvent::Snapshot(snapshot)
+                }
                 Record::Input(_) | Record::Mark(_) => {
                     // Skip input and mark records for now
                     continue;

@@ -603,10 +603,7 @@ mod tests {
         state.process_data(b"Before snapshot\n");
         state.process_data(b"Active line\n");
 
-        let ahr_snapshot = crate::AhrSnapshot {
-            ts_ns: 1000,
-            label: Some("test".to_string()),
-        };
+        let ahr_snapshot = crate::AhrSnapshot::new(1000).with_label("test".to_string());
 
         state.record_snapshot(ahr_snapshot);
 
@@ -653,24 +650,15 @@ mod tests {
         // Record snapshots at specific lines
         state.process_data(b"Line 0\n");
         state.process_data(b"Line 1\n");
-        state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 1000,
-            label: Some("snapshot-1".to_string()),
-        });
+        state.record_snapshot(crate::AhrSnapshot::new(1000).with_label("snapshot-1".to_string()));
 
         state.process_data(b"Line 2\n");
         state.process_data(b"Line 3\r\n");
-        state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 2000,
-            label: Some("snapshot-2".to_string()),
-        });
+        state.record_snapshot(crate::AhrSnapshot::new(2000).with_label("snapshot-2".to_string()));
 
         state.process_data(b"Line 4\n");
         state.process_data(b"Line 5\r\n");
-        state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 3000,
-            label: Some("snapshot-3".to_string()),
-        });
+        state.record_snapshot(crate::AhrSnapshot::new(3000).with_label("snapshot-3".to_string()));
 
         // Verify snapshots are at expected positions
         let all_snapshots = state.all_snapshots();
@@ -847,28 +835,16 @@ mod tests {
 
         // Add a few lines and record snapshots
         state.process_data(b"Line 0\r\n"); // LineIndex(0)
-        state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 1000,
-            label: Some("snap-0".to_string()),
-        });
+        state.record_snapshot(crate::AhrSnapshot::new(1000).with_label("snap-0".to_string()));
 
         state.process_data(b"Line 1\r\n"); // LineIndex(1)
-        state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 2000,
-            label: Some("snap-1".to_string()),
-        });
+        state.record_snapshot(crate::AhrSnapshot::new(2000).with_label("snap-1".to_string()));
 
         state.process_data(b"Line 2\r\n"); // LineIndex(2)
-        state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 3000,
-            label: Some("snap-2".to_string()),
-        });
+        state.record_snapshot(crate::AhrSnapshot::new(3000).with_label("snap-2".to_string()));
 
         state.process_data(b"Line 3\r\n"); // LineIndex(3)
-        state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 4000,
-            label: Some("snap-3".to_string()),
-        });
+        state.record_snapshot(crate::AhrSnapshot::new(4000).with_label("snap-3".to_string()));
 
         // Record which lines actually have snapshots
         let snapshots_before = state.all_snapshots().iter().map(|s| s.line).collect::<Vec<_>>();
@@ -909,22 +885,13 @@ mod tests {
 
         // Add some data and record snapshots
         state.process_data(b"Line 1\n");
-        state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 1000,
-            label: Some("snapshot-1".to_string()),
-        });
+        state.record_snapshot(crate::AhrSnapshot::new(1000).with_label("snapshot-1".to_string()));
 
         state.process_data(b"Line 2\n");
-        state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 2000,
-            label: Some("snapshot-2".to_string()),
-        });
+        state.record_snapshot(crate::AhrSnapshot::new(2000).with_label("snapshot-2".to_string()));
 
         state.process_data(b"Line 3\n");
-        state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 3000,
-            label: Some("snapshot-3".to_string()),
-        });
+        state.record_snapshot(crate::AhrSnapshot::new(3000).with_label("snapshot-3".to_string()));
 
         // Test valid snapshot indices
         assert_eq!(state.snapshot_line_index(0), LineIndex(1)); // First snapshot at line 1
@@ -1114,10 +1081,9 @@ mod tests {
         state.process_data(format!("{}\n", long_line).as_bytes());
 
         // Record a snapshot after processing the long line
-        let snapshot = state.record_snapshot(crate::AhrSnapshot {
-            ts_ns: 1000,
-            label: Some("wrapped-line-snapshot".to_string()),
-        });
+        let snapshot = state.record_snapshot(
+            crate::AhrSnapshot::new(1000).with_label("wrapped-line-snapshot".to_string()),
+        );
 
         // The snapshot should be positioned correctly
         // Even though the line wraps visually, it should still be associated with the logical line
