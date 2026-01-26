@@ -2157,6 +2157,55 @@ ARGUMENTS
   TASK_ID                      Remote task ID to monitor
 ```
 
+#### ah agent ask-expert
+
+```text
+ah agent ask-expert [OPTIONS]
+
+DESCRIPTION
+  Submit a research brief via stdin to an AI chat service and return expert
+  feedback on stdout. Used by the research agent in Long-Horizon Task Execution
+  workflows when the implementation agent is stuck and needs external help.
+
+  The command reads the research brief from stdin, submits it to the specified
+  AI service using browser automation, and outputs the response to stdout. This
+  enables pipeline integration with other tools.
+
+OPTIONS
+  --service <NAME>             Chat service to query (chatgpt, gemini, grok, claude)
+                              Default: chatgpt
+  --browser-profile <NAME>    Browser profile for authentication
+                              Default: from configuration or 'default'
+  --timeout <SEC>             Response timeout in seconds (default: 120)
+  --stream                    Stream response tokens as they arrive to stderr
+                              while still outputting complete response to stdout
+
+EXAMPLES
+  # Submit research brief and capture response
+  echo "How do I implement OAuth2 PKCE flow in Rust?" | ah agent ask-expert --service chatgpt > response.txt
+
+  # Use with specific browser profile
+  cat research-brief.md | ah agent ask-expert --browser-profile research-agent --service gemini
+
+  # Stream progress to stderr while capturing full response
+  ah agent ask-expert --service claude --stream < brief.txt > answer.md
+
+CONFIGURATION
+  Default service and browser profile can be configured in ah.toml:
+
+  [research]
+  service = "chatgpt"
+  browser_profile = "research-agent"
+  timeout = "120"
+
+NOTES
+  - Requires browser automation with authenticated profile (see ah profile login)
+  - Input is read from stdin until EOF
+  - Output is written to stdout (use --stream to show progress on stderr)
+  - Exit code 0 on success, non-zero on failure
+  - Designed for programmatic integration with research workflows
+```
+
 - Filesystem (AgentFS) snapshot/branch utilities:
   - `ah agent fs status [OPTIONS]` — Run filesystem detection and report capabilities, provider selection, and mount point information.
   - `ah agent fs snapshot [--recorder-socket <PATH>]` — Create a snapshot of the enclosing repository session.

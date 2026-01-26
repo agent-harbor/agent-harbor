@@ -4,18 +4,29 @@
 //! Cloud coding agent CLI commands
 //!
 //! This module provides CLI commands for interacting with cloud-based coding agents
-//! like Jules Cloud and Cursor Cloud. These agents run asynchronously in cloud VMs
-//! and create pull requests.
+//! and chat services. These agents run asynchronously in cloud VMs and create pull
+//! requests, or provide research assistance via browser automation.
 //!
 //! The implementation wraps TypeScript adapters using Node.js/tsx for execution.
 
 use anyhow::{Context, Result, anyhow};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
+use std::io::{self, Read};
 use std::process::Command;
 use std::time::Duration;
 
-/// Cloud coding agent commands
+/// Internal cloud coding agent commands for TypeScript adapter compatibility
+///
+/// NOTE: These commands were previously exposed as `ah task cloud submit/status/list/pull`
+/// but that interface is deprecated. The user-facing commands are now:
+/// - `ah task --agent cloud-codex|cloud-copilot|cloud-cursor|cloud-jules`
+/// - `ah agent follow-cloud-task <TASK_ID>`
+/// - `ah agent ask-expert`
+///
+/// This enum is kept for backward compatibility with TypeScript adapters
+/// (jules-cloud-adapter.ts, cursor-cloud-adapter.ts) which still use these
+/// internal operations via the CLI wrapper.
 #[derive(Subcommand, Clone)]
 pub enum CloudCodingCommands {
     /// Submit a new task to a cloud coding agent
@@ -106,6 +117,54 @@ pub struct FollowCloudTaskArgs {
     /// Poll interval in seconds (default: 5)
     #[arg(long, value_name = "SECONDS", default_value = "5")]
     pub poll_interval: u64,
+}
+
+/// Chat service types for ask-expert command
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ChatService {
+    /// ChatGPT (OpenAI)
+    #[value(name = "chatgpt")]
+    ChatGpt,
+    /// Claude (Anthropic)
+    #[value(name = "claude")]
+    Claude,
+    /// Gemini (Google)
+    #[value(name = "gemini")]
+    Gemini,
+    /// Grok (X.AI)
+    #[value(name = "grok")]
+    Grok,
+}
+
+impl std::fmt::Display for ChatService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChatService::ChatGpt => write!(f, "chatgpt"),
+            ChatService::Claude => write!(f, "claude"),
+            ChatService::Gemini => write!(f, "gemini"),
+            ChatService::Grok => write!(f, "grok"),
+        }
+    }
+}
+
+/// Arguments for ask-expert command (used by agent subcommand)
+#[derive(Args, Clone)]
+pub struct AskExpertArgs {
+    /// Chat service to use (chatgpt, claude, gemini, grok)
+    #[arg(long, value_name = "SERVICE", default_value = "chatgpt")]
+    pub service: ChatService,
+
+    /// Browser profile to use for authentication
+    #[arg(long, value_name = "PROFILE")]
+    pub browser_profile: Option<String>,
+
+    /// Timeout in seconds (default: 300)
+    #[arg(long, value_name = "SECONDS", default_value = "300")]
+    pub timeout: u64,
+
+    /// Enable streaming output
+    #[arg(long)]
+    pub stream: bool,
 }
 
 // =============================================================================
@@ -650,5 +709,50 @@ fn find_workspace_root() -> Result<std::path::PathBuf> {
                 "Could not find workspace root. Please run from within the Agent Harbor workspace."
             );
         }
+    }
+}
+
+impl AskExpertArgs {
+    /// Execute ask-expert command
+    ///
+    /// Reads research brief from stdin, submits to chat service via browser automation,
+    /// and outputs the response to stdout.
+    #[allow(clippy::disallowed_methods)]
+    pub async fn run(self) -> Result<()> {
+        // Read research brief from stdin
+        let mut research_brief = String::new();
+        io::stdin()
+            .read_to_string(&mut research_brief)
+            .context("Failed to read research brief from stdin")?;
+
+        if research_brief.trim().is_empty() {
+            anyhow::bail!("Research brief cannot be empty. Please provide input via stdin.");
+        }
+
+        // TODO: Implement actual chat service integration via browser automation
+        // This will call the appropriate TypeScript chat service adapter based on self.service
+        //
+        // Expected flow:
+        // 1. Determine which chat service adapter to use based on self.service
+        // 2. Find the appropriate browser profile (if specified) or use default
+        // 3. Launch browser automation to submit research brief
+        // 4. Collect response (streaming or complete)
+        // 5. Output response to stdout
+        //
+        // For now, return a placeholder error indicating the feature is not yet implemented
+
+        eprintln!("ask-expert command structure created but not yet implemented");
+        eprintln!("Service: {}", self.service);
+        if let Some(profile) = &self.browser_profile {
+            eprintln!("Browser profile: {}", profile);
+        }
+        eprintln!("Timeout: {} seconds", self.timeout);
+        eprintln!("Streaming: {}", self.stream);
+        eprintln!("Research brief length: {} chars", research_brief.len());
+
+        anyhow::bail!(
+            "The ask-expert command is not yet implemented. \
+             This is a placeholder for the chat service integration via browser automation."
+        )
     }
 }

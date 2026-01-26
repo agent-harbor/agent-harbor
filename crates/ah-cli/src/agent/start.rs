@@ -254,6 +254,18 @@ impl AgentStartArgs {
             AgentSoftware::CursorCli => Box::new(ah_agents::cursor_cli()),
             AgentSoftware::Gemini => Box::new(ah_agents::gemini()),
             AgentSoftware::Acp => Box::new(ah_agents::acp()),
+            // Cloud agents should use ACP protocol via TypeScript adapters
+            AgentSoftware::CloudCodex
+            | AgentSoftware::CloudCopilot
+            | AgentSoftware::CloudCursor
+            | AgentSoftware::CloudJules => {
+                anyhow::bail!(
+                    "Cloud agent {} should be launched via ACP protocol with TypeScript adapters. \
+                     Use 'ah task --agent {}' instead of 'ah agent start'.",
+                    agent_type.display_name(),
+                    agent_type.cli_arg()
+                );
+            }
             // For agents not yet implemented in ah-agents, fall back to old logic
             AgentSoftware::Opencode | AgentSoftware::Qwen | AgentSoftware::Goose => {
                 return self.run_legacy_agent(agent_type).await;
