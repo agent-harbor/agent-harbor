@@ -29,6 +29,7 @@ import {
   type DraftRepository,
 } from '../components/task-feed/draft/draftCardUtils';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
+import { getLiveClock } from '~/services/clock';
 
 const createFallbackDraft = (): DraftTask => ({
   id: 'local-draft-new',
@@ -295,6 +296,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     onSave: async value => {
       await updateDraft(draft().id, { prompt: value });
     },
+    clock: getLiveClock(),
   });
 
   createEffect(() => {

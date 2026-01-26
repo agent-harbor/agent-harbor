@@ -5,13 +5,16 @@
 
 import type { Accessor } from 'solid-js';
 import { createEffect, createSignal, onCleanup } from 'solid-js';
+import { Effect } from 'effect';
 
+import type { Clock, TimeoutHandle } from '~/services/clock';
 import type { SaveStatusType } from './SaveStatus';
 
 type UseDraftPromptAutoSaveOptions = {
   initialPrompt: Accessor<string>;
   onSave: (prompt: string) => Promise<void> | void;
   debounceMs?: number;
+  clock: Clock;
 };
 
 type DraftPromptAutoSaveResult = {
@@ -28,14 +31,14 @@ export const useDraftPromptAutoSave = (
   const [lastSavedPrompt, setLastSavedPrompt] = createSignal(options.initialPrompt());
   const [saveStatus, setSaveStatus] = createSignal<SaveStatusType>('saved');
   const [currentRequestId, setCurrentRequestId] = createSignal<number | null>(null);
-  const [timeoutId, setTimeoutId] = createSignal<ReturnType<typeof setTimeout>>();
+  const [timeoutId, setTimeoutId] = createSignal<TimeoutHandle | undefined>();
 
   let nextRequestId = 1;
 
   const clearExistingTimeout = () => {
     const existing = timeoutId();
-    if (existing) {
-      clearTimeout(existing);
+    if (existing !== undefined) {
+      Effect.runSync(options.clock.clearTimeout(existing));
       setTimeoutId(undefined);
     }
   };
@@ -55,32 +58,34 @@ export const useDraftPromptAutoSave = (
     setCurrentRequestId(requestId);
     setSaveStatus('unsaved');
 
-    const timeout = setTimeout(async () => {
-      if (currentRequestId() !== requestId) {
-        return;
-      }
-
-      setSaveStatus('saving');
-
-      try {
-        await options.onSave(prompt());
+    const timeout = Effect.runSync(
+      options.clock.setTimeout(async () => {
         if (currentRequestId() !== requestId) {
           return;
         }
-        setLastSavedPrompt(prompt());
-        setSaveStatus('saved');
-      } catch {
-        if (currentRequestId() === requestId) {
-          // Optimistically mark as saved to avoid trapping the user in error state.
+
+        setSaveStatus('saving');
+
+        try {
+          await options.onSave(prompt());
+          if (currentRequestId() !== requestId) {
+            return;
+          }
           setLastSavedPrompt(prompt());
           setSaveStatus('saved');
+        } catch {
+          if (currentRequestId() === requestId) {
+            // Optimistically mark as saved to avoid trapping the user in error state.
+            setLastSavedPrompt(prompt());
+            setSaveStatus('saved');
+          }
         }
-      }
 
-      if (timeoutId() === timeout) {
-        setTimeoutId(undefined);
-      }
-    }, debounceMs);
+        if (timeoutId() === timeout) {
+          setTimeoutId(undefined);
+        }
+      }, debounceMs),
+    );
 
     setTimeoutId(timeout);
   };
