@@ -1,0 +1,1038 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! ACP Event Capture Infrastructure for Agent Harbor.
+//!
+//! This module provides data structures and utilities for capturing tool execution events
+//! when Agent Harbor acts as the ACP client (executing tools on behalf of the agent).
+//! It forms the foundation of the observability layer that enables:
+//!
+//! - Recording all tool executions for replay and analysis
+//! - Tracking file modifications made during agent sessions
+//! - Correlating events with PTY stream positions for terminal mapping
+//! - Matching observed events against expected timelines for verification
+//!
+//! # Architecture
+//!
+//! The event capture system operates in ACP mode where Agent Harbor:
+//! 1. Receives tool execution requests from the agent via ACP protocol
+//! 2. Executes the requested operations (file reads, bash commands, etc.)
+//! 3. Records each operation as an `ObservedEvent` in the timeline
+//! 4. Returns results to the agent while maintaining a complete execution trace
+//!
+//! # Key Types
+//!
+//! - [`ObservedEventTimeline`]: Container for a sequence of observed events with session metadata
+//! - [`ObservedEvent`]: Individual event with timestamps, IDs, and execution details
+//! - [`ObservedEventKind`]: Discriminated union of event types (tool execution, file modification, etc.)
+//! - [`AgentType`]: Enumeration of supported agent types for format-specific handling
+//!
+//! # Example
+//!
+//! ```rust
+//! use ah_core::observed_events::{
+//!     ObservedEventTimeline, ObservedEvent, ObservedEventKind, AgentType,
+//!     SessionMetadata, ToolResult,
+//! };
+//! use chrono::Utc;
+//! use std::path::PathBuf;
+//!
+//! // Create a new timeline for a Claude Code session
+//! let metadata = SessionMetadata::new(
+//!     "session-123".to_string(),
+//!     PathBuf::from("/home/user/project"),
+//! );
+//! let mut timeline = ObservedEventTimeline::new(AgentType::ClaudeCode, metadata);
+//!
+//! // Record a tool execution event
+//! let event = ObservedEvent::new(
+//!     "event-001".to_string(),
+//!     ObservedEventKind::ToolExecution {
+//!         tool_name: "read_file".to_string(),
+//!         args: serde_json::json!({"path": "src/main.rs"}),
+//!         result: ToolResult {
+//!             content: "fn main() {}".to_string(),
+//!             is_error: false,
+//!         },
+//!         duration_ms: 15,
+//!     },
+//!     0,
+//! );
+//! timeline.push_event(event);
+//!
+//! assert_eq!(timeline.len(), 1);
+//! assert!(!timeline.is_empty());
+//! ```
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Container for a sequence of observed events from agent execution.
+///
+/// The timeline maintains an ordered list of events along with metadata about
+/// the agent session. Events are appended in chronological order as they occur
+/// during tool execution.
+///
+/// # Thread Safety
+///
+/// This type is not internally synchronized. For concurrent access, wrap in
+/// appropriate synchronization primitives (e.g., `Arc<RwLock<ObservedEventTimeline>>`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedEventTimeline {
+    /// Ordered list of observed events in chronological order
+    pub events: Vec<ObservedEvent>,
+    /// Agent type for format-specific handling and interpretation
+    pub agent_type: AgentType,
+    /// Session metadata including IDs, timestamps, and environment info
+    pub session: SessionMetadata,
+}
+
+impl ObservedEventTimeline {
+    /// Create a new empty event timeline.
+    ///
+    /// # Arguments
+    ///
+    /// * `agent_type` - The type of agent being observed (affects event interpretation)
+    /// * `session` - Metadata about the session being recorded
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use ah_core::observed_events::{ObservedEventTimeline, AgentType, SessionMetadata};
+    /// use std::path::PathBuf;
+    ///
+    /// let metadata = SessionMetadata::new(
+    ///     "session-123".to_string(),
+    ///     PathBuf::from("/workspace"),
+    /// );
+    /// let timeline = ObservedEventTimeline::new(AgentType::ClaudeCode, metadata);
+    /// assert!(timeline.is_empty());
+    /// ```
+    pub fn new(agent_type: AgentType, session: SessionMetadata) -> Self {
+        Self {
+            events: Vec::new(),
+            agent_type,
+            session,
+        }
+    }
+
+    /// Append an event to the timeline.
+    ///
+    /// Events should be pushed in chronological order. This method does not
+    /// enforce ordering; callers are responsible for maintaining temporal
+    /// consistency.
+    ///
+    /// # Arguments
+    ///
+    /// * `event` - The observed event to append
+    pub fn push_event(&mut self, event: ObservedEvent) {
+        self.events.push(event);
+    }
+
+    /// Get an event by its index in the timeline.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - Zero-based index into the events list
+    ///
+    /// # Returns
+    ///
+    /// Reference to the event at the given index, or `None` if out of bounds.
+    pub fn get_event(&self, index: usize) -> Option<&ObservedEvent> {
+        self.events.get(index)
+    }
+
+    /// Get the number of events in the timeline.
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Check if the timeline contains no events.
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// Get an iterator over all events in the timeline.
+    pub fn iter(&self) -> impl Iterator<Item = &ObservedEvent> {
+        self.events.iter()
+    }
+
+    /// Find events by tool name.
+    ///
+    /// # Arguments
+    ///
+    /// * `tool_name` - Name of the tool to search for
+    ///
+    /// # Returns
+    ///
+    /// Iterator over events that are tool executions with the given name.
+    pub fn find_by_tool_name<'a>(
+        &'a self,
+        tool_name: &'a str,
+    ) -> impl Iterator<Item = &'a ObservedEvent> {
+        self.events.iter().filter(move |e| {
+            matches!(
+                &e.kind,
+                ObservedEventKind::ToolExecution { tool_name: name, .. } if name == tool_name
+            )
+        })
+    }
+
+    /// Find events that have been matched to expected events.
+    ///
+    /// # Returns
+    ///
+    /// Iterator over events that have a `matched_expected_index` set.
+    pub fn matched_events(&self) -> impl Iterator<Item = &ObservedEvent> {
+        self.events.iter().filter(|e| e.matched_expected_index.is_some())
+    }
+
+    /// Find events that have not been matched to any expected event.
+    ///
+    /// # Returns
+    ///
+    /// Iterator over events that have no `matched_expected_index`.
+    pub fn unmatched_events(&self) -> impl Iterator<Item = &ObservedEvent> {
+        self.events.iter().filter(|e| e.matched_expected_index.is_none())
+    }
+}
+
+/// Individual observed event from agent execution.
+///
+/// Each event represents a discrete action or occurrence during the agent's
+/// operation, such as a tool execution, file modification, or terminal command.
+/// Events are timestamped and can be correlated with expected events for
+/// verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedEvent {
+    /// Unique identifier for this event (may match ExpectedEvent.id)
+    pub id: String,
+    /// Type of observed action with associated data
+    pub kind: ObservedEventKind,
+    /// When the event started execution
+    pub started_at: DateTime<Utc>,
+    /// When the event completed (None if still in progress or fire-and-forget)
+    pub completed_at: Option<DateTime<Utc>>,
+    /// Associated snapshot ID for point-in-time state capture
+    pub snapshot_id: Option<u64>,
+    /// Byte offset in PTY stream for terminal output mapping
+    pub pty_byte_offset: u64,
+    /// Index of matched expected event for verification (None if unmatched)
+    pub matched_expected_index: Option<usize>,
+}
+
+impl ObservedEvent {
+    /// Create a new observed event with the current timestamp.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Unique identifier for the event
+    /// * `kind` - The type and details of the observed action
+    /// * `pty_byte_offset` - Current position in the PTY output stream
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use ah_core::observed_events::{ObservedEvent, ObservedEventKind, ToolResult};
+    ///
+    /// let event = ObservedEvent::new(
+    ///     "event-001".to_string(),
+    ///     ObservedEventKind::ToolExecution {
+    ///         tool_name: "read_file".to_string(),
+    ///         args: serde_json::json!({"path": "test.txt"}),
+    ///         result: ToolResult { content: "hello".to_string(), is_error: false },
+    ///         duration_ms: 10,
+    ///     },
+    ///     0,
+    /// );
+    /// ```
+    pub fn new(id: String, kind: ObservedEventKind, pty_byte_offset: u64) -> Self {
+        Self {
+            id,
+            kind,
+            started_at: Utc::now(),
+            completed_at: None,
+            snapshot_id: None,
+            pty_byte_offset,
+            matched_expected_index: None,
+        }
+    }
+
+    /// Create a new event with explicit start and completion times.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Unique identifier for the event
+    /// * `kind` - The type and details of the observed action
+    /// * `started_at` - When the event started
+    /// * `completed_at` - When the event completed (optional)
+    /// * `pty_byte_offset` - Current position in the PTY output stream
+    pub fn with_timestamps(
+        id: String,
+        kind: ObservedEventKind,
+        started_at: DateTime<Utc>,
+        completed_at: Option<DateTime<Utc>>,
+        pty_byte_offset: u64,
+    ) -> Self {
+        Self {
+            id,
+            kind,
+            started_at,
+            completed_at,
+            snapshot_id: None,
+            pty_byte_offset,
+            matched_expected_index: None,
+        }
+    }
+
+    /// Mark the event as completed with the current timestamp.
+    pub fn mark_completed(&mut self) {
+        self.completed_at = Some(Utc::now());
+    }
+
+    /// Mark the event as completed with a specific timestamp.
+    pub fn mark_completed_at(&mut self, timestamp: DateTime<Utc>) {
+        self.completed_at = Some(timestamp);
+    }
+
+    /// Associate this event with a snapshot.
+    ///
+    /// # Arguments
+    ///
+    /// * `snapshot_id` - The ID of the associated filesystem snapshot
+    pub fn set_snapshot_id(&mut self, snapshot_id: u64) {
+        self.snapshot_id = Some(snapshot_id);
+    }
+
+    /// Mark this event as matched to an expected event.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The index of the expected event in the expected timeline
+    pub fn set_matched_expected_index(&mut self, index: usize) {
+        self.matched_expected_index = Some(index);
+    }
+
+    /// Get the duration of the event in milliseconds, if completed.
+    ///
+    /// # Returns
+    ///
+    /// The duration in milliseconds if the event has completed, otherwise `None`.
+    pub fn duration_ms(&self) -> Option<i64> {
+        self.completed_at
+            .map(|completed| (completed - self.started_at).num_milliseconds())
+    }
+}
+
+/// Discriminated union of observed event types.
+///
+/// Each variant represents a different kind of action that can occur during
+/// agent execution, with associated data specific to that action type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ObservedEventKind {
+    /// Tool execution observed via ACP protocol.
+    ///
+    /// This is the primary event type when Agent Harbor executes tools
+    /// on behalf of an agent (read_file, bash, edit_file, etc.).
+    ToolExecution {
+        /// Name of the tool that was executed (e.g., "read_file", "bash")
+        tool_name: String,
+        /// Arguments passed to the tool (JSON-encoded)
+        args: serde_json::Value,
+        /// Result of the tool execution
+        result: ToolResult,
+        /// Duration of execution in milliseconds
+        duration_ms: u64,
+    },
+
+    /// File modification observed via filesystem monitoring.
+    ///
+    /// Captures file system changes made by the agent, either directly
+    /// or as a side effect of tool executions.
+    FileModification {
+        /// Path to the modified file
+        path: PathBuf,
+        /// Type of modification (created, modified, deleted, renamed)
+        modification_type: FileModificationType,
+        /// Number of bytes changed (for content modifications)
+        bytes_changed: u64,
+    },
+
+    /// Terminal command execution observed via PTY interception.
+    ///
+    /// Captures commands executed in terminal/shell environments,
+    /// distinct from direct tool execution.
+    TerminalCommand {
+        /// The command that was executed
+        command: String,
+        /// Command line arguments
+        args: Vec<String>,
+        /// Exit code of the command (None if killed by signal)
+        exit_code: Option<i32>,
+        /// Bytes written to stdout
+        stdout_bytes: u64,
+        /// Bytes written to stderr
+        stderr_bytes: u64,
+    },
+
+    /// Agent message for session reconstruction.
+    ///
+    /// Captures text output from the agent for replay and analysis,
+    /// including thinking blocks if enabled.
+    AgentMessage {
+        /// The message content
+        content: String,
+        /// Whether this is thinking/reasoning content vs. user-facing
+        is_thinking: bool,
+    },
+}
+
+/// Result of a tool execution.
+///
+/// Captures both the output content and whether the execution resulted
+/// in an error condition.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolResult {
+    /// The content returned by the tool (output text or error message)
+    pub content: String,
+    /// Whether the tool execution resulted in an error
+    pub is_error: bool,
+}
+
+impl ToolResult {
+    /// Create a successful tool result.
+    ///
+    /// # Arguments
+    ///
+    /// * `content` - The output content from the tool
+    pub fn success(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+        }
+    }
+
+    /// Create an error tool result.
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - The error message
+    pub fn error(error: impl Into<String>) -> Self {
+        Self {
+            content: error.into(),
+            is_error: true,
+        }
+    }
+}
+
+/// Type of file modification observed.
+///
+/// Distinguishes between different kinds of file system changes
+/// for accurate event logging and replay.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FileModificationType {
+    /// A new file was created
+    Created,
+    /// An existing file's content was modified
+    Modified,
+    /// A file was deleted
+    Deleted,
+    /// A file was renamed (includes the original path)
+    Renamed {
+        /// The original path before renaming
+        from: PathBuf,
+    },
+}
+
+/// Enumeration of supported agent types.
+///
+/// Different agents may use different tool naming conventions, argument
+/// formats, or protocol variations. The agent type is used for:
+///
+/// - Format-specific event interpretation
+/// - Protocol adaptation
+/// - Tool name mapping between agent formats and canonical names
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentType {
+    /// Anthropic's Claude Code agent (claude-code CLI)
+    ClaudeCode,
+    /// OpenAI's Codex agent
+    Codex,
+    /// Block's Goose agent
+    Goose,
+    /// OpenCode agent
+    OpenCode,
+    /// Mock agent for testing purposes
+    MockAgent,
+    /// Unknown or custom agent type
+    Unknown(String),
+}
+
+impl AgentType {
+    /// Get a human-readable name for the agent type.
+    pub fn display_name(&self) -> &str {
+        match self {
+            AgentType::ClaudeCode => "Claude Code",
+            AgentType::Codex => "Codex",
+            AgentType::Goose => "Goose",
+            AgentType::OpenCode => "OpenCode",
+            AgentType::MockAgent => "Mock Agent",
+            AgentType::Unknown(name) => name,
+        }
+    }
+
+    /// Check if this is a known agent type (not Unknown).
+    pub fn is_known(&self) -> bool {
+        !matches!(self, AgentType::Unknown(_))
+    }
+}
+
+impl Default for AgentType {
+    fn default() -> Self {
+        AgentType::Unknown("default".to_string())
+    }
+}
+
+/// Session metadata for context and reconstruction.
+///
+/// Contains information about the session environment that is needed
+/// for event interpretation, replay, and correlation with external systems.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMetadata {
+    /// Unique session identifier
+    pub session_id: String,
+    /// When the session started
+    pub started_at: DateTime<Utc>,
+    /// Current working directory at session start
+    pub cwd: PathBuf,
+    /// Version of the agent software (if known)
+    pub agent_version: Option<String>,
+    /// Git branch active at session start (if in a git repo)
+    pub git_branch: Option<String>,
+    /// LLM model being used (e.g., "claude-3-opus-20240229")
+    pub model: Option<String>,
+    /// LLM provider (e.g., "anthropic", "openai")
+    pub provider: Option<String>,
+}
+
+impl SessionMetadata {
+    /// Create new session metadata with required fields.
+    ///
+    /// # Arguments
+    ///
+    /// * `session_id` - Unique identifier for the session
+    /// * `cwd` - Current working directory
+    pub fn new(session_id: String, cwd: PathBuf) -> Self {
+        Self {
+            session_id,
+            started_at: Utc::now(),
+            cwd,
+            agent_version: None,
+            git_branch: None,
+            model: None,
+            provider: None,
+        }
+    }
+
+    /// Builder method to set the agent version.
+    pub fn with_agent_version(mut self, version: impl Into<String>) -> Self {
+        self.agent_version = Some(version.into());
+        self
+    }
+
+    /// Builder method to set the git branch.
+    pub fn with_git_branch(mut self, branch: impl Into<String>) -> Self {
+        self.git_branch = Some(branch.into());
+        self
+    }
+
+    /// Builder method to set the model.
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Builder method to set the provider.
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = Some(provider.into());
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Test creating a timeline and adding events.
+    #[test]
+    fn test_observed_event_timeline_construction() {
+        // Create session metadata
+        let metadata = SessionMetadata::new(
+            "test-session-001".to_string(),
+            PathBuf::from("/home/user/project"),
+        )
+        .with_agent_version("1.0.0")
+        .with_git_branch("main")
+        .with_model("claude-3-opus-20240229")
+        .with_provider("anthropic");
+
+        // Create timeline
+        let mut timeline = ObservedEventTimeline::new(AgentType::ClaudeCode, metadata);
+
+        // Verify initial state
+        assert!(timeline.is_empty());
+        assert_eq!(timeline.len(), 0);
+        assert_eq!(timeline.agent_type, AgentType::ClaudeCode);
+        assert_eq!(timeline.session.session_id, "test-session-001");
+        assert_eq!(timeline.session.agent_version, Some("1.0.0".to_string()));
+        assert_eq!(timeline.session.git_branch, Some("main".to_string()));
+        assert_eq!(
+            timeline.session.model,
+            Some("claude-3-opus-20240229".to_string())
+        );
+        assert_eq!(timeline.session.provider, Some("anthropic".to_string()));
+
+        // Add first event - tool execution
+        let event1 = ObservedEvent::new(
+            "event-001".to_string(),
+            ObservedEventKind::ToolExecution {
+                tool_name: "read_file".to_string(),
+                args: serde_json::json!({"path": "src/main.rs"}),
+                result: ToolResult::success("fn main() { println!(\"Hello\"); }"),
+                duration_ms: 15,
+            },
+            0,
+        );
+        timeline.push_event(event1);
+
+        assert!(!timeline.is_empty());
+        assert_eq!(timeline.len(), 1);
+
+        // Add second event - file modification
+        let event2 = ObservedEvent::new(
+            "event-002".to_string(),
+            ObservedEventKind::FileModification {
+                path: PathBuf::from("src/lib.rs"),
+                modification_type: FileModificationType::Modified,
+                bytes_changed: 256,
+            },
+            1024,
+        );
+        timeline.push_event(event2);
+
+        assert_eq!(timeline.len(), 2);
+
+        // Add third event - terminal command
+        let event3 = ObservedEvent::new(
+            "event-003".to_string(),
+            ObservedEventKind::TerminalCommand {
+                command: "cargo".to_string(),
+                args: vec!["test".to_string()],
+                exit_code: Some(0),
+                stdout_bytes: 2048,
+                stderr_bytes: 0,
+            },
+            2048,
+        );
+        timeline.push_event(event3);
+
+        assert_eq!(timeline.len(), 3);
+
+        // Verify event retrieval
+        let retrieved = timeline.get_event(0);
+        assert!(retrieved.is_some());
+        assert_eq!(retrieved.unwrap().id, "event-001");
+
+        let retrieved = timeline.get_event(2);
+        assert!(retrieved.is_some());
+        assert_eq!(retrieved.unwrap().id, "event-003");
+
+        // Out of bounds returns None
+        assert!(timeline.get_event(10).is_none());
+
+        // Test iteration
+        let ids: Vec<&str> = timeline.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["event-001", "event-002", "event-003"]);
+
+        // Test find_by_tool_name
+        let read_file_events: Vec<_> = timeline.find_by_tool_name("read_file").collect();
+        assert_eq!(read_file_events.len(), 1);
+        assert_eq!(read_file_events[0].id, "event-001");
+
+        let bash_events: Vec<_> = timeline.find_by_tool_name("bash").collect();
+        assert!(bash_events.is_empty());
+    }
+
+    /// Test that all ObservedEventKind variants serialize and deserialize correctly.
+    #[test]
+    fn test_observed_event_kinds_serialization() {
+        // Test ToolExecution
+        let tool_exec = ObservedEventKind::ToolExecution {
+            tool_name: "bash".to_string(),
+            args: serde_json::json!({"command": "ls -la", "timeout": 30}),
+            result: ToolResult {
+                content: "file1.txt\nfile2.txt".to_string(),
+                is_error: false,
+            },
+            duration_ms: 150,
+        };
+        let json = serde_json::to_string(&tool_exec).expect("Failed to serialize ToolExecution");
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize ToolExecution");
+        if let ObservedEventKind::ToolExecution {
+            tool_name,
+            args,
+            result,
+            duration_ms,
+        } = deserialized
+        {
+            assert_eq!(tool_name, "bash");
+            assert_eq!(args["command"], "ls -la");
+            assert_eq!(args["timeout"], 30);
+            assert_eq!(result.content, "file1.txt\nfile2.txt");
+            assert!(!result.is_error);
+            assert_eq!(duration_ms, 150);
+        } else {
+            panic!("Expected ToolExecution variant");
+        }
+
+        // Test FileModification - Created
+        let file_created = ObservedEventKind::FileModification {
+            path: PathBuf::from("/tmp/new_file.txt"),
+            modification_type: FileModificationType::Created,
+            bytes_changed: 100,
+        };
+        let json =
+            serde_json::to_string(&file_created).expect("Failed to serialize FileModification");
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize FileModification");
+        if let ObservedEventKind::FileModification {
+            path,
+            modification_type,
+            bytes_changed,
+        } = deserialized
+        {
+            assert_eq!(path, PathBuf::from("/tmp/new_file.txt"));
+            assert_eq!(modification_type, FileModificationType::Created);
+            assert_eq!(bytes_changed, 100);
+        } else {
+            panic!("Expected FileModification variant");
+        }
+
+        // Test FileModification - Renamed
+        let file_renamed = ObservedEventKind::FileModification {
+            path: PathBuf::from("/tmp/new_name.txt"),
+            modification_type: FileModificationType::Renamed {
+                from: PathBuf::from("/tmp/old_name.txt"),
+            },
+            bytes_changed: 0,
+        };
+        let json =
+            serde_json::to_string(&file_renamed).expect("Failed to serialize FileModification");
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize FileModification");
+        if let ObservedEventKind::FileModification {
+            modification_type, ..
+        } = deserialized
+        {
+            if let FileModificationType::Renamed { from } = modification_type {
+                assert_eq!(from, PathBuf::from("/tmp/old_name.txt"));
+            } else {
+                panic!("Expected Renamed variant");
+            }
+        } else {
+            panic!("Expected FileModification variant");
+        }
+
+        // Test TerminalCommand
+        let terminal_cmd = ObservedEventKind::TerminalCommand {
+            command: "git".to_string(),
+            args: vec!["status".to_string(), "--short".to_string()],
+            exit_code: Some(0),
+            stdout_bytes: 256,
+            stderr_bytes: 0,
+        };
+        let json =
+            serde_json::to_string(&terminal_cmd).expect("Failed to serialize TerminalCommand");
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize TerminalCommand");
+        if let ObservedEventKind::TerminalCommand {
+            command,
+            args,
+            exit_code,
+            stdout_bytes,
+            stderr_bytes,
+        } = deserialized
+        {
+            assert_eq!(command, "git");
+            assert_eq!(args, vec!["status", "--short"]);
+            assert_eq!(exit_code, Some(0));
+            assert_eq!(stdout_bytes, 256);
+            assert_eq!(stderr_bytes, 0);
+        } else {
+            panic!("Expected TerminalCommand variant");
+        }
+
+        // Test TerminalCommand with signal termination (no exit code)
+        let terminal_killed = ObservedEventKind::TerminalCommand {
+            command: "sleep".to_string(),
+            args: vec!["3600".to_string()],
+            exit_code: None,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+        };
+        let json =
+            serde_json::to_string(&terminal_killed).expect("Failed to serialize TerminalCommand");
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize TerminalCommand");
+        if let ObservedEventKind::TerminalCommand { exit_code, .. } = deserialized {
+            assert_eq!(exit_code, None);
+        } else {
+            panic!("Expected TerminalCommand variant");
+        }
+
+        // Test AgentMessage - regular
+        let agent_msg = ObservedEventKind::AgentMessage {
+            content: "I'll help you with that task.".to_string(),
+            is_thinking: false,
+        };
+        let json = serde_json::to_string(&agent_msg).expect("Failed to serialize AgentMessage");
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize AgentMessage");
+        if let ObservedEventKind::AgentMessage {
+            content,
+            is_thinking,
+        } = deserialized
+        {
+            assert_eq!(content, "I'll help you with that task.");
+            assert!(!is_thinking);
+        } else {
+            panic!("Expected AgentMessage variant");
+        }
+
+        // Test AgentMessage - thinking
+        let thinking_msg = ObservedEventKind::AgentMessage {
+            content: "Let me analyze this problem step by step...".to_string(),
+            is_thinking: true,
+        };
+        let json = serde_json::to_string(&thinking_msg).expect("Failed to serialize AgentMessage");
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize AgentMessage");
+        if let ObservedEventKind::AgentMessage { is_thinking, .. } = deserialized {
+            assert!(is_thinking);
+        } else {
+            panic!("Expected AgentMessage variant");
+        }
+    }
+
+    /// Test ToolResult helper methods.
+    #[test]
+    fn test_tool_result_helpers() {
+        let success = ToolResult::success("Operation completed");
+        assert_eq!(success.content, "Operation completed");
+        assert!(!success.is_error);
+
+        let error = ToolResult::error("File not found");
+        assert_eq!(error.content, "File not found");
+        assert!(error.is_error);
+    }
+
+    /// Test ObservedEvent methods.
+    #[test]
+    fn test_observed_event_methods() {
+        let mut event = ObservedEvent::new(
+            "test-event".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "Hello".to_string(),
+                is_thinking: false,
+            },
+            100,
+        );
+
+        // Initial state
+        assert!(event.completed_at.is_none());
+        assert!(event.duration_ms().is_none());
+        assert!(event.snapshot_id.is_none());
+        assert!(event.matched_expected_index.is_none());
+
+        // Mark completed
+        event.mark_completed();
+        assert!(event.completed_at.is_some());
+        assert!(event.duration_ms().is_some());
+        // Duration should be small (a few milliseconds at most)
+        assert!(event.duration_ms().unwrap() >= 0);
+
+        // Set snapshot ID
+        event.set_snapshot_id(42);
+        assert_eq!(event.snapshot_id, Some(42));
+
+        // Set matched index
+        event.set_matched_expected_index(5);
+        assert_eq!(event.matched_expected_index, Some(5));
+    }
+
+    /// Test AgentType methods.
+    #[test]
+    fn test_agent_type_methods() {
+        assert_eq!(AgentType::ClaudeCode.display_name(), "Claude Code");
+        assert_eq!(AgentType::Codex.display_name(), "Codex");
+        assert_eq!(AgentType::Goose.display_name(), "Goose");
+        assert_eq!(AgentType::OpenCode.display_name(), "OpenCode");
+        assert_eq!(AgentType::MockAgent.display_name(), "Mock Agent");
+        assert_eq!(
+            AgentType::Unknown("custom-agent".to_string()).display_name(),
+            "custom-agent"
+        );
+
+        assert!(AgentType::ClaudeCode.is_known());
+        assert!(AgentType::Codex.is_known());
+        assert!(!AgentType::Unknown("test".to_string()).is_known());
+
+        // Test default
+        let default_agent = AgentType::default();
+        assert!(!default_agent.is_known());
+    }
+
+    /// Test AgentType serialization.
+    #[test]
+    fn test_agent_type_serialization() {
+        let agents = vec![
+            AgentType::ClaudeCode,
+            AgentType::Codex,
+            AgentType::Goose,
+            AgentType::OpenCode,
+            AgentType::MockAgent,
+            AgentType::Unknown("custom".to_string()),
+        ];
+
+        for agent in agents {
+            let json = serde_json::to_string(&agent).expect("Failed to serialize AgentType");
+            let deserialized: AgentType =
+                serde_json::from_str(&json).expect("Failed to deserialize AgentType");
+            assert_eq!(agent, deserialized);
+        }
+    }
+
+    /// Test FileModificationType serialization.
+    #[test]
+    fn test_file_modification_type_serialization() {
+        let types = vec![
+            FileModificationType::Created,
+            FileModificationType::Modified,
+            FileModificationType::Deleted,
+            FileModificationType::Renamed {
+                from: PathBuf::from("/old/path"),
+            },
+        ];
+
+        for mod_type in types {
+            let json =
+                serde_json::to_string(&mod_type).expect("Failed to serialize FileModificationType");
+            let deserialized: FileModificationType =
+                serde_json::from_str(&json).expect("Failed to deserialize FileModificationType");
+            assert_eq!(mod_type, deserialized);
+        }
+    }
+
+    /// Test timeline matched/unmatched event filtering.
+    #[test]
+    fn test_timeline_event_filtering() {
+        let metadata = SessionMetadata::new("test".to_string(), PathBuf::from("/tmp"));
+        let mut timeline = ObservedEventTimeline::new(AgentType::MockAgent, metadata);
+
+        // Add events, some matched, some not
+        let mut event1 = ObservedEvent::new(
+            "event-1".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "msg1".to_string(),
+                is_thinking: false,
+            },
+            0,
+        );
+        event1.set_matched_expected_index(0);
+        timeline.push_event(event1);
+
+        let event2 = ObservedEvent::new(
+            "event-2".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "msg2".to_string(),
+                is_thinking: false,
+            },
+            100,
+        );
+        timeline.push_event(event2);
+
+        let mut event3 = ObservedEvent::new(
+            "event-3".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "msg3".to_string(),
+                is_thinking: false,
+            },
+            200,
+        );
+        event3.set_matched_expected_index(2);
+        timeline.push_event(event3);
+
+        // Test matched events
+        let matched: Vec<_> = timeline.matched_events().collect();
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].id, "event-1");
+        assert_eq!(matched[1].id, "event-3");
+
+        // Test unmatched events
+        let unmatched: Vec<_> = timeline.unmatched_events().collect();
+        assert_eq!(unmatched.len(), 1);
+        assert_eq!(unmatched[0].id, "event-2");
+    }
+
+    /// Test full ObservedEventTimeline serialization round-trip.
+    #[test]
+    fn test_full_timeline_serialization() {
+        let metadata = SessionMetadata::new("session-123".to_string(), PathBuf::from("/workspace"))
+            .with_agent_version("2.0.0")
+            .with_model("gpt-4");
+
+        let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
+
+        timeline.push_event(ObservedEvent::new(
+            "evt-1".to_string(),
+            ObservedEventKind::ToolExecution {
+                tool_name: "read_file".to_string(),
+                args: serde_json::json!({"path": "test.txt"}),
+                result: ToolResult::success("content"),
+                duration_ms: 10,
+            },
+            0,
+        ));
+
+        timeline.push_event(ObservedEvent::new(
+            "evt-2".to_string(),
+            ObservedEventKind::FileModification {
+                path: PathBuf::from("/workspace/output.txt"),
+                modification_type: FileModificationType::Created,
+                bytes_changed: 50,
+            },
+            100,
+        ));
+
+        // Serialize and deserialize
+        let json = serde_json::to_string_pretty(&timeline).expect("Failed to serialize timeline");
+        let deserialized: ObservedEventTimeline =
+            serde_json::from_str(&json).expect("Failed to deserialize timeline");
+
+        // Verify
+        assert_eq!(deserialized.agent_type, AgentType::OpenCode);
+        assert_eq!(deserialized.session.session_id, "session-123");
+        assert_eq!(
+            deserialized.session.agent_version,
+            Some("2.0.0".to_string())
+        );
+        assert_eq!(deserialized.len(), 2);
+        assert_eq!(deserialized.get_event(0).unwrap().id, "evt-1");
+        assert_eq!(deserialized.get_event(1).unwrap().id, "evt-2");
+    }
+}
