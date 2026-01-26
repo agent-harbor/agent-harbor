@@ -5,6 +5,7 @@
 //!
 //! This module provides:
 //! - [`CodexSessionWriter`] for generating, trimming, and modifying session files
+//! - [`hooks::CodexRolloutHookHandler`] for processing `--rollout-hook` events
 //!
 //! # Codex Session Format
 //!
@@ -70,6 +71,7 @@
 //! - Codex CLI source: https://github.com/openai/codex
 //! - Rollout format based on reverse engineering of Codex CLI session files
 
+pub mod hooks;
 mod session_writer;
 
 pub use session_writer::{
