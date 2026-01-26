@@ -339,6 +339,238 @@ impl AgentLauncher {
         // Spawn the agent
         AgentHandle::spawn(cmd, config_path).await
     }
+    /// Spawn an agent in resume mode with a session file.
+    ///
+    /// This method spawns an agent configured to resume from a pre-existing session
+    /// file. The agent will load the session file and continue from where it left off.
+    ///
+    /// # Arguments
+    /// * `agent_type` - The type of agent to spawn
+    /// * `proxy_port` - Port where the LLM API Proxy is listening
+    /// * `session_id` - Unique session ID for this test run
+    /// * `session_file_path` - Path to the session file to resume from
+    ///
+    /// # Returns
+    /// An `AgentHandle` for the spawned agent process
+    ///
+    /// # Resume Mode by Agent Type
+    ///
+    /// - **Claude Code**: Uses native binary `claude` with `--resume-from <path>` flag
+    /// - **Codex**: Uses `codex-acp` with `--rollout-file <path>` flag
+    /// - **Goose**: Uses session file via environment variable
+    /// - **OpenCode**: Uses session file via config
+    pub async fn spawn_agent_in_resume_mode(
+        &self,
+        agent_type: AgentType,
+        proxy_port: u16,
+        session_id: &str,
+        session_file_path: &Path,
+    ) -> Result<AgentHandle> {
+        // Check if agent is available
+        if !self.is_agent_available(agent_type) {
+            anyhow::bail!(
+                "Agent binary not available: {} (type: {:?})",
+                agent_type.binary_name(),
+                agent_type
+            );
+        }
+
+        info!(
+            "Spawning agent {:?} in resume mode with session file: {}",
+            agent_type,
+            session_file_path.display()
+        );
+
+        // Spawn based on agent type with resume configuration
+        match agent_type {
+            AgentType::OpenCode => {
+                self.spawn_opencode_agent_resume(proxy_port, session_id, session_file_path)
+                    .await
+            }
+            AgentType::Codex => {
+                self.spawn_codex_agent_resume(proxy_port, session_id, session_file_path).await
+            }
+            AgentType::ClaudeCode => {
+                self.spawn_claude_code_agent_resume(proxy_port, session_id, session_file_path)
+                    .await
+            }
+            AgentType::Goose => {
+                self.spawn_goose_agent_resume(proxy_port, session_id, session_file_path).await
+            }
+            AgentType::MockAgent => {
+                anyhow::bail!("MockAgent does not support resume mode")
+            }
+        }
+    }
+
+    /// Spawn OpenCode agent in resume mode with a session file.
+    async fn spawn_opencode_agent_resume(
+        &self,
+        proxy_port: u16,
+        session_id: &str,
+        session_file_path: &Path,
+    ) -> Result<AgentHandle> {
+        // Generate OpenCode configuration with session file
+        let api_style = AgentType::OpenCode.preferred_api_style();
+        let config_options = config_gen::ConfigOptions::new()
+            .with_proxy_port(proxy_port)
+            .with_session_id(session_id)
+            .with_api_style(api_style);
+
+        let config_path =
+            config_gen::generate_opencode_config_with_options(&self.working_dir, &config_options)
+                .context("Failed to generate OpenCode config")?;
+
+        debug!(
+            "Generated OpenCode config at: {} with session file: {}",
+            config_path.display(),
+            session_file_path.display()
+        );
+
+        // Build command with config environment variable
+        // OpenCode session file is passed via OPENCODE_SESSION_FILE env var
+        let mut cmd = Command::new(AgentType::OpenCode.binary_name());
+        cmd.arg("acp")
+            .env("OPENCODE_CONFIG", &config_path)
+            .env("OPENCODE_SESSION_FILE", session_file_path);
+
+        // Set stdio for ACP communication
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        // Spawn the agent
+        AgentHandle::spawn(cmd, config_path).await
+    }
+
+    /// Spawn Codex agent in resume mode with a rollout file.
+    ///
+    /// Codex uses rollout files (.rollout.jsonl) for session history.
+    /// The `codex-acp` wrapper supports `--rollout-file <path>` for resume.
+    async fn spawn_codex_agent_resume(
+        &self,
+        proxy_port: u16,
+        session_id: &str,
+        session_file_path: &Path,
+    ) -> Result<AgentHandle> {
+        let base_url = format!("http://localhost:{}/v1", proxy_port);
+        let api_key = format!("test-session-{}", session_id);
+
+        debug!(
+            "Spawning Codex in resume mode with OPENAI_BASE_URL={}, rollout_file={}",
+            base_url,
+            session_file_path.display()
+        );
+
+        // Build command with environment variables and rollout file
+        let mut cmd = Command::new(AgentType::Codex.binary_name());
+
+        // Add ACP args
+        for arg in AgentType::Codex.acp_args() {
+            cmd.arg(arg);
+        }
+
+        // Add rollout file argument for resume mode
+        cmd.arg("--rollout-file").arg(session_file_path);
+
+        // Set environment variables
+        cmd.env("OPENAI_BASE_URL", &base_url)
+            .env("CODEX_API_KEY", &api_key)
+            .env("HOME", &self.working_dir);
+
+        // Set stdio for ACP communication
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        // Create a placeholder config path
+        let config_path = self.working_dir.join(format!("codex-resume-{}.env", session_id));
+
+        // Spawn the agent
+        AgentHandle::spawn(cmd, config_path).await
+    }
+
+    /// Spawn Claude Code agent in resume mode with a session file.
+    ///
+    /// Claude Code native binary uses `--resume-from <path>` to load session.
+    /// The claude-code-acp wrapper also supports resume via session file placement.
+    async fn spawn_claude_code_agent_resume(
+        &self,
+        proxy_port: u16,
+        session_id: &str,
+        session_file_path: &Path,
+    ) -> Result<AgentHandle> {
+        let base_url = format!("http://localhost:{}", proxy_port);
+        let api_key = format!("test-session-{}", session_id);
+
+        debug!(
+            "Spawning Claude Code in resume mode with ANTHROPIC_BASE_URL={}, session_file={}",
+            base_url,
+            session_file_path.display()
+        );
+
+        // Build command with environment variables
+        let mut cmd = Command::new(AgentType::ClaudeCode.binary_name());
+
+        // Add ACP args
+        for arg in AgentType::ClaudeCode.acp_args() {
+            cmd.arg(arg);
+        }
+
+        // Add resume flag with session file path
+        cmd.arg("--resume-from").arg(session_file_path);
+
+        // Set environment variables
+        cmd.env("ANTHROPIC_BASE_URL", &base_url).env("ANTHROPIC_API_KEY", &api_key);
+
+        // Set stdio for ACP communication
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        // Create a placeholder config path
+        let config_path = self.working_dir.join(format!("claude-code-resume-{}.env", session_id));
+
+        // Spawn the agent
+        AgentHandle::spawn(cmd, config_path).await
+    }
+
+    /// Spawn Goose agent in resume mode with a session file.
+    ///
+    /// Goose uses session files via GOOSE_SESSION_FILE environment variable.
+    async fn spawn_goose_agent_resume(
+        &self,
+        proxy_port: u16,
+        session_id: &str,
+        session_file_path: &Path,
+    ) -> Result<AgentHandle> {
+        let host = format!("http://localhost:{}", proxy_port);
+        let api_key = format!("test-session-{}", session_id);
+
+        debug!(
+            "Spawning Goose in resume mode with OPENAI_HOST={}, session_file={}",
+            host,
+            session_file_path.display()
+        );
+
+        // Build command
+        let mut cmd = Command::new(AgentType::Goose.binary_name());
+
+        // Goose uses 'goose acp' subcommand
+        for arg in AgentType::Goose.acp_args() {
+            cmd.arg(arg);
+        }
+
+        // Set environment variables for Goose's OpenAI provider and session file
+        cmd.env("GOOSE_PROVIDER", "openai")
+            .env("GOOSE_MODEL", "gpt-4o")
+            .env("OPENAI_HOST", &host)
+            .env("OPENAI_API_KEY", &api_key)
+            .env("GOOSE_SESSION_FILE", session_file_path);
+
+        // Set stdio for ACP communication
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        // Create a placeholder config path
+        let config_path = self.working_dir.join(format!("goose-resume-{}.env", session_id));
+
+        // Spawn the agent
+        AgentHandle::spawn(cmd, config_path).await
+    }
 }
 
 #[cfg(test)]
