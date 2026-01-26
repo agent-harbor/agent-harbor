@@ -5,7 +5,7 @@
 //!
 //! This module provides async functionality to create GitHub Pull Requests
 //! when a user clicks the "Keep" button on a task card. It handles:
-//! - Creating a branch named after the task ID
+//! - Committing any unstaged changes (the task branch is created during workspace preparation)
 //! - Pushing the branch to the remote
 //! - Creating a PR using the `gh` CLI in non-interactive mode
 //!
@@ -14,6 +14,7 @@
 //! - `gh` CLI must be installed and authenticated (`gh auth login`)
 //! - Repository must have a configured remote
 //! - User must have push permissions to the repository
+//! - Task branch must already exist (created by `ah agent workspace prepare --task-id`)
 
 use std::path::Path;
 use thiserror::Error;
@@ -32,14 +33,6 @@ pub enum PrCreationError {
     /// The user is not authenticated with GitHub
     #[error("Not authenticated with GitHub. Run `gh auth login` to authenticate")]
     NotAuthenticated,
-
-    /// Failed to create the branch
-    #[error("Failed to create branch '{branch}': {message}")]
-    BranchCreationFailed { branch: String, message: String },
-
-    /// The branch already exists
-    #[error("Branch '{0}' already exists. A PR may have already been created for this task")]
-    BranchAlreadyExists(String),
 
     /// Failed to push the branch to the remote
     #[error("Failed to push branch to remote: {0}")]
@@ -90,8 +83,6 @@ pub struct PrCreationResult {
 pub enum PrCreationStatus {
     /// Starting the PR creation process
     Starting,
-    /// Creating a new branch
-    CreatingBranch,
     /// Staging and committing changes
     CommittingChanges,
     /// Pushing the branch to the remote
@@ -184,49 +175,6 @@ async fn check_remote_exists(working_dir: &Path) -> Result<String, PrCreationErr
     let remote_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
     info!(remote_url = %remote_url, "Git remote 'origin' found");
     Ok(remote_url)
-}
-
-/// Create a new branch with the given name
-///
-/// # Arguments
-/// * `working_dir` - The git repository directory
-/// * `branch_name` - The name for the new branch (typically the task ID)
-async fn create_branch(working_dir: &Path, branch_name: &str) -> Result<(), PrCreationError> {
-    info!(branch = %branch_name, working_dir = %working_dir.display(), "Creating new git branch");
-    debug!("Running: git checkout -b {}", branch_name);
-
-    let output = Command::new("git")
-        .args(["checkout", "-b", branch_name])
-        .current_dir(working_dir)
-        .output()
-        .await
-        .map_err(|e| {
-            error!(error = %e, branch = %branch_name, "Failed to run git checkout -b");
-            PrCreationError::IoError(e.to_string())
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        debug!(stderr = %stderr, stdout = %stdout, "git checkout -b failed");
-
-        // Check for "already exists" error
-        if stderr.contains("already exists") {
-            warn!(branch = %branch_name, "Branch already exists");
-            return Err(PrCreationError::BranchAlreadyExists(
-                branch_name.to_string(),
-            ));
-        }
-
-        error!(branch = %branch_name, stderr = %stderr, "Failed to create branch");
-        return Err(PrCreationError::BranchCreationFailed {
-            branch: branch_name.to_string(),
-            message: stderr.to_string(),
-        });
-    }
-
-    info!(branch = %branch_name, "Successfully created and checked out branch");
-    Ok(())
 }
 
 /// Stage all files and create a commit
@@ -432,9 +380,12 @@ pub fn format_pr_body(description: &str) -> String {
 ///
 /// This is the main entry point for PR creation. It:
 /// 1. Validates prerequisites (gh installed, authenticated, remote exists)
-/// 2. Creates a branch named after the task ID
+/// 2. Commits any unstaged changes (branch already exists from workspace preparation)
 /// 3. Pushes the branch to the remote
 /// 4. Creates a PR using the gh CLI
+///
+/// Note: The task branch is expected to already exist, as it is created during
+/// workspace preparation via `ah agent workspace prepare --task-id <task_id>`.
 ///
 /// # Arguments
 /// * `working_dir` - The git repository working directory
@@ -466,29 +417,24 @@ where
     status_callback(PrCreationStatus::Starting);
 
     // Check prerequisites
-    info!("Step 1/5: Checking prerequisites (gh CLI and remote)");
+    info!("Step 1/4: Checking prerequisites (gh CLI and remote)");
     check_gh_prerequisites(working_dir).await?;
     check_remote_exists(working_dir).await?;
     info!("Prerequisites check passed");
 
-    // Create branch
-    info!("Step 2/5: Creating branch");
-    status_callback(PrCreationStatus::CreatingBranch);
-    create_branch(working_dir, task_id).await?;
-
-    // Stage and commit changes
-    info!("Step 3/5: Staging and committing changes");
+    // Stage and commit changes (branch already exists from workspace preparation)
+    info!("Step 2/4: Staging and committing changes");
     status_callback(PrCreationStatus::CommittingChanges);
     let commit_message = "Commit created from the TUI";
     stage_and_commit(working_dir, commit_message).await?;
 
     // Push branch
-    info!("Step 4/5: Pushing branch to remote");
+    info!("Step 3/4: Pushing branch to remote");
     status_callback(PrCreationStatus::PushingBranch);
     push_branch(working_dir, task_id).await?;
 
     // Create PR
-    info!("Step 5/5: Creating pull request");
+    info!("Step 4/4: Creating pull request");
     status_callback(PrCreationStatus::CreatingPr);
     let title = format_pr_title(description);
     let body = format_pr_body(description);
