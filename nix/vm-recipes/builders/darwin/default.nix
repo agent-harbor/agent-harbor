@@ -50,10 +50,10 @@ rec {
   #
   # Example usage:
   #   makeDarwinVM {
-  #     name = "macos-ventura-vm";
-  #     baseSystemImg = macos-ventura-basesystem;
-  #     installAssistantIso = macos-ventura-installassistant;
-  #     automationConfig = ./configs/macos/unattended-ventura.yml;
+  #     name = "macos-sonoma-vm";
+  #     baseSystemImg = macos-sonoma-basesystem;
+  #     installAssistantIso = macos-sonoma-installassistant;
+  #     automationConfig = ./configs/macos/unattended-sonoma.yml;
   #   }
   makeDarwinVM =
     {
@@ -88,6 +88,8 @@ rec {
       # 3. Copy the installer and start the installation
       runOfflineScript = pkgs.writeText "run_offline.sh" ''
         #!/usr/bin/env bash
+        set -e
+
         # Find the disk matching our target size
         diskToErase=$(diskutil list -plist | plutil -convert json -o - - -r | grep -B2 ${toString diskSize} | awk -F '"' '{print $4}' | tr -d '\n')
 
@@ -97,9 +99,22 @@ rec {
         # Set up the installer
         cd /Volumes/macOS
         mkdir -p private/tmp
-        cp -R "/Install macOS Ventura.app" private/tmp
-        cd "private/tmp/Install macOS Ventura.app"
-        mkdir Contents/SharedSupport
+
+        # Find the macOS installer app (version-agnostic)
+        INSTALLER_APP=$(find /Volumes -maxdepth 1 -name "Install macOS *.app" | head -1)
+        if [ -z "$INSTALLER_APP" ]; then
+          echo "Error: Could not find macOS installer app"
+          exit 1
+        fi
+
+        echo "Found installer: $INSTALLER_APP"
+        cp -R "$INSTALLER_APP" private/tmp
+
+        # Get the installer app name without path
+        INSTALLER_NAME=$(basename "$INSTALLER_APP")
+        cd "private/tmp/$INSTALLER_NAME"
+
+        mkdir -p Contents/SharedSupport
         cp -R /Volumes/InstallAssistant/InstallAssistant.pkg Contents/SharedSupport/SharedSupport.dmg
 
         # Start the installation
@@ -569,7 +584,7 @@ rec {
   #   sshRetryDelay: Seconds between SSH retries (default: 6)
   #
   # Example usage:
-  #   nix build .#macos-ventura-vm-test
+  #   nix build .#macos-sonoma-vm-test
   #   ./result/bin/test-darwin-vm-boot
   #
   makeDarwinCachedBootTest =
