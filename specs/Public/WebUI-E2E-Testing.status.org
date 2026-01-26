@@ -1887,7 +1887,7 @@
 ** M15: Performance & Load Tests
    :PROPERTIES:
    :status: completed
-   :commit: PENDING
+   :commit: 83bc19655cc5999121c6ca3b383e8db91d4841af
    :END:
 
 *** Deliverables
