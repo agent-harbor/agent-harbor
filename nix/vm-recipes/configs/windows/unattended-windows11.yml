@@ -26,6 +26,7 @@
 #   - Password: admin
 #
 # References:
+#   - Schema: nix/vm-recipes/configs/YAML-AUTOMATION-SCHEMA.md
 #   - macOS config: nix/vm-recipes/configs/macos/unattended-ventura.yml
 #   - VirtIO drivers: flake.nix (#virtio-win-drivers)
 #   - autounattend.xml: nix/vm-recipes/configs/windows/autounattend.xml
@@ -60,12 +61,12 @@ boot_commands:
 
   # Wait for Windows Setup to start (may show "Press any key to boot from CD")
   # The autounattend.xml should bypass this, but we handle it as fallback
-  - '<delay 30>'
+  - delay: 30
 
   # If "Press any key" appears, press Enter
   # This is a common prompt when booting from CD/DVD
-  - '<enter>'
-  - '<delay 5>'
+  - key: enter
+  - delay: 5
 
   # ============================================
   # Stage 2: Windows Setup (if autounattend fails)
@@ -73,12 +74,14 @@ boot_commands:
 
   # Wait for any potential Windows Setup screens
   # With autounattend.xml, these should be skipped automatically
-  - "<wait 'Windows Setup', timeout=120>"
+  - wait:
+      text: 'Windows Setup'
+      timeout: 120
 
   # If Windows Setup appears, the autounattend.xml may not have been found
   # This typically happens if the floppy/ISO wasn't properly mounted
   # Log a warning but continue waiting (installation may still proceed)
-  - '<delay 10>'
+  - delay: 10
 
   # ============================================
   # Stage 3: VirtIO Driver Loading (if needed)
@@ -88,11 +91,13 @@ boot_commands:
   # VirtIO drivers may need to be loaded manually. The autounattend.xml includes
   # driver paths, but this is a fallback.
 
-  - "<wait 'Load driver', timeout=60>"
+  - wait:
+      text: 'Load driver'
+      timeout: 60
 
   # If the disk selection screen appears, wait for it to populate
   # The VirtIO disk should appear after drivers are loaded
-  - '<delay 15>'
+  - delay: 15
 
   # ============================================
   # Stage 4: Installation Progress
@@ -100,11 +105,13 @@ boot_commands:
 
   # Wait for "Installing Windows" progress screen
   # This indicates the automated installation has started
-  - "<wait 'Installing Windows', timeout=300>"
+  - wait:
+      text: 'Installing Windows'
+      timeout: 300
 
   # Windows installation progress - this takes a while
   # The VM will reboot automatically when done
-  - '<delay 600>'
+  - delay: 600
 
   # ============================================
   # Stage 5: First Boot / OOBE
@@ -114,15 +121,17 @@ boot_commands:
   # The autounattend.xml should skip these, but we handle them as fallback
 
   # Wait for potential OOBE screens (should be skipped by autounattend)
-  - "<wait 'your region', timeout=300>"
+  - wait:
+      text: 'your region'
+      timeout: 300
 
   # If region screen appears, autounattend didn't fully work
   # Try keyboard navigation to continue
-  - '<delay 5>'
-  - '<tab>'
-  - '<tab>'
-  - '<enter>'
-  - '<delay 10>'
+  - delay: 5
+  - key: tab
+  - key: tab
+  - key: enter
+  - delay: 10
 
   # ============================================
   # Stage 6: Desktop Ready
@@ -130,8 +139,10 @@ boot_commands:
 
   # Wait for the Windows desktop to appear
   # This indicates successful installation and login
-  - "<wait 'Recycle Bin', timeout=600>"
-  - '<delay 30>'
+  - wait:
+      text: 'Recycle Bin'
+      timeout: 600
+  - delay: 30
 
   # ============================================
   # Stage 7: Post-Installation Verification
@@ -145,7 +156,7 @@ boot_commands:
 
   # Wait additional time for FirstLogonCommands to complete
   # These run asynchronously after first login
-  - '<delay 60>'
+  - delay: 60
 
   # ============================================
   # Setup Complete
