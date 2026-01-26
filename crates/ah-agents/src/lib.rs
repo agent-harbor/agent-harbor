@@ -141,6 +141,9 @@ pub mod tui_session;
 // Shared utilities
 pub mod snapshot;
 
+// Output matchers for terminal line mapping
+pub mod output_matchers;
+
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]
 pub mod acp;
