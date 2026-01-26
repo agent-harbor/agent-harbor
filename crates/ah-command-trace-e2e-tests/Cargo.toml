@@ -66,6 +66,7 @@ tokio = { version = "1.0", features = [
 [dev-dependencies]
 ah-agents = { workspace = true }
 ah-core = { workspace = true }
+chrono = "0.4"
 tempfile = "3"
 tokio = { version = "1.0", features = [
   "net",
