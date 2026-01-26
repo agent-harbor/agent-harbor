@@ -115,6 +115,7 @@ members = [
   "tests/e2e-stackable-hooks-b",
   "tests/e2e-tests/acp-client-runs-scenario",
   "tests/e2e-tests/agent-activity-integration",
+  "tests/e2e-tests/claude-code-fork",
   "tests/fleet-connectivity-harness-local",
   "tests/fleet-connectivity-harness-local",
   "tests/fs-snapshots-test-harness",

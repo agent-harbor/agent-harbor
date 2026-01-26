@@ -1,0 +1,56 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "claude-code-fork"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+description = "E2E tests for Claude Code session fork and resume functionality"
+
+[lib]
+name = "claude_code_fork"
+path = "src/lib.rs"
+
+[[test]]
+name = "fork_conversation_history"
+path = "tests/fork_conversation_history.rs"
+harness = true
+
+[[test]]
+name = "fork_filesystem_state"
+path = "tests/fork_filesystem_state.rs"
+harness = true
+
+[dependencies]
+ah-agents = { workspace = true }
+# Agent Harbor core
+ah-core = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
+
+# Scenario support
+ah-scenario-format = { workspace = true }
+
+# Core dependencies
+anyhow = "1.0"
+thiserror = "1.0"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Time handling
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+# UUID generation
+uuid = { version = "1.0", features = ["v4"] }
+
+# Testing utilities
+tempfile = "3.8"
+
+[dev-dependencies]
+serial_test = { workspace = true }
