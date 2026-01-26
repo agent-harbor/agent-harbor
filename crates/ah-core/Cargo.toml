@@ -42,6 +42,7 @@ iterm2 = ["ah-mux/iterm2"]
 [dependencies]
 ah-command-trace-proto = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
 ah-local-db = { workspace = true }
 ah-mux = { workspace = true }
 ah-mux-core = { workspace = true }

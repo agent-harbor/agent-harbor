@@ -787,6 +787,7 @@ version = "0.1.0"
 dependencies = [
  "ah-command-trace-proto",
  "ah-domain-types",
+ "ah-fs-snapshots-traits",
  "ah-local-db",
  "ah-mux",
  "ah-mux-core",

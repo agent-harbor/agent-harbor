@@ -1,0 +1,1494 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Session forking workflow for Agent Harbor.
+//!
+//! This module provides the [`SessionForker`] orchestrator that enables users to branch
+//! from any snapshot point and continue in a new direction. The forking workflow involves:
+//!
+//! 1. **Restoring filesystem state** - Create a writable workspace from a snapshot
+//! 2. **Generating trimmed session file** - Produce a session file up to the fork point
+//! 3. **Injecting user's new message** - Append the user's continuation prompt
+//! 4. **Preparing launch configuration** - Generate the configuration to resume the agent
+//!
+//! # Architecture
+//!
+//! The `SessionForker` acts as an orchestrator that coordinates between:
+//! - [`FsSnapshotProvider`] - For filesystem snapshot operations
+//! - [`AgentSessionWriter`] - For agent-specific session file generation
+//!
+//! Each agent type (Claude Code, Codex, Goose, etc.) has its own session file format
+//! and storage location. The `SessionForker` maintains a registry of session writers
+//! and delegates to the appropriate one based on the agent type.
+//!
+//! # Session Paths by Agent Type
+//!
+//! - **Claude Code**: `~/.claude/projects/<encoded-path>/<session-id>.jsonl`
+//! - **Codex**: `~/.codex/sessions/<date>/<session>.rollout.jsonl`
+//! - **Goose**: `~/.local/share/goose/sessions/<session>.jsonl`
+//! - **OpenCode**: `~/.local/share/opencode/sessions/<session>.json`
+//!
+//! # Example
+//!
+//! ```rust,ignore
+//! use ah_core::{SessionForker, AgentType, ObservedEventTimeline};
+//! use ah_fs_snapshots_traits::{FsSnapshotProvider, SnapshotRef, WorkingCopyMode};
+//! use std::sync::Arc;
+//!
+//! // Create forker with snapshot provider
+//! let provider: Arc<dyn FsSnapshotProvider> = // ...
+//! let mut forker = SessionForker::new(provider);
+//!
+//! // Register session writers for supported agents
+//! forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::default()));
+//!
+//! // Fork a session from a snapshot
+//! let forked = forker.fork_session(
+//!     &snapshot_ref,
+//!     &timeline,
+//!     5, // Fork from event 5
+//!     "Please continue with a different approach.",
+//!     AgentType::ClaudeCode,
+//! ).await?;
+//!
+//! // Launch the agent with the forked session
+//! println!("Workspace ready at: {:?}", forked.workspace.exec_path);
+//! println!("Session file at: {:?}", forked.session_file_path);
+//! ```
+//!
+//! # References
+//!
+//! - Claude Code session format: `crates/ah-agents/src/claude_code/session_writer.rs`
+//! - Filesystem snapshot traits: `crates/ah-fs-snapshots-traits/src/lib.rs`
+
+use crate::AgentType;
+use crate::observed_events::ObservedEventTimeline;
+use crate::session_writer::{AgentSessionWriter, SessionFileContent};
+use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotRef, WorkingCopyMode};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Configuration for launching the forked agent.
+///
+/// Contains all information needed to spawn the agent process with the forked
+/// session, including workspace path, session file location, and any additional
+/// CLI arguments.
+///
+/// # Example
+///
+/// ```rust
+/// use ah_core::{AgentLaunchConfig, AgentType};
+/// use std::path::PathBuf;
+///
+/// let config = AgentLaunchConfig {
+///     agent_type: AgentType::ClaudeCode,
+///     workspace_path: PathBuf::from("/tmp/forked-workspace"),
+///     session_file_path: Some(PathBuf::from("/tmp/forked-workspace/.claude/projects/forked-session.jsonl")),
+///     resume_mode: true,
+///     extra_args: vec!["--model".to_string(), "claude-sonnet-4-20250514".to_string()],
+/// };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLaunchConfig {
+    /// The type of agent to launch.
+    pub agent_type: AgentType,
+
+    /// Path to the workspace where the agent should run.
+    /// This is typically the `exec_path` from a [`PreparedWorkspace`].
+    pub workspace_path: PathBuf,
+
+    /// Path to the session file (for --resume flag).
+    /// If `None`, the agent will start a fresh session.
+    pub session_file_path: Option<PathBuf>,
+
+    /// Whether to use resume mode.
+    /// When `true`, the agent should be launched with flags to resume from the session file.
+    pub resume_mode: bool,
+
+    /// Additional CLI arguments to pass to the agent.
+    /// These are appended to the base command line.
+    pub extra_args: Vec<String>,
+}
+
+impl AgentLaunchConfig {
+    /// Create a new launch configuration for forking.
+    ///
+    /// # Arguments
+    ///
+    /// * `agent_type` - The type of agent to launch
+    /// * `workspace_path` - Path to the workspace directory
+    /// * `session_file_path` - Path to the session file for resumption
+    pub fn new_for_fork(
+        agent_type: AgentType,
+        workspace_path: PathBuf,
+        session_file_path: PathBuf,
+    ) -> Self {
+        Self {
+            agent_type,
+            workspace_path,
+            session_file_path: Some(session_file_path),
+            resume_mode: true,
+            extra_args: Vec::new(),
+        }
+    }
+
+    /// Add extra arguments to the configuration.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - Iterator of arguments to add
+    pub fn with_extra_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.extra_args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    /// Generate the command line arguments for launching the agent.
+    ///
+    /// This method returns the CLI arguments that should be used to launch
+    /// the agent with the forked session. The exact format depends on the
+    /// agent type.
+    ///
+    /// # Returns
+    ///
+    /// A vector of command line argument strings.
+    pub fn to_cli_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+
+        // Add resume flag if applicable
+        if self.resume_mode {
+            if let Some(session_path) = &self.session_file_path {
+                match self.agent_type {
+                    AgentType::ClaudeCode => {
+                        args.push("--resume".to_string());
+                        args.push(session_path.to_string_lossy().to_string());
+                    }
+                    AgentType::Codex => {
+                        args.push("--session".to_string());
+                        args.push(session_path.to_string_lossy().to_string());
+                    }
+                    AgentType::Goose => {
+                        args.push("--session".to_string());
+                        args.push(session_path.to_string_lossy().to_string());
+                    }
+                    AgentType::OpenCode => {
+                        args.push("--resume".to_string());
+                        args.push(session_path.to_string_lossy().to_string());
+                    }
+                    AgentType::MockAgent | AgentType::Unknown(_) => {
+                        // Generic --resume flag for unknown agents
+                        args.push("--resume".to_string());
+                        args.push(session_path.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+
+        // Add working directory flag
+        args.push("--cwd".to_string());
+        args.push(self.workspace_path.to_string_lossy().to_string());
+
+        // Add any extra arguments
+        args.extend(self.extra_args.clone());
+
+        args
+    }
+}
+
+/// Result of a session fork operation.
+///
+/// Contains the prepared workspace, generated session file path, launch configuration,
+/// and metadata about the fork point.
+///
+/// # Lifecycle
+///
+/// After a successful fork:
+/// 1. The `workspace` contains a writable copy of the filesystem at the snapshot point
+/// 2. The `session_file_path` points to the generated session file within that workspace
+/// 3. The `launch_config` can be used to spawn the agent process
+///
+/// When done, use `workspace.cleanup_token` with the snapshot provider to clean up resources.
+#[derive(Debug)]
+pub struct ForkedSession {
+    /// The prepared workspace with filesystem restored to snapshot state.
+    /// Use `workspace.exec_path` as the agent's working directory.
+    pub workspace: PreparedWorkspace,
+
+    /// Path to the generated session file within the workspace.
+    /// This file contains the trimmed session with the injected message.
+    pub session_file_path: PathBuf,
+
+    /// Configuration for launching the agent.
+    /// Contains all information needed to spawn the agent with the forked session.
+    pub launch_config: AgentLaunchConfig,
+
+    /// The event index this fork was created from.
+    /// Events 0..fork_event_index are included in the session file.
+    pub fork_event_index: usize,
+
+    /// The content of the generated session file (for verification/debugging).
+    /// Contains the trimmed session with injected message.
+    pub session_content: SessionFileContent,
+}
+
+impl ForkedSession {
+    /// Get the cleanup token for this fork's workspace.
+    ///
+    /// Use this token with the snapshot provider's `cleanup` method to release
+    /// resources when the forked session is no longer needed.
+    pub fn cleanup_token(&self) -> &str {
+        &self.workspace.cleanup_token
+    }
+}
+
+/// Errors that can occur during session forking.
+///
+/// This enum covers all failure modes in the forking workflow, from filesystem
+/// operations to session file generation.
+#[derive(Debug, thiserror::Error)]
+pub enum ForkError {
+    /// The requested agent type has no registered session writer.
+    #[error("Unsupported agent type: {0:?}")]
+    UnsupportedAgent(AgentType),
+
+    /// Error from the session writer during generation or injection.
+    #[error("Session writer error: {0}")]
+    SessionWriter(#[from] crate::Error),
+
+    /// Error from the snapshot provider during branching or workspace creation.
+    #[error("Snapshot provider error: {0}")]
+    Snapshot(#[from] ah_fs_snapshots_traits::Error),
+
+    /// I/O error during file operations.
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// The requested event index exceeds the timeline length.
+    #[error("Event index {requested} out of bounds (max: {max})")]
+    EventIndexOutOfBounds {
+        /// The requested event index.
+        requested: usize,
+        /// The maximum valid index (timeline length).
+        max: usize,
+    },
+
+    /// The event timeline is empty.
+    #[error("Cannot fork from empty timeline")]
+    EmptyTimeline,
+
+    /// Session file path computation failed.
+    #[error("Failed to compute session path: {0}")]
+    SessionPathComputation(String),
+}
+
+/// Orchestrates the session forking workflow.
+///
+/// The `SessionForker` coordinates between snapshot providers and session writers
+/// to create forked sessions. It maintains a registry of session writers for different
+/// agent types and handles the complete forking workflow.
+///
+/// # Thread Safety
+///
+/// `SessionForker` is `Send + Sync` and can be safely shared across threads.
+/// The internal session writer registry uses `Arc<dyn AgentSessionWriter>` for
+/// thread-safe sharing.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// use ah_core::{SessionForker, AgentType};
+/// use std::sync::Arc;
+///
+/// let provider: Arc<dyn FsSnapshotProvider> = // create provider
+/// let mut forker = SessionForker::new(provider);
+///
+/// // Register writers for each supported agent type
+/// forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::default()));
+///
+/// // Fork a session
+/// let forked = forker.fork_session(&snapshot, &timeline, 5, "Continue here", AgentType::ClaudeCode).await?;
+/// ```
+pub struct SessionForker {
+    /// Snapshot provider for filesystem operations.
+    snapshot_provider: Arc<dyn FsSnapshotProvider>,
+
+    /// Session writers for each agent type.
+    /// Writers are registered via `register_writer` and looked up by agent type during forking.
+    session_writers: HashMap<AgentType, Arc<dyn AgentSessionWriter>>,
+}
+
+impl SessionForker {
+    /// Create a new session forker with the given snapshot provider.
+    ///
+    /// # Arguments
+    ///
+    /// * `snapshot_provider` - The snapshot provider to use for filesystem operations
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use ah_core::SessionForker;
+    /// use std::sync::Arc;
+    ///
+    /// let provider: Arc<dyn FsSnapshotProvider> = // create provider
+    /// let forker = SessionForker::new(provider);
+    /// ```
+    pub fn new(snapshot_provider: Arc<dyn FsSnapshotProvider>) -> Self {
+        Self {
+            snapshot_provider,
+            session_writers: HashMap::new(),
+        }
+    }
+
+    /// Register a session writer for an agent type.
+    ///
+    /// Each agent type can have at most one registered writer. Registering a new
+    /// writer for an existing agent type will replace the previous one.
+    ///
+    /// # Arguments
+    ///
+    /// * `agent_type` - The agent type this writer handles
+    /// * `writer` - The session writer implementation
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use ah_core::{SessionForker, AgentType};
+    /// use std::sync::Arc;
+    ///
+    /// let mut forker = SessionForker::new(provider);
+    /// forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::default()));
+    /// ```
+    pub fn register_writer(&mut self, agent_type: AgentType, writer: Arc<dyn AgentSessionWriter>) {
+        self.session_writers.insert(agent_type, writer);
+    }
+
+    /// Check if a session writer is registered for the given agent type.
+    ///
+    /// # Arguments
+    ///
+    /// * `agent_type` - The agent type to check
+    ///
+    /// # Returns
+    ///
+    /// `true` if a writer is registered for this agent type, `false` otherwise.
+    pub fn has_writer(&self, agent_type: &AgentType) -> bool {
+        self.session_writers.contains_key(agent_type)
+    }
+
+    /// Get the registered session writer for an agent type.
+    ///
+    /// # Arguments
+    ///
+    /// * `agent_type` - The agent type to look up
+    ///
+    /// # Returns
+    ///
+    /// Reference to the session writer if registered, `None` otherwise.
+    pub fn get_writer(&self, agent_type: &AgentType) -> Option<&Arc<dyn AgentSessionWriter>> {
+        self.session_writers.get(agent_type)
+    }
+
+    /// Get the list of registered agent types.
+    ///
+    /// # Returns
+    ///
+    /// Iterator over agent types that have registered session writers.
+    pub fn registered_agent_types(&self) -> impl Iterator<Item = &AgentType> {
+        self.session_writers.keys()
+    }
+
+    /// Fork a session from a specific snapshot.
+    ///
+    /// This method performs the complete forking workflow:
+    /// 1. Creates a writable workspace by branching from the snapshot
+    /// 2. Generates a session file trimmed to the fork point
+    /// 3. Injects the user's continuation message
+    /// 4. Writes the session file to the workspace
+    /// 5. Prepares the launch configuration
+    ///
+    /// # Arguments
+    ///
+    /// * `snapshot_ref` - Reference to the snapshot to fork from
+    /// * `event_timeline` - The observed event timeline for the session
+    /// * `up_to_event_index` - Fork at this event index (events 0..up_to_event_index are included)
+    /// * `injected_message` - User message to inject at the fork point
+    /// * `agent_type` - The agent type to generate the session for
+    ///
+    /// # Returns
+    ///
+    /// A [`ForkedSession`] containing the workspace, session file, and launch configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkError`] if:
+    /// - The agent type has no registered session writer
+    /// - The event index is out of bounds
+    /// - Snapshot branching fails
+    /// - Session file generation fails
+    /// - File I/O operations fail
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let forked = forker.fork_session(
+    ///     &snapshot_ref,
+    ///     &timeline,
+    ///     5,
+    ///     "Please try a different approach.",
+    ///     AgentType::ClaudeCode,
+    /// ).await?;
+    ///
+    /// println!("Forked at event {}", forked.fork_event_index);
+    /// println!("Workspace: {:?}", forked.workspace.exec_path);
+    /// ```
+    pub async fn fork_session(
+        &self,
+        snapshot_ref: &SnapshotRef,
+        event_timeline: &ObservedEventTimeline,
+        up_to_event_index: usize,
+        injected_message: &str,
+        agent_type: AgentType,
+    ) -> Result<ForkedSession, ForkError> {
+        // Validate input
+        self.validate_fork_request(event_timeline, up_to_event_index, &agent_type)?;
+
+        // 1. Branch from snapshot to create writable workspace
+        let workspace = self
+            .snapshot_provider
+            .branch_from_snapshot(snapshot_ref, WorkingCopyMode::CowOverlay)?;
+
+        // 2. Get session writer for this agent type
+        let writer = self
+            .session_writers
+            .get(&agent_type)
+            .ok_or_else(|| ForkError::UnsupportedAgent(agent_type.clone()))?;
+
+        // 3. Generate session file trimmed to fork point
+        let session_metadata = &event_timeline.session;
+        let mut session_content =
+            writer.generate_session_file(event_timeline, up_to_event_index, session_metadata)?;
+
+        // 4. Inject the user's message
+        writer.inject_message(&mut session_content, injected_message)?;
+
+        // 5. Write session file to workspace
+        let session_file_path = self.compute_session_path(&workspace, &agent_type)?;
+
+        // Ensure parent directory exists
+        if let Some(parent) = session_file_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        std::fs::write(&session_file_path, &session_content.bytes)?;
+
+        // 6. Prepare launch configuration
+        let launch_config = AgentLaunchConfig::new_for_fork(
+            agent_type,
+            workspace.exec_path.clone(),
+            session_file_path.clone(),
+        );
+
+        Ok(ForkedSession {
+            workspace,
+            session_file_path,
+            launch_config,
+            fork_event_index: up_to_event_index,
+            session_content,
+        })
+    }
+
+    /// Validate the fork request parameters.
+    ///
+    /// # Arguments
+    ///
+    /// * `timeline` - The event timeline
+    /// * `up_to_event_index` - The requested fork point
+    /// * `agent_type` - The agent type to fork for
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` if validation passes, `Err(ForkError)` otherwise.
+    fn validate_fork_request(
+        &self,
+        timeline: &ObservedEventTimeline,
+        up_to_event_index: usize,
+        agent_type: &AgentType,
+    ) -> Result<(), ForkError> {
+        // Check that we have a writer for this agent type
+        if !self.session_writers.contains_key(agent_type) {
+            return Err(ForkError::UnsupportedAgent(agent_type.clone()));
+        }
+
+        // Check that the event index is valid
+        if up_to_event_index > timeline.len() {
+            return Err(ForkError::EventIndexOutOfBounds {
+                requested: up_to_event_index,
+                max: timeline.len(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Compute the session file path for an agent type within the workspace.
+    ///
+    /// Each agent type has its own convention for session file storage. This method
+    /// returns the appropriate path within the workspace for the given agent type.
+    ///
+    /// # Arguments
+    ///
+    /// * `workspace` - The prepared workspace
+    /// * `agent_type` - The agent type
+    ///
+    /// # Returns
+    ///
+    /// The path where the session file should be written.
+    ///
+    /// # Session Path Conventions
+    ///
+    /// - **Claude Code**: `.claude/projects/forked-session.jsonl`
+    /// - **Codex**: `.codex/sessions/forked.rollout.jsonl`
+    /// - **Goose**: `.local/share/goose/sessions/forked.jsonl`
+    /// - **OpenCode**: `.local/share/opencode/sessions/forked.json`
+    /// - **MockAgent**: `.mock-agent/sessions/forked.jsonl`
+    fn compute_session_path(
+        &self,
+        workspace: &PreparedWorkspace,
+        agent_type: &AgentType,
+    ) -> Result<PathBuf, ForkError> {
+        let base = &workspace.exec_path;
+
+        let path = match agent_type {
+            AgentType::ClaudeCode => {
+                // Claude Code stores sessions at: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
+                // For forked sessions, we use a dedicated path within the workspace
+                base.join(".claude").join("projects").join("forked-session.jsonl")
+            }
+            AgentType::Codex => {
+                // Codex uses date-based directories; for forked sessions we use a simple path
+                base.join(".codex").join("sessions").join("forked.rollout.jsonl")
+            }
+            AgentType::Goose => {
+                // Goose stores sessions in XDG data directory pattern
+                base.join(".local")
+                    .join("share")
+                    .join("goose")
+                    .join("sessions")
+                    .join("forked.jsonl")
+            }
+            AgentType::OpenCode => {
+                // OpenCode uses JSON format (not JSONL)
+                base.join(".local")
+                    .join("share")
+                    .join("opencode")
+                    .join("sessions")
+                    .join("forked.json")
+            }
+            AgentType::MockAgent => {
+                // Mock agent for testing
+                base.join(".mock-agent").join("sessions").join("forked.jsonl")
+            }
+            AgentType::Unknown(name) => {
+                // Generic path for unknown agents
+                base.join(format!(".{}", name)).join("sessions").join("forked.jsonl")
+            }
+        };
+
+        Ok(path)
+    }
+}
+
+// Implement Debug manually to avoid exposing internal details
+impl std::fmt::Debug for SessionForker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionForker")
+            .field("snapshot_provider_kind", &self.snapshot_provider.kind())
+            .field(
+                "registered_writers",
+                &self.session_writers.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::observed_events::{ObservedEvent, ObservedEventKind, SessionMetadata, ToolResult};
+    use ah_fs_snapshots_traits::{ProviderCapabilities, SnapshotInfo, SnapshotProviderKind};
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    /// Mock snapshot provider for testing.
+    ///
+    /// Records calls and returns predefined responses for testing the forking workflow.
+    struct MockSnapshotProvider {
+        /// Recorded branch_from_snapshot calls.
+        branch_calls: Mutex<Vec<(String, WorkingCopyMode)>>,
+        /// The workspace to return from branch_from_snapshot.
+        workspace_to_return: PreparedWorkspace,
+        /// Whether to return an error.
+        should_error: bool,
+    }
+
+    impl MockSnapshotProvider {
+        fn new(workspace: PreparedWorkspace) -> Self {
+            Self {
+                branch_calls: Mutex::new(Vec::new()),
+                workspace_to_return: workspace,
+                should_error: false,
+            }
+        }
+
+        #[allow(dead_code)]
+        fn with_error(mut self) -> Self {
+            self.should_error = true;
+            self
+        }
+
+        fn get_branch_calls(&self) -> Vec<(String, WorkingCopyMode)> {
+            self.branch_calls.lock().unwrap().clone()
+        }
+    }
+
+    impl FsSnapshotProvider for MockSnapshotProvider {
+        fn kind(&self) -> SnapshotProviderKind {
+            SnapshotProviderKind::AgentFs
+        }
+
+        fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
+            ProviderCapabilities {
+                kind: SnapshotProviderKind::AgentFs,
+                score: 100,
+                supports_cow_overlay: true,
+                notes: vec!["Mock provider".to_string()],
+            }
+        }
+
+        fn prepare_writable_workspace(
+            &self,
+            _repo: &Path,
+            _mode: WorkingCopyMode,
+        ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
+            Ok(self.workspace_to_return.clone())
+        }
+
+        fn snapshot_now(
+            &self,
+            _ws: &PreparedWorkspace,
+            label: Option<&str>,
+        ) -> ah_fs_snapshots_traits::Result<SnapshotRef> {
+            Ok(SnapshotRef {
+                id: "mock-snapshot-id".to_string(),
+                label: label.map(String::from),
+                provider: SnapshotProviderKind::AgentFs,
+                meta: std::collections::HashMap::new(),
+            })
+        }
+
+        fn mount_readonly(&self, _snap: &SnapshotRef) -> ah_fs_snapshots_traits::Result<PathBuf> {
+            Ok(PathBuf::from("/mock/readonly"))
+        }
+
+        fn branch_from_snapshot(
+            &self,
+            snap: &SnapshotRef,
+            mode: WorkingCopyMode,
+        ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
+            // Record the call
+            self.branch_calls.lock().unwrap().push((snap.id.clone(), mode));
+
+            if self.should_error {
+                Err(ah_fs_snapshots_traits::Error::provider("Mock branch error"))
+            } else {
+                Ok(self.workspace_to_return.clone())
+            }
+        }
+
+        fn list_snapshots(
+            &self,
+            _directory: &Path,
+        ) -> ah_fs_snapshots_traits::Result<Vec<SnapshotInfo>> {
+            Ok(Vec::new())
+        }
+
+        fn cleanup(&self, _token: &str) -> ah_fs_snapshots_traits::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Mock session writer for testing.
+    struct MockSessionWriter {
+        agent_type: AgentType,
+        /// Recorded generate_session_file calls.
+        generate_calls: Mutex<Vec<usize>>,
+        /// Recorded inject_message calls.
+        inject_calls: Mutex<Vec<String>>,
+        /// Whether to return an error.
+        should_error: bool,
+    }
+
+    impl MockSessionWriter {
+        fn new(agent_type: AgentType) -> Self {
+            Self {
+                agent_type,
+                generate_calls: Mutex::new(Vec::new()),
+                inject_calls: Mutex::new(Vec::new()),
+                should_error: false,
+            }
+        }
+
+        #[allow(dead_code)]
+        fn with_error(mut self) -> Self {
+            self.should_error = true;
+            self
+        }
+
+        fn get_generate_calls(&self) -> Vec<usize> {
+            self.generate_calls.lock().unwrap().clone()
+        }
+
+        fn get_inject_calls(&self) -> Vec<String> {
+            self.inject_calls.lock().unwrap().clone()
+        }
+    }
+
+    impl AgentSessionWriter for MockSessionWriter {
+        fn agent_type(&self) -> AgentType {
+            self.agent_type.clone()
+        }
+
+        fn generate_session_file(
+            &self,
+            _timeline: &ObservedEventTimeline,
+            up_to_event_index: usize,
+            _session_metadata: &SessionMetadata,
+        ) -> crate::Result<SessionFileContent> {
+            self.generate_calls.lock().unwrap().push(up_to_event_index);
+
+            if self.should_error {
+                Err(crate::Error::generic("Mock generate error"))
+            } else {
+                let content = format!(
+                    r#"{{"type":"mock","events_included":{}}}"#,
+                    up_to_event_index
+                );
+                Ok(SessionFileContent::with_auto_checksum(
+                    content.into_bytes(),
+                    "application/x-jsonlines",
+                ))
+            }
+        }
+
+        fn trim_session_file(
+            &self,
+            _original_path: &Path,
+            up_to_event_index: usize,
+            _timeline: &ObservedEventTimeline,
+        ) -> crate::Result<SessionFileContent> {
+            let content = format!(r#"{{"type":"trimmed","index":{}}}"#, up_to_event_index);
+            Ok(SessionFileContent::with_auto_checksum(
+                content.into_bytes(),
+                "application/x-jsonlines",
+            ))
+        }
+
+        fn inject_message(
+            &self,
+            session_content: &mut SessionFileContent,
+            message: &str,
+        ) -> crate::Result<()> {
+            self.inject_calls.lock().unwrap().push(message.to_string());
+
+            if self.should_error {
+                Err(crate::Error::generic("Mock inject error"))
+            } else {
+                // Append a mock message entry
+                let entry = format!(r#"{{"type":"user","message":"{}"}}"#, message);
+                session_content.bytes.push(b'\n');
+                session_content.bytes.extend_from_slice(entry.as_bytes());
+                session_content.checksum =
+                    SessionFileContent::compute_checksum(&session_content.bytes);
+                Ok(())
+            }
+        }
+
+        fn file_extension(&self) -> &'static str {
+            "jsonl"
+        }
+
+        fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
+            PathBuf::from(".mock-agent/sessions")
+        }
+    }
+
+    /// Helper to create a test workspace.
+    fn create_test_workspace() -> PreparedWorkspace {
+        let temp_dir = std::env::temp_dir().join("test-fork-workspace");
+        PreparedWorkspace {
+            exec_path: temp_dir,
+            working_copy: WorkingCopyMode::CowOverlay,
+            provider: SnapshotProviderKind::AgentFs,
+            cleanup_token: "mock-cleanup-token".to_string(),
+        }
+    }
+
+    /// Helper to create a test snapshot reference.
+    fn create_test_snapshot() -> SnapshotRef {
+        SnapshotRef {
+            id: "test-snapshot-123".to_string(),
+            label: Some("Test snapshot".to_string()),
+            provider: SnapshotProviderKind::AgentFs,
+            meta: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Helper to create a test timeline with sample events.
+    fn create_test_timeline() -> ObservedEventTimeline {
+        let metadata = SessionMetadata::new(
+            "test-session-001".to_string(),
+            PathBuf::from("/home/user/project"),
+        )
+        .with_git_branch("main")
+        .with_model("claude-3-opus-20240229");
+
+        let mut timeline = ObservedEventTimeline::new(AgentType::MockAgent, metadata);
+
+        // Add an agent message event
+        timeline.push_event(ObservedEvent::new(
+            "event-001".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "I'll help you with that task.".to_string(),
+                is_thinking: false,
+            },
+            0,
+        ));
+
+        // Add a tool execution event
+        timeline.push_event(ObservedEvent::new(
+            "event-002".to_string(),
+            ObservedEventKind::ToolExecution {
+                tool_name: "Read".to_string(),
+                args: serde_json::json!({"file_path": "/home/user/project/src/main.rs"}),
+                result: ToolResult::success("fn main() {\n    println!(\"Hello, world!\");\n}"),
+                duration_ms: 15,
+            },
+            100,
+        ));
+
+        // Add another agent message
+        timeline.push_event(ObservedEvent::new(
+            "event-003".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "I found the main function in your code.".to_string(),
+                is_thinking: false,
+            },
+            200,
+        ));
+
+        timeline
+    }
+
+    // ==========================================================================
+    // Test: SessionForker creates branch workspace correctly
+    // ==========================================================================
+
+    /// Test that SessionForker correctly branches from snapshot to create a writable workspace.
+    ///
+    /// Verifies:
+    /// 1. The snapshot provider's `branch_from_snapshot` is called with correct parameters
+    /// 2. The returned workspace is used for session file generation
+    /// 3. The workspace mode is CowOverlay for forking
+    #[tokio::test]
+    async fn test_session_forker_creates_branch_workspace() {
+        // Setup
+        let workspace = create_test_workspace();
+        let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
+        let mut forker = SessionForker::new(provider.clone());
+
+        let writer = Arc::new(MockSessionWriter::new(AgentType::MockAgent));
+        forker.register_writer(AgentType::MockAgent, writer);
+
+        let snapshot = create_test_snapshot();
+        let timeline = create_test_timeline();
+
+        // Execute
+        let result = forker
+            .fork_session(
+                &snapshot,
+                &timeline,
+                2,
+                "Please continue.",
+                AgentType::MockAgent,
+            )
+            .await;
+
+        // Verify
+        assert!(result.is_ok(), "Fork should succeed");
+        let forked = result.unwrap();
+
+        // Verify branch_from_snapshot was called with correct parameters
+        let branch_calls = provider.get_branch_calls();
+        assert_eq!(
+            branch_calls.len(),
+            1,
+            "Should call branch_from_snapshot once"
+        );
+        assert_eq!(
+            branch_calls[0].0, "test-snapshot-123",
+            "Should pass snapshot ID"
+        );
+        assert_eq!(
+            branch_calls[0].1,
+            WorkingCopyMode::CowOverlay,
+            "Should use CowOverlay mode"
+        );
+
+        // Verify workspace is returned
+        assert_eq!(
+            forked.workspace.exec_path, workspace.exec_path,
+            "Should return the workspace"
+        );
+    }
+
+    // ==========================================================================
+    // Test: SessionForker trims session file correctly
+    // ==========================================================================
+
+    /// Test that session file is trimmed to the correct event boundary.
+    ///
+    /// Verifies:
+    /// 1. The session writer's `generate_session_file` is called with the correct event index
+    /// 2. Events after the fork point are not included
+    #[tokio::test]
+    async fn test_session_forker_trims_session_file() {
+        // Setup
+        let workspace = create_test_workspace();
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let mut forker = SessionForker::new(provider);
+
+        let writer = Arc::new(MockSessionWriter::new(AgentType::MockAgent));
+        forker.register_writer(AgentType::MockAgent, writer.clone());
+
+        let snapshot = create_test_snapshot();
+        let timeline = create_test_timeline();
+
+        // Test fork at event 1 (only first event)
+        let result = forker
+            .fork_session(
+                &snapshot,
+                &timeline,
+                1,
+                "Continue from event 1.",
+                AgentType::MockAgent,
+            )
+            .await;
+
+        assert!(result.is_ok());
+        let forked = result.unwrap();
+
+        // Verify generate was called with correct index
+        let generate_calls = writer.get_generate_calls();
+        assert_eq!(generate_calls.len(), 1);
+        assert_eq!(
+            generate_calls[0], 1,
+            "Should generate session up to event 1"
+        );
+        assert_eq!(forked.fork_event_index, 1, "Fork index should be 1");
+
+        // Test fork at event 2
+        let result = forker
+            .fork_session(
+                &snapshot,
+                &timeline,
+                2,
+                "Continue from event 2.",
+                AgentType::MockAgent,
+            )
+            .await;
+
+        assert!(result.is_ok());
+        let forked = result.unwrap();
+        assert_eq!(forked.fork_event_index, 2, "Fork index should be 2");
+    }
+
+    // ==========================================================================
+    // Test: SessionForker injects message correctly
+    // ==========================================================================
+
+    /// Test that user message is correctly injected into the session file.
+    ///
+    /// Verifies:
+    /// 1. The session writer's `inject_message` is called with the user's message
+    /// 2. The injected message appears in the final session content
+    #[tokio::test]
+    async fn test_session_forker_injects_message() {
+        // Setup
+        let workspace = create_test_workspace();
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let mut forker = SessionForker::new(provider);
+
+        let writer = Arc::new(MockSessionWriter::new(AgentType::MockAgent));
+        forker.register_writer(AgentType::MockAgent, writer.clone());
+
+        let snapshot = create_test_snapshot();
+        let timeline = create_test_timeline();
+
+        let test_message = "Please try a different approach to solving this problem.";
+
+        // Execute
+        let result = forker
+            .fork_session(&snapshot, &timeline, 2, test_message, AgentType::MockAgent)
+            .await;
+
+        // Verify
+        assert!(result.is_ok());
+        let forked = result.unwrap();
+
+        // Verify inject_message was called with the correct message
+        let inject_calls = writer.get_inject_calls();
+        assert_eq!(inject_calls.len(), 1, "Should call inject_message once");
+        assert_eq!(inject_calls[0], test_message, "Should inject the message");
+
+        // Verify the message appears in the content
+        let content_str = forked.session_content.as_str().expect("Content should be valid UTF-8");
+        assert!(
+            content_str.contains(test_message),
+            "Content should contain injected message"
+        );
+    }
+
+    // ==========================================================================
+    // Test: SessionForker computes session path correctly
+    // ==========================================================================
+
+    /// Test that session paths are computed correctly for different agent types.
+    ///
+    /// Verifies each agent type gets the expected session file path within the workspace.
+    #[test]
+    fn test_session_forker_compute_session_path() {
+        let workspace = create_test_workspace();
+        let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
+        let forker = SessionForker::new(provider);
+
+        // Test Claude Code path
+        let claude_path = forker
+            .compute_session_path(&workspace, &AgentType::ClaudeCode)
+            .expect("Should compute Claude path");
+        assert!(
+            claude_path.to_string_lossy().contains(".claude/projects/forked-session.jsonl"),
+            "Claude path should be under .claude/projects: {}",
+            claude_path.display()
+        );
+
+        // Test Codex path
+        let codex_path = forker
+            .compute_session_path(&workspace, &AgentType::Codex)
+            .expect("Should compute Codex path");
+        assert!(
+            codex_path.to_string_lossy().contains(".codex/sessions/forked.rollout.jsonl"),
+            "Codex path should be under .codex/sessions: {}",
+            codex_path.display()
+        );
+
+        // Test Goose path
+        let goose_path = forker
+            .compute_session_path(&workspace, &AgentType::Goose)
+            .expect("Should compute Goose path");
+        assert!(
+            goose_path
+                .to_string_lossy()
+                .contains(".local/share/goose/sessions/forked.jsonl"),
+            "Goose path should be under .local/share/goose: {}",
+            goose_path.display()
+        );
+
+        // Test OpenCode path
+        let opencode_path = forker
+            .compute_session_path(&workspace, &AgentType::OpenCode)
+            .expect("Should compute OpenCode path");
+        assert!(
+            opencode_path
+                .to_string_lossy()
+                .contains(".local/share/opencode/sessions/forked.json"),
+            "OpenCode path should be under .local/share/opencode: {}",
+            opencode_path.display()
+        );
+
+        // Test MockAgent path
+        let mock_path = forker
+            .compute_session_path(&workspace, &AgentType::MockAgent)
+            .expect("Should compute MockAgent path");
+        assert!(
+            mock_path.to_string_lossy().contains(".mock-agent/sessions/forked.jsonl"),
+            "MockAgent path should be under .mock-agent/sessions: {}",
+            mock_path.display()
+        );
+
+        // Test Unknown agent path
+        let unknown_path = forker
+            .compute_session_path(&workspace, &AgentType::Unknown("custom-agent".to_string()))
+            .expect("Should compute Unknown agent path");
+        assert!(
+            unknown_path.to_string_lossy().contains(".custom-agent/sessions/forked.jsonl"),
+            "Unknown agent path should use agent name: {}",
+            unknown_path.display()
+        );
+    }
+
+    // ==========================================================================
+    // Test: Proper error for unregistered agent types
+    // ==========================================================================
+
+    /// Test that proper error is returned for unregistered agent types.
+    ///
+    /// Verifies:
+    /// 1. ForkError::UnsupportedAgent is returned when no writer is registered
+    /// 2. The error contains the agent type information
+    #[tokio::test]
+    async fn test_fork_error_unsupported_agent() {
+        // Setup - forker with NO registered writers
+        let workspace = create_test_workspace();
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let forker = SessionForker::new(provider);
+
+        let snapshot = create_test_snapshot();
+        let timeline = create_test_timeline();
+
+        // Execute - try to fork with unregistered agent type
+        let result = forker
+            .fork_session(
+                &snapshot,
+                &timeline,
+                2,
+                "This should fail.",
+                AgentType::ClaudeCode,
+            )
+            .await;
+
+        // Verify
+        assert!(
+            result.is_err(),
+            "Should return error for unregistered agent"
+        );
+        let err = result.unwrap_err();
+
+        match err {
+            ForkError::UnsupportedAgent(agent_type) => {
+                assert_eq!(
+                    agent_type,
+                    AgentType::ClaudeCode,
+                    "Error should contain the agent type"
+                );
+            }
+            other => panic!("Expected UnsupportedAgent error, got: {:?}", other),
+        }
+    }
+
+    // ==========================================================================
+    // Test: Event index out of bounds
+    // ==========================================================================
+
+    /// Test that proper error is returned when event index is out of bounds.
+    #[tokio::test]
+    async fn test_fork_error_event_index_out_of_bounds() {
+        // Setup
+        let workspace = create_test_workspace();
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let mut forker = SessionForker::new(provider);
+
+        let writer = Arc::new(MockSessionWriter::new(AgentType::MockAgent));
+        forker.register_writer(AgentType::MockAgent, writer);
+
+        let snapshot = create_test_snapshot();
+        let timeline = create_test_timeline(); // Has 3 events
+
+        // Execute - try to fork at event 100 (out of bounds)
+        let result = forker
+            .fork_session(
+                &snapshot,
+                &timeline,
+                100,
+                "This should fail.",
+                AgentType::MockAgent,
+            )
+            .await;
+
+        // Verify
+        assert!(
+            result.is_err(),
+            "Should return error for out of bounds index"
+        );
+        let err = result.unwrap_err();
+
+        match err {
+            ForkError::EventIndexOutOfBounds { requested, max } => {
+                assert_eq!(requested, 100, "Should report requested index");
+                assert_eq!(max, 3, "Should report max index");
+            }
+            other => panic!("Expected EventIndexOutOfBounds error, got: {:?}", other),
+        }
+    }
+
+    // ==========================================================================
+    // Test: AgentLaunchConfig creation and CLI args
+    // ==========================================================================
+
+    /// Test AgentLaunchConfig creation and CLI argument generation.
+    #[test]
+    fn test_agent_launch_config() {
+        let config = AgentLaunchConfig::new_for_fork(
+            AgentType::ClaudeCode,
+            PathBuf::from("/workspace"),
+            PathBuf::from("/workspace/.claude/session.jsonl"),
+        );
+
+        assert_eq!(config.agent_type, AgentType::ClaudeCode);
+        assert!(config.resume_mode);
+        assert!(config.extra_args.is_empty());
+
+        // Test CLI args generation
+        let args = config.to_cli_args();
+        assert!(args.contains(&"--resume".to_string()));
+        assert!(args.contains(&"/workspace/.claude/session.jsonl".to_string()));
+        assert!(args.contains(&"--cwd".to_string()));
+        assert!(args.contains(&"/workspace".to_string()));
+    }
+
+    /// Test AgentLaunchConfig with extra arguments.
+    #[test]
+    fn test_agent_launch_config_with_extra_args() {
+        let config = AgentLaunchConfig::new_for_fork(
+            AgentType::ClaudeCode,
+            PathBuf::from("/workspace"),
+            PathBuf::from("/workspace/.claude/session.jsonl"),
+        )
+        .with_extra_args(vec!["--model", "claude-sonnet"]);
+
+        let args = config.to_cli_args();
+        assert!(args.contains(&"--model".to_string()));
+        assert!(args.contains(&"claude-sonnet".to_string()));
+    }
+
+    // ==========================================================================
+    // Test: SessionForker writer registration
+    // ==========================================================================
+
+    /// Test session writer registration and lookup.
+    #[test]
+    fn test_session_forker_writer_registration() {
+        let workspace = create_test_workspace();
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let mut forker = SessionForker::new(provider);
+
+        // Initially no writers
+        assert!(!forker.has_writer(&AgentType::ClaudeCode));
+        assert!(!forker.has_writer(&AgentType::MockAgent));
+
+        // Register a writer
+        let writer = Arc::new(MockSessionWriter::new(AgentType::MockAgent));
+        forker.register_writer(AgentType::MockAgent, writer.clone());
+
+        // Now has the writer
+        assert!(forker.has_writer(&AgentType::MockAgent));
+        assert!(!forker.has_writer(&AgentType::ClaudeCode));
+
+        // Can retrieve the writer
+        let retrieved = forker.get_writer(&AgentType::MockAgent);
+        assert!(retrieved.is_some());
+        assert_eq!(retrieved.unwrap().agent_type(), AgentType::MockAgent);
+
+        // List registered types
+        let types: Vec<_> = forker.registered_agent_types().collect();
+        assert_eq!(types.len(), 1);
+        assert!(types.contains(&&AgentType::MockAgent));
+    }
+
+    // ==========================================================================
+    // Test: ForkedSession helper methods
+    // ==========================================================================
+
+    /// Test ForkedSession cleanup token accessor.
+    #[tokio::test]
+    async fn test_forked_session_cleanup_token() {
+        let workspace = create_test_workspace();
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let mut forker = SessionForker::new(provider);
+
+        let writer = Arc::new(MockSessionWriter::new(AgentType::MockAgent));
+        forker.register_writer(AgentType::MockAgent, writer);
+
+        let snapshot = create_test_snapshot();
+        let timeline = create_test_timeline();
+
+        let forked = forker
+            .fork_session(
+                &snapshot,
+                &timeline,
+                1,
+                "Test message",
+                AgentType::MockAgent,
+            )
+            .await
+            .expect("Fork should succeed");
+
+        assert_eq!(
+            forked.cleanup_token(),
+            "mock-cleanup-token",
+            "Should return cleanup token"
+        );
+    }
+
+    // ==========================================================================
+    // Test: Edge cases
+    // ==========================================================================
+
+    /// Test forking at event 0 (empty session).
+    #[tokio::test]
+    async fn test_fork_at_event_zero() {
+        let workspace = create_test_workspace();
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let mut forker = SessionForker::new(provider);
+
+        let writer = Arc::new(MockSessionWriter::new(AgentType::MockAgent));
+        forker.register_writer(AgentType::MockAgent, writer.clone());
+
+        let snapshot = create_test_snapshot();
+        let timeline = create_test_timeline();
+
+        // Fork at event 0 (empty session, just the injected message)
+        let result = forker
+            .fork_session(
+                &snapshot,
+                &timeline,
+                0,
+                "Start fresh.",
+                AgentType::MockAgent,
+            )
+            .await;
+
+        assert!(result.is_ok(), "Should succeed at event 0");
+        let forked = result.unwrap();
+        assert_eq!(forked.fork_event_index, 0);
+
+        let generate_calls = writer.get_generate_calls();
+        assert_eq!(generate_calls[0], 0, "Should generate with 0 events");
+    }
+
+    /// Test forking at the last event (all events included).
+    #[tokio::test]
+    async fn test_fork_at_last_event() {
+        let workspace = create_test_workspace();
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let mut forker = SessionForker::new(provider);
+
+        let writer = Arc::new(MockSessionWriter::new(AgentType::MockAgent));
+        forker.register_writer(AgentType::MockAgent, writer.clone());
+
+        let snapshot = create_test_snapshot();
+        let timeline = create_test_timeline(); // 3 events
+
+        // Fork at event 3 (all events included)
+        let result = forker
+            .fork_session(
+                &snapshot,
+                &timeline,
+                3,
+                "Continue after all events.",
+                AgentType::MockAgent,
+            )
+            .await;
+
+        assert!(result.is_ok(), "Should succeed at last event");
+        let forked = result.unwrap();
+        assert_eq!(forked.fork_event_index, 3);
+
+        let generate_calls = writer.get_generate_calls();
+        assert_eq!(generate_calls[0], 3, "Should generate with all 3 events");
+    }
+
+    // ==========================================================================
+    // Test: Debug implementation
+    // ==========================================================================
+
+    /// Test Debug implementation doesn't expose sensitive details.
+    #[test]
+    fn test_session_forker_debug() {
+        let workspace = create_test_workspace();
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let mut forker = SessionForker::new(provider);
+
+        let writer = Arc::new(MockSessionWriter::new(AgentType::MockAgent));
+        forker.register_writer(AgentType::MockAgent, writer);
+
+        let debug_str = format!("{:?}", forker);
+        assert!(debug_str.contains("SessionForker"));
+        assert!(debug_str.contains("AgentFs")); // Provider kind
+        assert!(debug_str.contains("MockAgent")); // Registered writer
+    }
+
+    // ==========================================================================
+    // Test: ForkError display messages
+    // ==========================================================================
+
+    /// Test that ForkError display messages are informative.
+    #[test]
+    fn test_fork_error_display() {
+        let err = ForkError::UnsupportedAgent(AgentType::ClaudeCode);
+        assert!(err.to_string().contains("Unsupported agent type"));
+        assert!(err.to_string().contains("ClaudeCode"));
+
+        let err = ForkError::EventIndexOutOfBounds {
+            requested: 100,
+            max: 5,
+        };
+        assert!(err.to_string().contains("100"));
+        assert!(err.to_string().contains("5"));
+
+        let err = ForkError::EmptyTimeline;
+        assert!(err.to_string().contains("empty timeline"));
+
+        let err = ForkError::SessionPathComputation("test error".to_string());
+        assert!(err.to_string().contains("test error"));
+    }
+
+    // ==========================================================================
+    // Test: CLI args for different agent types
+    // ==========================================================================
+
+    /// Test CLI argument generation for different agent types.
+    #[test]
+    fn test_cli_args_for_different_agents() {
+        // Codex uses --session flag
+        let config = AgentLaunchConfig::new_for_fork(
+            AgentType::Codex,
+            PathBuf::from("/workspace"),
+            PathBuf::from("/workspace/.codex/session.jsonl"),
+        );
+        let args = config.to_cli_args();
+        assert!(args.contains(&"--session".to_string()));
+
+        // Goose uses --session flag
+        let config = AgentLaunchConfig::new_for_fork(
+            AgentType::Goose,
+            PathBuf::from("/workspace"),
+            PathBuf::from("/workspace/.goose/session.jsonl"),
+        );
+        let args = config.to_cli_args();
+        assert!(args.contains(&"--session".to_string()));
+
+        // OpenCode uses --resume flag
+        let config = AgentLaunchConfig::new_for_fork(
+            AgentType::OpenCode,
+            PathBuf::from("/workspace"),
+            PathBuf::from("/workspace/.opencode/session.json"),
+        );
+        let args = config.to_cli_args();
+        assert!(args.contains(&"--resume".to_string()));
+    }
+}
