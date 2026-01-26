@@ -65,12 +65,10 @@ describe('ApiClient Service', () => {
       ];
 
       const mockClient = {
-        listSessions: vi
-          .fn()
-          .mockResolvedValue({
-            items: mockSessions,
-            pagination: { page: 1, perPage: 10, total: 1, totalPages: 1 },
-          }),
+        listSessions: vi.fn().mockResolvedValue({
+          items: mockSessions,
+          pagination: { page: 1, perPage: 10, total: 1, totalPages: 1 },
+        }),
       };
 
       const testLayer = TestApiClient(mockClient);
