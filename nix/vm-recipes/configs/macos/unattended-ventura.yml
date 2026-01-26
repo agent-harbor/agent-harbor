@@ -4,8 +4,8 @@
 # Unattended macOS Ventura Setup Assistant Configuration
 #
 # This YAML config automates the macOS Ventura OOBE (Out-of-Box Experience) setup
-# for creating reproducible VM images. Based on the NixThePlanet expect script patterns
-# adapted to our YAML automation engine format.
+# for creating reproducible VM images. Uses native YAML format for better
+# validation and IDE support.
 #
 # Usage:
 #   yaml-automation-runner --config unattended-ventura.yml --vnc localhost:5900
@@ -21,8 +21,8 @@
 #   - Password: admin
 #
 # References:
+#   - Schema: nix/vm-recipes/configs/YAML-AUTOMATION-SCHEMA.md
 #   - NixThePlanet: vendor/vm-research/NixThePlanet/makeDarwinImage/default.nix
-#   - Lume format: vendor/vm-research/cua/IMPLEMENTATION_GUIDE.md
 #   - OSX-KVM: https://github.com/kholia/OSX-KVM
 
 # Seconds to wait after VM boots before starting automation
@@ -36,150 +36,213 @@ boot_commands:
 
   # Wait for the installer to reach the "Continue" button
   # This appears after the language selection animation completes
-  - "<wait 'Continue', timeout=300>"
-  - '<delay 5>'
+  - wait:
+      text: 'Continue'
+      timeout: 300
+
+  - delay: 5
 
   # Open Terminal using keyboard shortcut (Shift+Cmd+T in Recovery)
   # This is needed to run the offline installation script
-  - '<shift+cmd+t>'
-  - '<delay 3>'
+  - hotkey:
+      modifiers: [shift, cmd]
+      key: t
+
+  - delay: 3
 
   # Wait for Terminal to open
-  - "<wait 'Terminal', timeout=30>"
-  - "<wait '80x24', timeout=10>"
-  - '<delay 2>'
+  - wait:
+      text: 'Terminal'
+      timeout: 30
+
+  - wait:
+      text: '80x24'
+      timeout: 10
+
+  - delay: 2
 
   # Run the offline installation script that partitions the disk
   # This script is provided on the run_offline ISO mounted at /Volumes/run_offline/
-  - "<type 'sh /Volumes/run_offline/run_offline.sh'>"
-  - '<enter>'
-  - '<delay 10>'
+  - type: 'sh /Volumes/run_offline/run_offline.sh'
+  - key: enter
+  - delay: 10
 
   # ============================================
   # Stage 2: Country/Region Selection
   # ============================================
 
-  - "<wait 'Select Your Country or Region', timeout=120>"
-  - '<delay 2>'
+  - wait:
+      text: 'Select Your Country or Region'
+      timeout: 120
+
+  - delay: 2
 
   # Type to filter and select United States
-  - "<type 'united states'>"
-  - '<delay 1>'
+  - type: 'united states'
+  - delay: 1
 
   # Navigate to Continue button (Shift+Tab moves backwards through UI)
-  - '<shift+tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 3>'
+  - hotkey:
+      modifiers: [shift]
+      key: tab
+
+  - delay: 1
+  - key: space
+  - delay: 3
 
   # ============================================
   # Stage 3: Written and Spoken Languages
   # ============================================
 
-  - "<wait 'Written and Spoken Languages', timeout=60>"
-  - '<delay 1>'
+  - wait:
+      text: 'Written and Spoken Languages'
+      timeout: 60
+
+  - delay: 1
 
   # Skip customization, go directly to Continue
-  - '<shift+tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 3>'
+  - hotkey:
+      modifiers: [shift]
+      key: tab
+
+  - delay: 1
+  - key: space
+  - delay: 3
 
   # ============================================
   # Stage 4: Accessibility
   # ============================================
 
-  - "<wait 'Accessibility', timeout=60>"
-  - '<delay 1>'
+  - wait:
+      text: 'Accessibility'
+      timeout: 60
+
+  - delay: 1
 
   # Skip accessibility setup
-  - '<shift+tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 3>'
+  - hotkey:
+      modifiers: [shift]
+      key: tab
+
+  - delay: 1
+  - key: space
+  - delay: 3
 
   # ============================================
   # Stage 5: Network Connection (Offline Mode)
   # ============================================
 
-  - "<wait 'How Do You Connect', timeout=60>"
-  - '<delay 2>'
+  - wait:
+      text: 'How Do You Connect'
+      timeout: 60
+
+  - delay: 2
 
   # Click on "My computer does not connect to the internet" option
   # Coordinates based on NixThePlanet's working values for 1920x1080
-  - '<click_at 815,480>'
-  - '<delay 10>'
+  - click_at:
+      x: 815
+      y: 480
+
+  - delay: 10
 
   # Click Continue button
-  - '<click_at 1330,820>'
-  - '<delay 3>'
+  - click_at:
+      x: 1330
+      y: 820
+
+  - delay: 3
 
   # ============================================
   # Stage 6: No Internet Confirmation
   # ============================================
 
-  - "<wait 'Your Mac isn', timeout=30>"
-  - '<delay 2>'
+  - wait:
+      text: 'Your Mac isn'
+      timeout: 30
+
+  - delay: 2
 
   # Click Continue to proceed without internet
-  - '<click_at 1020,640>'
-  - '<delay 3>'
+  - click_at:
+      x: 1020
+      y: 640
+
+  - delay: 3
 
   # ============================================
   # Stage 7: Data & Privacy
   # ============================================
 
-  - "<wait 'Data & Privacy', timeout=60>"
-  - '<delay 1>'
+  - wait:
+      text: 'Data & Privacy'
+      timeout: 60
+
+  - delay: 1
 
   # Continue past privacy notice
-  - '<shift+tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 3>'
+  - hotkey:
+      modifiers: [shift]
+      key: tab
+
+  - delay: 1
+  - key: space
+  - delay: 3
 
   # ============================================
   # Stage 8: Migration Assistant
   # ============================================
 
-  - "<wait 'Migration Assistant', timeout=60>"
-  - '<delay 2>'
+  - wait:
+      text: 'Migration Assistant'
+      timeout: 60
+
+  - delay: 2
 
   # Navigate to "Not Now" option (third tab from current position)
-  - '<tab>'
-  - '<delay 1>'
-  - '<tab>'
-  - '<delay 1>'
-  - '<tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 3>'
+  - key: tab
+  - delay: 1
+  - key: tab
+  - delay: 1
+  - key: tab
+  - delay: 1
+  - key: space
+  - delay: 3
 
   # ============================================
   # Stage 9: Terms and Conditions
   # ============================================
 
-  - "<wait 'Terms and Conditions', timeout=60>"
-  - '<delay 1>'
+  - wait:
+      text: 'Terms and Conditions'
+      timeout: 60
+
+  - delay: 1
 
   # Navigate to Agree button
-  - '<shift+tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 2>'
+  - hotkey:
+      modifiers: [shift]
+      key: tab
+
+  - delay: 1
+  - key: space
+  - delay: 2
 
   # ============================================
   # Stage 10: License Agreement Confirmation
   # ============================================
 
-  - "<wait 'Software License', timeout=30>"
-  - '<delay 1>'
+  - wait:
+      text: 'Software License'
+      timeout: 30
+
+  - delay: 1
 
   # Confirm agreement
-  - '<tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 3>'
+  - key: tab
+  - delay: 1
+  - key: space
+  - delay: 3
 
   # ============================================
   # Stage 11: Create Computer Account
@@ -189,180 +252,232 @@ boot_commands:
   # account creation can fail. The NixThePlanet script has error detection
   # for this scenario.
 
-  - "<wait 'Create a Computer Account', timeout=120>"
-  - '<delay 3>'
+  - wait:
+      text: 'Create a Computer Account'
+      timeout: 120
+
+  - delay: 3
 
   # Fill in account details:
   # Full Name field
-  - "<type 'admin'>"
-  - '<delay 1>'
-  - '<tab>'
-  - '<delay 1>'
+  - type: 'admin'
+  - delay: 1
+  - key: tab
+  - delay: 1
 
   # Account Name (auto-filled, but we type it anyway)
-  - "<type 'admin'>"
-  - '<delay 1>'
-  - '<tab>'
-  - '<delay 1>'
+  - type: 'admin'
+  - delay: 1
+  - key: tab
+  - delay: 1
 
   # Password
-  - "<type 'admin'>"
-  - '<delay 1>'
-  - '<tab>'
-  - '<delay 1>'
+  - type: 'admin'
+  - delay: 1
+  - key: tab
+  - delay: 1
 
   # Verify Password
-  - "<type 'admin'>"
-  - '<delay 1>'
-  - '<tab>'
-  - '<delay 1>'
+  - type: 'admin'
+  - delay: 1
+  - key: tab
+  - delay: 1
 
   # Skip Hint field
-  - '<tab>'
-  - '<delay 1>'
+  - key: tab
+  - delay: 1
 
   # Continue button
-  - '<space>'
-  - '<delay 5>'
+  - key: space
+  - delay: 5
 
   # ============================================
   # Stage 12: Enable Location Services
   # ============================================
 
-  - "<wait 'Enable Location Services', timeout=120>"
-  - '<delay 1>'
+  - wait:
+      text: 'Enable Location Services'
+      timeout: 120
+
+  - delay: 1
 
   # Decline location services
-  - '<shift+tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 2>'
+  - hotkey:
+      modifiers: [shift]
+      key: tab
+
+  - delay: 1
+  - key: space
+  - delay: 2
 
   # ============================================
   # Stage 13: Location Services Confirmation
   # ============================================
 
-  - "<wait 'Are you sure you don', timeout=30>"
-  - '<delay 1>'
+  - wait:
+      text: 'Are you sure you don'
+      timeout: 30
+
+  - delay: 1
 
   # Confirm skipping location services
-  - '<tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 3>'
+  - key: tab
+  - delay: 1
+  - key: space
+  - delay: 3
 
   # ============================================
   # Stage 14: Select Time Zone
   # ============================================
 
-  - "<wait 'Select Your Time Zone', timeout=60>"
-  - '<delay 1>'
+  - wait:
+      text: 'Select Your Time Zone'
+      timeout: 60
+
+  - delay: 1
 
   # Navigate to search field and set UTC
-  - '<tab>'
-  - '<delay 1>'
-  - "<type 'UTC'>"
-  - '<delay 1>'
-  - '<enter>'
-  - '<delay 1>'
+  - key: tab
+  - delay: 1
+  - type: 'UTC'
+  - delay: 1
+  - key: enter
+  - delay: 1
 
   # Continue
-  - '<shift+tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 3>'
+  - hotkey:
+      modifiers: [shift]
+      key: tab
+
+  - delay: 1
+  - key: space
+  - delay: 3
 
   # ============================================
   # Stage 15: Analytics
   # ============================================
 
-  - "<wait 'Analytics', timeout=60>"
-  - '<delay 1>'
+  - wait:
+      text: 'Analytics'
+      timeout: 60
+
+  - delay: 1
 
   # Uncheck analytics sharing and continue
-  - '<tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 1>'
-  - '<shift+tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 3>'
+  - key: tab
+  - delay: 1
+  - key: space
+  - delay: 1
+
+  - hotkey:
+      modifiers: [shift]
+      key: tab
+
+  - delay: 1
+  - key: space
+  - delay: 3
 
   # ============================================
   # Stage 16: Screen Time
   # ============================================
 
   # Screen Time can have a delay while checking iCloud status
-  - "<wait 'Screen Time', timeout=120>"
-  - '<delay 5>'
+  - wait:
+      text: 'Screen Time'
+      timeout: 120
+
+  - delay: 5
 
   # Skip Screen Time setup
-  - '<tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 3>'
+  - key: tab
+  - delay: 1
+  - key: space
+  - delay: 3
 
   # ============================================
   # Stage 17: Choose Your Look (Light/Dark Mode)
   # ============================================
 
-  - "<wait 'Choose Your Look', timeout=60>"
-  - '<delay 1>'
+  - wait:
+      text: 'Choose Your Look'
+      timeout: 60
+
+  - delay: 1
 
   # Accept default and continue
-  - '<shift+tab>'
-  - '<delay 1>'
-  - '<space>'
-  - '<delay 5>'
+  - hotkey:
+      modifiers: [shift]
+      key: tab
+
+  - delay: 1
+  - key: space
+  - delay: 5
 
   # ============================================
   # Stage 18: Desktop Setup Complete - Enable SSH
   # ============================================
 
   # Wait for Finder to appear (indicates desktop is ready)
-  - "<wait 'Finder', timeout=180>"
-  - '<delay 5>'
+  - wait:
+      text: 'Finder'
+      timeout: 180
+
+  - delay: 5
 
   # Click on Spotlight area (menu bar) to ensure keyboard focus
-  - '<click_at 400,1035>'
-  - '<delay 2>'
+  - click_at:
+      x: 400
+      y: 1035
+
+  - delay: 2
 
   # Wait for App Store to appear in Spotlight results area
-  - "<wait 'App Store', timeout=30>"
-  - '<delay 1>'
+  - wait:
+      text: 'App Store'
+      timeout: 30
+
+  - delay: 1
 
   # Type "terminal" to search
-  - "<type 'terminal'>"
-  - '<delay 2>'
+  - type: 'terminal'
+  - delay: 2
 
   # Wait for Terminal to appear in search results
-  - "<wait 'Terminal', timeout=30>"
-  - '<delay 1>'
+  - wait:
+      text: 'Terminal'
+      timeout: 30
+
+  - delay: 1
 
   # Launch Terminal
-  - '<enter>'
-  - '<delay 5>'
+  - key: enter
+  - delay: 5
 
   # Wait for Terminal window
-  - "<wait '80x24', timeout=30>"
-  - '<delay 2>'
+  - wait:
+      text: '80x24'
+      timeout: 30
+
+  - delay: 2
 
   # ============================================
   # Stage 19: Enable SSH (Remote Login)
   # ============================================
 
   # Enable Remote Login using launchctl
-  - '<type ''sudo sh -ec "launchctl load -w /System/Library/LaunchDaemons/ssh.plist; while ! ssh-keyscan 127.0.0.1; do echo SSH Not Ready; done"''>'
-  - '<enter>'
-  - '<delay 2>'
+  - type: 'sudo sh -ec "launchctl load -w /System/Library/LaunchDaemons/ssh.plist; while ! ssh-keyscan 127.0.0.1; do echo SSH Not Ready; done"'
+  - key: enter
+  - delay: 2
 
   # Enter password when prompted
-  - "<wait 'Password', timeout=30>"
-  - '<delay 1>'
-  - "<type 'admin'>"
-  - '<enter>'
-  - '<delay 5>'
+  - wait:
+      text: 'Password'
+      timeout: 30
+
+  - delay: 1
+  - type: 'admin'
+  - key: enter
+  - delay: 5
 
   # ============================================
   # Setup Complete!
@@ -374,7 +489,7 @@ boot_commands:
   # - No iCloud/Apple ID configured
   # - Analytics disabled
 
-  - '<delay 10>'
+  - delay: 10
 
 # Health check to verify setup was successful
 # This will SSH into the VM to confirm SSH is working
