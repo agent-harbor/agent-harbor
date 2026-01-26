@@ -71,8 +71,9 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 
     Commit: 0e304c3 - Comprehensive test coverage, 289 tests passing
 
-** MILESTONE 2: Standardize on Effect.ts for All Async [3/4]
+** MILESTONE 2: Standardize on Effect.ts for All Async [4/4] COMPLETE
    SCHEDULED: <2026-01-26>
+   CLOSED: [2026-01-26]
 
 *** DONE M2.1: Replace raw setTimeout in auto-save with Effect.ts Clock
     CLOSED: [2026-01-26]
@@ -100,13 +101,17 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
     - [X] Enhanced Clock service with setInterval/clearInterval support
     - [X] TestClock properly handles interval execution with advanceTime
 
-    Commit: TBD - All async timers now use Effect.ts Clock, 321 tests passing
+    Commit: 5da0c02 - All async timers now use Effect.ts Clock, 321 tests passing
 
-*** TODO M2.4: Verify deterministic testing with TestClock
-    - [ ] Add comprehensive auto-save tests with TestClock
-    - [ ] Test rapid typing scenario (verify single save)
-    - [ ] Test debounce timing (400ms no save, 500ms saves)
-    - [ ] Test save failure recovery
+*** DONE M2.4: Verify deterministic testing with TestClock
+    CLOSED: [2026-01-26]
+    - [X] Comprehensive auto-save tests with TestClock (11 tests in useDraftPromptAutoSave.test.ts)
+    - [X] Test rapid typing scenario - verifies single save after debounce
+    - [X] Test debounce timing - verifies 499ms no save, 500ms triggers save
+    - [X] Test save failure recovery - verifies optimistic UI updates
+    - [X] All async operations now use TestClock for deterministic testing
+
+    Verification: All tests implemented in M2.1, confirmed passing in M2.3 (321 tests)
 
 ** MILESTONE 3: Centralize I/O in Model Layer [0/4]
    SCHEDULED: <2026-01-26>
