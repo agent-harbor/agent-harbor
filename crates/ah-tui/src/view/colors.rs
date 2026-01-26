@@ -43,25 +43,3 @@ pub fn brighten_color(color: Color) -> Color {
         other => other,
     }
 }
-
-/// Blend the primary color with the surface background to produce a
-/// softer selection highlight that keeps text readable.
-///
-/// This approximates a 35% overlay of `primary` on top of `surface`
-/// for RGB colors and falls back to `primary` for named colors.
-pub fn blended_selection_bg(primary: Color, surface: Color) -> Color {
-    match (primary, surface) {
-        (Color::Rgb(pr, pg, pb), Color::Rgb(sr, sg, sb)) => {
-            // Simple integer blend: mix = primary * 0.35 + surface * 0.65
-            let mix = |p: u8, s: u8| -> u8 {
-                let p = p as u16;
-                let s = s as u16;
-                let value = (p * 35 + s * 65) / 100;
-                value.min(255) as u8
-            };
-
-            Color::Rgb(mix(pr, sr), mix(pg, sg), mix(pb, sb))
-        }
-        _ => primary,
-    }
-}

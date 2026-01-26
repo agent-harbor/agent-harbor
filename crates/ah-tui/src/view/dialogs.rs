@@ -9,7 +9,6 @@
 use ratatui::{prelude::*, widgets::*};
 
 use super::Theme;
-use super::colors::blended_selection_bg;
 use crate::view_model::settings_dialog::{
     ConfigurationScope, SettingsDialogState, SettingsTab, ShortcutEditingState,
 };
@@ -315,10 +314,12 @@ fn render_general_tab(
     for (i, (label, value, description)) in fields.iter().enumerate() {
         let is_selected = i == settings_state.general.selected_field;
 
-        let selected_bg = blended_selection_bg(theme.primary, theme.surface);
-
         let field_style = if is_selected {
-            Style::default().fg(theme.text).bg(selected_bg)
+            // Use high-contrast selection style consistent with other modals
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.primary)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text)
         };
@@ -424,10 +425,11 @@ fn render_keyboard_shortcuts_tab(
     for (i, (operation, bindings)) in sample_operations.iter().enumerate() {
         let is_selected = i == settings_state.keyboard.selected_operation;
 
-        let selected_bg = blended_selection_bg(theme.primary, theme.surface);
-
         let style = if is_selected {
-            Style::default().fg(theme.text).bg(selected_bg)
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.primary)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text)
         };
@@ -532,10 +534,11 @@ fn render_agent_settings_tab(
     for (i, (label, value, description)) in fields.iter().enumerate() {
         let is_selected = i == settings_state.agent.selected_field;
 
-        let selected_bg = blended_selection_bg(theme.primary, theme.surface);
-
         let field_style = if is_selected {
-            Style::default().fg(theme.text).bg(selected_bg)
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.primary)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text)
         };
@@ -594,8 +597,9 @@ fn render_agent_settings_tab(
 
     let mcp_field_style = if is_mcp_selected {
         Style::default()
-            .fg(theme.text)
-            .bg(blended_selection_bg(theme.primary, theme.surface))
+            .fg(theme.bg)
+            .bg(theme.primary)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.text)
     };
@@ -669,8 +673,9 @@ fn render_active_agents_tab(
 
                     let style = if is_selected {
                         Style::default()
-                            .fg(theme.text)
-                            .bg(blended_selection_bg(theme.primary, theme.surface))
+                            .fg(theme.bg)
+                            .bg(theme.primary)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.text)
                     };
@@ -700,8 +705,9 @@ fn render_active_agents_tab(
 
                     let style = if is_selected {
                         Style::default()
-                            .fg(theme.text)
-                            .bg(blended_selection_bg(theme.primary, theme.surface))
+                            .fg(theme.bg)
+                            .bg(theme.primary)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.text)
                     };
@@ -731,8 +737,9 @@ fn render_active_agents_tab(
 
                         let style = if is_selected {
                             Style::default()
-                                .fg(theme.text)
-                                .bg(blended_selection_bg(theme.primary, theme.surface))
+                                .fg(theme.bg)
+                                .bg(theme.primary)
+                                .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(theme.text)
                         };
