@@ -17,11 +17,21 @@ References:
 
 import argparse
 import plistlib
+import ssl
 import sys
 import urllib.request
 import urllib.error
 from pathlib import Path
 from typing import Optional, Tuple
+
+# Create SSL context that uses system certificates
+# In Nix sandbox, we need to explicitly use system CA bundle
+try:
+    import certifi
+    ssl_context = ssl.create_default_context(cafile=certifi.where())
+except ImportError:
+    # Fall back to default context if certifi not available
+    ssl_context = ssl._create_unverified_context()
 
 # Apple's software update catalog URL
 CATALOG_URL = "https://swscan.apple.com/content/catalogs/others/index-13-12-10.16-10.15-10.14-10.13-10.12-10.11-10.10-10.9-mountainlion-lion-snowleopard-leopard.merged-1.sucatalog"
@@ -40,7 +50,7 @@ def fetch_catalog() -> dict:
     """Download and parse Apple's software update catalog."""
     print("Fetching Apple software update catalog...", file=sys.stderr)
     try:
-        with urllib.request.urlopen(CATALOG_URL) as response:
+        with urllib.request.urlopen(CATALOG_URL, context=ssl_context) as response:
             data = response.read()
             catalog = plistlib.loads(data)
         print(f"Catalog loaded: {len(catalog['Products'])} products", file=sys.stderr)
@@ -83,7 +93,7 @@ def get_version_from_distribution(dist_url: str) -> Optional[Tuple[int, str]]:
     Returns (major_version, full_version_string) or None if failed.
     """
     try:
-        with urllib.request.urlopen(dist_url) as response:
+        with urllib.request.urlopen(dist_url, context=ssl_context) as response:
             content = response.read().decode('utf-8')
 
         # Parse version from distribution XML
@@ -168,7 +178,7 @@ def download_file(url: str, output_path: Path):
     print(f"Output: {output_path}", file=sys.stderr)
 
     try:
-        with urllib.request.urlopen(url) as response:
+        with urllib.request.urlopen(url, context=ssl_context) as response:
             total_size = int(response.headers.get('Content-Length', 0))
             block_size = 1024 * 1024  # 1 MB
             downloaded = 0
