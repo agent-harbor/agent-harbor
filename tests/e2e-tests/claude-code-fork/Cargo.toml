@@ -33,6 +33,11 @@ name = "e2e_claude_code_hooks"
 path = "tests/e2e_claude_code_hooks.rs"
 harness = true
 
+[[test]]
+name = "e2e_claude_code_resume"
+path = "tests/e2e_claude_code_resume.rs"
+harness = true
+
 [dependencies]
 ah-agents = { workspace = true }
 # Agent Harbor core
