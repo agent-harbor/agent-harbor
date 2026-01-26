@@ -8,8 +8,9 @@ set -euo pipefail
 cleanup() {
   echo "Cleaning up servers..."
   if [ -n "${SSR_PID:-}" ]; then kill $SSR_PID 2>/dev/null || true; fi
+  if [ -n "${MOCK_API_PID:-}" ]; then kill $MOCK_API_PID 2>/dev/null || true; fi
   echo "Server log files preserved at: $TEST_RUN_DIR"
-  ls -la "$TEST_RUN_DIR"/*server.log 2>/dev/null || echo "No server log files found"
+  ls -la "$TEST_RUN_DIR"/*.log 2>/dev/null || echo "No server log files found"
 }
 trap cleanup EXIT
 
@@ -21,14 +22,28 @@ mkdir -p "$TEST_RUN_DIR"
 # Kill any existing server processes
 echo "Killing any existing server processes..."
 pkill -f "yarn.*dev" || true
+pkill -f "node.*mock-api-server" || true
 sleep 2
 
-# Note: Mock server removed in M11 - E2E tests now use mocked API responses
-# or can optionally use Rust mock-agent if needed
+# Start mock API server (port 3001)
+# TODO: Replace with Rust mock-server (ah-rest-client-mock + HTTP server)
+echo "Starting mock API server..."
+QUIET_MODE=true node ./mock-api-server.js >"$TEST_RUN_DIR/mock-api-server.log" 2>&1 &
+MOCK_API_PID=$!
+echo "Started mock API server (PID: $MOCK_API_PID)"
 
-# Build and start SSR sidecar (port 3002) with quiet mode
+# Wait for mock API server to be ready
+for i in {1..10}; do
+  if curl -s http://localhost:3001/health >/dev/null 2>&1; then
+    echo "Mock API server ready!"
+    break
+  fi
+  sleep 1
+done
+
+# Start SSR sidecar (port 3002) with quiet mode
+# Note: `yarn dev` handles building automatically, no need for separate build step
 (
-  yarn workspace ah-webui-ssr-sidecar run build
   # Export PORT to ensure it's available to all child processes
   export PORT=3002
   echo "Starting SSR server..."
@@ -37,21 +52,22 @@ sleep 2
 SSR_PID=$!
 echo "Started SSR server (PID: $SSR_PID)"
 
-# Wait for SSR server port to be ready (using nc from Nix)
-# Build takes ~22s + dev server startup, so allow 60s total
+# Wait for SSR server to be ready with HTTP check
+# Dev server build + startup takes ~15-30s, so allow 60s total
 echo "Waiting for SSR server to be ready..."
 for i in {1..60}; do
-  if nc -z localhost 3002; then
+  if curl -s -o /dev/null -w "%{http_code}" http://localhost:3002/ | grep -q "200\|301\|302"; then
     echo "SSR server ready!"
     break
   fi
   sleep 1
 done
 
-if ! nc -z localhost 3002; then
+# Verify server is actually responding to HTTP requests
+if ! curl -s -o /dev/null -w "%{http_code}" http://localhost:3002/ | grep -q "200\|301\|302"; then
   echo "Timeout: SSR server not ready"
   echo "SSR server logs:"
-  head -50 "$TEST_RUN_DIR/ssr-server.log" || echo "No SSR server logs available"
+  tail -100 "$TEST_RUN_DIR/ssr-server.log" || echo "No SSR server logs available"
   exit 1
 fi
 
