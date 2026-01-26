@@ -323,6 +323,10 @@ export class LiveStore {
     this.focus = { focusedElement: 'none' };
   }
 
+  getFocusState(): FocusState {
+    return this.focus;
+  }
+
   getFooterShortcuts(): FooterShortcuts {
     if (this.focus.focusedElement === 'draft-textarea') {
       const count = this.focus.focusedDraftAgentCount ?? 1;
