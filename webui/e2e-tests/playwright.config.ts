@@ -116,6 +116,22 @@ export default defineConfig({
         },
       },
     },
+    {
+      name: 'performance-tests',
+      use: {
+        browserName: 'chromium',
+        ...devices['Desktop Chrome'],
+        baseURL: process.env.BASE_URL || 'http://localhost:3002',
+        // Force use of Nix browser for consistent performance metrics
+        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+        // Performance testing specific settings
+        screenshot: 'only-on-failure',
+        video: 'off',
+      },
+      testMatch: '**/performance-tests.spec.ts',
+      // Performance tests should run in isolation for accurate measurements
+      fullyParallel: false,
+    },
   ],
 
   /* Note: Servers are started via start-servers.sh script for reliable orchestration */
