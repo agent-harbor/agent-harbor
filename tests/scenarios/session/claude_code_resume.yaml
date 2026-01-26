@@ -1,0 +1,128 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Claude Code Session Resume Test Scenario
+#
+# This scenario tests the loadSession capability for Claude Code by splitting
+# a conversation at the sessionStart boundary:
+# - Historical events (before sessionStart): Written to session file
+# - Live events (after sessionStart): Served by LLM proxy
+#
+# The test validates that when Claude Code resumes from the generated session
+# file, its first LLM request contains the historical conversation context.
+
+name: claude_code_resume_test
+description: 'Claude Code resume test - validates session resume with historical context'
+tags:
+  - session
+  - resume
+  - claude-code
+  - integration
+
+acp:
+  capabilities:
+    loadSession: true
+
+# Timeline split:
+# - Events before sessionStart: Historical context -> session file
+# - Events after sessionStart: Live events -> proxy responses
+timeline:
+  # ========================================================================
+  # HISTORICAL EVENTS - These become the session file content
+  # ========================================================================
+
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  # User's original request
+  - userInputs:
+      - relativeTime: 0
+        input: 'List the files in the current directory'
+
+  # Assistant's response
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll list the files in the current directory for you."
+
+  # Tool execution (top-level event)
+  - agentToolUse:
+      toolName: Bash
+      args:
+        command: 'ls -la'
+      result: |
+        total 32
+        drwxr-xr-x  5 user user 4096 Jan 15 10:00 .
+        drwxr-xr-x 10 user user 4096 Jan 15 09:00 ..
+        -rw-r--r--  1 user user  256 Jan 15 10:00 README.md
+        -rw-r--r--  1 user user 1024 Jan 15 10:00 main.rs
+        drwxr-xr-x  2 user user 4096 Jan 15 10:00 src
+      status: success
+
+  # Assistant's summary
+  - llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: |
+              Here are the files in the current directory:
+              - README.md (256 bytes)
+              - main.rs (1024 bytes)
+              - src/ (directory)
+
+              The directory contains a Rust project with a README and main source file.
+
+  # ========================================================================
+  # SESSION BOUNDARY - Marks the split between historical and live events
+  # ========================================================================
+
+  - sessionStart:
+      sessionId: 'claude-code-resume-test-001'
+      expectedPromptResponse:
+        sessionId: 'claude-code-resume-test-001'
+        stopReason: end_turn
+
+  # ========================================================================
+  # LIVE EVENTS - These are served by the proxy after resume
+  # ========================================================================
+
+  # User's continuation request (first prompt after resume)
+  - userInputs:
+      - relativeTime: 0
+        input: 'Now show me the contents of main.rs'
+
+  # Assistant's response to the continuation
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll read the contents of main.rs for you."
+
+  - agentToolUse:
+      toolName: Read
+      args:
+        file_path: 'main.rs'
+      result: |
+        fn main() {
+            println!("Hello, world!");
+        }
+      status: success
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 400
+            content: |
+              Here's the content of main.rs:
+
+              ```rust
+              fn main() {
+                  println!("Hello, world!");
+              }
+              ```
+
+              This is a simple Hello World program in Rust.
+
+  - complete: true

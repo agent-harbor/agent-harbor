@@ -1360,7 +1360,6 @@ async fn e2e_claude_code_resume_fork_workflow() {
 /// This test is skipped if Claude Code binary is not available.
 /// When run, it validates that Claude Code can actually start with a resume session.
 #[test]
-#[ignore] // Run with `cargo test -- --ignored` when binary is available
 fn e2e_claude_code_resume_with_binary() {
     init_logging();
     tracing::info!("Test: e2e_claude_code_resume_with_binary");

@@ -1,0 +1,119 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Goose Session Resume Test Scenario
+#
+# This scenario tests the loadSession capability for Goose by splitting
+# a conversation at the sessionStart boundary:
+# - Historical events (before sessionStart): Written to .jsonl session file
+# - Live events (after sessionStart): Served by LLM proxy
+#
+# The test validates that when Goose resumes from the generated session file,
+# its first LLM request contains the historical conversation context.
+
+name: goose_resume_test
+description: 'Goose resume test - validates session resume with historical context'
+tags:
+  - session
+  - resume
+  - goose
+  - integration
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # ========================================================================
+  # HISTORICAL EVENTS - These become the .jsonl session file
+  # ========================================================================
+
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  # User's original request
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a new Python file called hello.py with a simple greeting'
+
+  # Assistant's response
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll create a hello.py file with a simple greeting function."
+
+  # File creation
+  - agentToolUse:
+      toolName: Write
+      args:
+        file_path: 'hello.py'
+        content: |
+          def greet(name: str) -> str:
+              """Return a greeting message for the given name."""
+              return f"Hello, {name}!"
+
+          if __name__ == "__main__":
+              print(greet("World"))
+      result: 'Successfully wrote 156 bytes to hello.py'
+      status: success
+
+  # Assistant's summary
+  - llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: |
+              I've created hello.py with:
+              - A `greet()` function that takes a name and returns a greeting
+              - A main block that prints "Hello, World!"
+
+              You can run it with `python hello.py`.
+
+  # ========================================================================
+  # SESSION BOUNDARY - Marks the split between historical and live events
+  # ========================================================================
+
+  - sessionStart:
+      sessionId: 'goose-resume-test-001'
+      expectedPromptResponse:
+        sessionId: 'goose-resume-test-001'
+        stopReason: end_turn
+
+  # ========================================================================
+  # LIVE EVENTS - These are served by the proxy after resume
+  # ========================================================================
+
+  # User's continuation request (first prompt after resume)
+  - userInputs:
+      - relativeTime: 0
+        input: 'Run the hello.py file and show me the output'
+
+  # Assistant's response to the continuation
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll run the hello.py file to show you the output."
+
+  - agentToolUse:
+      toolName: Bash
+      args:
+        command: 'python hello.py'
+      result: 'Hello, World!'
+      status: success
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 400
+            content: |
+              The output is:
+              ```
+              Hello, World!
+              ```
+
+              The program executed successfully and printed the greeting as expected.
+
+  - complete: true
