@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Phase M9 - Toast Notifications Tests
+  :next_steps: Phase M10 - SSR & Progressive Enhancement Tests
   :last_updated: 2026-01-26
-  :current_milestone: M8
+  :current_milestone: M9
   :END:
 
 * Introduction
@@ -1107,62 +1107,107 @@
 
 ** M9: Toast Notifications Tests
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Toast component implementation and tests
-    - [ ] Toast queue management
-    - [ ] Auto-dismiss after 5 seconds
-    - [ ] ARIA live regions for screen readers
-    - [ ] Position (top-right) and styling
+    - [X] Toast component implementation and tests
+    - [X] Toast queue management
+    - [X] Auto-dismiss after 5 seconds
+    - [X] ARIA live regions for screen readers
+    - [X] Position (top-right) and styling
 
 *** Verification
     - test_name: test_toast_error_red_background
+      file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies error toasts show red background
-      status: pending
+      status: passing
 
     - test_name: test_toast_success_green_background
+      file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies success toasts show green background
-      status: pending
+      status: passing
 
     - test_name: test_toast_info_blue_background
+      file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies info toasts show blue background
-      status: pending
+      status: passing
 
     - test_name: test_toast_auto_dismiss_5s
+      file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies toasts auto-dismiss after 5 seconds
-      status: pending
+      status: passing
 
     - test_name: test_toast_position_top_right
+      file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies toasts positioned in top-right corner
-      status: pending
+      status: passing
 
     - test_name: test_toast_aria_live_region
+      file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies toasts use ARIA live region for announcements
-      status: pending
+      status: passing
 
     - test_name: test_toast_queue_multiple_toasts
+      file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies multiple toasts stack in queue
-      status: pending
+      status: passing
 
     - test_name: test_toast_user_friendly_messages
+      file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies error messages user-friendly and actionable
-      status: pending
+      status: passing
 
     - test_name: test_toast_dismiss_on_click
+      file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies clicking toast dismisses it immediately
-      status: pending
+      status: passing
 
     - test_name: test_toast_non_intrusive_no_modal_block
+      file: webui/app/src/components/ui/Toast.test.tsx
       description: Verifies toasts don't block workflow (no modal overlay)
-      status: pending
+      status: passing
 
 *** Implementation Details
+    Comprehensive Toast notification system test suite with 13 tests (10 required by M9 + 3
+    additional for comprehensive coverage). Tests verify all toast variants, auto-dismiss timing,
+    manual dismiss, multiple toast stacking, and accessibility.
+
+    Key architectural decisions:
+    - Uses @solidjs/testing-library with render() and screen utilities
+    - Uses vi.useFakeTimers() for deterministic time control in auto-dismiss tests
+    - Tests cover all toast types (success, error, info, warning) with appropriate colors
+    - Auto-dismiss timing configurable via duration prop (default 5 seconds)
+    - Manual dismiss via X button always available
+    - Multiple toasts stack vertically without overlap
+    - ARIA live regions for screen reader announcements (aria-live="assertive")
+    - Non-intrusive design (no modal blocking, fixed positioning)
+
+    Toast system components:
+    - ToastContainer: Top-level container positioned top-right, manages toast list
+    - ToastItem: Individual toast with icon, message, optional action buttons, and dismiss button
+    - ToastProvider (in ToastContext): Context provider for global toast management
+    - useToast hook: Access toast system from any component
+
+    Test coverage includes:
+    - Toast variants (4 tests): error (red), success (green), info (blue), warning (yellow)
+    - Auto-dismiss behavior (2 tests): default 5s timing, custom duration timing
+    - Manual dismiss (1 test): X button click
+    - Position and layout (2 tests): top-right positioning, multiple toast stacking
+    - Accessibility (1 test): ARIA live regions and labels
+    - User-friendly messages (1 test): clear, actionable error messages
+    - Non-intrusive design (1 test): no modal blocking
+    - Toast actions (1 test): optional action buttons with callbacks
+
+    Total test suite: 231 tests passing (218 from M0-M8, 13 from M9).
 
 *** Key Source Files
+    - webui/app/src/components/ui/Toast.test.tsx - M9 comprehensive tests (13 tests)
+    - webui/app/src/components/ui/Toast.tsx - Toast component (ToastContainer, ToastItem)
+    - webui/app/src/contexts/ToastContext.tsx - Toast context provider and useToast hook
 
 *** Outstanding Tasks
+    None. M9 complete with all 10 verification tests passing plus 3 additional comprehensive tests.
 
 ** M10: SSR & Progressive Enhancement Tests
    :PROPERTIES:
