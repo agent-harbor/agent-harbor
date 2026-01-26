@@ -10,7 +10,7 @@ This document tracks the implementation status of the CLI Cloud Automation funct
 
 **Testing Strategy**: Before targeting live provider UIs, we stand up lightweight mock websites that mirror the required DOM flows. Playwright runs against these mock sites in CI to validate navigation, submission, streaming, and adapter decoding deterministically (no external network, no third-party drift). Once stable, the same flows are exercised against real providers with feature flags. Mock site assets live in `tests/tools/mock-cloud-agent-service`.
 
-**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ All chat service adapters complete (ChatGPT, Claude, Gemini, Grok, DeepSeek, Kimi, chat.z.ai). ✅ Chat export utility complete with Maildir architecture, parallel workers, incremental sync, file attachments, Canvas/Artifacts, thoughts/sources, and message threading. ✅ Live integration tests complete for all chat services (ChatGPT, Claude, Gemini, Grok, DeepSeek, Kimi, chat.z.ai). 🚧 Coding agent adapters pending (M2.C1-C5). 🚧 CLI integration pending (M3). 🚧 Hardening pending (M4).
+**Current Status**: ✅ M0 complete (including M0.1, M0.2, M0.E). ✅ M1 complete. ✅ All chat service adapters complete (ChatGPT, Claude, Gemini, Grok, DeepSeek, Kimi, chat.z.ai). ✅ Chat export utility complete with Maildir architecture, parallel workers, incremental sync, file attachments, Canvas/Artifacts, thoughts/sources, and message threading. ✅ Live integration tests complete for all chat services (ChatGPT, Claude, Gemini, Grok, DeepSeek, Kimi, chat.z.ai). ✅ Coding agent adapters complete for Jules (M2.C3) and Cursor (M2.C5). ✅ CLI integration complete (M3). 🚧 Remaining coding agents pending (M2.C1, M2.C2, M2.C4). 🚧 Hardening pending (M4).
 
 **Last Updated**: 2026-01-26
 
@@ -267,13 +267,13 @@ Each adapter has incremental milestones with automated tests. See design documen
 
 **Coding Agent Adapters (Existing)**
 
-| Milestone | Status     | Description            |
-| --------- | ---------- | ---------------------- |
-| M2.C1     | 🚧 Pending | OpenAI Codex adapter   |
-| M2.C2     | 🚧 Pending | Claude Code for Web    |
-| M2.C3     | 🚧 Pending | Google Jules adapter   |
-| M2.C4     | 🚧 Pending | GitHub Copilot adapter |
-| M2.C5     | 🚧 Pending | Cursor Web adapter     |
+| Milestone | Status      | Description            |
+| --------- | ----------- | ---------------------- |
+| M2.C1     | 🚧 Pending  | OpenAI Codex adapter   |
+| M2.C2     | 🚧 Pending  | Claude Code for Web    |
+| M2.C3     | ✅ Complete | Google Jules adapter   |
+| M2.C4     | 🚧 Pending  | GitHub Copilot adapter |
+| M2.C5     | ✅ Complete | Cursor Web adapter     |
 
 #### Phase 2.7: Chat Export Utility
 
@@ -816,9 +816,9 @@ The mock infrastructure adds maintenance burden without providing meaningful val
 
 #### Phase 3: CLI Integration
 
-| Milestone | Status     | Description                 |
-| --------- | ---------- | --------------------------- |
-| M3        | 🚧 Pending | CLI commands and monitoring |
+| Milestone | Status      | Description                 |
+| --------- | ----------- | --------------------------- |
+| M3        | ✅ Complete | CLI commands and monitoring |
 
 #### Phase 4: Hardening
 
@@ -1614,7 +1614,9 @@ pre-commit run --all-files
 | M-Export-Canvas-0–3   | ✅ Complete | 2026-01-26   |
 | M-Export-Thoughts-0–3 | ✅ Complete | 2026-01-26   |
 | M-Export-Branches-0–3 | ✅ Complete | 2026-01-26   |
-| M2.C1–C5              | 🚧 Pending  | —            |
+| M2.C1–C2, C4          | 🚧 Pending  | —            |
+| M2.C3                 | ✅ Complete | 2026-01-26   |
+| M2.C5                 | ✅ Complete | 2026-01-26   |
 | M-Live-0              | ✅ Complete | 2026-01-26   |
 | M-Live-ChatGPT        | ✅ Complete | 2026-01-26   |
 | M-Live-Claude         | ✅ Complete | 2026-01-26   |
@@ -1623,7 +1625,7 @@ pre-commit run --all-files
 | M-Live-DeepSeek       | ✅ Complete | 2026-01-26   |
 | M-Live-Kimi           | ✅ Complete | 2026-01-26   |
 | M-Live-ChatZAI        | ✅ Complete | 2026-01-26   |
-| M3                    | 🚧 Pending  | —            |
+| M3                    | ✅ Complete | 2026-01-26   |
 | M4                    | 🚧 Pending  | —            |
 
 ---
