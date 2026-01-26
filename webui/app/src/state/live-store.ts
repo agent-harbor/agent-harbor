@@ -3,14 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import {
-  apiClient,
-  type DraftTask,
-  type DraftUpdate,
-  type Session,
-  type SessionEvent,
-} from '~/lib/api';
+import { Effect } from 'effect';
+import type { DraftTask, DraftUpdate, Session, SessionEvent } from '~/lib/api';
 import { subscribeToSession as subscribeToSessionSSE } from '~/lib/sse-manager';
+import { Clock, type TimeoutHandle } from '~/services/clock';
+import { ApiClient } from '~/services/api-client';
 import {
   type DraftSaveState,
   type FocusState,
@@ -21,14 +18,15 @@ import {
   isActiveStatus,
 } from './types';
 
-type TimeoutHandle = ReturnType<typeof setTimeout> | undefined;
-
+/**
+ * LiveStore options for configuration.
+ */
 export interface LiveStoreOptions {
-  saveDebounceMs?: number; // default 500ms
-  now?: () => number; // for deterministic tests
-  setTimeoutFn?: (cb: () => void, ms: number) => any;
-  clearTimeoutFn?: (h: any) => void;
-  logger?: Pick<typeof console, 'log' | 'error' | 'warn'>;
+  /**
+   * Debounce delay in milliseconds for draft autosave.
+   * Default: 500ms
+   */
+  saveDebounceMs?: number;
 }
 
 export type FooterShortcuts = {
@@ -36,12 +34,37 @@ export type FooterShortcuts = {
   right: string;
 };
 
+/**
+ * LiveStore manages application state for sessions, drafts, and UI focus.
+ *
+ * **Architecture Pattern**: This store uses dependency injection via Effect Runtime.
+ * All external dependencies (Clock, ApiClient, SSEManager) are accessed through the runtime,
+ * making the store fully testable with mock implementations.
+ *
+ * **Production Usage**:
+ * ```typescript
+ * import { getLiveRuntime } from '~/services/runtime';
+ *
+ * const runtime = await getLiveRuntime();
+ * const store = new LiveStore(runtime);
+ * ```
+ *
+ * **Test Usage**:
+ * ```typescript
+ * import { createTestRuntime } from '~/test/TestRuntime';
+ *
+ * const { runtime, sseControl } = await createTestRuntime({
+ *   mockApiClient: { createDraft: vi.fn(), updateDraft: vi.fn() }
+ * });
+ *
+ * const store = new LiveStore(runtime);
+ * ```
+ */
 export class LiveStore {
   private readonly saveDebounceMs: number;
-  private readonly nowFn: () => number;
-  private readonly setTimeoutFn: (cb: () => void, ms: number) => any;
-  private readonly clearTimeoutFn: (h: any) => void;
-  private readonly logger: Pick<typeof console, 'log' | 'error' | 'warn'>;
+  // Store services directly to avoid Effect Runtime FiberRef complexity
+  private readonly clock: Clock;
+  private readonly apiClient: ApiClient;
 
   // Sessions state
   private sessionMap = new Map<string, SessionRecord>();
@@ -55,12 +78,22 @@ export class LiveStore {
   // Focus/UI
   private focus: FocusState = { focusedElement: 'none' };
 
-  constructor(opts?: LiveStoreOptions) {
+  /**
+   * Creates a new LiveStore instance.
+   *
+   * IMPORTANT: Due to Effect Runtime FiberRef limitations with Layer.toRuntime(),
+   * we pass services directly instead of a runtime. This avoids complex FiberRef issues.
+   *
+   * @param services - Object containing Clock and ApiClient services
+   * @param opts - Optional configuration (debounce timing, etc.)
+   */
+  constructor(
+    services: { clock: Clock; apiClient: ApiClient },
+    opts?: LiveStoreOptions,
+  ) {
     this.saveDebounceMs = opts?.saveDebounceMs ?? 500;
-    this.nowFn = opts?.now ?? Date.now;
-    this.setTimeoutFn = opts?.setTimeoutFn ?? ((cb, ms) => setTimeout(cb, ms));
-    this.clearTimeoutFn = opts?.clearTimeoutFn ?? (h => clearTimeout(h));
-    this.logger = opts?.logger ?? console;
+    this.clock = services.clock;
+    this.apiClient = services.apiClient;
   }
 
   // Initialization
@@ -119,6 +152,9 @@ export class LiveStore {
     if (!isActiveStatus(rec.session.status)) return () => {};
 
     if (!this.sseUnsubscribers.has(sessionId)) {
+      // Use the simpler callback-based SSE manager directly
+      // This avoids Effect Runtime FiberRef issues that occur with stream-based approach
+      // TODO: Migrate to Effect SSEManager in future milestone once FiberRef issues are resolved
       const unsubscribe = subscribeToSessionSSE(sessionId, (event: SessionEvent) => {
         this.applySessionEvent(sessionId, event);
       });
@@ -213,32 +249,40 @@ export class LiveStore {
   createDraft(
     draft: Omit<DraftTask, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
   ): Promise<DraftTask> {
-    return apiClient
-      .createDraft({
+    // Use ApiClient service
+    const program = Effect.gen(this, function* () {
+      const created = yield* this.apiClient.createDraft({
         prompt: draft.prompt,
         repo: draft.repo,
         agents: draft.agents,
         runtime: draft.runtime,
         delivery: draft.delivery,
-      } as any)
-      .then(created => {
-        this.drafts.set(created.id, created);
-        this.draftSaveState.set(created.id, {
-          status: 'saved',
-          lastError: null,
-          nextRequestId: 1,
-        });
-        return created;
+      } as any);
+
+      this.drafts.set(created.id, created);
+      this.draftSaveState.set(created.id, {
+        status: 'saved',
+        lastError: null,
+        nextRequestId: 1,
       });
+
+      return created;
+    });
+
+    return Effect.runPromise(program);
   }
 
   updateDraftLocal(id: string, updates: Partial<DraftUpdate>) {
     const d = this.drafts.get(id);
     if (!d) return;
+
+    // Get current time from Clock service
+    const now = Effect.runSync(this.clock.now);
+
     const updated: DraftTask = {
       ...d,
       ...(updates as any),
-      updatedAt: new Date(this.nowFn()).toISOString(),
+      updatedAt: new Date(now).toISOString(),
     };
     this.drafts.set(id, updated);
     const save = this.draftSaveState.get(id) ?? { status: 'unsaved', nextRequestId: 1 };
@@ -250,9 +294,14 @@ export class LiveStore {
     }
     this.draftSaveState.set(id, save);
 
+    // Clear existing timeout using Clock service
     const existingTimer = this.draftDebounceTimer.get(id);
-    if (existingTimer) this.clearTimeoutFn(existingTimer as any);
-    const timer = this.setTimeoutFn(() => this.flushDraftSave(id), this.saveDebounceMs);
+    if (existingTimer) {
+      Effect.runSync(this.clock.clearTimeout(existingTimer));
+    }
+
+    // Schedule new timeout using Clock service
+    const timer = Effect.runSync(this.clock.setTimeout(() => this.flushDraftSave(id), this.saveDebounceMs));
     this.draftDebounceTimer.set(id, timer);
   }
 
@@ -267,14 +316,17 @@ export class LiveStore {
     state.inFlightRequestId = requestId;
     this.draftSaveState.set(id, state);
 
+    // Use ApiClient service
+    const program = this.apiClient.updateDraft(id, {
+      prompt: draft.prompt,
+      repo: draft.repo,
+      agents: draft.agents,
+      runtime: draft.runtime,
+      delivery: draft.delivery,
+    } as any);
+
     try {
-      const res = await apiClient.updateDraft(id, {
-        prompt: draft.prompt,
-        repo: draft.repo,
-        agents: draft.agents,
-        runtime: draft.runtime,
-        delivery: draft.delivery,
-      } as any);
+      const res = await Effect.runPromise(program);
 
       const current = this.draftSaveState.get(id);
       if (!current) return;
@@ -338,9 +390,33 @@ export class LiveStore {
 }
 
 let defaultStore: LiveStore | undefined;
-export function getLiveStore(options?: LiveStoreOptions): LiveStore {
+
+/**
+ * Gets or creates the singleton LiveStore instance for production use.
+ *
+ * This function lazily creates a LiveStore instance with live services
+ * (production implementations). The instance is cached and reused across the application.
+ *
+ * For tests, create LiveStore instances directly with createTestRuntime().
+ *
+ * @param options - Optional configuration for the store
+ * @returns Promise resolving to the LiveStore instance
+ */
+export async function getLiveStore(options?: LiveStoreOptions): Promise<LiveStore> {
   if (!defaultStore) {
-    defaultStore = new LiveStore(options);
+    // Dynamically import to avoid circular dependencies
+    const { getLiveRuntime } = await import('~/services/runtime');
+    const runtime = await getLiveRuntime();
+
+    // Extract services from runtime
+    const extractProgram = Effect.gen(function* () {
+      const clock = yield* Clock;
+      const apiClient = yield* ApiClient;
+      return { clock, apiClient };
+    });
+
+    const services = await Effect.runPromise(Effect.provide(extractProgram, runtime));
+    defaultStore = new LiveStore(services, options);
   }
   return defaultStore;
 }

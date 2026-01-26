@@ -4,6 +4,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { createTestRuntime } from '~/test/TestRuntime';
 
 const hoisted = vi.hoisted(() => ({
   subscribeSpy: vi.fn((_: string, __: (e: any) => void) => () => {}),
@@ -20,8 +21,9 @@ describe('LiveStore - SSE connection deduplication', () => {
     hoisted.subscribeSpy.mockClear();
   });
 
-  it('opens only one SSE connection per session', () => {
-    const store = new LiveStore();
+  it('opens only one SSE connection per session', async () => {
+    const services = await createTestRuntime();
+    const store = new LiveStore(services);
     store.initialize({
       sessions: [
         {

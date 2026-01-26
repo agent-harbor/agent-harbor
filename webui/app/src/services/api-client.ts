@@ -161,7 +161,7 @@ export class ApiClient extends Context.Tag('ApiClient')<ApiClient, ApiClient>() 
  * @param client - The REST client to wrap
  * @returns ApiClient service implementation
  */
-function createApiClientService(client: typeof defaultApiClient) {
+export function createApiClientService(client: typeof defaultApiClient) {
   const service = {
     createTask: (data: CreateTaskRequest) =>
       Effect.tryPromise({

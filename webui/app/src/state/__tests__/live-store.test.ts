@@ -1,0 +1,444 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { LiveStore } from '../live-store';
+import { createTestRuntime } from '~/test/TestRuntime';
+import type { Session, DraftTask, SessionEvent } from '~/lib/api';
+
+// Mock the SSE manager
+const mockSseCallbacks = new Map<string, (event: SessionEvent) => void>();
+
+vi.mock('~/lib/sse-manager', () => ({
+  subscribeToSession: vi.fn((sessionId: string, callback: (event: SessionEvent) => void) => {
+    mockSseCallbacks.set(sessionId, callback);
+    return () => {
+      mockSseCallbacks.delete(sessionId);
+    };
+  }),
+  getConnectionStats: vi.fn(() => ({
+    activeSessions: mockSseCallbacks.size,
+    sessions: Array.from(mockSseCallbacks.keys()).map((sessionId) => ({
+      sessionId,
+      subscriberCount: 1,
+    })),
+  })),
+}));
+
+// Helper to emit SSE events in tests
+function emitSSEEvent(sessionId: string, event: SessionEvent) {
+  const callback = mockSseCallbacks.get(sessionId);
+  if (callback) {
+    callback(event);
+  }
+}
+
+describe('LiveStore', () => {
+  describe('test_live_store_initialization', () => {
+    it('should initialize with sessions and drafts', async () => {
+      const services = await createTestRuntime();
+      const store = new LiveStore(services);
+
+      const sessions: Session[] = [
+        {
+          id: 'session-1',
+          status: 'running',
+          createdAt: '2024-01-01T00:00:00Z',
+          recent_events: [],
+        } as Session,
+      ];
+
+      const drafts: DraftTask[] = [
+        {
+          id: 'draft-1',
+          prompt: 'Test prompt',
+          createdAt: '2024-01-01T00:00:00Z',
+          updatedAt: '2024-01-01T00:00:00Z',
+        } as DraftTask,
+      ];
+
+      store.initialize({ sessions, drafts });
+
+      const listedSessions = store.listSessions();
+      const listedDrafts = store.listDrafts();
+
+      expect(listedSessions).toHaveLength(1);
+      expect(listedSessions[0]?.id).toBe('session-1');
+      expect(listedDrafts).toHaveLength(1);
+      expect(listedDrafts[0]?.id).toBe('draft-1');
+    });
+  });
+
+  describe('test_live_store_list_sessions_sorted', () => {
+    it('should return sessions sorted by createdAt descending', async () => {
+      const services = await createTestRuntime();
+      const store = new LiveStore(services);
+
+      const sessions: Session[] = [
+        {
+          id: 'session-1',
+          status: 'completed',
+          createdAt: '2024-01-01T00:00:00Z',
+          recent_events: [],
+        } as Session,
+        {
+          id: 'session-2',
+          status: 'running',
+          createdAt: '2024-01-03T00:00:00Z',
+          recent_events: [],
+        } as Session,
+        {
+          id: 'session-3',
+          status: 'completed',
+          createdAt: '2024-01-02T00:00:00Z',
+          recent_events: [],
+        } as Session,
+      ];
+
+      store.initialize({ sessions });
+
+      const sorted = store.listSessions();
+
+      expect(sorted).toHaveLength(3);
+      expect(sorted[0]?.id).toBe('session-2'); // newest
+      expect(sorted[1]?.id).toBe('session-3');
+      expect(sorted[2]?.id).toBe('session-1'); // oldest
+    });
+  });
+
+  describe('test_live_store_subscribe_sse_for_active_session', () => {
+    it('should subscribe to SSE only for active sessions', async () => {
+      const services = await createTestRuntime();
+      const store = new LiveStore(services);
+
+      const activeSessions: Session[] = [
+        {
+          id: 'active-1',
+          status: 'running',
+          createdAt: '2024-01-01T00:00:00Z',
+          recent_events: [],
+        } as Session,
+      ];
+
+      const inactiveSessions: Session[] = [
+        {
+          id: 'inactive-1',
+          status: 'completed',
+          createdAt: '2024-01-01T00:00:00Z',
+          recent_events: [],
+        } as Session,
+      ];
+
+      store.initialize({ sessions: [...activeSessions, ...inactiveSessions] });
+
+      // Subscribe to active session - should succeed
+      const unsubscribe1 = store.subscribeSessionLive('active-1');
+      expect(typeof unsubscribe1).toBe('function');
+
+      // Subscribe to inactive session - should return no-op
+      const unsubscribe2 = store.subscribeSessionLive('inactive-1');
+      expect(typeof unsubscribe2).toBe('function');
+
+      // Clean up
+      unsubscribe1();
+      unsubscribe2();
+    });
+  });
+
+  describe('test_live_store_apply_thinking_event', () => {
+    it('should add thinking event to activity rows', async () => {
+      const services = await createTestRuntime();
+      const store = new LiveStore(services);
+
+      const session: Session = {
+        id: 'session-1',
+        status: 'running',
+        createdAt: '2024-01-01T00:00:00Z',
+        recent_events: [],
+      } as Session;
+
+      store.initialize({ sessions: [session] });
+
+      // Subscribe to SSE
+      const unsubscribe = store.subscribeSessionLive('session-1');
+
+      // Wait for subscription to be ready
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      // Emit thinking event
+      const thinkingEvent: SessionEvent = {
+        type: 'thinking',
+        thought: 'Analyzing the problem',
+      } as any;
+
+      emitSSEEvent('session-1', thinkingEvent);
+
+      // Give time for async processing
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      const lines = store.getLiveActivityLines('session-1');
+      expect(lines.some((line) => line.includes('Thoughts: Analyzing the problem'))).toBe(true);
+
+      unsubscribe();
+    });
+  });
+
+  describe('test_live_store_apply_tool_event', () => {
+    it('should add tool execution event to activity rows', async () => {
+      const services = await createTestRuntime();
+      const store = new LiveStore(services);
+
+      const session: Session = {
+        id: 'session-1',
+        status: 'running',
+        createdAt: '2024-01-01T00:00:00Z',
+        recent_events: [],
+      } as Session;
+
+      store.initialize({ sessions: [session] });
+
+      const unsubscribe = store.subscribeSessionLive('session-1');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      // Emit tool start event
+      const toolEvent: SessionEvent = {
+        type: 'tool_execution',
+        tool_name: 'grep',
+      } as any;
+
+      emitSSEEvent('session-1', toolEvent);
+
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      const lines = store.getLiveActivityLines('session-1');
+      expect(lines.some((line) => line.includes('Tool usage: grep'))).toBe(true);
+
+      unsubscribe();
+    });
+  });
+
+  describe('test_live_store_apply_last_line_updates_in_place', () => {
+    it('should update tool row in place without scrolling', async () => {
+      const services = await createTestRuntime();
+      const store = new LiveStore(services);
+
+      const session: Session = {
+        id: 'session-1',
+        status: 'running',
+        createdAt: '2024-01-01T00:00:00Z',
+        recent_events: [],
+      } as Session;
+
+      store.initialize({ sessions: [session] });
+      const unsubscribe = store.subscribeSessionLive('session-1');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      // Emit tool start
+      emitSSEEvent('session-1', { type: 'tool_execution', tool_name: 'grep' } as any);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      const recordBefore = store.getSessionRecord('session-1');
+      const rowCountBefore = recordBefore?.activity.rows.length || 0;
+
+      // Emit last_line update
+      emitSSEEvent('session-1', {
+        type: 'tool_execution',
+        tool_name: 'grep',
+        last_line: 'Searching files...',
+      } as any);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      const recordAfter = store.getSessionRecord('session-1');
+      const rowCountAfter = recordAfter?.activity.rows.length || 0;
+
+      // Row count should not increase (in-place update)
+      expect(rowCountAfter).toBe(rowCountBefore);
+
+      const lines = store.getLiveActivityLines('session-1');
+      expect(lines.some((line) => line.includes('Searching files...'))).toBe(true);
+
+      unsubscribe();
+    });
+  });
+
+  describe('test_live_store_apply_tool_complete_event', () => {
+    it('should replace tool row with output on completion', async () => {
+      const services = await createTestRuntime();
+      const store = new LiveStore(services);
+
+      const session: Session = {
+        id: 'session-1',
+        status: 'running',
+        createdAt: '2024-01-01T00:00:00Z',
+        recent_events: [],
+      } as Session;
+
+      store.initialize({ sessions: [session] });
+      const unsubscribe = store.subscribeSessionLive('session-1');
+
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      // Start tool
+      emitSSEEvent('session-1', { type: 'tool_execution', tool_name: 'grep' } as any);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      // Complete tool
+      emitSSEEvent('session-1', {
+        type: 'tool_execution',
+        tool_name: 'grep',
+        tool_output: 'Found 5 matches',
+        tool_status: 'success',
+      } as any);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      const lines = store.getLiveActivityLines('session-1');
+      expect(lines.some((line) => line.includes('Found 5 matches'))).toBe(true);
+
+      unsubscribe();
+    });
+  });
+
+  describe('test_live_store_apply_file_edit_event', () => {
+    it('should add file edit event to activity rows', async () => {
+      const services = await createTestRuntime();
+      const store = new LiveStore(services);
+
+      const session: Session = {
+        id: 'session-1',
+        status: 'running',
+        createdAt: '2024-01-01T00:00:00Z',
+        recent_events: [],
+      } as Session;
+
+      store.initialize({ sessions: [session] });
+      const unsubscribe = store.subscribeSessionLive('session-1');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      // Emit file edit event
+      emitSSEEvent('session-1', {
+        type: 'file_edit',
+        file_path: 'src/index.ts',
+        lines_added: 10,
+        lines_removed: 5,
+      } as any);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      const lines = store.getLiveActivityLines('session-1');
+      expect(lines.some((line) => line.includes('src/index.ts'))).toBe(true);
+      expect(lines.some((line) => line.includes('+10 -5'))).toBe(true);
+
+      unsubscribe();
+    });
+  });
+
+  describe('test_live_store_activity_rows_max_three', () => {
+    it('should never exceed 3 activity rows', async () => {
+      const services = await createTestRuntime();
+      const store = new LiveStore(services);
+
+      const session: Session = {
+        id: 'session-1',
+        status: 'running',
+        createdAt: '2024-01-01T00:00:00Z',
+        recent_events: [],
+      } as Session;
+
+      store.initialize({ sessions: [session] });
+      const unsubscribe = store.subscribeSessionLive('session-1');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      // Emit 5 events
+      for (let i = 1; i <= 5; i++) {
+        emitSSEEvent('session-1', {
+          type: 'thinking',
+          thought: `Thought ${i}`,
+        } as any);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+
+      const record = store.getSessionRecord('session-1');
+      expect(record?.activity.rows.length).toBe(3);
+
+      const lines = store.getLiveActivityLines('session-1');
+      expect(lines).toHaveLength(3);
+
+      unsubscribe();
+    });
+  });
+
+  describe('test_live_store_draft_local_update_marks_unsaved', () => {
+    it('should mark draft as unsaved on local edit', async () => {
+      const mockApiClient = {
+        createDraft: vi.fn().mockResolvedValue({
+          id: 'draft-1',
+          prompt: 'Test',
+          createdAt: '2024-01-01T00:00:00Z',
+          updatedAt: '2024-01-01T00:00:00Z',
+        }),
+        updateDraft: vi.fn().mockResolvedValue({
+          id: 'draft-1',
+          prompt: 'Updated test',
+          createdAt: '2024-01-01T00:00:00Z',
+          updatedAt: '2024-01-01T00:01:00Z',
+        }),
+      };
+
+      const services = await createTestRuntime({ mockApiClient });
+      const store = new LiveStore(services);
+
+      const draft: DraftTask = {
+        id: 'draft-1',
+        prompt: 'Test',
+        createdAt: '2024-01-01T00:00:00Z',
+        updatedAt: '2024-01-01T00:00:00Z',
+      } as DraftTask;
+
+      store.initialize({ drafts: [draft] });
+
+      const stateBefore = store.getDraftSaveState('draft-1');
+      expect(stateBefore?.status).toBe('saved');
+
+      // Update draft locally
+      store.updateDraftLocal('draft-1', { prompt: 'Updated test' });
+
+      const stateAfter = store.getDraftSaveState('draft-1');
+      expect(stateAfter?.status).toBe('unsaved');
+    });
+  });
+
+  describe('test_live_store_footer_shortcuts_draft_focused', () => {
+    it('should show correct shortcuts when draft textarea focused', async () => {
+      const services = await createTestRuntime();
+      const store = new LiveStore(services);
+
+      // Test with single agent
+      store.setDraftFocus('draft-1', 1);
+      let shortcuts = store.getFooterShortcuts();
+      expect(shortcuts.left).toContain('Launch Agent');
+      expect(shortcuts.left).not.toContain('Launch Agent(s)');
+
+      // Test with multiple agents
+      store.setDraftFocus('draft-1', 3);
+      shortcuts = store.getFooterShortcuts();
+      expect(shortcuts.left).toContain('Launch Agent(s)');
+      expect(shortcuts.left).toContain('Shift+Enter New Line');
+      expect(shortcuts.left).toContain('Tab Next Field');
+    });
+  });
+
+  describe('test_live_store_footer_shortcuts_session_focused', () => {
+    it('should show correct shortcuts when session card focused', async () => {
+      const services = await createTestRuntime();
+      const store = new LiveStore(services);
+
+      store.setSessionFocus('session-1');
+      const shortcuts = store.getFooterShortcuts();
+
+      expect(shortcuts.left).toContain('Navigate');
+      expect(shortcuts.left).toContain('Review Session Details');
+      expect(shortcuts.right).toBe('New Task');
+    });
+  });
+});

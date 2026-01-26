@@ -94,7 +94,7 @@ const NextTimeoutId = FiberRef.unsafeMake<number>(1);
  * TestClock implementation for deterministic testing.
  * Time is managed via FiberRef and advanced explicitly via advanceTime.
  */
-const TestClockImpl = {
+export const TestClockImpl = {
   now: FiberRef.get(TestTime),
   setTimeout: (callback: () => void, delayMs: number) =>
     Effect.gen(function* () {
