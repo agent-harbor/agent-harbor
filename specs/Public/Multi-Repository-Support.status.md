@@ -1112,6 +1112,23 @@ This status document tracks the implementation of multi-repository support in Ag
 - Should we support workspace-level repository groups?
   - _Decision_: Yes, but defer to Phase 8 (future)
 
+### Architectural Decisions
+
+#### `ah-repo` vs `ah-repo-providers` Consolidation
+
+- **Question**: Should we consolidate `ah-repo` into `ah-repo-providers` to reduce crate count?
+- **Decision**: No, keep both crates due to circular dependency constraints.
+- **Rationale**:
+  - `ah-repo-providers` depends on `ah-core` (for `RepositoryProvider` trait)
+  - `ah-core/repository.rs` uses `VcsRepo` from `ah-repo` for its VCS cache
+  - Moving `VcsRepo` to `ah-repo-providers` would create a cycle: `ah-repo-providers` → `ah-core` → `ah-repo-providers`
+- **Current Architecture**:
+  - `ah-repo`: Low-level VCS operations (VcsRepo, VcsType, VcsError)
+  - `ah-repo-providers`: Repository discovery + re-exports from `ah-repo`
+  - Consumers use `ah-repo-providers` as a single dependency for all repository operations
+- **Documentation**: See [docs/ah-repo-consolidation-plan.md](../../docs/ah-repo-consolidation-plan.md) for full analysis
+- **Date**: 2026-01-26
+
 ### Future Enhancements (Post-Phase 7)
 
 - Multi-repository tasks (execute across multiple repos)
@@ -1125,6 +1142,7 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ## Change Log
 
-| Date       | Change                          | Author       |
-| ---------- | ------------------------------- | ------------ |
-| 2026-01-19 | Initial status document created | AI Assistant |
+| Date       | Change                                                                         | Author       |
+| ---------- | ------------------------------------------------------------------------------ | ------------ |
+| 2026-01-26 | Added architectural decision: keep `ah-repo` separate from `ah-repo-providers` | AI Assistant |
+| 2026-01-19 | Initial status document created                                                | AI Assistant |
