@@ -162,6 +162,11 @@ name = "rest_harness_real_agent"
 path = "tests/rest_harness_real_agent.rs"
 harness = true
 
+[[test]]
+name = "event_capture"
+path = "tests/event_capture.rs"
+harness = true
+
 [dependencies]
 # ACP protocol support
 agent-client-protocol = { workspace = true }

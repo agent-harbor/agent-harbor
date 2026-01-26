@@ -20,6 +20,7 @@ pub mod error;
 pub mod local_branches_enumerator;
 pub mod local_repositories_enumerator;
 pub mod local_task_manager;
+pub mod observed_events;
 pub mod push;
 pub mod remote_branches_enumerator;
 pub mod remote_repositories_enumerator;
@@ -127,3 +128,12 @@ pub use local_branches_enumerator::LocalBranchesEnumerator;
 
 /// Remote branch enumerator implementation.
 pub use remote_branches_enumerator::RemoteBranchesEnumerator;
+
+/// ACP event capture infrastructure for observing tool executions.
+///
+/// This module provides data structures for capturing and recording tool execution
+/// events when Agent Harbor acts as the ACP client (executing tools on behalf of agents).
+pub use observed_events::{
+    AgentType, FileModificationType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
+    SessionMetadata, ToolResult,
+};
