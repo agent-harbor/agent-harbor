@@ -26,8 +26,12 @@
       inherit (pkgs.stdenv.hostPlatform) isLinux;
 
       # YAML automation engine from nixos-modules (Linux-only)
+      nixosModulesPackages = inputs'.nixos-modules.packages or { };
       yaml-automation-runner =
-        if isLinux then inputs'.nixos-modules.packages.yaml-automation-runner else null;
+        if isLinux && nixosModulesPackages ? yaml-automation-runner then
+          nixosModulesPackages.yaml-automation-runner
+        else
+          null;
 
       # VM image fetchers for multi-OS testing
       isoFetchers = import ./lib/iso-fetchers.nix {
@@ -104,7 +108,7 @@
       # macOS VM builders for multi-OS testing (Linux only - requires KVM)
       # Uses OpenCore bootloader and YAML automation for OOBE
       darwinVMBuilder =
-        if isLinux then
+        if isLinux && yaml-automation-runner != null then
           import ./builders/darwin {
             inherit pkgs;
             lib = pkgs.lib;
