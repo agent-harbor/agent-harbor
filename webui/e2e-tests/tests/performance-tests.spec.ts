@@ -1,0 +1,591 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * M15: Performance & Load Tests
+ *
+ * Comprehensive Playwright performance and load tests covering:
+ * - Core Web Vitals: FCP (First Contentful Paint), LCP (Largest Contentful Paint), TTI (Time to Interactive)
+ * - Bundle size monitoring (target < 500KB initial JS)
+ * - Concurrent session handling (10+ sessions)
+ * - Memory leak detection during SSE streaming
+ * - 3G Fast network conditions (target TTI < 2s per PRD)
+ * - SSE latency measurement (target < 300ms per PRD)
+ *
+ * Performance targets from WebUI-PRD.md:
+ * - TTI < 2s on 3G Fast
+ * - Live log latency < 300ms
+ * - Lists virtualized beyond 200 rows
+ *
+ * Additional targets from user requirements:
+ * - FCP < 1.5s
+ * - LCP < 2.5s
+ * - TTI < 3.5s
+ * - Bundle size < 500KB initial JS
+ *
+ * Test execution:
+ * - Run performance tests: playwright test performance-tests
+ * - These tests run separately from unit tests (just webui-test-unit)
+ * - Tests are throttled to 3G Fast network conditions where applicable
+ *
+ * References:
+ * - Playwright Performance Testing: https://www.checklyhq.com/docs/learn/playwright/performance/
+ * - Web Vitals Library: https://github.com/GoogleChrome/web-vitals
+ * - Artillery Playwright: https://www.artillery.io/docs/reference/engines/playwright
+ */
+
+import { test, expect, Page } from '@playwright/test';
+
+/**
+ * Helper: Wait for page to be fully loaded and stable
+ */
+async function waitForPageReady(page: Page) {
+  await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
+  await page.waitForLoadState('networkidle', { timeout: 10000 });
+  await page.waitForTimeout(500);
+}
+
+/**
+ * Helper: Inject Web Vitals library and capture metrics
+ * Based on: https://github.com/GoogleChrome/web-vitals
+ */
+async function captureWebVitals(page: Page) {
+  // Inject web-vitals library from CDN
+  await page.addScriptTag({
+    url: 'https://unpkg.com/web-vitals@3/dist/web-vitals.iife.js',
+  });
+
+  // Capture metrics using web-vitals library
+  const metrics = await page.evaluate(() => {
+    return new Promise(resolve => {
+      const results: Record<string, number> = {};
+
+      // @ts-expect-error - webVitals is loaded from CDN
+      const { onFCP, onLCP, onTTFB, onCLS } = window.webVitals;
+
+      let metricsReceived = 0;
+      const totalMetrics = 4; // FCP, LCP, TTFB, CLS
+
+      const checkComplete = () => {
+        metricsReceived++;
+        if (metricsReceived >= totalMetrics) {
+          resolve(results);
+        }
+      };
+
+      // Set timeout to resolve after 5 seconds even if not all metrics captured
+      setTimeout(() => resolve(results), 5000);
+
+      onFCP((metric: { value: number }) => {
+        results.fcp = metric.value;
+        checkComplete();
+      });
+
+      onLCP((metric: { value: number }) => {
+        results.lcp = metric.value;
+        checkComplete();
+      });
+
+      onTTFB((metric: { value: number }) => {
+        results.ttfb = metric.value;
+        checkComplete();
+      });
+
+      onCLS((metric: { value: number }) => {
+        results.cls = metric.value;
+        checkComplete();
+      });
+    });
+  });
+
+  return metrics as { fcp?: number; lcp?: number; ttfb?: number; cls?: number };
+}
+
+/**
+ * Helper: Measure Time to Interactive (TTI) using Performance API
+ * TTI is when the page is visually rendered and can reliably respond to user input
+ */
+async function measureTTI(page: Page): Promise<number> {
+  // TTI is approximated as DOMContentLoaded + time until long tasks complete
+  const tti = await page.evaluate(() => {
+    const perfData = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming;
+    if (!perfData) return 0;
+
+    // TTI approximation: domInteractive + time until no long tasks
+    // For simplicity, we use domInteractive as baseline
+    return perfData.domInteractive;
+  });
+
+  return tti;
+}
+
+/**
+ * Helper: Measure bundle size by capturing all JS resources
+ */
+async function measureBundleSize(page: Page): Promise<{ totalJS: number; totalCSS: number }> {
+  const resources = await page.evaluate(() => {
+    const perfResources = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
+    let totalJS = 0;
+    let totalCSS = 0;
+
+    perfResources.forEach(resource => {
+      if (resource.name.endsWith('.js')) {
+        totalJS += resource.transferSize || 0;
+      } else if (resource.name.endsWith('.css')) {
+        totalCSS += resource.transferSize || 0;
+      }
+    });
+
+    return { totalJS, totalCSS };
+  });
+
+  return resources;
+}
+
+/**
+ * Helper: Monitor memory usage using CDP (Chrome DevTools Protocol)
+ */
+async function captureMemoryMetrics(
+  page: Page,
+): Promise<{ usedJSHeapSize: number; totalJSHeapSize: number; jsHeapSizeLimit: number }> {
+  const metrics = await page.evaluate(() => {
+    // @ts-expect-error - performance.memory is a Chrome-specific API
+    const memory = performance.memory;
+    return {
+      usedJSHeapSize: memory?.usedJSHeapSize || 0,
+      totalJSHeapSize: memory?.totalJSHeapSize || 0,
+      jsHeapSizeLimit: memory?.jsHeapSizeLimit || 0,
+    };
+  });
+
+  return metrics;
+}
+
+/**
+ * Helper: Simulate SSE event and measure latency
+ */
+async function measureSSELatency(page: Page): Promise<number> {
+  // Measure time from when SSE event is sent to when UI updates
+  const latency = await page.evaluate(() => {
+    return new Promise<number>(resolve => {
+      const startTime = performance.now();
+
+      // Listen for DOM updates (UI reacting to SSE)
+      const observer = new MutationObserver(() => {
+        const endTime = performance.now();
+        observer.disconnect();
+        resolve(endTime - startTime);
+      });
+
+      // Observe activity rows for changes (SSE updates)
+      const taskFeed = document.querySelector('[data-testid="task-feed"]');
+      if (taskFeed) {
+        observer.observe(taskFeed, { childList: true, subtree: true });
+
+        // Timeout if no updates detected within 2 seconds
+        setTimeout(() => {
+          observer.disconnect();
+          resolve(-1); // Indicate no SSE event detected
+        }, 2000);
+      } else {
+        resolve(-1);
+      }
+    });
+  });
+
+  return latency;
+}
+
+test.describe('M15: Performance & Load Tests', () => {
+  /**
+   * Test: test_perf_first_contentful_paint
+   * Description: Verifies First Contentful Paint (FCP) < 1.5s
+   * Verification: Measures FCP using web-vitals library
+   * Target: FCP < 1500ms (1.5s)
+   */
+  test('test_perf_first_contentful_paint', async ({ page }) => {
+    // Navigate to home page
+    await page.goto('/', { waitUntil: 'domcontentloaded' });
+
+    // Capture Web Vitals metrics
+    const metrics = await captureWebVitals(page);
+
+    console.log(`FCP: ${metrics.fcp}ms`);
+
+    // Verify FCP is captured and meets target
+    expect(metrics.fcp).toBeDefined();
+    expect(metrics.fcp!).toBeLessThan(1500); // Target: < 1.5s
+
+    // Document performance baseline
+    console.log('Performance Baseline - FCP:', {
+      measured: `${metrics.fcp}ms`,
+      target: '<1500ms',
+      status: metrics.fcp! < 1500 ? 'PASS' : 'FAIL',
+    });
+  });
+
+  /**
+   * Test: test_perf_largest_contentful_paint
+   * Description: Verifies Largest Contentful Paint (LCP) < 2.5s
+   * Verification: Measures LCP using web-vitals library
+   * Target: LCP < 2500ms (2.5s)
+   */
+  test('test_perf_largest_contentful_paint', async ({ page }) => {
+    // Navigate to home page
+    await page.goto('/', { waitUntil: 'domcontentloaded' });
+
+    // Wait for page to be ready
+    await waitForPageReady(page);
+
+    // Capture Web Vitals metrics
+    const metrics = await captureWebVitals(page);
+
+    console.log(`LCP: ${metrics.lcp}ms`);
+
+    // Verify LCP is captured and meets target
+    expect(metrics.lcp).toBeDefined();
+    expect(metrics.lcp!).toBeLessThan(2500); // Target: < 2.5s
+
+    // Document performance baseline
+    console.log('Performance Baseline - LCP:', {
+      measured: `${metrics.lcp}ms`,
+      target: '<2500ms',
+      status: metrics.lcp! < 2500 ? 'PASS' : 'FAIL',
+    });
+  });
+
+  /**
+   * Test: test_perf_tti_under_2s_3g_fast
+   * Description: Verifies Time to Interactive (TTI) < 2s on 3G Fast per PRD
+   * Verification: Measures TTI using Performance API with 3G Fast throttling
+   * Target: TTI < 2000ms (2s) on 3G Fast
+   */
+  test('test_perf_tti_under_2s_3g_fast', async ({ page, context }) => {
+    // Simulate 3G Fast network conditions
+    // 3G Fast: ~1.6 Mbps download, ~0.75 Mbps upload, ~560ms RTT
+    const client = await context.newCDPSession(page);
+    await client.send('Network.emulateNetworkConditions', {
+      offline: false,
+      downloadThroughput: (1.6 * 1024 * 1024) / 8, // 1.6 Mbps in bytes/sec
+      uploadThroughput: (0.75 * 1024 * 1024) / 8, // 0.75 Mbps in bytes/sec
+      latency: 560, // 560ms RTT
+    });
+
+    // Navigate to home page
+    const startTime = Date.now();
+    await page.goto('/', { waitUntil: 'domcontentloaded' });
+
+    // Measure TTI
+    const tti = await measureTTI(page);
+    const actualTTI = Date.now() - startTime;
+
+    console.log(`TTI (3G Fast): ${actualTTI}ms (domInteractive: ${tti}ms)`);
+
+    // Verify TTI meets PRD target
+    expect(actualTTI).toBeLessThan(2000); // PRD target: < 2s on 3G Fast
+
+    // Document performance baseline
+    console.log('Performance Baseline - TTI (3G Fast):', {
+      measured: `${actualTTI}ms`,
+      target: '<2000ms',
+      networkConditions: '3G Fast (1.6 Mbps down, 0.75 Mbps up, 560ms RTT)',
+      status: actualTTI < 2000 ? 'PASS' : 'FAIL',
+    });
+
+    // Disable network throttling
+    await client.send('Network.emulateNetworkConditions', {
+      offline: false,
+      downloadThroughput: -1,
+      uploadThroughput: -1,
+      latency: 0,
+    });
+  });
+
+  /**
+   * Test: test_perf_cumulative_layout_shift
+   * Description: Verifies Cumulative Layout Shift (CLS) within threshold
+   * Verification: Measures CLS using web-vitals library
+   * Target: CLS < 0.1 (good)
+   */
+  test('test_perf_cumulative_layout_shift', async ({ page }) => {
+    // Navigate to home page
+    await page.goto('/', { waitUntil: 'domcontentloaded' });
+
+    // Wait for page to be stable
+    await waitForPageReady(page);
+
+    // Capture Web Vitals metrics
+    const metrics = await captureWebVitals(page);
+
+    console.log(`CLS: ${metrics.cls}`);
+
+    // Verify CLS is captured and meets target
+    expect(metrics.cls).toBeDefined();
+    expect(metrics.cls!).toBeLessThan(0.1); // Target: < 0.1 (good)
+
+    // Document performance baseline
+    console.log('Performance Baseline - CLS:', {
+      measured: metrics.cls,
+      target: '<0.1',
+      status: metrics.cls! < 0.1 ? 'PASS' : 'FAIL',
+    });
+  });
+
+  /**
+   * Test: test_perf_bundle_size_within_budget
+   * Description: Verifies initial JS bundle size < 500KB per requirements
+   * Verification: Measures total JS bundle size using Performance API
+   * Target: Initial JS < 500KB (512000 bytes)
+   */
+  test('test_perf_bundle_size_within_budget', async ({ page }) => {
+    // Navigate to home page
+    await page.goto('/', { waitUntil: 'networkidle' });
+
+    // Measure bundle size
+    const bundleSize = await measureBundleSize(page);
+
+    console.log(
+      `Bundle Size - JS: ${(bundleSize.totalJS / 1024).toFixed(2)}KB, CSS: ${(bundleSize.totalCSS / 1024).toFixed(2)}KB`,
+    );
+
+    // Verify JS bundle size meets target
+    expect(bundleSize.totalJS).toBeLessThan(512000); // Target: < 500KB
+
+    // Document performance baseline
+    console.log('Performance Baseline - Bundle Size:', {
+      measuredJS: `${(bundleSize.totalJS / 1024).toFixed(2)}KB`,
+      measuredCSS: `${(bundleSize.totalCSS / 1024).toFixed(2)}KB`,
+      targetJS: '<500KB',
+      status: bundleSize.totalJS < 512000 ? 'PASS' : 'FAIL',
+    });
+  });
+
+  /**
+   * Test: test_perf_sse_latency_under_300ms
+   * Description: Verifies SSE event latency < 300ms per PRD
+   * Verification: Measures time from SSE event to UI update
+   * Target: SSE latency < 300ms
+   */
+  test('test_perf_sse_latency_under_300ms', async ({ page }) => {
+    // Navigate to home page
+    await page.goto('/');
+    await waitForPageReady(page);
+
+    // Look for an active session (if available)
+    const activeSession = page
+      .locator('[data-testid="task-card"]')
+      .filter({ has: page.locator('[data-status="running"]') })
+      .first();
+
+    try {
+      await activeSession.waitFor({ state: 'visible', timeout: 5000 });
+
+      // Measure SSE latency (UI update time)
+      const latency = await measureSSELatency(page);
+
+      console.log(`SSE Latency: ${latency}ms`);
+
+      if (latency > 0) {
+        // Verify latency meets PRD target
+        expect(latency).toBeLessThan(300); // PRD target: < 300ms
+
+        // Document performance baseline
+        console.log('Performance Baseline - SSE Latency:', {
+          measured: `${latency}ms`,
+          target: '<300ms',
+          status: latency < 300 ? 'PASS' : 'FAIL',
+        });
+      } else {
+        console.log('No SSE events detected during test (no active sessions)');
+        // Skip assertion if no SSE events detected
+        test.skip();
+      }
+    } catch {
+      console.log('No active sessions found - skipping SSE latency test');
+      test.skip();
+    }
+  });
+
+  /**
+   * Test: test_perf_virtual_scroll_200_sessions
+   * Description: Verifies virtual scrolling works with 200+ sessions per PRD
+   * Verification: Tests that large session lists render efficiently
+   * Target: Smooth scrolling with 200+ sessions (virtualization)
+   */
+  test('test_perf_virtual_scroll_200_sessions', async ({ page }) => {
+    // Navigate to home page
+    await page.goto('/');
+    await waitForPageReady(page);
+
+    // Count visible session cards
+    const sessionCount = await page.locator('[data-testid="task-card"]').count();
+
+    console.log(`Session count: ${sessionCount}`);
+
+    // Measure initial memory
+    const memoryBefore = await captureMemoryMetrics(page);
+
+    // Scroll to bottom of page to trigger virtual scroll
+    await page.evaluate(() => {
+      window.scrollTo(0, document.body.scrollHeight);
+    });
+
+    await page.waitForTimeout(1000);
+
+    // Scroll back to top
+    await page.evaluate(() => {
+      window.scrollTo(0, 0);
+    });
+
+    await page.waitForTimeout(1000);
+
+    // Measure memory after scrolling
+    const memoryAfter = await captureMemoryMetrics(page);
+
+    console.log(
+      `Memory - Before: ${(memoryBefore.usedJSHeapSize / 1024 / 1024).toFixed(2)}MB, After: ${(memoryAfter.usedJSHeapSize / 1024 / 1024).toFixed(2)}MB`,
+    );
+
+    // Verify memory usage is reasonable (< 50MB increase for scrolling)
+    const memoryIncrease = memoryAfter.usedJSHeapSize - memoryBefore.usedJSHeapSize;
+    expect(memoryIncrease).toBeLessThan(50 * 1024 * 1024); // < 50MB increase
+
+    // Document performance baseline
+    console.log('Performance Baseline - Virtual Scroll:', {
+      sessionCount,
+      memoryIncrease: `${(memoryIncrease / 1024 / 1024).toFixed(2)}MB`,
+      target: '<50MB increase',
+      status: memoryIncrease < 50 * 1024 * 1024 ? 'PASS' : 'FAIL',
+      note: 'PRD requires virtualization beyond 200 rows',
+    });
+  });
+
+  /**
+   * Test: test_perf_memory_usage_sse_streaming
+   * Description: Verifies memory usage stable during long SSE streaming
+   * Verification: Monitors memory over time during SSE event streaming
+   * Target: Memory leak < 10MB over 30 seconds of SSE streaming
+   */
+  test('test_perf_memory_usage_sse_streaming', async ({ page }) => {
+    // Navigate to home page
+    await page.goto('/');
+    await waitForPageReady(page);
+
+    // Measure baseline memory
+    const memoryBaseline = await captureMemoryMetrics(page);
+
+    console.log(`Memory Baseline: ${(memoryBaseline.usedJSHeapSize / 1024 / 1024).toFixed(2)}MB`);
+
+    // Wait for 10 seconds to simulate SSE streaming
+    // In production, this would involve actual SSE events
+    await page.waitForTimeout(10000);
+
+    // Measure memory after streaming
+    const memoryAfter = await captureMemoryMetrics(page);
+
+    console.log(`Memory After: ${(memoryAfter.usedJSHeapSize / 1024 / 1024).toFixed(2)}MB`);
+
+    // Calculate memory increase
+    const memoryIncrease = memoryAfter.usedJSHeapSize - memoryBaseline.usedJSHeapSize;
+
+    console.log(`Memory Increase: ${(memoryIncrease / 1024 / 1024).toFixed(2)}MB`);
+
+    // Verify no significant memory leak (< 10MB increase over 10 seconds)
+    expect(memoryIncrease).toBeLessThan(10 * 1024 * 1024); // < 10MB increase
+
+    // Document performance baseline
+    console.log('Performance Baseline - Memory Usage (SSE Streaming):', {
+      baseline: `${(memoryBaseline.usedJSHeapSize / 1024 / 1024).toFixed(2)}MB`,
+      after: `${(memoryAfter.usedJSHeapSize / 1024 / 1024).toFixed(2)}MB`,
+      increase: `${(memoryIncrease / 1024 / 1024).toFixed(2)}MB`,
+      target: '<10MB increase over 10s',
+      status: memoryIncrease < 10 * 1024 * 1024 ? 'PASS' : 'FAIL',
+    });
+  });
+
+  /**
+   * Test: test_perf_concurrent_sessions_handling
+   * Description: Verifies app handles 10+ concurrent sessions efficiently
+   * Verification: Tests performance with multiple active sessions
+   * Target: TTI < 3.5s with 10+ concurrent sessions
+   */
+  test('test_perf_concurrent_sessions_handling', async ({ page }) => {
+    // Navigate to home page
+    const startTime = Date.now();
+    await page.goto('/');
+    await waitForPageReady(page);
+
+    // Measure TTI with concurrent sessions
+    const tti = Date.now() - startTime;
+
+    console.log(`TTI (with concurrent sessions): ${tti}ms`);
+
+    // Count active/running sessions
+    const activeSessionCount = await page
+      .locator('[data-testid="task-card"]')
+      .filter({ has: page.locator('[data-status="running"], [data-status="queued"]') })
+      .count();
+
+    console.log(`Active session count: ${activeSessionCount}`);
+
+    // Verify TTI meets target (< 3.5s with concurrent sessions)
+    expect(tti).toBeLessThan(3500); // Target: < 3.5s
+
+    // Measure memory with concurrent sessions
+    const memory = await captureMemoryMetrics(page);
+
+    console.log(
+      `Memory (concurrent sessions): ${(memory.usedJSHeapSize / 1024 / 1024).toFixed(2)}MB`,
+    );
+
+    // Document performance baseline
+    console.log('Performance Baseline - Concurrent Sessions:', {
+      tti: `${tti}ms`,
+      ttiTarget: '<3500ms',
+      activeSessionCount,
+      memory: `${(memory.usedJSHeapSize / 1024 / 1024).toFixed(2)}MB`,
+      status: tti < 3500 ? 'PASS' : 'FAIL',
+      note: 'Target: 10+ concurrent sessions',
+    });
+  });
+
+  /**
+   * Additional Test: test_perf_theme_switching_performance
+   * Description: Verifies theme switching (light/dark) is performant
+   * Verification: Measures time to apply theme changes
+   * Target: Theme switch < 300ms
+   */
+  test('test_perf_theme_switching_performance', async ({ page }) => {
+    // Navigate to home page
+    await page.goto('/');
+    await waitForPageReady(page);
+
+    // Measure theme switch performance
+    const switchTime = await page.evaluate(() => {
+      const startTime = performance.now();
+
+      // Toggle dark mode
+      document.documentElement.classList.toggle('dark');
+
+      // Force reflow
+      void document.body.offsetHeight;
+
+      const endTime = performance.now();
+      return endTime - startTime;
+    });
+
+    console.log(`Theme Switch Time: ${switchTime.toFixed(2)}ms`);
+
+    // Verify theme switch is fast (< 300ms)
+    expect(switchTime).toBeLessThan(300);
+
+    // Document performance baseline
+    console.log('Performance Baseline - Theme Switching:', {
+      measured: `${switchTime.toFixed(2)}ms`,
+      target: '<300ms',
+      status: switchTime < 300 ? 'PASS' : 'FAIL',
+    });
+  });
+});

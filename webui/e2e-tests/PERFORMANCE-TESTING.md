@@ -1,0 +1,404 @@
+# Performance Testing Guide
+
+## Overview
+
+This document describes the performance testing strategy for Agent Harbor WebUI, including performance targets, testing methodology, and monitoring approach.
+
+## Performance Targets
+
+Based on [WebUI-PRD.md](../../specs/Public/WebUI-PRD.md) and M15 requirements:
+
+### Core Web Vitals
+
+| Metric                             | Target | Description                               |
+| ---------------------------------- | ------ | ----------------------------------------- |
+| **FCP** (First Contentful Paint)   | < 1.5s | When the first visible element appears    |
+| **LCP** (Largest Contentful Paint) | < 2.5s | When the main content finishes rendering  |
+| **TTI** (Time to Interactive)      | < 3.5s | When the page becomes responsive to input |
+| **TTI** (3G Fast)                  | < 2s   | TTI on 3G Fast network (PRD requirement)  |
+| **CLS** (Cumulative Layout Shift)  | < 0.1  | Visual stability (good threshold)         |
+
+### Resource Budgets
+
+| Resource        | Target        | Description                  |
+| --------------- | ------------- | ---------------------------- |
+| **Initial JS**  | < 500KB       | Total JavaScript bundle size |
+| **Initial CSS** | No hard limit | CSS bundle size (monitored)  |
+
+### Real-time Performance
+
+| Metric             | Target        | Description                      |
+| ------------------ | ------------- | -------------------------------- |
+| **SSE Latency**    | < 300ms       | Time from SSE event to UI update |
+| **Virtual Scroll** | 200+ sessions | Virtualized list performance     |
+
+### Memory & Stability
+
+| Metric                  | Target       | Description                                 |
+| ----------------------- | ------------ | ------------------------------------------- |
+| **Memory Leak**         | < 10MB/10s   | Memory increase during SSE streaming        |
+| **Concurrent Sessions** | 10+ sessions | Handle multiple active sessions efficiently |
+
+## Test Suite
+
+### Location
+
+Performance tests: `/home/zahary/blocksense/agent-harbor/webui/webui/e2e-tests/tests/performance-tests.spec.ts`
+
+### Test Coverage (10 Verification Tests + 1 Bonus)
+
+1. **test_perf_first_contentful_paint**
+   - Measures FCP using web-vitals library
+   - Target: < 1.5s (1500ms)
+   - Status: ✅ Implemented
+
+2. **test_perf_largest_contentful_paint**
+   - Measures LCP using web-vitals library
+   - Target: < 2.5s (2500ms)
+   - Status: ✅ Implemented
+
+3. **test_perf_tti_under_2s_3g_fast**
+   - Measures TTI on 3G Fast network (PRD requirement)
+   - Network: 1.6 Mbps down, 0.75 Mbps up, 560ms RTT
+   - Target: < 2s (2000ms)
+   - Status: ✅ Implemented
+
+4. **test_perf_cumulative_layout_shift**
+   - Measures CLS using web-vitals library
+   - Target: < 0.1 (good)
+   - Status: ✅ Implemented
+
+5. **test_perf_bundle_size_within_budget**
+   - Measures total JS bundle size using Performance API
+   - Target: < 500KB (512000 bytes)
+   - Status: ✅ Implemented
+
+6. **test_perf_sse_latency_under_300ms**
+   - Measures time from SSE event to UI update
+   - Target: < 300ms (PRD requirement)
+   - Status: ✅ Implemented
+
+7. **test_perf_virtual_scroll_200_sessions**
+   - Tests virtual scrolling with large session lists
+   - Target: < 50MB memory increase during scrolling
+   - Status: ✅ Implemented
+
+8. **test_perf_memory_usage_sse_streaming**
+   - Monitors memory during SSE event streaming
+   - Target: < 10MB memory leak over 10 seconds
+   - Status: ✅ Implemented
+
+9. **test_perf_concurrent_sessions_handling**
+   - Tests performance with 10+ concurrent sessions
+   - Target: TTI < 3.5s with concurrent sessions
+   - Status: ✅ Implemented
+
+10. **Bonus: test_perf_theme_switching_performance**
+    - Measures theme switching (light/dark) performance
+    - Target: < 300ms
+    - Status: ✅ Implemented
+
+## Testing Methodology
+
+### Web Vitals Measurement
+
+Performance tests use the [web-vitals](https://github.com/GoogleChrome/web-vitals) library to capture Core Web Vitals metrics:
+
+```typescript
+// Inject web-vitals library from CDN
+await page.addScriptTag({
+  url: 'https://unpkg.com/web-vitals@3/dist/web-vitals.iife.js',
+});
+
+// Capture metrics
+const metrics = await page.evaluate(() => {
+  return new Promise(resolve => {
+    const results = {};
+    const { onFCP, onLCP, onTTFB, onCLS } = window.webVitals;
+
+    onFCP(metric => {
+      results.fcp = metric.value;
+    });
+    onLCP(metric => {
+      results.lcp = metric.value;
+    });
+    onTTFB(metric => {
+      results.ttfb = metric.value;
+    });
+    onCLS(metric => {
+      results.cls = metric.value;
+    });
+
+    setTimeout(() => resolve(results), 5000);
+  });
+});
+```
+
+### Network Throttling
+
+3G Fast network conditions are simulated using Chrome DevTools Protocol (CDP):
+
+```typescript
+const client = await context.newCDPSession(page);
+await client.send('Network.emulateNetworkConditions', {
+  offline: false,
+  downloadThroughput: (1.6 * 1024 * 1024) / 8, // 1.6 Mbps
+  uploadThroughput: (0.75 * 1024 * 1024) / 8, // 0.75 Mbps
+  latency: 560, // 560ms RTT
+});
+```
+
+### Bundle Size Monitoring
+
+Bundle size is measured using the Performance Resource Timing API:
+
+```typescript
+const resources = await page.evaluate(() => {
+  const perfResources = performance.getEntriesByType('resource');
+  let totalJS = 0;
+  let totalCSS = 0;
+
+  perfResources.forEach(resource => {
+    if (resource.name.endsWith('.js')) {
+      totalJS += resource.transferSize || 0;
+    } else if (resource.name.endsWith('.css')) {
+      totalCSS += resource.transferSize || 0;
+    }
+  });
+
+  return { totalJS, totalCSS };
+});
+```
+
+### Memory Profiling
+
+Memory usage is monitored using Chrome's `performance.memory` API:
+
+```typescript
+const metrics = await page.evaluate(() => {
+  const memory = performance.memory;
+  return {
+    usedJSHeapSize: memory?.usedJSHeapSize || 0,
+    totalJSHeapSize: memory?.totalJSHeapSize || 0,
+    jsHeapSizeLimit: memory?.jsHeapSizeLimit || 0,
+  };
+});
+```
+
+### SSE Latency Measurement
+
+SSE latency is measured by observing DOM mutations after SSE events:
+
+```typescript
+const latency = await page.evaluate(() => {
+  return new Promise(resolve => {
+    const startTime = performance.now();
+
+    const observer = new MutationObserver(() => {
+      const endTime = performance.now();
+      observer.disconnect();
+      resolve(endTime - startTime);
+    });
+
+    const taskFeed = document.querySelector('[data-testid="task-feed"]');
+    if (taskFeed) {
+      observer.observe(taskFeed, { childList: true, subtree: true });
+    }
+  });
+});
+```
+
+## Running Performance Tests
+
+### Prerequisites
+
+1. Start the WebUI dev server:
+
+   ```bash
+   just webui-dev-server
+   ```
+
+2. Ensure the API mock server is running (if needed)
+
+### Execute Tests
+
+Run all performance tests:
+
+```bash
+just webui-test-e2e performance-tests
+```
+
+Or with Playwright directly:
+
+```bash
+cd webui/e2e-tests
+npx playwright test --project=performance-tests
+```
+
+Run a specific test:
+
+```bash
+npx playwright test --project=performance-tests -g "test_perf_first_contentful_paint"
+```
+
+### Test Output
+
+Each test logs performance metrics to console:
+
+```
+FCP: 1234ms
+Performance Baseline - FCP: {
+  measured: '1234ms',
+  target: '<1500ms',
+  status: 'PASS'
+}
+```
+
+## Performance Baselines
+
+### Current Baselines (To be established)
+
+These baselines will be established after initial test run:
+
+| Metric           | Baseline | Target     | Status  |
+| ---------------- | -------- | ---------- | ------- |
+| FCP              | TBD      | < 1500ms   | Pending |
+| LCP              | TBD      | < 2500ms   | Pending |
+| TTI (3G Fast)    | TBD      | < 2000ms   | Pending |
+| CLS              | TBD      | < 0.1      | Pending |
+| Bundle Size (JS) | TBD      | < 500KB    | Pending |
+| SSE Latency      | TBD      | < 300ms    | Pending |
+| Memory (SSE)     | TBD      | < 10MB/10s | Pending |
+| TTI (Concurrent) | TBD      | < 3500ms   | Pending |
+
+### Baseline Tracking
+
+Performance baselines should be tracked over time:
+
+1. **Initial Baseline**: Establish baseline after M15 implementation
+2. **CI Integration**: Run performance tests in CI and track metrics
+3. **Performance Budget**: Set up performance budgets in build tooling
+4. **Alerting**: Alert on performance regressions (e.g., > 10% increase)
+
+## Monitoring Approach
+
+### Continuous Monitoring
+
+1. **CI Performance Tests**
+   - Run performance tests on every PR
+   - Compare metrics against baseline
+   - Block PRs that regress performance by > 10%
+
+2. **Performance Dashboard**
+   - Track metrics over time in CI artifacts
+   - Visualize trends (FCP, LCP, TTI, bundle size)
+   - Set up alerts for regressions
+
+3. **Real User Monitoring (RUM)**
+   - Consider adding RUM for production (future)
+   - Track real-world Web Vitals from users
+   - Correlate with synthetic test results
+
+### Performance Budget
+
+Recommended performance budgets for build tooling:
+
+```json
+{
+  "budget": [
+    {
+      "resourceType": "script",
+      "maximumSize": 500,
+      "unit": "kb"
+    },
+    {
+      "resourceType": "total",
+      "maximumSize": 1000,
+      "unit": "kb"
+    }
+  ],
+  "metrics": {
+    "fcp": 1500,
+    "lcp": 2500,
+    "tti": 3500,
+    "cls": 0.1
+  }
+}
+```
+
+## Optimization Guidelines
+
+### When Performance Tests Fail
+
+1. **Identify Bottleneck**
+   - Review failed test metrics
+   - Use Playwright traces (`trace: 'on'`)
+   - Use Chrome DevTools Performance tab
+
+2. **Common Optimizations**
+   - Code splitting for large bundles
+   - Lazy loading for non-critical components
+   - Image optimization (compression, WebP)
+   - Tree-shaking unused code
+   - Caching strategies (service workers)
+
+3. **Specific Optimizations**
+   - **High FCP**: Reduce render-blocking resources
+   - **High LCP**: Optimize largest content (images, fonts)
+   - **High TTI**: Reduce JavaScript execution time
+   - **High CLS**: Reserve space for dynamic content
+   - **Large Bundle**: Code splitting, tree-shaking
+   - **High SSE Latency**: Optimize event handlers
+   - **Memory Leaks**: Fix event listener cleanup
+
+### Best Practices
+
+1. **Minimize JavaScript**
+   - Use code splitting
+   - Lazy load non-critical components
+   - Remove unused dependencies
+
+2. **Optimize Images**
+   - Use WebP format
+   - Compress images
+   - Lazy load images below the fold
+
+3. **Optimize Fonts**
+   - Use `font-display: swap`
+   - Preload critical fonts
+   - Use variable fonts
+
+4. **Optimize CSS**
+   - Remove unused CSS
+   - Use critical CSS inline
+   - Defer non-critical CSS
+
+5. **Optimize SSE**
+   - Debounce UI updates
+   - Batch multiple events
+   - Use virtual scrolling for lists
+
+## References
+
+- [Web Vitals](https://web.dev/vitals/)
+- [Playwright Performance Testing](https://www.checklyhq.com/docs/learn/playwright/performance/)
+- [web-vitals Library](https://github.com/GoogleChrome/web-vitals)
+- [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/)
+- [Performance Resource Timing API](https://developer.mozilla.org/en-US/docs/Web/API/Performance_API/Resource_timing)
+- [WebUI PRD](../../specs/Public/WebUI-PRD.md)
+- [M15 Status](../../specs/Public/WebUI-E2E-Testing.status.org)
+
+## Next Steps
+
+1. **Establish Baselines**: Run performance tests and record initial baselines
+2. **CI Integration**: Add performance tests to CI pipeline
+3. **Performance Dashboard**: Set up tracking for metrics over time
+4. **Performance Budget**: Configure build tooling with performance budgets
+5. **Optimize**: Address any performance issues identified by tests
+6. **Real User Monitoring**: Consider RUM for production monitoring
+
+---
+
+**Document Status**: Initial implementation (M15 milestone)
+**Last Updated**: 2026-01-26
+**Owner**: Agent Harbor Team
