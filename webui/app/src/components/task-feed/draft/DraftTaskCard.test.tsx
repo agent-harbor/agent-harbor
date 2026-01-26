@@ -101,6 +101,7 @@ describe('M8: Draft Card Component Tests', () => {
       {
         type: 'claude-sonnet-4-5',
         version: '1.0.0',
+        instances: 1,
       },
     ],
     runtime: { type: 'devcontainer' },
@@ -359,8 +360,8 @@ describe('M8: Draft Card Component Tests', () => {
       // Verifies model selector shows instance count badges
       const draft = createDraft({
         agents: [
-          { type: 'claude-sonnet-4-5', version: '1.0.0' },
-          { type: 'claude-sonnet-4-5', version: '1.0.0' }, // 2 instances
+          { type: 'claude-sonnet-4-5', version: '1.0.0', instances: 1 },
+          { type: 'claude-sonnet-4-5', version: '1.0.0', instances: 1 }, // 2 instances
         ],
       });
       setupMocks({ drafts: [draft] });
@@ -523,7 +524,7 @@ describe('M8: Draft Card Component Tests', () => {
       const draft = createDraft({
         prompt: 'Valid prompt',
         repo: { mode: 'git', url: 'https://github.com/test/repo.git', branch: 'main' },
-        agents: [{ type: 'claude-sonnet-4-5', version: '1.0.0' }],
+        agents: [{ type: 'claude-sonnet-4-5', version: '1.0.0', instances: 1 }],
       });
       setupMocks({ drafts: [draft], prompt: 'Valid prompt' });
 
