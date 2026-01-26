@@ -63,6 +63,7 @@
     "@solidjs/router": "^0.15.0",
     "@solidjs/start": "^1.1.0",
     "effect": "^3.13.5",
+    "js-yaml": "^4.1.1",
     "solid-js": "^1.9.5",
     "tom-select": "^2.4.3",
     "vinxi": "^0.5.8"
@@ -76,6 +77,7 @@
     "@storybook/addon-storysource": "^8.6.14",
     "@tailwindcss/postcss": "^4.1.18",
     "@tailwindcss/vite": "^4.0.7",
+    "@types/js-yaml": "^4.0.9",
     "@types/node": "^24.6.2",
     "@typescript-eslint/eslint-plugin": "^8.15.0",
     "@typescript-eslint/parser": "^8.15.0",
