@@ -13,8 +13,6 @@ import { defineConfig, devices } from '@playwright/test';
  */
 export default defineConfig({
   testDir: './tests',
-  /* Global setup: Pre-populate mock server with test sessions */
-  globalSetup: './global-setup.ts',
   /* Run tests in files in parallel */
   fullyParallel: true,
   /* Fail the build on CI if you accidentally left test.only in the source code. */
@@ -97,12 +95,10 @@ export default defineConfig({
         '**/accessibility.spec.ts',
         '**/localstorage-persistence.spec.ts',
         '**/draft-debug.spec.ts',
-        '**/keyboard-navigation.spec.ts',
         '**/session-interactions.spec.ts',
         '**/session-management.spec.ts',
         '**/task-creation.spec.ts',
         '**/task-creation-flow.spec.ts',
-        '**/sse-live-updates.spec.ts',
         '**/tom-select-customization.spec.ts',
         '**/critical-bugs.spec.ts',
         '**/sse-debug.spec.ts',
@@ -136,10 +132,13 @@ export default defineConfig({
         video: 'off', // No video for snapshot tests
       },
       testMatch: '**/visual-regression.spec.ts',
+      // Visual regression tests with mock data run sequentially to reduce
+      // mock server contention from parallel browser workers.
+      fullyParallel: false,
       // Snapshot tolerance for minor rendering differences across platforms
       expect: {
         toMatchSnapshot: {
-          maxDiffPixels: 100, // Allow up to 100 pixels difference for font rendering
+          maxDiffPixels: 500, // Allow minor rendering differences from CSS animation timing, cursor blink, font hinting
         },
       },
     },

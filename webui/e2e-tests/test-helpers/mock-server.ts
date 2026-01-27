@@ -29,7 +29,58 @@
  * ```
  */
 
-import type { Session, DraftTask } from '../../app/src/lib/api';
+/**
+ * Input type for test session setup.
+ *
+ * This is intentionally separate from the canonical Session type because
+ * test authors provide a simplified form that setSessionsState() transforms
+ * into the Rust backend wire format. Fields like `task`, `workspace`,
+ * `startedAt`, `endedAt` exist in the wire format but not in the
+ * TypeScript Session type.
+ */
+export interface MockSessionInput {
+  id?: string;
+  status?: string;
+  /** Shorthand for task.prompt — moved to root for convenience */
+  prompt?: string;
+  vcs?: {
+    repo_url?: string;
+    branch?: string;
+    commit?: string;
+  };
+  runtime?: { type: string };
+  agent?: {
+    type?: string;
+    version?: string;
+    count?: number;
+    /** New format: nested agent descriptor */
+    agent?: { software: string; version: string };
+    model?: string;
+    settings?: Record<string, unknown>;
+  };
+  labels?: Record<string, string>;
+  links?: { self: string; events: string; logs: string };
+  recent_events?: unknown[];
+  /** Wire format fields (not in canonical Session type) */
+  task?: { prompt: string; attachments?: Record<string, unknown>; labels?: Record<string, string> };
+  workspace?: { snapshotProvider?: string; mountPath?: string };
+  startedAt?: string | null;
+  endedAt?: string | null;
+}
+
+/**
+ * Input type for test draft setup.
+ *
+ * Simplified form that setDraftsState() transforms into the wire format.
+ * Uses camelCase to match the canonical DraftTask type where possible.
+ */
+export interface MockDraftInput {
+  id?: string;
+  prompt?: string;
+  agents?: string[] | Array<{ type: string; version: string; instances: number }>;
+  createdAt?: string;
+  updatedAt?: string;
+}
 
 export interface RequestExpectation {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
@@ -112,6 +163,31 @@ export class TestContext {
   }
 
   /**
+   * Retry a fetch call with exponential backoff on 429 Too Many Requests.
+   *
+   * The Rust mock server has rate limiting that can trigger when multiple
+   * tests rapidly set up state in parallel. This helper retries with backoff.
+   */
+  private async fetchWithRetry(
+    url: string,
+    options: RequestInit,
+    maxRetries: number = 3,
+  ): Promise<Response> {
+    let lastResponse: Response | undefined;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const response = await fetch(url, options);
+      if (response.status !== 429) {
+        return response;
+      }
+      lastResponse = response;
+      // Exponential backoff: 200ms, 400ms, 800ms
+      const delay = 200 * Math.pow(2, attempt);
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+    return lastResponse!;
+  }
+
+  /**
    * Set up mock response for a request
    *
    * @param config - Request expectation configuration
@@ -130,7 +206,7 @@ export class TestContext {
    * ```
    */
   async expectRequest(config: RequestExpectation): Promise<string> {
-    const response = await fetch(`${this.baseUrl}/__mock__/expect`, {
+    const response = await this.fetchWithRetry(`${this.baseUrl}/__mock__/expect`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -186,39 +262,89 @@ export class TestContext {
    * ]);
    * ```
    */
-  async setSessionsState(sessions: Partial<Session>[]): Promise<void> {
+  async setSessionsState(sessions: MockSessionInput[]): Promise<void> {
     // Fill in required fields with defaults if not provided
-    const fullSessions = sessions.map(session => ({
-      id: session.id || `session-${Date.now()}`,
-      tenant_id: this.tenantId,
-      project_id: this.projectId,
-      task: session.task || {
-        prompt: session.prompt || 'Test task',
-        attachments: {},
-        labels: [],
-      },
-      agent: session.agent || {
-        type: 'opencode-local',
-        version: 'latest',
-        count: 1,
-      },
-      runtime: session.runtime || undefined,
-      workspace: session.workspace || {
-        snapshot_provider: 'git',
-        mount_path: '/tmp/workspace',
-      },
-      vcs: session.vcs || {},
-      status: session.status || 'queued',
-      started_at: session.started_at || null,
-      ended_at: session.ended_at || null,
-      links: session.links || {
-        self_link: `/api/v1/sessions/${session.id}`,
-        events: `/api/v1/sessions/${session.id}/events`,
-        logs: `/api/v1/sessions/${session.id}/logs`,
-      },
-    }));
+    // Transform from TypeScript Session format (prompt at root) to Rust format (prompt in task)
+    const fullSessions = sessions.map(session => {
+      const sessionId = session.id || `session-${Date.now()}`;
 
-    const response = await fetch(`${this.baseUrl}/__mock__/state`, {
+      // Transform agent format if needed
+      // Old format: { type: 'opencode-local', version: 'latest', count: 1 }
+      // New format: { agent: { software: 'Opencode', version: 'latest' }, model: 'sonnet', count: 1, settings: {} }
+      let agent;
+      if (session.agent) {
+        const agentAny = session.agent as any;
+        if (agentAny.agent && agentAny.model) {
+          // Already in new format
+          agent = session.agent;
+        } else if (agentAny.type) {
+          // Old format - transform it
+          agent = {
+            agent: {
+              software: 'Opencode', // Map type to software (simplified for now)
+              version: agentAny.version || 'latest',
+            },
+            model: 'sonnet', // Default model
+            count: agentAny.count || 1,
+            settings: {},
+          };
+        } else {
+          // Unknown format - use default
+          agent = {
+            agent: {
+              software: 'Opencode',
+              version: 'latest',
+            },
+            model: 'sonnet',
+            count: 1,
+            settings: {},
+          };
+        }
+      } else {
+        // No agent provided - use default
+        agent = {
+          agent: {
+            software: 'Opencode',
+            version: 'latest',
+          },
+          model: 'sonnet',
+          count: 1,
+          settings: {},
+        };
+      }
+
+      return {
+        id: sessionId,
+        tenant_id: this.tenantId,
+        project_id: this.projectId,
+        task: session.task || {
+          prompt: (session as any).prompt || 'Test task',
+          attachments: {},
+          labels: session.labels || {},
+        },
+        agent,
+        runtime: session.runtime || {
+          type: 'local',
+        },
+        workspace: session.workspace || {
+          snapshotProvider: 'git',
+          mountPath: '/tmp/workspace',
+        },
+        vcs: session.vcs || {},
+        status: session.status || 'queued',
+        started_at: session.startedAt || null,
+        ended_at: session.endedAt || null,
+        links: session.links || {
+          self: `/api/v1/sessions/${sessionId}`,
+          events: `/api/v1/sessions/${sessionId}/events`,
+          logs: `/api/v1/sessions/${sessionId}/logs`,
+        },
+        // Pass through recent_events for activity row pre-population
+        ...(session.recent_events ? { recent_events: session.recent_events } : {}),
+      };
+    });
+
+    const response = await this.fetchWithRetry(`${this.baseUrl}/__mock__/state`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -232,7 +358,10 @@ export class TestContext {
     });
 
     if (!response.ok) {
-      throw new Error(`Failed to set sessions state: ${response.statusText}`);
+      const errorText = await response.text();
+      throw new Error(
+        `Failed to set sessions state: ${response.status} ${response.statusText}\n${errorText}`,
+      );
     }
   }
 
@@ -243,16 +372,16 @@ export class TestContext {
    *
    * @param drafts - Array of draft task objects
    */
-  async setDraftsState(drafts: Partial<DraftTask>[]): Promise<void> {
+  async setDraftsState(drafts: MockDraftInput[]): Promise<void> {
     const fullDrafts = drafts.map(draft => ({
       id: draft.id || `draft-${Date.now()}`,
       prompt: draft.prompt || 'Test draft',
       agents: draft.agents || ['opencode-local'],
-      created_at: draft.created_at || new Date().toISOString(),
-      updated_at: draft.updated_at || new Date().toISOString(),
+      created_at: draft.createdAt || new Date().toISOString(),
+      updated_at: draft.updatedAt || new Date().toISOString(),
     }));
 
-    const response = await fetch(`${this.baseUrl}/__mock__/state`, {
+    const response = await this.fetchWithRetry(`${this.baseUrl}/__mock__/state`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -301,7 +430,7 @@ export class TestContext {
       params.append('url_pattern', matcher.urlPattern);
     }
 
-    const response = await fetch(`${this.baseUrl}/__mock__/requests?${params}`);
+    const response = await this.fetchWithRetry(`${this.baseUrl}/__mock__/requests?${params}`, {});
 
     if (!response.ok) {
       throw new Error(`Failed to retrieve requests: ${response.statusText}`);
@@ -323,7 +452,7 @@ export class TestContext {
       project_id: this.projectId,
     });
 
-    const response = await fetch(`${this.baseUrl}/__mock__/reset?${params}`, {
+    const response = await this.fetchWithRetry(`${this.baseUrl}/__mock__/reset?${params}`, {
       method: 'DELETE',
     });
 
@@ -353,5 +482,61 @@ export class TestContext {
       tenant_id: this.tenantId,
       project_id: this.projectId,
     };
+  }
+
+  /**
+   * Navigate to a page with mock data, retrying on rate-limit failures.
+   *
+   * The mock server has rate limiting (60 req/min default). When many tests
+   * run in parallel, the SSR server's proxy request to the mock server may
+   * get rate-limited (429), causing the page to render without session data.
+   * This helper navigates and checks for an expected element, reloading
+   * if the mock data didn't load.
+   *
+   * @param page - Playwright Page object
+   * @param url - URL to navigate to (defaults to main page with tenant params)
+   * @param expectedSelector - CSS selector that should be visible when data loads
+   * @param maxRetries - Maximum number of reload attempts
+   *
+   * @example
+   * ```typescript
+   * await context.gotoWithMockData(page, '/', '[data-testid="task-card"]');
+   * ```
+   */
+  async gotoWithMockData(
+    page: import('@playwright/test').Page,
+    url?: string,
+    expectedSelector: string = '[data-testid="task-card"]',
+    maxRetries: number = 3,
+  ): Promise<void> {
+    // Always append tenant/project query params for mock data isolation.
+    // Without these, the SSR server fetches from the mock server's default
+    // tenant, which may contain data from other parallel tests.
+    const params = new URLSearchParams(this.getQueryParams());
+    const base = url || '/';
+    const separator = base.includes('?') ? '&' : '?';
+    const targetUrl = base + separator + params.toString();
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      await page.goto(targetUrl);
+      try {
+        await page.locator(expectedSelector).first().waitFor({
+          state: 'visible',
+          timeout: 5000,
+        });
+        return; // Data loaded successfully
+      } catch {
+        if (attempt === maxRetries) {
+          // Final attempt failed — throw so test reports the real error
+          throw new Error(
+            `Mock data not visible after ${maxRetries + 1} attempts. ` +
+              `Expected selector: ${expectedSelector}. ` +
+              `This is likely caused by mock server rate limiting (429).`,
+          );
+        }
+        // Wait before retry (exponential backoff: 500ms, 1000ms, 2000ms)
+        await page.waitForTimeout(500 * Math.pow(2, attempt));
+      }
+    }
   }
 }

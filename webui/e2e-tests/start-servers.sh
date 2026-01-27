@@ -26,19 +26,17 @@ pkill -f "mock_server.*3001" || true
 sleep 2
 
 # Start Rust mock server (port 3001)
-# This server simulates the Agent Harbor REST API using scenario-driven playback
-# Scenarios are loaded from tests/scenarios/webui and matched via round-robin
-# (TODO: implement Levenshtein distance matching for prompt-based selection)
+# This server provides a programmable mock API with mock control endpoints
+# Tests use the Mock Control API (/__mock__/*) to set up test-specific state
 echo "Starting Rust mock REST API server..."
-cd ../..
-./target/debug/mock_server \
+cd ../../..
+main/target/debug/mock_server \
   --bind 127.0.0.1:3001 \
   --cors \
-  --scenario tests/scenarios/webui \
   --log-level info \
   >"$TEST_RUN_DIR/mock-api-server.log" 2>&1 &
 MOCK_API_PID=$!
-cd webui/e2e-tests
+cd webui/webui/e2e-tests
 echo "Started mock REST API server (PID: $MOCK_API_PID)"
 
 # Wait for mock API server to be ready
