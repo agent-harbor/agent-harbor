@@ -488,6 +488,551 @@ describe('Activity Row Formatting', () => {
     });
   });
 
+  describe('M13: Activity Row Scrolling Enhancement', () => {
+    describe('test_activity_row_tool_completion_replaces_last_line', () => {
+      it('should replace last_line with tool_output when tool completes', () => {
+        // Start with a tool row that has a last_line
+        let state: LiveActivityState = {
+          rows: [{ type: 'tool', name: 'bash', lastLine: 'Running tests...' }],
+          currentTool: 'bash',
+        };
+
+        // Verify the last_line is present
+        expect(state.rows[0]).toEqual({
+          type: 'tool',
+          name: 'bash',
+          lastLine: 'Running tests...',
+        });
+
+        // Complete the tool with tool_output
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+          tool_output: 'All tests passed',
+          tool_status: 'success',
+        } as any);
+
+        // Should still have exactly 1 row (in-place update, no scrolling)
+        expect(state.rows).toHaveLength(1);
+
+        // last_line should be replaced with output and status
+        expect(state.rows[0]).toEqual({
+          type: 'tool',
+          name: 'bash',
+          output: 'All tests passed',
+          status: 'success',
+        });
+
+        // lastLine should no longer exist
+        expect((state.rows[0] as any).lastLine).toBeUndefined();
+
+        // currentTool should be cleared
+        expect(state.currentTool).toBeNull();
+
+        // Verify formatted output changed
+        const formatted = formatActivityRow(state.rows[0]!);
+        expect(formatted).toEqual(['Tool usage: bash: All tests passed']);
+      });
+
+      it('should replace last_line in multi-row scenario', () => {
+        // Start with 3 rows: thinking, tool with last_line, thinking
+        let state: LiveActivityState = {
+          rows: [
+            { type: 'thinking', text: 'First thought' },
+            { type: 'tool', name: 'read', lastLine: 'Reading file...' },
+            { type: 'thinking', text: 'Second thought' },
+          ],
+          currentTool: 'read',
+        };
+
+        // Complete the tool
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'read',
+          tool_output: 'File contents here',
+          tool_status: 'success',
+        } as any);
+
+        // Should still have exactly 3 rows (no scrolling)
+        expect(state.rows).toHaveLength(3);
+
+        // First and third rows should be unchanged
+        expect(state.rows[0]).toEqual({ type: 'thinking', text: 'First thought' });
+        expect(state.rows[2]).toEqual({ type: 'thinking', text: 'Second thought' });
+
+        // Middle row should have output instead of lastLine
+        expect(state.rows[1]).toEqual({
+          type: 'tool',
+          name: 'read',
+          output: 'File contents here',
+          status: 'success',
+        });
+
+        // Verify lastLine is gone
+        expect((state.rows[1] as any).lastLine).toBeUndefined();
+
+        // currentTool should be cleared
+        expect(state.currentTool).toBeNull();
+      });
+
+      it('should handle completion without prior last_line', () => {
+        // Tool row without last_line
+        let state: LiveActivityState = {
+          rows: [{ type: 'tool', name: 'bash' }],
+          currentTool: 'bash',
+        };
+
+        // Complete the tool
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+          tool_output: 'Done',
+          tool_status: 'success',
+        } as any);
+
+        // Should update in place
+        expect(state.rows).toHaveLength(1);
+        expect(state.rows[0]).toEqual({
+          type: 'tool',
+          name: 'bash',
+          output: 'Done',
+          status: 'success',
+        });
+        expect(state.currentTool).toBeNull();
+      });
+    });
+
+    describe('test_activity_row_eviction_policy', () => {
+      it('should evict oldest row when 4th event arrives', () => {
+        // Start with 3 rows at capacity
+        let state: LiveActivityState = {
+          rows: [
+            { type: 'thinking', text: 'Event 1 (oldest)' },
+            { type: 'thinking', text: 'Event 2' },
+            { type: 'thinking', text: 'Event 3' },
+          ],
+          currentTool: null,
+        };
+
+        // Verify we're at capacity
+        expect(state.rows).toHaveLength(3);
+
+        // Add 4th event (should evict oldest)
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Event 4 (newest)',
+        } as any);
+
+        // Should still have exactly 3 rows
+        expect(state.rows).toHaveLength(3);
+
+        // Event 1 (oldest) should be gone
+        expect(state.rows[0]).toEqual({ type: 'thinking', text: 'Event 2' });
+        expect(state.rows[1]).toEqual({ type: 'thinking', text: 'Event 3' });
+        expect(state.rows[2]).toEqual({ type: 'thinking', text: 'Event 4 (newest)' });
+
+        // Verify Event 1 is completely gone
+        const hasEvent1 = state.rows.some(
+          row => row.type === 'thinking' && (row as any).text === 'Event 1 (oldest)',
+        );
+        expect(hasEvent1).toBe(false);
+      });
+
+      it('should evict oldest across different event types', () => {
+        // Start with 3 rows of different types
+        let state: LiveActivityState = {
+          rows: [
+            { type: 'thinking', text: 'Oldest thinking event' },
+            { type: 'tool', name: 'bash', output: 'bash output' },
+            { type: 'file', path: 'file1.ts', linesAdded: 5, linesRemoved: 1 },
+          ],
+          currentTool: null,
+        };
+
+        // Add 4th event (thinking)
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'New thinking event',
+        } as any);
+
+        // Should evict the oldest (first thinking event)
+        expect(state.rows).toHaveLength(3);
+        expect(state.rows[0]?.type).toBe('tool');
+        expect(state.rows[1]?.type).toBe('file');
+        expect(state.rows[2]?.type).toBe('thinking');
+        expect((state.rows[2] as any).text).toBe('New thinking event');
+      });
+
+      it('should evict oldest when adding file edit', () => {
+        let state: LiveActivityState = {
+          rows: [
+            { type: 'thinking', text: 'Event 1' },
+            { type: 'thinking', text: 'Event 2' },
+            { type: 'thinking', text: 'Event 3' },
+          ],
+          currentTool: null,
+        };
+
+        // Add file edit as 4th event
+        state = applyEventToActivity(state, {
+          type: 'file_edit',
+          file_path: 'test.ts',
+          lines_added: 10,
+          lines_removed: 2,
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 2');
+        expect((state.rows[1] as any).text).toBe('Event 3');
+        expect(state.rows[2]?.type).toBe('file');
+        expect((state.rows[2] as any).path).toBe('test.ts');
+      });
+
+      it('should evict oldest when adding tool start', () => {
+        let state: LiveActivityState = {
+          rows: [
+            { type: 'file', path: 'file1.ts', linesAdded: 1, linesRemoved: 0 },
+            { type: 'file', path: 'file2.ts', linesAdded: 2, linesRemoved: 1 },
+            { type: 'file', path: 'file3.ts', linesAdded: 3, linesRemoved: 2 },
+          ],
+          currentTool: null,
+        };
+
+        // Add tool start as 4th event
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).path).toBe('file2.ts');
+        expect((state.rows[1] as any).path).toBe('file3.ts');
+        expect(state.rows[2]?.type).toBe('tool');
+        expect((state.rows[2] as any).name).toBe('bash');
+        expect(state.currentTool).toBe('bash');
+      });
+
+      it('should handle continuous eviction (5th, 6th events)', () => {
+        let state: LiveActivityState = {
+          rows: [
+            { type: 'thinking', text: 'Event 1' },
+            { type: 'thinking', text: 'Event 2' },
+            { type: 'thinking', text: 'Event 3' },
+          ],
+          currentTool: null,
+        };
+
+        // Add 4th event
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Event 4',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 2');
+        expect((state.rows[1] as any).text).toBe('Event 3');
+        expect((state.rows[2] as any).text).toBe('Event 4');
+
+        // Add 5th event
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Event 5',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 3');
+        expect((state.rows[1] as any).text).toBe('Event 4');
+        expect((state.rows[2] as any).text).toBe('Event 5');
+
+        // Add 6th event
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Event 6',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 4');
+        expect((state.rows[1] as any).text).toBe('Event 5');
+        expect((state.rows[2] as any).text).toBe('Event 6');
+      });
+
+      it('should not evict when updating last_line (in-place update)', () => {
+        // This is critical: last_line updates should NOT trigger eviction
+        let state: LiveActivityState = {
+          rows: [
+            { type: 'thinking', text: 'Event 1' },
+            { type: 'thinking', text: 'Event 2' },
+            { type: 'tool', name: 'bash' },
+          ],
+          currentTool: 'bash',
+        };
+
+        // Multiple last_line updates should not evict Event 1
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+          last_line: 'Progress 25%',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 1');
+        expect((state.rows[1] as any).text).toBe('Event 2');
+
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+          last_line: 'Progress 50%',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 1');
+        expect((state.rows[1] as any).text).toBe('Event 2');
+
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+          last_line: 'Progress 100%',
+        } as any);
+
+        // Event 1 should still be there
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 1');
+        expect((state.rows[1] as any).text).toBe('Event 2');
+        expect((state.rows[2] as any).lastLine).toBe('Progress 100%');
+      });
+
+      it('should not evict when tool completes (in-place update)', () => {
+        let state: LiveActivityState = {
+          rows: [
+            { type: 'thinking', text: 'Event 1' },
+            { type: 'thinking', text: 'Event 2' },
+            { type: 'tool', name: 'bash', lastLine: 'Running...' },
+          ],
+          currentTool: 'bash',
+        };
+
+        // Tool completion should update in-place, not evict
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+          tool_output: 'Done',
+          tool_status: 'success',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 1');
+        expect((state.rows[1] as any).text).toBe('Event 2');
+        expect((state.rows[2] as any).output).toBe('Done');
+      });
+    });
+
+    describe('test_activity_row_event_type_priority', () => {
+      it('should ignore status events and not create activity rows', () => {
+        const initial: LiveActivityState = {
+          rows: [{ type: 'thinking', text: 'Existing row' }],
+          currentTool: null,
+        };
+
+        // Status event should be ignored
+        const statusEvent: SessionEvent = {
+          type: 'status',
+          status: 'completed',
+        } as any;
+
+        const result = applyEventToActivity(initial, statusEvent);
+
+        // State should remain unchanged
+        expect(result.rows).toHaveLength(1);
+        expect(result.rows[0]).toEqual({ type: 'thinking', text: 'Existing row' });
+        expect(result.currentTool).toBeNull();
+
+        // Should be the exact same object (identity check)
+        expect(result).toEqual(initial);
+      });
+
+      it('should ignore multiple status events', () => {
+        let state: LiveActivityState = {
+          rows: [
+            { type: 'thinking', text: 'Row 1' },
+            { type: 'thinking', text: 'Row 2' },
+          ],
+          currentTool: null,
+        };
+
+        // Apply multiple status events
+        state = applyEventToActivity(state, {
+          type: 'status',
+          status: 'running',
+        } as any);
+
+        state = applyEventToActivity(state, {
+          type: 'status',
+          status: 'paused',
+        } as any);
+
+        state = applyEventToActivity(state, {
+          type: 'status',
+          status: 'completed',
+        } as any);
+
+        // State should remain unchanged after all status events
+        expect(state.rows).toHaveLength(2);
+        expect(state.rows[0]).toEqual({ type: 'thinking', text: 'Row 1' });
+        expect(state.rows[1]).toEqual({ type: 'thinking', text: 'Row 2' });
+        expect(state.currentTool).toBeNull();
+      });
+
+      it('should process activity events normally even with interspersed status events', () => {
+        let state: LiveActivityState = { rows: [], currentTool: null };
+
+        // Add thinking event
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'First thought',
+        } as any);
+
+        expect(state.rows).toHaveLength(1);
+
+        // Status event (should be ignored)
+        state = applyEventToActivity(state, {
+          type: 'status',
+          status: 'running',
+        } as any);
+
+        expect(state.rows).toHaveLength(1);
+
+        // Add tool event
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+        } as any);
+
+        expect(state.rows).toHaveLength(2);
+        expect(state.currentTool).toBe('bash');
+
+        // Status event (should be ignored)
+        state = applyEventToActivity(state, {
+          type: 'status',
+          status: 'paused',
+        } as any);
+
+        expect(state.rows).toHaveLength(2);
+        expect(state.currentTool).toBe('bash');
+
+        // Add file edit
+        state = applyEventToActivity(state, {
+          type: 'file_edit',
+          file_path: 'test.ts',
+          lines_added: 5,
+          lines_removed: 1,
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect(state.rows[0]?.type).toBe('thinking');
+        expect(state.rows[1]?.type).toBe('tool');
+        expect(state.rows[2]?.type).toBe('file');
+
+        // Final status event (should be ignored)
+        state = applyEventToActivity(state, {
+          type: 'status',
+          status: 'completed',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+      });
+
+      it('should prioritize activity events over status events', () => {
+        // Start with capacity (3 rows)
+        let state: LiveActivityState = {
+          rows: [
+            { type: 'thinking', text: 'Event 1' },
+            { type: 'thinking', text: 'Event 2' },
+            { type: 'thinking', text: 'Event 3' },
+          ],
+          currentTool: null,
+        };
+
+        // Status event should not trigger eviction
+        state = applyEventToActivity(state, {
+          type: 'status',
+          status: 'paused',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 1');
+
+        // Activity event SHOULD trigger eviction
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Event 4',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 2'); // Event 1 evicted
+        expect((state.rows[1] as any).text).toBe('Event 3');
+        expect((state.rows[2] as any).text).toBe('Event 4');
+      });
+
+      it('should handle unknown event types gracefully', () => {
+        const initial: LiveActivityState = {
+          rows: [{ type: 'thinking', text: 'Existing row' }],
+          currentTool: null,
+        };
+
+        // Unknown event type should be ignored
+        const unknownEvent: SessionEvent = {
+          type: 'unknown_event_type',
+        } as any;
+
+        const result = applyEventToActivity(initial, unknownEvent);
+
+        // State should remain unchanged
+        expect(result.rows).toEqual(initial.rows);
+        expect(result.currentTool).toBe(initial.currentTool);
+      });
+
+      it('should only create rows for thinking, tool, and file events', () => {
+        let state: LiveActivityState = { rows: [], currentTool: null };
+
+        // Thinking event - should create row
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Thought',
+        } as any);
+        expect(state.rows).toHaveLength(1);
+
+        // Tool event - should create row
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+        } as any);
+        expect(state.rows).toHaveLength(2);
+
+        // File event - should create row
+        state = applyEventToActivity(state, {
+          type: 'file_edit',
+          file_path: 'test.ts',
+          lines_added: 1,
+          lines_removed: 0,
+        } as any);
+        expect(state.rows).toHaveLength(3);
+
+        // Status event - should NOT create row
+        state = applyEventToActivity(state, {
+          type: 'status',
+          status: 'completed',
+        } as any);
+        expect(state.rows).toHaveLength(3); // Still 3 rows
+
+        // Unknown event - should NOT create row
+        state = applyEventToActivity(state, {
+          type: 'random',
+        } as any);
+        expect(state.rows).toHaveLength(3); // Still 3 rows
+      });
+    });
+  });
+
   describe('Edge Cases', () => {
     it('should handle status events without affecting activity rows', () => {
       const initial: LiveActivityState = {
