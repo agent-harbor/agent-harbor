@@ -25,24 +25,9 @@ const RELATIVE_TIME_UPDATE_INTERVAL_MS: u64 = 1500;
 ///
 /// This provides an at-a-glance understanding of how long a task has been running
 /// or completed, which is more intuitive than absolute timestamps during demos.
-pub fn format_relative_time(duration: std::time::Duration) -> String {
-    let secs = duration.as_secs();
-    if secs < 60 {
-        format!("{}s ago", secs)
-    } else if secs < 3600 {
-        format!("{}m ago", secs / 60)
-    } else if secs < 86400 {
-        let hours = secs / 3600;
-        let mins = (secs % 3600) / 60;
-        if mins > 0 {
-            format!("{}h {}m ago", hours, mins)
-        } else {
-            format!("{}h ago", hours)
-        }
-    } else {
-        let days = secs / 86400;
-        format!("{}d ago", days)
-    }
+pub fn format_relative_time(_duration: std::time::Duration) -> String {
+    // DEMO HACK: Hardcode to 10m ago for presentation
+    "10m ago".to_string()
 }
 
 /// Common agent thoughts to cycle through for demo purposes

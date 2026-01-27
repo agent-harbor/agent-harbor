@@ -173,18 +173,8 @@ impl Task {
 
     /// Get a display string for time relative to now
     pub fn time_ago(&self) -> String {
-        let now = SystemTime::now();
-        let duration = now.duration_since(self.created_at).unwrap_or_default();
-
-        if duration.as_secs() < 60 {
-            format!("{}s ago", duration.as_secs())
-        } else if duration.as_secs() < 3600 {
-            format!("{}m ago", duration.as_secs() / 60)
-        } else if duration.as_secs() < 86400 {
-            format!("{}h ago", duration.as_secs() / 3600)
-        } else {
-            format!("{}d ago", duration.as_secs() / 86400)
-        }
+        // DEMO HACK: Hardcode to 10m ago for presentation
+        "10m ago".to_string()
     }
 
     /// Get the title for display (truncated if needed)

@@ -11,6 +11,7 @@ use ratatui::prelude::Stylize;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 use super::Theme;
 use super::dialogs::{
@@ -861,26 +862,44 @@ fn render_keep_confirmation_modal(
     );
     current_y += 1;
 
-    // Directory path (indented)
-    let dir_path = Line::from(vec![Span::styled(
-        format!("   {}", path_str),
-        Style::default().fg(theme.muted),
-    )]);
+    // Directory path (indented) - wrap long paths to multiple lines
+    let path_with_indent = format!("   {}", path_str);
+    let available_width = inner_area.width.saturating_sub(0) as usize;
+    let path_lines: Vec<Line> = if path_with_indent.len() > available_width {
+        // Wrap long paths to multiple lines
+        let mut lines = Vec::new();
+        let mut remaining = path_with_indent.as_str();
+        while !remaining.is_empty() {
+            let take = remaining.len().min(available_width);
+            lines.push(Line::from(vec![Span::styled(
+                remaining[..take].to_string(),
+                Style::default().fg(theme.muted),
+            )]));
+            remaining = &remaining[take..];
+        }
+        lines
+    } else {
+        vec![Line::from(vec![Span::styled(
+            path_with_indent,
+            Style::default().fg(theme.muted),
+        )])]
+    };
+    let path_height = path_lines.len() as u16;
     frame.render_widget(
-        Paragraph::new(dir_path),
+        Paragraph::new(path_lines),
         Rect {
             x: inner_area.x,
             y: current_y,
             width: inner_area.width,
-            height: 1,
+            height: path_height,
         },
     );
-    current_y += 2; // Blank line
+    current_y += path_height + 1; // +1 for blank line
 
-    // Branch to Create section
+    // Branch section
     let branch_label = Line::from(vec![
         Span::styled("🌿 ", Style::default().fg(theme.success)),
-        Span::styled("Branch to Create:", Style::default().fg(theme.text)),
+        Span::styled("Branch:", Style::default().fg(theme.text)),
     ]);
     frame.render_widget(
         Paragraph::new(branch_label),
@@ -941,29 +960,18 @@ fn render_keep_confirmation_modal(
     );
     current_y += 2; // Blank line
 
-    // Ship It explanation
-    let explanation = Line::from(vec![Span::styled(
-        "Pressing 🚀 Ship It will create a Pull Request on GitHub.",
-        Style::default().fg(theme.muted),
-    )]);
-    frame.render_widget(
-        Paragraph::new(explanation),
-        Rect {
-            x: inner_area.x,
-            y: current_y,
-            width: inner_area.width,
-            height: 1,
-        },
-    );
-    current_y += 2; // Blank line before buttons
-
+    // DEMO HACK: Removed "Pressing..." explanation
     // Buttons area
     let button_y = current_y;
-    let cancel_text = "Cancel";
-    let ship_it_text = "🚀 Ship It";
+    // Add padding around button text for better appearance
+    let cancel_text = "  Cancel  ";
+    let ship_it_text = "  🚀 Open PR  ";
 
     // Calculate button positions (centered with spacing)
-    let total_button_width = cancel_text.chars().count() + 10 + ship_it_text.chars().count();
+    // Use Unicode width for proper emoji display width calculation
+    let cancel_width = cancel_text.width();
+    let ship_it_width = ship_it_text.width();
+    let total_button_width = cancel_width + 6 + ship_it_width;
     let button_start_x =
         inner_area.x + (inner_area.width.saturating_sub(total_button_width as u16)) / 2;
 
@@ -976,7 +984,7 @@ fn render_keep_confirmation_modal(
     let cancel_area = Rect {
         x: button_start_x,
         y: button_y,
-        width: cancel_text.chars().count() as u16,
+        width: cancel_width as u16,
         height: 1,
     };
     frame.render_widget(Paragraph::new(cancel_text).style(cancel_style), cancel_area);
@@ -985,7 +993,7 @@ fn render_keep_confirmation_modal(
         crate::view_model::MouseAction::KeepConfirmationCancel,
     );
 
-    // Ship It button with emoji
+    // Open PR button with emoji
     let ship_it_style = if modal.is_ship_it_focused() {
         Style::default()
             .fg(theme.surface)
@@ -995,9 +1003,9 @@ fn render_keep_confirmation_modal(
         Style::default().fg(theme.primary).bg(theme.surface)
     };
     let ship_it_area = Rect {
-        x: button_start_x + cancel_text.chars().count() as u16 + 10,
+        x: button_start_x + cancel_width as u16 + 6,
         y: button_y,
-        width: ship_it_text.chars().count() as u16,
+        width: ship_it_width as u16,
         height: 1,
     };
     frame.render_widget(

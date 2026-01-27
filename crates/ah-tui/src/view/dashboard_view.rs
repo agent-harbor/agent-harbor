@@ -664,13 +664,14 @@ fn render_task_card(
         let keep_width = keep_label.len();
         let keep_box_width = keep_width + 2; // top/bottom: ╭──────╮
 
-        let stop_label = " Stop ";
-        let stop_width = stop_label.len();
-        let stop_box_width = stop_width + 2; // top/bottom: ╭──────╮
+        // DEMO HACK: Stop button removed for completed tasks demo
+        // let stop_label = " Stop ";
+        // let stop_width = stop_label.len();
+        // let stop_box_width = stop_width + 2; // top/bottom: ╭──────╮
 
         // Calculate remaining space between title and buttons
-        // Need space for: info box + keep box + stop box + connectors + closing corner
-        let total_buttons_width = info_box_width + keep_box_width + stop_box_width + 3; // +3 for connectors
+        // Need space for: info box + keep box + connectors + closing corner (Stop removed for demo)
+        let total_buttons_width = info_box_width + keep_box_width + 2; // +2 for connectors (no Stop)
         let total_remaining =
             (area.width as usize).saturating_sub((x - area.x) as usize).saturating_sub(1);
         let separator_width = total_remaining.saturating_sub(total_buttons_width);
@@ -759,50 +760,8 @@ fn render_task_card(
 
         x += keep_box_width as u16;
 
-        // Add connector between Keep and Stop buttons
-        draw_string_at(frame, x, main_y, "─", border_fg);
-        x += 1;
-
-        // Render Stop button box (3 lines)
-        let stop_button_x = x;
-        let stop_style = if matches!(card.focus_element, TaskExecutionFocusState::StopButton) {
-            Style::default().fg(theme.bg).bg(theme.error).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.error).add_modifier(Modifier::BOLD)
-        };
-
-        // Top: ╭──────╮
-        let top_cap = format!("╭{}╮", "─".repeat(stop_width));
-        draw_string_at(frame, x, top_y, &top_cap, border_fg);
-
-        // Mid: ┤ Stop ├
-        draw_string_at(frame, x, main_y, "┤", border_fg);
-        // Render Stop label with styling (need to set cell properties manually)
-        for (i, ch) in stop_label.chars().enumerate() {
-            if let Some(cell) = frame.buffer_mut().cell_mut((x + 1 + i as u16, main_y)) {
-                cell.set_char(ch);
-                cell.set_style(stop_style);
-            }
-        }
-        draw_string_at(frame, x + 1 + stop_width as u16, main_y, "├", border_fg);
-
-        // Bot: ╰──────╯
-        let bot_cap = format!("╰{}╯", "─".repeat(stop_width));
-        draw_string_at(frame, x, bottom_y, &bot_cap, border_fg);
-
-        // Store Stop button area for hit testing
-        let stop_rect = Rect {
-            x: stop_button_x,
-            y: top_y,
-            width: stop_box_width as u16,
-            height: 3,
-        };
-        debug!("Created STOP button rect: {:?}", stop_rect);
-        buttons.stop_button = Some(stop_rect);
-
-        x += stop_box_width as u16;
-
-        // Add connecting line to closing corner
+        // DEMO HACK: Stop button removed for completed tasks demo
+        // Add connecting line to closing corner (directly after Keep button)
         draw_string_at(frame, x, main_y, "─", border_fg);
         x += 1;
     } else {
@@ -925,52 +884,51 @@ fn render_active_task_card(
         Span::styled(&card.metadata.timestamp, Style::default().fg(theme.muted)),
     ]);
 
-    // FOR DEMO: Show "working on [description]" instead of activity logs
+    // FOR DEMO: Show "<task name> Completed" instead of working on
     let working_line = if let Some(description) = &card.description {
         // Sanitize and truncate the description to fit nicely in the card
         let clean_description = sanitize_single_line(description, Some(200));
         Line::from(vec![
-            Span::styled("💭 ", Style::default().fg(theme.primary)),
-            Span::styled("working on: ", Style::default().fg(theme.text)),
+            Span::styled("✅ ", Style::default().fg(theme.success)),
             Span::styled(
                 clean_description,
                 Style::default().fg(theme.text).add_modifier(Modifier::ITALIC),
             ),
+            Span::styled(
+                " Completed",
+                Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+            ),
         ])
     } else {
         Line::from(vec![
-            Span::styled("💭 ", Style::default().fg(theme.primary)),
+            Span::styled("✅ ", Style::default().fg(theme.success)),
             Span::styled(
-                "working on task...",
-                Style::default().fg(theme.text).add_modifier(Modifier::ITALIC),
+                "Task Completed",
+                Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
             ),
         ])
     };
 
-    // Get the current cycling agent thoughts (3 lines)
-    let thoughts = card.current_agent_thoughts();
+    // DEMO HACK: Show completion status instead of cycling thoughts
     let thought_line_1 = Line::from(vec![
-        Span::raw("   "), // Indent to align under "working on"
-        Span::styled("→ ", Style::default().fg(theme.primary)),
+        Span::raw("   "), // Indent to align
+        Span::styled("✓ ", Style::default().fg(theme.success)),
         Span::styled(
-            thoughts[0],
-            Style::default().fg(theme.muted).add_modifier(Modifier::ITALIC),
+            "Build completed successfully",
+            Style::default().fg(theme.muted),
         ),
     ]);
     let thought_line_2 = Line::from(vec![
-        Span::raw("   "), // Indent to align under "working on"
-        Span::styled("→ ", Style::default().fg(theme.primary)),
-        Span::styled(
-            thoughts[1],
-            Style::default().fg(theme.muted).add_modifier(Modifier::ITALIC),
-        ),
+        Span::raw("   "), // Indent to align
+        Span::styled("✓ ", Style::default().fg(theme.success)),
+        Span::styled("Test suite passed", Style::default().fg(theme.muted)),
     ]);
     let thought_line_3 = Line::from(vec![
-        Span::raw("   "), // Indent to align under "working on"
-        Span::styled("→ ", Style::default().fg(theme.primary)),
+        Span::raw("   "), // Indent to align
+        Span::styled("✓ ", Style::default().fg(theme.success)),
         Span::styled(
-            thoughts[2],
-            Style::default().fg(theme.muted).add_modifier(Modifier::ITALIC),
+            "Changes committed to repository",
+            Style::default().fg(theme.muted),
         ),
     ]);
 

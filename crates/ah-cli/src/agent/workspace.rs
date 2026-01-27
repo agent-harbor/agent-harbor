@@ -390,7 +390,7 @@ fn ensure_task_branch(working_dir: &Path, task_id: &str) -> anyhow::Result<()> {
         // Branch doesn't exist, create and checkout
         tracing::debug!(task_id = %task_id, "Creating new branch");
         let create = Command::new("git")
-            .args(["checkout", "-b", task_id])
+            .args(["checkout", "-b", task_id, "main"])
             .current_dir(working_dir)
             .output()
             .context("Failed to create new branch")?;

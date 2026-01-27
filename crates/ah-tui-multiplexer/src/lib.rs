@@ -255,45 +255,45 @@ impl<M: Multiplexer> AwMultiplexer<M> {
             }
         };
 
-        // Determine split direction
-        let split_direction = match config.split_mode {
-            SplitMode::Horizontal => SplitDirection::Horizontal,
-            SplitMode::Vertical => SplitDirection::Vertical,
-            SplitMode::Auto | SplitMode::None => SplitDirection::Auto,
-        };
+        // // Determine split direction
+        // let split_direction = match config.split_mode {
+        //     SplitMode::Horizontal => SplitDirection::Horizontal,
+        //     SplitMode::Vertical => SplitDirection::Vertical,
+        //     SplitMode::Auto | SplitMode::None => SplitDirection::Auto,
+        // };
 
-        // Split for agent pane with the agent command
-        let agent_pane = self.mux.split_pane(
-            None,
-            None,
-            split_direction,
-            None, // Tilix doesn't support percentage sizing via CLI
-            &CommandOptions {
-                cwd: Some(config.working_dir),
-                env: None,
-            },
-            Some(editor_cmd), // Must provide command at split time for Tilix
-        )?;
-        panes.insert(PaneRole::Agent, agent_pane);
+        // // Split for agent pane with the agent command
+        // let agent_pane = self.mux.split_pane(
+        //     None,
+        //     None,
+        //     split_direction,
+        //     None, // Tilix doesn't support percentage sizing via CLI
+        //     &CommandOptions {
+        //         cwd: Some(config.working_dir),
+        //         env: None,
+        //     },
+        //     Some(editor_cmd), // Must provide command at split time for Tilix
+        // )?;
+        // panes.insert(PaneRole::Agent, agent_pane);
 
-        // Optional log pane at bottom
-        if let Some(log_cmd) = config.log_cmd {
-            let log_pane = self.mux.split_pane(
-                None,
-                None,
-                SplitDirection::Vertical, // Always vertical for logs (bottom)
-                None,                     // Tilix doesn't support percentage sizing via CLI
-                &CommandOptions {
-                    cwd: Some(config.working_dir),
-                    env: None,
-                },
-                Some(log_cmd), // Must provide command at split time for Tilix
-            )?;
-            panes.insert(PaneRole::Logs, log_pane);
-        }
+        // // Optional log pane at bottom
+        // if let Some(log_cmd) = config.log_cmd {
+        //     let log_pane = self.mux.split_pane(
+        //         None,
+        //         None,
+        //         SplitDirection::Vertical, // Always vertical for logs (bottom)
+        //         None,                     // Tilix doesn't support percentage sizing via CLI
+        //         &CommandOptions {
+        //             cwd: Some(config.working_dir),
+        //             env: None,
+        //         },
+        //         Some(log_cmd), // Must provide command at split time for Tilix
+        //     )?;
+        //     panes.insert(PaneRole::Logs, log_pane);
+        // }
 
-        // Note: Tilix doesn't support programmatic pane/window focusing via CLI
-        // Window manager handles focus, so we skip focus operations for Tilix
+        // // Note: Tilix doesn't support programmatic pane/window focusing via CLI
+        // // Window manager handles focus, so we skip focus operations for Tilix
 
         Ok(LayoutHandle { window_id, panes })
     }
