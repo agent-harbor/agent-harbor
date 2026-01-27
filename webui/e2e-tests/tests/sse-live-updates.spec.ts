@@ -1,6 +1,23 @@
 /**
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * ⚠️ DEPRECATED - This E2E test suite has been superseded by comprehensive unit tests.
+ *
+ * As part of the WebUI Test Migration Plan (M3: SSE Live Updates Migration),
+ * SSE event handling is now thoroughly tested via unit tests in:
+ * webui/app/src/state/__tests__/sessions-live-activity.test.ts
+ *
+ * The unit tests provide:
+ * - Faster execution and deterministic behavior
+ * - Comprehensive coverage of SSE event types (thinking, tool_execution, file_edit, status)
+ * - Activity row scrolling and state transformation testing
+ * - Direct testing of LiveStore.applySessionEvent() logic
+ *
+ * This E2E suite is retained for potential future integration smoke testing
+ * but is no longer the primary test coverage for SSE functionality.
+ *
+ * See: specs/Public/WebUI-Test-Migration.status.org (M3, lines 130-167)
  */
 
 import { test, expect } from '@playwright/test';
