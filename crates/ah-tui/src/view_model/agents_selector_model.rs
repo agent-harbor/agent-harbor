@@ -3558,6 +3558,38 @@ impl ViewModel {
                 false
             }
             KeyboardOperation::ActivateCurrentItem => {
+                // Handle Enter key for specialized RepositorySelectorViewModel
+                // This must be checked BEFORE the active_modal check below,
+                // because repository_selector uses its own filtered_repositories and selected_index
+                // while active_modal uses filtered_options which are NOT updated by navigation
+                if self.modal_state == ModalState::RepositorySearch {
+                    if let Some(repo_selector) = &self.repository_selector {
+                        if let Some(selected_item) =
+                            repo_selector.filtered_repositories.get(repo_selector.selected_index)
+                        {
+                            // Get the corresponding display string from repository_display_to_info
+                            // The display string is formatted with emoji, name, and branch
+                            let display_string = self
+                                .repository_display_to_info
+                                .iter()
+                                .find(|(_, (path, id))| {
+                                    *id == selected_item.id || *path == selected_item.full_path
+                                })
+                                .map(|(display, _)| display.clone())
+                                .unwrap_or_else(|| selected_item.full_path.clone());
+
+                            // Apply the selection and close the modal
+                            self.apply_modal_selection(
+                                ModalType::Search {
+                                    placeholder: String::new(),
+                                },
+                                display_string,
+                            );
+                            return true;
+                        }
+                    }
+                }
+
                 if let Some(modal) = self.active_modal.as_mut() {
                     match &mut modal.modal_type {
                         ModalType::LaunchOptions { view_model } => {
@@ -4850,62 +4882,6 @@ impl ViewModel {
                     return true;
                 }
                 _ => {}
-            }
-        }
-
-        // Handle Enter key for specialized RepositorySelectorViewModel
-        if self.modal_state == ModalState::RepositorySearch
-            && operation == KeyboardOperation::ActivateCurrentItem
-        {
-            if let Some(repo_selector) = &self.repository_selector {
-                if let Some(selected_item) =
-                    repo_selector.filtered_repositories.get(repo_selector.selected_index)
-                {
-                    // Get the corresponding display string from available_repositories
-                    // We need to find the matching entry to pass to apply_modal_selection
-                    // The display string is formatted with emoji, name, and branch
-                    let display_string = self
-                        .repository_display_to_info
-                        .iter()
-                        .find(|(_, (path, id))| {
-                            *id == selected_item.id || *path == selected_item.full_path
-                        })
-                        .map(|(display, _)| display.clone())
-                        .unwrap_or_else(|| selected_item.full_path.clone());
-
-                    // Apply the selection and close the modal
-                    self.apply_modal_selection(
-                        ModalType::Search {
-                            placeholder: String::new(),
-                        },
-                        display_string,
-                    );
-                    return true;
-                }
-            }
-        }
-
-        // Handle modal selection with Enter when a modal is active
-        if let Some(modal) = self.active_modal.as_ref() {
-            if operation == KeyboardOperation::ActivateCurrentItem {
-                // Select the currently highlighted option in the modal
-                // Get the selected option first to avoid borrowing issues
-                let selected_option = modal
-                    .filtered_options
-                    .iter()
-                    .find(|opt| matches!(opt, FilteredOption::Option { selected: true, .. }))
-                    .and_then(|opt| {
-                        if let FilteredOption::Option { text, .. } = opt {
-                            Some(text.clone())
-                        } else {
-                            None
-                        }
-                    });
-
-                if let Some(selected_option) = selected_option {
-                    self.apply_modal_selection(modal.modal_type.clone(), selected_option);
-                }
-                return true;
             }
         }
 
@@ -7736,6 +7712,7 @@ impl ViewModel {
 
         self.modal_state = ModalState::None;
         self.active_modal = None;
+        self.repository_selector = None;
         self.settings_dialog = None;
         self.exit_confirmation_armed = false;
         self.needs_redraw = true; // Force redraw to clear settings dialog artifacts

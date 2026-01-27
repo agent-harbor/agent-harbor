@@ -526,6 +526,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - Draft cards show ⚠️ warning icon when `repository_id` references a deleted catalog entry
 - Repository and branch buttons now display ▼ dropdown indicator for discoverability
 - **Bug fix**: In `agents_selector_model.rs`, repositories are displayed with formatted strings (emoji + padding + branch). Fixed issue where the display string was incorrectly used as the repository path, causing task launch failures. Now properly maps display string → (actual_name, id) to set correct `card.repository` and `card.repository_id` values.
+- **Bug fix**: Fixed repository selection always picking the first repo regardless of navigation. The specialized `RepositorySelectorViewModel` was updating `selected_index` correctly on arrow key navigation, but the Enter key handler in `handle_modal_operation()` was still using the legacy `active_modal.filtered_options` which wasn't being updated. Added specialized Enter handling that uses `repository_selector.filtered_repositories[selected_index]` to apply the correct selection.
 
 #### Milestone 4.4: Status Bar Integration
 
