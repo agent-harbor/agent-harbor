@@ -585,4 +585,209 @@ describe('M5: Keyboard Navigation & Focus Tests', () => {
       expect(shortcuts.left).toContain('Enter Select Task');
     });
   });
+
+  /**
+   * M5 Verification Tests
+   *
+   * These tests satisfy the M5 milestone verification requirements.
+   * They test the LiveStore focus state management and keyboard navigation
+   * state machine integration.
+   */
+  describe('M5 Verification Tests', () => {
+    it('test_keyboard_navigation_arrow_keys', () => {
+      // Verify initial state (no selection)
+      expect(navMachine.getSelectedIndex()).toBe(-1);
+      expect(store.getFocusState().focusedElement).toBe('none');
+
+      // ArrowDown: select first item (draft-1)
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedIndex()).toBe(0);
+      expect(navMachine.getSelectedItem()?.type).toBe('draft');
+      expect(navMachine.getSelectedItem()?.id).toBe('draft-1');
+      expect(store.getFocusState().focusedElement).toBe('draft-textarea');
+      expect(store.getFocusState().focusedDraftId).toBe('draft-1');
+
+      // ArrowDown: select second item (draft-2)
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedIndex()).toBe(1);
+      expect(navMachine.getSelectedItem()?.id).toBe('draft-2');
+      expect(store.getFocusState().focusedDraftId).toBe('draft-2');
+
+      // ArrowDown: select first session (newest)
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedIndex()).toBe(2);
+      expect(navMachine.getSelectedItem()?.type).toBe('session');
+      expect(navMachine.getSelectedItem()?.id).toBe('session-1');
+      expect(store.getFocusState().focusedElement).toBe('session-card');
+      expect(store.getFocusState().focusedSessionId).toBe('session-1');
+
+      // ArrowUp: select previous item (draft-2)
+      navMachine.navigateUp();
+      expect(navMachine.getSelectedIndex()).toBe(1);
+      expect(navMachine.getSelectedItem()?.type).toBe('draft');
+      expect(navMachine.getSelectedItem()?.id).toBe('draft-2');
+      expect(store.getFocusState().focusedElement).toBe('draft-textarea');
+      expect(store.getFocusState().focusedDraftId).toBe('draft-2');
+
+      // ArrowUp: select first item (draft-1)
+      navMachine.navigateUp();
+      expect(navMachine.getSelectedIndex()).toBe(0);
+      expect(navMachine.getSelectedItem()?.id).toBe('draft-1');
+      expect(store.getFocusState().focusedDraftId).toBe('draft-1');
+    });
+
+    it('test_keyboard_navigation_focus_state', () => {
+      // Initial focus state
+      const initialFocus = store.getFocusState();
+      expect(initialFocus.focusedElement).toBe('none');
+      expect(initialFocus.focusedDraftId).toBeUndefined();
+      expect(initialFocus.focusedSessionId).toBeUndefined();
+
+      // Select draft: focus state should update to draft-textarea
+      navMachine.navigateDown();
+      const draftFocus = store.getFocusState();
+      expect(draftFocus.focusedElement).toBe('draft-textarea');
+      expect(draftFocus.focusedDraftId).toBe('draft-1');
+      expect(draftFocus.focusedDraftAgentCount).toBe(1);
+      expect(draftFocus.focusedSessionId).toBeUndefined();
+
+      // Navigate to session: focus state should update to session-card
+      navMachine.navigateDown(); // draft-2
+      navMachine.navigateDown(); // session-1
+      const sessionFocus = store.getFocusState();
+      expect(sessionFocus.focusedElement).toBe('session-card');
+      expect(sessionFocus.focusedSessionId).toBe('session-1');
+      expect(sessionFocus.focusedDraftId).toBeUndefined();
+      expect(sessionFocus.focusedDraftAgentCount).toBeUndefined();
+
+      // Clear focus: focus state should reset to none
+      navMachine.handleEscape();
+      const clearedFocus = store.getFocusState();
+      expect(clearedFocus.focusedElement).toBe('none');
+      expect(clearedFocus.focusedDraftId).toBeUndefined();
+      expect(clearedFocus.focusedSessionId).toBeUndefined();
+    });
+
+    it('test_keyboard_navigation_draft_auto_focus', () => {
+      // Select draft-1 (1 agent)
+      navMachine.navigateDown();
+
+      // Verify draft textarea auto-focus state
+      const focus1 = store.getFocusState();
+      expect(focus1.focusedElement).toBe('draft-textarea');
+      expect(focus1.focusedDraftId).toBe('draft-1');
+      expect(focus1.focusedDraftAgentCount).toBe(1);
+
+      // Verify footer shortcuts show singular "Agent"
+      const shortcuts1 = store.getFooterShortcuts();
+      expect(shortcuts1.left).toContain('Enter Launch Agent');
+      expect(shortcuts1.left).not.toContain('Agent(s)');
+
+      // Navigate to draft-2 (2 agents)
+      navMachine.navigateDown();
+
+      // Verify draft textarea auto-focus state with multiple agents
+      const focus2 = store.getFocusState();
+      expect(focus2.focusedElement).toBe('draft-textarea');
+      expect(focus2.focusedDraftId).toBe('draft-2');
+      expect(focus2.focusedDraftAgentCount).toBe(2);
+
+      // Verify footer shortcuts show plural "Agent(s)"
+      const shortcuts2 = store.getFooterShortcuts();
+      expect(shortcuts2.left).toContain('Enter Launch Agent(s)');
+
+      // Navigate away from draft to session
+      navMachine.navigateDown();
+
+      // Verify focus cleared from draft
+      const focus3 = store.getFocusState();
+      expect(focus3.focusedElement).toBe('session-card');
+      expect(focus3.focusedDraftId).toBeUndefined();
+    });
+
+    it('test_keyboard_navigation_enter_actions', () => {
+      // Test Enter on draft card submits task
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedItem()?.type).toBe('draft');
+      const draftAction = navMachine.handleEnter();
+      expect(draftAction).toBe('draft-submit');
+
+      // Test Enter on session card opens details
+      navMachine.navigateDown(); // draft-2
+      navMachine.navigateDown(); // session-1
+      expect(navMachine.getSelectedItem()?.type).toBe('session');
+      const sessionAction = navMachine.handleEnter();
+      expect(sessionAction).toBe('session-details');
+
+      // Test Enter with no selection returns null
+      navMachine.handleEscape();
+      expect(navMachine.getSelectedIndex()).toBe(-1);
+      const noAction = navMachine.handleEnter();
+      expect(noAction).toBeNull();
+    });
+
+    it('test_keyboard_navigation_focus_persistence', () => {
+      // Select a draft
+      navMachine.navigateDown();
+      const initialFocus = store.getFocusState();
+      expect(initialFocus.focusedElement).toBe('draft-textarea');
+      expect(initialFocus.focusedDraftId).toBe('draft-1');
+
+      // Simulate store update (e.g., draft content change)
+      // Focus state should persist across store updates
+      store.updateDraftLocal('draft-1', { prompt: 'Updated prompt' });
+      const persistedFocus = store.getFocusState();
+      expect(persistedFocus.focusedElement).toBe('draft-textarea');
+      expect(persistedFocus.focusedDraftId).toBe('draft-1');
+
+      // Navigate to session
+      navMachine.navigateDown();
+      navMachine.navigateDown();
+      const sessionFocus = store.getFocusState();
+      expect(sessionFocus.focusedElement).toBe('session-card');
+      expect(sessionFocus.focusedSessionId).toBe('session-1');
+
+      // Simulate store update (e.g., session status change)
+      // Focus state should persist
+      const rec = store.getSessionRecord('session-1');
+      if (rec) {
+        rec.session = { ...rec.session, status: 'completed' };
+      }
+      const persistedSessionFocus = store.getFocusState();
+      expect(persistedSessionFocus.focusedElement).toBe('session-card');
+      expect(persistedSessionFocus.focusedSessionId).toBe('session-1');
+    });
+
+    it('test_keyboard_navigation_wraparound', () => {
+      // Start with no selection
+      expect(navMachine.getSelectedIndex()).toBe(-1);
+
+      // Navigate to first item
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedIndex()).toBe(0);
+      expect(navMachine.getSelectedItem()?.id).toBe('draft-1');
+
+      // ArrowUp from first item wraps to last item
+      navMachine.navigateUp();
+      const totalItems = navMachine.getTotalItems();
+      expect(navMachine.getSelectedIndex()).toBe(totalItems - 1);
+      expect(navMachine.getSelectedItem()?.id).toBe('session-3'); // Oldest session
+
+      // ArrowDown from last item wraps to first item
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedIndex()).toBe(0);
+      expect(navMachine.getSelectedItem()?.id).toBe('draft-1');
+
+      // Navigate to last item manually
+      while (navMachine.getSelectedIndex() < totalItems - 1) {
+        navMachine.navigateDown();
+      }
+      expect(navMachine.getSelectedIndex()).toBe(totalItems - 1);
+
+      // ArrowDown from last item wraps to first
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedIndex()).toBe(0);
+      expect(navMachine.getSelectedItem()?.id).toBe('draft-1');
+    });
+  });
 });
