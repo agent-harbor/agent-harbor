@@ -1,57 +1,77 @@
 /**
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * DraftTaskCard -- Connected wrapper component.
+ *
+ * This component reads from the DraftCardStateProvider context, constructs
+ * a DraftCardVM, and delegates all rendering to the pure DraftTaskCardView.
+ *
+ * Consumers import `DraftTaskCard` with the same props interface as before:
+ * `{ draft: DraftTask }`. This is a drop-in replacement for the original
+ * monolithic component.
  */
 
+import { createMemo } from 'solid-js';
+
 import { type DraftTask } from '../../../lib/api.js';
-import { DraftPromptEditor } from './DraftPromptEditor';
-import { DraftExecutionControls } from './DraftExecutionControls';
 import { DraftCardStateProvider, useDraftCardState } from '../../../contexts/DraftContext';
+import { DraftTaskCardView } from './DraftTaskCardView';
+import { DraftCardVM } from '../../../viewmodel/draft-card-vm';
 
 export type DraftTaskCardProps = {
   draft: DraftTask;
 };
 
+/**
+ * Connected DraftTaskCard wrapper.
+ *
+ * Wraps the card in a DraftCardStateProvider (which sets up auto-save,
+ * agent selection, and other stateful logic), then delegates to
+ * DraftTaskCardContent which reads context and produces view props.
+ */
 export const DraftTaskCard = (props: DraftTaskCardProps) => (
   <DraftCardStateProvider draft={props.draft}>
     <DraftTaskCardContent />
   </DraftCardStateProvider>
 );
 
+/**
+ * Inner connected component that reads DraftCardState context, builds
+ * a DraftCardVM, and passes the resulting view props to DraftTaskCardView.
+ */
 const DraftTaskCardContent = () => {
   const state = useDraftCardState();
 
-  return (
-    <article
-      id={`draft-task-${state.draft().id}`}
-      data-testid="draft-task-card"
-      aria-selected={state.isSelected()}
-      class="relative rounded-lg p-4"
-      classList={{
-        'bg-blue-50 border-2 border-blue-500': state.isSelected(),
-        'bg-white border border-slate-200': !state.isSelected(),
-      }}
-    >
-      <button
-        onClick={() => {
-          void state.removeDraft();
-        }}
-        class={`
-          absolute top-2 right-2 flex h-6 w-6 cursor-pointer items-center
-          justify-center rounded text-slate-400 transition-colors
-          hover:bg-red-50 hover:text-red-600
-          focus-visible:ring-2 focus-visible:ring-blue-500
-          focus-visible:ring-offset-2
-        `}
-        aria-label="Remove draft"
-        title="Remove draft task"
-      >
-        ✕
-      </button>
+  // Build the VM reactively -- SolidJS will re-run this memo when any
+  // upstream signal changes, producing fresh view props.
+  const viewProps = createMemo(() => {
+    const vm = new DraftCardVM({
+      draft: state.draft(),
+      isSelected: state.isSelected(),
+      prompt: state.prompt(),
+      saveStatus: state.saveStatus(),
+      selectedRepository: state.selectedRepository(),
+      selectedBranch: state.selectedBranch(),
+      agentSelections: state.AgentSelections(),
+      canSubmit: state.canSubmit(),
+      isSubmitting: state.isSubmitting(),
+      onPromptInput: state.schedulePromptSave,
+      onPromptKeyDown: state.onPromptKeyDown,
+      onPromptFocus: state.onPromptFocus,
+      registerPromptTextarea: state.registerPromptTextarea,
+      onRepositoryChange: state.changeRepository,
+      onBranchChange: state.changeBranch,
+      onAgentSelectionsChange: state.changeAgentSelections,
+      onSubmit: () => {
+        void state.submit();
+      },
+      onRemove: () => {
+        void state.removeDraft();
+      },
+    });
+    return vm.viewProps;
+  });
 
-      <DraftPromptEditor />
-
-      <DraftExecutionControls />
-    </article>
-  );
+  return <DraftTaskCardView {...viewProps()} />;
 };
