@@ -2998,6 +2998,38 @@ impl ViewModel {
         // Handle Settings dialog input specially (it has its own complex state and navigation)
         if self.modal_state == ModalState::Settings {
             if let Some(settings_dialog) = self.settings_dialog.as_mut() {
+                // If a save confirmation popup is active, delegate all key
+                // handling to the settings dialog until the user chooses
+                // Yes/No. This path is primarily used in tests and
+                // simplified flows.
+                if settings_dialog.is_save_confirmation_active() {
+                    let handled = settings_dialog.handle_key_event(&key, &self.settings);
+                    if handled {
+                        if let Some(result) = settings_dialog.take_save_confirmation_result() {
+                            if result {
+                                if settings_dialog.has_unsaved_changes {
+                                    let updated_settings =
+                                        settings_dialog.apply_changes(&self.settings);
+                                    self.settings = updated_settings;
+                                }
+                                // Best-effort persistence; errors are logged but
+                                // do not crash the TUI.
+                                if let Err(err) = settings_dialog.save_to_scope(&self.settings) {
+                                    tracing::error!(
+                                        "Failed to save settings to config scope: {}",
+                                        err
+                                    );
+                                    // Keep dialog open on persistence failure.
+                                    return true;
+                                }
+                                settings_dialog.has_unsaved_changes = false;
+                                self.close_modal();
+                            }
+                        }
+                        return true;
+                    }
+                }
+
                 // Handle Escape key to close settings dialog
                 if key.code == KeyCode::Esc {
                     return self.handle_dismiss_overlay();
@@ -3008,6 +3040,15 @@ impl ViewModel {
                 // modals where Enter activates the current item, but here it
                 // commits dialog state back into the ViewModel's Settings.
                 if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                    let handled = settings_dialog.handle_key_event(&key, &self.settings);
+
+                    // If Enter opened the save confirmation popup from the
+                    // footer, do not immediately apply or close; the
+                    // confirmation handling above will process the result.
+                    if handled && settings_dialog.is_save_confirmation_active() {
+                        return true;
+                    }
+
                     if settings_dialog.has_unsaved_changes {
                         let updated_settings = settings_dialog.apply_changes(&self.settings);
                         self.settings = updated_settings;

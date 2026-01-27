@@ -30,6 +30,28 @@ pub enum ConfigurationScope {
     System,
 }
 
+/// Which button is currently selected in the save-confirmation popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveConfirmationSelection {
+    Yes,
+    No,
+}
+
+/// State for the confirmation dialog that appears when saving settings
+/// to a particular configuration scope from the footer.
+#[derive(Debug, Clone)]
+pub struct SaveConfirmationState {
+    /// Scope the user is about to save to.
+    pub scope: ConfigurationScope,
+    /// Currently selected button (Yes/No).
+    pub selection: SaveConfirmationSelection,
+    /// Final result once the user confirms or cancels.
+    /// - Some(true): user chose Yes
+    /// - Some(false): user chose No / Esc
+    /// - None: dialog still awaiting a decision
+    pub completed: Option<bool>,
+}
+
 impl ConfigurationScope {
     /// Get human-readable name for the scope
     pub fn display_name(&self) -> &'static str {
@@ -472,6 +494,9 @@ pub struct SettingsDialogState {
     pub has_unsaved_changes: bool,
     /// Project root directory (needed for project/repo-user scopes)
     pub project_root: Option<PathBuf>,
+    /// Optional save confirmation dialog state when committing settings
+    /// to a configuration scope from the footer.
+    pub save_confirmation: Option<SaveConfirmationState>,
 }
 
 impl SettingsDialogState {
@@ -487,6 +512,7 @@ impl SettingsDialogState {
             active_agents: ActiveAgentsTabState::default(),
             has_unsaved_changes: false,
             project_root,
+            save_confirmation: None,
         };
 
         // Initialize state from settings
@@ -729,6 +755,31 @@ impl SettingsDialogState {
     /// Check if current scope is writable
     pub fn is_scope_writable(&self) -> bool {
         self.config_scope.is_writable()
+    }
+
+    /// Returns true if a save confirmation dialog is currently active and
+    /// waiting for the user's decision.
+    pub fn is_save_confirmation_active(&self) -> bool {
+        matches!(
+            self.save_confirmation,
+            Some(SaveConfirmationState {
+                completed: None,
+                ..
+            })
+        )
+    }
+
+    /// Consume the current confirmation result (if any) and clear the
+    /// confirmation state. Returns Some(true) for Yes, Some(false) for No,
+    /// or None if no decision has been made.
+    pub fn take_save_confirmation_result(&mut self) -> Option<bool> {
+        if let Some(state) = self.save_confirmation.as_ref() {
+            if let Some(result) = state.completed {
+                self.save_confirmation = None;
+                return Some(result);
+            }
+        }
+        None
     }
 
     /// Navigate to next tab
@@ -1271,12 +1322,34 @@ impl SettingsDialogState {
     pub fn handle_key_event(&mut self, key: &KeyEvent, settings: &Settings) -> bool {
         use ratatui::crossterm::event::KeyCode;
 
+        // If a save confirmation popup is active, restrict input handling to
+        // the confirmation dialog until the user chooses Yes/No.
+        if self.is_save_confirmation_active() {
+            return self.handle_save_confirmation_key(key);
+        }
+
         // If capturing shortcut, handle special key capture logic
         if !matches!(
             self.keyboard.editing_state,
             ShortcutEditingState::NotEditing
         ) {
             return self.handle_shortcut_capture_key(key);
+        }
+
+        // If the scope selector in the footer is focused, Enter should open
+        // a confirmation popup for writable scopes instead of immediately
+        // saving and closing the dialog.
+        if self.scope_selector_focused
+            && key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && self.config_scope.is_writable()
+        {
+            self.save_confirmation = Some(SaveConfirmationState {
+                scope: self.config_scope,
+                selection: SaveConfirmationSelection::Yes,
+                completed: None,
+            });
+            return true;
         }
 
         // Tab navigation
@@ -1314,6 +1387,43 @@ impl SettingsDialogState {
         }
     }
 
+    /// Handle key events while the save confirmation popup is visible.
+    fn handle_save_confirmation_key(&mut self, key: &KeyEvent) -> bool {
+        use ratatui::crossterm::event::KeyCode;
+
+        if let Some(state) = self.save_confirmation.as_mut() {
+            match key.code {
+                KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
+                    state.selection = SaveConfirmationSelection::No;
+                    true
+                }
+                KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
+                    state.selection = SaveConfirmationSelection::Yes;
+                    true
+                }
+                KeyCode::Tab => {
+                    state.selection = match state.selection {
+                        SaveConfirmationSelection::Yes => SaveConfirmationSelection::No,
+                        SaveConfirmationSelection::No => SaveConfirmationSelection::Yes,
+                    };
+                    true
+                }
+                KeyCode::Enter if key.modifiers.is_empty() => {
+                    state.completed =
+                        Some(matches!(state.selection, SaveConfirmationSelection::Yes));
+                    true
+                }
+                KeyCode::Esc => {
+                    state.completed = Some(false);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        }
+    }
+
     /// Handle key events in General Options tab
     fn handle_general_tab_key(&mut self, key: &KeyEvent) -> bool {
         use ratatui::crossterm::event::KeyCode;
@@ -1343,7 +1453,12 @@ impl SettingsDialogState {
                 true
             }
             KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
-                self.general.next_field();
+                if self.general.selected_field + 1 < self.general.field_count {
+                    self.general.next_field();
+                } else {
+                    // Move focus from the last field to the footer scope selector.
+                    self.scope_selector_focused = true;
+                }
                 true
             }
             KeyCode::Char(' ') if key.modifiers.is_empty() => {
@@ -1374,13 +1489,33 @@ impl SettingsDialogState {
             return false;
         }
 
+        // When the footer scope selector is focused, arrow keys should
+        // cycle scopes instead of navigating the shortcuts list.
+        if self.scope_selector_focused {
+            match key.code {
+                KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
+                    self.cycle_scope(false);
+                    return true;
+                }
+                KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
+                    self.cycle_scope(true);
+                    return true;
+                }
+                KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                    self.scope_selector_focused = false;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
                 if self.keyboard.selected_operation > 0 {
                     self.keyboard.selected_operation -= 1;
                 } else {
-                    // Wrap to last operation when moving up from the first.
-                    self.keyboard.selected_operation = max_operations - 1;
+                    // Stay on the first operation when moving up from the top.
+                    self.keyboard.selected_operation = 0;
                 }
                 true
             }
@@ -1388,8 +1523,8 @@ impl SettingsDialogState {
                 if self.keyboard.selected_operation + 1 < max_operations {
                     self.keyboard.selected_operation += 1;
                 } else {
-                    // Wrap to first operation when moving down from the last.
-                    self.keyboard.selected_operation = 0;
+                    // Move focus from the last operation to the footer scope selector.
+                    self.scope_selector_focused = true;
                 }
                 true
             }
@@ -1489,7 +1624,12 @@ impl SettingsDialogState {
                 true
             }
             KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
-                self.agent.next_field();
+                if self.agent.selected_field + 1 < self.agent.field_count {
+                    self.agent.next_field();
+                } else {
+                    // Move focus from the last field to the footer scope selector.
+                    self.scope_selector_focused = true;
+                }
                 true
             }
             KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
@@ -1536,6 +1676,26 @@ impl SettingsDialogState {
             return false;
         }
 
+        // When the footer scope selector is focused, arrow keys should
+        // cycle scopes instead of navigating the agent rows.
+        if self.scope_selector_focused {
+            match key.code {
+                KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
+                    self.cycle_scope(false);
+                    return true;
+                }
+                KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
+                    self.cycle_scope(true);
+                    return true;
+                }
+                KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                    self.scope_selector_focused = false;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
         // Approximate number of visible rows for scrolling purposes. The
         // actual viewport height is determined in the view layer, but
         // keeping a reasonable window here avoids abrupt jumps that hide
@@ -1568,8 +1728,8 @@ impl SettingsDialogState {
                 if self.active_agents.selected_agent + 1 < row_count {
                     self.active_agents.selected_agent += 1;
                 } else {
-                    // Wrap to first row when moving down from the last
-                    self.active_agents.selected_agent = 0;
+                    // Move focus from the last row to the footer scope selector.
+                    self.scope_selector_focused = true;
                 }
 
                 let sel = self.active_agents.selected_agent;
