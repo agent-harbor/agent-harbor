@@ -479,8 +479,8 @@ pub fn render(
         }
     }
 
-    // Render footer
-    if footer_y < size.height {
+    // Render footer (only when no modal is open)
+    if footer_y < size.height && view_model.modal_state == crate::view_model::ModalState::None {
         let footer_area = Rect {
             x: 0,
             y: footer_y,
@@ -1670,7 +1670,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, view_model: &ViewModel, them
             crate::settings::KeyboardOperation::MoveToNextLine
             | crate::settings::KeyboardOperation::MoveToPreviousLine => theme.text_style(),
             crate::settings::KeyboardOperation::IndentOrComplete
-            | crate::settings::KeyboardOperation::OpenNewLine => theme.success_style(),
+            | crate::settings::KeyboardOperation::OpenNewLine
+            | crate::settings::KeyboardOperation::ActivateCurrentItem => theme.success_style(),
             crate::settings::KeyboardOperation::DeleteCharacterBackward
             | crate::settings::KeyboardOperation::DeleteToBeginningOfLine => theme.error_style(),
             _ => theme.warning_style(),
