@@ -69,7 +69,9 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
   const config: ToolConfigurationConfig = {
     availableTools: props.availableTools,
     onEnabledToolsChange: props.onEnabledToolsChange,
-    defaultEnabledTools: props.defaultEnabledTools,
+    ...(props.defaultEnabledTools !== undefined && {
+      defaultEnabledTools: props.defaultEnabledTools,
+    }),
   };
   const viewModel = new ToolConfigurationVM(config);
 

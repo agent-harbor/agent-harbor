@@ -170,7 +170,7 @@ export class MessageComposerVM {
 
     // Check for @ trigger (file autocomplete)
     const atMatch = currentLine.match(/(^|\s)@([^\s]*)$/);
-    if (atMatch) {
+    if (atMatch && atMatch[2] !== undefined && atMatch.index !== undefined && atMatch[1] !== undefined) {
       const query = atMatch[2];
       const suggestions = this.fuzzyMatchFiles(query);
 
@@ -206,14 +206,14 @@ export class MessageComposerVM {
         query,
         suggestions,
         selectedIndex: 0,
-        triggerPosition: currentLineStart + atMatch.index! + atMatch[1].length,
+        triggerPosition: currentLineStart + atMatch.index + atMatch[1].length,
       };
       return;
     }
 
     // Check for / trigger (command autocomplete, must be at line start)
     const slashMatch = currentLine.match(/^\/([^\s]*)$/);
-    if (slashMatch) {
+    if (slashMatch && slashMatch[1] !== undefined) {
       const query = slashMatch[1];
       const suggestions = this.fuzzyMatchCommands(query);
 
@@ -452,6 +452,12 @@ export class MessageComposerVM {
 
     const selectedSuggestion =
       this._autocompleteState.suggestions[this._autocompleteState.selectedIndex];
+
+    // Ensure selected suggestion exists (defensive check)
+    if (selectedSuggestion === undefined) {
+      return;
+    }
+
     const triggerChar = this._autocompleteState.type === 'file' ? '@' : '/';
 
     // Find the trigger position
