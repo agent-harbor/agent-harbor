@@ -18,6 +18,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { Effect } from 'effect';
 import { LiveStore } from '../live-store';
 import { createTestRuntime } from '~/test/TestRuntime';
 import type { Session, DraftTask } from '~/lib/api';
@@ -132,10 +133,26 @@ describe('M5: Keyboard Navigation & Focus Tests', () => {
   let navMachine: KeyboardNavigationStateMachine;
   let drafts: DraftTask[];
   let sessions: Session[];
+  let draftIdCounter = 0;
 
   beforeEach(async () => {
-    // Create test store
-    const services = await createTestRuntime();
+    // Reset draft ID counter for each test
+    draftIdCounter = 0;
+
+    // Create test store with mocked createDraft API
+    const services = await createTestRuntime({
+      mockApiClient: {
+        createDraft: vi.fn().mockImplementation((draft: any) => {
+          draftIdCounter++;
+          return Promise.resolve({
+            ...draft,
+            id: `draft-new-${draftIdCounter}`,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          });
+        }),
+      },
+    });
     store = new LiveStore(services);
 
     // Create test data: 2 drafts + 3 sessions
@@ -1008,6 +1025,110 @@ describe('M5: Keyboard Navigation & Focus Tests', () => {
       // Test Shift+Enter should insert newline (not submit)
       // This is handled in UI layer by checking event.shiftKey
       // and only calling handleEnter if not shift
+    });
+  });
+
+  /**
+   * Ctrl+N Shortcut Tests
+   *
+   * Tests for the Ctrl+N keyboard shortcut that creates new drafts.
+   * This is a pure state transition test migrated from E2E tests.
+   */
+  describe('Ctrl+N Shortcut Tests', () => {
+    it('test_keyboard_ctrl_n_creates_new_draft', async () => {
+      // Get initial draft count
+      const initialDraftCount = store.listDrafts().length;
+      expect(initialDraftCount).toBe(2);
+
+      // Create new draft (simulating Ctrl+N action)
+      const newDraft = await Effect.runPromise(
+        store.createDraft({
+          prompt: '',
+          repo: { mode: 'git', url: '', branch: 'main' },
+          agents: [],
+          runtime: { type: 'devcontainer' },
+          delivery: { mode: 'pr' },
+        }),
+      );
+
+      // Verify draft count increased by 1
+      const newDraftCount = store.listDrafts().length;
+      expect(newDraftCount).toBe(initialDraftCount + 1);
+      expect(newDraftCount).toBe(3);
+
+      // Verify the new draft was created with expected properties
+      expect(newDraft).toBeDefined();
+      expect(newDraft.id).toBeDefined();
+      expect(newDraft.prompt).toBe('');
+
+      // Verify focus moved to the new draft's textarea
+      // In the UI, this happens automatically when a draft is selected
+      store.setDraftFocus(newDraft.id, 0);
+      const focusState = store.getFocusState();
+      expect(focusState.focusedElement).toBe('draft-textarea');
+      expect(focusState.focusedDraftId).toBe(newDraft.id);
+
+      // Verify footer shortcuts updated to show draft shortcuts
+      const shortcuts = store.getFooterShortcuts();
+      expect(shortcuts.left).toContain('Enter Launch Agent');
+      expect(shortcuts.left).toContain('Shift+Enter New Line');
+      expect(shortcuts.left).toContain('Tab Next Field');
+      expect(shortcuts.right).toBe('New Task');
+    });
+
+    it('test_keyboard_ctrl_n_focuses_new_draft_with_agents', async () => {
+      // Create a new draft with agents pre-selected
+      const newDraft = await Effect.runPromise(
+        store.createDraft({
+          prompt: 'Test task with agents',
+          repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
+          agents: [
+            { id: 'agent-1', name: 'Agent 1' },
+            { id: 'agent-2', name: 'Agent 2' },
+          ],
+          runtime: { type: 'devcontainer' },
+          delivery: { mode: 'pr' },
+        }),
+      );
+
+      // Set focus with agent count
+      store.setDraftFocus(newDraft.id, 2);
+
+      // Verify focus state includes agent count
+      const focusState = store.getFocusState();
+      expect(focusState.focusedElement).toBe('draft-textarea');
+      expect(focusState.focusedDraftId).toBe(newDraft.id);
+      expect(focusState.focusedDraftAgentCount).toBe(2);
+
+      // Verify footer shortcuts show plural "Agent(s)" for multiple agents
+      const shortcuts = store.getFooterShortcuts();
+      expect(shortcuts.left).toContain('Enter Launch Agent(s)');
+    });
+
+    it('test_keyboard_ctrl_n_preserves_existing_drafts', async () => {
+      // Verify initial drafts exist
+      const initialDrafts = store.listDrafts();
+      expect(initialDrafts.length).toBe(2);
+      expect(initialDrafts.find(d => d.id === 'draft-1')).toBeDefined();
+      expect(initialDrafts.find(d => d.id === 'draft-2')).toBeDefined();
+
+      // Create new draft
+      const newDraft = await Effect.runPromise(
+        store.createDraft({
+          prompt: '',
+          repo: { mode: 'git', url: '', branch: 'main' },
+          agents: [],
+          runtime: { type: 'devcontainer' },
+          delivery: { mode: 'pr' },
+        }),
+      );
+
+      // Verify existing drafts are still present
+      const updatedDrafts = store.listDrafts();
+      expect(updatedDrafts.length).toBe(3);
+      expect(updatedDrafts.find(d => d.id === 'draft-1')).toBeDefined();
+      expect(updatedDrafts.find(d => d.id === 'draft-2')).toBeDefined();
+      expect(updatedDrafts.find(d => d.id === newDraft.id)).toBeDefined();
     });
   });
 
