@@ -13,9 +13,7 @@ import {
   createMemo,
   onCleanup,
   onMount,
-  createResource,
 } from 'solid-js';
-import { isServer } from 'solid-js/web';
 import { Effect } from 'effect';
 
 import { useToast } from './ToastContext';
@@ -65,12 +63,43 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   const [statusFilter, setStatusFilter] = createSignal('');
   const [refreshTrigger, setRefreshTrigger] = createSignal(0);
 
-  // Initialize LiveStore (client-only - skip during SSR)
-  const [store] = createResource(async () => {
-    if (isServer) {
-      return undefined;
+  // Initialize LiveStore (client-only).
+  //
+  // NOTE: We use a plain signal + onMount instead of createResource because
+  // createResource serializes its SSR return value. Since the server returns
+  // `undefined` (isServer === true), the client would hydrate with cached
+  // `undefined` and never re-execute the fetcher, leaving the store permanently
+  // unavailable. A signal + onMount avoids SSR serialization entirely.
+  const [store, setStore] = createSignal<Awaited<ReturnType<typeof getLiveStore>> | undefined>(
+    undefined,
+  );
+
+  onMount(async () => {
+    try {
+      const s = await getLiveStore();
+      setStore(s);
+    } catch (error) {
+      console.error('[SessionContext] LiveStore initialization failed:', error);
     }
-    return await getLiveStore();
+  });
+
+  // Pending initial sessions: saved when setInitialSessions is called before store is ready.
+  // Applied via createEffect when the store becomes available.
+  let pendingInitialSessions: SessionsResponse | undefined;
+  // Flag to suppress the first auto-refresh when SSR-provided sessions are being used.
+  // Without this, refreshSessions() would immediately overwrite the initial data with
+  // an empty result (because the client-side API call doesn't include tenant/project params).
+  let suppressNextRefresh = false;
+
+  // Apply pending initial sessions when store becomes available
+  createEffect(() => {
+    const s = store();
+    if (s && pendingInitialSessions) {
+      s.initialize({ sessions: pendingInitialSessions.items });
+      pendingInitialSessions = undefined;
+      // Trigger reactivity update for sessionsData memo
+      setRefreshTrigger(prev => prev + 1);
+    }
   });
 
   // Derive sessions from LiveStore
@@ -99,9 +128,18 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   });
 
   const setInitialSessions = (data: SessionsResponse | undefined) => {
-    if (data && store()) {
-      // Initialize LiveStore with server-side rendered sessions
+    if (!data) return;
+    if (store()) {
+      // Store is ready — initialize immediately
       store()!.initialize({ sessions: data.items });
+    } else {
+      // Store not ready yet — save for deferred initialization
+      pendingInitialSessions = data;
+    }
+    // Suppress the next refresh to avoid overwriting SSR data with an empty
+    // result from a client-side API call that lacks tenant/project params.
+    if (data.items.length > 0) {
+      suppressNextRefresh = true;
     }
   };
 
@@ -111,6 +149,14 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
 
   const refetchSessions = async () => {
     if (typeof window === 'undefined' || !store()) {
+      return;
+    }
+
+    // Skip the first refresh when SSR-provided initial sessions are being used.
+    // The client-side API call doesn't include tenant/project params, so it would
+    // return an empty result and overwrite the SSR data.
+    if (suppressNextRefresh) {
+      suppressNextRefresh = false;
       return;
     }
 
