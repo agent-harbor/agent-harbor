@@ -45,6 +45,7 @@ export default defineConfig(
             'webui/app/src/components/task-feed/draft/__tests__/*.{ts,tsx}',
             'webui/app/src/contexts/__tests__/*.{ts,tsx}',
             'webui/app/src/test/__tests__/*.{ts,tsx}',
+            'webui/app/src/test/*.{ts,tsx}',
             'webui/app/vitest.config.ts',
             'scripts/*.ts',
             'scripts/extractors/*.ts',

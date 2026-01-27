@@ -1,9 +1,31 @@
 /**
- * Copyright 2025 Schelling Point Labs Inc
+ * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 import { test, expect } from '@playwright/test';
+
+/**
+ * SSR HTML Validation (E2E)
+ *
+ * Per status.org line 331-334 and WebUI-Test-Migration.status.org M6:
+ * This Playwright test validates that the SSR server returns complete HTML with
+ * all session/draft content pre-rendered. It complements the unit tests in
+ * webui/app/src/test/ssr-rendering.test.tsx which test component rendering logic.
+ *
+ * Division of responsibilities:
+ * - Unit tests (ssr-rendering.test.tsx): Test component rendering, state initialization,
+ *   LiveStore.initialize() hydration, session cards render, activity rows render,
+ *   and focus state restoration
+ * - E2E tests (this file): Validate actual HTML output from SSR server, ensuring
+ *   complete content is present before any JavaScript executes
+ *
+ * Per WebUI-PRD.md lines 482-509: The WebUI MUST function completely without JavaScript.
+ * This test validates the SSR server meets that requirement by serving fully-populated HTML.
+ *
+ * Test ID: e2e_ssr_html_validation (per status.org line 331)
+ * File: webui/e2e-tests/tests/ssr-html-validation.spec.ts (per status.org line 332)
+ */
 
 test.describe('SSR Content Validation', () => {
   test('SSR renders session cards with actual content', async ({ request }) => {
