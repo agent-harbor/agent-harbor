@@ -6,8 +6,25 @@
 import { test, expect } from '@playwright/test';
 
 /**
- * Keyboard Navigation Tests
+ * ⚠️ DEPRECATED - M5: Keyboard Navigation Migration Complete
  *
+ * This Playwright E2E test file has been superseded by comprehensive unit tests
+ * in webui/app/src/state/__tests__/keyboard-navigation.test.ts.
+ *
+ * The unit tests provide:
+ * - Faster execution (no browser overhead)
+ * - Deterministic testing of focus state management
+ * - Complete coverage of keyboard navigation state machine
+ * - Integration with LiveStore focus state (setDraftFocus, setSessionFocus, clearFocus)
+ * - All M5 verification requirements satisfied
+ *
+ * This file is retained temporarily for reference but should be removed in a future
+ * cleanup milestone. For keyboard navigation testing, see:
+ * - Unit tests: webui/app/src/state/__tests__/keyboard-navigation.test.ts
+ * - Focus state: webui/app/src/state/types/index.ts (FocusState interface)
+ * - LiveStore: webui/app/src/state/live-store.ts (focus management methods)
+ *
+ * Original test description:
  * Validates keyboard-driven interface as specified in WebUI-PRD.md:
  * - Arrow key navigation (↑↓) between task cards
  * - Visual selection state for selected task
