@@ -7,6 +7,7 @@ tags:
   - cli
 repo:
   init: true
+  branch: test/scenario
   files:
     - path: README.md
       contents: '# Test Scenario

@@ -86,8 +86,8 @@ describe('M7: Session Card Component Tests', () => {
     status: 'running',
     createdAt: '2025-01-26T10:00:00Z',
     updatedAt: '2025-01-26T10:00:00Z',
-    repo: {
-      url: 'https://github.com/test/repo.git',
+    vcs: {
+      repo_url: 'https://github.com/test/repo.git',
       branch: 'main',
     },
     agent: {
@@ -364,7 +364,7 @@ describe('M7: Session Card Component Tests', () => {
     it('test_session_card_metadata_one_line', () => {
       // Verifies repo, branch, agent, timestamp all fit on one metadata line
       const session = createSession({
-        repo: { url: 'https://github.com/test/my-repo.git', branch: 'feature-branch' },
+        vcs: { repo_url: 'https://github.com/test/my-repo.git', branch: 'feature-branch' },
         agent: { type: 'claude-opus-4-5', version: '2.1.0' },
         createdAt: '2025-01-26T14:30:00Z',
       });

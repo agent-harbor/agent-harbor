@@ -206,8 +206,8 @@ export const SessionCard = (props: SessionCardProps) => {
 
       <div class="mb-2 flex items-center space-x-1.5 text-xs text-gray-600">
         <span aria-hidden="true">📁</span>
-        <span class="max-w-[120px] truncate">{getRepoName(session().repo.url)}</span>
-        <Show when={session().repo.branch}>
+        <span class="max-w-[120px] truncate">{getRepoName(session().vcs.repo_url)}</span>
+        <Show when={session().vcs.branch}>
           <>
             <span class="text-gray-400">•</span>
             <span
@@ -216,7 +216,7 @@ export const SessionCard = (props: SessionCardProps) => {
                 text-gray-700
               `}
             >
-              {session().repo.branch}
+              {session().vcs.branch}
             </span>
           </>
         </Show>

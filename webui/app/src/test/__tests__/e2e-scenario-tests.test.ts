@@ -53,7 +53,7 @@ describe('M12: E2E Scenario Tests', () => {
         Promise.resolve({
           ...draft,
           id: draft.id || `draft-${Date.now()}`,
-          createdAt: Date.now(),
+          createdAt: new Date(Date.now()).toISOString(),
           updatedAt: Date.now(),
         }),
       ),
@@ -69,7 +69,7 @@ describe('M12: E2E Scenario Tests', () => {
         Promise.resolve({
           id: `session-${draftId}`,
           status: 'queued',
-          createdAt: Date.now(),
+          createdAt: new Date(Date.now()).toISOString(),
           recent_events: [],
         }),
       ),
@@ -139,13 +139,14 @@ describe('M12: E2E Scenario Tests', () => {
       const session: Session = {
         id: 'e2e-simple',
         status: 'running',
-        createdAt: Date.now(),
+        createdAt: new Date(Date.now()).toISOString(),
         recent_events: [],
-        repo: 'test-repo',
-        branch: 'main',
-        agents: ['claude-sonnet-4.5'],
+        vcs: { repo_url: 'https://github.com/test/test-repo', branch: 'main' },
+        runtime: { type: 'local' },
+        agent: { type: 'claude-sonnet-4-5', version: 'latest' },
+        links: { self: '', events: '', logs: '' },
         prompt: 'Say hello',
-      };
+      } as any;
 
       store.initialize({ sessions: [session], drafts: [] });
 
@@ -291,9 +292,10 @@ describe('M12: E2E Scenario Tests', () => {
       const draft1: DraftTask = {
         id: 'draft-1',
         prompt: 'Task 1',
-        repo: 'repo',
-        branch: 'main',
-        agents: ['claude'],
+        vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        runtime: { type: 'local' },
+        agent: { type: 'claude', version: 'latest' },
+        links: { self: '', events: '', logs: '' },
         createdAt: 1000,
         updatedAt: 1000,
       };
@@ -301,13 +303,14 @@ describe('M12: E2E Scenario Tests', () => {
       const session1: Session = {
         id: 'session-1',
         status: 'completed',
-        createdAt: 2000,
+        createdAt: new Date(2000).toISOString(),
         recent_events: [],
-        repo: 'repo',
-        branch: 'main',
-        agents: ['claude'],
+        vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        runtime: { type: 'local' },
+        agent: { type: 'claude', version: 'latest' },
+        links: { self: '', events: '', logs: '' },
         prompt: 'Completed task',
-      };
+      } as any;
 
       store.initialize({ sessions: [session1], drafts: [draft1] });
 
@@ -379,13 +382,14 @@ describe('M12: E2E Scenario Tests', () => {
       const session: Session = {
         id: 'session-pause',
         status: 'running',
-        createdAt: Date.now(),
+        createdAt: new Date(Date.now()).toISOString(),
         recent_events: [],
-        repo: 'repo',
-        branch: 'main',
-        agents: ['claude'],
+        vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        runtime: { type: 'local' },
+        agent: { type: 'claude', version: 'latest' },
+        links: { self: '', events: '', logs: '' },
         prompt: 'Task',
-      };
+      } as any;
 
       store.initialize({ sessions: [session], drafts: [] });
 
@@ -415,13 +419,14 @@ describe('M12: E2E Scenario Tests', () => {
       const session: Session = {
         id: 'session-cancel',
         status: 'running',
-        createdAt: Date.now(),
+        createdAt: new Date(Date.now()).toISOString(),
         recent_events: [],
-        repo: 'repo',
-        branch: 'main',
-        agents: ['claude'],
+        vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        runtime: { type: 'local' },
+        agent: { type: 'claude', version: 'latest' },
+        links: { self: '', events: '', logs: '' },
         prompt: 'Task to cancel',
-      };
+      } as any;
 
       store.initialize({ sessions: [session], drafts: [] });
 
@@ -460,13 +465,14 @@ describe('M12: E2E Scenario Tests', () => {
       const session: Session = {
         id: 'tool-session',
         status: 'running',
-        createdAt: Date.now(),
+        createdAt: new Date(Date.now()).toISOString(),
         recent_events: [],
-        repo: 'repo',
-        branch: 'main',
-        agents: ['claude'],
+        vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        runtime: { type: 'local' },
+        agent: { type: 'claude', version: 'latest' },
+        links: { self: '', events: '', logs: '' },
         prompt: 'Run command',
-      };
+      } as any;
 
       store.initialize({ sessions: [session], drafts: [] });
 
@@ -541,13 +547,14 @@ describe('M12: E2E Scenario Tests', () => {
       const session: Session = {
         id: 'e2e-tool-edit',
         status: 'running',
-        createdAt: Date.now(),
+        createdAt: new Date(Date.now()).toISOString(),
         recent_events: [],
-        repo: 'repo',
-        branch: 'main',
-        agents: ['claude'],
+        vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        runtime: { type: 'local' },
+        agent: { type: 'claude', version: 'latest' },
+        links: { self: '', events: '', logs: '' },
         prompt: 'Edit file',
-      };
+      } as any;
 
       store.initialize({ sessions: [session], drafts: [] });
 
@@ -583,13 +590,14 @@ describe('M12: E2E Scenario Tests', () => {
       const session: Session = {
         id: 'e2e-thinking-session-001',
         status: 'running',
-        createdAt: Date.now(),
+        createdAt: new Date(Date.now()).toISOString(),
         recent_events: [],
-        repo: 'repo',
-        branch: 'main',
-        agents: ['claude'],
+        vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        runtime: { type: 'local' },
+        agent: { type: 'claude', version: 'latest' },
+        links: { self: '', events: '', logs: '' },
         prompt: 'Think about architecture',
-      };
+      } as any;
 
       store.initialize({ sessions: [session], drafts: [] });
 
@@ -623,13 +631,14 @@ describe('M12: E2E Scenario Tests', () => {
       const session: Session = {
         id: 'status-session',
         status: 'queued',
-        createdAt: Date.now(),
+        createdAt: new Date(Date.now()).toISOString(),
         recent_events: [],
-        repo: 'repo',
-        branch: 'main',
-        agents: ['claude'],
+        vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        runtime: { type: 'local' },
+        agent: { type: 'claude', version: 'latest' },
+        links: { self: '', events: '', logs: '' },
         prompt: 'Task',
-      };
+      } as any;
 
       store.initialize({ sessions: [session], drafts: [] });
 
@@ -655,13 +664,14 @@ describe('M12: E2E Scenario Tests', () => {
       const session: Session = {
         id: 'scroll-session',
         status: 'running',
-        createdAt: Date.now(),
+        createdAt: new Date(Date.now()).toISOString(),
         recent_events: [],
-        repo: 'repo',
-        branch: 'main',
-        agents: ['claude'],
+        vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        runtime: { type: 'local' },
+        agent: { type: 'claude', version: 'latest' },
+        links: { self: '', events: '', logs: '' },
         prompt: 'Task with many events',
-      };
+      } as any;
 
       store.initialize({ sessions: [session], drafts: [] });
 
@@ -701,20 +711,21 @@ describe('M12: E2E Scenario Tests', () => {
         repo: 'repo',
         branch: 'main',
         agents: ['claude-sonnet-4.5'],
-        createdAt: Date.now(),
+        createdAt: new Date(Date.now()).toISOString(),
         updatedAt: Date.now(),
       };
 
       const session: Session = {
         id: 'session-1',
         status: 'completed',
-        createdAt: Date.now(),
+        createdAt: new Date(Date.now()).toISOString(),
         recent_events: [],
-        repo: 'repo',
-        branch: 'main',
-        agents: ['claude'],
+        vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        runtime: { type: 'local' },
+        agent: { type: 'claude', version: 'latest' },
+        links: { self: '', events: '', logs: '' },
         prompt: 'Task',
-      };
+      } as any;
 
       store.initialize({ sessions: [session], drafts: [draft] });
 
@@ -807,13 +818,13 @@ describe('M12: E2E Scenario Tests', () => {
         const session: Session = {
           id: `e2e-simple-${i}`,
           status: 'running',
-          createdAt: Date.now(),
+          createdAt: new Date(Date.now()).toISOString(),
           recent_events: [],
           repo: 'repo',
           branch: 'main',
           agents: ['claude'],
           prompt: 'Say hello',
-        };
+        } as any;
 
         store.initialize({ sessions: [session], drafts: [] });
 

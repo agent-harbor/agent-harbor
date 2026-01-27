@@ -8,6 +8,7 @@ tags:
   - timing
 repo:
   init: true
+  branch: test/sse-timing
   files:
     - path: README.md
       contents: '# Timing Test Scenario

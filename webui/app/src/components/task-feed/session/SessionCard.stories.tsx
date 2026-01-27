@@ -16,9 +16,8 @@ const createBaseSession = (overrides?: Partial<Session>): Session => ({
   status: 'running',
   createdAt: '2026-01-26T10:00:00Z',
   prompt: 'Implement new authentication feature with OAuth2 support',
-  repo: {
-    mode: 'git',
-    url: 'https://github.com/example/project.git',
+  vcs: {
+    repo_url: 'https://github.com/example/project.git',
     branch: 'main',
   },
   runtime: {
@@ -253,9 +252,8 @@ export const SessionOnFeatureBranch: Story = {
   args: {
     session: createBaseSession({
       status: 'running',
-      repo: {
-        mode: 'git',
-        url: 'https://github.com/company/product.git',
+      vcs: {
+        repo_url: 'https://github.com/company/product.git',
         branch: 'feature/oauth-integration',
       },
       recent_events: [{ thought: 'Working on feature branch' } as any],

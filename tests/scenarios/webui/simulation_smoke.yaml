@@ -3,6 +3,9 @@
 
 name: simulation_smoke
 initialPrompt: Investigate intermittent CI test failure
+repo:
+  init: true
+  branch: bugfix/ci-failure
 tags:
   - smoke
   - tui-demo

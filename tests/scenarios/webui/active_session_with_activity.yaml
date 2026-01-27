@@ -3,6 +3,9 @@
 
 name: active_session_with_activity
 initialPrompt: Refactor authentication module
+repo:
+  init: true
+  branch: feature/auth-refactor
 tags:
   - webui
   - active

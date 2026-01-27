@@ -105,7 +105,7 @@ describe('M4: SSE Streaming Integration Tests', () => {
     status,
     createdAt: '2025-01-26T00:00:00Z',
     prompt: `Test prompt for ${id}`,
-    repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
+    vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
     runtime: { type: 'local' },
     agent: { type: 'claude-code', version: 'latest' },
     links: {

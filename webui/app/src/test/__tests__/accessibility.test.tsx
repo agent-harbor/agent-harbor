@@ -80,8 +80,8 @@ function createSession(overrides?: Partial<Session>): Session {
     status: 'running',
     createdAt: '2025-01-26T10:00:00Z',
     updatedAt: '2025-01-26T10:00:00Z',
-    repo: {
-      url: 'https://github.com/test/repo.git',
+    vcs: {
+      repo_url: 'https://github.com/test/repo.git',
       branch: 'main',
     },
     agent: {
