@@ -4087,6 +4087,67 @@ impl ViewModel {
             // Settings dialog has its own input handling
             if self.modal_state == ModalState::Settings {
                 if let Some(settings_state) = self.settings_dialog.as_mut() {
+                    // If a save confirmation popup is active, delegate all
+                    // key handling to the settings dialog until the user
+                    // chooses Yes/No.
+                    if settings_state.is_save_confirmation_active() {
+                        let handled = settings_state.handle_key_event(&key, &self.settings);
+                        if handled {
+                            if let Some(result) = settings_state.take_save_confirmation_result() {
+                                if result {
+                                    // User confirmed saving to the current scope.
+                                    let updated_settings =
+                                        settings_state.apply_changes(&self.settings);
+                                    self.settings = updated_settings;
+
+                                    // Refresh runtime autocomplete preferences.
+                                    self.autocomplete.set_workspace_terms_menu_enabled(
+                                        self.settings.workspace_terms_menu(),
+                                        &mut self.needs_redraw,
+                                    );
+
+                                    // Update task manager with new MCP config path
+                                    if let Some(mcp_config_path) = self.settings.mcp_config_path() {
+                                        self.task_manager
+                                            .set_mcp_config_path(Some(mcp_config_path));
+                                    } else {
+                                        self.task_manager.set_mcp_config_path(None);
+                                    }
+
+                                    // Update runtime flags from dialog state
+                                    self.word_wrap_enabled = settings_state.general.word_wrap;
+                                    self.tui_config.high_contrast =
+                                        Some(settings_state.general.high_contrast);
+
+                                    // Persist to the selected configuration scope.
+                                    if let Err(err) = settings_state.save_to_scope(&self.settings) {
+                                        tracing::error!(
+                                            "Failed to save settings to config scope: {}",
+                                            err
+                                        );
+                                        // Keep the dialog open so the user can react.
+                                        self.needs_redraw = true;
+                                        return true;
+                                    }
+
+                                    settings_state.has_unsaved_changes = false;
+
+                                    // Close modal and restore focus to draft description
+                                    self.close_modal(false);
+                                    self.change_focus(DashboardFocusState::DraftTask(0));
+                                    if let Some(card) = self.draft_cards.get_mut(0) {
+                                        card.focus_element = CardFocusElement::TaskDescription;
+                                    }
+
+                                    self.clear_exit_confirmation();
+                                }
+
+                                self.needs_redraw = true;
+                            }
+                            return true;
+                        }
+                    }
+
                     // Handle Ctrl+S to apply changes without closing
                     if key.code == KeyCode::Char('s')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -4120,7 +4181,15 @@ impl ViewModel {
                     // Handle Enter to apply, persist, and close
                     if key.code == KeyCode::Enter && key.modifiers.is_empty() {
                         // Let the settings dialog process Enter first (e.g. toggle fields)
-                        let _ = settings_state.handle_key_event(&key, &self.settings);
+                        let handled = settings_state.handle_key_event(&key, &self.settings);
+
+                        // If Enter opened the save confirmation popup (footer
+                        // focused), do not immediately apply or close; the
+                        // confirmation flow above will handle the result.
+                        if handled && settings_state.is_save_confirmation_active() {
+                            self.needs_redraw = true;
+                            return true;
+                        }
 
                         let updated_settings = settings_state.apply_changes(&self.settings);
                         self.settings = updated_settings;
