@@ -4,10 +4,12 @@
  */
 
 import type { StorybookConfig } from 'storybook-solidjs-vite';
-import { dirname } from 'path';
+import { dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import type { UserConfig } from 'vite';
 import solidSvg from 'vite-plugin-solid-svg';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
 
 function getAbsolutePath(value: string): any {
   return dirname(fileURLToPath(import.meta.resolve(`${value}/package.json`)));
@@ -23,6 +25,14 @@ const config: StorybookConfig = {
   ],
   framework: getAbsolutePath('storybook-solidjs-vite'),
   async viteFinal(config: UserConfig) {
+    // Mirror the tsconfig "paths" aliases so Storybook's Vite build can resolve
+    // imports like `~/services/clock` which map to `./src/*` in the project.
+    config.resolve = config.resolve || {};
+    config.resolve.alias = {
+      ...(config.resolve.alias as Record<string, string>),
+      '~': resolve(__dirname, '../src'),
+    };
+
     // Add vite-plugin-solid-svg to handle SVG imports as SolidJS components
     config.plugins = config.plugins || [];
     config.plugins.push(solidSvg({ defaultAsComponent: false }));
