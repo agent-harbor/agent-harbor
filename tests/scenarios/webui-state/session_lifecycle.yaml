@@ -1,0 +1,44 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Tests session cancellation via the userCancelSession timeline step.
+# Verifies that cancellation emits a 'cancelled' status event which
+# LiveStore processes to update the session status.
+#
+# Note: The full lifecycle (queued → running → completed) is driven
+# by the test harness programmatically, since arbitrary status transitions
+# are not expressible as YAML timeline steps. This scenario focuses on
+# the cancellation path which IS a timeline step.
+
+name: Session Cancellation
+description: |
+  Starts a running session, emits some activity, then cancels it.
+  Asserts that cancellation updates the session status to 'cancelled'.
+tags: [webui, state, lifecycle, cancellation]
+
+timeline:
+  - sessionStart:
+      sessionId: 'cancel-session'
+
+  # Some activity before cancellation
+  - llmResponse:
+      - thinking:
+          - relativeTime: 100
+            content: 'Starting work on the task'
+
+  - assert:
+      description: "Session has activity before cancellation"
+      session:
+        id: 'cancel-session'
+        activityRowCount: 1
+        activityContains:
+          - 'Thoughts: Starting work on the task'
+
+  # Cancel the session
+  - userCancelSession: true
+
+  - assert:
+      description: "Session status is cancelled"
+      session:
+        id: 'cancel-session'
+        status: 'cancelled'

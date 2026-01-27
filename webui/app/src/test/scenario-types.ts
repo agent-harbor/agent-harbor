@@ -59,7 +59,9 @@ export type TimelineStep =
   | { agentEdits: AgentEditsStep }
   | { agentPlan: AgentPlanStep }
   | { agentPermissionRequest: AgentPermissionRequestStep }
-  | { userCancelSession: boolean };
+  | { userCancelSession: boolean }
+  | { assert: WebUIAssertStep }
+  | { baseTimeDelta: number };
 
 /**
  * Protocol initialization step.
@@ -321,4 +323,100 @@ export function filterTimelineSteps<T extends keyof TimelineStep>(
   return scenario.timeline
     .filter((step): step is { [K in T]: TimelineStep[K] } => stepType in step)
     .map(step => step[stepType]);
+}
+
+// =============================================================================
+// WebUI State Assertion Types
+// =============================================================================
+
+/**
+ * Assertion step for validating WebUI state during scenario execution.
+ *
+ * Each field is optional — only specified fields are checked. This allows
+ * scenarios to assert on exactly the state properties they care about.
+ *
+ * Used by the ScenarioRunner to validate LiveStore state at specific
+ * points in a timeline, enabling declarative state-transition testing
+ * without a browser.
+ */
+export interface WebUIAssertStep {
+  /** Human-readable description of what this assertion checks */
+  description?: string;
+
+  /** Assert on a specific session's state */
+  session?: SessionAssertion;
+
+  /** Assert on a specific draft's state */
+  draft?: DraftAssertion;
+
+  /** Assert on the current focus state */
+  focus?: FocusAssertion;
+
+  /** Assert on the current footer shortcuts */
+  footer?: FooterAssertion;
+}
+
+/**
+ * Assertions about a session's current state.
+ */
+export interface SessionAssertion {
+  /** Session ID to check */
+  id: string;
+
+  /** Expected session status (e.g. 'running', 'completed') */
+  status?: string;
+
+  /** Expected number of activity rows (max 3) */
+  activityRowCount?: number;
+
+  /**
+   * Substrings that must appear in at least one formatted activity line.
+   * Each entry is checked independently — all must match.
+   */
+  activityContains?: string[];
+
+  /**
+   * Substrings that must NOT appear in any formatted activity line.
+   * Each entry is checked independently — none may match.
+   */
+  activityNotContains?: string[];
+}
+
+/**
+ * Assertions about a draft's current state.
+ */
+export interface DraftAssertion {
+  /** Draft ID to check */
+  id: string;
+
+  /** Expected save status */
+  saveStatus?: 'unsaved' | 'saving' | 'saved' | 'error';
+
+  /** Expected prompt text */
+  prompt?: string;
+}
+
+/**
+ * Assertions about the current UI focus state.
+ */
+export interface FocusAssertion {
+  /** Expected focused element type */
+  element?: 'draft-textarea' | 'session-card' | 'none';
+
+  /** Expected focused draft ID (when element is 'draft-textarea') */
+  draftId?: string;
+
+  /** Expected focused session ID (when element is 'session-card') */
+  sessionId?: string;
+}
+
+/**
+ * Assertions about the footer shortcuts display.
+ */
+export interface FooterAssertion {
+  /** Substring that must appear in the left footer shortcuts */
+  leftContains?: string;
+
+  /** Substring that must appear in the right footer shortcuts */
+  rightContains?: string;
 }

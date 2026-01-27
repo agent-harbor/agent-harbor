@@ -3,9 +3,19 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import type { ParsedScenario, TimelineStep } from './scenario-types';
+import type {
+  ParsedScenario,
+  TimelineStep,
+  WebUIAssertStep,
+  SessionAssertion,
+  DraftAssertion,
+  FocusAssertion,
+  FooterAssertion,
+} from './scenario-types';
 import { resetTestTime, advanceTime } from '~/services/clock';
 import { Effect } from 'effect';
+import type { Session, DraftTask } from '~/lib/api';
+import type { DraftSaveState, FocusState } from '~/state/types';
 
 /**
  * Result of executing a scenario.
@@ -18,7 +28,7 @@ export interface ScenarioRunResult {
   events: ScenarioEvent[];
 
   /** Final session state */
-  finalState: Record<string, unknown>;
+  finalState: ScenarioState;
 
   /** Execution duration in milliseconds */
   durationMs: number;
@@ -35,7 +45,7 @@ export interface ScenarioRunResult {
  */
 export interface ScenarioEvent {
   /** Event type */
-  type: 'thinking' | 'text' | 'tool_use' | 'tool_result' | 'file_edit' | 'status' | 'log';
+  type: 'thinking' | 'text' | 'tool_execution' | 'file_edit' | 'status' | 'log';
 
   /** Timestamp (from TestClock) */
   timestamp: number;
@@ -62,6 +72,35 @@ export interface AssertionFailure {
 }
 
 /**
+ * Structured state returned by the getState callback.
+ *
+ * Provides typed access to LiveStore state for assertion validation.
+ * All fields are optional — callers provide only what their tests need.
+ */
+export interface ScenarioState {
+  /** All current sessions */
+  sessions?: Session[];
+
+  /** All current drafts */
+  drafts?: DraftTask[];
+
+  /**
+   * Formatted activity lines per session ID.
+   * Each session maps to an array of display strings (max 3 non-empty lines).
+   */
+  activityLines?: Record<string, string[]>;
+
+  /** Current UI focus state */
+  focusState?: FocusState;
+
+  /** Draft save states keyed by draft ID */
+  draftSaveStates?: Record<string, DraftSaveState>;
+
+  /** Footer shortcuts (left and right labels) */
+  footerShortcuts?: { left: string; right: string };
+}
+
+/**
  * Options for scenario execution.
  */
 export interface ScenarioRunnerOptions {
@@ -85,37 +124,56 @@ export interface ScenarioRunnerOptions {
 
   /**
    * Mock SSE event callback.
-   * Called when scenario needs to inject SSE events.
+   * Called when scenario needs to inject SSE events into LiveStore.
+   *
+   * The event object matches the SessionEvent type from @agent-harbor/sse-client:
+   * - ThinkingEvent: { type: 'thinking', thought: string, sessionId, ts }
+   * - ToolExecutionEvent: { type: 'tool_execution', tool_name: string, ... }
+   * - FileEditEvent: { type: 'file_edit', file_path: string, ... }
+   * - StatusEvent: { type: 'status', status: string, sessionId, ts }
    */
   onSSEEvent?: (sessionId: string, event: Record<string, unknown>) => void;
 
   /**
-   * Mock state callback.
-   * Called to get current application state for assertions.
+   * State callback for assertions.
+   * Called to get current application state when an assert step is executed.
+   * Returns structured state matching ScenarioState interface.
    */
-  getState?: () => Record<string, unknown>;
+  getState?: () => ScenarioState;
 }
 
 /**
  * Scenario runner that executes timeline steps with Effect TestClock integration.
  *
  * This runner plays back scenario timeline steps, advances TestClock to step times,
- * injects SSE events, and validates assertions. It's designed to work with Effect-based
- * test infrastructure for deterministic, fast scenario testing.
+ * injects SSE events into LiveStore (via the onSSEEvent callback), and validates
+ * assertions against application state (via the getState callback).
+ *
+ * SSE events are emitted in the SessionEvent format expected by LiveStore:
+ * - Thinking events use `thought` (not `content`)
+ * - Tool events use `tool_execution` type with `tool_name` field
+ * - File edits use `file_path` (not `path`)
+ * All events include `sessionId` and `ts` (ISO 8601) fields.
  *
  * Key features:
  * - Deterministic time via TestClock
  * - SSE event injection at precise timeline points
- * - Assertion validation at each step
+ * - Inline assertion validation via `assert` steps
+ * - Time advancement via `baseTimeDelta` steps
  * - Event collection for debugging
  *
  * Example usage:
  * ```typescript
  * const runner = new ScenarioRunner(scenario, {
  *   onSSEEvent: (sessionId, event) => {
- *     mockSSEManager.emit(sessionId, event);
+ *     store['applySessionEvent'](sessionId, event as SessionEvent);
  *   },
- *   getState: () => store.getState(),
+ *   getState: () => ({
+ *     sessions: store.listSessions(),
+ *     activityLines: Object.fromEntries(
+ *       store.listSessions().map(s => [s.id, store.getLiveActivityLines(s.id)])
+ *     ),
+ *   }),
  * });
  *
  * const result = await runner.execute();
@@ -199,9 +257,12 @@ export class ScenarioRunner {
 
   /**
    * Executes a single timeline step.
+   *
+   * Dispatches to the appropriate handler based on the step's discriminant key.
+   * Handles all standard scenario timeline events plus WebUI-specific extensions
+   * (assert, baseTimeDelta).
    */
   private async executeStep(step: TimelineStep, index: number): Promise<void> {
-    // Determine step type and execute accordingly
     if ('initialize' in step) {
       await this.executeInitialize(step.initialize, index);
     } else if ('sessionStart' in step) {
@@ -220,6 +281,10 @@ export class ScenarioRunner {
       await this.executeAgentPermissionRequest(step.agentPermissionRequest, index);
     } else if ('userCancelSession' in step) {
       await this.executeUserCancelSession(step.userCancelSession, index);
+    } else if ('assert' in step) {
+      this.executeAssert(step.assert, index);
+    } else if ('baseTimeDelta' in step) {
+      this.executeBaseTimeDelta(step.baseTimeDelta);
     }
   }
 
@@ -236,75 +301,112 @@ export class ScenarioRunner {
 
   private async executeUserInputs(steps: any[], _index: number): Promise<void> {
     for (const input of steps) {
-      // Advance time
-      this.advanceTime(input.relativeTime);
-
-      // Inject SSE event for user input (if applicable)
+      this.doAdvanceTime(input.relativeTime);
       this.logEvent('log', { message: 'User input', input: input.input });
     }
   }
 
+  /**
+   * Executes LLM response steps, emitting SSE events in SessionEvent format.
+   *
+   * Handles both `thinking` and `think` keys (Scenario-Format.md uses `think`).
+   * Thinking events emit { type: 'thinking', thought: '...' } matching
+   * the ThinkingEvent interface from @agent-harbor/sse-client.
+   *
+   * Assistant text events are logged but do not produce LiveStore state changes,
+   * since LiveStore's SessionEvent union does not include a plain text event type.
+   */
   private async executeLlmResponse(responses: any[], _index: number): Promise<void> {
     for (const response of responses) {
       if ('assistant' in response) {
         for (const chunk of response.assistant) {
-          this.advanceTime(chunk.relativeTime);
-          this.injectSSEEvent('text', { content: chunk.content });
+          this.doAdvanceTime(chunk.relativeTime);
+          // Assistant text is logged but does not map to a SessionEvent type
+          // that LiveStore processes. It could be used for future chat display.
+          this.logEvent('text', { content: chunk.content });
         }
-      } else if ('thinking' in response) {
-        for (const chunk of response.thinking) {
-          this.advanceTime(chunk.relativeTime);
-          this.injectSSEEvent('thinking', { content: chunk.content });
+      } else if ('thinking' in response || 'think' in response) {
+        // Handle both 'thinking' (TypeScript types) and 'think' (YAML Scenario-Format.md)
+        const chunks = response.thinking || response.think;
+        for (const chunk of chunks) {
+          this.doAdvanceTime(chunk.relativeTime);
+          // Emit ThinkingEvent: uses `thought` field, not `content`
+          // See: js-libs/sse-client/src/types.ts ThinkingEvent interface
+          this.injectSSEEvent('thinking', { thought: chunk.content });
         }
       }
     }
   }
 
+  /**
+   * Executes agent tool use steps, emitting ToolExecutionEvent-format SSE events.
+   *
+   * Maps scenario format to LiveStore's SessionEvent structure:
+   * - Tool start: { type: 'tool_execution', tool_name: '...', tool_call_id: '...' }
+   * - Progress/stdout: { type: 'tool_execution', tool_name: '...', last_line: '...' }
+   * - Completion: { type: 'tool_execution', tool_name: '...', tool_output: '...', tool_status: '...' }
+   *
+   * See: js-libs/sse-client/src/types.ts ToolExecutionEvent interface
+   * See: webui/app/src/state/types/index.ts applyEventToActivity()
+   */
   private async executeAgentToolUse(step: any, _index: number): Promise<void> {
-    // Inject tool use event
-    this.injectSSEEvent('tool_use', {
-      name: step.toolName,
+    // Tool start event — triggers new activity row in LiveStore
+    this.injectSSEEvent('tool_execution', {
+      tool_name: step.toolName,
       tool_call_id: step.toolCallId,
-      args: step.args,
+      tool_args: step.args,
     });
 
-    // Process progress updates
+    // Progress updates — emitted as last_line updates (in-place, no scrolling)
     if (step.progress) {
       for (const progress of step.progress) {
-        this.advanceTime(progress.relativeTime);
-        this.injectSSEEvent('tool_progress', {
+        this.doAdvanceTime(progress.relativeTime);
+        this.injectSSEEvent('tool_execution', {
+          tool_name: step.toolName,
           tool_call_id: step.toolCallId,
-          message: progress.message,
+          last_line: progress.message,
         });
       }
     }
 
-    // Process tool execution events
+    // Tool execution events (stdout/stderr/completion)
     if (step.toolExecution) {
       for (const event of step.toolExecution.events) {
-        this.advanceTime(event.timeMs - this.currentTime);
+        // Advance to absolute time of this event
+        const delta = event.timeMs - this.currentTime;
+        if (delta > 0) {
+          this.doAdvanceTime(delta);
+        }
 
         if (event.type === 'stdout' || event.type === 'stderr') {
-          this.injectSSEEvent('tool_output', {
+          // stdout/stderr lines map to last_line in-place updates
+          this.injectSSEEvent('tool_execution', {
+            tool_name: step.toolName,
             tool_call_id: step.toolCallId,
-            stream: event.type,
-            content: event.content,
+            last_line: event.content,
           });
         } else if (event.type === 'completion') {
-          this.injectSSEEvent('tool_result', {
+          // Completion maps to tool_output with status
+          this.injectSSEEvent('tool_execution', {
+            tool_name: step.toolName,
             tool_call_id: step.toolCallId,
-            exit_code: event.exitCode,
-            status: step.status,
+            tool_output: `exit code: ${event.exitCode}`,
+            tool_status: step.status,
           });
         }
       }
     }
   }
 
+  /**
+   * Executes agent file edit steps, emitting FileEditEvent-format SSE events.
+   *
+   * Uses `file_path` (not `path`) to match the FileEditEvent interface.
+   * See: js-libs/sse-client/src/types.ts FileEditEvent interface
+   */
   private async executeAgentEdits(step: any, _index: number): Promise<void> {
     this.injectSSEEvent('file_edit', {
-      path: step.path,
-      description: step.description,
+      file_path: step.path,
       lines_added: step.linesAdded,
       lines_removed: step.linesRemoved,
     });
@@ -328,27 +430,305 @@ export class ScenarioRunner {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // WebUI-specific step handlers
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Advances TestClock by an explicit time delta.
+   *
+   * Used in YAML scenarios as:
+   * ```yaml
+   * - baseTimeDelta: 500
+   * ```
+   *
+   * This fires any pending TestClock callbacks (e.g. debounce timers)
+   * scheduled before the new time.
+   */
+  private executeBaseTimeDelta(deltaMs: number): void {
+    this.doAdvanceTime(deltaMs);
+    this.logEvent('log', { message: `Time advanced by ${deltaMs}ms`, currentTime: this.currentTime });
+  }
+
+  /**
+   * Validates WebUI state assertions.
+   *
+   * Reads current state via getState() callback and checks each specified
+   * assertion field. Only fields present in the assert step are validated —
+   * omitted fields are ignored, allowing focused assertions.
+   *
+   * Used in YAML scenarios as:
+   * ```yaml
+   * - assert:
+   *     description: "Session is running with 3 activity rows"
+   *     session:
+   *       id: "session-1"
+   *       status: "running"
+   *       activityRowCount: 3
+   *       activityContains: ["Thoughts:", "Tool usage:"]
+   *       activityNotContains: ["old thought"]
+   * ```
+   */
+  private executeAssert(assertion: WebUIAssertStep, index: number): void {
+    const state = this.options.getState();
+    const desc = assertion.description ? ` (${assertion.description})` : '';
+
+    if (assertion.session) {
+      this.assertSession(assertion.session, state, index, desc);
+    }
+
+    if (assertion.draft) {
+      this.assertDraft(assertion.draft, state, index, desc);
+    }
+
+    if (assertion.focus) {
+      this.assertFocus(assertion.focus, state, index, desc);
+    }
+
+    if (assertion.footer) {
+      this.assertFooter(assertion.footer, state, index, desc);
+    }
+  }
+
+  /**
+   * Validates session-related assertions against current state.
+   */
+  private assertSession(
+    expected: SessionAssertion,
+    state: ScenarioState,
+    index: number,
+    desc: string,
+  ): void {
+    const session = state.sessions?.find(s => s.id === expected.id);
+
+    if (!session) {
+      this.failures.push({
+        stepIndex: index,
+        expected: `session '${expected.id}' to exist`,
+        actual: 'not found',
+        message: `Assert step ${index}${desc}: session '${expected.id}' not found`,
+      });
+      return;
+    }
+
+    if (expected.status !== undefined) {
+      this.validateAssertion(
+        index,
+        expected.status,
+        session.status,
+        `Assert step ${index}${desc}: session '${expected.id}' status`,
+      );
+    }
+
+    // Activity assertions require activityLines in state
+    const lines = state.activityLines?.[expected.id];
+
+    if (expected.activityRowCount !== undefined) {
+      const nonEmptyCount = lines?.filter(l => l !== '').length ?? 0;
+      this.validateAssertion(
+        index,
+        expected.activityRowCount,
+        nonEmptyCount,
+        `Assert step ${index}${desc}: session '${expected.id}' activity row count`,
+      );
+    }
+
+    if (expected.activityContains) {
+      const allLines = (lines ?? []).join('\n');
+      for (const needle of expected.activityContains) {
+        if (!allLines.includes(needle)) {
+          this.failures.push({
+            stepIndex: index,
+            expected: `activity to contain '${needle}'`,
+            actual: allLines,
+            message: `Assert step ${index}${desc}: session '${expected.id}' activity missing '${needle}'`,
+          });
+        }
+      }
+    }
+
+    if (expected.activityNotContains) {
+      const allLines = (lines ?? []).join('\n');
+      for (const needle of expected.activityNotContains) {
+        if (allLines.includes(needle)) {
+          this.failures.push({
+            stepIndex: index,
+            expected: `activity to NOT contain '${needle}'`,
+            actual: allLines,
+            message: `Assert step ${index}${desc}: session '${expected.id}' activity unexpectedly contains '${needle}'`,
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * Validates draft-related assertions against current state.
+   */
+  private assertDraft(
+    expected: DraftAssertion,
+    state: ScenarioState,
+    index: number,
+    desc: string,
+  ): void {
+    const draft = state.drafts?.find(d => d.id === expected.id);
+
+    if (!draft) {
+      this.failures.push({
+        stepIndex: index,
+        expected: `draft '${expected.id}' to exist`,
+        actual: 'not found',
+        message: `Assert step ${index}${desc}: draft '${expected.id}' not found`,
+      });
+      return;
+    }
+
+    if (expected.prompt !== undefined) {
+      this.validateAssertion(
+        index,
+        expected.prompt,
+        draft.prompt,
+        `Assert step ${index}${desc}: draft '${expected.id}' prompt`,
+      );
+    }
+
+    if (expected.saveStatus !== undefined) {
+      const saveState = state.draftSaveStates?.[expected.id];
+      this.validateAssertion(
+        index,
+        expected.saveStatus,
+        saveState?.status,
+        `Assert step ${index}${desc}: draft '${expected.id}' save status`,
+      );
+    }
+  }
+
+  /**
+   * Validates focus-related assertions against current state.
+   */
+  private assertFocus(
+    expected: FocusAssertion,
+    state: ScenarioState,
+    index: number,
+    desc: string,
+  ): void {
+    const focus = state.focusState;
+
+    if (!focus) {
+      this.failures.push({
+        stepIndex: index,
+        expected: 'focus state to be available',
+        actual: 'undefined',
+        message: `Assert step ${index}${desc}: focus state not provided by getState()`,
+      });
+      return;
+    }
+
+    if (expected.element !== undefined) {
+      this.validateAssertion(
+        index,
+        expected.element,
+        focus.focusedElement,
+        `Assert step ${index}${desc}: focused element`,
+      );
+    }
+
+    if (expected.draftId !== undefined) {
+      this.validateAssertion(
+        index,
+        expected.draftId,
+        focus.focusedDraftId,
+        `Assert step ${index}${desc}: focused draft ID`,
+      );
+    }
+
+    if (expected.sessionId !== undefined) {
+      this.validateAssertion(
+        index,
+        expected.sessionId,
+        focus.focusedSessionId,
+        `Assert step ${index}${desc}: focused session ID`,
+      );
+    }
+  }
+
+  /**
+   * Validates footer shortcut assertions against current state.
+   */
+  private assertFooter(
+    expected: FooterAssertion,
+    state: ScenarioState,
+    index: number,
+    desc: string,
+  ): void {
+    const footer = state.footerShortcuts;
+
+    if (!footer) {
+      this.failures.push({
+        stepIndex: index,
+        expected: 'footer shortcuts to be available',
+        actual: 'undefined',
+        message: `Assert step ${index}${desc}: footer shortcuts not provided by getState()`,
+      });
+      return;
+    }
+
+    if (expected.leftContains !== undefined && !footer.left.includes(expected.leftContains)) {
+      this.failures.push({
+        stepIndex: index,
+        expected: `footer left to contain '${expected.leftContains}'`,
+        actual: footer.left,
+        message: `Assert step ${index}${desc}: footer left missing '${expected.leftContains}'`,
+      });
+    }
+
+    if (expected.rightContains !== undefined && !footer.right.includes(expected.rightContains)) {
+      this.failures.push({
+        stepIndex: index,
+        expected: `footer right to contain '${expected.rightContains}'`,
+        actual: footer.right,
+        message: `Assert step ${index}${desc}: footer right missing '${expected.rightContains}'`,
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internal helpers
+  // ---------------------------------------------------------------------------
+
   /**
    * Advances TestClock by the given delta.
    */
-  private advanceTime(deltaMs: number): void {
+  private doAdvanceTime(deltaMs: number): void {
+    if (deltaMs <= 0) return;
     this.currentTime += deltaMs;
-    // Use Effect's advanceTime (sync execution via runSync)
+    // Use Effect's advanceTime (sync execution via runSync).
+    // This fires pending TestClock callbacks (debounce timers, intervals).
     Effect.runSync(advanceTime(deltaMs));
   }
 
   /**
    * Injects an SSE event at the current time.
+   *
+   * Events include `sessionId` and `ts` fields matching the BaseSessionEvent
+   * interface from @agent-harbor/sse-client, ensuring LiveStore receives
+   * well-formed SessionEvent objects.
    */
   private injectSSEEvent(type: string, payload: Record<string, unknown>): void {
-    // Determine session ID from scenario
     const sessionId = this.getSessionId();
 
-    // Call SSE event callback
-    this.options.onSSEEvent(sessionId, { type, ...payload, timestamp: this.currentTime });
+    // Build event matching the SessionEvent structure expected by LiveStore.
+    // All SessionEvent variants extend BaseSessionEvent which requires
+    // sessionId (string) and ts (ISO 8601 string).
+    const event: Record<string, unknown> = {
+      type,
+      sessionId,
+      ts: new Date(this.currentTime).toISOString(),
+      ...payload,
+    };
 
-    // Log event if collection enabled
-    this.logEvent(type as any, payload);
+    this.options.onSSEEvent(sessionId, event);
+    this.logEvent(type as ScenarioEvent['type'], payload);
   }
 
   /**
@@ -368,7 +748,6 @@ export class ScenarioRunner {
    * Gets the session ID from the scenario.
    */
   private getSessionId(): string {
-    // Find sessionStart step
     for (const step of this.scenario.timeline) {
       if ('sessionStart' in step) {
         return step.sessionStart.sessionId;
