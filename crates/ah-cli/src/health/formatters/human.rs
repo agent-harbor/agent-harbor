@@ -5,7 +5,9 @@
 
 use super::HealthFormatter;
 use super::guidance::{get_kitty_configuration_guidance, get_zellij_version_guidance};
-use crate::health::types::{AgentHealthStatus, FsSnapshotHealthStatus, TerminalEnvironmentInfo};
+use crate::health::types::{
+    AgentHealthStatus, FsSnapshotHealthStatus, ShellInfo, TerminalEnvironmentInfo,
+};
 use std::collections::HashMap;
 
 /// Human-readable formatter for console output
@@ -15,6 +17,7 @@ impl HumanReadableFormatter {
     /// Format the complete health check report with header
     pub fn format_full_report(
         &self,
+        shell: Option<&ShellInfo>,
         environments: &[TerminalEnvironmentInfo],
         multiplexers: &HashMap<String, String>,
         agents: &[AgentHealthStatus],
@@ -26,7 +29,7 @@ impl HumanReadableFormatter {
         output.push_str("==============================\n");
         output.push('\n');
 
-        output.push_str(&self.format_terminal_info(environments, multiplexers));
+        output.push_str(&self.format_terminal_info(shell, environments, multiplexers));
         output.push_str(&self.format_agents_summary(agents, with_credentials));
 
         // Add FS snapshot status if available
@@ -115,10 +118,24 @@ impl HealthFormatter for HumanReadableFormatter {
 
     fn format_terminal_info(
         &self,
+        shell: Option<&ShellInfo>,
         environments: &[TerminalEnvironmentInfo],
         multiplexers: &HashMap<String, String>,
     ) -> String {
         let mut output = String::new();
+
+        // Shell detection
+        output.push_str(&format!("{:-<40}\n", ""));
+        output.push_str("🐚 Shell\n");
+        output.push_str(&format!("{:-<40}\n", ""));
+
+        if let Some(shell_info) = shell {
+            output.push_str(&format!("✅ Current shell: {}\n", shell_info.display()));
+            output.push_str(&format!("  Detected via: {}\n", shell_info.detected_via));
+        } else {
+            output.push_str("❓ Could not determine current shell\n");
+        }
+        output.push('\n');
 
         // Terminal environments
         output.push_str(&format!("{:-<40}\n", ""));

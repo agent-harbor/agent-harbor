@@ -4,7 +4,9 @@
 //! JSON formatter for structured output
 
 use super::HealthFormatter;
-use crate::health::types::{AgentHealthStatus, FsSnapshotHealthStatus, TerminalEnvironmentInfo};
+use crate::health::types::{
+    AgentHealthStatus, FsSnapshotHealthStatus, ShellInfo, TerminalEnvironmentInfo,
+};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 
@@ -15,6 +17,7 @@ impl JsonFormatter {
     /// Format full health report as JSON
     pub fn format_full_report(
         &self,
+        shell: Option<&ShellInfo>,
         environments: &[TerminalEnvironmentInfo],
         multiplexers: &HashMap<String, String>,
         agents: &[AgentHealthStatus],
@@ -58,6 +61,18 @@ impl JsonFormatter {
             multiplexer_info.insert(name.clone(), JsonValue::Object(mux_status));
         }
 
+        let mut terminal_environment = serde_json::Map::new();
+        if let Some(shell_info) = shell {
+            terminal_environment.insert(
+                "current_shell".to_string(),
+                serde_json::json!({
+                    "name": shell_info.name,
+                    "path": shell_info.path,
+                    "detected_via": shell_info.detected_via,
+                }),
+            );
+        }
+
         // Convert environments to structured format for JSON
         let env_json: Vec<JsonValue> = environments
             .iter()
@@ -70,12 +85,18 @@ impl JsonFormatter {
             })
             .collect();
 
+        terminal_environment.insert(
+            "detected_environments".to_string(),
+            JsonValue::Array(env_json),
+        );
+        terminal_environment.insert(
+            "multiplexer_availability".to_string(),
+            JsonValue::Object(multiplexer_info),
+        );
+
         report.insert(
             "terminal_environment".to_string(),
-            serde_json::json!({
-                "detected_environments": env_json,
-                "multiplexer_availability": multiplexer_info
-            }),
+            JsonValue::Object(terminal_environment),
         );
 
         JsonValue::Object(report)
@@ -219,10 +240,16 @@ impl HealthFormatter for JsonFormatter {
 
     fn format_terminal_info(
         &self,
+        shell: Option<&ShellInfo>,
         environments: &[TerminalEnvironmentInfo],
         multiplexers: &HashMap<String, String>,
     ) -> String {
         let json = serde_json::json!({
+            "shell": shell.map(|info| serde_json::json!({
+                "name": info.name,
+                "path": info.path,
+                "detected_via": info.detected_via,
+            })),
             "environments": environments,
             "multiplexers": multiplexers,
         });

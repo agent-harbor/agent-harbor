@@ -69,6 +69,9 @@ impl HealthArgs {
         // Collect terminal environment info with versions
         let environments = terminal::get_terminal_environments_with_versions();
 
+        // Detect the current shell
+        let shell = terminal::detect_current_shell();
+
         let multiplexers = terminal::get_multiplexer_status();
 
         // Collect agent health status
@@ -101,6 +104,7 @@ impl HealthArgs {
         if self.json {
             let formatter = JsonFormatter;
             let report = formatter.format_full_report(
+                shell.as_ref(),
                 &environments,
                 &multiplexers,
                 &agent_statuses,
@@ -113,6 +117,7 @@ impl HealthArgs {
             print!(
                 "{}",
                 formatter.format_full_report(
+                    shell.as_ref(),
                     &environments,
                     &multiplexers,
                     &agent_statuses,

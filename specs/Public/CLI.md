@@ -954,7 +954,7 @@ Output and exit codes:
 
 - When `--check-agent-credentials=debug` is used, JSON output includes an additional `token` field containing the actual credential value for authenticated agents.
 
-- The command also prints the detected terminal environment and the availability of supported terminal multiplexers.
+- The command also prints the detected shell, terminal environment, and the availability of supported terminal multiplexers.
 
 #### ah credentials
 
