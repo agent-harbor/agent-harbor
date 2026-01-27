@@ -93,8 +93,8 @@ rec {
         # Find the disk matching our target size
         diskToErase=$(diskutil list -plist | plutil -convert json -o - - -r | grep -B2 ${toString diskSize} | awk -F '"' '{print $4}' | tr -d '\n')
 
-        # Erase and format as APFS (requires sudo in Recovery)
-        sudo diskutil eraseDisk APFS "macOS" "/dev/$diskToErase"
+        # Erase and format as APFS
+        diskutil eraseDisk APFS "macOS" "/dev/$diskToErase"
 
         # Set up the installer
         cd /Volumes/macOS
