@@ -35,6 +35,7 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
         timestamp: "2025-01-01T00:00:00Z".to_string(),
         activity: Vec::new(),
         delivery_status: Vec::new(),
+        working_dir: None,
     };
 
     let metadata = TaskMetadataViewModel {
