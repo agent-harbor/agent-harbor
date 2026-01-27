@@ -32,55 +32,121 @@ export interface SessionsResponse {
 }
 
 /**
- * Fetch sessions from the API server during SSR
- * This is a cached server function that will be called during server-side rendering
+ * Transform a session from the Rust REST API wire format to the TypeScript Session type.
+ *
+ * The Rust API (ah-rest-api-contract) returns sessions with snake_case field names
+ * and nested structures (e.g., task.prompt, agent.agent.software), while the
+ * TypeScript Session type uses camelCase and a flatter structure (e.g., prompt at root,
+ * agent.type). This function normalizes the wire format.
+ *
+ * Handles both wire format and already-normalized data gracefully.
  */
-export const getSessions = cache(
-  async (params?: {
-    status?: string;
-    projectId?: string;
-    page?: number;
-    perPage?: number;
-  }): Promise<SessionsResponse> => {
-    'use server';
+function transformApiSession(apiSession: Record<string, unknown>): Session {
+  // Access nested or flat fields with fallbacks for both formats
+  const raw = apiSession as any;
 
-    try {
-      const queryParams = new URLSearchParams();
-      if (params?.status) queryParams.append('status', params.status);
-      if (params?.projectId) queryParams.append('projectId', params.projectId);
-      if (params?.page) queryParams.append('page', params.page.toString());
-      if (params?.perPage) queryParams.append('perPage', params.perPage.toString());
+  // prompt: Rust has task.prompt, TS has prompt at root
+  const prompt: string = raw.prompt ?? raw.task?.prompt ?? '';
 
-      const url = `${API_BASE_URL}/api/v1/sessions${queryParams.toString() ? `?${queryParams.toString()}` : ''}`;
+  // agent: Rust has { agent: { software, version }, model, count, settings }
+  //        TS has { type, version, settings }
+  let agent: Session['agent'];
+  if (raw.agent?.type && typeof raw.agent.type === 'string' && raw.agent.type !== 'local') {
+    // Already in TS format (has type as a string agent identifier, not RuntimeType)
+    agent = raw.agent;
+  } else if (raw.agent?.agent?.software) {
+    // Rust wire format: agent.agent.software → agent.type
+    agent = {
+      type: raw.agent.agent.software,
+      version: raw.agent.agent.version ?? 'latest',
+      settings: raw.agent.settings,
+    };
+  } else {
+    agent = { type: 'unknown', version: 'latest' };
+  }
 
-      logger.log(`[SSR] Fetching sessions from: ${url}`);
+  // vcs: Both formats use snake_case (repo_url, branch, commit)
+  const vcs: Session['vcs'] = raw.vcs ?? {};
 
-      const response = await fetch(url, {
-        headers: {
-          Accept: 'application/json',
-        },
-      });
+  // runtime: Rust has { type: RuntimeType }, TS also has { type: string }
+  // Both formats are compatible
+  const runtime: Session['runtime'] = raw.runtime ?? { type: 'local' };
 
-      if (!response.ok) {
-        console.error(`[SSR] Failed to fetch sessions: ${response.status} ${response.statusText}`);
-        throw new Error(`Failed to fetch sessions: ${response.statusText}`);
-      }
+  // links: Rust has { self, events, logs }, TS matches
+  const links: Session['links'] = raw.links ?? { self: '', events: '', logs: '' };
 
-      const data = await response.json();
-      logger.log(`[SSR] Fetched ${data.items?.length || 0} sessions`);
+  // createdAt: Rust has started_at, TS expects createdAt
+  const createdAt: string =
+    raw.createdAt ?? raw.created_at ?? raw.started_at ?? new Date().toISOString();
 
-      return data;
-    } catch (error) {
-      console.error('[SSR] Error fetching sessions:', error);
-      // Return empty result on error to prevent SSR failure
-      return {
-        items: [],
-        total: 0,
-      };
+  return {
+    id: raw.id ?? '',
+    tenantId: raw.tenantId ?? raw.tenant_id,
+    projectId: raw.projectId ?? raw.project_id,
+    status: raw.status ?? 'queued',
+    createdAt,
+    prompt,
+    vcs,
+    runtime,
+    agent,
+    labels: raw.labels ?? raw.task?.labels,
+    links,
+    recent_events: raw.recent_events,
+  };
+}
+
+/**
+ * Fetch sessions from the API server during SSR
+ * NOTE: Caching removed to support tenant/project isolation in tests
+ */
+export async function getSessions(params?: {
+  status?: string;
+  projectId?: string;
+  tenantId?: string;
+  page?: number;
+  perPage?: number;
+}): Promise<SessionsResponse> {
+  'use server';
+
+  try {
+    const queryParams = new URLSearchParams();
+    if (params?.status) queryParams.append('status', params.status);
+    if (params?.projectId) queryParams.append('project_id', params.projectId);
+    if (params?.tenantId) queryParams.append('tenant_id', params.tenantId);
+    if (params?.page) queryParams.append('page', params.page.toString());
+    if (params?.perPage) queryParams.append('perPage', params.perPage.toString());
+
+    const url = `${API_BASE_URL}/api/v1/sessions${queryParams.toString() ? `?${queryParams.toString()}` : ''}`;
+
+    logger.log(`[SSR] Fetching sessions from: ${url}`);
+
+    const response = await fetch(url, {
+      headers: {
+        Accept: 'application/json',
+      },
+    });
+
+    if (!response.ok) {
+      console.error(`[SSR] Failed to fetch sessions: ${response.status} ${response.statusText}`);
+      throw new Error(`Failed to fetch sessions: ${response.statusText}`);
     }
-  },
-  'sessions',
-);
+
+    const data = await response.json();
+    // Transform from Rust wire format (snake_case, task.prompt, agent.agent.software)
+    // to TypeScript Session format (camelCase, prompt at root, agent.type)
+    const items = (data.items || []).map(transformApiSession);
+    logger.log(`[SSR] Fetched ${items.length} sessions`);
+
+    return { items, total: data.total, nextPage: data.next_page };
+  } catch (error) {
+    console.error('[SSR] Error fetching sessions:', error);
+    // Return empty result on error to prevent SSR failure
+    return {
+      items: [],
+      total: 0,
+    };
+  }
+}
 
 /**
  * Fetch agents list from the API server during SSR
