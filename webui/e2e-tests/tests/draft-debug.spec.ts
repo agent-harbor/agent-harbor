@@ -6,7 +6,8 @@
 import { test, expect } from '@playwright/test';
 
 test.describe('Draft Card Debug', () => {
-  test('Debug draft card rendering and API calls', async ({ page }) => {
+  // Skip in CI - this is a debugging tool for manual investigation
+  test.skip('Debug draft card rendering and API calls', async ({ page }) => {
     // Capture console logs
     const consoleLogs: string[] = [];
     page.on('console', msg => {
