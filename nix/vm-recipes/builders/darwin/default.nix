@@ -101,7 +101,8 @@ rec {
         mkdir -p private/tmp
 
         # Find the macOS installer app (version-agnostic)
-        INSTALLER_APP=$(find /Volumes -maxdepth 1 -name "Install macOS *.app" | head -1)
+        # Search up to depth 2 to find apps in mounted ISO subdirectories
+        INSTALLER_APP=$(find /Volumes -maxdepth 2 -name "Install macOS *.app" | head -1)
         if [ -z "$INSTALLER_APP" ]; then
           echo "Error: Could not find macOS installer app"
           exit 1
