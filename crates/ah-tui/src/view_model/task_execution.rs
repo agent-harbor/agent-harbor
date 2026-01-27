@@ -80,8 +80,6 @@ pub enum TaskExecutionFocusState {
     None,
     /// The stop button is focused
     StopButton,
-    /// The copy button is focused
-    CopyButton,
     /// The keep button is focused
     KeepButton,
 }

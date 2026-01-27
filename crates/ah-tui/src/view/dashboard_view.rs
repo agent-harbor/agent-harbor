@@ -85,7 +85,6 @@ enum DisplayItem {
 /// Button areas returned from render_task_card for hit testing
 #[derive(Debug, Default)]
 struct TaskCardButtons {
-    pub copy_button: Option<Rect>,
     pub stop_button: Option<Rect>,
     pub keep_button: Option<Rect>,
 }
@@ -420,14 +419,6 @@ pub fn render(
 
                     // For task cards, register button hit areas AFTER SelectCard so they take precedence
                     if let Some(buttons) = task_buttons {
-                        if let Some(copy_area) = buttons.copy_button {
-                            debug!(
-                                "Registering COPY button hit area for task {} AFTER SelectCard: {:?}",
-                                card_info.index, copy_area
-                            );
-                            hit_registry
-                                .register(copy_area, MouseAction::CopyTaskInfo(card_info.index));
-                        }
                         if let Some(keep_area) = buttons.keep_button {
                             debug!(
                                 "Registering KEEP button hit area for task {} AFTER SelectCard: {:?}",
@@ -703,11 +694,7 @@ fn render_task_card(
     let mut buttons = TaskCardButtons::default();
 
     if is_active {
-        // Build Copy, Keep, and Stop button control boxes
-        let copy_label = " Copy ";
-        let copy_width = copy_label.len();
-        let copy_box_width = copy_width + 2; // top/bottom: ╭──────╮
-
+        // Build Keep and Stop button control boxes
         let keep_label = " Keep ";
         let keep_width = keep_label.len();
         let keep_box_width = keep_width + 2; // top/bottom: ╭──────╮
@@ -717,8 +704,8 @@ fn render_task_card(
         let stop_box_width = stop_width + 2; // top/bottom: ╭──────╮
 
         // Calculate remaining space between title and buttons
-        // Need space for: copy box + keep box + stop box + connectors + closing corner
-        let total_buttons_width = copy_box_width + keep_box_width + stop_box_width + 3; // +3 for connectors
+        // Need space for: keep box + stop box + connectors + closing corner
+        let total_buttons_width = keep_box_width + stop_box_width + 2; // +2 for connectors
         let total_remaining =
             (area.width as usize).saturating_sub((x - area.x) as usize).saturating_sub(1);
         let separator_width = total_remaining.saturating_sub(total_buttons_width);
@@ -746,49 +733,6 @@ fn render_task_card(
                 }
             }
         }
-
-        // Render Copy button box (3 lines)
-        let copy_button_x = x;
-        let copy_style = if matches!(card.focus_element, TaskExecutionFocusState::CopyButton) {
-            Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
-        };
-
-        // Top: ╭──────╮
-        let copy_top_cap = format!("╭{}╮", "─".repeat(copy_width));
-        draw_string_at(frame, x, top_y, &copy_top_cap, border_fg);
-
-        // Mid: ┤ Copy ├
-        draw_string_at(frame, x, main_y, "┤", border_fg);
-        // Render Copy label with styling
-        for (i, ch) in copy_label.chars().enumerate() {
-            if let Some(cell) = frame.buffer_mut().cell_mut((x + 1 + i as u16, main_y)) {
-                cell.set_char(ch);
-                cell.set_style(copy_style);
-            }
-        }
-        draw_string_at(frame, x + 1 + copy_width as u16, main_y, "├", border_fg);
-
-        // Bot: ╰──────╯
-        let copy_bot_cap = format!("╰{}╯", "─".repeat(copy_width));
-        draw_string_at(frame, x, bottom_y, &copy_bot_cap, border_fg);
-
-        // Store Copy button area for hit testing
-        let copy_rect = Rect {
-            x: copy_button_x,
-            y: top_y,
-            width: copy_box_width as u16,
-            height: 3,
-        };
-        debug!("Created COPY button rect: {:?}", copy_rect);
-        buttons.copy_button = Some(copy_rect);
-
-        x += copy_box_width as u16;
-
-        // Add connector between Copy and Keep buttons
-        draw_string_at(frame, x, main_y, "─", border_fg);
-        x += 1;
 
         // Render Keep button box (3 lines)
         let keep_button_x = x;

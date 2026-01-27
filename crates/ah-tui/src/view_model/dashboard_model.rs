@@ -1798,7 +1798,6 @@ pub enum MouseAction {
     ActivateModelModal,
     LaunchTask,
     StopTask(usize),
-    CopyTaskInfo(usize),
     KeepTask(usize),
     EditFilter(FilterControl),
     Footer(FooterAction),
@@ -5386,68 +5385,6 @@ impl ViewModel {
                     }
                 }
             }
-            MouseAction::CopyTaskInfo(index) => {
-                debug!(
-                    "CopyTaskInfo action triggered for task_cards index: {}",
-                    index
-                );
-
-                // The index is directly into task_cards (view only generates CopyTaskInfo for task cards)
-                // Try to get working directory first, fall back to task ID
-                let card_data = self.task_cards.get(index).and_then(|card_arc| {
-                    card_arc
-                        .lock()
-                        .ok()
-                        .map(|card| (card.task.working_dir.clone(), card.task.id.clone()))
-                });
-
-                if let Some((working_dir, task_id)) = card_data {
-                    if let Some(dir) = working_dir {
-                        let dir_str = dir.to_string_lossy().to_string();
-                        match self.copy_to_clipboard(&dir_str) {
-                            Ok(()) => {
-                                self.status_bar.status_message =
-                                    Some(format!("Copied working directory: {}", dir_str));
-                                debug!(
-                                    "Successfully copied working directory to clipboard: {}",
-                                    dir_str
-                                );
-                            }
-                            Err(e) => {
-                                self.status_bar.error_message =
-                                    Some(format!("Failed to copy working directory: {}", e));
-                                debug!("Failed to copy working directory to clipboard: {}", e);
-                            }
-                        }
-                    } else {
-                        // Fallback to task ID if working_dir not available
-                        match self.copy_to_clipboard(&task_id) {
-                            Ok(()) => {
-                                self.status_bar.status_message = Some(format!(
-                                    "Copied task ID (working dir not ready): {}",
-                                    task_id
-                                ));
-                                debug!(
-                                    "Working directory not available, copied task ID instead: {}",
-                                    task_id
-                                );
-                            }
-                            Err(e) => {
-                                self.status_bar.error_message =
-                                    Some(format!("Failed to copy to clipboard: {}", e));
-                                debug!("Failed to copy to clipboard: {}", e);
-                            }
-                        }
-                    }
-                } else {
-                    self.status_bar.error_message = Some("No task found to copy".to_string());
-                    debug!(
-                        "No task found at task_cards index {} (total tasks: {})",
-                        index,
-                        self.task_cards.len()
-                    );
-                }
-            }
             MouseAction::KeepTask(index) => {
                 debug!("KeepTask action triggered for task_cards index: {}", index);
                 self.handle_keep_task(index);
@@ -5703,37 +5640,6 @@ impl ViewModel {
         }
 
         self.needs_redraw = true;
-    }
-
-    /// Copy text to the system clipboard
-    fn copy_to_clipboard(&self, text: &str) -> Result<(), Box<dyn std::error::Error>> {
-        debug!("Attempting to copy to clipboard: '{}'", text);
-
-        let text = text.to_string();
-
-        // Spawn a background thread to handle clipboard operations
-        // Keep the clipboard alive for 2 seconds to ensure clipboard managers capture it
-        std::thread::spawn(move || {
-            use arboard::Clipboard;
-
-            if let Ok(mut clipboard) = Clipboard::new() {
-                if clipboard.set_text(&text).is_ok() {
-                    // On Linux, use wait() which blocks until another app takes ownership
-                    #[cfg(target_os = "linux")]
-                    {
-                        use arboard::SetExtLinux;
-                        let _ = clipboard.set().wait();
-                    }
-
-                    // Keep the clipboard (and thread) alive for 2 seconds
-                    // This gives clipboard managers plenty of time to capture the content
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                }
-            }
-        });
-
-        debug!("Clipboard operation dispatched to background thread");
-        Ok(())
     }
 
     /// Process any pending task events from the event receiver
