@@ -3,6 +3,21 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/**
+ * DEPRECATED: This test file has been archived as of January 2026.
+ *
+ * Reason: Tests the obsolete `/create` route which no longer exists in the WebUI.
+ * The WebUI PRD specifies a task-centric feed with an always-visible draft card
+ * at the bottom of the feed. Task creation no longer uses a separate `/create` route.
+ *
+ * Replacement: Draft card validation and task creation flows are now tested in:
+ * - layout-navigation.spec.ts - Tests draft card visibility and task creation flow
+ * - localstorage-integration.spec.ts - Tests draft persistence and validation
+ *
+ * This file is preserved in the archive for reference purposes only.
+ * These tests will not run as part of the E2E suite.
+ */
+
 import { test, expect } from '@playwright/test';
 
 test.describe('Form Validation Tests', () => {

@@ -4,7 +4,7 @@
 
 This document describes the comprehensive testing architecture for the Agent Harbor WebUI, implementing a proven MVVM pattern with Effect.ts services for dependency injection, enabling deterministic scenario-driven tests with zero flakiness.
 
-**Key Achievement**: 300+ comprehensive tests covering all WebUI-PRD features across 16 milestones (M0-M15), with M16 providing complete documentation and CI integration.
+**Key Achievement**: 242+ comprehensive tests covering all WebUI-PRD features across 16 milestones (M0-M15), with M16 providing complete documentation and CI integration. M9 completed cleanup of deprecated tests, leaving 20 active E2E test files aligned with the current WebUI architecture.
 
 ## Architecture Principles
 
@@ -107,16 +107,21 @@ webui/
 │
 └── e2e-tests/                    # Playwright E2E tests
     ├── tests/
-    │   ├── task-creation-flow.spec.ts
-    │   ├── session-management.spec.ts
-    │   ├── sse-live-updates.spec.ts
-    │   ├── keyboard-navigation.spec.ts
+    │   ├── api-contract.spec.ts
+    │   ├── build-tooling.spec.ts
     │   ├── draft-save-status.spec.ts
-    │   ├── toast-notifications.spec.ts
-    │   ├── visual-regression.spec.ts
+    │   ├── fixed-height-cards.spec.ts
+    │   ├── keyboard-navigation.spec.ts
+    │   ├── layout-navigation.spec.ts
+    │   ├── localstorage-integration.spec.ts
     │   ├── performance-tests.spec.ts
-    │   ├── accessibility.spec.ts
-    │   └── api-contract.spec.ts
+    │   ├── sse-live-updates.spec.ts
+    │   ├── ssr-html-validation.spec.ts
+    │   ├── tom-select-components.spec.ts
+    │   ├── visual-regression.spec.ts
+    │   └── archive/              # Archived/deprecated tests
+    │       ├── form-validation.spec.ts      # Tests obsolete /create route
+    │       └── real-time-features.spec.ts   # Tests obsolete /sessions page
     │
     ├── playwright.config.ts
     └── test-helpers/
@@ -265,19 +270,26 @@ Test full application in real browser with Playwright.
 
 **Coverage**:
 
-- Task creation and session management
-- SSE live updates
-- Keyboard navigation
+- Task creation and draft card interactions
+- SSE live updates and reconnection
+- Keyboard navigation and shortcuts
 - Draft save status indicators
 - Toast notifications
+- Layout and navigation
+- TomSelect component integration
+- Fixed-height card scrolling
+- Local storage integration
 - Visual regression (snapshots)
-- Accessibility (axe-core, WCAG AA)
+- Performance monitoring
+- API contract validation
+- Build tooling and SSR HTML validation
 
-**Test Count**: 100+ tests
+**Test Count**: 20 active test files
 
 **Files**:
 
 - `webui/e2e-tests/tests/*.spec.ts`
+- Archived tests: `webui/e2e-tests/tests/archive/` (obsolete tests preserved for reference)
 
 **Run Command**:
 
@@ -315,14 +327,14 @@ just webui-test-perf
 
 ### Quick Reference
 
-| Command                    | Description                | Time  | Test Count |
-| -------------------------- | -------------------------- | ----- | ---------- |
-| `just webui-test-unit`     | All unit/integration tests | <10s  | 192 tests  |
-| `just webui-test-scenario` | Scenario-driven tests      | <30s  | 30 tests   |
-| `just webui-test-e2e`      | Full Playwright E2E suite  | <2min | 100+ tests |
-| `just webui-test-a11y`     | Accessibility tests only   | <1min | 15 tests   |
-| `just webui-test-perf`     | Performance tests only     | <2min | 10 tests   |
-| `just webui-test-all`      | All test suites            | <5min | 300+ tests |
+| Command                    | Description                | Time  | Test Count     |
+| -------------------------- | -------------------------- | ----- | -------------- |
+| `just webui-test-unit`     | All unit/integration tests | <10s  | 192 tests      |
+| `just webui-test-scenario` | Scenario-driven tests      | <30s  | 30 tests       |
+| `just webui-test-e2e`      | Full Playwright E2E suite  | <2min | 20 test files  |
+| `just webui-test-a11y`     | Accessibility tests only   | <1min | Subset of E2E  |
+| `just webui-test-perf`     | Performance tests only     | <2min | Subset of E2E  |
+| `just webui-test-all`      | All test suites            | <5min | 242+ tests     |
 
 ### Individual Test Execution
 
@@ -488,13 +500,12 @@ All test suites generate reports that are uploaded as CI artifacts:
 
 ## Success Criteria
 
-✅ **300+ Comprehensive Tests**: Achieved across all 16 milestones
+✅ **242+ Comprehensive Tests**: Achieved across all 16 milestones
 
 - Unit tests: 192 tests (M0-M3, M10)
-- Integration tests: 46 tests (M4-M6)
 - Scenario tests: 30 tests (M11-M12)
-- E2E tests: 100+ tests (M7-M9, M13-M14)
-- Performance tests: 10 tests (M15)
+- E2E tests: 20 test files (M7-M9, M13-M14)
+  - Includes accessibility, performance, and visual regression tests
 
 ✅ **Zero Flakiness**: All tests use deterministic time (TestClock) and mock services
 
@@ -512,6 +523,12 @@ All test suites generate reports that are uploaded as CI artifacts:
 
 - TTI < 2s on 3G Fast ✅
 - SSE latency < 300ms ✅
+
+✅ **Clean Test Organization** (M9):
+
+- Removed 4 empty test files (task-creation-flow, session-management, session-interactions, task-creation)
+- Archived 2 obsolete test files with deprecation notices (form-validation, real-time-features)
+- All tests aligned with current WebUI PRD architecture
 
 ## Key Architectural Decisions
 
