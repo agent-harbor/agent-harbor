@@ -5,6 +5,7 @@
 
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ah_domain_types::task::{TaskExecution, TaskState};
 use ah_tui::view_model::agents_selector_model::{Msg, ViewModel};
@@ -56,6 +57,8 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
         fs_snapshot_mode: Some("btrfs".to_string()),
     };
 
+    let now = Instant::now();
+
     TaskExecutionViewModel {
         id: task.id.clone(),
         task,
@@ -69,6 +72,12 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
         },
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
+        description: Some("Task Description".into()),
+        current_thought_index: 0,
+        last_thought_update: now.checked_sub(Duration::from_secs(15)).unwrap(),
+        created_at: now.checked_sub(Duration::from_secs(30)).unwrap(),
+        last_relative_time_update: now,
+        pr_info: None,
     }
 }
 
