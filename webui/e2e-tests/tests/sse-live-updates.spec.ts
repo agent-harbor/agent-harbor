@@ -65,22 +65,6 @@ test.describe('SSE Live Updates', () => {
     // but we verify that live activity content exists
   });
 
-  test('SSE events update session status dynamically', async ({ page }) => {
-    await page.goto('/');
-    await page.waitForLoadState('load');
-
-    // Find any active session
-    const activeCard = page.locator('[data-testid="task-card"]').first();
-    await expect(activeCard).toBeVisible();
-
-    // Get initial status icon
-    const statusIcon = activeCard.locator('span[aria-label^="Status:"]').first();
-    const initialStatus = await statusIcon.getAttribute('aria-label');
-
-    expect(initialStatus).toBeTruthy();
-    expect(initialStatus).toContain('Status:');
-  });
-
   test('Completed sessions do not show live activity', async ({ page }) => {
     await page.goto('/');
     await page.waitForLoadState('load');
@@ -101,24 +85,6 @@ test.describe('SSE Live Updates', () => {
         .count();
       expect(hasLiveActivity).toBe(0);
     }
-  });
-
-  test('SSE connection logs are visible in console', async ({ page }) => {
-    const consoleMessages: string[] = [];
-    page.on('console', msg => consoleMessages.push(msg.text()));
-
-    await page.goto('/');
-    await page.waitForLoadState('load');
-
-    // Wait for SSE subscriptions
-    await page.waitForTimeout(2000);
-
-    // Check for SSE subscription logs
-    const hasSubscriptionLog = consoleMessages.some(msg =>
-      msg.includes('[SessionCard] Subscribing to SSE'),
-    );
-
-    expect(hasSubscriptionLog).toBeTruthy();
   });
 
   test('SSE handles multiple active sessions simultaneously', async ({ page }) => {

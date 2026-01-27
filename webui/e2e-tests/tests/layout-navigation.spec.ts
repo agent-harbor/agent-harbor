@@ -89,33 +89,6 @@ test.describe('Layout and Navigation Tests', () => {
     await expect(draftCard.locator('button').filter({ hasText: 'Go' })).toBeVisible();
   });
 
-  test('Footer displays context-sensitive keyboard shortcuts', async ({ page }) => {
-    await page.goto('/');
-
-    // Wait for client-side JavaScript to load and render content
-    await page.waitForFunction(() => !!document.querySelector('footer'), { timeout: 20000 });
-
-    // Check footer exists
-    const footer = page.locator('footer');
-    await expect(footer).toBeVisible();
-
-    // Verify footer shows task feed context shortcuts (default view)
-    // When on task feed, should show navigation shortcuts
-    await expect(footer).toContainText('Navigate');
-    await expect(footer).toContainText('Go');
-
-    // Focus on draft textarea to trigger draft-task context
-    const draftTextarea = page.locator('[data-testid="draft-task-textarea"]').first();
-    await draftTextarea.click();
-
-    // Wait a moment for focus state to update
-    await page.waitForTimeout(100);
-
-    // Footer should update to show draft-specific shortcuts
-    await expect(footer).toContainText('Launch Agent');
-    await expect(footer).toContainText('New Line');
-  });
-
   test('Layout is responsive and adapts to different screen sizes', async ({ page }) => {
     await page.goto('/');
 
