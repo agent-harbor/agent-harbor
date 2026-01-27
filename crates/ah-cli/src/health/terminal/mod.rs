@@ -6,5 +6,6 @@
 mod detection;
 mod multiplexers;
 
+pub use detection::detect_current_shell;
 pub use detection::get_terminal_environments_with_versions;
 pub use multiplexers::get_multiplexer_status;

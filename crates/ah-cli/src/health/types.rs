@@ -6,6 +6,56 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Information about the user's current shell
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellInfo {
+    /// Shell name (e.g., "bash", "zsh", "fish", "pwsh")
+    pub name: String,
+    /// Fully qualified path to the shell executable when known
+    pub path: Option<String>,
+    /// How the shell was detected (e.g., process tree or environment variable)
+    pub detected_via: String,
+}
+
+impl ShellInfo {
+    pub fn new(
+        name: impl Into<String>,
+        path: Option<String>,
+        detected_via: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            path,
+            detected_via: detected_via.into(),
+        }
+    }
+
+    /// Construct shell info from an executable path, inferring the shell name from the filename.
+    pub fn from_path(path: impl Into<String>, detected_via: impl Into<String>) -> Self {
+        let path_string = path.into();
+        let inferred_name = std::path::Path::new(&path_string)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&path_string)
+            .to_string();
+
+        Self {
+            name: inferred_name,
+            path: Some(path_string),
+            detected_via: detected_via.into(),
+        }
+    }
+
+    /// Human readable representation for consoles
+    pub fn display(&self) -> String {
+        if let Some(path) = &self.path {
+            format!("{} ({})", self.name, path)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
 /// Terminal environment information with version and compatibility
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalEnvironmentInfo {
