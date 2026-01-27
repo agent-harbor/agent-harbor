@@ -4163,7 +4163,11 @@ impl ViewModel {
             KeyboardOperation::IncrementValue => self.handle_increment_decrement_value(true),
             KeyboardOperation::DecrementValue => self.handle_increment_decrement_value(false),
             // Text editing operations for modal input
-            KeyboardOperation::DeleteCharacterBackward => self.handle_delete(),
+            KeyboardOperation::DeleteCharacterBackward => {
+                // Backspace: delegate to handle_backspace which has specialized handling
+                // for RepositorySearch and other modal types
+                self.handle_backspace()
+            }
             KeyboardOperation::DeleteToEndOfLine => {
                 // Handle specialized RepositorySelectorViewModel input clearing
                 if self.modal_state == ModalState::RepositorySearch {
@@ -4197,6 +4201,10 @@ impl ViewModel {
             KeyboardOperation::MoveToEndOfLine => {
                 // For simple string input, end is already the end
                 true
+            }
+            KeyboardOperation::DeleteCharacterForward => {
+                // Delete key: delegate to handle_delete
+                self.handle_delete()
             }
             _ => false,
         }
@@ -4608,6 +4616,27 @@ impl ViewModel {
                     self.clear_exit_confirmation();
                 }
                 return handled;
+            }
+
+            // Handle character input for specialized RepositorySelectorViewModel
+            // This must be checked BEFORE the generic modal character input handling
+            // because repository_selector uses its own search_query and filtered_repositories
+            if self.modal_state == ModalState::RepositorySearch {
+                if let KeyCode::Char(c) = key.code {
+                    if let Some(repo_selector) = self.repository_selector.as_mut() {
+                        // Build new query with the typed character
+                        let new_query = format!("{}{}", repo_selector.search_query, c);
+                        repo_selector.set_search_query(&new_query);
+
+                        // Sync the search query to active_modal.input_value for backwards compatibility
+                        if let Some(modal) = self.active_modal.as_mut() {
+                            modal.input_value = new_query;
+                        }
+
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                }
             }
 
             // Handle character input for modal input fields
