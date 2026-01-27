@@ -7501,11 +7501,35 @@ impl ViewModel {
         let fs_snapshot_mode_value =
             card.info.fs_snapshot_mode.as_deref().unwrap_or("<not available>");
 
+        // Extract agent and model from the first agent in the task's agents list
+        let (agent_value, model_value) = card
+            .task
+            .agents
+            .first()
+            .map(|agent_choice| {
+                let agent_name = agent_choice.agent.software.cli_arg().to_string();
+                let model_name = agent_choice.model.clone();
+                (agent_name, model_name)
+            })
+            .unwrap_or_else(|| ("<not available>".to_string(), "<not available>".to_string()));
+
         let mut lines: Vec<String> = Vec::new();
 
         // Render a compact two-column layout where field labels are
         // padded to TASK_INFO_LABEL_WIDTH so values line up, making the
         // distinction between field and value immediately clear.
+        lines.push(format!(
+            "{:<width$}: {}",
+            "Agent",
+            agent_value,
+            width = TASK_INFO_LABEL_WIDTH
+        ));
+        lines.push(format!(
+            "{:<width$}: {}",
+            "Model",
+            model_value,
+            width = TASK_INFO_LABEL_WIDTH
+        ));
         lines.push(format!(
             "{:<width$}: {}",
             "Working Dir",

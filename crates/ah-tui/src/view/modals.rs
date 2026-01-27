@@ -151,6 +151,8 @@ fn render_task_info_modal(
 ) {
     // Parse the filtered_options to extract field values.
     // The data is stored as "Label             : Value" strings.
+    let mut agent = String::new();
+    let mut model = String::new();
     let mut working_dir = String::new();
     let mut repo = String::new();
     let mut target_branch = String::new();
@@ -164,6 +166,8 @@ fn render_task_info_modal(
                 let label = text[..idx].trim();
                 let value = text[idx + 1..].trim();
                 match label {
+                    "Agent" => agent = value.to_string(),
+                    "Model" => model = value.to_string(),
                     "Working Dir" => working_dir = value.to_string(),
                     "Repo" => repo = value.to_string(),
                     "Working branch" => target_branch = value.to_string(),
@@ -188,9 +192,48 @@ fn render_task_info_modal(
         working_dir.clone()
     };
 
-    // Modal dimensions - sized to fit content with some padding before hint
+    // Calculate dynamic modal height based on content
     let modal_width = 70.min(area.width.saturating_sub(4));
-    let modal_height = 20.min(area.height.saturating_sub(4));
+
+    // Calculate inner width accounting for block borders and padding (3 left + 3 right + 2 borders)
+    let inner_content_width = modal_width.saturating_sub(8) as usize;
+    let indent_len = 3; // "   " indent for values
+    let available_value_width = inner_content_width.saturating_sub(indent_len);
+
+    // Helper to calculate lines needed for a wrapped value
+    let calc_wrapped_lines = |value: &str| -> u16 {
+        if available_value_width == 0 || value.is_empty() {
+            1
+        } else {
+            value.len().div_ceil(available_value_width).max(1) as u16
+        }
+    };
+
+    // Fixed height components:
+    // - Top border: 1
+    // - Top padding: 1
+    // - Working Copy Mode / FS Snapshot Mode labels: 1
+    // - Working Copy Mode / FS Snapshot Mode values: 1
+    // - Blank line: 1
+    // - Agent / Model labels: 1
+    // - Agent / Model values: 1
+    // - Blank line: 1
+    // - Hint bar: 1
+    // - Bottom padding: 1
+    // - Bottom border: 1
+    let fixed_lines: u16 = 11;
+
+    // Variable height components (label + value lines + blank line after each section)
+    let working_dir_lines = 1 + calc_wrapped_lines(&working_dir_display) + 1;
+    let repo_lines = 1 + calc_wrapped_lines(&repo) + 1;
+    let working_branch_lines = 1 + calc_wrapped_lines(&target_branch) + 1;
+    let base_branch_lines = 1 + calc_wrapped_lines(&source_branch) + 1;
+
+    let dynamic_height =
+        fixed_lines + working_dir_lines + repo_lines + working_branch_lines + base_branch_lines;
+
+    // Add some padding and cap at available screen height
+    let modal_height = (dynamic_height + 2).min(area.height.saturating_sub(4));
 
     let modal_area = Rect {
         x: (area.width.saturating_sub(modal_width)) / 2,
@@ -356,6 +399,68 @@ fn render_task_info_modal(
     )]);
     frame.render_widget(
         Paragraph::new(fsm_value),
+        Rect {
+            x: inner_area.x + half_width,
+            y: current_y,
+            width: half_width,
+            height: 1,
+        },
+    );
+    current_y += 2; // Blank line after
+
+    // Agent and Model side by side
+    // Agent (left side)
+    let agent_label = Line::from(vec![
+        Span::styled("🤖 ", Style::default().fg(theme.primary)),
+        Span::styled("Agent:", Style::default().fg(theme.text)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(agent_label),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: half_width,
+            height: 1,
+        },
+    );
+
+    // Model (right side)
+    let model_label = Line::from(vec![
+        Span::styled("🧠 ", Style::default().fg(theme.primary)),
+        Span::styled("Model:", Style::default().fg(theme.text)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(model_label),
+        Rect {
+            x: inner_area.x + half_width,
+            y: current_y,
+            width: half_width,
+            height: 1,
+        },
+    );
+    current_y += 1;
+
+    // Values on next line side by side
+    let agent_value_line = Line::from(vec![Span::styled(
+        format!("   {}", agent),
+        Style::default().fg(theme.muted),
+    )]);
+    frame.render_widget(
+        Paragraph::new(agent_value_line),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: half_width,
+            height: 1,
+        },
+    );
+
+    let model_value_line = Line::from(vec![Span::styled(
+        format!("   {}", model),
+        Style::default().fg(theme.muted),
+    )]);
+    frame.render_widget(
+        Paragraph::new(model_value_line),
         Rect {
             x: inner_area.x + half_width,
             y: current_y,
