@@ -67,7 +67,9 @@ export function FileContextSelector(props: FileContextSelectorProps) {
   const config: FileContextConfig = {
     availableFiles: props.availableFiles,
     onSelectionChange: props.onSelectionChange,
-    tokenEstimationFactor: props.tokenEstimationFactor,
+    ...(props.tokenEstimationFactor !== undefined && {
+      tokenEstimationFactor: props.tokenEstimationFactor,
+    }),
   };
   const viewModel = new FileContextSelectorVM(config);
 
