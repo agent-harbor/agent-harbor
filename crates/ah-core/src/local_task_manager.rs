@@ -710,7 +710,7 @@ where
                 let layout_config = LayoutConfig {
                     task_id: &session_id,
                     working_dir: &working_dir,
-                    editor_cmd: Some("lazygit"), // Launch lazygit in the editor pane
+                    editor_cmd: Some("lazygit --screen-mode full"), // Launch lazygit in the editor pane
                     agent_cmd: &agent_cmd_inner,
                     log_cmd: None, // No separate log command for now
                     split_mode: *params.split_mode(),
