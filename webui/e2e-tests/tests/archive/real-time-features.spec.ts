@@ -3,6 +3,21 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/**
+ * DEPRECATED: This test file has been archived as of January 2026.
+ *
+ * Reason: Tests the obsolete `/sessions` page which no longer exists in the WebUI.
+ * The WebUI PRD specifies a single task-centric feed view with session cards and an
+ * always-visible draft card. There is no separate sessions page or session detail view.
+ *
+ * Replacement: Real-time features and SSE updates are now tested in:
+ * - sse-live-updates.spec.ts - Tests SSE connection, reconnection, and live updates
+ * - layout-navigation.spec.ts - Tests real-time session card updates in the feed
+ *
+ * This file is preserved in the archive for reference purposes only.
+ * These tests will not run as part of the E2E suite.
+ */
+
 import { test, expect } from '@playwright/test';
 import * as fs from 'fs';
 import * as path from 'path';
