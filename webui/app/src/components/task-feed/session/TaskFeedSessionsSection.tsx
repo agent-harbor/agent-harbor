@@ -7,31 +7,14 @@ import { For, Show } from 'solid-js';
 
 import { SessionCard } from './SessionCard';
 import { useDrafts } from '../../../contexts/DraftContext';
-import { useFocus } from '../../../contexts/FocusContext';
 import { useSession } from '../../../contexts/SessionContext';
 
 export const TaskFeedSessionsSection = () => {
   const { drafts } = useDrafts();
   const { filteredSessions, sessionsData } = useSession();
-  const { keyboardSelectedIndex } = useFocus();
 
   const draftsCount = () => drafts().length;
   const sessionsInfo = () => sessionsData();
-
-  const announcementText = () => {
-    const idx = keyboardSelectedIndex();
-    const draftTotal = draftsCount();
-    if (idx >= 0 && idx < draftTotal) {
-      return `Selected draft: ${drafts()[idx]?.prompt || 'New task'}`;
-    }
-    if (idx >= draftTotal) {
-      const session = filteredSessions()[idx - draftTotal];
-      if (session) {
-        return `Selected task: ${session.prompt}`;
-      }
-    }
-    return '';
-  };
 
   return (
     <>
@@ -47,10 +30,6 @@ export const TaskFeedSessionsSection = () => {
             </For>
           </ul>
 
-          <div role="status" aria-live="polite" aria-atomic="true" classList={{ 'sr-only': true }}>
-            {announcementText()}
-          </div>
-
           <Show when={(sessionsInfo().total ?? 0) > filteredSessions().length}>
             <div class="mt-4 text-center text-sm text-gray-500" role="status">
               Showing {filteredSessions().length} of {sessionsInfo().total ?? 0} sessions
@@ -60,13 +39,13 @@ export const TaskFeedSessionsSection = () => {
       </Show>
 
       <Show when={sessionsInfo().items.length > 0 && filteredSessions().length === 0}>
-        <div class="py-8 text-center text-sm text-gray-500" role="status" aria-live="polite">
+        <div class="py-8 text-center text-sm text-gray-500" role="status">
           No sessions match the selected filter.
         </div>
       </Show>
 
       <Show when={sessionsInfo().items.length === 0 && draftsCount() === 0}>
-        <div class="py-8 text-center" role="status" aria-live="polite">
+        <div class="py-8 text-center" role="status">
           <svg
             class="mx-auto h-12 w-12 text-gray-400"
             fill="none"

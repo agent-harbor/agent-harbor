@@ -63,8 +63,8 @@ export const SaveStatus = (props: SaveStatusProps) => {
         ${config().bgColor}
         ${props.class || ''}
       `}
-      role="status"
       aria-live="polite"
+      aria-atomic="true"
       aria-label={`Save status: ${config().text}`}
     >
       <span class="text-sm" aria-hidden="true">
