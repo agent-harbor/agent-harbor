@@ -1,6 +1,25 @@
 /**
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * e2e_fixed_height_cards_visual - Visual CSS validation for fixed-height cards
+ *
+ * This Playwright test suite validates the visual rendering and CSS implementation
+ * of fixed-height activity cards. It complements the unit tests in
+ * activity-row-formatting.test.ts, which test state logic and data transformations.
+ *
+ * Unit tests (activity-row-formatting.test.ts):
+ * - Test formatActivityRow() output formatting
+ * - Test applyEventToActivity() state transformations
+ * - Test activity row data structures
+ * - Test eviction policy and row limits
+ *
+ * E2E tests (this file):
+ * - Test actual CSS classes (h-4, space-y-0.5, etc.)
+ * - Test visual rendering in browser
+ * - Test card height consistency over time
+ * - Test transparent placeholder rendering
+ * - Test responsive layout behavior
  */
 
 import { test, expect } from '@playwright/test';

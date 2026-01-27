@@ -680,4 +680,415 @@ describe('Activity Row Formatting', () => {
       expect(result.currentTool).toBe('bash'); // Still active (not completed)
     });
   });
+
+  describe('M4: Fixed Height Cards - Comprehensive Tests', () => {
+    describe('test_activity_rows_always_three', () => {
+      it('should always display 3 rows via formatActivityRow (never empty placeholders)', () => {
+        // Test with no events - state has 0 rows, UI layer pads to 3
+        const emptyState: LiveActivityState = { rows: [], currentTool: null };
+        expect(emptyState.rows).toHaveLength(0);
+
+        // Test with 1 event - state has 1 row
+        let state = applyEventToActivity(emptyState, {
+          type: 'thinking',
+          thought: 'First thought',
+        } as any);
+        expect(state.rows).toHaveLength(1);
+        const formatted1 = formatActivityRow(state.rows[0]!);
+        expect(formatted1).toEqual(['Thoughts: First thought']);
+
+        // Test with 2 events - state has 2 rows
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+        } as any);
+        expect(state.rows).toHaveLength(2);
+
+        // Test with 3 events - state has exactly 3 rows
+        state = applyEventToActivity(state, {
+          type: 'file_edit',
+          file_path: 'test.ts',
+          lines_added: 10,
+          lines_removed: 2,
+        } as any);
+        expect(state.rows).toHaveLength(3);
+        expect(state.rows[0]?.type).toBe('thinking');
+        expect(state.rows[1]?.type).toBe('tool');
+        expect(state.rows[2]?.type).toBe('file');
+
+        // Verify all 3 rows format correctly
+        const formatted = state.rows.flatMap(formatActivityRow);
+        expect(formatted).toHaveLength(3);
+        expect(formatted[0]).toBe('Thoughts: First thought');
+        expect(formatted[1]).toBe('Tool usage: bash');
+        expect(formatted[2]).toBe('File edits: test.ts (+10 -2)');
+      });
+
+      it('should maintain exactly 3 rows when continuing to add events', () => {
+        // Start with 3 rows
+        let state: LiveActivityState = {
+          rows: [
+            { type: 'thinking', text: 'Event 1' },
+            { type: 'thinking', text: 'Event 2' },
+            { type: 'thinking', text: 'Event 3' },
+          ],
+          currentTool: null,
+        };
+
+        // Add 4th event - oldest should be evicted
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Event 4',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 2');
+        expect((state.rows[1] as any).text).toBe('Event 3');
+        expect((state.rows[2] as any).text).toBe('Event 4');
+
+        // Add 5th event - oldest should be evicted again
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Event 5',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 3');
+        expect((state.rows[1] as any).text).toBe('Event 4');
+        expect((state.rows[2] as any).text).toBe('Event 5');
+      });
+    });
+
+    describe('test_activity_row_oldest_eviction', () => {
+      it('should evict oldest row when 4th event arrives', () => {
+        // Start with empty state
+        let state: LiveActivityState = { rows: [], currentTool: null };
+
+        // Add events 1, 2, 3
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Event 1 (oldest)',
+        } as any);
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Event 2',
+        } as any);
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Event 3',
+        } as any);
+
+        // Verify we have exactly 3 rows
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 1 (oldest)');
+        expect((state.rows[1] as any).text).toBe('Event 2');
+        expect((state.rows[2] as any).text).toBe('Event 3');
+
+        // Add 4th event - Event 1 should be evicted
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Event 4 (newest)',
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect((state.rows[0] as any).text).toBe('Event 2');
+        expect((state.rows[1] as any).text).toBe('Event 3');
+        expect((state.rows[2] as any).text).toBe('Event 4 (newest)');
+
+        // Event 1 should no longer exist
+        const hasEvent1 = state.rows.some(
+          row => row.type === 'thinking' && (row as any).text === 'Event 1 (oldest)',
+        );
+        expect(hasEvent1).toBe(false);
+      });
+
+      it('should evict oldest row across different event types', () => {
+        let state: LiveActivityState = { rows: [], currentTool: null };
+
+        // Add 3 different event types
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Thinking event',
+        } as any);
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+        } as any);
+        state = applyEventToActivity(state, {
+          type: 'file_edit',
+          file_path: 'file1.ts',
+          lines_added: 5,
+          lines_removed: 1,
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect(state.rows[0]?.type).toBe('thinking');
+        expect(state.rows[1]?.type).toBe('tool');
+        expect(state.rows[2]?.type).toBe('file');
+
+        // Add 4th event - thinking event should be evicted
+        state = applyEventToActivity(state, {
+          type: 'file_edit',
+          file_path: 'file2.ts',
+          lines_added: 10,
+          lines_removed: 2,
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+        expect(state.rows[0]?.type).toBe('tool');
+        expect(state.rows[1]?.type).toBe('file');
+        expect((state.rows[1] as any).path).toBe('file1.ts');
+        expect(state.rows[2]?.type).toBe('file');
+        expect((state.rows[2] as any).path).toBe('file2.ts');
+      });
+    });
+
+    describe('test_activity_row_formatting_all_types', () => {
+      it('should format thinking events correctly', () => {
+        const state: LiveActivityState = { rows: [], currentTool: null };
+        const result = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Analyzing the codebase structure',
+        } as any);
+
+        const formatted = formatActivityRow(result.rows[0]!);
+        expect(formatted).toEqual(['Thoughts: Analyzing the codebase structure']);
+        expect(formatted).toHaveLength(1); // Single line
+      });
+
+      it('should format tool start events correctly', () => {
+        const state: LiveActivityState = { rows: [], currentTool: null };
+        const result = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'Read',
+        } as any);
+
+        const formatted = formatActivityRow(result.rows[0]!);
+        expect(formatted).toEqual(['Tool usage: Read']);
+        expect(formatted).toHaveLength(1); // Single line
+      });
+
+      it('should format tool with last_line correctly', () => {
+        let state: LiveActivityState = {
+          rows: [{ type: 'tool', name: 'bash' }],
+          currentTool: 'bash',
+        };
+
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+          last_line: 'Running tests...',
+        } as any);
+
+        const formatted = formatActivityRow(state.rows[0]!);
+        expect(formatted).toEqual(['Tool usage: bash', '  Running tests...']);
+        expect(formatted).toHaveLength(2); // Two lines (tool + indented last_line)
+      });
+
+      it('should format tool completion correctly', () => {
+        let state: LiveActivityState = {
+          rows: [{ type: 'tool', name: 'bash', lastLine: 'Running...' }],
+          currentTool: 'bash',
+        };
+
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'bash',
+          tool_output: 'All tests passed',
+          tool_status: 'success',
+        } as any);
+
+        const formatted = formatActivityRow(state.rows[0]!);
+        expect(formatted).toEqual(['Tool usage: bash: All tests passed']);
+        expect(formatted).toHaveLength(1); // Single line
+      });
+
+      it('should format file edit events correctly', () => {
+        const state: LiveActivityState = { rows: [], currentTool: null };
+        const result = applyEventToActivity(state, {
+          type: 'file_edit',
+          file_path: 'src/components/TaskCard.tsx',
+          lines_added: 25,
+          lines_removed: 5,
+        } as any);
+
+        const formatted = formatActivityRow(result.rows[0]!);
+        expect(formatted).toEqual(['File edits: src/components/TaskCard.tsx (+25 -5)']);
+        expect(formatted).toHaveLength(1); // Single line
+      });
+
+      it('should format all event types in sequence', () => {
+        let state: LiveActivityState = { rows: [], currentTool: null };
+
+        // Add thinking event
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Need to read the file',
+        } as any);
+
+        // Add tool event
+        state = applyEventToActivity(state, {
+          type: 'tool_execution',
+          tool_name: 'Read',
+        } as any);
+
+        // Add file edit event
+        state = applyEventToActivity(state, {
+          type: 'file_edit',
+          file_path: 'test.ts',
+          lines_added: 10,
+          lines_removed: 2,
+        } as any);
+
+        expect(state.rows).toHaveLength(3);
+
+        // Verify each row formats correctly
+        const formatted0 = formatActivityRow(state.rows[0]!);
+        const formatted1 = formatActivityRow(state.rows[1]!);
+        const formatted2 = formatActivityRow(state.rows[2]!);
+
+        expect(formatted0).toEqual(['Thoughts: Need to read the file']);
+        expect(formatted1).toEqual(['Tool usage: Read']);
+        expect(formatted2).toEqual(['File edits: test.ts (+10 -2)']);
+      });
+    });
+
+    describe('test_activity_row_height_consistency', () => {
+      it('should produce single-line format for thinking events', () => {
+        const row: ActivityRow = { type: 'thinking', text: 'Some thought' };
+        const formatted = formatActivityRow(row);
+
+        expect(formatted).toHaveLength(1);
+        expect(formatted[0]).not.toContain('\n');
+      });
+
+      it('should produce single-line format for tool start', () => {
+        const row: ActivityRow = { type: 'tool', name: 'bash' };
+        const formatted = formatActivityRow(row);
+
+        expect(formatted).toHaveLength(1);
+        expect(formatted[0]).not.toContain('\n');
+      });
+
+      it('should produce two-line format for tool with last_line (but fixed height)', () => {
+        const row: ActivityRow = { type: 'tool', name: 'bash', lastLine: 'Progress: 50%' };
+        const formatted = formatActivityRow(row);
+
+        // Two separate strings, but each is single-line
+        expect(formatted).toHaveLength(2);
+        expect(formatted[0]).not.toContain('\n');
+        expect(formatted[1]).not.toContain('\n');
+      });
+
+      it('should produce single-line format for tool completion', () => {
+        const row: ActivityRow = {
+          type: 'tool',
+          name: 'bash',
+          output: 'Done',
+          status: 'success',
+        };
+        const formatted = formatActivityRow(row);
+
+        expect(formatted).toHaveLength(1);
+        expect(formatted[0]).not.toContain('\n');
+      });
+
+      it('should produce single-line format for file edits', () => {
+        const row: ActivityRow = {
+          type: 'file',
+          path: 'test.ts',
+          linesAdded: 10,
+          linesRemoved: 2,
+        };
+        const formatted = formatActivityRow(row);
+
+        expect(formatted).toHaveLength(1);
+        expect(formatted[0]).not.toContain('\n');
+      });
+
+      it('should maintain consistent format across multiple events', () => {
+        let state: LiveActivityState = { rows: [], currentTool: null };
+
+        // Add various events
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Analyzing',
+        } as any);
+        state = applyEventToActivity(state, {
+          type: 'file_edit',
+          file_path: 'test.ts',
+          lines_added: 5,
+          lines_removed: 1,
+        } as any);
+        state = applyEventToActivity(state, {
+          type: 'thinking',
+          thought: 'Done',
+        } as any);
+
+        // Each row should format consistently (single line for these types)
+        state.rows.forEach(row => {
+          const formatted = formatActivityRow(row);
+          // Each formatted line should not contain newlines
+          formatted.forEach(line => {
+            expect(line).not.toContain('\n');
+          });
+        });
+      });
+    });
+
+    describe('test_activity_row_empty_state_initial', () => {
+      it('should start with no events and empty state', () => {
+        const initial: LiveActivityState = { rows: [], currentTool: null };
+
+        expect(initial.rows).toHaveLength(0);
+        expect(initial.currentTool).toBeNull();
+      });
+
+      it('should handle initialActivityFromRecentEvents with no events', () => {
+        const state = initialActivityFromRecentEvents(undefined);
+
+        expect(state.rows).toHaveLength(0);
+        expect(state.currentTool).toBeNull();
+      });
+
+      it('should handle initialActivityFromRecentEvents with empty array', () => {
+        const state = initialActivityFromRecentEvents([]);
+
+        expect(state.rows).toHaveLength(0);
+        expect(state.currentTool).toBeNull();
+      });
+
+      it('should initialize from single event', () => {
+        const state = initialActivityFromRecentEvents([{ thought: 'First event' }]);
+
+        expect(state.rows).toHaveLength(1);
+        expect(state.rows[0]?.type).toBe('thinking');
+        expect((state.rows[0] as any).text).toBe('First event');
+      });
+
+      it('should initialize from two events', () => {
+        const state = initialActivityFromRecentEvents([
+          { thought: 'Event 1' },
+          { tool_name: 'bash' },
+        ]);
+
+        expect(state.rows).toHaveLength(2);
+        expect(state.rows[0]?.type).toBe('thinking');
+        expect(state.rows[1]?.type).toBe('tool');
+      });
+
+      it('should initialize from exactly three events', () => {
+        const state = initialActivityFromRecentEvents([
+          { thought: 'Event 1' },
+          { tool_name: 'bash' },
+          { file_path: 'test.ts', lines_added: 5, lines_removed: 1 },
+        ]);
+
+        expect(state.rows).toHaveLength(3);
+        expect(state.rows[0]?.type).toBe('thinking');
+        expect(state.rows[1]?.type).toBe('tool');
+        expect(state.rows[2]?.type).toBe('file');
+      });
+    });
+  });
 });
