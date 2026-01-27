@@ -5789,11 +5789,12 @@ impl ViewModel {
         modes.push(&minor_modes::STANDARD_NAVIGATION_MODE);
 
         match (self.focus_element, self.modal_state) {
-            // Modal contexts
+            // Modal contexts - no footer hints shown
             (_, ModalState::RepositorySearch)
             | (_, ModalState::BranchSearch)
             | (_, ModalState::ModelSearch)
-            | (_, ModalState::Settings) => {
+            | (_, ModalState::Settings)
+            | (_, ModalState::LaunchOptions) => {
                 modes.push(&minor_modes::SELECTION_PROMINENT_MODE);
             }
 
@@ -5877,6 +5878,8 @@ impl ViewModel {
             self.show_autocomplete_border,
         );
         self.exit_confirmation_armed = false;
+        self.update_footer();
+        self.needs_redraw = true;
     }
 
     /// Open a read-only task info modal for the given existing task index.
@@ -5981,6 +5984,7 @@ impl ViewModel {
         self.settings_dialog = None;
         self.exit_confirmation_armed = false;
         self.needs_full_clear = true; // Force full terminal clear to remove modal artifacts
+        self.update_footer();
     }
 
     /// Select a repository from modal
