@@ -1,0 +1,95 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: database_optimization
+initialPrompt: Optimize database queries for product listing
+tags:
+  - webui
+  - active
+  - database
+  - e2e
+timeline:
+  # Session initialization
+  - status: queued
+  - baseTimeDelta: 50
+  - status: provisioning
+  - baseTimeDelta: 150
+  - status: running
+  - baseTimeDelta: 400
+
+  # Initial analysis
+  - llmResponse:
+      - think:
+          - content: Profiling database query performance
+            relativeTime: 400
+          - content: Analyzing N+1 query patterns in product listing
+            relativeTime: 900
+
+  # Read existing implementation
+  - agentToolUse:
+      toolName: read_file
+      args:
+        path: src/products/ProductService.ts
+      result: |
+        // Current implementation: N+1 queries
+        const products = await Product.findAll();
+        for (const product of products) {
+          product.category = await Category.findById(product.categoryId);
+        }
+      status: ok
+
+  # More analysis
+  - llmResponse:
+      - think:
+          - content: Identified inefficient sequential queries
+            relativeTime: 300
+          - content: Planning eager loading optimization
+            relativeTime: 700
+
+  # Implement optimization
+  - agentEdits:
+      path: src/products/ProductService.ts
+      linesAdded: 15
+      linesRemoved: 8
+
+  # Create database index
+  - agentEdits:
+      path: migrations/004_add_product_indexes.sql
+      linesAdded: 6
+      linesRemoved: 0
+
+  # Run performance tests
+  - agentToolUse:
+      toolName: run_command
+      args:
+        command: npm run test:performance
+        cwd: .
+      progress:
+        - relativeTime: 800
+          message: Running performance benchmarks...
+        - relativeTime: 1600
+          message: Measuring query execution time...
+      result: |
+        Before: 847ms avg
+        After: 52ms avg (94% improvement)
+        ✓ Performance tests passed
+      status: ok
+
+  # Document changes
+  - llmResponse:
+      - think:
+          - content: Preparing optimization documentation
+            relativeTime: 400
+          - content: Writing performance improvement notes
+            relativeTime: 900
+
+  - agentEdits:
+      path: docs/performance_improvements.md
+      linesAdded: 42
+      linesRemoved: 0
+
+  # Session continues with additional refinements
+  - llmResponse:
+      - think:
+          - content: Reviewing cache invalidation strategy
+            relativeTime: 600
