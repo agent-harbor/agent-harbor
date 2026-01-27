@@ -330,9 +330,22 @@ fn highlight_matches(text: &str, ranges: &[(usize, usize)], theme: &Theme) -> Ve
     let normal_style = Style::default().fg(theme.text);
     let highlight_style = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
 
+    let text_len = text.len();
+
     for &(start, end) in ranges {
+        // Skip ranges that are out of bounds for this text
+        // (match_ranges may have been computed on a different field like path or url)
+        if start >= text_len || end > text_len || start >= end {
+            continue;
+        }
+
+        // Ensure we don't slice in the middle of a UTF-8 character
+        if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+
         // Add non-matched text before this range
-        if start > last_end {
+        if start > last_end && last_end < text_len && text.is_char_boundary(last_end) {
             spans.push(Span::styled(
                 text[last_end..start].to_string(),
                 normal_style,
@@ -346,8 +359,13 @@ fn highlight_matches(text: &str, ranges: &[(usize, usize)], theme: &Theme) -> Ve
     }
 
     // Add remaining text after last match
-    if last_end < text.len() {
+    if last_end < text_len && text.is_char_boundary(last_end) {
         spans.push(Span::styled(text[last_end..].to_string(), normal_style));
+    }
+
+    // If no valid ranges were processed, return the entire text unstyled
+    if spans.is_empty() {
+        spans.push(Span::styled(text.to_string(), normal_style));
     }
 
     spans
