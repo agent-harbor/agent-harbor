@@ -217,7 +217,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                     title: Some(&title),
                     cwd: Some(config.working_dir),
                     profile: None,
-                    init_command: Some(editor_cmd), // Use init_command for the initial command
+                    init_command: Some(config.agent_cmd), // Use init_command for the initial command
                     focus: true,
                 };
                 let wid = self.mux.open_window(&window_opts)?;
@@ -247,7 +247,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                         cwd: Some(config.working_dir),
                         env: None,
                     },
-                    Some(editor_cmd), // Must provide command at split time for Tilix
+                    Some(config.agent_cmd), // Must provide command at split time for Tilix
                 )?;
                 panes.insert(PaneRole::Editor, editor_pane.clone());
 
@@ -272,7 +272,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                 cwd: Some(config.working_dir),
                 env: None,
             },
-            Some(config.agent_cmd), // Must provide command at split time for Tilix
+            Some(editor_cmd), // Must provide command at split time for Tilix
         )?;
         panes.insert(PaneRole::Agent, agent_pane);
 
