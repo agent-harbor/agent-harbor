@@ -1707,8 +1707,8 @@ impl SettingsDialogState {
                 if self.active_agents.selected_agent > 0 {
                     self.active_agents.selected_agent -= 1;
                 } else {
-                    // Wrap to last row when moving up from the first
-                    self.active_agents.selected_agent = row_count - 1;
+                    // Stay on the first row when moving up from the top
+                    self.active_agents.selected_agent = 0;
                 }
 
                 let sel = self.active_agents.selected_agent;

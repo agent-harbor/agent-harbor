@@ -958,15 +958,16 @@ fn render_save_confirmation_popup(
     )));
     lines.push(Line::from(Span::raw("")));
 
-    let mut buttons = Vec::new();
-    buttons.push(Span::styled(" [ Yes ] ", yes_style));
-    buttons.push(Span::raw("  "));
-    buttons.push(Span::styled(" [ No ] ", no_style));
-    buttons.push(Span::raw("  "));
-    buttons.push(Span::styled(
-        "(Enter: Select • Tab/←/→: Switch • Esc: Cancel)",
-        Style::default().fg(theme.muted).italic(),
-    ));
+    let buttons = vec![
+        Span::styled(" [ Yes ] ", yes_style),
+        Span::raw("  "),
+        Span::styled(" [ No ] ", no_style),
+        Span::raw("  "),
+        Span::styled(
+            "(Enter: Select • Tab/←/→: Switch • Esc: Cancel)",
+            Style::default().fg(theme.muted).italic(),
+        ),
+    ];
 
     lines.push(Line::from(buttons));
 
