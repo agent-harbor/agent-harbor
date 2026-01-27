@@ -101,8 +101,8 @@
           isoFetchers.fetchMacOSInstallAssistant {
             majorVersion = 14;  # Sonoma
             # Hash of InstallAssistant ISO (output)
-            # This will be computed on first build
-            sha256 = lib.fakeHash;
+            # Sonoma 14.8.3 (released 2026-01-08, computed 2026-01-27)
+            sha256 = "sha256-+FrY2ko1J2v1yXs4VcD4DNPsSZS3dy+oE8p+eDeq5xw=";
           }
         else
           null;
