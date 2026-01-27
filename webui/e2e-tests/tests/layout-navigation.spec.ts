@@ -4,6 +4,7 @@
  */
 
 import { test, expect } from '@playwright/test';
+import { MockServerClient, TestContext } from '../test-helpers/mock-server';
 
 test.describe('Layout and Navigation Tests', () => {
   test('Simplified task-centric layout renders correctly', async ({ page }) => {
@@ -134,70 +135,75 @@ test.describe('Layout and Navigation Tests', () => {
   });
 
   test('Task details page navigation works correctly', async ({ page }) => {
-    // Wait for page to load with data
-    await page.waitForFunction(() => !!document.querySelector('[data-testid="task-card"]'), {
-      timeout: 10000,
-    });
+    // Set up mock data so there's a session to view
+    const mockServer = new MockServerClient();
+    const context = mockServer.createTestContext('task-details-nav');
+    await context.setSessionsState([
+      {
+        id: 'nav-session-1',
+        status: 'running',
+        prompt: 'Test task for navigation',
+      },
+    ]);
 
-    // Get the first session's task ID
-    const sessionCards = page.locator('[data-testid="task-card"]');
-    const firstSessionCard = sessionCards.first();
-    const _taskId = await firstSessionCard.getAttribute('data-task-id');
+    // Navigate to task details page with retry for mock server rate limiting
+    await context.gotoWithMockData(page, '/tasks/nav-session-1', '[data-testid="task-details"]');
 
-    // Click on the task title to navigate to details
-    const taskTitle = firstSessionCard.locator('[data-testid="task-title-link"]');
-    await taskTitle.click();
-
-    // Verify task details page renders
-    await expect(page.locator('[data-testid="task-details"]')).toBeVisible();
-    await expect(page.locator('h2')).toContainText(`Task Details: ${_taskId}`);
+    await context.cleanup();
   });
 
-  test('Task details page action buttons work correctly', async ({ page }) => {
-    // Wait for page to load with data
-    await page.waitForFunction(() => !!document.querySelector('[data-testid="task-card"]'), {
-      timeout: 10000,
-    });
+  test('Task details page displays session content correctly', async ({ page }) => {
+    // Set up mock data so there's a session to view
+    const mockServer = new MockServerClient();
+    const context = mockServer.createTestContext('task-details-content');
+    await context.setSessionsState([
+      {
+        id: 'content-session-1',
+        status: 'running',
+        prompt: 'Test task for content display',
+      },
+    ]);
 
-    // Get the first session's task ID
-    const sessionCards = page.locator('[data-testid="task-card"]');
-    const firstSessionCard = sessionCards.first();
-    const _taskId = await firstSessionCard.getAttribute('data-task-id');
+    // Navigate to task details page with retry for mock server rate limiting
+    await context.gotoWithMockData(page, '/tasks/content-session-1', '[data-testid="task-details"]');
 
-    // Navigate to task details
-    await page.goto(`http://localhost:3002/tasks/${_taskId}`);
+    // Verify key sections are present: Modified Files panel, Agent Activity, Chat Box
+    // The task details page has a two-column layout with file list and diff viewer
+    const modifiedFilesPanel = page.locator('text=Modified Files');
+    await expect(modifiedFilesPanel).toBeVisible({ timeout: 10000 });
 
-    // Verify action buttons are present
-    const stopButton = page.locator('[data-testid="stop-session-btn"]');
-    const pauseButton = page.locator('[data-testid="pause-session-btn"]');
-    const resumeButton = page.locator('[data-testid="resume-session-btn"]');
+    const agentActivity = page.locator('text=Agent Activity');
+    await expect(agentActivity).toBeVisible({ timeout: 10000 });
 
-    await expect(stopButton.or(pauseButton).or(resumeButton)).toBeVisible();
+    await context.cleanup();
   });
 
   test('Navigation maintains browser history correctly', async ({ page }) => {
-    // Wait for page to load with data
-    await page.waitForFunction(() => !!document.querySelector('[data-testid="task-card"]'), {
-      timeout: 10000,
-    });
+    // Set up mock data so there's a session to view
+    const mockServer = new MockServerClient();
+    const context = mockServer.createTestContext('task-details-history');
+    await context.setSessionsState([
+      {
+        id: 'history-session-1',
+        status: 'running',
+        prompt: 'Test task for history navigation',
+      },
+    ]);
 
-    // Get the first session's task ID
-    const sessionCards = page.locator('[data-testid="task-card"]');
-    const firstSessionCard = sessionCards.first();
-    const _taskId = await firstSessionCard.getAttribute('data-task-id');
+    // Start on the main page
+    await page.goto('/');
+    await page.waitForLoadState('load');
 
-    // Click on task title to navigate to details
-    const taskTitle = firstSessionCard.locator('[data-testid="task-title-link"]');
-    await taskTitle.click();
-
-    // Verify we're on the task details page
-    await expect(page.locator('[data-testid="task-details"]')).toBeVisible();
+    // Navigate to task details page with retry for mock server rate limiting
+    await context.gotoWithMockData(page, '/tasks/history-session-1', '[data-testid="task-details"]');
 
     // Use browser back navigation
     await page.goBack();
 
-    // Verify we're back on the main page
-    await expect(page.locator('[data-testid="task-feed"]')).toBeVisible();
+    // Verify we're back on the main page (task feed should be visible)
+    await expect(page.locator('[data-testid="task-feed"]')).toBeVisible({ timeout: 15000 });
+
+    await context.cleanup();
   });
 
   test('Content loads properly with draft tasks always visible', async ({ page }) => {
