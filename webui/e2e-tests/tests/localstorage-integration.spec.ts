@@ -1,6 +1,25 @@
 /**
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * M7: LocalStorage Integration Tests (E2E)
+ *
+ * This file contains Playwright tests for browser LocalStorage integration.
+ * These tests verify that the application correctly interacts with the browser's
+ * localStorage API in real browser environments.
+ *
+ * Test Split (M7 Migration):
+ * - Unit tests (webui/app/src/services/storage.test.ts): Test Storage service logic,
+ *   error handling, quota management, and draft persistence using in-memory storage
+ * - E2E tests (this file): Test browser LocalStorage integration, session persistence,
+ *   and real browser behavior
+ *
+ * Focus of E2E tests:
+ * - Browser API integration (localStorage availability and behavior)
+ * - Session persistence across page reloads
+ * - Real browser storage limits and errors
+ * - Theme and UI preferences persistence
+ * - Draft state preservation in actual browser environment
  */
 
 import { test, expect } from '@playwright/test';
