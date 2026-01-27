@@ -8804,11 +8804,21 @@ impl ViewModel {
             },
         };
 
+        let info = TaskExecutionInfoViewModel {
+            working_dir: task.working_dir.clone().map(|p| p.display().to_string()),
+            project_workspace: Some(task.repository.clone()),
+            target_branch: None,
+            source_branch: Some(task.branch.clone()),
+            working_copy_mode: None,
+            fs_snapshot_mode: None,
+        };
+
         let card = TaskExecutionViewModel {
             id: task.id.clone(),
             task,
             title: String::new(),
             metadata,
+            info,
             height: 10,
             card_type,
             focus_element: TaskExecutionFocusState::None,
