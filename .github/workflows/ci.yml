@@ -296,6 +296,73 @@ jobs:
           number: ${{ github.event.pull_request.number }}
           delete: true
 
+  # Generate Nix nextest shard matrix dynamically from the flake's shardCount.
+  # The archive is built once (cached via Cachix), then each shard derivation
+  # runs a partition of the tests without recompilation.
+  nix-test-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.generate.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      - id: generate
+        run: |
+          # Read shard counts per platform from the flake
+          LINUX_SHARDS=$(nix eval .#legacyPackages.x86_64-linux.shardCount)
+          # DARWIN_SHARDS=$(nix eval .#legacyPackages.aarch64-darwin.shardCount)
+
+          # Zero-pad width matching the Nix padShardNum function
+          pad_width=${#LINUX_SHARDS}
+
+          matrix='{"include":['
+
+          for i in $(seq 1 "$LINUX_SHARDS"); do
+            padded=$(printf "%0${pad_width}d" "$i")
+            matrix+='{"name":"x86_64-linux","runner":["self-hosted","nixos","x86-64-v3"],"shard":"'"$padded"'","system":"x86_64-linux"},'
+          done
+
+          # macOS shards (disabled until macFUSE is installed on runners)
+          # for i in $(seq 1 "$DARWIN_SHARDS"); do
+          #   padded=$(printf "%0${pad_width}d" "$i")
+          #   matrix+='{"name":"aarch64-darwin","runner":["self-hosted","nix-darwin"],"shard":"'"$padded"'","system":"aarch64-darwin"},'
+          # done
+
+          matrix="${matrix%,}]}"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  nix-test:
+    needs: [nix-test-matrix]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.nix-test-matrix.outputs.matrix) }}
+
+    name: Nix tests | ${{ matrix.name }} (shard-${{ matrix.shard }})
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          push-to-cache: true
+
+      - name: Build nextest archive (cached)
+        run: |
+          nix build .#nextest-archive -L --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
+
+      - name: Run test shard ${{ matrix.shard }}
+        run: |
+          nix build .#legacyPackages.${{ matrix.system }}.testShards.shard-${{ matrix.shard }} -L
+
   cloud-automation-mock:
     name: Cloud automation mock (headless)
     runs-on: [self-hosted, nixos, x86-64-v3]

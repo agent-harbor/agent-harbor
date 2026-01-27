@@ -1534,6 +1534,10 @@
         "bundlers": "bundlers",
         "codetracer-python-recorder": "codetracer-python-recorder",
         "codex": "codex",
+        "crane": [
+          "nixos-modules",
+          "crane"
+        ],
         "flake-parts": [
           "nixos-modules",
           "flake-parts"
