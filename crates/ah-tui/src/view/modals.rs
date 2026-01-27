@@ -141,7 +141,7 @@ pub fn render_modals(
     }
 }
 
-/// Render a read-only task info modal with scrollable content
+/// Render a read-only task info modal with styled sections similar to Keep Confirmation modal
 fn render_task_info_modal(
     frame: &mut Frame,
     modal: &crate::view_model::ModalViewModel,
@@ -149,9 +149,48 @@ fn render_task_info_modal(
     theme: &Theme,
     _hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
 ) {
-    // Calculate modal dimensions
+    // Parse the filtered_options to extract field values.
+    // The data is stored as "Label             : Value" strings.
+    let mut working_dir = String::new();
+    let mut repo = String::new();
+    let mut target_branch = String::new();
+    let mut source_branch = String::new();
+    let mut working_copy_mode = String::new();
+    let mut fs_snapshot_mode = String::new();
+
+    for option in &modal.filtered_options {
+        if let FilteredOption::Option { text, .. } = option {
+            if let Some(idx) = text.find(':') {
+                let label = text[..idx].trim();
+                let value = text[idx + 1..].trim();
+                match label {
+                    "Working Dir" => working_dir = value.to_string(),
+                    "Repo" => repo = value.to_string(),
+                    "Working branch" => target_branch = value.to_string(),
+                    "Base branch" => source_branch = value.to_string(),
+                    "WorkingCopyMode" => working_copy_mode = value.to_string(),
+                    "FS Snapshot mode" => fs_snapshot_mode = value.to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Replace home directory with ~ for display
+    let working_dir_display = if let Some(home) = std::env::var_os("HOME") {
+        let home_str = home.to_string_lossy();
+        if working_dir.starts_with(home_str.as_ref()) {
+            format!("~{}", &working_dir[home_str.len()..])
+        } else {
+            working_dir.clone()
+        }
+    } else {
+        working_dir.clone()
+    };
+
+    // Modal dimensions - sized to fit content with some padding before hint
     let modal_width = 70.min(area.width.saturating_sub(4));
-    let modal_height = 18.min(area.height.saturating_sub(4));
+    let modal_height = 20.min(area.height.saturating_sub(4));
 
     let modal_area = Rect {
         x: (area.width.saturating_sub(modal_width)) / 2,
@@ -168,117 +207,216 @@ fn render_task_info_modal(
     frame.render_widget(Clear, shadow_area);
     frame.render_widget(shadow, shadow_area);
 
-    // Main modal block with Charm-style title similar to advanced settings
-    let title_line = Line::from(vec![
-        Span::raw("┤").fg(theme.primary),
-        Span::raw(format!(" {} ", modal.title))
-            .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-        Span::raw("├").fg(theme.primary),
-    ]);
+    // Main modal with centered title similar to Keep Confirmation modal
+    let title_line = Line::from(vec![Span::styled(
+        "Task Information",
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+    )]);
 
     let modal_block = Block::default()
         .title(title_line)
-        .title_alignment(Alignment::Left)
+        .title_alignment(Alignment::Center)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_focused))
-        .padding(Padding::new(1, 1, 1, 1))
+        .padding(Padding::new(3, 3, 1, 1))
         .style(Style::default().bg(theme.surface));
 
     frame.render_widget(Clear, modal_area);
     let inner_area = modal_block.inner(modal_area);
     frame.render_widget(modal_block, modal_area);
 
-    // Split into scrollable content and a fixed hint line at the bottom,
-    // mirroring the advanced launch options modal layout.
-    let main_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(0),    // Content area
-            Constraint::Length(1), // Hint line
-        ])
-        .split(inner_area);
+    let mut current_y = inner_area.y;
 
-    let content_area = main_chunks[0];
-    let hint_area = main_chunks[1];
+    // Helper closure for rendering a section with icon, label, and indented value.
+    // Long values are wrapped to multiple lines if they exceed the available width.
+    let render_section = |frame: &mut Frame,
+                          y: &mut u16,
+                          icon: &str,
+                          icon_color: ratatui::style::Color,
+                          label: &str,
+                          value: &str| {
+        // Label line with icon
+        let label_line = Line::from(vec![
+            Span::styled(format!("{} ", icon), Style::default().fg(icon_color)),
+            Span::styled(label, Style::default().fg(theme.text)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(label_line),
+            Rect {
+                x: inner_area.x,
+                y: *y,
+                width: inner_area.width,
+                height: 1,
+            },
+        );
+        *y += 1;
 
-    // Render scrollable lines from filtered_options with a viewport that
-    // keeps earlier rows visible as you move down, only scrolling once
-    // the selection would move past the bottom of the content area.
-    let max_lines = content_area.height as usize;
-    if max_lines == 0 {
-        return;
-    }
+        // Value line(s) (indented) - wrap long values to multiple lines
+        let indent = "   ";
+        let available_width = inner_area.width.saturating_sub(indent.len() as u16) as usize;
 
-    let total_items = modal.filtered_options.len();
-    if total_items == 0 {
-        return;
-    }
+        if available_width == 0 || value.is_empty() {
+            // No space or empty value - render single line
+            let value_line = Line::from(vec![Span::styled(
+                format!("{}{}", indent, value),
+                Style::default().fg(theme.muted),
+            )]);
+            frame.render_widget(
+                Paragraph::new(value_line),
+                Rect {
+                    x: inner_area.x,
+                    y: *y,
+                    width: inner_area.width,
+                    height: 1,
+                },
+            );
+            *y += 2; // Add blank line after section
+        } else {
+            // Split value into chunks that fit the available width
+            let mut remaining = value;
+            while !remaining.is_empty() {
+                let chunk_len = remaining.len().min(available_width);
+                let chunk = &remaining[..chunk_len];
+                remaining = &remaining[chunk_len..];
 
-    let selected = modal.selected_index.min(total_items.saturating_sub(1));
+                let line_text = format!("{}{}", indent, chunk);
 
-    // If everything fits or the selection is within the initial
-    // viewport, pin the viewport to the top. Only once the selection
-    // would move past the bottom edge do we scroll.
-    let start_index = if total_items <= max_lines || selected < max_lines {
-        0
-    } else {
-        selected + 1 - max_lines
+                let value_line = Line::from(vec![Span::styled(
+                    line_text,
+                    Style::default().fg(theme.muted),
+                )]);
+                frame.render_widget(
+                    Paragraph::new(value_line),
+                    Rect {
+                        x: inner_area.x,
+                        y: *y,
+                        width: inner_area.width,
+                        height: 1,
+                    },
+                );
+                *y += 1;
+            }
+            *y += 1; // Add blank line after section
+        }
     };
 
-    let visible = modal
-        .filtered_options
-        .iter()
-        .enumerate()
-        .skip(start_index)
-        .take(max_lines)
-        .collect::<Vec<_>>();
+    // First line: Working Copy Mode and FS Snapshot Mode side by side
+    let half_width = inner_area.width / 2;
 
-    for (row, (global_idx, option)) in visible.iter().enumerate() {
-        if let FilteredOption::Option { text, .. } = option {
-            let is_selected = *global_idx == modal.selected_index;
-            let style = if is_selected {
-                Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text)
-            };
+    // Working Copy Mode (left side)
+    let wcm_label = Line::from(vec![
+        Span::styled("⚙️ ", Style::default().fg(theme.muted)),
+        Span::styled("Working Copy Mode:", Style::default().fg(theme.text)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(wcm_label),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: half_width,
+            height: 1,
+        },
+    );
 
-            let line = Line::from(Span::styled(text.clone(), style));
-            let rect = Rect {
-                x: content_area.x,
-                y: content_area.y + row as u16,
-                width: content_area.width,
-                height: 1,
-            };
-            frame.render_widget(Paragraph::new(line), rect);
-        }
-    }
+    // FS Snapshot Mode (right side)
+    let fsm_label = Line::from(vec![
+        Span::styled("💾 ", Style::default().fg(theme.muted)),
+        Span::styled("FS Snapshot Mode:", Style::default().fg(theme.text)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(fsm_label),
+        Rect {
+            x: inner_area.x + half_width,
+            y: current_y,
+            width: half_width,
+            height: 1,
+        },
+    );
+    current_y += 1;
 
-    // Render a dedicated hint bar at the bottom with styled key labels.
-    let spans = vec![
-        Span::styled(
-            "↑/↓",
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" scroll ", Style::default().fg(theme.text)),
-        Span::styled("• ", Style::default().fg(theme.muted)),
+    // Values on second line side by side
+    let wcm_value = Line::from(vec![Span::styled(
+        format!("   {}", working_copy_mode),
+        Style::default().fg(theme.muted),
+    )]);
+    frame.render_widget(
+        Paragraph::new(wcm_value),
+        Rect {
+            x: inner_area.x,
+            y: current_y,
+            width: half_width,
+            height: 1,
+        },
+    );
+
+    let fsm_value = Line::from(vec![Span::styled(
+        format!("   {}", fs_snapshot_mode),
+        Style::default().fg(theme.muted),
+    )]);
+    frame.render_widget(
+        Paragraph::new(fsm_value),
+        Rect {
+            x: inner_area.x + half_width,
+            y: current_y,
+            width: half_width,
+            height: 1,
+        },
+    );
+    current_y += 2; // Blank line after
+
+    // Working Directory
+    render_section(
+        frame,
+        &mut current_y,
+        "📁",
+        theme.primary,
+        "Working Directory:",
+        &working_dir_display,
+    );
+
+    // Repo
+    render_section(frame, &mut current_y, "📦", theme.primary, "Repo:", &repo);
+
+    // Working Branch (renamed from Target Branch)
+    render_section(
+        frame,
+        &mut current_y,
+        "🎯",
+        theme.warning,
+        "Working Branch:",
+        &target_branch,
+    );
+
+    // Base Branch (renamed from Source Branch)
+    render_section(
+        frame,
+        &mut current_y,
+        "🌿",
+        theme.success,
+        "Base Branch:",
+        &source_branch,
+    );
+
+    // Hint bar at the bottom
+    let hint_y = inner_area.y + inner_area.height.saturating_sub(1);
+    let hint_spans = vec![
         Span::styled(
             "Esc",
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" close ", Style::default().fg(theme.text)),
-        Span::styled("• ", Style::default().fg(theme.muted)),
-        Span::styled(
-            "'c'",
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" copy Working Dir", Style::default().fg(theme.text)),
+        Span::styled(" close", Style::default().fg(theme.text)),
     ];
 
-    let hint_line = Line::from(spans);
+    let hint_line = Line::from(hint_spans);
     frame.render_widget(
         Paragraph::new(hint_line).alignment(Alignment::Left),
-        hint_area,
+        Rect {
+            x: inner_area.x,
+            y: hint_y,
+            width: inner_area.width,
+            height: 1,
+        },
     );
 }
 

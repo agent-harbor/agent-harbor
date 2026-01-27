@@ -36,7 +36,7 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
         timestamp: "2025-01-01T00:00:00Z".to_string(),
         activity: Vec::new(),
         delivery_status: Vec::new(),
-        working_dir: None,
+        working_dir: Some(std::path::PathBuf::from("/workspaces/myrepo")),
     };
 
     let metadata = TaskMetadataViewModel {
@@ -120,15 +120,16 @@ fn task_info_modal_contains_expected_lines() {
     assert_eq!(value0.trim_start(), "/workspaces/myrepo");
 
     let (label1, value1) = texts[1].split_once(':').expect("label/value");
-    assert_eq!(label1.trim_end(), "Project / Workspace");
-    assert_eq!(value1.trim_start(), "myorg/myrepo");
+    assert_eq!(label1.trim_end(), "Repo");
+    assert_eq!(value1.trim_start(), "github:blocksense/agent-harbor");
 
     let (label2, value2) = texts[2].split_once(':').expect("label/value");
-    assert_eq!(label2.trim_end(), "Target branch");
-    assert_eq!(value2.trim_start(), "main");
+    assert_eq!(label2.trim_end(), "Working branch");
+    // Working branch comes from task.id (same as Keep modal's "Branch to Create")
+    assert_eq!(value2.trim_start(), "task-1");
 
     let (label3, value3) = texts[3].split_once(':').expect("label/value");
-    assert_eq!(label3.trim_end(), "Source branch");
+    assert_eq!(label3.trim_end(), "Base branch");
     assert_eq!(value3.trim_start(), "feature/xyz");
 
     let (label4, value4) = texts[4].split_once(':').expect("label/value");
@@ -152,9 +153,11 @@ fn task_info_modal_falls_back_when_no_fields() {
     let (mut _log, _log_path) = create_test_log("task_info_modal_falls_back_when_no_fields");
     let mut vm = new_view_model();
 
-    // Attach a card with empty info
+    // Attach a card with empty info and no task working_dir
     let mut card = make_sample_task_card();
     card.info = TaskExecutionInfoViewModel::default();
+    // Clear working_dir on task to test fallback for that field
+    card.task.working_dir = None;
     vm.task_cards.push(Arc::new(Mutex::new(card)));
 
     assert!(vm.open_task_info_for_index(0));
@@ -171,8 +174,8 @@ fn task_info_modal_falls_back_when_no_fields() {
         .collect();
 
     // Even when no fields are populated we still render the full list
-    // with "<not available>" placeholders. The hint line is rendered
-    // separately by the view.
+    // with "<not available>" placeholders for optional fields. The hint
+    // line is rendered separately by the view.
     assert_eq!(texts.len(), 6);
 
     let (label0, value0) = texts[0].split_once(':').expect("label/value");
@@ -180,15 +183,17 @@ fn task_info_modal_falls_back_when_no_fields() {
     assert_eq!(value0.trim_start(), "<not available>");
 
     let (label1, value1) = texts[1].split_once(':').expect("label/value");
-    assert_eq!(label1.trim_end(), "Project / Workspace");
-    assert_eq!(value1.trim_start(), "<not available>");
+    assert_eq!(label1.trim_end(), "Repo");
+    // Repo is hardcoded
+    assert_eq!(value1.trim_start(), "github:blocksense/agent-harbor");
 
     let (label2, value2) = texts[2].split_once(':').expect("label/value");
-    assert_eq!(label2.trim_end(), "Target branch");
-    assert_eq!(value2.trim_start(), "<not available>");
+    assert_eq!(label2.trim_end(), "Working branch");
+    // Working branch comes from task.id which is always set
+    assert_eq!(value2.trim_start(), "task-1");
 
     let (label3, value3) = texts[3].split_once(':').expect("label/value");
-    assert_eq!(label3.trim_end(), "Source branch");
+    assert_eq!(label3.trim_end(), "Base branch");
     assert_eq!(value3.trim_start(), "<not available>");
 
     let (label4, value4) = texts[4].split_once(':').expect("label/value");

@@ -85,6 +85,7 @@ enum DisplayItem {
 /// Button areas returned from render_task_card for hit testing
 #[derive(Debug, Default)]
 struct TaskCardButtons {
+    pub info_button: Option<Rect>,
     pub stop_button: Option<Rect>,
     pub keep_button: Option<Rect>,
 }
@@ -407,18 +408,16 @@ pub fn render(
                     // Add interactive area for the card (registered first so textarea/buttons can override)
                     hit_registry.register(rect, MouseAction::SelectCard(card_index));
 
-                    // For regular task cards, also register a small info button
-                    // region in the header that opens the read-only Task Info
-                    // modal for that card when clicked.
-                    if let TaskCardTypeEnum::Task = card_info.card_type {
-                        if let Some(info_rect) = task_info_button_rect(rect) {
-                            hit_registry
-                                .register(info_rect, MouseAction::OpenTaskInfo(card_info.index));
-                        }
-                    }
-
                     // For task cards, register button hit areas AFTER SelectCard so they take precedence
                     if let Some(buttons) = task_buttons {
+                        if let Some(info_area) = buttons.info_button {
+                            debug!(
+                                "Registering INFO button hit area for task {} AFTER SelectCard: {:?}",
+                                card_info.index, info_area
+                            );
+                            hit_registry
+                                .register(info_area, MouseAction::OpenTaskInfo(card_info.index));
+                        }
                         if let Some(keep_area) = buttons.keep_button {
                             debug!(
                                 "Registering KEEP button hit area for task {} AFTER SelectCard: {:?}",
@@ -570,44 +569,6 @@ fn find_textarea_area_for_card(
     ))
 }
 
-/// Render a task card using single-pass three-line title box rendering
-/// Compute the rectangular area for the task info button in the task card
-/// header. This is a small clickable region positioned to the left of the
-/// Stop button in the three-line header area.
-fn task_info_button_rect(area: Rect) -> Option<Rect> {
-    // Header is three lines tall starting at area.y. We anchor the info
-    // label on the middle line (area.y + 1) and position it just to the
-    // left of the Stop button box, which is itself right-aligned.
-    let info_width: u16 = 3; // "[i]"
-
-    // Geometry constants must mirror the Stop button rendering below
-    let stop_label_width: u16 = " Stop ".chars().count() as u16; // 6
-    let stop_box_width: u16 = stop_label_width + 2; // box adds left/right caps
-
-    if area.width <= stop_box_width + info_width + 4 {
-        // Not enough space to render a distinct info button
-        return None;
-    }
-
-    // Rightmost visible character in the header (closing corner column)
-    let right_x = area.x + area.width.saturating_sub(1);
-    // One column to the left is the connecting line; the stop box starts
-    // to the left of that.
-    let stop_box_x = right_x.saturating_sub(1 + stop_box_width);
-    if stop_box_x <= area.x + 2 {
-        return None;
-    }
-
-    // Place the info label one space to the left of the stop box
-    let info_x = stop_box_x.saturating_sub(info_width + 1);
-    Some(Rect {
-        x: info_x,
-        y: area.y.saturating_add(1), // middle header line
-        width: info_width,
-        height: 1,
-    })
-}
-
 fn render_task_card(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -694,7 +655,11 @@ fn render_task_card(
     let mut buttons = TaskCardButtons::default();
 
     if is_active {
-        // Build Keep and Stop button control boxes
+        // Build Info, Keep and Stop button control boxes
+        let info_label = " Info ";
+        let info_width = info_label.len();
+        let info_box_width = info_width + 2; // top/bottom: ╭──────╮
+
         let keep_label = " Keep ";
         let keep_width = keep_label.len();
         let keep_box_width = keep_width + 2; // top/bottom: ╭──────╮
@@ -704,8 +669,8 @@ fn render_task_card(
         let stop_box_width = stop_width + 2; // top/bottom: ╭──────╮
 
         // Calculate remaining space between title and buttons
-        // Need space for: keep box + stop box + connectors + closing corner
-        let total_buttons_width = keep_box_width + stop_box_width + 2; // +2 for connectors
+        // Need space for: info box + keep box + stop box + connectors + closing corner
+        let total_buttons_width = info_box_width + keep_box_width + stop_box_width + 3; // +3 for connectors
         let total_remaining =
             (area.width as usize).saturating_sub((x - area.x) as usize).saturating_sub(1);
         let separator_width = total_remaining.saturating_sub(total_buttons_width);
@@ -716,23 +681,44 @@ fn render_task_card(
         draw_string_at(frame, x, bottom_y, &" ".repeat(separator_width), border_fg);
         x += separator_width as u16;
 
-        // Overlay a small "[i]" indicator within the separator region if
-        // there is enough space. The exact rect is computed by the helper
-        // used both here and in hit-test registration.
-        if let Some(info_rect) = task_info_button_rect(area) {
-            let info_label = "[i]";
-            for (i, ch) in info_label.chars().enumerate() {
-                if i as u16 >= info_rect.width {
-                    break;
-                }
-                if let Some(cell) =
-                    frame.buffer_mut().cell_mut((info_rect.x + i as u16, info_rect.y))
-                {
-                    cell.set_char(ch);
-                    cell.set_style(Style::default().fg(theme.primary).add_modifier(Modifier::BOLD));
-                }
+        // Render Info button box (3 lines)
+        let info_button_x = x;
+        let info_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
+
+        // Top: ╭──────╮
+        let info_top_cap = format!("╭{}╮", "─".repeat(info_width));
+        draw_string_at(frame, x, top_y, &info_top_cap, border_fg);
+
+        // Mid: ┤ Info ├
+        draw_string_at(frame, x, main_y, "┤", border_fg);
+        // Render Info label with styling
+        for (i, ch) in info_label.chars().enumerate() {
+            if let Some(cell) = frame.buffer_mut().cell_mut((x + 1 + i as u16, main_y)) {
+                cell.set_char(ch);
+                cell.set_style(info_style);
             }
         }
+        draw_string_at(frame, x + 1 + info_width as u16, main_y, "├", border_fg);
+
+        // Bot: ╰──────╯
+        let info_bot_cap = format!("╰{}╯", "─".repeat(info_width));
+        draw_string_at(frame, x, bottom_y, &info_bot_cap, border_fg);
+
+        // Store Info button area for hit testing
+        let info_rect = Rect {
+            x: info_button_x,
+            y: top_y,
+            width: info_box_width as u16,
+            height: 3,
+        };
+        debug!("Created INFO button rect: {:?}", info_rect);
+        buttons.info_button = Some(info_rect);
+
+        x += info_box_width as u16;
+
+        // Add connector between Info and Keep buttons
+        draw_string_at(frame, x, main_y, "─", border_fg);
+        x += 1;
 
         // Render Keep button box (3 lines)
         let keep_button_x = x;

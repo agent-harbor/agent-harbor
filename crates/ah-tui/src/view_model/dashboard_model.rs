@@ -5762,9 +5762,17 @@ impl ViewModel {
         // Prepare user-facing values with sensible fallbacks so that the
         // modal always shows the full info list, even when some fields are
         // missing for older tasks.
-        let working_dir_value = card.info.working_dir.as_deref().unwrap_or("<not available>");
-        let workspace_value = card.info.project_workspace.as_deref().unwrap_or("<not available>");
-        let target_branch_value = card.info.target_branch.as_deref().unwrap_or("<not available>");
+        // Use card.task fields (same as Keep modal) for Working Dir and Repo.
+        let working_dir_value = card
+            .task
+            .working_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<not available>".to_string());
+        // Hardcoded repo display value matching Keep modal style
+        let repo_value = "github:blocksense/agent-harbor";
+        // Use card.task.id for target branch (same as Keep modal's "Branch to Create")
+        let target_branch_value = &card.task.id;
         let source_branch_value = card.info.source_branch.as_deref().unwrap_or("<not available>");
         let working_copy_mode_value =
             card.info.working_copy_mode.as_deref().unwrap_or("<not available>");
@@ -5786,19 +5794,19 @@ impl ViewModel {
         ));
         lines.push(format!(
             "{:<width$}: {}",
-            "Project / Workspace",
-            workspace_value,
+            "Repo",
+            repo_value,
             width = TASK_INFO_LABEL_WIDTH
         ));
         lines.push(format!(
             "{:<width$}: {}",
-            "Target branch",
+            "Working branch",
             target_branch_value,
             width = TASK_INFO_LABEL_WIDTH
         ));
         lines.push(format!(
             "{:<width$}: {}",
-            "Source branch",
+            "Base branch",
             source_branch_value,
             width = TASK_INFO_LABEL_WIDTH
         ));
@@ -5831,7 +5839,12 @@ impl ViewModel {
             // TaskInfo modal can offer a one-key copy-to-clipboard
             // action without having to re-derive it from formatted
             // display strings.
-            input_value: card.info.working_dir.clone().unwrap_or_default(),
+            input_value: card
+                .task
+                .working_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             filtered_options,
             selected_index: 0,
             modal_type: ModalType::TaskInfo,
