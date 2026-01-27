@@ -1,11 +1,27 @@
 /**
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * M8: Toast Visual Appearance Tests (Playwright E2E)
+ *
+ * This file tests toast visual appearance and integration with the UI.
+ * For toast queue logic tests (add, remove, auto-dismiss, FIFO ordering),
+ * see unit tests in: webui/app/src/components/ui/__tests__/toast-queue.test.ts
+ *
+ * Test Split Strategy:
+ * - Unit Tests (toast-queue.test.ts): Toast queue state management, timing, ordering
+ * - E2E Tests (this file): Visual appearance, styling, positioning, accessibility
+ *
+ * This file verifies:
+ * - Toast visual styling (colors, borders, icons)
+ * - Toast positioning (top-right corner)
+ * - Toast accessibility (ARIA attributes, screen reader support)
+ * - Toast integration with real user interactions
  */
 
 import { test, expect } from '@playwright/test';
 
-test.describe('Toast Notifications', () => {
+test.describe('Toast Visual Appearance', () => {
   let baseURL: string;
 
   test('should display error toast for failed session stop', async ({ page }) => {
