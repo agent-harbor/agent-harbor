@@ -317,6 +317,9 @@
         nativeBuildInputs = [
           (pkgs.python3.withPackages (ps: [ ps.certifi ]))
           pkgs.cdrkit
+          pkgs.xar
+          pkgs.pbzx
+          pkgs.cpio
         ];
         outputHashAlgo = "sha256";
         outputHash = sha256;
@@ -340,7 +343,44 @@
         echo "Downloaded: $PKG_FILE"
         ls -lh "$PKG_FILE"
 
-        # Create ISO image containing the .pkg file
+        # Extract the PKG to get the Install macOS *.app bundle
+        # The PKG contains:
+        #   - Payload: pbzx-compressed cpio archive with the .app bundle
+        #   - SharedSupport.dmg: The actual installer data (13GB)
+        echo "Extracting PKG..."
+        mkdir -p pkg_extract
+        cd pkg_extract
+        ${pkgs.xar}/bin/xar -xf "../$PKG_FILE"
+        cd ..
+
+        # Delete the PKG immediately to free up 13GB
+        rm "$PKG_FILE"
+
+        # Extract the Payload to get the .app bundle
+        cd pkg_extract
+        mkdir -p payload_contents
+        cd payload_contents
+        ${pkgs.pbzx}/bin/pbzx -n ../Payload | ${pkgs.cpio}/bin/cpio -i 2>&1
+        cd ../..
+
+        # Create ISO contents directory and move (not copy) to save space
+        mkdir -p iso_contents
+
+        # Move the extracted .app bundle to the ISO root
+        # The run_offline.sh script expects to find "Install macOS *.app" at /Volumes/
+        mv pkg_extract/payload_contents/Applications/* iso_contents/
+
+        # Move the SharedSupport.dmg from the PKG (rename to InstallAssistant.pkg)
+        # The run_offline.sh script will copy this into the .app bundle
+        mv pkg_extract/SharedSupport.dmg iso_contents/InstallAssistant.pkg
+
+        # Clean up extraction directories to save space before mkisofs
+        rm -rf pkg_extract
+
+        echo "ISO contents:"
+        ls -lh iso_contents/
+
+        # Create ISO image containing both the .app bundle and the .pkg file
         # Options:
         #   -allow-limited-size: Allow files larger than 4GB
         #   -l: Allow 31-character filenames
@@ -349,7 +389,7 @@
         #   -iso-level 3: Required for files > 4GB
         #   -V: Volume label
         mkisofs -allow-limited-size -l -J -r -iso-level 3 \
-          -V InstallAssistant -o $out "$PKG_FILE"
+          -V InstallAssistant -o $out iso_contents/
 
         echo "Created ISO: $out"
         ls -lh $out
