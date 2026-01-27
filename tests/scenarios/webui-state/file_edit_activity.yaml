@@ -1,0 +1,51 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Tests that file edit events produce formatted activity rows.
+# Each agentEdits step should create a row like:
+#   "File edits: src/main.ts (+10 -3)"
+#
+# Exercises: applyEventToActivity() file_edit path in state/types/index.ts.
+
+name: File Edit Activity Rows
+description: |
+  Emits two file edit events and verifies that each produces a
+  formatted activity row with path and line counts.
+tags: [webui, state, activity, file-edit]
+
+timeline:
+  - sessionStart:
+      sessionId: 'edit-session'
+
+  - agentEdits:
+      path: 'src/main.ts'
+      oldText: 'const x = 1;'
+      newText: 'const x = 2;\nconst y = 3;'
+      description: 'Update variable and add new one'
+      linesAdded: 10
+      linesRemoved: 3
+
+  - assert:
+      description: "First file edit produces formatted row"
+      session:
+        id: 'edit-session'
+        activityRowCount: 1
+        activityContains:
+          - 'File edits: src/main.ts (+10 -3)'
+
+  - agentEdits:
+      path: 'src/utils.ts'
+      oldText: ''
+      newText: 'export function helper() {}'
+      description: 'Add helper function'
+      linesAdded: 5
+      linesRemoved: 0
+
+  - assert:
+      description: "Second file edit adds another row"
+      session:
+        id: 'edit-session'
+        activityRowCount: 2
+        activityContains:
+          - 'File edits: src/main.ts (+10 -3)'
+          - 'File edits: src/utils.ts (+5 -0)'

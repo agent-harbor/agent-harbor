@@ -1,0 +1,99 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Tests that thinking events produce activity rows and that the
+# 3-row maximum is enforced by scrolling out older rows.
+#
+# Exercises: applyEventToActivity() thinking path in state/types/index.ts.
+
+name: Thinking Activity Row Scrolling
+description: |
+  Emits 5 thinking events. After each, asserts the activity row count
+  and content. Rows 1-3 fill the display; rows 4-5 scroll out the oldest.
+tags: [webui, state, activity, thinking]
+
+timeline:
+  - sessionStart:
+      sessionId: 'thinking-session'
+
+  # First thinking event — 1 row visible
+  - llmResponse:
+      - thinking:
+          - relativeTime: 100
+            content: 'Analyzing the codebase structure'
+
+  - assert:
+      description: "First thought produces 1 activity row"
+      session:
+        id: 'thinking-session'
+        activityRowCount: 1
+        activityContains:
+          - 'Thoughts: Analyzing the codebase structure'
+
+  # Second thinking event — 2 rows visible
+  - llmResponse:
+      - thinking:
+          - relativeTime: 200
+            content: 'Identifying key modules'
+
+  - assert:
+      description: "Second thought produces 2 activity rows"
+      session:
+        id: 'thinking-session'
+        activityRowCount: 2
+        activityContains:
+          - 'Analyzing the codebase structure'
+          - 'Identifying key modules'
+
+  # Third thinking event — 3 rows visible (max)
+  - llmResponse:
+      - thinking:
+          - relativeTime: 300
+            content: 'Planning refactoring strategy'
+
+  - assert:
+      description: "Third thought fills display to max 3 rows"
+      session:
+        id: 'thinking-session'
+        activityRowCount: 3
+        activityContains:
+          - 'Analyzing the codebase structure'
+          - 'Identifying key modules'
+          - 'Planning refactoring strategy'
+
+  # Fourth thinking event — oldest scrolls out
+  - llmResponse:
+      - thinking:
+          - relativeTime: 400
+            content: 'Writing implementation plan'
+
+  - assert:
+      description: "Fourth thought scrolls out the first"
+      session:
+        id: 'thinking-session'
+        activityRowCount: 3
+        activityContains:
+          - 'Identifying key modules'
+          - 'Planning refactoring strategy'
+          - 'Writing implementation plan'
+        activityNotContains:
+          - 'Analyzing the codebase structure'
+
+  # Fifth thinking event — another scroll
+  - llmResponse:
+      - thinking:
+          - relativeTime: 500
+            content: 'Executing changes'
+
+  - assert:
+      description: "Fifth thought scrolls out the second"
+      session:
+        id: 'thinking-session'
+        activityRowCount: 3
+        activityContains:
+          - 'Planning refactoring strategy'
+          - 'Writing implementation plan'
+          - 'Executing changes'
+        activityNotContains:
+          - 'Analyzing the codebase structure'
+          - 'Identifying key modules'

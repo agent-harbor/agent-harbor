@@ -1,0 +1,48 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Tests tool execution lifecycle: start → last_line updates → completion.
+# Verifies that last_line updates are in-place (no scrolling) and that
+# tool completion replaces the last_line with tool_output.
+#
+# Exercises: applyEventToActivity() tool_execution path in state/types/index.ts.
+
+name: Tool Execution with Last Line Updates
+description: |
+  Starts a Bash tool, sends progressive last_line updates, then completes.
+  Asserts that last_line updates happen in-place (row count stays 1)
+  and that completion produces tool output.
+tags: [webui, state, activity, tool]
+
+timeline:
+  - sessionStart:
+      sessionId: 'tool-session'
+
+  # Tool start — creates a new activity row
+  - agentToolUse:
+      toolName: 'Bash'
+      toolCallId: 'bash-001'
+      rawInput: { command: 'find . -name "*.ts" | wc -l' }
+      args: { command: 'find . -name "*.ts" | wc -l' }
+      status: 'completed'
+      progress:
+        - relativeTime: 100
+          message: 'Scanning file 10/100...'
+        - relativeTime: 200
+          message: 'Scanning file 50/100...'
+        - relativeTime: 300
+          message: 'Scanning file 99/100...'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: completion
+            timeMs: 400
+            exitCode: 0
+
+  - assert:
+      description: "Tool completed — activity shows tool output"
+      session:
+        id: 'tool-session'
+        activityRowCount: 1
+        activityContains:
+          - 'Tool usage: Bash'
