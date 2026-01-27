@@ -173,7 +173,7 @@ fn build_left_segments(
     let mut branch_idx = None;
 
     if has_enumerators {
-        // Build repository label with dropdown indicator (▼) for Milestone 4.3
+        // Build repository label
         // Show warning icon (⚠️) if repository_catalog_missing is true
         let warning_prefix = if card.repository_catalog_missing {
             "⚠️ "
@@ -181,13 +181,13 @@ fn build_left_segments(
             ""
         };
         let repo_label = if card.repository.is_empty() {
-            format!("{}📁 Repository ▼", warning_prefix)
+            format!("{}📁 Repository", warning_prefix)
         } else {
             let repo_name = std::path::Path::new(&card.repository)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&card.repository);
-            format!("{}📁 {} ▼", warning_prefix, repo_name)
+            format!("{}📁 {}", warning_prefix, repo_name)
         };
         repo_idx = Some(segments.len());
         let repo_style =
@@ -204,11 +204,11 @@ fn build_left_segments(
             };
         segments.push(ControlSegment::new(format!(" {} ", repo_label), repo_style));
 
-        // Build branch label with dropdown indicator (▼) for Milestone 4.3
+        // Build branch label
         let branch_label = if card.branch.is_empty() {
-            "🌿 Branch ▼".to_string()
+            "🌿 Branch".to_string()
         } else {
-            format!("🌿 {} ▼", card.branch)
+            format!("🌿 {}", card.branch)
         };
         branch_idx = Some(segments.len());
         let branch_style =
