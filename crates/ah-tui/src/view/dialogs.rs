@@ -10,7 +10,8 @@ use ratatui::{prelude::*, widgets::*};
 
 use super::Theme;
 use crate::view_model::settings_dialog::{
-    ConfigurationScope, SettingsDialogState, SettingsTab, ShortcutEditingState,
+    ConfigurationScope, SaveConfirmationSelection, SaveConfirmationState, SettingsDialogState,
+    SettingsTab, ShortcutEditingState,
 };
 
 /// Modal state enumeration
@@ -177,6 +178,15 @@ pub fn render_settings_dialog(
 
     // Render footer with scope selector
     render_settings_footer(frame, layout[2], settings_state, theme, hit_registry);
+
+    // If a save confirmation popup is active, render it on top of the
+    // settings dialog content so the user can choose whether to persist
+    // the changes to the selected configuration scope.
+    if let Some(confirm) = &settings_state.save_confirmation {
+        if confirm.completed.is_none() {
+            render_save_confirmation_popup(frame, area, confirm, theme);
+        }
+    }
 }
 
 /// Render tab bar for settings dialog
@@ -316,10 +326,7 @@ fn render_general_tab(
 
         let field_style = if is_selected {
             // Use high-contrast selection style consistent with other modals
-            Style::default()
-                .fg(theme.bg)
-                .bg(theme.primary)
-                .add_modifier(Modifier::BOLD)
+            Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text)
         };
@@ -426,10 +433,7 @@ fn render_keyboard_shortcuts_tab(
         let is_selected = i == settings_state.keyboard.selected_operation;
 
         let style = if is_selected {
-            Style::default()
-                .fg(theme.bg)
-                .bg(theme.primary)
-                .add_modifier(Modifier::BOLD)
+            Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text)
         };
@@ -535,10 +539,7 @@ fn render_agent_settings_tab(
         let is_selected = i == settings_state.agent.selected_field;
 
         let field_style = if is_selected {
-            Style::default()
-                .fg(theme.bg)
-                .bg(theme.primary)
-                .add_modifier(Modifier::BOLD)
+            Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text)
         };
@@ -596,10 +597,7 @@ fn render_agent_settings_tab(
     };
 
     let mcp_field_style = if is_mcp_selected {
-        Style::default()
-            .fg(theme.bg)
-            .bg(theme.primary)
-            .add_modifier(Modifier::BOLD)
+        Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.text)
     };
@@ -672,10 +670,7 @@ fn render_active_agents_tab(
                     };
 
                     let style = if is_selected {
-                        Style::default()
-                            .fg(theme.bg)
-                            .bg(theme.primary)
-                            .add_modifier(Modifier::BOLD)
+                        Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.text)
                     };
@@ -704,10 +699,7 @@ fn render_active_agents_tab(
                     };
 
                     let style = if is_selected {
-                        Style::default()
-                            .fg(theme.bg)
-                            .bg(theme.primary)
-                            .add_modifier(Modifier::BOLD)
+                        Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.text)
                     };
@@ -829,11 +821,11 @@ fn render_settings_footer(
         })
         .collect();
 
-    let footer_style = if settings_state.scope_selector_focused {
-        Style::default().bg(theme.primary).add_modifier(Modifier::DIM)
-    } else {
-        Style::default().bg(theme.surface)
-    };
+    // Keep the overall footer background consistent, and use a
+    // high-contrast highlight on the active scope span itself when the
+    // footer is focused. This matches the selection style used for the
+    // General Options rows.
+    let footer_style = Style::default().bg(theme.surface);
 
     let mut spans = vec![Span::styled("Scope: ", Style::default().fg(theme.muted))];
 
@@ -842,13 +834,27 @@ fn render_settings_footer(
         let is_writable = scope.is_writable();
 
         let span_style = if is_active {
-            Style::default()
-                .fg(if is_writable {
-                    theme.primary
-                } else {
-                    theme.warning
-                })
-                .add_modifier(Modifier::BOLD)
+            if settings_state.scope_selector_focused {
+                // When the footer has keyboard focus, render the active
+                // scope with the same inverted colors as the selected
+                // row in the General tab.
+                Style::default()
+                    .fg(theme.bg)
+                    .bg(if is_writable {
+                        theme.primary
+                    } else {
+                        theme.warning
+                    })
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(if is_writable {
+                        theme.primary
+                    } else {
+                        theme.warning
+                    })
+                    .add_modifier(Modifier::BOLD)
+            }
         } else {
             Style::default().fg(theme.muted)
         };
@@ -861,7 +867,7 @@ fn render_settings_footer(
     }
 
     spans.push(Span::styled(
-        "  [Tab: Navigate] [Enter: Save] [Esc: Cancel]",
+        "  [Tab: Tabs] [↓: Scope Bar] [Enter: Save to Scope…] [Esc: Cancel]",
         Style::default().fg(theme.muted).italic(),
     ));
 
@@ -869,6 +875,104 @@ fn render_settings_footer(
     let footer = Paragraph::new(footer_line).style(footer_style).alignment(Alignment::Left);
 
     frame.render_widget(footer, area);
+}
+
+/// Render the confirmation popup used when saving settings to a
+/// configuration scope from the footer.
+fn render_save_confirmation_popup(
+    frame: &mut Frame,
+    parent_area: Rect,
+    confirm: &SaveConfirmationState,
+    theme: &Theme,
+) {
+    let popup_width = (parent_area.width * 3 / 4).min(80);
+    let popup_height = 7u16;
+
+    let popup_area = Rect {
+        x: parent_area.x + (parent_area.width.saturating_sub(popup_width)) / 2,
+        y: parent_area.y + (parent_area.height.saturating_sub(popup_height)) / 2,
+        width: popup_width,
+        height: popup_height,
+    };
+
+    frame.render_widget(Clear, popup_area);
+
+    let title = format!(
+        " Save to {} scope? ",
+        match confirm.scope {
+            ConfigurationScope::User => "User",
+            ConfigurationScope::Project => "Project",
+            ConfigurationScope::RepoUser => "Repo-User",
+            ConfigurationScope::System => "System (Read-Only)",
+        }
+    );
+
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        ))
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border_focused))
+        .style(Style::default().bg(theme.surface));
+
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let message = format!(
+        "Settings will be saved to the {} scope. Are you sure?",
+        match confirm.scope {
+            ConfigurationScope::User => "User",
+            ConfigurationScope::Project => "Project",
+            ConfigurationScope::RepoUser => "Repo-User",
+            ConfigurationScope::System => "System (Read-Only)",
+        }
+    );
+
+    let yes_selected = matches!(confirm.selection, SaveConfirmationSelection::Yes);
+    let yes_style = if yes_selected {
+        Style::default()
+            .fg(theme.surface)
+            .bg(theme.primary)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.primary)
+    };
+
+    let no_selected = matches!(confirm.selection, SaveConfirmationSelection::No);
+    let no_style = if no_selected {
+        Style::default()
+            .fg(theme.surface)
+            .bg(theme.primary)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.text)
+    };
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        message,
+        Style::default().fg(theme.text),
+    )));
+    lines.push(Line::from(Span::raw("")));
+
+    let mut buttons = Vec::new();
+    buttons.push(Span::styled(" [ Yes ] ", yes_style));
+    buttons.push(Span::raw("  "));
+    buttons.push(Span::styled(" [ No ] ", no_style));
+    buttons.push(Span::raw("  "));
+    buttons.push(Span::styled(
+        "(Enter: Select • Tab/←/→: Switch • Esc: Cancel)",
+        Style::default().fg(theme.muted).italic(),
+    ));
+
+    lines.push(Line::from(buttons));
+
+    let content = Paragraph::new(lines).alignment(Alignment::Center).wrap(Wrap { trim: false });
+
+    frame.render_widget(content, inner);
 }
 
 /// Render fuzzy search modal
