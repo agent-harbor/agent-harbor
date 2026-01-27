@@ -1,6 +1,22 @@
 /**
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * DEPRECATED: This E2E test file has been superseded by unit tests.
+ *
+ * Recursion prevention is now comprehensively tested in unit tests:
+ * - webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
+ *   - test_draft_no_recursion_rapid_typing
+ *   - test_draft_debounce_reset
+ *   - test_draft_state_stability_burst
+ *
+ * Unit tests provide:
+ * - Deterministic timing with TestClock
+ * - Faster execution (no browser overhead)
+ * - Direct state inspection
+ * - Better isolation and debugging
+ *
+ * This file is retained for historical reference but may be removed in future cleanup.
  */
 
 import { test, expect } from '@playwright/test';

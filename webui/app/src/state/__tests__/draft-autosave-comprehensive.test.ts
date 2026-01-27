@@ -175,6 +175,101 @@ describe('M3: Draft Autosave Logic Tests', () => {
   });
 
   describe('State Machine Transitions', () => {
+    it('test_draft_status_transitions: verifies complete state machine cycle (Saved → Unsaved → Saving → Saved)', async () => {
+      const services = await createTestRuntime({
+        mockApiClient: { updateDraft: hoisted.updateDraftMock },
+      });
+      const store = new LiveStore(services);
+      const draft = createTestDraft();
+      store.initialize({ drafts: [draft] });
+
+      // Initial state: Saved
+      expect(store.getDraftSaveState('d1')?.status).toBe('saved');
+      expect(store.getDraftSaveState('d1')?.lastError).toBeNull();
+      expect(store.getDraftSaveState('d1')?.inFlightRequestId).toBeUndefined();
+
+      // User starts typing → Unsaved (immediate)
+      store.updateDraftLocal('d1', { prompt: 'User typing...' });
+      expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
+      expect(store.getDraftSaveState('d1')?.lastError).toBeNull();
+      expect(store.getDraft('d1')?.prompt).toBe('User typing...');
+
+      // During debounce window (400ms) → still Unsaved
+      await advanceTimeAndWait(400);
+      expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
+      expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
+
+      // Set up slow API call to observe Saving state
+      let resolveUpdateDraft: any;
+      hoisted.updateDraftMock.mockReturnValue(
+        new Promise(resolve => {
+          resolveUpdateDraft = resolve;
+        }),
+      );
+
+      // After debounce completes (500ms total) → Saving
+      await advanceTimeAndWait(100);
+      expect(store.getDraftSaveState('d1')?.status).toBe('saving');
+      expect(store.getDraftSaveState('d1')?.inFlightRequestId).toBeDefined();
+      expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
+
+      // Resolve API call → Saved
+      resolveUpdateDraft({
+        ...draft,
+        prompt: 'User typing...',
+        updatedAt: '2025-01-01T00:00:01Z',
+      });
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(store.getDraftSaveState('d1')?.status).toBe('saved');
+      expect(store.getDraftSaveState('d1')?.lastError).toBeNull();
+      expect(store.getDraftSaveState('d1')?.inFlightRequestId).toBeUndefined();
+      expect(store.getDraft('d1')?.prompt).toBe('User typing...');
+    });
+
+    it('test_draft_status_error_recovery_cycle: verifies error state and successful retry cycle', async () => {
+      const services = await createTestRuntime({
+        mockApiClient: { updateDraft: hoisted.updateDraftMock },
+      });
+      const store = new LiveStore(services);
+      const draft = createTestDraft();
+      store.initialize({ drafts: [draft] });
+
+      // Initial state: Saved
+      expect(store.getDraftSaveState('d1')?.status).toBe('saved');
+
+      // User types → Unsaved
+      store.updateDraftLocal('d1', { prompt: 'First attempt' });
+      expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
+
+      // Mock API failure
+      hoisted.updateDraftMock.mockRejectedValueOnce(new Error('Network timeout'));
+
+      // After debounce → attempt save → Error
+      await advanceTimeAndWait(500);
+      expect(store.getDraftSaveState('d1')?.status).toBe('error');
+      expect(store.getDraftSaveState('d1')?.lastError).toBe('Network timeout');
+      expect(store.getDraftSaveState('d1')?.inFlightRequestId).toBeUndefined();
+
+      // User edits again (retry) → clears error, back to Unsaved
+      store.updateDraftLocal('d1', { prompt: 'Second attempt' });
+      expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
+      expect(store.getDraftSaveState('d1')?.lastError).toBeNull();
+
+      // Mock successful API call
+      hoisted.updateDraftMock.mockResolvedValueOnce({
+        ...draft,
+        prompt: 'Second attempt',
+        updatedAt: '2025-01-01T00:00:02Z',
+      });
+
+      // After debounce → Saving → Saved
+      await advanceTimeAndWait(500);
+      expect(store.getDraftSaveState('d1')?.status).toBe('saved');
+      expect(store.getDraftSaveState('d1')?.lastError).toBeNull();
+      expect(store.getDraft('d1')?.prompt).toBe('Second attempt');
+    });
+
     it('test_draft_autosave_state_unsaved_on_edit: verifies state transitions to "unsaved" on local edit', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
@@ -677,6 +772,163 @@ describe('M3: Draft Autosave Logic Tests', () => {
       await advanceTimeAndWait(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('error');
       expect(store.getDraftSaveState('d1')?.lastError).toBe('network');
+    });
+  });
+
+  describe('M2: Recursion Prevention', () => {
+    it('test_draft_no_recursion_rapid_typing: verifies rapid typing does not cause infinite recursion', async () => {
+      const services = await createTestRuntime({
+        mockApiClient: { updateDraft: hoisted.updateDraftMock },
+      });
+      const store = new LiveStore(services);
+      const draft = createTestDraft();
+      store.initialize({ drafts: [draft] });
+
+      hoisted.updateDraftMock.mockResolvedValue({
+        ...draft,
+        prompt: 'Final text after rapid typing',
+        updatedAt: '2025-01-01T00:00:01Z',
+      });
+
+      // Simulate rapid typing - 10 edits within 500ms debounce window
+      // This tests that each edit properly cancels the previous timer
+      // without causing infinite recursion in timer management
+      for (let i = 0; i < 10; i++) {
+        store.updateDraftLocal('d1', { prompt: `Edit ${i}` });
+        // Each edit happens 40ms apart (much faster than 500ms debounce)
+        await advanceTimeAndWait(40);
+      }
+
+      // After rapid typing, should still be unsaved (timer keeps getting reset)
+      expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
+      expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
+
+      // Final edit to set the text we want to save
+      store.updateDraftLocal('d1', { prompt: 'Final text after rapid typing' });
+
+      // Now wait for full debounce period - should trigger exactly one save
+      await advanceTimeAndWait(500);
+      expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
+      expect(hoisted.updateDraftMock).toHaveBeenCalledWith(
+        'd1',
+        expect.objectContaining({ prompt: 'Final text after rapid typing' }),
+      );
+      expect(store.getDraftSaveState('d1')?.status).toBe('saved');
+
+      // Verify no timer leaks - advancing more time should not trigger additional saves
+      hoisted.updateDraftMock.mockClear();
+      await advanceTimeAndWait(1000);
+      expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
+    });
+
+    it('test_draft_debounce_reset: verifies debounce timer resets on continued typing', async () => {
+      const services = await createTestRuntime({
+        mockApiClient: { updateDraft: hoisted.updateDraftMock },
+      });
+      const store = new LiveStore(services);
+      const draft = createTestDraft();
+      store.initialize({ drafts: [draft] });
+
+      hoisted.updateDraftMock.mockResolvedValue({
+        ...draft,
+        prompt: 'Final',
+        updatedAt: '2025-01-01T00:00:01Z',
+      });
+
+      // First edit starts the timer
+      store.updateDraftLocal('d1', { prompt: 'A' });
+      expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
+
+      // After 400ms, before debounce completes, make another edit
+      await advanceTimeAndWait(400);
+      expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
+      store.updateDraftLocal('d1', { prompt: 'AB' });
+
+      // Timer should have been reset - waiting 400ms more (800ms total)
+      // should still not trigger save
+      await advanceTimeAndWait(400);
+      expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
+      expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
+
+      // Make another edit to reset timer again
+      store.updateDraftLocal('d1', { prompt: 'ABC' });
+
+      // Wait another 400ms (1200ms total) - still no save
+      await advanceTimeAndWait(400);
+      expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
+
+      // Finally wait full 500ms from last edit - now save should trigger
+      await advanceTimeAndWait(100);
+      expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
+      expect(hoisted.updateDraftMock).toHaveBeenCalledWith(
+        'd1',
+        expect.objectContaining({ prompt: 'ABC' }),
+      );
+      expect(store.getDraftSaveState('d1')?.status).toBe('saved');
+    });
+
+    it('test_draft_state_stability_burst: verifies state remains stable during burst typing (100+ chars/sec)', async () => {
+      const services = await createTestRuntime({
+        mockApiClient: { updateDraft: hoisted.updateDraftMock },
+      });
+      const store = new LiveStore(services);
+      const draft = createTestDraft();
+      store.initialize({ drafts: [draft] });
+
+      // Build a long string to simulate burst typing (100+ characters)
+      const burstText =
+        'Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris.';
+      expect(burstText.length).toBeGreaterThan(100);
+
+      // Mock successful save
+      hoisted.updateDraftMock.mockResolvedValue({
+        ...draft,
+        prompt: burstText,
+        updatedAt: '2025-01-01T00:00:01Z',
+      });
+
+      // Simulate burst typing: add characters rapidly (simulating 100+ chars/sec)
+      // We'll add 10 characters at a time, with 10ms between additions (100 chars/sec)
+      for (let i = 10; i <= burstText.length; i += 10) {
+        const currentText = burstText.substring(0, i);
+        store.updateDraftLocal('d1', { prompt: currentText });
+
+        // Verify state is correct after each edit
+        expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
+        expect(store.getDraft('d1')?.prompt).toBe(currentText);
+
+        // 10ms between edits = 100 chars/sec burst rate
+        await advanceTimeAndWait(10);
+      }
+
+      // Set final text
+      store.updateDraftLocal('d1', { prompt: burstText });
+
+      // Verify state during burst typing
+      expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
+      expect(store.getDraft('d1')?.prompt).toBe(burstText);
+      expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
+
+      // Wait for debounce to complete
+      await advanceTimeAndWait(500);
+
+      // Verify save was triggered exactly once with complete text
+      expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
+      expect(hoisted.updateDraftMock).toHaveBeenCalledWith(
+        'd1',
+        expect.objectContaining({ prompt: burstText }),
+      );
+      expect(store.getDraftSaveState('d1')?.status).toBe('saved');
+
+      // Verify final state has complete text (no truncation)
+      const finalDraft = store.getDraft('d1');
+      expect(finalDraft?.prompt).toBe(burstText);
+      expect(finalDraft?.prompt.length).toBe(burstText.length);
+
+      // Verify no characters were lost during burst typing
+      expect(finalDraft?.prompt).toContain('Lorem ipsum');
+      expect(finalDraft?.prompt).toContain('magna aliqua');
+      expect(finalDraft?.prompt).toContain('ullamco laboris');
     });
   });
 });
