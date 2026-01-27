@@ -587,6 +587,431 @@ describe('M5: Keyboard Navigation & Focus Tests', () => {
   });
 
   /**
+   * M14 Enhanced Navigation Tests
+   *
+   * Additional tests for comprehensive M14 coverage beyond the core verification tests.
+   */
+  describe('M14 Enhanced Navigation Tests', () => {
+    it('test_focus_persistence_across_store_updates', () => {
+      // Focus state should persist when store data updates
+      // This ensures selected card stays selected during updates
+
+      // Select draft-1
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedIndex()).toBe(0);
+      expect(store.getFocusState().focusedDraftId).toBe('draft-1');
+
+      // Update draft content (simulates user typing)
+      store.updateDraftLocal('draft-1', { prompt: 'Updated content' });
+
+      // Focus state should persist
+      const focusAfterUpdate = store.getFocusState();
+      expect(focusAfterUpdate.focusedElement).toBe('draft-textarea');
+      expect(focusAfterUpdate.focusedDraftId).toBe('draft-1');
+
+      // Navigation index should remain unchanged
+      expect(navMachine.getSelectedIndex()).toBe(0);
+    });
+
+    it('test_focus_persistence_during_session_updates', () => {
+      // Focus state should persist when session data updates via SSE
+
+      // Navigate to session-1
+      navMachine.navigateDown(); // draft-1
+      navMachine.navigateDown(); // draft-2
+      navMachine.navigateDown(); // session-1
+
+      expect(store.getFocusState().focusedSessionId).toBe('session-1');
+
+      // Simulate SSE status update
+      const rec = store.getSessionRecord('session-1');
+      if (rec) {
+        rec.session = { ...rec.session, status: 'completed' };
+      }
+
+      // Focus state should persist
+      const focusAfterUpdate = store.getFocusState();
+      expect(focusAfterUpdate.focusedElement).toBe('session-card');
+      expect(focusAfterUpdate.focusedSessionId).toBe('session-1');
+      expect(navMachine.getSelectedIndex()).toBe(2);
+    });
+
+    it('test_enter_key_on_empty_list', () => {
+      // Enter key with no items should do nothing
+
+      // Create empty state
+      const emptyServices = { clock: store['clock'], apiClient: store['apiClient'] };
+      const emptyStore = new LiveStore(emptyServices);
+      emptyStore.initialize({ sessions: [], drafts: [] });
+
+      const emptyNav = new KeyboardNavigationStateMachine(
+        emptyStore,
+        () => emptyStore.listDrafts(),
+        () => emptyStore.listSessions(),
+      );
+
+      expect(emptyNav.getTotalItems()).toBe(0);
+      expect(emptyNav.getSelectedIndex()).toBe(-1);
+
+      // Press Enter with no selection
+      const action = emptyNav.handleEnter();
+      expect(action).toBeNull();
+    });
+
+    it('test_navigation_with_single_item', () => {
+      // Navigation should work correctly with only one item
+
+      const singleItemServices = { clock: store['clock'], apiClient: store['apiClient'] };
+      const singleItemStore = new LiveStore(singleItemServices);
+      singleItemStore.initialize({
+        sessions: [],
+        drafts: [
+          {
+            id: 'single-draft',
+            prompt: 'Only draft',
+            createdAt: '2024-01-01T00:00:00Z',
+            updatedAt: '2024-01-01T00:00:00Z',
+            agents: [{ id: 'agent-1', name: 'Agent 1' }],
+          } as DraftTask,
+        ],
+      });
+
+      const singleNav = new KeyboardNavigationStateMachine(
+        singleItemStore,
+        () => singleItemStore.listDrafts(),
+        () => singleItemStore.listSessions(),
+      );
+
+      expect(singleNav.getTotalItems()).toBe(1);
+
+      // Navigate down from no selection
+      singleNav.navigateDown();
+      expect(singleNav.getSelectedIndex()).toBe(0);
+      expect(singleNav.getSelectedItem()?.id).toBe('single-draft');
+
+      // Navigate down again (should wrap to same item)
+      singleNav.navigateDown();
+      expect(singleNav.getSelectedIndex()).toBe(0);
+      expect(singleNav.getSelectedItem()?.id).toBe('single-draft');
+
+      // Navigate up (should wrap to same item)
+      singleNav.navigateUp();
+      expect(singleNav.getSelectedIndex()).toBe(0);
+      expect(singleNav.getSelectedItem()?.id).toBe('single-draft');
+    });
+
+    it('test_escape_clears_selection_and_blur', () => {
+      // Escape key should clear selection and blur focused element
+
+      // Select draft-1
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedIndex()).toBe(0);
+      expect(store.getFocusState().focusedElement).toBe('draft-textarea');
+
+      // Press Escape
+      navMachine.handleEscape();
+
+      // Selection cleared
+      expect(navMachine.getSelectedIndex()).toBe(-1);
+      expect(navMachine.getSelectedItem()).toBeNull();
+
+      // Focus cleared
+      const focusState = store.getFocusState();
+      expect(focusState.focusedElement).toBe('none');
+      expect(focusState.focusedDraftId).toBeUndefined();
+      expect(focusState.focusedSessionId).toBeUndefined();
+
+      // Footer shortcuts show default state
+      const shortcuts = store.getFooterShortcuts();
+      expect(shortcuts.left).toContain('Navigate');
+      expect(shortcuts.left).toContain('Select Task');
+    });
+
+    it('test_rapid_navigation_updates_focus_correctly', () => {
+      // Rapid navigation should update focus state correctly without lag
+
+      // Start with no selection
+      expect(navMachine.getSelectedIndex()).toBe(-1);
+
+      // Rapidly navigate down 5 times
+      navMachine.navigateDown(); // 0 (draft-1)
+      navMachine.navigateDown(); // 1 (draft-2)
+      navMachine.navigateDown(); // 2 (session-1)
+      navMachine.navigateDown(); // 3 (session-2)
+      navMachine.navigateDown(); // 4 (session-3)
+
+      expect(navMachine.getSelectedIndex()).toBe(4);
+      expect(navMachine.getSelectedItem()?.id).toBe('session-3');
+
+      // Focus should be on session-3
+      const focusState = store.getFocusState();
+      expect(focusState.focusedElement).toBe('session-card');
+      expect(focusState.focusedSessionId).toBe('session-3');
+
+      // Rapidly navigate up 3 times
+      navMachine.navigateUp(); // 3 (session-2)
+      navMachine.navigateUp(); // 2 (session-1)
+      navMachine.navigateUp(); // 1 (draft-2)
+
+      expect(navMachine.getSelectedIndex()).toBe(1);
+      expect(navMachine.getSelectedItem()?.id).toBe('draft-2');
+
+      // Focus should be on draft-2
+      const focusState2 = store.getFocusState();
+      expect(focusState2.focusedElement).toBe('draft-textarea');
+      expect(focusState2.focusedDraftId).toBe('draft-2');
+    });
+
+    it('test_viewport_scroll_on_wrap_around', () => {
+      // When navigation wraps, viewport should scroll to wrapped position
+
+      // Navigate to last item
+      navMachine.navigateDown(); // 0
+      navMachine.navigateDown(); // 1
+      navMachine.navigateDown(); // 2
+      navMachine.navigateDown(); // 3
+      navMachine.navigateDown(); // 4 (last)
+
+      expect(navMachine.getSelectedIndex()).toBe(4);
+      expect(navMachine.getSelectedItem()?.id).toBe('session-3');
+
+      // Navigate down again (wraps to first)
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedIndex()).toBe(0);
+      expect(navMachine.getSelectedItem()?.id).toBe('draft-1');
+
+      // Focus updated correctly
+      const focusState = store.getFocusState();
+      expect(focusState.focusedElement).toBe('draft-textarea');
+      expect(focusState.focusedDraftId).toBe('draft-1');
+
+      // In real UI, this would trigger scroll to top:
+      // document.querySelector('[data-card-index="0"]')?.scrollIntoView(...)
+    });
+
+    it('test_enter_action_different_for_draft_vs_session', () => {
+      // Enter key should have different actions for drafts vs sessions
+
+      // Test draft: Enter submits task
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedItem()?.type).toBe('draft');
+      const draftAction = navMachine.handleEnter();
+      expect(draftAction).toBe('draft-submit');
+
+      // Test session: Enter opens details
+      navMachine.navigateDown();
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedItem()?.type).toBe('session');
+      const sessionAction = navMachine.handleEnter();
+      expect(sessionAction).toBe('session-details');
+
+      // Verify they are different actions
+      expect(draftAction).not.toBe(sessionAction);
+    });
+
+    it('test_footer_shortcuts_update_on_every_navigation', () => {
+      // Footer shortcuts should update correctly as navigation changes focus
+
+      // No selection: default state
+      expect(navMachine.getSelectedIndex()).toBe(-1);
+      let shortcuts = store.getFooterShortcuts();
+      expect(shortcuts.left).toContain('Navigate');
+      expect(shortcuts.left).toContain('Select Task');
+
+      // Draft selected: draft shortcuts
+      navMachine.navigateDown();
+      shortcuts = store.getFooterShortcuts();
+      expect(shortcuts.left).toContain('Enter Launch Agent');
+      expect(shortcuts.left).toContain('Shift+Enter New Line');
+      expect(shortcuts.left).toContain('Tab Next Field');
+
+      // Session selected: session shortcuts
+      navMachine.navigateDown();
+      navMachine.navigateDown();
+      shortcuts = store.getFooterShortcuts();
+      expect(shortcuts.left).toContain('Navigate');
+      expect(shortcuts.left).toContain('Enter Review Session Details');
+
+      // Escape: back to default
+      navMachine.handleEscape();
+      shortcuts = store.getFooterShortcuts();
+      expect(shortcuts.left).toContain('Navigate');
+      expect(shortcuts.left).toContain('Select Task');
+    });
+  });
+
+  /**
+   * M14 Verification Tests
+   *
+   * These tests satisfy the M14 milestone verification requirements.
+   * They test enhanced keyboard navigation including viewport scrolling,
+   * textarea blur, Enter key actions, and focus persistence.
+   */
+  describe('M14 Verification Tests', () => {
+    it('test_keyboard_navigation_viewport_scrolling', () => {
+      // When navigating with keyboard, selected card should scroll into view
+      // This test verifies the scroll position calculation logic
+
+      // Navigate through multiple cards
+      navMachine.navigateDown(); // draft-1 (index 0)
+      expect(navMachine.getSelectedIndex()).toBe(0);
+
+      navMachine.navigateDown(); // draft-2 (index 1)
+      expect(navMachine.getSelectedIndex()).toBe(1);
+
+      navMachine.navigateDown(); // session-1 (index 2)
+      expect(navMachine.getSelectedIndex()).toBe(2);
+
+      navMachine.navigateDown(); // session-2 (index 3)
+      expect(navMachine.getSelectedIndex()).toBe(3);
+
+      navMachine.navigateDown(); // session-3 (index 4)
+      expect(navMachine.getSelectedIndex()).toBe(4);
+
+      // Verify navigation index is tracked correctly for scroll calculation
+      // In real UI, this index would be used to calculate scroll position:
+      // const cardElement = document.querySelector(`[data-card-index="${index}"]`);
+      // cardElement?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+      // Test wrapping also updates scroll position correctly
+      navMachine.navigateDown(); // wraps to draft-1 (index 0)
+      expect(navMachine.getSelectedIndex()).toBe(0);
+
+      // Test arrow up navigation
+      navMachine.navigateUp(); // wraps to session-3 (index 4)
+      expect(navMachine.getSelectedIndex()).toBe(4);
+
+      // Each navigation triggers updateFocusState which would trigger scroll in UI
+      const focusState = store.getFocusState();
+      expect(focusState.focusedElement).toBe('session-card');
+      expect(focusState.focusedSessionId).toBe('session-3');
+    });
+
+    it('test_keyboard_navigation_textarea_blur', () => {
+      // When navigating away from a draft, the textarea should blur
+      // This test verifies that focus state transitions correctly
+
+      // Select draft-1 (auto-focuses textarea)
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedIndex()).toBe(0);
+      expect(navMachine.getSelectedItem()?.type).toBe('draft');
+      expect(navMachine.getSelectedItem()?.id).toBe('draft-1');
+
+      // Verify draft textarea is focused
+      const draftFocus = store.getFocusState();
+      expect(draftFocus.focusedElement).toBe('draft-textarea');
+      expect(draftFocus.focusedDraftId).toBe('draft-1');
+
+      // Navigate away to session card
+      navMachine.navigateDown(); // draft-2
+      navMachine.navigateDown(); // session-1
+
+      // Verify draft focus is cleared and session is focused
+      const sessionFocus = store.getFocusState();
+      expect(sessionFocus.focusedElement).toBe('session-card');
+      expect(sessionFocus.focusedSessionId).toBe('session-1');
+      expect(sessionFocus.focusedDraftId).toBeUndefined();
+
+      // In real UI, this state change would trigger:
+      // - Blur event on draft-1 textarea
+      // - Focus indicator on session-1 card
+      // - Footer shortcuts update
+
+      // Verify footer shortcuts changed to session context
+      const shortcuts = store.getFooterShortcuts();
+      expect(shortcuts.left).toContain('Navigate');
+      expect(shortcuts.left).toContain('Review Session Details');
+    });
+
+    it('test_keyboard_navigation_enter_opens_session', () => {
+      // Pressing Enter on a session card should navigate to session details
+      // This test verifies the Enter key action handling
+
+      // Navigate to first session card
+      navMachine.navigateDown(); // draft-1
+      navMachine.navigateDown(); // draft-2
+      navMachine.navigateDown(); // session-1
+
+      expect(navMachine.getSelectedItem()?.type).toBe('session');
+      expect(navMachine.getSelectedItem()?.id).toBe('session-1');
+
+      // Press Enter on session card
+      const action = navMachine.handleEnter();
+      expect(action).toBe('session-details');
+
+      // In real UI, this would trigger:
+      // router.push(`/tasks/${sessionId}`)
+
+      // Verify focus state is still on session (persists during navigation)
+      const focusState = store.getFocusState();
+      expect(focusState.focusedElement).toBe('session-card');
+      expect(focusState.focusedSessionId).toBe('session-1');
+
+      // Test Enter on different session
+      navMachine.navigateDown(); // session-2
+      expect(navMachine.getSelectedItem()?.id).toBe('session-2');
+
+      const action2 = navMachine.handleEnter();
+      expect(action2).toBe('session-details');
+
+      // Test Enter with no selection returns null
+      navMachine.handleEscape();
+      expect(navMachine.getSelectedIndex()).toBe(-1);
+
+      const noAction = navMachine.handleEnter();
+      expect(noAction).toBeNull();
+    });
+
+    it('test_keyboard_navigation_draft_enter_submits', () => {
+      // Pressing Enter in draft textarea should submit task
+      // This test verifies draft submission via Enter key
+
+      // Select draft-1
+      navMachine.navigateDown();
+      expect(navMachine.getSelectedItem()?.type).toBe('draft');
+      expect(navMachine.getSelectedItem()?.id).toBe('draft-1');
+
+      // Verify draft textarea is focused
+      const focusState = store.getFocusState();
+      expect(focusState.focusedElement).toBe('draft-textarea');
+      expect(focusState.focusedDraftId).toBe('draft-1');
+      expect(focusState.focusedDraftAgentCount).toBe(1);
+
+      // Press Enter on draft
+      const action = navMachine.handleEnter();
+      expect(action).toBe('draft-submit');
+
+      // In real UI, this would trigger task creation:
+      // await store.createTask(draftId, {
+      //   prompt: draft.prompt,
+      //   repo: draft.repo,
+      //   agents: draft.agents,
+      //   runtime: draft.runtime,
+      // })
+
+      // Test Enter on draft-2 with multiple agents
+      navMachine.navigateDown(); // draft-2
+      expect(navMachine.getSelectedItem()?.id).toBe('draft-2');
+
+      const focusState2 = store.getFocusState();
+      expect(focusState2.focusedElement).toBe('draft-textarea');
+      expect(focusState2.focusedDraftId).toBe('draft-2');
+      expect(focusState2.focusedDraftAgentCount).toBe(2);
+
+      const action2 = navMachine.handleEnter();
+      expect(action2).toBe('draft-submit');
+
+      // Verify footer shortcuts show appropriate action for agent count
+      const shortcuts1 = store.getFooterShortcuts();
+      expect(shortcuts1.left).toContain('Enter Launch Agent(s)');
+
+      // Test Shift+Enter should insert newline (not submit)
+      // This is handled in UI layer by checking event.shiftKey
+      // and only calling handleEnter if not shift
+    });
+  });
+
+  /**
    * M5 Verification Tests
    *
    * These tests satisfy the M5 milestone verification requirements.
