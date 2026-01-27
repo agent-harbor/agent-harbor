@@ -31,7 +31,7 @@ describe('LiveStore - SSE connection deduplication', () => {
           status: 'running',
           createdAt: '2025-01-01T00:00:00Z',
           prompt: 'p',
-          repo: { mode: 'git', url: 'x', branch: 'main' },
+          vcs: { repo_url: 'x', branch: 'main' },
           runtime: { type: 'local' },
           agent: { type: 'claude-code', version: 'latest' },
           links: { self: '', events: '', logs: '' },

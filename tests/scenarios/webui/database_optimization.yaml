@@ -3,6 +3,9 @@
 
 name: database_optimization
 initialPrompt: Optimize database queries for product listing
+repo:
+  init: true
+  branch: perf/db-optimization
 tags:
   - webui
   - active

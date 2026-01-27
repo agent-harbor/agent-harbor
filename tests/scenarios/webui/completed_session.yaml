@@ -3,6 +3,9 @@
 
 name: completed_session
 initialPrompt: Fix bug in user registration flow
+repo:
+  init: true
+  branch: bugfix/registration
 tags:
   - webui
   - completed

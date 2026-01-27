@@ -174,6 +174,20 @@ export type SessionStatus =
   | 'cancelled';
 
 /**
+ * Version control system configuration for a session.
+ *
+ * Represents the VCS state that was used when creating the session.
+ */
+export interface VcsConfig {
+  /** Git repository URL */
+  repo_url?: string;
+  /** Branch name */
+  branch?: string;
+  /** Specific commit SHA */
+  commit?: string;
+}
+
+/**
  * Session information from the API.
  *
  * Represents a single agent execution session.
@@ -191,8 +205,8 @@ export interface Session {
   createdAt: string;
   /** Original prompt for this session */
   prompt: string;
-  /** Repository configuration */
-  repo: Repository;
+  /** Version control system configuration */
+  vcs: VcsConfig;
   /** Runtime configuration */
   runtime: Runtime;
   /** Agent configuration */
