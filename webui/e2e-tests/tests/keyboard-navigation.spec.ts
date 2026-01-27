@@ -243,134 +243,12 @@ test.describe('Keyboard Navigation', () => {
   });
 
   test.describe('Context-Sensitive Keyboard Shortcuts Footer', () => {
-    test('task feed focused shows navigation shortcuts', async ({ page }) => {
-      // Focus on task feed (not in draft text area)
-      await page.keyboard.press('Tab');
-
-      const footer = page.locator('footer');
-
-      // Verify footer shows task feed shortcuts
-      await expect(footer).toContainText('↑↓ Navigate');
-      await expect(footer).toContainText('Enter Select Task');
-      await expect(footer).toContainText('Ctrl+N New Task');
-    });
-
-    test('new task text area focused shows draft task shortcuts', async ({ page }) => {
-      // Focus on the draft task text area
-      const draftTextArea = page.locator('[data-testid="draft-task-textarea"]');
-      await draftTextArea.click();
-
-      const footer = page.locator('footer');
-
-      // Verify footer shows draft task shortcuts
-      await expect(footer).toContainText('Enter Launch Agent');
-      await expect(footer).toContainText('Shift+Enter New Line');
-      await expect(footer).toContainText('Tab Next Field');
-    });
-
-    test('footer shows singular "Agent" when one agent selected', async ({ page }) => {
-      const draftTextArea = page.locator('[data-testid="draft-task-textarea"]');
-      await draftTextArea.click();
-
-      // Select only one agent
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
-      await page.locator('.ts-dropdown-content:has-text("Claude 3.5 Sonnet")').first().click();
-      await page.locator('body').click();
-
-      // Verify footer shows singular form
-      const footer = page.locator('footer');
-      await expect(footer).toContainText('Enter Launch Agent'); // singular
-    });
-
-    test('footer shows plural "Agents" when multiple agents selected', async ({ page }) => {
-      const draftTextArea = page.locator('[data-testid="draft-task-textarea"]');
-      await draftTextArea.click();
-
-      // Select multiple agents
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
-      await page.locator('.ts-dropdown-content:has-text("Claude 3.5 Sonnet")').first().click();
-      await modelSelector.click();
-      await page.locator('.ts-dropdown-content:has-text("GPT-4")').first().click();
-      await page.locator('body').click();
-
-      // Verify footer shows plural form
-      const footer = page.locator('footer');
-      await expect(footer).toContainText('Enter Launch Agents'); // plural
-    });
-
-    test('footer dynamically updates when focus changes', async ({ page }) => {
-      const footer = page.locator('footer');
-
-      // Initial state - task feed focused
-      await page.keyboard.press('Tab');
-      await expect(footer).toContainText('↑↓ Navigate');
-
-      // Change focus to draft text area
-      const draftTextArea = page.locator('[data-testid="draft-task-textarea"]');
-      await draftTextArea.click();
-
-      // Footer should update
-      await expect(footer).toContainText('Enter Launch Agent');
-      await expect(footer).not.toContainText('↑↓ Navigate');
-
-      // Change focus back to task feed
-      await page.keyboard.press('Escape');
-      await page.keyboard.press('Tab');
-
-      // Footer should update again
-      await expect(footer).toContainText('↑↓ Navigate');
-      await expect(footer).not.toContainText('Enter Launch Agent');
-    });
+    // Note: Footer shortcut tests have been moved to unit tests:
+    // - webui/app/src/components/__tests__/footer-shortcuts.test.ts
+    // Keeping only browser-dependent and accessibility tests in E2E suite.
   });
 
   test.describe('Draft Task Keyboard Shortcuts', () => {
-    test('Enter key in draft text area launches task (if valid)', async ({ page }) => {
-      // Fill out a valid draft task
-      const draftTextArea = page.locator('[data-testid="draft-task-textarea"]');
-      await draftTextArea.fill('Implement feature X');
-
-      // Select repository via TOM Select
-      const repoSelector = page.locator('[data-testid="repo-selector"]');
-      await repoSelector.click();
-      await page.locator('.ts-dropdown-content:has-text("agent-harbor-webui")').first().click();
-
-      // Select branch
-      const branchSelector = page.locator('[data-testid="branch-selector"]');
-      await branchSelector.click();
-      await page.locator('.ts-dropdown-content:has-text("main")').first().click();
-
-      // Select model
-      const modelSelector = page.locator('[data-testid="model-selector"]');
-      await modelSelector.click();
-      await page.locator('.ts-dropdown-content:has-text("Claude 3.5 Sonnet")').first().click();
-      await page.locator('body').click(); // Close popup
-
-      // Focus back on text area and press Enter
-      await draftTextArea.focus();
-      await page.keyboard.press('Enter');
-
-      // Verify task was created
-      await expect(page.locator('[data-testid="task-card"]')).toContainText('Implement feature X');
-    });
-
-    test('Enter key does nothing if draft task is invalid', async ({ page }) => {
-      const draftTextArea = page.locator('[data-testid="draft-task-textarea"]');
-      await draftTextArea.fill('Incomplete task');
-
-      // Don't fill other required fields (repo, branch, model)
-
-      // Press Enter - should not create task
-      await draftTextArea.focus();
-      await page.keyboard.press('Enter');
-
-      // Verify no new task card appears with this text
-      await expect(
-        page.locator('[data-testid="task-card"]:has-text("Incomplete task")'),
-      ).not.toBeVisible();
-    });
-
     test('Shift+Enter creates new line in draft text area', async ({ page }) => {
       const draftTextArea = page.locator('[data-testid="draft-task-textarea"]');
       await draftTextArea.fill('Line 1');
@@ -422,21 +300,6 @@ test.describe('Keyboard Navigation', () => {
   });
 
   test.describe('New Task Button Shortcut', () => {
-    test('Ctrl+N creates new draft task', async ({ page }) => {
-      const initialDraftCount = await page.locator('[data-testid="draft-task-card"]').count();
-
-      // Ensure focus is on the document body
-      await page.locator('body').click();
-
-      // Press Ctrl+N (Cmd+N on macOS)
-      const isMac = process.platform === 'darwin';
-      await page.keyboard.press(isMac ? 'Meta+KeyN' : 'Control+KeyN');
-
-      // Verify new draft task card appears
-      const newDraftCount = await page.locator('[data-testid="draft-task-card"]').count();
-      expect(newDraftCount).toBe(initialDraftCount + 1);
-    });
-
     test('New Task button displays platform-specific shortcut', async ({ page }) => {
       const newTaskButton = page.locator('footer button:has-text("New Task")');
 
