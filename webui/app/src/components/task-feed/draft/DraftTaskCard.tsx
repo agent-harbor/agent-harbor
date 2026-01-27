@@ -25,6 +25,7 @@ const DraftTaskCardContent = () => {
     <article
       id={`draft-task-${state.draft().id}`}
       data-testid="draft-task-card"
+      aria-selected={state.isSelected()}
       class="relative rounded-lg p-4"
       classList={{
         'bg-blue-50 border-2 border-blue-500': state.isSelected(),

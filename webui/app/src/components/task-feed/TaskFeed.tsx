@@ -43,6 +43,25 @@ export const TaskFeed = (props: TaskFeedProps) => {
     setSelectedSessionId,
   } = useSession();
 
+  // ARIA live region announcement text for screen readers
+  // Announces when user navigates between drafts and sessions using keyboard
+  const announcementText = () => {
+    const idx = keyboardSelectedIndex();
+    const draftList = drafts();
+    if (idx >= 0 && idx < draftList.length) {
+      const draft = draftList[idx];
+      return `Selected draft: ${draft?.prompt || 'New task'}`;
+    }
+    if (idx >= draftList.length) {
+      const sessionIndex = idx - draftList.length;
+      const session = filteredSessions()[sessionIndex];
+      if (session) {
+        return `Selected task: ${session.prompt}`;
+      }
+    }
+    return '';
+  };
+
   onMount(() => {
     if (props.initialDrafts || props.draftTasks) {
       setInitialDrafts(props.initialDrafts ?? props.draftTasks);
@@ -96,6 +115,17 @@ export const TaskFeed = (props: TaskFeedProps) => {
       role="region"
       aria-label="Task feed"
     >
+      {/* ARIA live region for screen reader announcements of keyboard navigation */}
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        class="sr-only"
+        data-testid="keyboard-navigation-announcement"
+      >
+        {announcementText()}
+      </div>
+
       <TaskFeedHeader />
 
       <section
