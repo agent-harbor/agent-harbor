@@ -571,7 +571,9 @@ fn test_space_toggles_active_agent_but_enter_does_not() {
     );
 }
 
-/// Verifies that keyboard shortcuts tab navigation wraps from the last operation to first and vice versa.
+/// Verifies that keyboard shortcuts tab navigation moves from the last
+/// operation into the footer scope selector instead of wrapping, and
+/// that Up from the first operation stays on the first row.
 #[test]
 fn test_keyboard_shortcuts_navigation_wraps_between_first_and_last_operations() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -593,14 +595,15 @@ fn test_keyboard_shortcuts_navigation_wraps_between_first_and_last_operations() 
     let max_ops = state.keyboard.operation_count;
     state.keyboard.selected_operation = max_ops - 1;
 
-    // Down from the last operation should wrap to the first.
+    // Down from the last operation should move focus to the footer
+    // scope selector rather than wrapping to the first operation.
     let down_event = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
     let handled_down = state.handle_key_event(&down_event, &settings);
 
     writeln!(
         log,
-        "After Down from last: handled={}, selected_operation={}",
-        handled_down, state.keyboard.selected_operation
+        "After Down from last: handled={}, selected_operation={}, scope_selector_focused={}",
+        handled_down, state.keyboard.selected_operation, state.scope_selector_focused
     )
     .expect("write log");
 
@@ -608,12 +611,17 @@ fn test_keyboard_shortcuts_navigation_wraps_between_first_and_last_operations() 
         handled_down,
         "Down key should be handled in Keyboard Shortcuts tab (log: {log_hint})",
     );
-    assert_eq!(
-        state.keyboard.selected_operation, 0,
-        "Down from last operation should wrap to first (log: {log_hint})",
+    assert!(
+        state.scope_selector_focused,
+        "Down from last operation should move focus to footer scope selector (log: {log_hint})",
     );
 
-    // Up from the first operation should wrap back to the last.
+    // When scope selector is focused, Up should move focus back into
+    // the shortcuts list rather than wrapping.
+    state.scope_selector_focused = false;
+    state.keyboard.selected_operation = 0;
+
+    // Up from the first operation should stay on the first row.
     let up_event = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
     let handled_up = state.handle_key_event(&up_event, &settings);
 
@@ -629,13 +637,14 @@ fn test_keyboard_shortcuts_navigation_wraps_between_first_and_last_operations() 
         "Up key should be handled in Keyboard Shortcuts tab (log: {log_hint})",
     );
     assert_eq!(
-        state.keyboard.selected_operation,
-        max_ops - 1,
-        "Up from first operation should wrap to last (log: {log_hint})",
+        state.keyboard.selected_operation, 0,
+        "Up from first operation should remain on first row (log: {log_hint})",
     );
 }
 
-/// Verifies that Active Agents tab navigation wraps from the last row to first and vice versa.
+/// Verifies that Active Agents tab navigation moves from the last row
+/// into the footer scope selector instead of wrapping, and that Up from
+/// the first row stays on the first row.
 #[test]
 fn test_active_agents_navigation_wraps_between_first_and_last_rows() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -688,15 +697,16 @@ fn test_active_agents_navigation_wraps_between_first_and_last_rows() {
         "Active Agents tab should have multiple rows for wrap-around test (log: {log_hint})"
     );
 
-    // Start at the last row and press Down to wrap to the first row.
+    // Start at the last row and press Down to move focus to the footer
+    // scope selector rather than wrapping to the first row.
     state.active_agents.selected_agent = row_count - 1;
     let down_event = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
     let handled_down = state.handle_key_event(&down_event, &settings);
 
     writeln!(
         log,
-        "After Down from last: handled={}, selected_agent={}",
-        handled_down, state.active_agents.selected_agent
+        "After Down from last: handled={}, selected_agent={}, scope_selector_focused={}",
+        handled_down, state.active_agents.selected_agent, state.scope_selector_focused
     )
     .expect("write log");
 
@@ -704,12 +714,17 @@ fn test_active_agents_navigation_wraps_between_first_and_last_rows() {
         handled_down,
         "Down key should be handled in Active Agents tab (log: {log_hint})"
     );
-    assert_eq!(
-        state.active_agents.selected_agent, 0,
-        "Down from last row should wrap to first row (log: {log_hint})"
+    assert!(
+        state.scope_selector_focused,
+        "Down from last row should move focus to footer scope selector (log: {log_hint})"
     );
 
-    // From the first row, press Up to wrap back to the last row.
+    // When the footer scope selector is focused, Up should move focus
+    // back into the list rather than wrapping.
+    state.scope_selector_focused = false;
+    state.active_agents.selected_agent = 0;
+
+    // From the first row, press Up and stay on the first row.
     let up_event = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
     let handled_up = state.handle_key_event(&up_event, &settings);
 
@@ -725,9 +740,8 @@ fn test_active_agents_navigation_wraps_between_first_and_last_rows() {
         "Up key should be handled in Active Agents tab (log: {log_hint})"
     );
     assert_eq!(
-        state.active_agents.selected_agent,
-        row_count - 1,
-        "Up from first row should wrap to last row (log: {log_hint})"
+        state.active_agents.selected_agent, 0,
+        "Up from first row should remain on first row (log: {log_hint})"
     );
 }
 
@@ -1852,6 +1866,7 @@ record-sessions = true
         active_agents: ActiveAgentsTabState::default(),
         has_unsaved_changes: false,
         project_root: Some(project_root.clone()),
+        save_confirmation: None,
     };
 
     // Load from settings (which should trigger TOML loading from Project scope)
