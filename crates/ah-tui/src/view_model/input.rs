@@ -408,6 +408,7 @@ pub mod minor_modes {
     ]);
 
     /// Text editing with prominent operations for status bar
+    /// Shows actionable hints: Enter to launch, Tab/Shift-Tab to navigate fields, Esc to dismiss
     pub static TEXT_EDITING_PROMINENT_MODE: InputMinorMode =
         InputMinorMode::with_prominent_operations(
             &[
@@ -425,29 +426,30 @@ pub mod minor_modes {
                 KeyboardOperation::DeleteToBeginningOfLine,
             ],
             &[
-                KeyboardOperation::DeleteCharacterForward,
-                KeyboardOperation::DeleteCharacterBackward,
-                KeyboardOperation::Undo,
-                KeyboardOperation::Copy,
-                KeyboardOperation::Paste,
+                KeyboardOperation::ActivateCurrentItem,
+                KeyboardOperation::MoveToNextField,
+                KeyboardOperation::MoveToPreviousField,
+                KeyboardOperation::DismissOverlay,
             ],
         );
 
     /// Navigation with prominent operations
+    /// Shows actionable hints: Enter to select/launch, Tab/Shift-Tab for field navigation, Esc to quit
     pub static NAVIGATION_PROMINENT_MODE: InputMinorMode =
         InputMinorMode::with_prominent_operations(
             operations::NAVIGATION,
             &[
-                KeyboardOperation::MoveToNextLine,
-                KeyboardOperation::MoveToPreviousLine,
+                KeyboardOperation::ActivateCurrentItem,
                 KeyboardOperation::MoveToNextField,
                 KeyboardOperation::MoveToPreviousField,
+                KeyboardOperation::DraftNewTask,
+                KeyboardOperation::DismissOverlay,
             ],
         );
 
-    /// Selection with prominent operations
+    /// Selection with prominent operations (empty for modals - no footer hints shown)
     pub static SELECTION_PROMINENT_MODE: InputMinorMode =
-        InputMinorMode::with_prominent_operations(operations::SELECTION, operations::SELECTION);
+        InputMinorMode::with_prominent_operations(operations::SELECTION, &[]);
 
     /// Session viewer search mode
     pub static SESSION_VIEWER_SEARCH_MODE: InputMinorMode = InputMinorMode::new(&[
