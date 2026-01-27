@@ -416,15 +416,119 @@ impl ScenarioSessionStore {
             ));
         }
 
-        Ok(Self {
+        let store = Self {
             inner: Arc::new(ScenarioSessionStoreInner {
                 sessions: RwLock::new(HashMap::new()),
                 broadcasters: RwLock::new(HashMap::new()),
-                scenarios,
+                scenarios: scenarios.clone(),
                 speed_multiplier,
                 linger_after_timeline_secs,
             }),
-        })
+        };
+
+        // Pre-populate sessions from scenarios to simulate existing sessions
+        // This allows WebUI E2E tests to see sessions on initial page load
+        tokio::spawn({
+            let store_clone = store.clone();
+            async move {
+                if let Err(err) = store_clone.initialize_sessions_from_scenarios().await {
+                    tracing::warn!("Failed to pre-populate sessions from scenarios: {err}");
+                }
+            }
+        });
+
+        Ok(store)
+    }
+
+    async fn initialize_sessions_from_scenarios(&self) -> Result<()> {
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis() as u64;
+
+        for (idx, scenario_record) in self.inner.scenarios.iter().enumerate() {
+            let scenario = &scenario_record.scenario;
+
+            // Generate a deterministic session ID from the scenario name
+            let session_id = format!("scenario-{}-{}", idx, scenario.name.replace(['/', ' '], "-"));
+
+            // Create a session from the scenario
+            let session = Session {
+                id: session_id.clone(),
+                tenant_id: None,
+                project_id: None,
+                task: TaskInfo {
+                    prompt: scenario.effective_initial_prompt().unwrap_or_else(|| scenario.name.clone()),
+                    attachments: HashMap::new(),
+                    labels: HashMap::new(),
+                },
+                agent: ah_domain_types::AgentChoice {
+                    agent: ah_domain_types::AgentSoftwareBuild {
+                        software: ah_domain_types::AgentSoftware::Claude,
+                        version: "sonnet".to_string(),
+                    },
+                    model: "claude-3-5-sonnet".to_string(),
+                    count: 1,
+                    settings: HashMap::new(),
+                    display_name: Some("Scenario Agent".to_string()),
+                    acp_stdio_launch_command: None,
+                },
+                runtime: RuntimeConfig {
+                    runtime_type: ah_rest_api_contract::RuntimeType::Devcontainer,
+                    devcontainer_path: None,
+                    resources: None,
+                },
+                workspace: WorkspaceInfo {
+                    snapshot_provider: "git".to_string(),
+                    mount_path: "/tmp/workspace".to_string(),
+                    host: None,
+                    devcontainer_details: None,
+                },
+                vcs: VcsInfo {
+                    repo_url: None, // Scenario repos don't have URLs
+                    branch: scenario.repo.as_ref().and_then(|r| r.branch.clone()),
+                    commit: None,
+                },
+                status: SessionStatus::Queued,
+                started_at: None,
+                ended_at: None,
+                links: SessionLinks {
+                    self_link: format!("/api/v1/sessions/{}", session_id),
+                    events: format!("/api/v1/sessions/{}/events", session_id),
+                    logs: format!("/api/v1/sessions/{}/logs", session_id),
+                },
+            };
+
+            let internal_session = InternalSession {
+                session,
+                created_at: now,
+                updated_at: now,
+                logs: vec![],
+                events: vec![SessionEvent::status(SessionStatus::Queued, now_ms)],
+            };
+
+            let (tx, _) = broadcast::channel(128);
+            tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
+
+            // Store the session
+            {
+                let mut sessions = self.inner.sessions.write().await;
+                sessions.insert(
+                    session_id.clone(),
+                    ScenarioSession {
+                        internal: internal_session,
+                        events: vec![],
+                        logs: vec![],
+                        tool_counter: 0,
+                        active_tool: None,
+                    },
+                );
+            }
+            self.inner.broadcasters.write().await.insert(session_id.clone(), tx);
+
+            // Start playback for this session
+            self.spawn_playback(session_id, scenario.clone());
+        }
+
+        Ok(())
     }
 
     fn spawn_playback(&self, session_id: String, scenario: Scenario) {
