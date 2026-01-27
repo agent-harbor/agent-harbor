@@ -263,5 +263,23 @@ pub fn build_view_model_with_repos() -> ViewModel {
         },
     ];
 
+    // Populate repository_display_to_info mapping used by apply_modal_selection
+    // This maps display strings to (path, id) tuples
+    for repo in &vm.raw_repositories {
+        let icon = if repo.url.is_empty() { "📁" } else { "🌐" };
+        let branch = if repo.default_branch.is_empty() {
+            String::new()
+        } else {
+            format!("[{}]", repo.default_branch)
+        };
+        let display = if branch.is_empty() {
+            format!("{}  {}", icon, repo.name)
+        } else {
+            format!("{}  {:<32} {}", icon, repo.name, branch)
+        };
+        vm.repository_display_to_info
+            .insert(display, (repo.path.clone(), repo.id.clone()));
+    }
+
     vm
 }
