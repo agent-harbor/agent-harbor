@@ -100,9 +100,9 @@
         if isLinux then
           isoFetchers.fetchMacOSInstallAssistant {
             majorVersion = 14;  # Sonoma
-            # Hash of InstallAssistant ISO (output)
-            # Sonoma 14.8.3 (released 2026-01-08, computed 2026-01-27)
-            sha256 = "sha256-+FrY2ko1J2v1yXs4VcD4DNPsSZS3dy+oE8p+eDeq5xw=";
+            # Hash of InstallAssistant ISO (output) - includes extracted .app bundle + SharedSupport.dmg
+            # Sonoma 14.8.3 (released 2026-01-08, fixed 2026-01-27)
+            sha256 = "sha256-fRj5MIELqSvux1EjT91zVWOi8pA4tmyx81lNJvayozE=";
           }
         else
           null;
