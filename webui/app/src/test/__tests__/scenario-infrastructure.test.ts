@@ -21,8 +21,8 @@ import { spawnMockAgent, allocatePort, findMockAgentBinary, withMockAgent } from
 import type { ParsedScenario } from '../scenario-types';
 import type { MockAgentHandle } from '../mock-agent';
 
-// Path to test scenarios (resolved from project root)
-const TEST_SCENARIO = `${process.cwd()}/tests/scenarios/session/session_load_basic.yaml`;
+// Path to test scenarios (resolved from webui/app where tests run)
+const TEST_SCENARIO = `${process.cwd()}/../../tests/scenarios/session/session_load_basic.yaml`;
 
 describe('M11: Scenario Infrastructure', () => {
   describe('Scenario Loader', () => {
