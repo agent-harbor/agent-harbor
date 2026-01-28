@@ -1151,13 +1151,11 @@ webui-storybook-build:
 # Lint all WebUI projects
 webui-lint:
     yarn workspace ah-webui-ssr-sidecar run lint
-    yarn workspace ah-webui-mock-server run lint
     yarn workspace ah-webui-e2e-tests run lint
 
 # Type check all WebUI projects
 webui-type-check:
     yarn workspace ah-webui-ssr-sidecar run type-check
-    yarn workspace ah-webui-mock-server run type-check
 
 # Check for unused files/exports/dependencies in WebUI projects
 webui-knip:
