@@ -11,6 +11,7 @@ use ah_tui::view_model::autocomplete::{MenuContext, Trigger};
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, MouseAction, ViewModel};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::io::Write;
 use tempfile::TempDir;
 
 struct PathFixture {
@@ -301,9 +302,10 @@ async fn command_palette_commit_wraps_selection_in_backticks() {
 
     vm.perform_mouse_action(MouseAction::AutocompleteSelect(0));
 
+    // Palette should close because no further subcommands exist for "bravo".
     assert!(
         !vm.autocomplete.is_open(),
-        "command palette should close after committing a selection"
+        "command palette should close when no subcommands remain"
     );
 
     let card = vm.draft_cards.first().expect("draft card should exist");
@@ -333,6 +335,79 @@ async fn command_palette_provides_subcommands_for_known_commands() {
     assert!(
         labels.contains(&"checkout"),
         "subcommand suggestions should include checkout for git"
+    );
+}
+
+#[tokio::test]
+async fn command_palette_stays_open_for_subcommands_after_accept() {
+    let mut vm = common::build_view_model();
+    let commands = vec!["git".to_string()];
+
+    prepare_command_palette(&mut vm, commands, "git").await;
+
+    let state = vm
+        .autocomplete
+        .menu_state()
+        .expect("command palette should open for backtick trigger");
+    assert_eq!(
+        state.context,
+        MenuContext::Trigger(Trigger::Backtick),
+        "backtick trigger should drive command palette context"
+    );
+
+    // Accept the top-level command.
+    vm.perform_mouse_action(MouseAction::AutocompleteSelect(0));
+
+    // After acceptance, palette should stay open and show subcommands.
+    assert!(
+        vm.autocomplete.is_open(),
+        "command palette should stay open after accepting a command to list subcommands"
+    );
+
+    let state = vm
+        .autocomplete
+        .menu_state()
+        .expect("command palette should still have a menu state");
+    let labels: Vec<_> = state.results.iter().map(|m| m.item.label.as_str()).collect();
+    assert!(
+        labels.contains(&"checkout"),
+        "subcommand suggestions should be visible after accepting the base command"
+    );
+}
+
+#[tokio::test]
+async fn command_palette_prefers_shell_commands_when_available() {
+    let mut vm = common::build_view_model();
+    let (mut log_file, log_path) =
+        common::create_test_log("command_palette_prefers_shell_commands_when_available");
+
+    vm.autocomplete.set_shell_commands_for_test(vec!["shell-cmd".to_string()]);
+    vm.autocomplete.set_path_commands_for_test(vec!["path-only".to_string()]);
+
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card");
+    card.description = tui_textarea::TextArea::default();
+
+    for ch in "`sh".chars() {
+        card.description.insert_char(ch);
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    let state = vm
+        .autocomplete
+        .menu_state()
+        .expect("command palette should open for shell-backed commands");
+    let labels: Vec<_> = state.results.iter().map(|m| m.item.label.as_str()).collect();
+    writeln!(log_file, "labels={labels:?}").ok();
+
+    assert!(
+        labels.contains(&"shell-cmd"),
+        "shell completions should be preferred when available (log: {})",
+        log_path.display()
     );
 }
 

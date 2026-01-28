@@ -17,6 +17,7 @@ pub mod record;
 pub mod replay;
 pub mod session_viewer_deps;
 pub mod settings;
+pub mod shell_completion;
 pub mod task;
 pub mod terminal;
 pub mod theme;

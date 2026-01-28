@@ -11,6 +11,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nucleo_matcher::pattern::Pattern;
 use tui_textarea::TextArea;
 
+use crate::shell_completion::{ShellInfo, collect_shell_commands, detect_shell};
 use ah_core::{
     DefaultWorkspaceTermsEnumerator, LookupOutcome, TermEntry, WorkspaceFilesEnumerator,
     WorkspaceTermsEnumerator,
@@ -35,6 +36,7 @@ const FILE_LOOKUP_RESULTS: usize = 25;
 const FILE_LOOKUP_BASENAME_BONUS: u32 = 32;
 const COMMAND_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const COMMAND_RESULTS: usize = 10;
+const SHELL_COMMAND_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Trigger {
@@ -194,10 +196,14 @@ pub struct InlineAutocomplete {
 pub struct CacheState {
     pub files_index: Option<Arc<WorkspaceIndex>>,
     pub path_commands: Option<Vec<CommandEntry>>,
+    pub shell_commands: Option<Vec<CommandEntry>>,
+    pub detected_shell: Option<ShellInfo>,
     pub files_refresh_in_progress: bool,
     pub commands_refresh_in_progress: bool,
+    pub shell_refresh_in_progress: bool,
     pub files_last_update: Option<Instant>,
     pub commands_last_update: Option<Instant>,
+    pub shell_last_update: Option<Instant>,
     pub commands_path_env: Option<String>,
 }
 
@@ -317,10 +323,14 @@ impl InlineAutocomplete {
             cache_state: Arc::new(std::sync::Mutex::new(CacheState {
                 files_index: None,
                 path_commands: None,
+                shell_commands: None,
+                detected_shell: None,
                 files_refresh_in_progress: false,
                 commands_refresh_in_progress: false,
+                shell_refresh_in_progress: false,
                 files_last_update: None,
                 commands_last_update: None,
+                shell_last_update: None,
                 commands_path_env: None,
             })),
             ghost: None,
@@ -353,10 +363,14 @@ impl InlineAutocomplete {
             cache_state: Arc::new(std::sync::Mutex::new(CacheState {
                 files_index: None,
                 path_commands: None,
+                shell_commands: None,
+                detected_shell: None,
                 files_refresh_in_progress: false,
                 commands_refresh_in_progress: false,
+                shell_refresh_in_progress: false,
                 files_last_update: None,
                 commands_last_update: None,
+                shell_last_update: None,
                 commands_path_env: None,
             })),
             ghost: None,
@@ -408,10 +422,10 @@ impl InlineAutocomplete {
     }
 
     fn start_cache_refresh_for(&mut self, trigger: Trigger) {
-        let should_refresh = {
-            let state = self.cache_state.lock().unwrap();
-            match trigger {
-                Trigger::At => {
+        match trigger {
+            Trigger::At => {
+                let should_refresh = {
+                    let state = self.cache_state.lock().unwrap();
                     if state.files_refresh_in_progress {
                         return;
                     }
@@ -420,41 +434,13 @@ impl InlineAutocomplete {
                         (Some(_), None) => true,
                         (Some(_), Some(last)) => last.elapsed() >= FILE_LOOKUP_REFRESH_INTERVAL,
                     }
+                };
+
+                if !should_refresh {
+                    return;
                 }
-                Trigger::Backtick => {
-                    let path_env = std::env::var("PATH").unwrap_or_default();
-                    if state.commands_refresh_in_progress {
-                        return;
-                    }
-                    let stale = state
-                        .commands_last_update
-                        .map(|last| last.elapsed() >= COMMAND_REFRESH_INTERVAL)
-                        .unwrap_or(true);
-                    state
-                        .path_commands
-                        .as_ref()
-                        .map(|_| {
-                            stale
-                                || state
-                                    .commands_path_env
-                                    .as_deref()
-                                    .map(|cached| cached != path_env)
-                                    .unwrap_or(true)
-                        })
-                        .unwrap_or(true)
-                }
-                Trigger::Slash | Trigger::Tilde => false,
-            }
-        };
 
-        if !should_refresh {
-            return;
-        }
-
-        let cache_state = Arc::clone(&self.cache_state);
-
-        match trigger {
-            Trigger::At => {
+                let cache_state = Arc::clone(&self.cache_state);
                 {
                     let mut state = cache_state.lock().unwrap();
                     if state.files_refresh_in_progress {
@@ -488,21 +474,127 @@ impl InlineAutocomplete {
             }
             Trigger::Backtick => {
                 let path_env = std::env::var("PATH").unwrap_or_default();
-                {
-                    let mut state = cache_state.lock().unwrap();
-                    if state.commands_refresh_in_progress {
-                        return;
+                let (refresh_path, refresh_shell, cached_shell) = {
+                    let state = self.cache_state.lock().unwrap();
+                    let refresh_path = if state.commands_refresh_in_progress {
+                        false
+                    } else {
+                        let stale = state
+                            .commands_last_update
+                            .map(|last| last.elapsed() >= COMMAND_REFRESH_INTERVAL)
+                            .unwrap_or(true);
+                        state
+                            .path_commands
+                            .as_ref()
+                            .map(|_| {
+                                stale
+                                    || state
+                                        .commands_path_env
+                                        .as_deref()
+                                        .map(|cached| cached != path_env)
+                                        .unwrap_or(true)
+                            })
+                            .unwrap_or(true)
+                    };
+
+                    let refresh_shell = if state.shell_refresh_in_progress {
+                        false
+                    } else {
+                        let stale = state
+                            .shell_last_update
+                            .map(|last| last.elapsed() >= COMMAND_REFRESH_INTERVAL)
+                            .unwrap_or(true);
+                        state.shell_commands.as_ref().map(|_| stale).unwrap_or(true)
+                            || state
+                                .commands_path_env
+                                .as_deref()
+                                .map(|cached| cached != path_env)
+                                .unwrap_or(true)
+                    };
+
+                    (refresh_path, refresh_shell, state.detected_shell.clone())
+                };
+
+                let cache_state = Arc::clone(&self.cache_state);
+                if refresh_path {
+                    let mut skip_path_refresh = false;
+                    {
+                        let mut state = cache_state.lock().unwrap();
+                        if state.commands_refresh_in_progress {
+                            skip_path_refresh = true;
+                        } else {
+                            state.commands_refresh_in_progress = true;
+                        }
                     }
-                    state.commands_refresh_in_progress = true;
+
+                    if !skip_path_refresh {
+                        let commands = build_path_commands(&path_env);
+
+                        let mut state = cache_state.lock().unwrap();
+                        state.path_commands = Some(commands);
+                        state.commands_refresh_in_progress = false;
+                        state.commands_last_update = Some(Instant::now());
+                        state.commands_path_env = Some(path_env.clone());
+                    }
                 }
 
-                let commands = build_path_commands(&path_env);
+                if refresh_shell {
+                    let detected = cached_shell.or_else(detect_shell);
+                    {
+                        let mut state = cache_state.lock().unwrap();
+                        if state.shell_refresh_in_progress {
+                            return;
+                        }
+                        state.shell_refresh_in_progress = true;
+                        if state.detected_shell.is_none() {
+                            state.detected_shell = detected.clone();
+                        }
+                        if state.commands_path_env.is_none() {
+                            state.commands_path_env = Some(path_env.clone());
+                        }
+                    }
 
-                let mut state = cache_state.lock().unwrap();
-                state.path_commands = Some(commands);
-                state.commands_refresh_in_progress = false;
-                state.commands_last_update = Some(Instant::now());
-                state.commands_path_env = Some(path_env);
+                    let cache_state = Arc::clone(&self.cache_state);
+                    if let Some(shell) = detected {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(async move {
+                                let commands =
+                                    collect_shell_commands(&shell, SHELL_COMMAND_TIMEOUT);
+                                let entries: Vec<CommandEntry> = commands
+                                    .into_iter()
+                                    .map(|name| CommandEntry {
+                                        name,
+                                        detail: Some(format!("{} completion", shell.name)),
+                                    })
+                                    .collect();
+
+                                let mut state = cache_state.lock().unwrap();
+                                state.shell_commands = Some(entries);
+                                state.shell_refresh_in_progress = false;
+                                state.shell_last_update = Some(Instant::now());
+                            });
+                        } else {
+                            let commands = collect_shell_commands(&shell, SHELL_COMMAND_TIMEOUT);
+                            let entries: Vec<CommandEntry> = commands
+                                .into_iter()
+                                .map(|name| CommandEntry {
+                                    name,
+                                    detail: Some(format!("{} completion", shell.name.clone())),
+                                })
+                                .collect();
+
+                            let mut state = cache_state.lock().unwrap();
+                            state.shell_commands = Some(entries);
+                            state.shell_refresh_in_progress = false;
+                            state.shell_last_update = Some(Instant::now());
+                        }
+                    } else {
+                        let mut state = cache_state.lock().unwrap();
+                        state.shell_commands = Some(Vec::new());
+                        state.shell_refresh_in_progress = false;
+                        state.shell_last_update = Some(Instant::now());
+                    }
+                }
             }
             Trigger::Slash | Trigger::Tilde => {}
         }
@@ -694,10 +786,16 @@ impl InlineAutocomplete {
                         && !state.files_refresh_in_progress
                 }
                 Trigger::Backtick => {
-                    state
+                    let path_ready = state
                         .commands_last_update
                         .is_some_and(|update_time| update_time.elapsed().as_millis() < 100)
-                        && !state.commands_refresh_in_progress
+                        && !state.commands_refresh_in_progress;
+                    let shell_ready = state
+                        .shell_last_update
+                        .is_some_and(|update_time| update_time.elapsed().as_millis() < 100)
+                        && !state.shell_refresh_in_progress;
+
+                    path_ready || shell_ready
                 }
                 Trigger::Slash | Trigger::Tilde => false,
             }
@@ -748,6 +846,41 @@ impl InlineAutocomplete {
         state.commands_refresh_in_progress = false;
         state.commands_last_update = Some(Instant::now());
         state.commands_path_env = Some(std::env::var("PATH").unwrap_or_default());
+    }
+
+    /// Populate shell-derived command palette cache for tests.
+    pub fn set_shell_commands_for_test(&mut self, commands: Vec<String>) {
+        let entries =
+            commands.into_iter().map(|name| CommandEntry { name, detail: None }).collect();
+
+        let mut state = self.cache_state.lock().unwrap();
+        state.shell_commands = Some(entries);
+        state.shell_refresh_in_progress = false;
+        state.shell_last_update = Some(Instant::now());
+    }
+
+    fn collect_command_candidates(&self) -> Vec<CommandEntry> {
+        let state = self.cache_state.lock().unwrap();
+        let mut merged: Vec<CommandEntry> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        if let Some(shell) = &state.shell_commands {
+            for entry in shell {
+                if seen.insert(entry.name.clone()) {
+                    merged.push(entry.clone());
+                }
+            }
+        }
+
+        if let Some(path) = &state.path_commands {
+            for entry in path {
+                if seen.insert(entry.name.clone()) {
+                    merged.push(entry.clone());
+                }
+            }
+        }
+
+        merged
     }
 
     fn set_ghost_state(&mut self, ghost: Option<GhostState>) -> bool {
@@ -1226,22 +1359,15 @@ impl InlineAutocomplete {
         if trigger == Trigger::Backtick {
             self.start_cache_refresh_for(Trigger::Backtick);
 
-            let commands = {
-                let state = self.cache_state.lock().unwrap();
-                state.path_commands.clone()
-            };
-
-            let commands = if let Some(commands) = commands {
-                commands
-            } else {
+            let mut commands = self.collect_command_candidates();
+            if commands.is_empty() {
                 let path_env = std::env::var("PATH").unwrap_or_default();
-                let commands = build_path_commands(&path_env);
+                commands = build_path_commands(&path_env);
                 let mut state = self.cache_state.lock().unwrap();
                 state.path_commands = Some(commands.clone());
                 state.commands_last_update = Some(Instant::now());
                 state.commands_path_env = Some(path_env);
-                commands
-            };
+            }
 
             let tokenized = tokenize_command_text(&needle);
 
@@ -1375,10 +1501,8 @@ impl InlineAutocomplete {
                                 if textarea.cut() {
                                     changed = true;
                                 }
-                                for ch in result.item.replacement.chars() {
-                                    textarea.insert_char(ch);
-                                    changed = true;
-                                }
+
+                                let mut insertion = result.item.replacement.clone();
 
                                 // Absolute-path completion:
                                 // - accepting a directory keeps the menu open and refreshes
@@ -1388,7 +1512,7 @@ impl InlineAutocomplete {
                                     result.item.context,
                                     MenuContext::Trigger(Trigger::Slash | Trigger::Tilde)
                                 ) {
-                                    if result.item.replacement.ends_with('/') {
+                                    if insertion.ends_with('/') {
                                         keep_open = true;
                                         self.last_accepted_trigger_token = None;
                                     } else {
@@ -1398,7 +1522,7 @@ impl InlineAutocomplete {
                                             _ => Trigger::Slash,
                                         };
                                         self.last_accepted_trigger_token =
-                                            Some((t, result.item.replacement.clone()));
+                                            Some((t, insertion.clone()));
                                     }
                                 } else if matches!(
                                     result.item.context,
@@ -1408,18 +1532,37 @@ impl InlineAutocomplete {
                                     // do not re-open suggestions while the cursor remains on
                                     // the exact accepted `@token`.
                                     self.last_accepted_trigger_token =
-                                        Some((Trigger::At, result.item.replacement.clone()));
+                                        Some((Trigger::At, insertion.clone()));
                                 } else if matches!(
                                     result.item.context,
                                     MenuContext::Trigger(Trigger::Backtick)
                                 ) {
-                                    // Command palette: keep the accepted command wrapped
-                                    // and avoid immediately re-opening while the cursor stays
-                                    // on the same backtick token.
-                                    self.last_accepted_trigger_token =
-                                        Some((Trigger::Backtick, result.item.replacement.clone()));
+                                    // Command palette: keep the palette open to propose
+                                    // subcommands when available.
+                                    let more_subcommands =
+                                        subcommands_for(result.item.label.as_str())
+                                            .map(|subs| !subs.is_empty())
+                                            .unwrap_or(false);
+                                    keep_open = more_subcommands;
+                                    self.last_accepted_trigger_token = None;
+                                    if keep_open {
+                                        // Leave the command "open": drop trailing backtick and
+                                        // ensure a trailing space so the next token can be suggested
+                                        // without inserting a duplicate backtick.
+                                        if insertion.ends_with('`') {
+                                            insertion.pop();
+                                        }
+                                        if !insertion.ends_with(' ') {
+                                            insertion.push(' ');
+                                        }
+                                    }
                                 } else {
                                     self.last_accepted_trigger_token = None;
+                                }
+
+                                for ch in insertion.chars() {
+                                    textarea.insert_char(ch);
+                                    changed = true;
                                 }
                             }
                         }
@@ -1436,7 +1579,8 @@ impl InlineAutocomplete {
         } else {
             self.close(needs_redraw);
             // Suspend autocomplete to prevent immediate re-opening after selection
-            // (similar to ESC key behavior)
+            // (similar to ESC key behavior), except for command palette which
+            // keeps `keep_open` true.
             self.suspended = true;
             changed
         }
@@ -1544,6 +1688,7 @@ fn extract_token(textarea: &TextArea<'_>) -> Option<(Trigger, TokenPosition, Str
     }
 
     let query = prefix[trigger_byte_idx + trigger.as_char().len_utf8()..].to_string();
+
     Some((
         trigger,
         TokenPosition {
