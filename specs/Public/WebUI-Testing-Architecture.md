@@ -46,12 +46,12 @@ The Agent Harbor WebUI uses a multi-layered testing strategy with MVVM architect
 
 ### Layer Responsibilities
 
-| Layer                   | What it tests                                  | Speed     | Needs browser?    |
-| ----------------------- | ---------------------------------------------- | --------- | ----------------- |
-| **Unit (ViewModel)**    | State transitions, computed values, validation | <1s       | No                |
-| **Storybook Snapshots** | Visual rendering from hardcoded state          | ~5s/story | Headless Chromium |
-| **Integration**         | Multi-component flows, context wiring          | ~2s       | No (jsdom)        |
-| **E2E (Playwright)**    | Full browser behavior, CSS, navigation         | ~10s      | Yes               |
+| Layer                   | What it tests                                           | Speed     | Needs browser?    |
+| ----------------------- | ------------------------------------------------------- | --------- | ----------------- |
+| **Unit (ViewModel)**    | State transitions, async ops (fake time), service calls | <1s       | No                |
+| **Storybook Snapshots** | Visual rendering from hardcoded state                   | ~5s/story | Headless Chromium |
+| **Integration**         | Multi-component flows                                   | ~2s       | No (jsdom)        |
+| **E2E (Playwright)**    | Full browser behavior, CSS, navigation                  | ~10s      | Yes               |
 
 ## Testing Principles
 
@@ -76,38 +76,62 @@ The TUI crate (`ah-tui`) implements a clean ViewModel/View separation:
 The WebUI follows the same pattern:
 
 ```
-┌─────────────────────────┐     ┌──────────────────────────┐
-│     ViewModel (Pure)     │────▶│   View Component (JSX)   │
-│  - State + transitions   │     │  - Maps VM → SolidJS JSX │
-│  - No DOM, no context    │     │  - No business logic     │
-│  - Testable in isolation │     │  - Receives VM as props   │
-└─────────────────────────┘     └──────────────────────────┘
+┌──────────────────────────────┐     ┌──────────────────────────┐
+│     ViewModel                 │────▶│   View Component (JSX)   │
+│  - Reactive stores (SolidJS)  │     │  - Binds to VM state     │
+│  - State transitions          │     │  - No business logic     │
+│  - Async ops (with services)  │     │  - Delegates to VM       │
+│  - Testable with fake time    │     │                          │
+└──────────────────────────────┘     └──────────────────────────┘
         │                                  │
         ▼                                  ▼
   Unit tests (Vitest)              Storybook stories
-  Pure state assertions            Visual snapshot tests
+  State transition tests           Visual snapshot tests
+  (with TestClock for async)       (hardcoded VM state)
 ```
 
 ### WebUI ViewModel Guidelines
 
-**A ViewModel must**:
+**A ViewModel can**:
 
-- Be a plain TypeScript class or set of exported functions with no framework dependencies
-- Accept all input through constructor/function parameters (no `useContext`, no `createSignal`)
-- Expose derived state as getters or computed properties
-- Be instantiable with hardcoded data in tests and stories
+- Be a TypeScript class or module with state management logic
+- Create and manage SolidJS reactive stores (`createStore`, `createSignal`) — this is the natural way to manage state that Views subscribe to
+- Have async methods for operations like API calls or delayed transitions
+- Depend on services (e.g., API clients, SSE managers) as long as those services are:
+  - Purely computational, OR
+  - Mockable with simulated delays using fake time (Effect.ts TestClock)
+- Expose state as reactive stores or computed properties that Views bind to
+
+**ViewModel Testing with Fake Time**:
+
+ViewModels with async operations are fully testable using Effect.ts TestClock:
+
+- Async operations execute instantly with simulated time advancement
+- Failures can be injected to test error handling paths
+- All state transitions are verified without actual delays or browser rendering
+- Tests remain fast (<1ms per test) and deterministic
+
+```typescript
+// Example: Testing async state transitions with fake time
+test('save status transitions through saving → saved', async () => {
+  await Effect.runPromise(resetTestTime(0));
+
+  const vm = new DraftCardVM({ saveDelay: 1000 });
+  vm.startSave(); // triggers async save
+
+  expect(vm.saveStatus).toBe('saving');
+
+  await Effect.runPromise(TestClockImpl.advanceTime(1000));
+
+  expect(vm.saveStatus).toBe('saved');
+});
+```
 
 **A View component must**:
 
-- Accept a ViewModel (or its state) as props
+- Subscribe to ViewModel's reactive state (stores, signals)
 - Contain no business logic beyond JSX conditional rendering
-- Not call APIs, subscribe to SSE, or manage timers directly
-
-**A Connected component** (optional wrapper):
-
-- Wires SolidJS context, signals, and side effects to a View component
-- This is the component used in the actual application
-- Not the target of Storybook stories (the underlying View is)
+- Delegate all user interactions to ViewModel methods
 
 ### Existing ViewModels
 
@@ -126,8 +150,10 @@ Each has unit tests in `viewmodel/__tests__/` that verify state transitions with
 ### Components Needing ViewModel Extraction
 
 Several components currently mix ViewModel logic with View rendering. These should be
-refactored to extract a pure ViewModel that can be tested independently and rendered
-in Storybook without context providers:
+refactored to extract the state management and business logic into a ViewModel that:
+- Manages reactive state via SolidJS stores
+- Can be instantiated with mocked services for testing
+- Allows async operations to be tested with fake time
 
 | Component       | Current Pattern                  | Needed ViewModel                                                 |
 | --------------- | -------------------------------- | ---------------------------------------------------------------- |
@@ -258,10 +284,11 @@ that may trigger SSE subscriptions or other side effects.
 
 The migration path:
 
-1. Extract a `SessionCardView` component that accepts all data as props
-2. Keep the existing `SessionCard` as a Connected wrapper that reads from contexts
-3. Write stories against `SessionCardView` with pure ViewModel props
-4. The connected `SessionCard` is tested via E2E tests where contexts are live
+1. Extract the ViewModel logic into a dedicated ViewModel class/module with reactive stores
+2. Create a View component that binds to the ViewModel's reactive state
+3. Write Storybook stories that instantiate the ViewModel with hardcoded state
+4. In tests, the ViewModel can be tested with fake time for async operations
+5. E2E tests exercise the full stack with real services
 
 ## Programmable Mock Server
 
@@ -290,11 +317,12 @@ See [Mock-Server-Design.md](./Mock-Server-Design.md) for full API documentation.
 
 ## Writing Tests
 
-### Unit Tests (Pure ViewModels)
+### Unit Tests (ViewModels)
 
 **Location**: `app/src/viewmodel/__tests__/`
 
-Pure ViewModel tests verify state transitions without any DOM, browser, or framework:
+ViewModel tests verify state transitions without any DOM or browser. Async operations
+are tested using Effect.ts TestClock for deterministic fake time:
 
 ```typescript
 import { test, expect } from 'vitest';
@@ -338,12 +366,14 @@ test('toggleExpanded flips state', () => {
 
 **Best Practices**:
 
-- Instantiate ViewModels with hardcoded state — no mocks needed
+- Instantiate ViewModels with hardcoded initial state
+- Mock service dependencies to control responses and simulate failures
+- Use TestClock (Effect.ts) for async operations — advance time deterministically
 - Test every state transition path (each method call that changes state)
 - Test computed properties and derived values
 - Test edge cases: zero values, maximum values, empty arrays
-- Use TestClock (Effect.ts) for time-dependent ViewModels
-- Keep tests fast (<1ms per test)
+- Test error paths by injecting failures through mocked services
+- Keep tests fast (<1ms per test) — fake time enables this even for async code
 
 ### Unit Tests (Models & Services)
 
@@ -408,13 +438,11 @@ webui/
 │   ├── components/
 │   │   └── task-feed/
 │   │       ├── session/
-│   │       │   ├── SessionCard.tsx              # Connected component (uses contexts)
-│   │       │   ├── SessionCardView.tsx          # Pure View (accepts VM as props)
-│   │       │   ├── SessionCard.stories.tsx      # Storybook stories for View
+│   │       │   ├── SessionCard.tsx              # View component (binds to VM)
+│   │       │   ├── SessionCard.stories.tsx      # Storybook stories (hardcoded VM state)
 │   │       │   └── SessionCard.test.tsx         # Component unit tests
 │   │       └── draft/
-│   │           ├── DraftTaskCard.tsx             # Connected component
-│   │           ├── DraftTaskCardView.tsx         # Pure View
+│   │           ├── DraftTaskCard.tsx             # View component (binds to VM)
 │   │           ├── DraftTaskCard.stories.tsx     # Storybook stories
 │   │           └── DraftTaskCard.test.tsx        # Component unit tests
 │   ├── viewmodel/
@@ -637,9 +665,9 @@ When adding or modifying a feature, use this guide to determine which test layer
 | Scenario                           | Test Layer               | Example                                                            |
 | ---------------------------------- | ------------------------ | ------------------------------------------------------------------ |
 | State transition logic             | **ViewModel unit test**  | "Draft save status changes from 'saving' to 'saved' after timeout" |
+| Async operations with services     | **ViewModel unit test**  | "API call failure sets error state" (with mocked service)          |
 | Visual appearance from known state | **Storybook story**      | "SessionCard with 3 activity rows looks correct"                   |
 | All visual variants of a component | **Storybook stories**    | "SessionCard in each of 8 status states"                           |
-| Component wiring with contexts     | **Integration test**     | "SessionCard reads from SessionContext correctly"                  |
 | CSS layout, pixel heights          | **E2E (Playwright)**     | "Task cards have fixed 180px height"                               |
 | Browser storage, navigation        | **E2E (Playwright)**     | "LocalStorage persists draft between reloads"                      |
 | Accessibility (real screen reader) | **E2E (Playwright)**     | "ARIA roles and keyboard focus order"                              |
@@ -647,7 +675,7 @@ When adding or modifying a feature, use this guide to determine which test layer
 | SSE-driven state transitions       | **Scenario test (YAML)** | "Session status changes from queued→running via SSE event"         |
 
 **Rule of thumb**: If the test doesn't need a browser, it shouldn't use Playwright.
-If it doesn't need context providers, it should be a Storybook story or unit test.
+ViewModel logic (including async operations) should be tested with unit tests using fake time.
 
 ## References
 
