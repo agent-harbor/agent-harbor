@@ -15,19 +15,140 @@ This guide covers how to write different types of tests for the Agent Harbor Web
 
 ## Test Types Overview
 
-The WebUI testing architecture includes 7 layers of tests:
+The WebUI testing architecture includes these layers of tests:
 
-1. **Service Unit Tests** - Test Effect.ts services in isolation
-2. **Store Unit Tests** - Test store logic with mock services
-3. **Integration Tests** - Test interactions between stores and services
-4. **SSR Tests** - Test server-side rendering
-5. **Scenario Tests** - Test complex flows with YAML scenarios
-6. **E2E Tests** - Test full application in real browser
-7. **Performance Tests** - Test performance metrics and targets
+1. **ViewModel Unit Tests** - Test ViewModel state transitions and async operations with fake time
+2. **Service Unit Tests** - Test Effect.ts services in isolation
+3. **Store Unit Tests** - Test store logic with mock services
+4. **Integration Tests** - Test interactions between stores and services
+5. **SSR Tests** - Test server-side rendering
+6. **Scenario Tests** - Test complex flows with YAML scenarios
+7. **E2E Tests** - Test full application in real browser
+8. **Performance Tests** - Test performance metrics and targets
 
 ## Writing Unit Tests
 
-Unit tests verify pure functions and isolated components without external dependencies.
+Unit tests verify functions, ViewModels, and isolated components without external dependencies.
+
+### ViewModel Unit Tests
+
+**Location**: `webui/app/src/viewmodel/__tests__/*.test.ts`
+
+**Framework**: Vitest with Effect.ts TestClock
+
+ViewModels can have async operations (API calls, debounced saves, etc.) that are tested
+deterministically using fake time. The TestClock allows instant execution of async code
+without actual delays.
+
+**Example**: Testing async state transitions with fake time
+
+```typescript
+import { describe, it, expect, beforeEach } from 'vitest';
+import { Effect } from 'effect';
+import { DraftCardVM } from '../draft-card-vm';
+import { TestClockImpl, resetTestTime } from '~/services/clock';
+
+describe('DraftCardVM', () => {
+  beforeEach(async () => {
+    await Effect.runPromise(resetTestTime(0));
+  });
+
+  it('save status transitions through saving → saved', async () => {
+    const mockApiClient = {
+      saveDraft: vi.fn().mockResolvedValue({ success: true }),
+    };
+
+    const vm = new DraftCardVM({
+      id: 'draft-1',
+      prompt: 'Test prompt',
+      apiClient: mockApiClient,
+      saveDelay: 500, // 500ms debounce
+    });
+
+    // Initial state
+    expect(vm.saveStatus).toBe('idle');
+
+    // Trigger save (starts debounce timer)
+    vm.updatePrompt('Updated prompt');
+    expect(vm.saveStatus).toBe('unsaved');
+
+    // Advance time past debounce
+    await Effect.runPromise(TestClockImpl.advanceTime(500));
+
+    // Should now be saving
+    expect(vm.saveStatus).toBe('saving');
+    expect(mockApiClient.saveDraft).toHaveBeenCalledWith('draft-1', 'Updated prompt');
+
+    // Complete the save (resolve the promise)
+    await Effect.runPromise(TestClockImpl.advanceTime(0));
+
+    // Should now be saved
+    expect(vm.saveStatus).toBe('saved');
+  });
+
+  it('handles save failures gracefully', async () => {
+    const mockApiClient = {
+      saveDraft: vi.fn().mockRejectedValue(new Error('Network error')),
+    };
+
+    const vm = new DraftCardVM({
+      id: 'draft-1',
+      prompt: 'Test prompt',
+      apiClient: mockApiClient,
+      saveDelay: 500,
+    });
+
+    vm.updatePrompt('Updated prompt');
+    await Effect.runPromise(TestClockImpl.advanceTime(500));
+
+    // Should show error state
+    expect(vm.saveStatus).toBe('error');
+    expect(vm.lastError).toBe('Network error');
+  });
+
+  it('debounces rapid edits', async () => {
+    const mockApiClient = {
+      saveDraft: vi.fn().mockResolvedValue({ success: true }),
+    };
+
+    const vm = new DraftCardVM({
+      id: 'draft-1',
+      prompt: '',
+      apiClient: mockApiClient,
+      saveDelay: 500,
+    });
+
+    // Rapid edits
+    vm.updatePrompt('H');
+    await Effect.runPromise(TestClockImpl.advanceTime(100));
+    vm.updatePrompt('He');
+    await Effect.runPromise(TestClockImpl.advanceTime(100));
+    vm.updatePrompt('Hel');
+    await Effect.runPromise(TestClockImpl.advanceTime(100));
+    vm.updatePrompt('Hello');
+
+    // Should not have saved yet (debounce resets on each edit)
+    expect(mockApiClient.saveDraft).not.toHaveBeenCalled();
+
+    // Advance past debounce from last edit
+    await Effect.runPromise(TestClockImpl.advanceTime(500));
+
+    // Should save only once with final value
+    expect(mockApiClient.saveDraft).toHaveBeenCalledTimes(1);
+    expect(mockApiClient.saveDraft).toHaveBeenCalledWith('draft-1', 'Hello');
+  });
+});
+```
+
+**Key Principles**:
+
+- Use `resetTestTime(0)` in `beforeEach` for deterministic starting point
+- Mock service dependencies (API clients, etc.) to control responses
+- Use `TestClockImpl.advanceTime()` to simulate passage of time instantly
+- Test all state transitions: idle → unsaved → saving → saved/error
+- Test error paths by having mocks reject with errors
+- Test debouncing and rate limiting with precise time control
+- Tests run in <1ms regardless of actual delays in the code
 
 ### Service Unit Tests
 
