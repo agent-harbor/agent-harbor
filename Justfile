@@ -1138,6 +1138,16 @@ webui-dev:
 webui-mock-server:
     yarn workspace ah-webui-mock-server run dev
 
+# Start Storybook development server for component exploration
+# Opens at http://localhost:6006 with hot reload
+webui-storybook:
+    yarn workspace ah-webui-ssr-sidecar run storybook
+
+# Build Storybook as a static site for deployment preview
+# Output: webui/app/storybook-static/
+webui-storybook-build:
+    yarn workspace ah-webui-ssr-sidecar run build:storybook
+
 # Lint all WebUI projects
 webui-lint:
     yarn workspace ah-webui-ssr-sidecar run lint
