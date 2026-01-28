@@ -25,8 +25,8 @@ import { resetTestTime, advanceTime, TestClockImpl } from '~/services/clock';
 import { Effect } from 'effect';
 import type { Session, DraftTask, SessionEvent } from '~/lib/api';
 
-// Paths to YAML scenarios (resolved from project root)
-const SCENARIOS_DIR = `${process.cwd()}/tests/scenarios/e2e`;
+// Paths to YAML scenarios (relative to webui/app where tests run)
+const SCENARIOS_DIR = `${process.cwd()}/../../tests/scenarios/e2e`;
 const SIMPLE_TEXT_SCENARIO = `${SCENARIOS_DIR}/simple_text.yaml`;
 const THINKING_SCENARIO = `${SCENARIOS_DIR}/thinking.yaml`;
 const FILE_EDITS_SCENARIO = `${SCENARIOS_DIR}/file_edits.yaml`;
