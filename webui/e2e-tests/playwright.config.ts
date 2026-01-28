@@ -46,7 +46,12 @@ export default defineConfig({
      * The WAYLAND_DISPLAY environment variable is automatically set by wayland-run-test.sh
      * This configuration is ignored when running under X11 (DISPLAY) */
     launchOptions: {
-      args: process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : [],
+      args: [
+        // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
+        ...(process.env.CI ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+        // Wayland support
+        ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
+      ],
     },
   },
 
@@ -85,7 +90,12 @@ export default defineConfig({
           ? {
               launchOptions: {
                 executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
-                args: process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : [],
+                args: [
+                  // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
+                  ...(process.env.CI ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+                  // Wayland support
+                  ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
+                ],
               },
             }
           : {}),
@@ -124,6 +134,12 @@ export default defineConfig({
           ? {
               launchOptions: {
                 executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+                args: [
+                  // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
+                  ...(process.env.CI ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+                  // Wayland support
+                  ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
+                ],
               },
             }
           : {}),
@@ -153,6 +169,12 @@ export default defineConfig({
           ? {
               launchOptions: {
                 executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+                args: [
+                  // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
+                  ...(process.env.CI ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+                  // Wayland support
+                  ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
+                ],
               },
             }
           : {}),
