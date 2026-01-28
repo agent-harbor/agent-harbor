@@ -90,8 +90,72 @@ rec {
         #!/usr/bin/env bash
         set -e
 
-        # Find the disk matching our target size
-        diskToErase=$(diskutil list -plist | plutil -convert json -o - - -r | grep -B2 ${toString diskSize} | awk -F '"' '{print $4}' | tr -d '\n')
+        # Multi-layered disk detection for reliability across macOS versions
+        # Uses diskutil info for stable output format instead of fragile JSON grep
+        TARGET_SIZE=${toString diskSize}  # 50000000000
+        MIN_SIZE=$((TARGET_SIZE - 1073741824))  # -1GB tolerance
+        MAX_SIZE=$((TARGET_SIZE + 1073741824))  # +1GB tolerance
+
+        echo "Looking for disk with size ~$TARGET_SIZE bytes..."
+
+        # Find all physical disks
+        DISKS=$(diskutil list | grep '^/dev/disk[0-9]' | sed 's|/dev/||' | awk '{print $1}')
+
+        found_disk=""
+
+        for disk in $DISKS; do
+            echo "Checking $disk..."
+
+            # Extract size from "Total Size: ... (NNNNNN Bytes)" format
+            # This format is stable across macOS versions
+            disk_size=$(diskutil info "$disk" | grep "Total Size:" | grep -oE '\([0-9]+ Bytes\)' | grep -oE '[0-9]+')
+
+            if [ -z "$disk_size" ]; then
+                echo "  Skipping $disk: could not determine size"
+                continue
+            fi
+
+            echo "  $disk size: $disk_size bytes"
+
+            # Check size within tolerance
+            if [ "$disk_size" -lt "$MIN_SIZE" ] || [ "$disk_size" -gt "$MAX_SIZE" ]; then
+                echo "  Skipping $disk: size out of range"
+                continue
+            fi
+
+            # Validate: not virtual, not read-only, not removable
+            disk_info=$(diskutil info "$disk")
+
+            if echo "$disk_info" | grep -q "Virtual:.*Yes"; then
+                echo "  Skipping $disk: virtual disk"
+                continue
+            fi
+
+            if echo "$disk_info" | grep -q "Read-Only Media:.*Yes"; then
+                echo "  Skipping $disk: read-only"
+                continue
+            fi
+
+            if echo "$disk_info" | grep -q "Removable Media:.*Yes"; then
+                echo "  Skipping $disk: removable"
+                continue
+            fi
+
+            echo "  Found candidate: $disk"
+            found_disk="$disk"
+            break
+        done
+
+        if [ -z "$found_disk" ]; then
+            echo "ERROR: Could not find suitable disk to erase"
+            echo "Expected size: $TARGET_SIZE bytes (±1GB)"
+            echo "Available disks:"
+            diskutil list
+            exit 1
+        fi
+
+        diskToErase="$found_disk"
+        echo "Selected disk: $diskToErase"
 
         # Erase and format as APFS
         diskutil eraseDisk APFS "macOS" "/dev/$diskToErase"
