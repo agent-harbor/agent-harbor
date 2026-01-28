@@ -4,6 +4,7 @@
  */
 
 import Image from 'next/image';
+import Link from 'next/link';
 import { IconTwitter } from '../icons/Icon';
 import { xUrl } from '../../lib/constants';
 
@@ -24,6 +25,15 @@ export default function Footer() {
           <div className="mt-2">
             <span className="font-mono font-bold block text-white">Agent Harbor</span>
           </div>
+        </div>
+
+        <div className="flex items-center gap-6">
+          <Link
+            href="/support"
+            className="text-gray-300 hover:text-white transition-colors text-sm"
+          >
+            Support
+          </Link>
         </div>
 
         <div className="flex items-center gap-6">
