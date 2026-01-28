@@ -136,7 +136,7 @@ jobs:
         timeout-minutes: 5
 
       - name: Run E2E tests
-        run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh"
+        run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh --project=browser-tests"
         timeout-minutes: 5
 
       - name: Upload test results
