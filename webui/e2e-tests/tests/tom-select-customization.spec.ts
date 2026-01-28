@@ -13,10 +13,7 @@ import { test, expect, Locator, Page } from '@playwright/test';
  * this race condition, we call ts.open() directly via page.evaluate, which
  * is idempotent (calling open() when already open is a no-op).
  */
-async function openModelDropdown(
-  page: Page,
-  modelSelector: Locator,
-): Promise<Locator> {
+async function openModelDropdown(page: Page, modelSelector: Locator): Promise<Locator> {
   // Wait for Tom Select to be fully initialized
   await expect(modelSelector.locator('.ts-wrapper')).toBeVisible();
 

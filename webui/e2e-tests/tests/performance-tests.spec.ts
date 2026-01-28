@@ -78,25 +78,37 @@ async function captureWebVitals(page: Page) {
       // Set timeout to resolve after 5 seconds even if not all metrics captured
       setTimeout(() => resolve(results), 5000);
 
-      onFCP((metric: { value: number }) => {
-        results.fcp = metric.value;
-        checkComplete();
-      }, { reportAllChanges: true });
+      onFCP(
+        (metric: { value: number }) => {
+          results.fcp = metric.value;
+          checkComplete();
+        },
+        { reportAllChanges: true },
+      );
 
-      onLCP((metric: { value: number }) => {
-        results.lcp = metric.value;
-        checkComplete();
-      }, { reportAllChanges: true });
+      onLCP(
+        (metric: { value: number }) => {
+          results.lcp = metric.value;
+          checkComplete();
+        },
+        { reportAllChanges: true },
+      );
 
-      onTTFB((metric: { value: number }) => {
-        results.ttfb = metric.value;
-        checkComplete();
-      }, { reportAllChanges: true });
+      onTTFB(
+        (metric: { value: number }) => {
+          results.ttfb = metric.value;
+          checkComplete();
+        },
+        { reportAllChanges: true },
+      );
 
-      onCLS((metric: { value: number }) => {
-        results.cls = metric.value;
-        checkComplete();
-      }, { reportAllChanges: true });
+      onCLS(
+        (metric: { value: number }) => {
+          results.cls = metric.value;
+          checkComplete();
+        },
+        { reportAllChanges: true },
+      );
     });
   });
 

@@ -402,7 +402,11 @@ describe('LiveStore - Sessions live activity', () => {
       last_line: 'Found 42 matches',
       ts: '2025-01-27T10:00:01Z',
     });
-    expect(store.getLiveActivityLines('s1')).toEqual(['', 'Tool usage: grep', '  Found 42 matches']);
+    expect(store.getLiveActivityLines('s1')).toEqual([
+      '',
+      'Tool usage: grep',
+      '  Found 42 matches',
+    ]);
 
     // Tool execution completion with output
     sse.__emit({

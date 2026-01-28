@@ -215,9 +215,7 @@ export class TestContext {
         tenant_id: this.tenantId,
         project_id: this.projectId,
         url_pattern:
-          typeof config.urlPattern === 'string'
-            ? config.urlPattern
-            : config.urlPattern.value,
+          typeof config.urlPattern === 'string' ? config.urlPattern : config.urlPattern.value,
         response: {
           status: config.response.status,
           body: config.response.body,

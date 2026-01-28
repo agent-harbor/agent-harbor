@@ -182,7 +182,9 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
 
     it('test_context_window_color_green_zone: verifies green for 0-59%', () => {
       // Test at 0%
-      const zero = new ContextWindowIndicatorVM(createTestConfig({ inputTokens: 0, outputTokens: 0 }));
+      const zero = new ContextWindowIndicatorVM(
+        createTestConfig({ inputTokens: 0, outputTokens: 0 }),
+      );
       expect(zero.percentage).toBe(0);
       expect(zero.color).toBe('green');
 

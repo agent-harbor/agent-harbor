@@ -447,7 +447,10 @@ export class ScenarioRunner {
    */
   private executeBaseTimeDelta(deltaMs: number): void {
     this.doAdvanceTime(deltaMs);
-    this.logEvent('log', { message: `Time advanced by ${deltaMs}ms`, currentTime: this.currentTime });
+    this.logEvent('log', {
+      message: `Time advanced by ${deltaMs}ms`,
+      currentTime: this.currentTime,
+    });
   }
 
   /**

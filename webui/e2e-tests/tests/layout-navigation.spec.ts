@@ -4,7 +4,7 @@
  */
 
 import { test, expect } from '@playwright/test';
-import { MockServerClient, TestContext } from '../test-helpers/mock-server';
+import { MockServerClient } from '../test-helpers/mock-server';
 
 test.describe('Layout and Navigation Tests', () => {
   test('Simplified task-centric layout renders correctly', async ({ page }) => {
@@ -165,7 +165,11 @@ test.describe('Layout and Navigation Tests', () => {
     ]);
 
     // Navigate to task details page with retry for mock server rate limiting
-    await context.gotoWithMockData(page, '/tasks/content-session-1', '[data-testid="task-details"]');
+    await context.gotoWithMockData(
+      page,
+      '/tasks/content-session-1',
+      '[data-testid="task-details"]',
+    );
 
     // Verify key sections are present: Modified Files panel, Agent Activity, Chat Box
     // The task details page has a two-column layout with file list and diff viewer
@@ -195,7 +199,11 @@ test.describe('Layout and Navigation Tests', () => {
     await page.waitForLoadState('load');
 
     // Navigate to task details page with retry for mock server rate limiting
-    await context.gotoWithMockData(page, '/tasks/history-session-1', '[data-testid="task-details"]');
+    await context.gotoWithMockData(
+      page,
+      '/tasks/history-session-1',
+      '[data-testid="task-details"]',
+    );
 
     // Use browser back navigation
     await page.goBack();

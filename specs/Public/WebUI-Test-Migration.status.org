@@ -55,6 +55,7 @@
 
 *** Verification
     - test_name: catalog_exists
+      file: specs/Public/WebUI-Test-Migration.status.org
       description: Catalog document exists and covers all tests
       status: passing
 
@@ -85,26 +86,32 @@
 
 *** Verification
     - test_name: test_draft_status_transitions
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Tests all save status state transitions (Saved → Unsaved → Saving → Saved)
       status: passing
 
     - test_name: test_draft_status_error_recovery_cycle
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Tests error state and successful retry cycle (Error → Unsaved → Saved)
       status: passing
 
     - test_name: test_draft_autosave_debounce_500ms
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Tests 500ms debounce timer using TestClock
       status: passing
 
     - test_name: test_draft_autosave_request_invalidation_on_new_edit
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Tests that typing during save invalidates old request
       status: passing
 
     - test_name: test_draft_autosave_ignore_invalidated_response
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Tests that concurrent saves are prevented via request IDs
       status: passing
 
     - test_name: test_draft_autosave_concurrent_typing_no_truncation
+      file: webui/app/src/state/__tests__/draft-autosave-comprehensive.test.ts
       description: Tests that text is never truncated during rapid typing
       status: passing
 
@@ -502,14 +509,14 @@
     - test_name: just webui-test-e2e
       file: Justfile
       description: Verify E2E tests complete in under 30 seconds
-      status: deferred
+      status: pending
       reason: Custom reporter infrastructure issue (ENOENT directory race condition)
       recommendation: Fix reporters/minimal-reporter.ts path handling
 
     - test_name: just webui-test-all
       file: Justfile
       description: Verify full test suite completes in under 2 minutes
-      status: deferred
+      status: pending
       reason: Depends on E2E test measurements
 
 *** Implementation Details

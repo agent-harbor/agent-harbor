@@ -46,12 +46,12 @@ The Agent Harbor WebUI uses a multi-layered testing strategy with MVVM architect
 
 ### Layer Responsibilities
 
-| Layer | What it tests | Speed | Needs browser? |
-|-------|--------------|-------|----------------|
-| **Unit (ViewModel)** | State transitions, computed values, validation | <1s | No |
-| **Storybook Snapshots** | Visual rendering from hardcoded state | ~5s/story | Headless Chromium |
-| **Integration** | Multi-component flows, context wiring | ~2s | No (jsdom) |
-| **E2E (Playwright)** | Full browser behavior, CSS, navigation | ~10s | Yes |
+| Layer                   | What it tests                                  | Speed     | Needs browser?    |
+| ----------------------- | ---------------------------------------------- | --------- | ----------------- |
+| **Unit (ViewModel)**    | State transitions, computed values, validation | <1s       | No                |
+| **Storybook Snapshots** | Visual rendering from hardcoded state          | ~5s/story | Headless Chromium |
+| **Integration**         | Multi-component flows, context wiring          | ~2s       | No (jsdom)        |
+| **E2E (Playwright)**    | Full browser behavior, CSS, navigation         | ~10s      | Yes               |
 
 ## Testing Principles
 
@@ -91,17 +91,20 @@ The WebUI follows the same pattern:
 ### WebUI ViewModel Guidelines
 
 **A ViewModel must**:
+
 - Be a plain TypeScript class or set of exported functions with no framework dependencies
 - Accept all input through constructor/function parameters (no `useContext`, no `createSignal`)
 - Expose derived state as getters or computed properties
 - Be instantiable with hardcoded data in tests and stories
 
 **A View component must**:
+
 - Accept a ViewModel (or its state) as props
 - Contain no business logic beyond JSX conditional rendering
 - Not call APIs, subscribe to SSE, or manage timers directly
 
 **A Connected component** (optional wrapper):
+
 - Wires SolidJS context, signals, and side effects to a View component
 - This is the component used in the actual application
 - Not the target of Storybook stories (the underlying View is)
@@ -110,13 +113,13 @@ The WebUI follows the same pattern:
 
 The `viewmodel/` directory already contains pure ViewModels following this pattern:
 
-| ViewModel | File | Purpose |
-|-----------|------|---------|
+| ViewModel                  | File                                       | Purpose                                             |
+| -------------------------- | ------------------------------------------ | --------------------------------------------------- |
 | `ContextWindowIndicatorVM` | `viewmodel/context-window-indicator-vm.ts` | Token usage percentage, color coding, cost tracking |
-| `MessageComposerVM` | `viewmodel/message-composer-vm.ts` | Message input validation, submit state |
-| `ResponseStreamingVM` | `viewmodel/response-streaming-vm.ts` | Streaming response display state |
-| `FileContextSelectorVM` | `viewmodel/file-context-selector-vm.ts` | File attachment selection state |
-| `ToolConfigurationVM` | `viewmodel/tool-configuration-vm.ts` | Tool panel configuration state |
+| `MessageComposerVM`        | `viewmodel/message-composer-vm.ts`         | Message input validation, submit state              |
+| `ResponseStreamingVM`      | `viewmodel/response-streaming-vm.ts`       | Streaming response display state                    |
+| `FileContextSelectorVM`    | `viewmodel/file-context-selector-vm.ts`    | File attachment selection state                     |
+| `ToolConfigurationVM`      | `viewmodel/tool-configuration-vm.ts`       | Tool panel configuration state                      |
 
 Each has unit tests in `viewmodel/__tests__/` that verify state transitions with no browser or DOM.
 
@@ -126,13 +129,13 @@ Several components currently mix ViewModel logic with View rendering. These shou
 refactored to extract a pure ViewModel that can be tested independently and rendered
 in Storybook without context providers:
 
-| Component | Current Pattern | Needed ViewModel |
-|-----------|----------------|-----------------|
-| `SessionCard` | Props + 3 context providers | `SessionCardVM` — activity row computation, status display logic |
-| `DraftTaskCard` | `DraftCardStateProvider` context | `DraftCardVM` — validation, save status, prompt state |
-| `AgentActivity` | Inline computed values | `AgentActivityVM` — row formatting, overflow handling |
-| `TaskFeed` | Context-heavy orchestration | `TaskFeedVM` — section visibility, card ordering, keyboard focus |
-| `DiffViewer` | Inline file diff logic | `DiffViewerVM` — hunk parsing, line classification |
+| Component       | Current Pattern                  | Needed ViewModel                                                 |
+| --------------- | -------------------------------- | ---------------------------------------------------------------- |
+| `SessionCard`   | Props + 3 context providers      | `SessionCardVM` — activity row computation, status display logic |
+| `DraftTaskCard` | `DraftCardStateProvider` context | `DraftCardVM` — validation, save status, prompt state            |
+| `AgentActivity` | Inline computed values           | `AgentActivityVM` — row formatting, overflow handling            |
+| `TaskFeed`      | Context-heavy orchestration      | `TaskFeedVM` — section visibility, card ordering, keyboard focus |
+| `DiffViewer`    | Inline file diff logic           | `DiffViewerVM` — hunk parsing, line classification               |
 
 ## Storybook Testing Layer
 
@@ -144,6 +147,7 @@ SSE connections, or browser navigation. This is the WebUI equivalent of the TUI'
 snapshot tests.
 
 Each Storybook story:
+
 1. Creates a ViewModel (or props equivalent) with hardcoded state
 2. Renders the View component in isolation
 3. Produces a deterministic visual output that can be snapshot-tested
@@ -151,12 +155,14 @@ Each Storybook story:
 ### Existing Storybook Infrastructure
 
 The project already has Storybook configured:
+
 - **Framework**: `storybook-solidjs-vite` (SolidJS + Vite integration)
 - **Addons**: docs, a11y, storysource, designs
 - **Config**: `app/.storybook/main.ts`, `app/.storybook/preview.ts`
 - **Deployment**: Cloudflare Pages
 
 Two story files exist as reference implementations:
+
 - `components/common/Icon/Icon.stories.tsx` — 6 icon variants
 - `components/task-feed/session/SessionCard.stories.tsx` — 17 session state variants
 
@@ -209,18 +215,18 @@ Each component that has visual output should have stories covering:
 
 Listed in order of visual complexity and user-facing importance:
 
-| Priority | Component | Story Count (est.) | Notes |
-|----------|-----------|-------------------|-------|
-| P0 | `SessionCard` | 17 (exists) | Expand with ViewModel-based variants |
-| P0 | `DraftTaskCard` | ~10 | All draft states, validation errors, save status |
-| P0 | `AgentActivity` | ~8 | Row types, overflow, empty state |
-| P1 | `TaskFeed` | ~6 | Empty, single session, multiple sections |
-| P1 | `DiffViewer` | ~5 | Single file, multi-file, large diffs |
-| P1 | `Toast` | ~4 | Error, success, info, queue overflow |
-| P2 | `Navbar` | ~3 | Default, with breadcrumbs, collapsed |
-| P2 | `Footer` | ~2 | Default, expanded status |
-| P2 | `ChatBox` | ~5 | Empty, with messages, streaming |
-| P2 | `ContextWindowIndicator` | ~4 | Green/yellow/red, expanded tooltip |
+| Priority | Component                | Story Count (est.) | Notes                                            |
+| -------- | ------------------------ | ------------------ | ------------------------------------------------ |
+| P0       | `SessionCard`            | 17 (exists)        | Expand with ViewModel-based variants             |
+| P0       | `DraftTaskCard`          | ~10                | All draft states, validation errors, save status |
+| P0       | `AgentActivity`          | ~8                 | Row types, overflow, empty state                 |
+| P1       | `TaskFeed`               | ~6                 | Empty, single session, multiple sections         |
+| P1       | `DiffViewer`             | ~5                 | Single file, multi-file, large diffs             |
+| P1       | `Toast`                  | ~4                 | Error, success, info, queue overflow             |
+| P2       | `Navbar`                 | ~3                 | Default, with breadcrumbs, collapsed             |
+| P2       | `Footer`                 | ~2                 | Default, expanded status                         |
+| P2       | `ChatBox`                | ~5                 | Empty, with messages, streaming                  |
+| P2       | `ContextWindowIndicator` | ~4                 | Green/yellow/red, expanded tooltip               |
 
 ### Snapshot Testing with Storybook
 
@@ -232,12 +238,14 @@ just webui-test-storybook
 ```
 
 **How it works**:
+
 1. Storybook renders each story in headless Chromium
 2. A snapshot runner (e.g., `@storybook/test-runner` or Chromatic) captures screenshots
 3. Subsequent runs compare against stored baselines
 4. Differences are flagged as test failures requiring review
 
 **When to update snapshots**:
+
 - After intentional visual changes (new styles, layout adjustments)
 - After theme updates
 - Run `just webui-test-storybook --update` to accept new baselines
@@ -249,6 +257,7 @@ The existing `SessionCard.stories.tsx` wraps stories in context providers (`Sess
 that may trigger SSE subscriptions or other side effects.
 
 The migration path:
+
 1. Extract a `SessionCardView` component that accepts all data as props
 2. Keep the existing `SessionCard` as a Connected wrapper that reads from contexts
 3. Write stories against `SessionCardView` with pure ViewModel props
@@ -318,7 +327,9 @@ test('color transitions to yellow at 60%', () => {
 });
 
 test('toggleExpanded flips state', () => {
-  const vm = new ContextWindowIndicatorVM({ /* ... */ });
+  const vm = new ContextWindowIndicatorVM({
+    /* ... */
+  });
   expect(vm.isExpanded).toBe(false);
   vm.toggleExpanded();
   expect(vm.isExpanded).toBe(true);
@@ -326,6 +337,7 @@ test('toggleExpanded flips state', () => {
 ```
 
 **Best Practices**:
+
 - Instantiate ViewModels with hardcoded state — no mocks needed
 - Test every state transition path (each method call that changes state)
 - Test computed properties and derived values
@@ -345,6 +357,7 @@ without any ViewModel or UI concerns.
 **Location**: `e2e-tests/tests/`
 
 **Example**: E2E test with mock server
+
 ```typescript
 import { test, expect } from '@playwright/test';
 import { MockServerClient } from '../test-helpers/mock-server';
@@ -380,6 +393,7 @@ test('displays running sessions in task feed', async ({ page }) => {
 ```
 
 **Best Practices**:
+
 - Use `MockServerClient` for all test data setup
 - Create unique `TestContext` per test
 - Always call `context.cleanup()` in cleanup/finally
@@ -433,16 +447,19 @@ webui/
 ## Running Tests
 
 ### Unit Tests
+
 ```bash
 just webui-test-unit
 ```
 
 ### E2E Tests
+
 ```bash
 just webui-test-e2e
 ```
 
 ### All Tests
+
 ```bash
 just webui-test
 ```
@@ -452,6 +469,7 @@ just webui-test
 ### Creating Test Data
 
 **Simple Approach** (recommended):
+
 ```typescript
 await context.setSessionsState([
   {
@@ -491,6 +509,7 @@ test.describe.parallel('Session Management', () => {
 ```
 
 **How Isolation Works**:
+
 1. Each test calls `createTestContext(testName)`
 2. Unique `tenant_id` generated: `test-{testName}-{timestamp}`
 3. All mock data scoped to this tenant
@@ -555,6 +574,7 @@ test('example', async ({ page }) => {
 ## Migration from Old Tests
 
 ### Before (Global Setup)
+
 ```typescript
 // global-setup.ts - pre-populates 5 sessions for ALL tests
 await createSessions([...]);
@@ -569,6 +589,7 @@ test('displays sessions', async ({ page }) => {
 **Problems**: All tests share same data, can't run in parallel
 
 ### After (Isolated Contexts)
+
 ```typescript
 test('displays specific session', async ({ page }) => {
   const context = mockServer.createTestContext('my-test');
@@ -583,8 +604,7 @@ test('displays specific session', async ({ page }) => {
 
   await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`);
 
-  await expect(page.locator('[data-testid="task-card"]'))
-    .toContainText('Specific test scenario');
+  await expect(page.locator('[data-testid="task-card"]')).toContainText('Specific test scenario');
 
   await context.cleanup();
 });
@@ -597,6 +617,7 @@ test('displays specific session', async ({ page }) => {
 ### Mock Data Not Appearing
 
 **Solutions**:
+
 1. Verify `context.getQueryParams()` is used in page URL
 2. Check mock server logs for errors
 3. Ensure `await context.setSessionsState()` completes before navigation
@@ -604,6 +625,7 @@ test('displays specific session', async ({ page }) => {
 ### Parallel Test Conflicts
 
 **Solutions**:
+
 1. Ensure each test calls `createTestContext()` with unique name
 2. Always call `context.cleanup()` after each test
 3. Don't share TestContext between tests
@@ -612,17 +634,17 @@ test('displays specific session', async ({ page }) => {
 
 When adding or modifying a feature, use this guide to determine which test layer to use:
 
-| Scenario | Test Layer | Example |
-|----------|-----------|---------|
-| State transition logic | **ViewModel unit test** | "Draft save status changes from 'saving' to 'saved' after timeout" |
-| Visual appearance from known state | **Storybook story** | "SessionCard with 3 activity rows looks correct" |
-| All visual variants of a component | **Storybook stories** | "SessionCard in each of 8 status states" |
-| Component wiring with contexts | **Integration test** | "SessionCard reads from SessionContext correctly" |
-| CSS layout, pixel heights | **E2E (Playwright)** | "Task cards have fixed 180px height" |
-| Browser storage, navigation | **E2E (Playwright)** | "LocalStorage persists draft between reloads" |
-| Accessibility (real screen reader) | **E2E (Playwright)** | "ARIA roles and keyboard focus order" |
-| Full-page visual regression | **E2E (Playwright)** | "Main page layout matches baseline screenshot" |
-| SSE-driven state transitions | **Scenario test (YAML)** | "Session status changes from queued→running via SSE event" |
+| Scenario                           | Test Layer               | Example                                                            |
+| ---------------------------------- | ------------------------ | ------------------------------------------------------------------ |
+| State transition logic             | **ViewModel unit test**  | "Draft save status changes from 'saving' to 'saved' after timeout" |
+| Visual appearance from known state | **Storybook story**      | "SessionCard with 3 activity rows looks correct"                   |
+| All visual variants of a component | **Storybook stories**    | "SessionCard in each of 8 status states"                           |
+| Component wiring with contexts     | **Integration test**     | "SessionCard reads from SessionContext correctly"                  |
+| CSS layout, pixel heights          | **E2E (Playwright)**     | "Task cards have fixed 180px height"                               |
+| Browser storage, navigation        | **E2E (Playwright)**     | "LocalStorage persists draft between reloads"                      |
+| Accessibility (real screen reader) | **E2E (Playwright)**     | "ARIA roles and keyboard focus order"                              |
+| Full-page visual regression        | **E2E (Playwright)**     | "Main page layout matches baseline screenshot"                     |
+| SSE-driven state transitions       | **Scenario test (YAML)** | "Session status changes from queued→running via SSE event"         |
 
 **Rule of thumb**: If the test doesn't need a browser, it shouldn't use Playwright.
 If it doesn't need context providers, it should be a Storybook story or unit test.

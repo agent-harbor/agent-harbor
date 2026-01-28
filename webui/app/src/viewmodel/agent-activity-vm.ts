@@ -59,9 +59,9 @@ export interface AgentEvent {
 
 /** Icon character for each event type. */
 const EVENT_ICONS: Record<AgentEvent['type'], string> = {
-  thinking: '\u{1F4AD}',   // 💭
-  tool: '\u{1F527}',       // 🔧
-  file_edit: '\u{1F4DD}',  // 📝
+  thinking: '\u{1F4AD}', // 💭
+  tool: '\u{1F527}', // 🔧
+  file_edit: '\u{1F4DD}', // 📝
 };
 
 /**

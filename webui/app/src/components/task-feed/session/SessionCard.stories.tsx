@@ -33,8 +33,7 @@ import {
 const createViewProps = (overrides?: Partial<SessionCardViewProps>): SessionCardViewProps => {
   const sessionId = overrides?.sessionId ?? 'test-session-1';
   const sessionStatus = overrides?.sessionStatus ?? 'running';
-  const prompt =
-    overrides?.prompt ?? 'Implement new authentication feature with OAuth2 support';
+  const prompt = overrides?.prompt ?? 'Implement new authentication feature with OAuth2 support';
   const repoUrl = 'https://github.com/example/project.git';
   const createdAtIso = overrides?.createdAtIso ?? '2026-01-26T10:00:00Z';
   const statusInfo = getStatusDisplayInfo(sessionStatus);
@@ -122,11 +121,7 @@ export const ActiveWithOneActivityRow: Story = {
 export const ActiveWithTwoActivityRows: Story = {
   args: createViewProps({
     sessionStatus: 'running',
-    activityLines: [
-      '',
-      'Thoughts: Need to search for authentication code',
-      'Tool usage: grep',
-    ],
+    activityLines: ['', 'Thoughts: Need to search for authentication code', 'Tool usage: grep'],
     canStop: true,
     canCancel: true,
   }),
@@ -189,11 +184,7 @@ export const PausedSession: Story = {
   args: createViewProps({
     prompt: 'Refactor database queries',
     sessionStatus: 'paused',
-    activityLines: [
-      '',
-      'Thoughts: Analyzing current query patterns',
-      'Tool usage: grep',
-    ],
+    activityLines: ['', 'Thoughts: Analyzing current query patterns', 'Tool usage: grep'],
     canStop: true,
     canCancel: true,
   }),

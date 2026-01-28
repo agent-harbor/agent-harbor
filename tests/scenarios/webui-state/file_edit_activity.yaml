@@ -12,7 +12,6 @@ description: |
   Emits two file edit events and verifies that each produces a
   formatted activity row with path and line counts.
 tags: [webui, state, activity, file-edit]
-
 timeline:
   - sessionStart:
       sessionId: 'edit-session'
@@ -26,7 +25,7 @@ timeline:
       linesRemoved: 3
 
   - assert:
-      description: "First file edit produces formatted row"
+      description: 'First file edit produces formatted row'
       session:
         id: 'edit-session'
         activityRowCount: 1
@@ -42,7 +41,7 @@ timeline:
       linesRemoved: 0
 
   - assert:
-      description: "Second file edit adds another row"
+      description: 'Second file edit adds another row'
       session:
         id: 'edit-session'
         activityRowCount: 2

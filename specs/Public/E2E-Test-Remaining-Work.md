@@ -3,6 +3,7 @@
 ## Current State
 
 Successfully completed:
+
 - ✅ Fixed TypeScript strict mode errors (commit 2b6f2c12)
 - ✅ Migrated 1 test to unit tests (commit 52cd1e6f)
 - ✅ Removed 10 redundant E2E tests (commit 878768f1)
@@ -20,6 +21,7 @@ Successfully completed:
 All failures are related to **missing mock session data**:
 
 ### Session Card Tests (7 tests)
+
 1. "all metadata fits on single line" - Needs session with metadata
 2. "active session cards always show exactly 3 activity rows" - Needs session with activity
 3. "Active session cards subscribe to SSE and display live updates" - Needs active session
@@ -29,10 +31,12 @@ All failures are related to **missing mock session data**:
 7. "test_visual_diff_viewer" - Needs session with file diffs
 
 ### Accessibility Tests (2 tests)
+
 8. "arrow key navigation is announced to screen readers" - Needs sessions to navigate to
 9. "selected task state is announced" - Needs sessions to select
 
 ### Performance Test (1 test)
+
 10. "test_perf_tti_under_2s_3g_fast" - TTI threshold may need adjustment
 
 ## Root Cause Analysis
@@ -51,14 +55,18 @@ The mock server scenario-based approach creates challenges for E2E testing:
 Implement comprehensive mock data fixtures as outlined in E2E-Test-Migration-Report.md:
 
 ### Option A: Enhanced Scenario Approach
+
 Modify the Rust mock server to support "initial state" scenarios that:
+
 - Pre-populate sessions on server start
 - Provide sessions in various states (running, completed, paused)
 - Include realistic activity events and metadata
 - Support SSE event streaming for live updates
 
 ### Option B: Mock Server State Injection
+
 Add an endpoint to the mock server like POST `/api/v1/__test__/state` that accepts:
+
 ```json
 {
   "sessions": [
@@ -74,7 +82,9 @@ Add an endpoint to the mock server like POST `/api/v1/__test__/state` that accep
 ```
 
 ### Option C: Test-Specific Fixtures
+
 Create per-test fixtures that set up required state before each test:
+
 - Use Playwright's `page.route()` to mock API responses
 - Provide consistent test data for each test scenario
 - Simplest to implement but requires more test code
@@ -88,6 +98,7 @@ Create per-test fixtures that set up required state before each test:
    - If Option C: Create test fixture helpers
 
 3. **Create test fixtures**:
+
    ```typescript
    // Example fixture structure
    const mockSessions = {
@@ -98,11 +109,15 @@ Create per-test fixtures that set up required state before each test:
        vcs: { repo_url: 'https://github.com/test/repo', branch: 'feature/auth' },
        recent_events: [
          { type: 'thinking', thought: 'Analyzing code', ts: '...' },
-         { type: 'tool_execution', tool_name: 'edit', last_line: 'Editing file...', ts: '...' }
-       ]
+         { type: 'tool_execution', tool_name: 'edit', last_line: 'Editing file...', ts: '...' },
+       ],
      },
-     completed: { /* ... */ },
-     paused: { /* ... */ }
+     completed: {
+       /* ... */
+     },
+     paused: {
+       /* ... */
+     },
    };
    ```
 
@@ -113,6 +128,7 @@ Create per-test fixtures that set up required state before each test:
 ## Performance Test Note
 
 The TTI test threshold of 4000ms (set in commit 62c7fb00) may still be too aggressive for some CI environments. Consider:
+
 - Increasing threshold to 5000ms
 - Running performance tests separately (not in regular CI)
 - Using dedicated performance monitoring tools (Lighthouse CI)

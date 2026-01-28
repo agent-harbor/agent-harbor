@@ -163,6 +163,7 @@ pub struct Expectation {
 Set up a request/response expectation.
 
 **Request Body:**
+
 ```json
 {
   "tenant_id": "test-tenant-123",
@@ -197,6 +198,7 @@ Set up a request/response expectation.
 ```
 
 **Response:**
+
 ```json
 {
   "expectation_id": "exp-uuid",
@@ -209,6 +211,7 @@ Set up a request/response expectation.
 Initialize stateful resources (sessions, drafts).
 
 **Request Body:**
+
 ```json
 {
   "tenant_id": "test-tenant-123",
@@ -247,6 +250,7 @@ Initialize stateful resources (sessions, drafts).
 ```
 
 **Response:**
+
 ```json
 {
   "sessions_created": 1,
@@ -259,10 +263,12 @@ Initialize stateful resources (sessions, drafts).
 Clear all mocks and state for a tenant.
 
 **Query Parameters:**
+
 - `tenant_id`: Required
 - `project_id`: Optional
 
 **Response:**
+
 ```json
 {
   "expectations_removed": 5,
@@ -276,11 +282,13 @@ Clear all mocks and state for a tenant.
 Retrieve captured requests for verification.
 
 **Query Parameters:**
+
 - `tenant_id`: Required
 - `url_pattern`: Optional filter
 - `method`: Optional filter
 
 **Response:**
+
 ```json
 {
   "requests": [
@@ -470,7 +478,12 @@ test('test_visual_active_session_card', async ({ page }) => {
       },
       recent_events: [
         { type: 'thinking', thought: 'Planning implementation', ts: Date.now() - 3000 },
-        { type: 'tool_execution', tool_name: 'write', last_line: 'Writing theme.css', ts: Date.now() - 2000 },
+        {
+          type: 'tool_execution',
+          tool_name: 'write',
+          last_line: 'Writing theme.css',
+          ts: Date.now() - 2000,
+        },
         { type: 'tool_output', tool_name: 'write', output: 'File written', ts: Date.now() - 1000 },
       ],
     },
@@ -509,6 +522,7 @@ test.describe.parallel('Session Management', () => {
 ## Implementation Phases
 
 ### Phase 1: Rust Mock Control API
+
 - [ ] Create `mock_control.rs` module
 - [ ] Implement `MockStore` with tenant isolation
 - [ ] Add `/__mock__/expect` endpoint
@@ -518,6 +532,7 @@ test.describe.parallel('Session Management', () => {
 - [ ] Integrate with `SessionStore` and `DraftStore`
 
 ### Phase 2: TypeScript Test Helpers
+
 - [ ] Create `test-helpers/mock-server.ts`
 - [ ] Implement `MockServerClient` class
 - [ ] Implement `TestContext` class
@@ -525,6 +540,7 @@ test.describe.parallel('Session Management', () => {
 - [ ] Add response configuration builders
 
 ### Phase 3: Test Migration
+
 - [ ] Update `global-setup.ts` (no longer needed)
 - [ ] Migrate failing session card tests
 - [ ] Migrate accessibility tests
@@ -532,6 +548,7 @@ test.describe.parallel('Session Management', () => {
 - [ ] Migrate SSE tests
 
 ### Phase 4: Documentation
+
 - [ ] Document API in this file
 - [ ] Create `WebUI-Testing-Architecture.md`
 - [ ] Add example tests to README

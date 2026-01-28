@@ -40,8 +40,7 @@ const createViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardView
     prompt,
     truncatedPrompt: overrides?.truncatedPrompt ?? truncateDraftPrompt(prompt),
     isPromptEmpty: overrides?.isPromptEmpty ?? prompt.trim().length === 0,
-    promptPlaceholder:
-      overrides?.promptPlaceholder ?? 'Describe what you want the agent to do...',
+    promptPlaceholder: overrides?.promptPlaceholder ?? 'Describe what you want the agent to do...',
     saveStatus,
     saveStatusText: overrides?.saveStatusText ?? saveStatusInfo.text,
     saveStatusIcon: overrides?.saveStatusIcon ?? saveStatusInfo.icon,
@@ -50,7 +49,9 @@ const createViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardView
     agentSelections,
     hasAgentsSelected: overrides?.hasAgentsSelected ?? totalInstances > 0,
     totalAgentInstances: overrides?.totalAgentInstances ?? totalInstances,
-    agentSummary: overrides?.agentSummary ?? (totalInstances > 0 ? `${totalInstances} instances` : 'No agents selected'),
+    agentSummary:
+      overrides?.agentSummary ??
+      (totalInstances > 0 ? `${totalInstances} instances` : 'No agents selected'),
     selectedRepository: overrides?.selectedRepository ?? null,
     selectedBranch: overrides?.selectedBranch ?? '',
     canSubmit,
