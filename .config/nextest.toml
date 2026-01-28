@@ -66,6 +66,7 @@ test-group = 'agentfs'
 #   - e2e_all_agents_* (combined real agent tests)
 #   - test_workspace_* (REST workspace mode tests)
 #   - e2e_session_file_*, e2e_mock_agent_session_* (session writer tests using LocalTaskHarness)
+#   - e2e_expected_events_*, e2e_proxy_chain_expected_events_* (expected events integration tests)
 filter = '''
 test(access_point_merges_models_with_prefixes)
 | test(acp_daemon_auto_spawns_and_routes)
@@ -89,6 +90,8 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & test(/local_task_harness/)
 | package(acp-client-runs-scenario) & test(/_combined_/)
 | package(acp-client-runs-scenario) & test(/test_workspace_/)
+| package(acp-client-runs-scenario) & test(/e2e_expected_events_/)
+| package(acp-client-runs-scenario) & test(/e2e_proxy_chain_expected_events_/)
 '''
 test-group = 'access-point-daemons'
 
@@ -154,6 +157,8 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & test(/local_task_harness/)
 | package(acp-client-runs-scenario) & test(/_combined_/)
 | package(acp-client-runs-scenario) & test(/test_workspace_/)
+| package(acp-client-runs-scenario) & test(/e2e_expected_events_/)
+| package(acp-client-runs-scenario) & test(/e2e_proxy_chain_expected_events_/)
 '''
 test-group = 'access-point-daemons'
 
