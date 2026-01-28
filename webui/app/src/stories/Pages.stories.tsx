@@ -23,10 +23,8 @@ import { For, Show } from 'solid-js';
 import { Router } from '@solidjs/router';
 
 import { Navbar } from '../components/layout/Navbar';
-import { Footer } from '../components/layout/Footer';
 import { SessionCardView } from '../components/task-feed/session/SessionCardView';
 import { DraftTaskCardView } from '../components/task-feed/draft/DraftTaskCardView';
-import { TaskFeedHeader } from '../components/task-feed/TaskFeedHeader';
 import { BreadcrumbProvider } from '../contexts/BreadcrumbContext';
 import type { SessionCardViewProps } from '../viewmodel/session-card-vm';
 import type { DraftCardViewProps } from '../viewmodel/draft-card-vm';

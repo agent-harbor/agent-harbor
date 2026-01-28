@@ -21,7 +21,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { createContext, createSignal, useContext, type Component, type JSX } from 'solid-js';
+import { createContext, createSignal, type Component, type JSX } from 'solid-js';
 
 import { Footer } from './Footer';
 import type { FocusState } from '../../state/types';
@@ -38,7 +38,7 @@ import type { FocusState } from '../../state/types';
  */
 const MockDraftContext = createContext<any>();
 
-const MockDraftProvider: Component<{ children: JSX.Element }> = props => {
+const _MockDraftProvider: Component<{ children: JSX.Element }> = props => {
   const value = {
     createDraft: async () => {
       console.log('[Footer story] createDraft called (mock)');
@@ -68,14 +68,16 @@ const MockDraftProvider: Component<{ children: JSX.Element }> = props => {
  */
 const MockFocusContext = createContext<any>();
 
-const MockFocusProvider: Component<{
+const _MockFocusProvider: Component<{
   children: JSX.Element;
   focusedElement?: FocusState['focusedElement'];
   focusedDraftAgentCount?: number;
 }> = props => {
   const [focusState] = createSignal<FocusState>({
     focusedElement: props.focusedElement ?? 'none',
-    focusedDraftAgentCount: props.focusedDraftAgentCount,
+    ...(props.focusedDraftAgentCount !== undefined && {
+      focusedDraftAgentCount: props.focusedDraftAgentCount,
+    }),
   });
 
   const value = {
@@ -157,7 +159,9 @@ export const DefaultFooter: Story = {
     (Story: () => any) => {
       // Dynamically import and wrap with real providers at render time.
       // We lazy-import to avoid circular dependency issues.
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { FocusProvider } = require('../../contexts/FocusContext');
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { DraftProvider } = require('../../contexts/DraftContext');
       return (
         <FocusProvider>

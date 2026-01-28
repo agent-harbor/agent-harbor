@@ -15,7 +15,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { ToastContainer, type Toast } from './Toast';
+import { ToastContainer } from './Toast';
 
 export default {
   title: 'Components/UI/Toast',

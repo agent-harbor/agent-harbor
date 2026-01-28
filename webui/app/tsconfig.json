@@ -37,6 +37,7 @@
     "**/__tests__/**",
     "dist/**",
     ".vinxi/**",
+    "storybook-static/**",
     "node_modules/**"
   ]
 }

@@ -11,9 +11,11 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { AgentActivityView } from './AgentActivityView';
-import type { AgentActivityViewProps } from '../../viewmodel/agent-activity-vm';
-import { AgentActivityVM } from '../../viewmodel/agent-activity-vm';
-import type { AgentEvent } from '../../viewmodel/agent-activity-vm';
+import {
+  AgentActivityVM,
+  type AgentActivityViewProps,
+  type AgentEvent,
+} from '../../viewmodel/agent-activity-vm';
 
 // =============================================================================
 // Helper to build view props from events
@@ -29,7 +31,10 @@ const createViewProps = (
   events: AgentEvent[],
   maxVisibleRows?: number,
 ): AgentActivityViewProps => {
-  const vm = new AgentActivityVM({ events, maxVisibleRows });
+  const vm = new AgentActivityVM({
+    events,
+    ...(maxVisibleRows !== undefined && { maxVisibleRows }),
+  });
   return vm.viewProps;
 };
 
