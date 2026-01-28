@@ -10,7 +10,9 @@ use ah_tui::settings::{KeyboardOperation, Settings};
 use ah_tui::view_model::autocomplete::{MenuContext, Trigger};
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, MouseAction, ViewModel};
+use ah_workflows::{WorkflowCommand, WorkflowCommandSource};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::time::Instant;
 use tempfile::TempDir;
 
 struct PathFixture {
@@ -78,6 +80,29 @@ async fn prepare_path_autocomplete(vm: &mut ViewModel, _fixture: &PathFixture, t
     card.description = tui_textarea::TextArea::default();
 
     for ch in typed.chars() {
+        card.description.insert_char(ch);
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+}
+
+async fn prepare_command_palette(vm: &mut ViewModel, workflows: Vec<WorkflowCommand>, query: &str) {
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card");
+    card.description = tui_textarea::TextArea::default();
+
+    {
+        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        cache_state.workflows = Some(workflows);
+        cache_state.workflows_refresh_in_progress = false;
+        cache_state.workflows_last_update = Some(Instant::now());
+    }
+
+    let text = format!("`{}", query);
+    for ch in text.chars() {
         card.description.insert_char(ch);
         vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
     }
@@ -236,6 +261,82 @@ fn workspace_terms_autocomplete_does_not_trigger_after_backtick() {
         vm.autocomplete.ghost_state().is_none(),
         "workspace terms ghost text should not appear for tokens starting with backtick"
     );
+}
+
+#[tokio::test]
+async fn command_palette_opens_and_lists_workflows() {
+    let mut vm = common::build_view_model();
+    let workflows = vec![
+        WorkflowCommand {
+            name: "alpha".to_string(),
+            source: WorkflowCommandSource::Path,
+            description: Some("Alpha workflow".to_string()),
+        },
+        WorkflowCommand {
+            name: "bravo".to_string(),
+            source: WorkflowCommandSource::Path,
+            description: None,
+        },
+    ];
+
+    prepare_command_palette(&mut vm, workflows, "").await;
+
+    let state = vm
+        .autocomplete
+        .menu_state()
+        .expect("command palette should open after backtick trigger");
+
+    assert_eq!(
+        state.context,
+        MenuContext::Trigger(Trigger::Backtick),
+        "command palette should use the backtick trigger context"
+    );
+
+    let labels: Vec<_> = state.results.iter().map(|m| m.item.label.as_str()).collect();
+    assert!(
+        labels.contains(&"alpha") && labels.contains(&"bravo"),
+        "command palette should list cached workflow commands"
+    );
+}
+
+#[tokio::test]
+async fn command_palette_commit_wraps_selection_in_backticks() {
+    let mut vm = common::build_view_model();
+    let workflows = vec![
+        WorkflowCommand {
+            name: "bravo".to_string(),
+            source: WorkflowCommandSource::Path,
+            description: Some("Bravo workflow".to_string()),
+        },
+        WorkflowCommand {
+            name: "alpha".to_string(),
+            source: WorkflowCommandSource::Path,
+            description: None,
+        },
+    ];
+
+    prepare_command_palette(&mut vm, workflows, "br").await;
+
+    let state = vm
+        .autocomplete
+        .menu_state()
+        .expect("command palette should open for backtick trigger");
+    assert_eq!(
+        state.context,
+        MenuContext::Trigger(Trigger::Backtick),
+        "backtick trigger should drive command palette context"
+    );
+
+    vm.perform_mouse_action(MouseAction::AutocompleteSelect(0));
+
+    assert!(
+        !vm.autocomplete.is_open(),
+        "command palette should close after committing a selection"
+    );
+
+    let card = vm.draft_cards.first().expect("draft card should exist");
+    let text = card.description.lines().join("\n");
+    assert_eq!(text, "`bravo`");
 }
 
 #[tokio::test]

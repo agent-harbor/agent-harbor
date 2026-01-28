@@ -208,8 +208,7 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 
 #### Candidate set
 
-- Commands surfaced by the palette come from the CLI’s **command tree** plus **plugin-provided commands** (always enabled).
-- If a plugin defines a command that conflicts with a core command, **core overrides plugin**.
+- Commands surfaced by the palette come from asking the user’s shell for shell-driven completion.
 - Insertions always use **canonical command tokens** (aliases are not inserted).
 
 #### Matching & ranking

@@ -16,7 +16,7 @@ use ah_core::{
     WorkspaceTermsEnumerator,
 };
 use ah_repo::VcsRepo;
-use ah_workflows::WorkspaceWorkflowsEnumerator;
+use ah_workflows::{WorkflowCommand, WorkspaceWorkflowsEnumerator};
 use anyhow::Result;
 
 pub const MAX_RESULTS: usize = 50_000; // High ceiling to allow full navigation through large result sets
@@ -33,12 +33,15 @@ const FILE_LOOKUP_MAX_TRIGRAMS: usize = 6;
 const FILE_LOOKUP_CANDIDATE_CAP: usize = 1_500;
 const FILE_LOOKUP_RESULTS: usize = 25;
 const FILE_LOOKUP_BASENAME_BONUS: u32 = 32;
+const WORKFLOW_REFRESH_INTERVAL: Duration = Duration::from_millis(5_000);
+const COMMAND_RESULTS: usize = 10;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Trigger {
     Slash,
     Tilde,
     At,
+    Backtick,
 }
 
 impl Trigger {
@@ -47,6 +50,7 @@ impl Trigger {
             Trigger::Slash => '/',
             Trigger::Tilde => '~',
             Trigger::At => '@',
+            Trigger::Backtick => '`',
         }
     }
 
@@ -54,6 +58,7 @@ impl Trigger {
         match self {
             Trigger::Slash | Trigger::Tilde => "Path",
             Trigger::At => "File",
+            Trigger::Backtick => "Command",
         }
     }
 }
@@ -77,7 +82,7 @@ impl MenuContext {
             // For absolute-path completion, the completion label already includes `/...` or `~...`.
             // Showing the trigger as a separate prefix would render as "/ /usr" or "~ ~/foo".
             MenuContext::Trigger(Trigger::At) => Some('@'),
-            MenuContext::Trigger(Trigger::Slash | Trigger::Tilde) => None,
+            MenuContext::Trigger(Trigger::Slash | Trigger::Tilde | Trigger::Backtick) => None,
             MenuContext::WorkspaceTerms => None,
         }
     }
@@ -188,7 +193,7 @@ pub struct InlineAutocomplete {
 #[derive(Clone, Debug)]
 pub struct CacheState {
     pub files_index: Option<Arc<WorkspaceIndex>>,
-    pub workflows: Option<Vec<String>>,
+    pub workflows: Option<Vec<WorkflowCommand>>,
     pub files_refresh_in_progress: bool,
     pub workflows_refresh_in_progress: bool,
     pub files_last_update: Option<Instant>,
@@ -400,6 +405,16 @@ impl InlineAutocomplete {
                         (Some(_), Some(last)) => last.elapsed() >= FILE_LOOKUP_REFRESH_INTERVAL,
                     }
                 }
+                Trigger::Backtick => {
+                    if state.workflows_refresh_in_progress {
+                        return;
+                    }
+                    match (state.workflows.as_ref(), state.workflows_last_update) {
+                        (None, _) => true,
+                        (Some(_), None) => true,
+                        (Some(_), Some(last)) => last.elapsed() >= WORKFLOW_REFRESH_INTERVAL,
+                    }
+                }
                 Trigger::Slash | Trigger::Tilde => false,
             }
         };
@@ -441,6 +456,37 @@ impl InlineAutocomplete {
                     state.files_index = Some(files);
                     state.files_refresh_in_progress = false;
                     state.files_last_update = Some(Instant::now());
+                }
+            }
+            Trigger::Backtick => {
+                {
+                    let mut state = cache_state.lock().unwrap();
+                    if state.workflows_refresh_in_progress {
+                        return;
+                    }
+                    state.workflows_refresh_in_progress = true;
+                }
+
+                let enumerator = Arc::clone(&self.dependencies.workspace_workflows);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let workflows =
+                            enumerator.enumerate_workflow_commands().await.unwrap_or_default();
+                        let mut state = cache_state.lock().unwrap();
+                        state.workflows = Some(workflows);
+                        state.workflows_refresh_in_progress = false;
+                        state.workflows_last_update = Some(Instant::now());
+                    });
+                } else if let Ok(rt) = tokio::runtime::Runtime::new() {
+                    let workflows =
+                        rt.block_on(enumerator.enumerate_workflow_commands()).unwrap_or_default();
+                    let mut state = cache_state.lock().unwrap();
+                    state.workflows = Some(workflows);
+                    state.workflows_refresh_in_progress = false;
+                    state.workflows_last_update = Some(Instant::now());
+                } else {
+                    let mut state = cache_state.lock().unwrap();
+                    state.workflows_refresh_in_progress = false;
                 }
             }
             Trigger::Slash | Trigger::Tilde => {}
@@ -619,6 +665,9 @@ impl InlineAutocomplete {
         if trigger == Trigger::At {
             self.start_cache_refresh_for(Trigger::At);
         }
+        if trigger == Trigger::Backtick {
+            self.start_cache_refresh_for(Trigger::Backtick);
+        }
 
         let cache_changed = {
             let state = self.cache_state.lock().unwrap();
@@ -628,6 +677,12 @@ impl InlineAutocomplete {
                         .files_last_update
                         .is_some_and(|update_time| update_time.elapsed().as_millis() < 100)
                         && !state.files_refresh_in_progress
+                }
+                Trigger::Backtick => {
+                    state
+                        .workflows_last_update
+                        .is_some_and(|update_time| update_time.elapsed().as_millis() < 100)
+                        && !state.workflows_refresh_in_progress
                 }
                 Trigger::Slash | Trigger::Tilde => false,
             }
@@ -1065,6 +1120,7 @@ impl InlineAutocomplete {
         if let Some(last_time) = self.vm.last_query_time {
             let debounce = match self.vm.context {
                 Some(MenuContext::Trigger(Trigger::At)) => FILE_LOOKUP_QUERY_DEBOUNCE,
+                Some(MenuContext::Trigger(Trigger::Backtick)) => FILE_LOOKUP_QUERY_DEBOUNCE,
                 Some(MenuContext::Trigger(_)) => DEFAULT_QUERY_DEBOUNCE,
                 _ => DEFAULT_QUERY_DEBOUNCE,
             };
@@ -1097,7 +1153,10 @@ impl InlineAutocomplete {
         // If the last accepted token in trigger mode matches the current token exactly,
         // do not re-open suggestions while the cursor is still positioned on that token.
         // (prevents accept → space → backspace from re-opening).
-        if matches!(trigger, Trigger::Slash | Trigger::Tilde | Trigger::At) {
+        if matches!(
+            trigger,
+            Trigger::Slash | Trigger::Tilde | Trigger::At | Trigger::Backtick
+        ) {
             let typed_prefix = format!("{}{}", trigger.as_char(), needle);
             if self
                 .last_accepted_trigger_token
@@ -1135,6 +1194,57 @@ impl InlineAutocomplete {
                 self.show_or_hide_menu();
                 return;
             }
+        }
+
+        if trigger == Trigger::Backtick {
+            let workflows = {
+                let cache_state = self.cache_state.lock().unwrap();
+                cache_state.workflows.clone()
+            };
+
+            let Some(workflows) = workflows else {
+                self.vm.open = false;
+                self.vm.results.clear();
+                let _ = self.set_ghost_state(None);
+                return;
+            };
+
+            let previous_selected_id =
+                self.vm.results.get(self.vm.selected).map(|item| item.item.id.clone());
+
+            let mut results: Vec<ScoredMatch> = workflows
+                .into_iter()
+                .filter(|wf| needle.is_empty() || wf.name.starts_with(&needle))
+                .map(|wf| {
+                    let replacement = format!("`{}`", wf.name);
+                    ScoredMatch {
+                        item: Item {
+                            id: wf.name.clone(),
+                            context: MenuContext::Trigger(Trigger::Backtick),
+                            label: wf.name.clone(),
+                            detail: wf.description.clone(),
+                            replacement,
+                        },
+                        score: 0,
+                        indices: Vec::new(),
+                    }
+                })
+                .collect();
+
+            results.sort_by(|a, b| a.item.label.cmp(&b.item.label));
+            results.truncate(COMMAND_RESULTS);
+
+            self.vm.results = results;
+            self.vm.last_applied_id += 1;
+            if self.vm.reset_selection_on_update {
+                self.vm.selected = 0;
+                self.vm.reset_selection_on_update = false;
+                self.finalize_search_results(None);
+            } else {
+                self.finalize_search_results(previous_selected_id);
+            }
+            self.show_or_hide_menu();
+            return;
         }
 
         // `@` filename lookup uses a dedicated index to avoid scoring the whole workspace
@@ -1282,6 +1392,15 @@ impl InlineAutocomplete {
                                     // the exact accepted `@token`.
                                     self.last_accepted_trigger_token =
                                         Some((Trigger::At, result.item.replacement.clone()));
+                                } else if matches!(
+                                    result.item.context,
+                                    MenuContext::Trigger(Trigger::Backtick)
+                                ) {
+                                    // Command palette: keep the accepted command wrapped
+                                    // and avoid immediately re-opening while the cursor stays
+                                    // on the same backtick token.
+                                    self.last_accepted_trigger_token =
+                                        Some((Trigger::Backtick, result.item.replacement.clone()));
                                 } else {
                                     self.last_accepted_trigger_token = None;
                                 }
@@ -1372,6 +1491,7 @@ fn extract_token(textarea: &TextArea<'_>) -> Option<(Trigger, TokenPosition, Str
         Some((_idx, byte_idx, '@')) => (Trigger::At, *byte_idx),
         Some((_idx, byte_idx, '/')) => (Trigger::Slash, *byte_idx),
         Some((_idx, byte_idx, '~')) => (Trigger::Tilde, *byte_idx),
+        Some((_idx, byte_idx, '`')) => (Trigger::Backtick, *byte_idx),
         _ => return None,
     };
 
@@ -1928,7 +2048,7 @@ fn complete_absolute_paths(trigger: Trigger, needle: &str) -> Vec<Item> {
     match trigger {
         Trigger::Slash => complete_slash_paths(needle),
         Trigger::Tilde => complete_tilde_paths(needle),
-        Trigger::At => Vec::new(),
+        Trigger::At | Trigger::Backtick => Vec::new(),
     }
 }
 
@@ -2041,7 +2161,7 @@ fn complete_from_absolute_prefix(
                 }
                 tilde
             }
-            Trigger::At => replacement,
+            Trigger::At | Trigger::Backtick => replacement,
         };
 
         candidates.push(PathCandidate {
