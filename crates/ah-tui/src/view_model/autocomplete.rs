@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::cmp::{Ordering, min};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use ah_core::{
     WorkspaceTermsEnumerator,
 };
 use ah_repo::VcsRepo;
-use ah_workflows::{WorkflowCommand, WorkspaceWorkflowsEnumerator};
+use ah_workflows::WorkspaceWorkflowsEnumerator;
 use anyhow::Result;
 
 pub const MAX_RESULTS: usize = 50_000; // High ceiling to allow full navigation through large result sets
@@ -33,7 +33,7 @@ const FILE_LOOKUP_MAX_TRIGRAMS: usize = 6;
 const FILE_LOOKUP_CANDIDATE_CAP: usize = 1_500;
 const FILE_LOOKUP_RESULTS: usize = 25;
 const FILE_LOOKUP_BASENAME_BONUS: u32 = 32;
-const WORKFLOW_REFRESH_INTERVAL: Duration = Duration::from_millis(5_000);
+const COMMAND_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const COMMAND_RESULTS: usize = 10;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -193,11 +193,12 @@ pub struct InlineAutocomplete {
 #[derive(Clone, Debug)]
 pub struct CacheState {
     pub files_index: Option<Arc<WorkspaceIndex>>,
-    pub workflows: Option<Vec<WorkflowCommand>>,
+    pub path_commands: Option<Vec<CommandEntry>>,
     pub files_refresh_in_progress: bool,
-    pub workflows_refresh_in_progress: bool,
+    pub commands_refresh_in_progress: bool,
     pub files_last_update: Option<Instant>,
-    pub workflows_last_update: Option<Instant>,
+    pub commands_last_update: Option<Instant>,
+    pub commands_path_env: Option<String>,
 }
 
 impl Clone for InlineAutocomplete {
@@ -223,6 +224,19 @@ pub struct ScoredMatch {
     pub item: Item,
     pub score: u32,
     pub indices: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommandEntry {
+    name: String,
+    detail: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct TokenizedCommand {
+    tokens: Vec<String>,
+    active_index: usize,
+    trailing_space: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,11 +316,12 @@ impl InlineAutocomplete {
             suspended: false,
             cache_state: Arc::new(std::sync::Mutex::new(CacheState {
                 files_index: None,
-                workflows: None,
+                path_commands: None,
                 files_refresh_in_progress: false,
-                workflows_refresh_in_progress: false,
+                commands_refresh_in_progress: false,
                 files_last_update: None,
-                workflows_last_update: None,
+                commands_last_update: None,
+                commands_path_env: None,
             })),
             ghost: None,
             ghost_suppressed: false,
@@ -337,11 +352,12 @@ impl InlineAutocomplete {
             suspended: true, // Suspended so it won't try to use dependencies
             cache_state: Arc::new(std::sync::Mutex::new(CacheState {
                 files_index: None,
-                workflows: None,
+                path_commands: None,
                 files_refresh_in_progress: false,
-                workflows_refresh_in_progress: false,
+                commands_refresh_in_progress: false,
                 files_last_update: None,
-                workflows_last_update: None,
+                commands_last_update: None,
+                commands_path_env: None,
             })),
             ghost: None,
             ghost_suppressed: false,
@@ -406,14 +422,26 @@ impl InlineAutocomplete {
                     }
                 }
                 Trigger::Backtick => {
-                    if state.workflows_refresh_in_progress {
+                    let path_env = std::env::var("PATH").unwrap_or_default();
+                    if state.commands_refresh_in_progress {
                         return;
                     }
-                    match (state.workflows.as_ref(), state.workflows_last_update) {
-                        (None, _) => true,
-                        (Some(_), None) => true,
-                        (Some(_), Some(last)) => last.elapsed() >= WORKFLOW_REFRESH_INTERVAL,
-                    }
+                    let stale = state
+                        .commands_last_update
+                        .map(|last| last.elapsed() >= COMMAND_REFRESH_INTERVAL)
+                        .unwrap_or(true);
+                    state
+                        .path_commands
+                        .as_ref()
+                        .map(|_| {
+                            stale
+                                || state
+                                    .commands_path_env
+                                    .as_deref()
+                                    .map(|cached| cached != path_env)
+                                    .unwrap_or(true)
+                        })
+                        .unwrap_or(true)
                 }
                 Trigger::Slash | Trigger::Tilde => false,
             }
@@ -459,35 +487,22 @@ impl InlineAutocomplete {
                 }
             }
             Trigger::Backtick => {
+                let path_env = std::env::var("PATH").unwrap_or_default();
                 {
                     let mut state = cache_state.lock().unwrap();
-                    if state.workflows_refresh_in_progress {
+                    if state.commands_refresh_in_progress {
                         return;
                     }
-                    state.workflows_refresh_in_progress = true;
+                    state.commands_refresh_in_progress = true;
                 }
 
-                let enumerator = Arc::clone(&self.dependencies.workspace_workflows);
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let workflows =
-                            enumerator.enumerate_workflow_commands().await.unwrap_or_default();
-                        let mut state = cache_state.lock().unwrap();
-                        state.workflows = Some(workflows);
-                        state.workflows_refresh_in_progress = false;
-                        state.workflows_last_update = Some(Instant::now());
-                    });
-                } else if let Ok(rt) = tokio::runtime::Runtime::new() {
-                    let workflows =
-                        rt.block_on(enumerator.enumerate_workflow_commands()).unwrap_or_default();
-                    let mut state = cache_state.lock().unwrap();
-                    state.workflows = Some(workflows);
-                    state.workflows_refresh_in_progress = false;
-                    state.workflows_last_update = Some(Instant::now());
-                } else {
-                    let mut state = cache_state.lock().unwrap();
-                    state.workflows_refresh_in_progress = false;
-                }
+                let commands = build_path_commands(&path_env);
+
+                let mut state = cache_state.lock().unwrap();
+                state.path_commands = Some(commands);
+                state.commands_refresh_in_progress = false;
+                state.commands_last_update = Some(Instant::now());
+                state.commands_path_env = Some(path_env);
             }
             Trigger::Slash | Trigger::Tilde => {}
         }
@@ -680,9 +695,9 @@ impl InlineAutocomplete {
                 }
                 Trigger::Backtick => {
                     state
-                        .workflows_last_update
+                        .commands_last_update
                         .is_some_and(|update_time| update_time.elapsed().as_millis() < 100)
-                        && !state.workflows_refresh_in_progress
+                        && !state.commands_refresh_in_progress
                 }
                 Trigger::Slash | Trigger::Tilde => false,
             }
@@ -721,6 +736,18 @@ impl InlineAutocomplete {
         self.vm.context = Some(MenuContext::Trigger(Trigger::Slash));
         self.ghost_suppressed = false;
         self.last_accepted_trigger_token = None;
+    }
+
+    /// Populate command palette cache for tests.
+    pub fn set_path_commands_for_test(&mut self, commands: Vec<String>) {
+        let entries =
+            commands.into_iter().map(|name| CommandEntry { name, detail: None }).collect();
+
+        let mut state = self.cache_state.lock().unwrap();
+        state.path_commands = Some(entries);
+        state.commands_refresh_in_progress = false;
+        state.commands_last_update = Some(Instant::now());
+        state.commands_path_env = Some(std::env::var("PATH").unwrap_or_default());
     }
 
     fn set_ghost_state(&mut self, ghost: Option<GhostState>) -> bool {
@@ -1136,11 +1163,11 @@ impl InlineAutocomplete {
     }
 
     fn perform_search_immediate(&mut self, trigger: Trigger, needle: String) {
-        // Hide menu when query is empty for `@` (spec: dropdown appears only after at least
-        // 1 character is typed after '@').
+        // Hide menu when query is empty for `@`/command palette (spec: dropdown appears only
+        // after at least 1 character is typed after the trigger).
         //
         // For `/` and `~` absolute-path completion, we *do* show suggestions immediately.
-        if needle.is_empty() && trigger == Trigger::At {
+        if needle.is_empty() && matches!(trigger, Trigger::At | Trigger::Backtick) {
             self.close(&mut false);
             return;
         }
@@ -1197,41 +1224,31 @@ impl InlineAutocomplete {
         }
 
         if trigger == Trigger::Backtick {
-            let workflows = {
-                let cache_state = self.cache_state.lock().unwrap();
-                cache_state.workflows.clone()
+            self.start_cache_refresh_for(Trigger::Backtick);
+
+            let commands = {
+                let state = self.cache_state.lock().unwrap();
+                state.path_commands.clone()
             };
 
-            let Some(workflows) = workflows else {
-                self.vm.open = false;
-                self.vm.results.clear();
-                let _ = self.set_ghost_state(None);
-                return;
+            let commands = if let Some(commands) = commands {
+                commands
+            } else {
+                let path_env = std::env::var("PATH").unwrap_or_default();
+                let commands = build_path_commands(&path_env);
+                let mut state = self.cache_state.lock().unwrap();
+                state.path_commands = Some(commands.clone());
+                state.commands_last_update = Some(Instant::now());
+                state.commands_path_env = Some(path_env);
+                commands
             };
+
+            let tokenized = tokenize_command_text(&needle);
 
             let previous_selected_id =
                 self.vm.results.get(self.vm.selected).map(|item| item.item.id.clone());
 
-            let mut results: Vec<ScoredMatch> = workflows
-                .into_iter()
-                .filter(|wf| needle.is_empty() || wf.name.starts_with(&needle))
-                .map(|wf| {
-                    let replacement = format!("`{}`", wf.name);
-                    ScoredMatch {
-                        item: Item {
-                            id: wf.name.clone(),
-                            context: MenuContext::Trigger(Trigger::Backtick),
-                            label: wf.name.clone(),
-                            detail: wf.description.clone(),
-                            replacement,
-                        },
-                        score: 0,
-                        indices: Vec::new(),
-                    }
-                })
-                .collect();
-
-            results.sort_by(|a, b| a.item.label.cmp(&b.item.label));
+            let mut results = build_command_palette_results(&tokenized, &commands);
             results.truncate(COMMAND_RESULTS);
 
             self.vm.results = results;
@@ -1475,6 +1492,29 @@ fn extract_token(textarea: &TextArea<'_>) -> Option<(Trigger, TokenPosition, Str
         .map(|(char_idx, (byte_idx, ch))| (char_idx, byte_idx, ch))
         .collect();
 
+    // Command palette: if there's an unmatched backtick before the cursor, stay in backtick mode
+    // regardless of internal whitespace.
+    let before_cursor = &line[..cursor_byte];
+    if before_cursor.matches('`').count() % 2 == 1 {
+        if let Some(trigger_byte_idx) = before_cursor.rfind('`') {
+            let trigger_char_idx = positions
+                .iter()
+                .find_map(|(char_idx, byte_idx, _)| {
+                    (*byte_idx == trigger_byte_idx).then_some(*char_idx)
+                })
+                .unwrap_or(0);
+            let query = before_cursor[trigger_byte_idx + '`'.len_utf8()..].to_string();
+            return Some((
+                Trigger::Backtick,
+                TokenPosition {
+                    row,
+                    start_col: trigger_char_idx,
+                },
+                query,
+            ));
+        }
+    }
+
     // Identify the start of the current token (bounded by whitespace).
     // Triggers are only recognized at the token start; characters like '/' inside an `@` query
     // must remain literal query text (no provider switching mid-token).
@@ -1602,6 +1642,238 @@ fn compute_remainder(candidate: &str, typed_prefix: &str, case_sensitive: bool) 
         Some(candidate.chars().skip(skip).collect())
     } else {
         None
+    }
+}
+
+fn tokenize_command_text(input: &str) -> TokenizedCommand {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+
+    for ch in input.chars() {
+        if escape {
+            current.push(ch);
+            escape = false;
+            continue;
+        }
+
+        match ch {
+            '\\' if !in_single => {
+                escape = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    let trailing_space = input.chars().last().is_some_and(|c| c.is_whitespace());
+    if trailing_space {
+        if !current.is_empty() {
+            tokens.push(current);
+        }
+        tokens.push(String::new());
+    } else if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    if tokens.is_empty() {
+        tokens.push(String::new());
+    }
+
+    let active_index = tokens.len().saturating_sub(1);
+
+    TokenizedCommand {
+        tokens,
+        active_index,
+        trailing_space,
+    }
+}
+
+fn build_command_palette_results(
+    tokenized: &TokenizedCommand,
+    commands: &[CommandEntry],
+) -> Vec<ScoredMatch> {
+    let active = tokenized.tokens.get(tokenized.active_index).cloned().unwrap_or_default();
+
+    let mut results: Vec<ScoredMatch> = if tokenized.active_index == 0 {
+        commands
+            .iter()
+            .filter(|entry| active.is_empty() || entry.name.starts_with(&active))
+            .map(|entry| {
+                let replacement = build_command_replacement(tokenized, &entry.name);
+                let prefix_len = active.len().min(entry.name.len());
+                ScoredMatch {
+                    item: Item {
+                        id: format!("cmd::{}", entry.name),
+                        context: MenuContext::Trigger(Trigger::Backtick),
+                        label: entry.name.clone(),
+                        detail: entry.detail.clone(),
+                        replacement,
+                    },
+                    score: entry.name.len() as u32,
+                    indices: (0..prefix_len).collect(),
+                }
+            })
+            .collect()
+    } else {
+        let base_cmd = tokenized.tokens.first().cloned().unwrap_or_default();
+        let subcommands = subcommands_for(base_cmd.as_str()).unwrap_or(&[]);
+
+        subcommands
+            .iter()
+            .filter(|name| active.is_empty() || name.starts_with(&active))
+            .map(|name| {
+                let replacement = build_subcommand_replacement(tokenized, name);
+                let prefix_len = active.len().min(name.len());
+                ScoredMatch {
+                    item: Item {
+                        id: format!("{}::{}", base_cmd, name),
+                        context: MenuContext::Trigger(Trigger::Backtick),
+                        label: (*name).to_string(),
+                        detail: None,
+                        replacement,
+                    },
+                    score: name.len() as u32,
+                    indices: (0..prefix_len).collect(),
+                }
+            })
+            .collect()
+    };
+
+    results.sort_by(|a, b| {
+        let prefix_a = a.indices.len();
+        let prefix_b = b.indices.len();
+        prefix_b
+            .cmp(&prefix_a)
+            .then_with(|| a.item.label.len().cmp(&b.item.label.len()))
+            .then_with(|| a.item.label.cmp(&b.item.label))
+    });
+    results
+}
+
+fn build_command_replacement(tokenized: &TokenizedCommand, candidate: &str) -> String {
+    build_command_string(tokenized, candidate, tokenized.active_index)
+}
+
+fn build_subcommand_replacement(tokenized: &TokenizedCommand, candidate: &str) -> String {
+    build_command_string(tokenized, candidate, tokenized.active_index)
+}
+
+fn build_command_string(
+    tokenized: &TokenizedCommand,
+    candidate: &str,
+    replace_index: usize,
+) -> String {
+    let mut out = String::from("`");
+    for (idx, tok) in tokenized.tokens.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if idx == replace_index {
+            out.push_str(candidate);
+        } else {
+            out.push_str(tok);
+        }
+    }
+
+    if tokenized.tokens.is_empty() {
+        out.push_str(candidate);
+    } else if replace_index >= tokenized.tokens.len() {
+        if !tokenized.tokens.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(candidate);
+    }
+
+    out.push('`');
+    if tokenized.trailing_space {
+        out.push(' ');
+    }
+    out
+}
+
+fn subcommands_for(command: &str) -> Option<&'static [&'static str]> {
+    match command {
+        "git" => Some(&[
+            "add", "commit", "checkout", "status", "push", "pull", "fetch",
+        ]),
+        "cargo" => Some(&["build", "check", "test", "run", "fmt", "clippy"]),
+        "npm" => Some(&["install", "run", "test", "start"]),
+        "yarn" => Some(&["install", "run", "test", "start"]),
+        "pnpm" => Some(&["install", "run", "test", "start"]),
+        "docker" => Some(&["build", "run", "pull", "push", "compose"]),
+        _ => None,
+    }
+}
+
+fn build_path_commands(path_env: &str) -> Vec<CommandEntry> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut entries: Vec<CommandEntry> = Vec::new();
+
+    for dir in std::env::split_paths(path_env) {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()).map(|s| s.to_string())
+            else {
+                continue;
+            };
+
+            if seen.contains(&fname) {
+                continue;
+            }
+
+            if is_executable(&path) {
+                seen.insert(fname.clone());
+                entries.push(CommandEntry {
+                    name: fname,
+                    detail: None,
+                });
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+fn is_executable(path: &Path) -> bool {
+    if cfg!(unix) {
+        use std::os::unix::fs::PermissionsExt;
+        match path.metadata() {
+            Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111 != 0),
+            Err(_) => false,
+        }
+    } else if cfg!(windows) {
+        let exts: Vec<String> = std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+            .split(';')
+            .map(|s| s.trim_start_matches('.').to_lowercase())
+            .collect();
+        let is_allowed_ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|ext| exts.contains(&ext.to_lowercase()))
+            .unwrap_or(false);
+        is_allowed_ext && path.is_file()
+    } else {
+        path.is_file()
     }
 }
 

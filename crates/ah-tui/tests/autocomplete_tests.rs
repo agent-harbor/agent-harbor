@@ -10,9 +10,7 @@ use ah_tui::settings::{KeyboardOperation, Settings};
 use ah_tui::view_model::autocomplete::{MenuContext, Trigger};
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, MouseAction, ViewModel};
-use ah_workflows::{WorkflowCommand, WorkflowCommandSource};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::time::Instant;
 use tempfile::TempDir;
 
 struct PathFixture {
@@ -87,19 +85,14 @@ async fn prepare_path_autocomplete(vm: &mut ViewModel, _fixture: &PathFixture, t
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 }
 
-async fn prepare_command_palette(vm: &mut ViewModel, workflows: Vec<WorkflowCommand>, query: &str) {
+async fn prepare_command_palette(vm: &mut ViewModel, commands: Vec<String>, query: &str) {
     vm.focus_element = DashboardFocusState::DraftTask(0);
     vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
 
     let card = vm.draft_cards.get_mut(0).expect("draft card");
     card.description = tui_textarea::TextArea::default();
 
-    {
-        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
-        cache_state.workflows = Some(workflows);
-        cache_state.workflows_refresh_in_progress = false;
-        cache_state.workflows_last_update = Some(Instant::now());
-    }
+    vm.autocomplete.set_path_commands_for_test(commands);
 
     let text = format!("`{}", query);
     for ch in text.chars() {
@@ -253,33 +246,23 @@ fn workspace_terms_autocomplete_does_not_trigger_after_backtick() {
     vm.handle_char_input('`');
     vm.handle_char_input('h');
 
-    assert!(
-        vm.autocomplete.menu_state().is_none(),
-        "workspace terms dropdown should not open for tokens starting with backtick"
-    );
-    assert!(
-        vm.autocomplete.ghost_state().is_none(),
-        "workspace terms ghost text should not appear for tokens starting with backtick"
+    let state = vm
+        .autocomplete
+        .menu_state()
+        .expect("command palette should open for backtick trigger");
+    assert_eq!(
+        state.context,
+        MenuContext::Trigger(Trigger::Backtick),
+        "backtick trigger should activate command palette, not workspace terms"
     );
 }
 
 #[tokio::test]
 async fn command_palette_opens_and_lists_workflows() {
     let mut vm = common::build_view_model();
-    let workflows = vec![
-        WorkflowCommand {
-            name: "alpha".to_string(),
-            source: WorkflowCommandSource::Path,
-            description: Some("Alpha workflow".to_string()),
-        },
-        WorkflowCommand {
-            name: "bravo".to_string(),
-            source: WorkflowCommandSource::Path,
-            description: None,
-        },
-    ];
+    let commands = vec!["alpha".to_string(), "bravo".to_string(), "git".to_string()];
 
-    prepare_command_palette(&mut vm, workflows, "").await;
+    prepare_command_palette(&mut vm, commands, "a").await;
 
     let state = vm
         .autocomplete
@@ -294,28 +277,17 @@ async fn command_palette_opens_and_lists_workflows() {
 
     let labels: Vec<_> = state.results.iter().map(|m| m.item.label.as_str()).collect();
     assert!(
-        labels.contains(&"alpha") && labels.contains(&"bravo"),
-        "command palette should list cached workflow commands"
+        labels.contains(&"alpha"),
+        "command palette should list matching cached commands after first query character"
     );
 }
 
 #[tokio::test]
 async fn command_palette_commit_wraps_selection_in_backticks() {
     let mut vm = common::build_view_model();
-    let workflows = vec![
-        WorkflowCommand {
-            name: "bravo".to_string(),
-            source: WorkflowCommandSource::Path,
-            description: Some("Bravo workflow".to_string()),
-        },
-        WorkflowCommand {
-            name: "alpha".to_string(),
-            source: WorkflowCommandSource::Path,
-            description: None,
-        },
-    ];
+    let commands = vec!["bravo".to_string(), "alpha".to_string(), "git".to_string()];
 
-    prepare_command_palette(&mut vm, workflows, "br").await;
+    prepare_command_palette(&mut vm, commands, "br").await;
 
     let state = vm
         .autocomplete
@@ -337,6 +309,31 @@ async fn command_palette_commit_wraps_selection_in_backticks() {
     let card = vm.draft_cards.first().expect("draft card should exist");
     let text = card.description.lines().join("\n");
     assert_eq!(text, "`bravo`");
+}
+
+#[tokio::test]
+async fn command_palette_provides_subcommands_for_known_commands() {
+    let mut vm = common::build_view_model();
+    let commands = vec!["git".to_string()];
+
+    prepare_command_palette(&mut vm, commands, "git ch").await;
+
+    let state = vm
+        .autocomplete
+        .menu_state()
+        .expect("command palette should open for subcommand suggestions");
+
+    assert_eq!(
+        state.context,
+        MenuContext::Trigger(Trigger::Backtick),
+        "backtick trigger should drive command palette context"
+    );
+
+    let labels: Vec<_> = state.results.iter().map(|m| m.item.label.as_str()).collect();
+    assert!(
+        labels.contains(&"checkout"),
+        "subcommand suggestions should include checkout for git"
+    );
 }
 
 #[tokio::test]
