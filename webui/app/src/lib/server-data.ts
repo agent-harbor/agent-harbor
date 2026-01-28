@@ -27,8 +27,8 @@ const API_BASE_URL = process.env['SSR_SERVER_URL'] || 'http://localhost:3001';
 // Response format matching ah-rest-api-contract SessionListResponse
 export interface SessionsResponse {
   items: Session[];
-  nextPage?: string;  // Optional next page cursor
-  total?: number;     // Total number of sessions
+  nextPage?: string; // Optional next page cursor
+  total?: number; // Total number of sessions
 }
 
 /**

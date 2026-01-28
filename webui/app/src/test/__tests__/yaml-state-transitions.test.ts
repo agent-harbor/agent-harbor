@@ -39,10 +39,7 @@ vi.mock('~/lib/sse-manager', () => ({
 
 // Absolute path to webui-state scenario directory.
 // __dirname is webui/webui/app/src/test/__tests__, scenarios are at webui/tests/
-const SCENARIOS_DIR = path.resolve(
-  __dirname,
-  '../../../../../tests/scenarios/webui-state',
-);
+const SCENARIOS_DIR = path.resolve(__dirname, '../../../../../tests/scenarios/webui-state');
 
 /**
  * Creates a LiveStore initialized with a single running session matching
@@ -103,8 +100,7 @@ async function runScenario(scenarioFile: string) {
 
   // Extract sessionId from the scenario's sessionStart step
   const sessionStartStep = scenario.timeline.find(
-    (step): step is { sessionStart: { sessionId: string } } =>
-      'sessionStart' in step,
+    (step): step is { sessionStart: { sessionId: string } } => 'sessionStart' in step,
   );
   const sessionId = sessionStartStep?.sessionStart.sessionId ?? 'unknown';
 

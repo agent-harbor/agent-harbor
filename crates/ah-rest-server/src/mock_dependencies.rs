@@ -448,7 +448,11 @@ impl ScenarioSessionStore {
             let scenario = &scenario_record.scenario;
 
             // Generate a deterministic session ID from the scenario name
-            let session_id = format!("scenario-{}-{}", idx, scenario.name.replace(['/', ' '], "-"));
+            let session_id = format!(
+                "scenario-{}-{}",
+                idx,
+                scenario.name.replace(['/', ' '], "-")
+            );
 
             // Create a session from the scenario
             let session = Session {
@@ -456,7 +460,9 @@ impl ScenarioSessionStore {
                 tenant_id: None,
                 project_id: None,
                 task: TaskInfo {
-                    prompt: scenario.effective_initial_prompt().unwrap_or_else(|| scenario.name.clone()),
+                    prompt: scenario
+                        .effective_initial_prompt()
+                        .unwrap_or_else(|| scenario.name.clone()),
                     attachments: HashMap::new(),
                     labels: HashMap::new(),
                 },

@@ -50,8 +50,7 @@ const createSessionViewProps = (
 ): SessionCardViewProps => {
   const sessionId = overrides?.sessionId ?? 'session-1';
   const sessionStatus = overrides?.sessionStatus ?? 'running';
-  const prompt =
-    overrides?.prompt ?? 'Implement new authentication feature with OAuth2 support';
+  const prompt = overrides?.prompt ?? 'Implement new authentication feature with OAuth2 support';
   const repoUrl = 'https://github.com/example/project.git';
   const createdAtIso = overrides?.createdAtIso ?? '2026-01-26T10:00:00Z';
   const statusInfo = getStatusDisplayInfo(sessionStatus);
@@ -99,8 +98,7 @@ const createDraftViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCar
     prompt,
     truncatedPrompt: overrides?.truncatedPrompt ?? truncateDraftPrompt(prompt),
     isPromptEmpty: overrides?.isPromptEmpty ?? prompt.trim().length === 0,
-    promptPlaceholder:
-      overrides?.promptPlaceholder ?? 'Describe what you want the agent to do...',
+    promptPlaceholder: overrides?.promptPlaceholder ?? 'Describe what you want the agent to do...',
     saveStatus,
     saveStatusText: overrides?.saveStatusText ?? saveStatusInfo.text,
     saveStatusIcon: overrides?.saveStatusIcon ?? saveStatusInfo.icon,
@@ -110,7 +108,8 @@ const createDraftViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCar
     hasAgentsSelected: overrides?.hasAgentsSelected ?? totalInstances > 0,
     totalAgentInstances: overrides?.totalAgentInstances ?? totalInstances,
     agentSummary:
-      overrides?.agentSummary ?? (totalInstances > 0 ? `${totalInstances} instances` : 'No agents selected'),
+      overrides?.agentSummary ??
+      (totalInstances > 0 ? `${totalInstances} instances` : 'No agents selected'),
     selectedRepository: overrides?.selectedRepository ?? null,
     selectedBranch: overrides?.selectedBranch ?? '',
     canSubmit,
@@ -261,13 +260,9 @@ const MockTaskFeed = (props: {
           {/* Drafts section */}
           <Show when={props.drafts.length > 0}>
             <div class="mb-6">
-              <h3 class="mb-3 text-sm font-medium text-gray-500 uppercase tracking-wide">
-                Drafts
-              </h3>
+              <h3 class="mb-3 text-sm font-medium text-gray-500 uppercase tracking-wide">Drafts</h3>
               <div class="space-y-3">
-                <For each={props.drafts}>
-                  {draft => <DraftTaskCardView {...draft} />}
-                </For>
+                <For each={props.drafts}>{draft => <DraftTaskCardView {...draft} />}</For>
               </div>
             </div>
           </Show>
@@ -279,9 +274,7 @@ const MockTaskFeed = (props: {
                 Sessions
               </h3>
               <div class="space-y-3">
-                <For each={props.sessions}>
-                  {session => <SessionCardView {...session} />}
-                </For>
+                <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
               </div>
             </div>
           </Show>
@@ -290,11 +283,11 @@ const MockTaskFeed = (props: {
           <Show when={props.drafts.length === 0 && props.sessions.length === 0}>
             <div class="flex flex-col items-center justify-center py-12 text-center">
               <div class="mb-4 text-4xl" aria-hidden="true">
-                <span role="img" aria-label="Rocket">&#x1F680;</span>
+                <span role="img" aria-label="Rocket">
+                  &#x1F680;
+                </span>
               </div>
-              <h3 class="mb-2 text-lg font-medium text-gray-900">
-                No tasks yet
-              </h3>
+              <h3 class="mb-2 text-lg font-medium text-gray-900">No tasks yet</h3>
               <p class="text-sm text-gray-500">
                 Create a new draft task to get started with your first agent session.
               </p>
@@ -335,9 +328,7 @@ const MockTaskDetails = (props: { session: SessionCardViewProps }) => {
             <div class="space-y-1">
               <For each={mockModifiedFiles}>
                 {file => (
-                  <div
-                    class="flex items-center justify-between rounded px-2 py-1.5 text-sm hover:bg-gray-50 cursor-pointer"
-                  >
+                  <div class="flex items-center justify-between rounded px-2 py-1.5 text-sm hover:bg-gray-50 cursor-pointer">
                     <span class="truncate text-gray-700">{file.path}</span>
                     <span class="text-xs text-gray-500">
                       +{file.additions} -{file.deletions}
@@ -400,9 +391,11 @@ const MockTaskDetails = (props: { session: SessionCardViewProps }) => {
                     </span>
                   </div>
                   <div class="p-4 font-mono text-xs">
-                    <div class="text-green-600">+ export const authenticate = async () =&gt; &#123;</div>
-                    <div class="text-green-600">+   // OAuth2 implementation</div>
-                    <div class="text-green-600">+   return token;</div>
+                    <div class="text-green-600">
+                      + export const authenticate = async () =&gt; &#123;
+                    </div>
+                    <div class="text-green-600">+ // OAuth2 implementation</div>
+                    <div class="text-green-600">+ return token;</div>
                     <div class="text-green-600">+ &#125;</div>
                     <div class="text-red-600">- // Old auth code</div>
                   </div>
@@ -496,11 +489,7 @@ export const TaskFeedPage: Story = {
         sessionStatus: 'running',
         repoName: 'agent-harbor-core',
         branch: 'develop',
-        activityLines: [
-          '',
-          'Thoughts: Identifying slow queries',
-          'Tool usage: explain analyze',
-        ],
+        activityLines: ['', 'Thoughts: Identifying slow queries', 'Tool usage: explain analyze'],
         canStop: true,
         canCancel: true,
       }),

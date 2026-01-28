@@ -347,10 +347,7 @@ describe('M6: SSR Content Validation', () => {
       // Per status.org line 327-329: Tests focus state restoration from SSR props
       // Verifies FocusContext receives initial state
       // Test both 'none' and focused states
-      const sessions = [
-        createSession({ id: 'session-1' }),
-        createSession({ id: 'session-2' }),
-      ];
+      const sessions = [createSession({ id: 'session-1' }), createSession({ id: 'session-2' })];
 
       // Test with 'none' focus state
       setupMocks({ sessions, selectedSessionId: undefined });
@@ -378,5 +375,4 @@ describe('M6: SSR Content Validation', () => {
       expect(mockUseFocus.keyboardSelectedIndex()).toBe(0);
     });
   });
-
 });

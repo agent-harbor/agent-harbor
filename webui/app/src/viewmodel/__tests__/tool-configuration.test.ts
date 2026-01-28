@@ -450,10 +450,7 @@ describe('M18: Tool Configuration Panel ViewModel Tests', () => {
     it('test_tool_validation_circular_dependency: verifies circular dependency detection', () => {
       // Arrange: Create tools with circular dependency (A → B → A)
       const config = createTestConfig({
-        availableTools: [
-          createTool('A', 'file', ['B']),
-          createTool('B', 'file', ['A']),
-        ],
+        availableTools: [createTool('A', 'file', ['B']), createTool('B', 'file', ['A'])],
       });
 
       // Act & Assert: Should detect circular dependency during construction or enabling
@@ -493,7 +490,10 @@ describe('M18: Tool Configuration Panel ViewModel Tests', () => {
     it('test_tool_validation_duplicate_tool_names: verifies duplicate tool names are rejected', () => {
       // Arrange: Create config with duplicate tool names
       const config = createTestConfig({
-        availableTools: [createTool('duplicate', 'file', []), createTool('duplicate', 'search', [])],
+        availableTools: [
+          createTool('duplicate', 'file', []),
+          createTool('duplicate', 'search', []),
+        ],
       });
 
       // Act & Assert: Should reject duplicate names during construction

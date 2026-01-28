@@ -170,7 +170,12 @@ export class MessageComposerVM {
 
     // Check for @ trigger (file autocomplete)
     const atMatch = currentLine.match(/(^|\s)@([^\s]*)$/);
-    if (atMatch && atMatch[2] !== undefined && atMatch.index !== undefined && atMatch[1] !== undefined) {
+    if (
+      atMatch &&
+      atMatch[2] !== undefined &&
+      atMatch.index !== undefined &&
+      atMatch[1] !== undefined
+    ) {
       const query = atMatch[2];
       const suggestions = this.fuzzyMatchFiles(query);
 

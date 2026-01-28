@@ -13,7 +13,6 @@ description: |
   Verifies that the 3-row window shows the most recent events
   regardless of type, and that older events scroll out.
 tags: [webui, state, activity, mixed]
-
 timeline:
   - sessionStart:
       sessionId: 'mixed-session'
@@ -25,7 +24,7 @@ timeline:
             content: 'Analyzing requirements'
 
   - assert:
-      description: "One thinking row"
+      description: 'One thinking row'
       session:
         id: 'mixed-session'
         activityRowCount: 1
@@ -47,7 +46,7 @@ timeline:
             exitCode: 0
 
   - assert:
-      description: "Thinking + tool rows"
+      description: 'Thinking + tool rows'
       session:
         id: 'mixed-session'
         activityRowCount: 2
@@ -65,7 +64,7 @@ timeline:
       linesRemoved: 0
 
   - assert:
-      description: "All 3 slots filled with different types"
+      description: 'All 3 slots filled with different types'
       session:
         id: 'mixed-session'
         activityRowCount: 3
@@ -81,7 +80,7 @@ timeline:
             content: 'Implementing solution'
 
   - assert:
-      description: "New thought scrolls out oldest row"
+      description: 'New thought scrolls out oldest row'
       session:
         id: 'mixed-session'
         activityRowCount: 3

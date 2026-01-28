@@ -138,6 +138,7 @@ async fn has_qemu_processes(vm_result_path: &Path) -> bool {
 /// On success: Prints minimal output with log file path
 /// On failure: Test framework prints log file path and error details
 #[tokio::test]
+#[allow(clippy::disallowed_methods)] // Need minimal print output per CLAUDE.md
 async fn ubuntu_lifecycle() {
     // Create unique log file for this test run.
     let log_file = create_test_log("ubuntu_lifecycle");

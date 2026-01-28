@@ -15,7 +15,6 @@ description: |
   Starts a running session, emits some activity, then cancels it.
   Asserts that cancellation updates the session status to 'cancelled'.
 tags: [webui, state, lifecycle, cancellation]
-
 timeline:
   - sessionStart:
       sessionId: 'cancel-session'
@@ -27,7 +26,7 @@ timeline:
             content: 'Starting work on the task'
 
   - assert:
-      description: "Session has activity before cancellation"
+      description: 'Session has activity before cancellation'
       session:
         id: 'cancel-session'
         activityRowCount: 1
@@ -38,7 +37,7 @@ timeline:
   - userCancelSession: true
 
   - assert:
-      description: "Session status is cancelled"
+      description: 'Session status is cancelled'
       session:
         id: 'cancel-session'
         status: 'cancelled'

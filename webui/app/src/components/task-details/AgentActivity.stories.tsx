@@ -27,10 +27,7 @@ import {
  * Uses the AgentActivityVM to compute derived fields, so the stories
  * match real rendering behavior exactly.
  */
-const createViewProps = (
-  events: AgentEvent[],
-  maxVisibleRows?: number,
-): AgentActivityViewProps => {
+const createViewProps = (events: AgentEvent[], maxVisibleRows?: number): AgentActivityViewProps => {
   const vm = new AgentActivityVM({
     events,
     ...(maxVisibleRows !== undefined && { maxVisibleRows }),
@@ -158,13 +155,28 @@ export const ActivityWithOverflow: Story = {
   args: createViewProps(
     [
       { timestamp: '10:00:01', type: 'thinking', content: 'Starting analysis...' },
-      { timestamp: '10:00:15', type: 'tool', content: 'Running grep search', lastLine: 'Found 42 matches' },
+      {
+        timestamp: '10:00:15',
+        type: 'tool',
+        content: 'Running grep search',
+        lastLine: 'Found 42 matches',
+      },
       { timestamp: '10:00:30', type: 'file_edit', content: 'Modified src/config.rs (+3 -1)' },
       { timestamp: '10:01:00', type: 'thinking', content: 'Evaluating search results' },
-      { timestamp: '10:01:15', type: 'tool', content: 'Reading file contents', lastLine: '150 lines read' },
+      {
+        timestamp: '10:01:15',
+        type: 'tool',
+        content: 'Reading file contents',
+        lastLine: '150 lines read',
+      },
       { timestamp: '10:01:30', type: 'file_edit', content: 'Modified src/lib.rs (+12 -0)' },
       { timestamp: '10:02:00', type: 'thinking', content: 'Planning next changes' },
-      { timestamp: '10:02:15', type: 'tool', content: 'Running cargo test', lastLine: '10 passed, 0 failed' },
+      {
+        timestamp: '10:02:15',
+        type: 'tool',
+        content: 'Running cargo test',
+        lastLine: '10 passed, 0 failed',
+      },
     ],
     3, // maxVisibleRows = 3; shows overflow for the first 5 hidden events
   ),

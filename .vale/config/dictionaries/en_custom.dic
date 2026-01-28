@@ -1,4 +1,4 @@
-1748
+1760
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -70,6 +70,7 @@ Chuniversiteit
 Cloudflare
 ConPTY
 Conformances
+Contentful
 Crossterm
 Crossterm's
 Crowdsourced
@@ -104,9 +105,11 @@ Downcasting
 Dskip
 EACCES
 EACCESS
+EADDRINUSE
 EAGAIN
 EBADF
 EBUSY
+ECONNREFUSED
 EDQUOT
 EEXIST
 EINTR
@@ -201,6 +204,7 @@ Kandji
 Karabiner
 Kata
 Kauth
+Kbps
 Khaos
 Kilian
 Kojima
@@ -393,6 +397,7 @@ TIOCSWINSZ
 TOCTOU
 TRUNC
 TSAN
+TTFB
 TUIs
 Taplo
 Tauri
@@ -612,6 +617,7 @@ condvar
 conformances
 consola
 containerd
+contentful
 contrainsts
 controllen
 conv
@@ -646,6 +652,7 @@ debootstrap
 debugfs
 debuginfo
 decrc
+dedup
 deepsearch
 deepseek
 deepspec
@@ -1089,6 +1096,7 @@ mycrop
 myfs
 myfuse
 mypy
+myrepo
 mysecurityapp
 mysnap
 mytool
@@ -1166,6 +1174,7 @@ objid
 ogsr
 oldpath
 omkarcloud
+oneline
 oneshot
 openat
 openat2
@@ -1487,6 +1496,7 @@ stdinpass
 stdint
 stdlib
 stdout
+storysource
 strace
 strdup
 streamable
@@ -1580,6 +1590,7 @@ tracee
 tracepoint
 treefmt
 triager
+ttfb
 ttyrec
 tuirs
 tunables
@@ -1652,6 +1663,7 @@ vhostqemu
 viewmodel
 viewports
 vimhelp
+vimrc
 vinxi
 viostor
 virt

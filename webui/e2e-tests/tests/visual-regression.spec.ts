@@ -52,11 +52,7 @@ async function waitForPageReady(page: Page) {
  * Retry a page.evaluate call that may fail due to SolidStart navigation
  * destroying the execution context during hydration.
  */
-async function evaluateWithRetry<T>(
-  page: Page,
-  fn: () => T,
-  maxRetries: number = 3,
-): Promise<T> {
+async function evaluateWithRetry<T>(page: Page, fn: () => T, maxRetries: number = 3): Promise<T> {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       return await page.evaluate(fn);

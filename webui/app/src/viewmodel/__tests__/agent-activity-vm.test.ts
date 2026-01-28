@@ -381,11 +381,7 @@ describe('AgentActivity ViewModel Tests', () => {
     });
 
     it('test_vm_overflow_exactly_at_limit: no overflow when count equals limit', () => {
-      const events = [
-        createThinkingEvent(),
-        createToolEvent(),
-        createFileEditEvent(),
-      ];
+      const events = [createThinkingEvent(), createToolEvent(), createFileEditEvent()];
       const vm = new AgentActivityVM(createTestConfig({ events, maxVisibleRows: 3 }));
 
       expect(vm.hasOverflow).toBe(false);

@@ -26,7 +26,10 @@
  */
 
 import { createSignal, createMemo, Show } from 'solid-js';
-import { ContextWindowIndicatorVM, type ContextWindowConfig } from '~/viewmodel/context-window-indicator-vm';
+import {
+  ContextWindowIndicatorVM,
+  type ContextWindowConfig,
+} from '~/viewmodel/context-window-indicator-vm';
 
 /**
  * Props for ContextWindowIndicator component.
@@ -128,7 +131,10 @@ export function ContextWindowIndicator(props: ContextWindowIndicatorProps) {
         </svg>
         {/* Percentage text */}
         <div class="absolute inset-0 flex items-center justify-center">
-          <span class={`text-xs font-semibold ${colorClass()}`} data-testid="context-window-percentage">
+          <span
+            class={`text-xs font-semibold ${colorClass()}`}
+            data-testid="context-window-percentage"
+          >
             {viewModel().displayText}
           </span>
         </div>
@@ -144,7 +150,9 @@ export function ContextWindowIndicator(props: ContextWindowIndicatorProps) {
           <div class="absolute w-2 h-2 bg-gray-900 transform rotate-45 -right-1 top-4" />
 
           {/* Tooltip content */}
-          <div class="space-y-1 font-mono text-xs whitespace-pre-line">{viewModel().tooltipContent}</div>
+          <div class="space-y-1 font-mono text-xs whitespace-pre-line">
+            {viewModel().tooltipContent}
+          </div>
         </div>
       </Show>
     </div>

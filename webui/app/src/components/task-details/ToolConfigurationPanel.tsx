@@ -252,9 +252,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
 
             {/* Tool Sets Section */}
             <div class="border-t border-gray-200 dark:border-gray-700 pt-6">
-              <h3 class="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-4">
-                Tool Sets
-              </h3>
+              <h3 class="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-4">Tool Sets</h3>
 
               {/* Save New Set */}
               <div class="flex items-center gap-2 mb-4">
