@@ -1126,17 +1126,17 @@ webui-build:
 webui-build-static:
     WEBUI_BUILD_MODE=static yarn workspace ah-webui-ssr-sidecar run build
 
-# Build mock server
+# Build Rust mock server for E2E tests
 webui-build-mock:
-    yarn workspace ah-webui-mock-server run build
+    cargo build -p ah-rest-server --bin mock_server
 
 # Run WebUI development server
 webui-dev:
     yarn workspace ah-webui-ssr-sidecar run dev
 
-# Run mock REST API server
+# Run Rust mock REST API server (port 3001)
 webui-mock-server:
-    yarn workspace ah-webui-mock-server run dev
+    cargo run -p ah-rest-server --bin mock_server -- --bind 127.0.0.1:3001 --cors
 
 # Start Storybook development server for component exploration
 # Opens at http://localhost:6006 with hot reload
@@ -1170,7 +1170,6 @@ webui-type-coverage:
 # Format all WebUI projects
 webui-format:
     yarn workspace ah-webui-ssr-sidecar run format
-    yarn workspace ah-webui-mock-server run format
     yarn workspace ah-webui-e2e-tests run format
 
 # Run WebUI E2E tests
@@ -1463,7 +1462,7 @@ electron-build-webui:
 # Use 'just electron-manual-test' for a full automated setup
 electron-dev:
     @echo "⚠️  Make sure a WebUI server is running on http://localhost:3001"
-    @echo "   You can start one with: cd webui/mock-server && yarn dev"
+    @echo "   You can start one with: just webui-mock-server"
     @echo ""
     yarn workspace agent-harbor-gui run dev
 
@@ -1515,19 +1514,18 @@ webui-build-csr:
 manual-test-electron:
     @echo "🔨 Building CSR static files..."
     just webui-build-csr
-    @echo "🏗️  Building mock server..."
-    cd webui/mock-server && yarn build
+    @echo "🏗️  Building Rust mock server..."
+    cargo build -p ah-rest-server --bin mock_server
     @echo "🔨 Building Electron app..."
     cd electron-app && yarn build:dev
     @echo "🚀 Starting mock server and Electron..."
     @echo "   Mock server: http://localhost:3001"
     @echo "   Press Ctrl+C to stop"
     @echo ""
-    @# Start mock server in background, then launch Electron directly
-    @# Use 'yarn node' to enable Yarn PnP module resolution for mock server
+    @# Start Rust mock server in background, then launch Electron directly
     @# Launch Electron via helper script that resolves binary path through PnP
     @trap 'kill %1' EXIT; \
-      cd webui/mock-server && yarn node dist/index.js & \
+      target/debug/mock_server --bind 127.0.0.1:3001 --cors & \
       sleep 2 && \
       cd electron-app && yarn node scripts/launch-electron.mjs dist-electron/index.js
 
