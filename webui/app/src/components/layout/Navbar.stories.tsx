@@ -16,7 +16,7 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { Router } from '@solidjs/router';
 
 import { Navbar } from './Navbar';
-import { BreadcrumbProvider, type BreadcrumbItem } from '../../contexts/BreadcrumbContext';
+import { BreadcrumbProvider } from '../../contexts/BreadcrumbContext';
 
 /**
  * Decorator that wraps the Navbar in a Router and BreadcrumbProvider.
