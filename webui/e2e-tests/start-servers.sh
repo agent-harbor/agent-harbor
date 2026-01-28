@@ -99,6 +99,13 @@ if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
   echo "   For reproducible tests, run inside Nix dev shell (direnv allow)"
 fi
 
+# Handle environment variable naming differences between Nix flake versions
+# Some Nix flakes set PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH instead of PLAYWRIGHT_CHROMIUM_EXECUTABLE
+if [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ] && [ -n "${PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH:-}" ]; then
+  export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH}"
+  echo "ℹ️  Set PLAYWRIGHT_CHROMIUM_EXECUTABLE from PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH"
+fi
+
 # Fix chromium path if pointing to old version or wrong directory structure
 # Playwright 1.54+ uses chromium-1200 with chrome-linux64 directory (not chrome-linux)
 if [[ "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" == *"chromium-1181"* ]] || [[ "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" == *"chrome-linux/chrome" ]]; then
