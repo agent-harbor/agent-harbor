@@ -136,7 +136,7 @@ jobs:
         timeout-minutes: 5
 
       - name: Run E2E tests
-        run: just webui-test-e2e
+        run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh"
         timeout-minutes: 5
 
       - name: Upload test results
@@ -193,7 +193,7 @@ jobs:
         timeout-minutes: 5
 
       - name: Run accessibility tests
-        run: just webui-test-a11y
+        run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh --project=browser-tests --grep '@accessibility'"
         timeout-minutes: 3
 
       - name: Upload axe-core reports
@@ -240,7 +240,7 @@ jobs:
         timeout-minutes: 5
 
       - name: Run performance tests
-        run: just webui-test-perf
+        run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh --project=performance-tests"
         timeout-minutes: 5
 
       - name: Upload performance metrics
