@@ -29,14 +29,15 @@ sleep 2
 # This server provides a programmable mock API with mock control endpoints
 # Tests use the Mock Control API (/__mock__/*) to set up test-specific state
 echo "Starting Rust mock REST API server..."
-cd ../../..
-main/target/debug/mock_server \
+# Go up to repo root (from webui/e2e-tests -> repo root is ../..)
+cd ../..
+target/debug/mock_server \
   --bind 127.0.0.1:3001 \
   --cors \
   --log-level info \
   >"$TEST_RUN_DIR/mock-api-server.log" 2>&1 &
 MOCK_API_PID=$!
-cd webui/webui/e2e-tests
+cd webui/e2e-tests
 echo "Started mock REST API server (PID: $MOCK_API_PID)"
 
 # Wait for mock API server to be ready
