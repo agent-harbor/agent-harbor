@@ -186,6 +186,37 @@ Time‑Travel associates `SessionMoment`s with `SnapshotRef { id, provider }`. S
 - macOS/Windows: prefer AgentFS for cow‑overlay; Git provider is always available as a fallback (worktree).
 - Remote/VM: the same provider selection runs remotely; persistent sync (Mutagen) recommended for host↔VM file transfer.
 
+## Provider Directory Layout
+
+Each provider stores ephemeral workspaces and metadata under user-owned cache directories to persist across boots and avoid `/tmp` cleanup issues.
+
+| Provider | Directory                    | Purpose                                      |
+| -------- | ---------------------------- | -------------------------------------------- |
+| ZFS      | `~/.cache/ah/zfs/`           | Clone mountpoints and session metadata       |
+| Btrfs    | `~/.cache/ah/btrfs/`         | Subvolume snapshots                          |
+| Git      | `~/.cache/ah/git-shadows/`   | Shadow bare repositories with shared objects |
+| Git      | `~/.cache/ah/git-worktrees/` | Worktree materializations                    |
+| AgentFS  | `~/.cache/ah/agentfs/`       | Branch metadata and socket paths             |
+
+Rationale: Using `~/.cache/ah/` rather than `/tmp` ensures:
+
+- Persistence across reboots for session recovery
+- User-owned permissions without privilege escalation
+- Isolation from system tmpfs cleanup policies
+- Consistent location across all providers
+
+On systems where `~/.cache` is unavailable, providers fall back to platform-appropriate alternatives (e.g., `~/Library/Caches/ah/` on macOS).
+
+### ZFS Legacy Mountpoint Support
+
+ZFS datasets may be configured with `mountpoint=legacy`, meaning the mountpoint is managed externally (e.g., by systemd or NixOS). The ZFS provider handles this by:
+
+1. Querying `/proc/mounts` (Linux) or `mount` output to discover actual mount locations
+2. Matching dataset names to their runtime mountpoints
+3. Using the discovered mountpoint for clone operations
+
+This enables Agent Harbor to work correctly on NixOS and other systems that use legacy ZFS mount management.
+
 ## Operational Notes
 
 - Cleanup is explicit via `cleanup(token)`; the CLI ensures cleanup on normal exit and on SIGINT via shutdown hooks.
