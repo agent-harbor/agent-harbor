@@ -73,6 +73,10 @@
 
   - Additional team/project‑specific paths as required.
 
+- **Enhanced snapshot provider integration**: Automatically detect and handle filesystem snapshot provider mounts (ZFS, Btrfs, Git, AgentFS) via bind mounts to maintain path consistency. When the snapshot mount differs from the original workspace path, bind mount the snapshot to the original path for seamless developer experience.
+
+- **Smart tmpfs mounting**: Conditional tmpfs mounting on `/tmp` to prevent shadowing of snapshot provider mounts that may exist under `/tmp` (e.g., `/tmp/ah_zfs_mount_*`).
+
 - Optionally use **overlayfs** to make select paths appear writable while persisting to a per‑session upperdir.
 
 ### 5.2 Secrets & sensitive paths
@@ -146,6 +150,10 @@
   - Permit common dev syscalls; **deny/notify** risky ones (e.g., module load, kexec, `bpf`, raw mount APIs, `open_by_handle_at`, namespace creation beyond initial setup, `process_vm_*` except in debug mode).
 
 - **Capabilities:** drop to minimal or empty set for workloads after setup; clear ambient.
+
+- **Privilege dropping in user namespaces**: After mount operations complete (which require UID 0 inside the namespace), processes automatically drop from UID 0 to UID 1. This prevents processes from appearing as root (EUID=0) which some tools reject for security reasons, while maintaining security since UID 1 inside the namespace maps to the unprivileged user outside.
+
+- **Container environment signaling**: Set environment variables (`container=agent-harbor-sandbox`, `SUDO_USER=<host_uid>`) to help tools understand the sandboxed context and avoid refusing to run due to apparent root privileges.
 
 - **/sys** and `/proc/sys`: not mounted or mounted RO; kernel tunables not writable from inside.
 
