@@ -1853,6 +1853,124 @@ ah agent start --agent codex --llm-api-proxy-url http://localhost:18081 --prompt
 ah agent start --agent claude --llm-api-proxy-url http://localhost:18081 --llm-api-key sk-custom-key-123 --prompt "Review the code changes"
 ```
 
+#### ah agent workspace prepare
+
+```text
+ah agent workspace prepare [OPTIONS]
+
+DESCRIPTION
+  Prepare an isolated workspace for agent execution. Creates a copy-on-write
+  clone, worktree, or in-place workspace and outputs the path to stdout.
+  Used by task managers to ensure all agent processes (agent, lazygit, editors)
+  run in the same isolated environment.
+
+  When --task-id is provided, a git branch with that name is created and checked
+  out in the prepared workspace, enabling isolated branches per task for easier
+  PR creation and task tracking.
+
+OPTIONS
+  --working-copy <auto|cow-overlay|worktree|in-place>
+                                 Working copy mode (default: auto)
+                                 auto: Select optimal mode for the chosen provider
+                                 cow-overlay: Copy-on-write overlay preserving original paths
+                                 worktree: Git worktree-based isolation
+                                 in-place: No isolation, work directly on repository
+  --fs-snapshots <auto|git|zfs|btrfs|agentfs|disable>
+                                 Filesystem snapshot provider (default: auto)
+                                 auto: Auto-detect best available provider
+                                 git: Git-based snapshots using worktrees
+                                 zfs: ZFS snapshots and clones
+                                 btrfs: Btrfs subvolume snapshots
+                                 agentfs: AgentFS user-space CoW filesystem
+                                 disable: Disable filesystem snapshots entirely
+  --cwd <PATH>                   Working directory to prepare from (default: current dir)
+  --task-id <ID>                 Create/checkout git branch with this name
+  --json                         Output result as JSON for scripting
+```
+
+BEHAVIOR:
+
+The `ah agent workspace prepare` command creates an isolated workspace and reports
+its location for use by other components. This is a lower-level command designed
+to be called by task managers before launching agents.
+
+**Workspace Preparation Flow:**
+
+1. **Provider Selection**: Based on `--fs-snapshots`, selects the appropriate
+   provider (ZFS, Btrfs, Git, AgentFS) using the standard
+   [FS Snapshot Provider Selection](CLI-FS-Snapshot-Provider-Selection.md) algorithm.
+
+2. **Working Copy Creation**: Creates an isolated workspace according to
+   `--working-copy` mode:
+   - `cow-overlay`: Creates a copy-on-write overlay with original paths preserved
+   - `worktree`: Creates a git worktree for isolation
+   - `in-place`: No isolation; works directly on the repository (with warning)
+   - `auto`: Selects optimal mode for the chosen provider
+
+3. **Task Branch Creation**: When `--task-id` is provided:
+   - Checks if a branch with that name already exists
+   - If it exists: checks out the existing branch
+   - If it doesn't exist: creates and checks out a new branch
+   - In `in-place` mode: emits a warning that this modifies the original repository
+
+**Output Format:**
+
+Plain text output (default):
+
+```
+Prepared workspace at: /path/to/workspace
+Working copy mode: cow_overlay
+Provider: zfs
+Cleanup token: ah_12345_67890
+Task branch: my-task-123
+```
+
+JSON output (`--json`):
+
+```json
+{
+  "exec_path": "/path/to/workspace",
+  "working_copy": "cow_overlay",
+  "provider": "zfs",
+  "cleanup_token": "ah_12345_67890",
+  "task_branch": "my-task-123"
+}
+```
+
+**Integration with Task Managers:**
+
+Task managers call this command before launching agents to obtain the workspace
+path. The `exec_path` is then used to:
+
+- Set the working directory for agent processes
+- Configure git repository location
+- Pass to lazygit, editors, and other tools
+
+The `cleanup_token` should be stored and used later to clean up resources via
+the FS snapshot provider's cleanup mechanism.
+
+EXAMPLES:
+
+```bash
+# Prepare workspace with auto-detection
+ah agent workspace prepare
+
+# Prepare workspace with Git worktree isolation
+ah agent workspace prepare --fs-snapshots git --working-copy worktree
+
+# Prepare workspace and create task branch (JSON output for scripting)
+ah agent workspace prepare --task-id my-feature-123 --json
+
+# Prepare workspace using ZFS for a specific directory
+ah agent workspace prepare --fs-snapshots zfs --cwd /path/to/repo
+
+# In-place mode (no isolation, direct repository access)
+ah agent workspace prepare --working-copy in-place --fs-snapshots disable
+```
+
+See also: [FS-Snapshots-Overview](FS-Snapshots/FS-Snapshots-Overview.md) for
+details on provider directory layouts and cleanup token semantics.
+
 #### ah agent instructions
 
 ```text
