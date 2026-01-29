@@ -144,8 +144,8 @@
           isoFetchers.fetchMacOSBaseSystem {
             release = "tahoe";
             # Hash of BaseSystem.img (output), not BaseSystem.dmg (input)
-            # Will be updated after first build
-            sha256 = lib.fakeSha256;
+            # Tahoe 16.x BaseSystem from Apple CDN (as of 2026-01-29)
+            sha256 = "sha256-3fcdzWdgsEy8njPwE+rNkEKHi2QpI+C1+4WfMlThYU4=";
           }
         else
           null;
