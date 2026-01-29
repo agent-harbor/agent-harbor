@@ -137,6 +137,7 @@ impl DefaultServerDependencies {
             session_store: session_store_trait,
             task_controller: Some(task_controller),
             agent_catalog,
+            mock_control_state: None,
         };
 
         Ok(Self { state })

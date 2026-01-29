@@ -215,11 +215,17 @@ impl Server {
             .route("/docs/", get(handlers::openapi::swagger_ui));
 
         // Combine all routes
-        Router::new()
+        let mut router = Router::new()
             .nest("/api/v1", api_routes)
-            .nest("/", openapi_routes)
-            .with_state(state)
-            .layer(middleware_stack)
+            .nest("/", openapi_routes);
+
+        // Add mock control routes if available (E2E testing)
+        if let Some(mock_state) = &state.mock_control_state {
+            let mock_router = crate::mock_control::mock_control_router();
+            router = router.merge(mock_router.with_state(mock_state.clone()));
+        }
+
+        router.with_state(state).layer(middleware_stack)
     }
 
     /// Run the server

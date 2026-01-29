@@ -25,4 +25,6 @@ pub struct AppState {
 
     /// Catalog of available agents/models (used for ACP model discovery)
     pub agent_catalog: Arc<AgentCatalog>,
+    /// Mock control state for E2E testing (optional)
+    pub mock_control_state: Option<crate::mock_control::MockControlState>,
 }

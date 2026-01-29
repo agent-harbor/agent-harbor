@@ -51,12 +51,24 @@ pub async fn rate_limit_middleware(
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    // Skip rate limiting for mock control endpoints (used by E2E tests)
+    let path = req.uri().path();
+    if path.starts_with("/__mock__") {
+        return Ok(next.run(req).await);
+    }
+
     // Get client identifier (IP address for now)
     let client_ip = req
         .headers()
         .get("x-forwarded-for")
         .and_then(|h| h.to_str().ok())
         .unwrap_or("unknown");
+
+    // Skip rate limiting for localhost requests (E2E tests and local development)
+    // The SSR server makes requests from 127.0.0.1 when fetching from the mock API
+    if client_ip == "unknown" || client_ip.starts_with("127.") || client_ip == "::1" {
+        return Ok(next.run(req).await);
+    }
 
     if state.check_rate_limit(client_ip).await {
         Ok(next.run(req).await)
