@@ -5492,61 +5492,65 @@ impl ViewModel {
             Err(_) => return false,
         };
 
-        // Prepare user-facing values with sensible fallbacks so that the
-        // modal always shows the full info list, even when some fields are
-        // missing for older tasks.
-        let working_dir_value = card.info.working_dir.as_deref().unwrap_or("<not available>");
-        let workspace_value = card.info.project_workspace.as_deref().unwrap_or("<not available>");
-        let target_branch_value = card.info.target_branch.as_deref().unwrap_or("<not available>");
-        let source_branch_value = card.info.source_branch.as_deref().unwrap_or("<not available>");
+        // Prepare user-facing values with sensible fallbacks
         let working_copy_mode_value =
             card.info.working_copy_mode.as_deref().unwrap_or("<not available>");
         let fs_snapshot_mode_value =
             card.info.fs_snapshot_mode.as_deref().unwrap_or("<not available>");
+        let agent_value = card.info.agent.as_deref();
+        let model_value = card.info.model.as_deref();
+        // Use actual task working_dir if available, otherwise fall back to card.info.working_dir
+        let working_dir_raw = card
+            .task
+            .working_dir
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .or(card.info.working_dir.as_deref())
+            .unwrap_or("<not available>");
+        // Replace home directory with ~ for display
+        let working_dir_value = if let Ok(home) = std::env::var("HOME") {
+            working_dir_raw.replace(&home, "~")
+        } else {
+            working_dir_raw.to_string()
+        };
+        let repo_value = card.info.project_workspace.as_deref().unwrap_or("<not available>");
+        // Use task ID for Working Branch (the unique branch created for this task)
+        let working_branch_value = &card.id;
+        let base_branch_value = card.info.source_branch.as_deref().unwrap_or("<not available>");
 
         let mut lines: Vec<String> = Vec::new();
 
-        // Use a two-column layout where field labels are padded to keep
-        // the value column aligned, mirroring the main ViewModel's
-        // TaskInfo presentation.
-        const TASK_INFO_LABEL_WIDTH: usize = 18;
+        // Group 1: Sandbox Configuration (two-column: labels on top, values below)
+        lines.push("⚙️ Working Copy Mode:              💾 FS Snapshot Mode:".to_string());
+        lines.push(format!(
+            "\t{:<35}\t{}",
+            working_copy_mode_value, fs_snapshot_mode_value
+        ));
 
-        lines.push(format!(
-            "{:<width$}: {}",
-            "Working Dir",
-            working_dir_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "Project / Workspace",
-            workspace_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "Target branch",
-            target_branch_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "Source branch",
-            source_branch_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "WorkingCopyMode",
-            working_copy_mode_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
-        lines.push(format!(
-            "{:<width$}: {}",
-            "FS Snapshot mode",
-            fs_snapshot_mode_value,
-            width = TASK_INFO_LABEL_WIDTH
-        ));
+        // Group 2: Execution Configuration (two-column: labels on top, values below)
+        if agent_value.is_some() || model_value.is_some() {
+            lines.push(String::new()); // spacing
+            lines.push("🤖 Agent:                          🧠 Model:".to_string());
+            let agent_display = agent_value.unwrap_or("<not available>");
+            let model_display = model_value.unwrap_or("<not available>");
+            lines.push(format!("\t{:<35}\t{}", agent_display, model_display));
+        }
+
+        // Group 3: Working Directory (single column: label on top, value below)
+        lines.push(String::new()); // spacing
+        lines.push("📁 Working Directory:".to_string());
+        lines.push(format!("\t{}", working_dir_value));
+
+        // Group 4: Repository Information (single column: label on top, value below each)
+        lines.push(String::new()); // spacing
+        lines.push("📦 Repo:".to_string());
+        lines.push(format!("\t{}", repo_value));
+        lines.push(String::new()); // spacing
+        lines.push("🛠️ Working Branch:".to_string());
+        lines.push(format!("\t{}", working_branch_value));
+        lines.push(String::new()); // spacing
+        lines.push("🌿 Base Branch:".to_string());
+        lines.push(format!("\t{}{{ESC_HINT}}", base_branch_value));
 
         let filtered_options: Vec<FilteredOption> = lines
             .into_iter()
@@ -5559,11 +5563,7 @@ impl ViewModel {
 
         self.modal_state = ModalState::TaskInfo;
         self.active_modal = Some(ModalViewModel {
-            title: format!("Task Info - {}", card.title),
-            // Stash the raw working directory path (if any) so the
-            // TaskInfo modal can offer a one-key copy-to-clipboard
-            // action without having to re-derive it from formatted
-            // display strings.
+            title: "Task Information".to_string(),
             input_value: card.info.working_dir.clone().unwrap_or_default(),
             filtered_options,
             selected_index: 0,
@@ -6397,10 +6397,25 @@ fn create_task_card_from_execution(
     // - source_branch: task.branch
     // - target_branch / working_copy_mode / fs_snapshot_mode: filled from
     //   Settings when available by higher-level helpers.
+    // - agent / model: extracted from task.agents
+
+    // Extract agent and model info from the first agent in the task
+    let (agent_name, model_name) = task
+        .agents
+        .first()
+        .map(|agent_choice| {
+            let agent = agent_choice.agent.software.cli_arg().to_string();
+            let model = agent_choice.model.clone();
+            (Some(agent), Some(model))
+        })
+        .unwrap_or((None, None));
+
     let mut info = TaskExecutionInfoViewModel {
         working_dir: Some(task.repository.clone()),
         project_workspace: Some(task.repository.clone()),
         source_branch: Some(task.branch.clone()),
+        agent: agent_name,
+        model: model_name,
         ..Default::default()
     };
 
@@ -6606,10 +6621,23 @@ fn create_task_card_view_models(
                     };
 
                     // Populate best-effort execution info for the task info modal.
+                    // Extract agent and model info from the first agent in the task
+                    let (agent_name, model_name) = task_execution
+                        .agents
+                        .first()
+                        .map(|agent_choice| {
+                            let agent = agent_choice.agent.software.cli_arg().to_string();
+                            let model = agent_choice.model.clone();
+                            (Some(agent), Some(model))
+                        })
+                        .unwrap_or((None, None));
+
                     let mut info = TaskExecutionInfoViewModel {
                         working_dir: Some(task_execution.repository.clone()),
                         project_workspace: Some(task_execution.repository.clone()),
                         source_branch: Some(task_execution.branch.clone()),
+                        agent: agent_name,
+                        model: model_name,
                         ..Default::default()
                     };
 

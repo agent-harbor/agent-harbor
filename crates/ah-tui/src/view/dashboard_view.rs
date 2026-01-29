@@ -536,19 +536,20 @@ fn find_textarea_area_for_card(
 
 /// Render a task card using single-pass three-line title box rendering
 /// Compute the rectangular area for the task info button in the task card
-/// header. This is a small clickable region positioned to the left of the
+/// header. This is a clickable 3-line box positioned to the left of the
 /// Stop button in the three-line header area.
 fn task_info_button_rect(area: Rect) -> Option<Rect> {
-    // Header is three lines tall starting at area.y. We anchor the info
-    // label on the middle line (area.y + 1) and position it just to the
-    // left of the Stop button box, which is itself right-aligned.
-    let info_width: u16 = 3; // "[i]"
+    // Header is three lines tall starting at area.y. Info button is a
+    // 3-line box like the Stop button.
+    let info_label = " Info ";
+    let info_label_width: u16 = info_label.chars().count() as u16; // 6
+    let info_box_width: u16 = info_label_width + 2; // box adds left/right caps
 
     // Geometry constants must mirror the Stop button rendering below
     let stop_label_width: u16 = " Stop ".chars().count() as u16; // 6
     let stop_box_width: u16 = stop_label_width + 2; // box adds left/right caps
 
-    if area.width <= stop_box_width + info_width + 4 {
+    if area.width <= stop_box_width + info_box_width + 4 {
         // Not enough space to render a distinct info button
         return None;
     }
@@ -562,13 +563,13 @@ fn task_info_button_rect(area: Rect) -> Option<Rect> {
         return None;
     }
 
-    // Place the info label one space to the left of the stop box
-    let info_x = stop_box_x.saturating_sub(info_width + 1);
+    // Place the info box one space to the left of the stop box
+    let info_x = stop_box_x.saturating_sub(info_box_width + 1);
     Some(Rect {
         x: info_x,
-        y: area.y.saturating_add(1), // middle header line
-        width: info_width,
-        height: 1,
+        y: area.y, // all three header lines
+        width: info_box_width,
+        height: 3,
     })
 }
 
@@ -671,22 +672,38 @@ fn render_task_card(
         draw_string_at(frame, x, bottom_y, &" ".repeat(separator_width), border_fg);
         x += separator_width as u16;
 
-        // Overlay a small "[i]" indicator within the separator region if
-        // there is enough space. The exact rect is computed by the helper
-        // used both here and in hit-test registration.
+        // Render Info button box (3 lines) if there's enough space
         if let Some(info_rect) = task_info_button_rect(area) {
-            let info_label = "[i]";
+            let info_label = " Info ";
+            let info_width = info_label.chars().count();
+            let info_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
+
+            // Top: ╭──────╮
+            let top_cap = format!("╭{}╮", "─".repeat(info_width));
+            draw_string_at(frame, info_rect.x, top_y, &top_cap, border_fg);
+
+            // Mid: ┤ Info ├
+            draw_string_at(frame, info_rect.x, main_y, "┤", border_fg);
+            // Render Info label with styling
             for (i, ch) in info_label.chars().enumerate() {
-                if i as u16 >= info_rect.width {
-                    break;
-                }
                 if let Some(cell) =
-                    frame.buffer_mut().cell_mut((info_rect.x + i as u16, info_rect.y))
+                    frame.buffer_mut().cell_mut((info_rect.x + 1 + i as u16, main_y))
                 {
                     cell.set_char(ch);
-                    cell.set_style(Style::default().fg(theme.primary).add_modifier(Modifier::BOLD));
+                    cell.set_style(info_style);
                 }
             }
+            draw_string_at(
+                frame,
+                info_rect.x + 1 + info_width as u16,
+                main_y,
+                "├",
+                border_fg,
+            );
+
+            // Bot: ╰──────╯
+            let bot_cap = format!("╰{}╯", "─".repeat(info_width));
+            draw_string_at(frame, info_rect.x, bottom_y, &bot_cap, border_fg);
         }
 
         // Render Stop button box (3 lines)
