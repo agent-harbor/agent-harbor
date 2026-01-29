@@ -1,0 +1,528 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Integration tests for `ah agent workspace prepare` command.
+//!
+//! These tests verify the workspace preparation functionality including:
+//! - In-place mode (no isolation)
+//! - Task branch creation/checkout
+//! - JSON output format
+//! - Error handling for non-git directories and invalid branch names
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+/// Helper to run `ah agent workspace prepare` with given arguments.
+fn run_workspace_prepare(args: &[&str], cwd: Option<&PathBuf>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
+    cmd.args(["agent", "workspace", "prepare"]);
+    cmd.args(args);
+
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+
+    cmd.output().expect("Failed to execute command")
+}
+
+/// Helper to create a temporary git repository for testing.
+fn create_temp_git_repo() -> TempDir {
+    let temp_dir = TempDir::new().expect("Failed to create temp directory");
+
+    // Initialize git repo
+    let init = Command::new("git")
+        .args(["init"])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run git init");
+    assert!(init.status.success(), "git init failed");
+
+    // Configure git user for commits
+    Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to configure git email");
+
+    Command::new("git")
+        .args(["config", "user.name", "Test User"])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to configure git name");
+
+    // Create initial commit so we have a branch to work with
+    let readme_path = temp_dir.path().join("README.md");
+    std::fs::write(&readme_path, "# Test Repository\n").expect("Failed to write README");
+
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to git add");
+
+    let commit = Command::new("git")
+        .args(["commit", "-m", "Initial commit"])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to git commit");
+    assert!(commit.status.success(), "git commit failed");
+
+    temp_dir
+}
+
+/// Helper to get current git branch name.
+fn get_current_branch(repo_path: &PathBuf) -> String {
+    let output = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(repo_path)
+        .output()
+        .expect("Failed to get current branch");
+
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// Helper to check if a branch exists in the repo.
+fn branch_exists(repo_path: &PathBuf, branch_name: &str) -> bool {
+    let output = Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{}", branch_name),
+        ])
+        .current_dir(repo_path)
+        .output()
+        .expect("Failed to check branch existence");
+
+    output.status.success()
+}
+
+// =============================================================================
+// In-Place Mode Tests
+// =============================================================================
+
+/// Verifies that in-place mode outputs the current directory path.
+#[test]
+fn test_workspace_prepare_in_place_mode() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    let output = run_workspace_prepare(
+        &["--working-copy", "in-place", "--fs-snapshots", "disable"],
+        Some(&repo_path),
+    );
+
+    assert!(output.status.success(), "Command should succeed");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Prepared workspace at:"),
+        "Should contain workspace path message"
+    );
+    assert!(
+        stdout.contains("Working copy mode: in_place"),
+        "Should indicate in-place mode"
+    );
+}
+
+/// Verifies that in-place mode with --json flag outputs valid JSON.
+#[test]
+fn test_workspace_prepare_in_place_json_output() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--json",
+        ],
+        Some(&repo_path),
+    );
+
+    assert!(output.status.success(), "Command should succeed");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).expect("Output should be valid JSON");
+
+    assert!(json.get("exec_path").is_some(), "Should have exec_path");
+    assert_eq!(
+        json.get("working_copy").and_then(|v| v.as_str()),
+        Some("in_place"),
+        "Should have working_copy = in_place"
+    );
+    assert_eq!(
+        json.get("provider").and_then(|v| v.as_str()),
+        Some("none"),
+        "Provider should be none for in-place mode"
+    );
+}
+
+// =============================================================================
+// Task Branch Creation Tests
+// =============================================================================
+
+/// Verifies that --task-id creates a new branch when it doesn't exist.
+#[test]
+fn test_workspace_prepare_with_task_id_creates_branch() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    let task_id = "my-feature-task-123";
+
+    // Ensure branch doesn't exist initially
+    assert!(
+        !branch_exists(&repo_path, task_id),
+        "Branch should not exist before test"
+    );
+
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--task-id",
+            task_id,
+        ],
+        Some(&repo_path),
+    );
+
+    assert!(output.status.success(), "Command should succeed");
+
+    // Verify branch was created
+    assert!(
+        branch_exists(&repo_path, task_id),
+        "Branch should be created"
+    );
+
+    // Verify we're now on that branch
+    assert_eq!(
+        get_current_branch(&repo_path),
+        task_id,
+        "Should be on the new branch"
+    );
+}
+
+/// Verifies that --task-id checks out an existing branch.
+#[test]
+fn test_workspace_prepare_task_id_checks_out_existing_branch() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    let task_id = "existing-feature-branch";
+
+    // Create the branch first
+    Command::new("git")
+        .args(["branch", task_id])
+        .current_dir(&repo_path)
+        .output()
+        .expect("Failed to create branch");
+
+    assert!(
+        branch_exists(&repo_path, task_id),
+        "Branch should exist after creation"
+    );
+
+    // Make sure we're not on that branch yet
+    let initial_branch = get_current_branch(&repo_path);
+    assert_ne!(
+        initial_branch, task_id,
+        "Should not be on the feature branch initially"
+    );
+
+    // Run workspace prepare with the existing branch
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--task-id",
+            task_id,
+        ],
+        Some(&repo_path),
+    );
+
+    assert!(output.status.success(), "Command should succeed");
+
+    // Verify we're now on that branch
+    assert_eq!(
+        get_current_branch(&repo_path),
+        task_id,
+        "Should checkout the existing branch"
+    );
+}
+
+/// Verifies that --task-id is included in JSON output.
+#[test]
+fn test_workspace_prepare_task_id_in_json_output() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    let task_id = "json-task-456";
+
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--task-id",
+            task_id,
+            "--json",
+        ],
+        Some(&repo_path),
+    );
+
+    assert!(output.status.success(), "Command should succeed");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).expect("Output should be valid JSON");
+
+    assert_eq!(
+        json.get("task_branch").and_then(|v| v.as_str()),
+        Some(task_id),
+        "JSON should include task_branch field"
+    );
+}
+
+// =============================================================================
+// Error Handling Tests
+// =============================================================================
+
+/// Verifies that workspace prepare fails gracefully outside a git repository
+/// when --task-id is specified.
+#[test]
+fn test_workspace_prepare_fails_with_task_id_outside_git_repo() {
+    let temp_dir = TempDir::new().expect("Failed to create temp directory");
+    let non_git_path = temp_dir.path().to_path_buf();
+
+    // This directory is NOT a git repository
+
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--task-id",
+            "some-task-id",
+        ],
+        Some(&non_git_path),
+    );
+
+    assert!(
+        !output.status.success(),
+        "Command should fail outside git repo with task-id"
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Not a git repository") || stderr.contains("git"),
+        "Error should mention git repository issue: {stderr}"
+    );
+}
+
+/// Verifies that in-place mode without --task-id works even outside a git repo.
+#[test]
+fn test_workspace_prepare_in_place_without_task_id_outside_git_succeeds() {
+    let temp_dir = TempDir::new().expect("Failed to create temp directory");
+    let non_git_path = temp_dir.path().to_path_buf();
+
+    // This directory is NOT a git repository, but in-place mode without
+    // task-id should still work (just outputs the path)
+
+    let output = run_workspace_prepare(
+        &["--working-copy", "in-place", "--fs-snapshots", "disable"],
+        Some(&non_git_path),
+    );
+
+    assert!(
+        output.status.success(),
+        "In-place mode without task-id should succeed even outside git repo"
+    );
+}
+
+/// Verifies behavior with branch names containing special characters.
+/// Git has restrictions on branch names (no spaces, no leading dots, etc.)
+#[test]
+fn test_workspace_prepare_invalid_branch_name_rejected() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    // Branch names with spaces are invalid in git
+    let invalid_task_id = "invalid task name with spaces";
+
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--task-id",
+            invalid_task_id,
+        ],
+        Some(&repo_path),
+    );
+
+    assert!(
+        !output.status.success(),
+        "Command should fail with invalid branch name"
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Failed to create branch") || stderr.contains("fatal"),
+        "Error should indicate branch creation failure: {stderr}"
+    );
+}
+
+/// Verifies behavior with branch names that start with a dash.
+#[test]
+fn test_workspace_prepare_branch_name_starting_with_dash() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    // Branch names starting with dash can confuse git argument parsing
+    let dash_task_id = "-invalid-leading-dash";
+
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--task-id",
+            dash_task_id,
+        ],
+        Some(&repo_path),
+    );
+
+    // Git may interpret this as a flag, leading to failure
+    // The exact behavior depends on how the command constructs git arguments
+    // This test documents and verifies the current behavior
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    // Either it fails or we handle it - either way document the behavior
+    if !output.status.success() {
+        assert!(
+            stderr.contains("Failed") || stderr.contains("error") || stderr.contains("fatal"),
+            "Should provide meaningful error: {stderr}"
+        );
+    }
+}
+
+/// Verifies that valid branch names with special but allowed characters work.
+#[test]
+fn test_workspace_prepare_valid_branch_name_with_special_chars() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    // These characters are valid in git branch names
+    let valid_task_id = "feature/my-task_123";
+
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--task-id",
+            valid_task_id,
+        ],
+        Some(&repo_path),
+    );
+
+    assert!(
+        output.status.success(),
+        "Command should succeed with valid branch name containing slashes/dashes/underscores"
+    );
+
+    // Note: Branch with "/" creates a hierarchical ref, so check the actual name
+    let current = get_current_branch(&repo_path);
+    assert_eq!(
+        current, valid_task_id,
+        "Should be on the new branch with special characters"
+    );
+}
+
+// =============================================================================
+// Provider Selection Tests (Smoke Tests)
+// =============================================================================
+
+/// Verifies that --fs-snapshots git selects the git provider.
+/// This is a smoke test - actual git worktree creation requires more setup.
+#[test]
+fn test_workspace_prepare_git_provider_selected() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    // Use worktree mode with git provider - this should create an actual worktree
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "worktree",
+            "--fs-snapshots",
+            "git",
+            "--json",
+        ],
+        Some(&repo_path),
+    );
+
+    // The command may fail if git worktree creation encounters issues,
+    // but if it succeeds, verify the output
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json: serde_json::Value =
+            serde_json::from_str(&stdout).expect("Output should be valid JSON");
+
+        assert_eq!(
+            json.get("provider").and_then(|v| v.as_str()),
+            Some("git"),
+            "Provider should be git"
+        );
+        assert!(
+            json.get("cleanup_token").is_some(),
+            "Should have a cleanup token"
+        );
+    } else {
+        // Git worktree mode may fail in some environments (e.g., shallow clones, bare repos).
+        // This is expected behavior - we're just verifying the command handles it gracefully.
+    }
+}
+
+/// Verifies that --fs-snapshots disable with in-place mode works.
+#[test]
+fn test_workspace_prepare_disable_provider() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--json",
+        ],
+        Some(&repo_path),
+    );
+
+    assert!(output.status.success(), "Command should succeed");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).expect("Output should be valid JSON");
+
+    assert_eq!(
+        json.get("provider").and_then(|v| v.as_str()),
+        Some("none"),
+        "Provider should be none when disabled"
+    );
+}

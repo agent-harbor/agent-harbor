@@ -346,7 +346,12 @@ impl WorkspacePrepareArgs {
 /// # Returns
 /// * `Ok(())` if the branch was successfully created/checked out
 /// * `Err` if git operations failed
-fn ensure_task_branch(working_dir: &Path, task_id: &str) -> anyhow::Result<()> {
+///
+/// # Errors
+/// - Returns an error if the directory is not a git repository
+/// - Returns an error if git operations fail (checkout, branch creation)
+/// - Returns an error if branch names contain invalid characters
+pub fn ensure_task_branch(working_dir: &Path, task_id: &str) -> anyhow::Result<()> {
     tracing::debug!(
         working_dir = %working_dir.display(),
         task_id = %task_id,
