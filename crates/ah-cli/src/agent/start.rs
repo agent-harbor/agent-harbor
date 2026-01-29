@@ -29,7 +29,7 @@ use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 #[derive(Args, Clone)]
 pub struct AgentStartArgs {
     /// Agent type to start (includes `acp` to wrap an external ACP-compliant binary)
-    #[arg(long, default_value = "claude")]
+    #[arg(long, default_value = "mock")]
     pub agent: AgentSoftware,
 
     /// Output format: text (default), basic-text, json, or stream-json
@@ -1047,7 +1047,17 @@ impl AgentStartArgs {
         Ok(())
     }
 
-    /// Run legacy agent implementations (not yet migrated to ah-agents)
+    /// Run legacy agent implementations (not yet migrated to ah-agents).
+    ///
+    /// This function is intentionally kept and may not have any current call sites.
+    /// It serves as a placeholder for legacy agents that have not yet been
+    /// migrated to the unified `ah-agents` framework. For the migration status
+    /// and implementation plan of these agents, see `AGENTS.md`.
+    ///
+    /// The `#[allow(dead_code)]` attribute is used here to avoid compiler
+    /// warnings while the migration is in progress. Once all legacy agents are
+    /// either fully migrated or definitively dropped, this function should be
+    /// revisited and either implemented or removed.
     #[allow(dead_code)]
     async fn run_legacy_agent(&self, agent_software: AgentSoftware) -> anyhow::Result<()> {
         match agent_software {
@@ -1166,7 +1176,7 @@ fn task_event_to_session_event(
             ts.timestamp_millis() as u64,
         )),
         CoreSessionEvent::RawAcpMessage { .. } => None,
-        &CoreSessionEvent::WorkspacePrepared { .. } => todo!(),
+        CoreSessionEvent::WorkspacePrepared { .. } => None,
         // Fine-grained command trace events are not forwarded to REST API
         CoreSessionEvent::CommandStart { .. }
         | CoreSessionEvent::CommandChunk { .. }

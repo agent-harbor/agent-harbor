@@ -455,7 +455,9 @@ where
         );
 
         // Prepare isolated workspace if not in-place mode
-        let working_dir = if *params.working_copy_mode() != crate::WorkingCopyMode::InPlace {
+        let (working_dir, workspace_prepare_output) = if *params.working_copy_mode()
+            != crate::WorkingCopyMode::InPlace
+        {
             tracing::info!("Preparing isolated workspace using ah workspace prepare command");
 
             // Get the full path to the ah binary
@@ -560,10 +562,11 @@ where
                     .map(|b| format!(", task_branch: {}", b))
                     .unwrap_or_default()
             );
-            workspace_output.exec_path
+            let exec_path = workspace_output.exec_path.clone();
+            (exec_path, Some(workspace_output))
         } else {
             tracing::info!("Using in-place mode, no workspace isolation");
-            starting_dir.clone()
+            (starting_dir.clone(), None)
         };
 
         // Store the working directory for later use (e.g., copy button in TUI)
@@ -571,17 +574,12 @@ where
 
         // Determine the working copy mode and provider strings for the event
         let (working_copy_str, provider_str) =
-            if *params.working_copy_mode() != crate::WorkingCopyMode::InPlace {
+            if let Some(ref workspace_out) = workspace_prepare_output {
                 // Values captured during workspace preparation
-                let wc = match params.working_copy_mode() {
-                    crate::WorkingCopyMode::Auto => "auto",
-                    crate::WorkingCopyMode::CowOverlay => "cow_overlay",
-                    crate::WorkingCopyMode::Worktree => "worktree",
-                    crate::WorkingCopyMode::InPlace => "in_place",
-                };
-                // Provider depends on what was actually used - for simplicity, use "auto" for now
-                // In a real scenario, this would come from the WorkspacePrepareOutput
-                (wc.to_string(), "auto".to_string())
+                (
+                    workspace_out.working_copy.clone(),
+                    workspace_out.provider.clone(),
+                )
             } else {
                 ("in_place".to_string(), "none".to_string())
             };

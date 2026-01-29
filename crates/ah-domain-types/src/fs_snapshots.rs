@@ -63,7 +63,7 @@ impl WorkingCopyMode {
 pub struct WorkspacePrepareOutput {
     /// The path to the prepared workspace where the agent should execute.
     pub exec_path: std::path::PathBuf,
-    /// The working copy mode that was used (e.g., "worktree", "cow_overlay", "in_place").
+    /// The working copy mode that was used (e.g., "worktree", "cow-overlay", "in-place").
     pub working_copy: String,
     /// The snapshot provider that was used (e.g., "git", "zfs", "btrfs", "none").
     pub provider: String,
