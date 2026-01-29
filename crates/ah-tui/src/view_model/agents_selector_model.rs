@@ -3048,10 +3048,9 @@ impl ViewModel {
             Msg::Tick => {
                 // Handle periodic updates (activity simulation, etc.)
                 let had_activity_changes = self.update_active_task_activities();
+                let autocomplete_changed = self.autocomplete.tick();
 
-                // Autocomplete updates are handled synchronously now
-
-                if had_activity_changes {
+                if had_activity_changes || autocomplete_changed {
                     self.needs_redraw = true;
                 }
             }

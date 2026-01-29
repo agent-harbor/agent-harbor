@@ -94,6 +94,52 @@ pub fn collect_shell_commands(shell: &ShellInfo, timeout: Duration) -> Vec<Strin
     commands
 }
 
+/// A shell completion candidate with optional description.
+#[derive(Clone, Debug)]
+pub struct ShellCompletion {
+    pub value: String,
+    pub description: Option<String>,
+}
+
+/// Collect contextual completion candidates for the provided command line buffer.
+/// Currently implemented for fish via `complete -C`, and returns an empty vector on failure.
+pub fn collect_shell_contextual_completions(
+    shell: &ShellInfo,
+    line: &str,
+    timeout: Duration,
+) -> Vec<ShellCompletion> {
+    let name = shell.name.to_ascii_lowercase();
+    let shell_bin = shell.path.clone().unwrap_or_else(|| shell.name.clone());
+
+    let cmd_output = if name.contains("fish") {
+        let escaped = line.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("complete -C\"{escaped}\"");
+        run_shell_command(&shell_bin, &["-c", &script], timeout, None)
+    } else {
+        Ok(String::new())
+    };
+
+    let Ok(raw) = cmd_output else {
+        return Vec::new();
+    };
+
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.splitn(2, '\t');
+        let value = parts.next().unwrap_or("").trim();
+        let desc = parts.next().map(|d| d.trim()).filter(|d| !d.is_empty());
+        if value.is_empty() || !seen.insert(value.to_string()) {
+            continue;
+        }
+        items.push(ShellCompletion {
+            value: value.to_string(),
+            description: desc.map(|d| d.to_string()),
+        });
+    }
+    items
+}
+
 // ------------------------------------------------------------------------------------------
 // Detection helpers
 // ------------------------------------------------------------------------------------------
