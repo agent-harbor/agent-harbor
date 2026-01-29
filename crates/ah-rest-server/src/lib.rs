@@ -19,6 +19,8 @@ pub mod executor;
 pub mod handlers;
 pub mod middleware;
 pub mod mock_dependencies;
+pub mod mock_control;
+pub mod mock_control_store;
 pub mod models;
 pub mod server;
 pub mod services;
