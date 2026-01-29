@@ -53,6 +53,49 @@ The Agent Harbor WebUI uses a multi-layered testing strategy with MVVM architect
 | **Integration**         | Multi-component flows                                   | ~2s       | No (jsdom)        |
 | **E2E (Playwright)**    | Full browser behavior, CSS, navigation                  | ~10s      | Yes               |
 
+## State Management Architecture
+
+The WebUI uses a **server-first** architecture:
+
+- **Server** is the source of truth (SQLite database per State-Persistence.md)
+- **Client** uses REST API for state mutations (per REST-Service/API.md)
+- **SSE** provides real-time updates for session events
+- **LiveStore class** (`state/live-store.ts`) manages client-side state
+
+### LiveStore Class
+
+The `LiveStore` class is a custom state management class (NOT a third-party library). It:
+
+- Stores sessions, drafts, and focus state in JavaScript Maps
+- Uses REST API (`ApiClient`) for server communication
+- Subscribes to SSE for live session activity updates
+- Uses Effect.ts for async operations (testable with fake time)
+- Provides a singleton via `getLiveStore()` for production
+
+### Context Providers
+
+Three SolidJS context providers delegate to LiveStore:
+
+| Context | Responsibility |
+|---------|---------------|
+| `SessionContext` | Session list, refresh, stop, cancel |
+| `DraftContext` | Draft CRUD, auto-save, task creation |
+| `FocusContext` | Keyboard focus state, footer shortcuts |
+
+### Testing LiveStore
+
+LiveStore is fully testable with fake time:
+
+```typescript
+import { createTestRuntime } from '~/test/TestRuntime';
+import { LiveStore } from '~/state/live-store';
+
+const services = await createTestRuntime({
+  mockApiClient: { updateDraft: vi.fn().mockResolvedValue({ id: 'draft-1' }) }
+});
+const store = new LiveStore(services);
+```
+
 ## Testing Principles
 
 1. **Test Pyramid**: Many unit tests, Storybook snapshots for visual variants, few E2E tests
