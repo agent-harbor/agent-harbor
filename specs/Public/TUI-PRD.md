@@ -715,6 +715,41 @@ The advanced launch options modal uses a two-column navigation system:
 - **Focus Behavior**: Modal opens with focus in left column; maintains focus position when switching columns; returns focus to task description textarea after closing
 - **Visual Hints**: Single-line hint display at bottom: "ENTER Apply • Esc Cancel • SPACE Edit Value" with semantic color coding (success/error/primary colors for keys, bold styling for emphasis)
 
+#### Task Information Modal
+
+The Task Information modal displays read-only execution metadata for active and completed tasks:
+
+**Access**:
+
+- Keyboard: Press `i` when an active/completed task card is focused
+- Mouse: Click the Info button (`╭──────╮` / `┤ Info ├` / `╰──────╯`) in the task card header
+
+**Display Layout**:
+
+- **Title**: "Task Information" (centered)
+- **Field Groups** (structured with icons and two-line format: label on top, value below with indentation):
+  - Sandbox Configuration (two-column): ⚙️ Working Copy Mode, 💾 FS Snapshot Mode
+  - Execution Configuration (two-column, conditional): 🤖 Agent, 🧠 Model
+  - 📁 Working Directory (single-column, with line wrapping for long paths and ~ replacement for home directory)
+  - 📦 Repo (single-column)
+  - 🛠️ Working Branch (single-column, displays task ID)
+  - 🌿 Base Branch (single-column, displays source branch)
+
+**Navigation**:
+
+- **`keys:dismiss-overlay`** or click "Esc": Close modal
+- **Mouse**: The "Esc" text at the bottom is clickable
+- Non-scrollable fixed layout showing all fields
+
+**Visual Design**:
+
+- Bordered modal with rounded corners (charm-style)
+- Labels in default text color
+- Values in muted color with 3-space indentation
+- Icon + label format for each field
+- Proper spacing between field groups (blank lines)
+- Fixed "Esc close" hint at bottom (left-aligned, with "Esc" in primary bold)
+
 ### Real-Time Behavior
 
 #### Live Event Streaming
