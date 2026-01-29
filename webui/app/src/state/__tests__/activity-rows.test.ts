@@ -9,7 +9,7 @@ import {
   applyEventSequence,
   reduceActivityRows,
   type ActivityRow,
-} from '~/livestore/logic/activityRows';
+} from '~/state/activity-rows';
 
 describe('Activity rows reducer (PRD rules)', () => {
   it('handles thought → tool start → last_line → tool_output → new thought with correct scrolling', () => {

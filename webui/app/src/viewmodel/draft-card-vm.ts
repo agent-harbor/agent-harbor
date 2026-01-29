@@ -42,6 +42,7 @@ import type { DraftTask } from '~/lib/api';
 import type { SaveStatusType } from '~/components/task-feed/draft/SaveStatus';
 import type { AgentSelection } from '~/components/task-feed/draft/ModelMultiSelect';
 import type { DraftRepository } from '~/components/task-feed/draft/draftCardUtils';
+import type { DraftSaveState } from '~/state/types';
 
 // =============================================================================
 // Save status display configuration
@@ -576,4 +577,107 @@ export class DraftCardVM {
       onRemove: this.onRemove,
     };
   }
+}
+
+// =============================================================================
+// Factory Functions
+// =============================================================================
+
+/**
+ * Options for creating a DraftCardVM from store state.
+ * Provides the callbacks that connect the ViewModel to application actions.
+ */
+export interface DraftCardVMFactoryOptions {
+  /** Whether this card is currently selected (keyboard navigation) */
+  isSelected: boolean;
+
+  /** Agent selections for this draft */
+  agentSelections: AgentSelection[];
+
+  /** Whether the form can be submitted */
+  canSubmit: boolean;
+
+  /** Whether submission is in progress */
+  isSubmitting: boolean;
+
+  // Callbacks
+  onPromptInput: (value: string) => void;
+  onPromptKeyDown: (event: KeyboardEvent) => void;
+  onPromptFocus: () => void;
+  registerPromptTextarea: (element: HTMLTextAreaElement) => void;
+  onRepositoryChange: (repository: DraftRepository | null) => void;
+  onBranchChange: (branch: string | null) => void;
+  onAgentSelectionsChange: (selections: AgentSelection[]) => void;
+  onSubmit: () => void;
+  onRemove: () => void;
+}
+
+/**
+ * Creates a DraftCardVM from a draft and its save state.
+ *
+ * This factory function is the standard way to create a ViewModel from store state.
+ * It extracts the repository and status information and constructs a properly
+ * configured ViewModel.
+ *
+ * **Usage in Components**:
+ * ```typescript
+ * // In a SolidJS component or connected wrapper
+ * const vm = createMemo(() => createDraftCardVMFromState(
+ *   store.getDraft(draftId)!,
+ *   store.getDraftSaveState(draftId)!,
+ *   { isSelected: isSelected(), agentSelections: selections(), ... }
+ * ));
+ * ```
+ *
+ * **Usage in Tests**:
+ * ```typescript
+ * const vm = createDraftCardVMFromState(
+ *   store.getDraft('draft-1')!,
+ *   store.getDraftSaveState('draft-1')!,
+ *   testOptions
+ * );
+ * expect(vm.saveStatusText).toBe('Saved');
+ * ```
+ *
+ * @param draft - The draft task data from the store
+ * @param saveState - The save state (status, lastError, etc.) from the store
+ * @param options - Callbacks and additional state for the ViewModel
+ * @returns A configured DraftCardVM instance
+ */
+export function createDraftCardVMFromState(
+  draft: DraftTask,
+  saveState: DraftSaveState,
+  options: DraftCardVMFactoryOptions,
+): DraftCardVM {
+  const selectedRepository: DraftRepository | null =
+    draft.repo && draft.repo.url
+      ? {
+          id: draft.repo.url,
+          name: draft.repo.url.split('/').pop()?.replace('.git', '') ?? 'repo',
+          url: draft.repo.url,
+        }
+      : null;
+
+  const config: DraftCardVMConfig = {
+    draft,
+    isSelected: options.isSelected,
+    prompt: draft.prompt,
+    saveStatus: saveState.status,
+    selectedRepository,
+    selectedBranch: draft.repo?.branch ?? '',
+    agentSelections: options.agentSelections,
+    canSubmit: options.canSubmit,
+    isSubmitting: options.isSubmitting,
+    onPromptInput: options.onPromptInput,
+    onPromptKeyDown: options.onPromptKeyDown,
+    onPromptFocus: options.onPromptFocus,
+    registerPromptTextarea: options.registerPromptTextarea,
+    onRepositoryChange: options.onRepositoryChange,
+    onBranchChange: options.onBranchChange,
+    onAgentSelectionsChange: options.onAgentSelectionsChange,
+    onSubmit: options.onSubmit,
+    onRemove: options.onRemove,
+  };
+
+  return new DraftCardVM(config);
 }
