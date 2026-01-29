@@ -25,42 +25,94 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  deploy-sites:
-    name: Deploy sites ${{ matrix.label }}
-    strategy:
-      # Ensure we deploy all sites that build even if one fails
-      fail-fast: false
-      matrix:
-        include:
-          - label: Docs site
-            cf_project: agent-harbor-docs
-            build_command: yarn workspace @agent-harbor/docs.agent-harbor.com build
-            dist_path: apps/docs.agent-harbor.com/out
-          - label: WebUI
-            cf_project: agent-harbor-webui
-            build_command: just webui-build
-            dist_path: webui/app/dist
-          - label: WebUI Storybook
-            cf_project: agent-harbor-webui-storybook
-            build_command: yarn workspace ah-webui-ssr-sidecar run build:storybook
-            dist_path: webui/app/storybook-static
-          - label: Website
-            cf_project: agent-harbor
-            build_command: just website-build
-            dist_path: apps/agent-harbor.com/out
+  deploy-docs-site:
+    name: Deploy Docs site
     uses: ./.github/workflows/reusable-deploy-site.yml
+    with:
+      label: Docs site
+      cf_project: agent-harbor-docs
+      build_command: yarn workspace @agent-harbor/docs.agent-harbor.com build
+      dist_path: apps/docs.agent-harbor.com/out
     permissions:
       contents: read
-      pull-requests: write
     secrets:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
-      NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}
+
+  deploy-webui:
+    name: Deploy WebUI
+    uses: ./.github/workflows/reusable-deploy-site.yml
     with:
-      label: ${{ matrix.label }}
-      cf_project: ${{ matrix.cf_project }}
-      build_command: ${{ matrix.build_command }}
-      dist_path: ${{ matrix.dist_path }}
+      label: WebUI
+      cf_project: agent-harbor-webui
+      build_command: just webui-build
+      dist_path: webui/app/dist
+    permissions:
+      contents: read
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
+      NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
+
+  deploy-webui-storybook:
+    name: Deploy WebUI Storybook
+    uses: ./.github/workflows/reusable-deploy-site.yml
+    with:
+      label: WebUI Storybook
+      cf_project: agent-harbor-webui-storybook
+      build_command: yarn workspace ah-webui-ssr-sidecar run build:storybook
+      dist_path: webui/app/storybook-static
+    permissions:
+      contents: read
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
+      NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
+
+  deploy-website:
+    name: Deploy Website
+    uses: ./.github/workflows/reusable-deploy-site.yml
+    with:
+      label: Website
+      cf_project: agent-harbor
+      build_command: just website-build
+      dist_path: apps/agent-harbor.com/out
+    permissions:
+      contents: read
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
+      NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
+
+  comment-deployments:
+    name: Comment all deployment links
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.number && always()
+    needs: [deploy-docs-site, deploy-webui, deploy-webui-storybook, deploy-website]
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Comment deployment links on the PR
+        uses: marocchino/sticky-pull-request-comment@v2.9.4
+        with:
+          header: '🚀 Agent Harbor Deployments'
+          recreate: true
+          number: ${{ github.event.pull_request.number }}
+          message: |
+            ### 🚀 Deployment Links for Agent Harbor
+
+            | Website | Deployment URL | Latest Update | Commit |
+            |---------|---------------|---------------|--------|
+            | Docs site | ${{ needs.deploy-docs-site.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
+            | WebUI | ${{ needs.deploy-webui.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
+            | WebUI Storybook | ${{ needs.deploy-webui-storybook.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
+            | Website | ${{ needs.deploy-website.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |

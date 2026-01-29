@@ -31,11 +31,17 @@ on:
         required: true
       NEXT_PUBLIC_GA_ID:
         required: false
+    outputs:
+      deployment-url:
+        description: 'The URL of the deployed site'
+        value: ${{ jobs.deploy-site.outputs.deployment-url }}
 
 jobs:
   deploy-site:
     runs-on: [self-hosted, nixos, x86-64-v3]
     timeout-minutes: 10
+    outputs:
+      deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
 
     steps:
       - uses: actions/checkout@v5
@@ -72,17 +78,3 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy ${{ inputs.dist_path }} --project-name=${{ inputs.cf_project }} --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
-
-      - name: Comment deployment link on the PR
-        if: github.event.pull_request.number
-        uses: marocchino/sticky-pull-request-comment@v2.9.4
-        with:
-          header: '🚀 Agent Harbor - ${{ inputs.label }}'
-          recreate: true
-          number: ${{ github.event.pull_request.number }}
-          message: |
-            ### 🚀 Deployment link for Agent Harbor - ${{ inputs.label }}
-
-            | Website | Latest Update | Commit |
-            |---------|---------------|--------|
-            | [${{ inputs.label }}](${{ steps.deploy-site.outputs.deployment-url }}) | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
