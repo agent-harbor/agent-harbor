@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::cmp::{Ordering, min};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +11,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nucleo_matcher::pattern::Pattern;
 use tui_textarea::TextArea;
 
-use crate::shell_completion::{ShellInfo, collect_shell_commands, detect_shell};
+use crate::shell_completion::{
+    ShellCompletion, ShellInfo, collect_shell_commands, collect_shell_contextual_completions,
+    detect_shell,
+};
 use ah_core::{
     DefaultWorkspaceTermsEnumerator, LookupOutcome, TermEntry, WorkspaceFilesEnumerator,
     WorkspaceTermsEnumerator,
@@ -23,7 +26,6 @@ use anyhow::Result;
 pub const MAX_RESULTS: usize = 50_000; // High ceiling to allow full navigation through large result sets
 pub const MENU_WIDTH: u16 = 48;
 pub const MAX_MENU_HEIGHT: u16 = 10;
-#[allow(dead_code)] // Placeholder for future async debounce of indexing queries.
 const DEFAULT_QUERY_DEBOUNCE: Duration = Duration::from_millis(80);
 const FILE_LOOKUP_QUERY_DEBOUNCE: Duration = Duration::from_millis(30);
 /// While the `@` menu is open, rebuild the workspace file index at most this often.
@@ -36,6 +38,8 @@ const FILE_LOOKUP_RESULTS: usize = 25;
 const FILE_LOOKUP_BASENAME_BONUS: u32 = 32;
 const COMMAND_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const COMMAND_RESULTS: usize = 10;
+const COMMAND_QUERY_DEBOUNCE: Duration = Duration::from_millis(150);
+const COMMAND_CACHE_MAX_ENTRIES: usize = 64;
 const SHELL_COMMAND_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -137,6 +141,7 @@ pub struct Item {
     pub label: String,
     pub detail: Option<String>,
     pub replacement: String,
+    pub command_source: Option<CommandSource>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -147,10 +152,21 @@ struct InlineMenuViewModel {
     selected: usize,
     results: Vec<ScoredMatch>,
     token: Option<TokenPosition>,
+    command_tokens: Option<TokenizedCommand>,
     last_applied_id: u64,
     last_query_time: Option<Instant>,
     pending_search: bool,
     reset_selection_on_update: bool,
+    command_cache: HashMap<String, CommandCacheEntry>,
+    command_cache_order: VecDeque<String>,
+    command_cache_generation: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CommandCacheEntry {
+    generation: u64,
+    tokenized: TokenizedCommand,
+    results: Vec<ScoredMatch>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +213,7 @@ pub struct CacheState {
     pub files_index: Option<Arc<WorkspaceIndex>>,
     pub path_commands: Option<Vec<CommandEntry>>,
     pub shell_commands: Option<Vec<CommandEntry>>,
+    pub contextual_shell_completions: Option<Vec<CommandEntry>>,
     pub detected_shell: Option<ShellInfo>,
     pub files_refresh_in_progress: bool,
     pub commands_refresh_in_progress: bool,
@@ -205,6 +222,7 @@ pub struct CacheState {
     pub commands_last_update: Option<Instant>,
     pub shell_last_update: Option<Instant>,
     pub commands_path_env: Option<String>,
+    pub command_palette_generation: u64,
 }
 
 impl Clone for InlineAutocomplete {
@@ -232,10 +250,29 @@ pub struct ScoredMatch {
     pub indices: Vec<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandSource {
+    Shell,
+    Path,
+    Contextual,
+}
+
 #[derive(Clone, Debug)]
 pub struct CommandEntry {
     name: String,
+    #[allow(dead_code)]
     detail: Option<String>,
+    source: CommandSource,
+}
+
+impl CommandEntry {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn source(&self) -> CommandSource {
+        self.source
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -243,6 +280,27 @@ struct TokenizedCommand {
     tokens: Vec<String>,
     active_index: usize,
     trailing_space: bool,
+}
+
+fn apply_command_candidate(tokenized: &TokenizedCommand, candidate: &str) -> Vec<String> {
+    let mut tokens = tokenized.tokens.clone();
+    if tokens.is_empty() || tokenized.active_index >= tokens.len() {
+        tokens.push(candidate.to_string());
+    } else {
+        tokens[tokenized.active_index] = candidate.to_string();
+    }
+    tokens.retain(|tok| !tok.is_empty());
+    tokens
+}
+
+fn active_parent_path(tokenized: &TokenizedCommand) -> Vec<&str> {
+    tokenized
+        .tokens
+        .iter()
+        .take(tokenized.active_index)
+        .filter(|tok| !tok.is_empty())
+        .map(String::as_str)
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,6 +382,7 @@ impl InlineAutocomplete {
                 files_index: None,
                 path_commands: None,
                 shell_commands: None,
+                contextual_shell_completions: None,
                 detected_shell: None,
                 files_refresh_in_progress: false,
                 commands_refresh_in_progress: false,
@@ -332,6 +391,7 @@ impl InlineAutocomplete {
                 commands_last_update: None,
                 shell_last_update: None,
                 commands_path_env: None,
+                command_palette_generation: 0,
             })),
             ghost: None,
             ghost_suppressed: false,
@@ -364,6 +424,7 @@ impl InlineAutocomplete {
                 files_index: None,
                 path_commands: None,
                 shell_commands: None,
+                contextual_shell_completions: None,
                 detected_shell: None,
                 files_refresh_in_progress: false,
                 commands_refresh_in_progress: false,
@@ -372,6 +433,7 @@ impl InlineAutocomplete {
                 commands_last_update: None,
                 shell_last_update: None,
                 commands_path_env: None,
+                command_palette_generation: 0,
             })),
             ghost: None,
             ghost_suppressed: false,
@@ -535,6 +597,8 @@ impl InlineAutocomplete {
                         state.commands_refresh_in_progress = false;
                         state.commands_last_update = Some(Instant::now());
                         state.commands_path_env = Some(path_env.clone());
+                        state.command_palette_generation =
+                            state.command_palette_generation.wrapping_add(1);
                     }
                 }
 
@@ -564,7 +628,8 @@ impl InlineAutocomplete {
                                     .into_iter()
                                     .map(|name| CommandEntry {
                                         name,
-                                        detail: Some(format!("{} completion", shell.name)),
+                                        detail: None,
+                                        source: CommandSource::Shell,
                                     })
                                     .collect();
 
@@ -572,6 +637,8 @@ impl InlineAutocomplete {
                                 state.shell_commands = Some(entries);
                                 state.shell_refresh_in_progress = false;
                                 state.shell_last_update = Some(Instant::now());
+                                state.command_palette_generation =
+                                    state.command_palette_generation.wrapping_add(1);
                             });
                         } else {
                             let commands = collect_shell_commands(&shell, SHELL_COMMAND_TIMEOUT);
@@ -579,7 +646,8 @@ impl InlineAutocomplete {
                                 .into_iter()
                                 .map(|name| CommandEntry {
                                     name,
-                                    detail: Some(format!("{} completion", shell.name.clone())),
+                                    detail: None,
+                                    source: CommandSource::Shell,
                                 })
                                 .collect();
 
@@ -587,12 +655,16 @@ impl InlineAutocomplete {
                             state.shell_commands = Some(entries);
                             state.shell_refresh_in_progress = false;
                             state.shell_last_update = Some(Instant::now());
+                            state.command_palette_generation =
+                                state.command_palette_generation.wrapping_add(1);
                         }
                     } else {
                         let mut state = cache_state.lock().unwrap();
                         state.shell_commands = Some(Vec::new());
                         state.shell_refresh_in_progress = false;
                         state.shell_last_update = Some(Instant::now());
+                        state.command_palette_generation =
+                            state.command_palette_generation.wrapping_add(1);
                     }
                 }
             }
@@ -725,6 +797,106 @@ impl InlineAutocomplete {
         debounced_search_triggered || cache_updated
     }
 
+    fn schedule_command_palette_search(&mut self, query: String) {
+        let now = Instant::now();
+        let should_run_now = self
+            .vm
+            .last_query_time
+            .map(|prev| now.saturating_duration_since(prev) >= COMMAND_QUERY_DEBOUNCE)
+            .unwrap_or(true);
+
+        self.vm.last_query_time = Some(now);
+        self.vm.pending_search = !should_run_now;
+
+        if should_run_now {
+            // Execute immediately for first keystroke or after pause, keeping caching in place to
+            // avoid redundant shell queries.
+            self.perform_search_immediate(Trigger::Backtick, query);
+        }
+    }
+
+    fn cancel_pending_search(&mut self) {
+        self.vm.pending_search = false;
+        self.vm.last_query_time = None;
+    }
+
+    fn current_command_generation(&self) -> u64 {
+        let state = self.cache_state.lock().unwrap();
+        state.command_palette_generation
+    }
+
+    fn ensure_command_cache_generation(&mut self, generation: u64) {
+        if self.vm.command_cache_generation == generation {
+            return;
+        }
+        self.vm.command_cache.clear();
+        self.vm.command_cache_order.clear();
+        self.vm.command_cache_generation = generation;
+    }
+
+    fn get_cached_command_results(
+        &mut self,
+        query: &str,
+        generation: u64,
+    ) -> Option<CommandCacheEntry> {
+        self.ensure_command_cache_generation(generation);
+        let entry = self.vm.command_cache.get(query).cloned()?;
+        if entry.generation != generation {
+            self.vm.command_cache.remove(query);
+            self.vm.command_cache_order.retain(|q| q != query);
+            return None;
+        }
+        // Refresh recency ordering for simple LRU eviction.
+        self.vm.command_cache_order.retain(|q| q != query);
+        self.vm.command_cache_order.push_back(query.to_string());
+        Some(entry)
+    }
+
+    fn cache_command_results(
+        &mut self,
+        query: String,
+        generation: u64,
+        tokenized: TokenizedCommand,
+        results: &[ScoredMatch],
+    ) {
+        self.ensure_command_cache_generation(generation);
+        if self.vm.command_cache.len() >= COMMAND_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self.vm.command_cache_order.pop_front() {
+                self.vm.command_cache.remove(&oldest);
+            }
+        }
+
+        self.vm.command_cache_order.retain(|q| q != &query);
+        self.vm.command_cache_order.push_back(query.clone());
+        self.vm.command_cache.insert(
+            query,
+            CommandCacheEntry {
+                generation,
+                tokenized,
+                results: results.to_vec(),
+            },
+        );
+    }
+
+    fn apply_command_results(
+        &mut self,
+        tokenized: TokenizedCommand,
+        results: Vec<ScoredMatch>,
+        previous_selected_id: Option<String>,
+    ) {
+        self.vm.command_tokens = Some(tokenized);
+        self.vm.results = results;
+        self.vm.last_applied_id += 1;
+        if self.vm.reset_selection_on_update {
+            self.vm.selected = 0;
+            self.vm.reset_selection_on_update = false;
+            self.finalize_search_results(None);
+        } else {
+            self.finalize_search_results(previous_selected_id);
+        }
+        self.show_or_hide_menu();
+    }
+
     fn finalize_search_results(&mut self, previous_selected_id: Option<String>) {
         // Update selection bounds
         if let Some(prev_id) = previous_selected_id {
@@ -803,6 +975,7 @@ impl InlineAutocomplete {
 
         if cache_changed {
             let current_query = self.vm.query.clone();
+            self.cancel_pending_search();
             self.perform_search_immediate(trigger, current_query);
             return true;
         }
@@ -834,29 +1007,60 @@ impl InlineAutocomplete {
         self.vm.context = Some(MenuContext::Trigger(Trigger::Slash));
         self.ghost_suppressed = false;
         self.last_accepted_trigger_token = None;
+        self.vm.command_tokens = None;
     }
 
     /// Populate command palette cache for tests.
     pub fn set_path_commands_for_test(&mut self, commands: Vec<String>) {
-        let entries =
-            commands.into_iter().map(|name| CommandEntry { name, detail: None }).collect();
+        let entries: Vec<CommandEntry> = commands
+            .into_iter()
+            .map(|name| CommandEntry {
+                name,
+                detail: None,
+                source: CommandSource::Path,
+            })
+            .collect();
 
         let mut state = self.cache_state.lock().unwrap();
         state.path_commands = Some(entries);
         state.commands_refresh_in_progress = false;
         state.commands_last_update = Some(Instant::now());
         state.commands_path_env = Some(std::env::var("PATH").unwrap_or_default());
+        state.command_palette_generation = state.command_palette_generation.wrapping_add(1);
     }
 
     /// Populate shell-derived command palette cache for tests.
     pub fn set_shell_commands_for_test(&mut self, commands: Vec<String>) {
-        let entries =
-            commands.into_iter().map(|name| CommandEntry { name, detail: None }).collect();
+        let entries: Vec<CommandEntry> = commands
+            .into_iter()
+            .map(|name| CommandEntry {
+                name,
+                detail: None,
+                source: CommandSource::Shell,
+            })
+            .collect();
 
         let mut state = self.cache_state.lock().unwrap();
         state.shell_commands = Some(entries);
         state.shell_refresh_in_progress = false;
         state.shell_last_update = Some(Instant::now());
+        state.commands_path_env = Some(std::env::var("PATH").unwrap_or_default());
+        state.command_palette_generation = state.command_palette_generation.wrapping_add(1);
+    }
+
+    /// Provide contextual shell completions for tests without invoking a real shell.
+    pub fn set_shell_contextual_completions_for_test(&mut self, completions: Vec<String>) {
+        let entries: Vec<CommandEntry> = completions
+            .into_iter()
+            .map(|name| CommandEntry {
+                name,
+                detail: None,
+                source: CommandSource::Contextual,
+            })
+            .collect();
+        let mut state = self.cache_state.lock().unwrap();
+        state.contextual_shell_completions = Some(entries);
+        state.command_palette_generation = state.command_palette_generation.wrapping_add(1);
     }
 
     fn collect_command_candidates(&self) -> Vec<CommandEntry> {
@@ -881,6 +1085,67 @@ impl InlineAutocomplete {
         }
 
         merged
+    }
+
+    fn collect_shell_contextual_candidates(
+        &self,
+        line: &str,
+        tokenized: &TokenizedCommand,
+        timeout: Duration,
+    ) -> Vec<CommandEntry> {
+        if line.trim().is_empty() {
+            return Vec::new();
+        }
+
+        // Allow tests to supply contextual completions without spawning a shell.
+        {
+            let state = self.cache_state.lock().unwrap();
+            if let Some(stub) = state.contextual_shell_completions.clone() {
+                return stub;
+            }
+        }
+
+        let shell_info = {
+            let mut state = self.cache_state.lock().unwrap();
+            if state.detected_shell.is_none() {
+                state.detected_shell = detect_shell();
+            }
+            state.detected_shell.clone()
+        };
+
+        let Some(shell) = shell_info else {
+            return Vec::new();
+        };
+
+        // Preserve intent of trailing-space activation: if the user is starting a new token,
+        // append a space so shell completion engines see the correct cursor position.
+        let mut completed_line = line.to_string();
+        if tokenized.trailing_space && !completed_line.ends_with(char::is_whitespace) {
+            completed_line.push(' ');
+        }
+
+        let mut seen: HashSet<String> = HashSet::new();
+        collect_shell_contextual_completions(&shell, completed_line.as_str(), timeout)
+            .into_iter()
+            .filter_map(
+                |ShellCompletion {
+                     value,
+                     description: _,
+                 }| {
+                    if value.is_empty() {
+                        return None;
+                    }
+                    if !seen.insert(value.clone()) {
+                        return None;
+                    }
+                    Some(CommandEntry {
+                        name: value,
+                        detail: None,
+                        source: CommandSource::Contextual,
+                    })
+                },
+            )
+            .collect()
     }
 
     fn set_ghost_state(&mut self, ghost: Option<GhostState>) -> bool {
@@ -1093,6 +1358,7 @@ impl InlineAutocomplete {
                     label: entry.term.clone(),
                     detail: None,
                     replacement: entry.term.clone(),
+                    command_source: None,
                 },
                 score: entry.weight,
                 indices: Vec::new(),
@@ -1218,12 +1484,21 @@ impl InlineAutocomplete {
 
                 if query_changed {
                     self.vm.reset_selection_on_update = true;
-                    // Query changed – refresh suggestions immediately.
-                    //
-                    // For `@` filename lookup and absolute path completion, we want
-                    // responsiveness: both are cheap enough to refresh on every keystroke.
-                    self.vm.pending_search = false;
-                    self.perform_search_immediate(trigger, query);
+                    if trigger == Trigger::Backtick {
+                        self.vm.command_tokens = None;
+                        let ghost_changed = self.set_ghost_state(None);
+                        self.schedule_command_palette_search(query);
+                        if ghost_changed {
+                            *needs_redraw = true;
+                        }
+                    } else {
+                        // Query changed – refresh suggestions immediately.
+                        //
+                        // For `@` filename lookup and absolute path completion, we want
+                        // responsiveness: both are cheap enough to refresh on every keystroke.
+                        self.cancel_pending_search();
+                        self.perform_search_immediate(trigger, query);
+                    }
                 } else {
                     // Same query - just keep menu visible
                     self.vm.open = self.vm.open || !self.vm.results.is_empty();
@@ -1240,20 +1515,28 @@ impl InlineAutocomplete {
                 self.vm.token = Some(token);
                 self.vm.query = query.clone();
                 self.vm.open = false;
-                self.vm.pending_search = false;
                 self.vm.reset_selection_on_update = false;
 
-                // Perform search immediately for new triggers
-                self.perform_search_immediate(trigger, query);
-                let ghost_changed = self.update_menu_ghost();
-                if ghost_changed {
-                    *needs_redraw = true;
+                self.vm.results.clear();
+                self.vm.command_tokens = None;
+                self.cancel_pending_search();
+
+                if trigger == Trigger::Backtick {
+                    self.schedule_command_palette_search(query);
+                } else {
+                    // Perform search immediately for new triggers
+                    self.perform_search_immediate(trigger, query);
+                    let ghost_changed = self.update_menu_ghost();
+                    if ghost_changed {
+                        *needs_redraw = true;
+                    }
                 }
                 *needs_redraw = true;
             }
         } else {
             let was_open = self.vm.open;
             let prev_context = self.vm.context;
+            self.cancel_pending_search();
             if matches!(self.vm.context, Some(MenuContext::Trigger(_))) {
                 self.vm.open = false;
                 self.vm.context = None;
@@ -1280,14 +1563,16 @@ impl InlineAutocomplete {
         if let Some(last_time) = self.vm.last_query_time {
             let debounce = match self.vm.context {
                 Some(MenuContext::Trigger(Trigger::At)) => FILE_LOOKUP_QUERY_DEBOUNCE,
-                Some(MenuContext::Trigger(Trigger::Backtick)) => FILE_LOOKUP_QUERY_DEBOUNCE,
+                Some(MenuContext::Trigger(Trigger::Backtick)) => COMMAND_QUERY_DEBOUNCE,
                 Some(MenuContext::Trigger(_)) => DEFAULT_QUERY_DEBOUNCE,
                 _ => DEFAULT_QUERY_DEBOUNCE,
             };
             if last_time.elapsed() >= debounce {
                 self.vm.pending_search = false;
+                self.vm.last_query_time = None;
                 if let Some(MenuContext::Trigger(trigger)) = self.vm.context {
                     self.perform_search_immediate(trigger, self.vm.query.clone());
+                    let _ = self.update_menu_ghost();
                     return true;
                 }
             }
@@ -1296,12 +1581,19 @@ impl InlineAutocomplete {
     }
 
     fn perform_search_immediate(&mut self, trigger: Trigger, needle: String) {
+        if trigger != Trigger::Backtick {
+            self.vm.command_tokens = None;
+        }
+
         // Hide menu when query is empty for `@`/command palette (spec: dropdown appears only
         // after at least 1 character is typed after the trigger).
         //
         // For `/` and `~` absolute-path completion, we *do* show suggestions immediately.
         if needle.is_empty() && matches!(trigger, Trigger::At | Trigger::Backtick) {
             self.close(&mut false);
+            if trigger == Trigger::Backtick {
+                self.vm.command_tokens = None;
+            }
             return;
         }
 
@@ -1359,6 +1651,14 @@ impl InlineAutocomplete {
         if trigger == Trigger::Backtick {
             self.start_cache_refresh_for(Trigger::Backtick);
 
+            let mut generation = self.current_command_generation();
+            if let Some(entry) = self.get_cached_command_results(&needle, generation) {
+                let previous_selected_id =
+                    self.vm.results.get(self.vm.selected).map(|item| item.item.id.clone());
+                self.apply_command_results(entry.tokenized, entry.results, previous_selected_id);
+                return;
+            }
+
             let mut commands = self.collect_command_candidates();
             if commands.is_empty() {
                 let path_env = std::env::var("PATH").unwrap_or_default();
@@ -1367,26 +1667,26 @@ impl InlineAutocomplete {
                 state.path_commands = Some(commands.clone());
                 state.commands_last_update = Some(Instant::now());
                 state.commands_path_env = Some(path_env);
+                state.command_palette_generation = state.command_palette_generation.wrapping_add(1);
+                generation = state.command_palette_generation;
             }
 
             let tokenized = tokenize_command_text(&needle);
+            let contextual_shell = self.collect_shell_contextual_candidates(
+                &needle,
+                &tokenized,
+                SHELL_COMMAND_TIMEOUT,
+            );
 
             let previous_selected_id =
                 self.vm.results.get(self.vm.selected).map(|item| item.item.id.clone());
 
-            let mut results = build_command_palette_results(&tokenized, &commands);
+            let mut results =
+                build_command_palette_results(&tokenized, &commands, &contextual_shell);
             results.truncate(COMMAND_RESULTS);
 
-            self.vm.results = results;
-            self.vm.last_applied_id += 1;
-            if self.vm.reset_selection_on_update {
-                self.vm.selected = 0;
-                self.vm.reset_selection_on_update = false;
-                self.finalize_search_results(None);
-            } else {
-                self.finalize_search_results(previous_selected_id);
-            }
-            self.show_or_hide_menu();
+            self.cache_command_results(needle, generation, tokenized.clone(), &results);
+            self.apply_command_results(tokenized, results, previous_selected_id);
             return;
         }
 
@@ -1538,17 +1838,44 @@ impl InlineAutocomplete {
                                     MenuContext::Trigger(Trigger::Backtick)
                                 ) {
                                     // Command palette: keep the palette open to propose
-                                    // subcommands when available.
+                                    // subcommands when available. We query both static and
+                                    // shell-derived completions for the next token.
+                                    let tokenized =
+                                        self.vm.command_tokens.clone().unwrap_or_else(|| {
+                                            tokenize_command_text(&self.vm.query)
+                                        });
+                                    let applied_path = apply_command_candidate(
+                                        &tokenized,
+                                        result.item.label.as_str(),
+                                    );
+                                    let path_refs: Vec<&str> =
+                                        applied_path.iter().map(String::as_str).collect();
                                     let more_subcommands =
-                                        subcommands_for(result.item.label.as_str())
-                                            .map(|subs| !subs.is_empty())
-                                            .unwrap_or(false);
+                                        subcommands_for_path(path_refs.as_slice())
+                                            .is_some_and(|subs| !subs.is_empty())
+                                            || !self
+                                                .collect_shell_contextual_candidates(
+                                                    &format!("{} ", applied_path.join(" ")),
+                                                    &TokenizedCommand {
+                                                        tokens: applied_path.clone(),
+                                                        active_index: applied_path
+                                                            .len()
+                                                            .saturating_sub(1),
+                                                        trailing_space: true,
+                                                    },
+                                                    SHELL_COMMAND_TIMEOUT,
+                                                )
+                                                .is_empty();
                                     keep_open = more_subcommands;
                                     self.last_accepted_trigger_token = None;
                                     if keep_open {
-                                        // Leave the command "open": drop trailing backtick and
-                                        // ensure a trailing space so the next token can be suggested
-                                        // without inserting a duplicate backtick.
+                                        // Leave the command "open": drop trailing backtick (even if
+                                        // whitespace follows it) and ensure a trailing space so the
+                                        // next token can be suggested without inserting a duplicate
+                                        // backtick.
+                                        while insertion.ends_with(char::is_whitespace) {
+                                            insertion.pop();
+                                        }
                                         if insertion.ends_with('`') {
                                             insertion.pop();
                                         }
@@ -1595,6 +1922,8 @@ impl InlineAutocomplete {
         self.vm.selected = 0;
         self.vm.token = None;
         self.vm.query.clear();
+        self.vm.command_tokens = None;
+        self.cancel_pending_search();
         let ghost_changed = self.set_ghost_state(None);
         if was_open || ghost_changed {
             *needs_redraw = true;
@@ -1850,12 +2179,17 @@ fn tokenize_command_text(input: &str) -> TokenizedCommand {
 fn build_command_palette_results(
     tokenized: &TokenizedCommand,
     commands: &[CommandEntry],
+    contextual: &[CommandEntry],
 ) -> Vec<ScoredMatch> {
     let active = tokenized.tokens.get(tokenized.active_index).cloned().unwrap_or_default();
+    let parent_path = active_parent_path(tokenized);
 
     let mut results: Vec<ScoredMatch> = if tokenized.active_index == 0 {
+        let mut seen: HashSet<&str> = HashSet::new();
         commands
             .iter()
+            .chain(contextual.iter())
+            .filter(|entry| seen.insert(entry.name.as_str()))
             .filter(|entry| active.is_empty() || entry.name.starts_with(&active))
             .map(|entry| {
                 let replacement = build_command_replacement(tokenized, &entry.name);
@@ -1865,8 +2199,9 @@ fn build_command_palette_results(
                         id: format!("cmd::{}", entry.name),
                         context: MenuContext::Trigger(Trigger::Backtick),
                         label: entry.name.clone(),
-                        detail: entry.detail.clone(),
+                        detail: None,
                         replacement,
+                        command_source: Some(entry.source),
                     },
                     score: entry.name.len() as u32,
                     indices: (0..prefix_len).collect(),
@@ -1874,37 +2209,77 @@ fn build_command_palette_results(
             })
             .collect()
     } else {
-        let base_cmd = tokenized.tokens.first().cloned().unwrap_or_default();
-        let subcommands = subcommands_for(base_cmd.as_str()).unwrap_or(&[]);
+        let subcommands = subcommands_for_path(parent_path.as_slice()).unwrap_or(&[]);
+        let id_prefix = if parent_path.is_empty() {
+            tokenized.tokens.first().cloned().unwrap_or_default()
+        } else {
+            parent_path.join("::")
+        };
+        let mut merged: Vec<CommandEntry> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
 
-        subcommands
-            .iter()
-            .filter(|name| active.is_empty() || name.starts_with(&active))
-            .map(|name| {
-                let replacement = build_subcommand_replacement(tokenized, name);
-                let prefix_len = active.len().min(name.len());
+        for name in subcommands {
+            if seen.insert(name) {
+                merged.push(CommandEntry {
+                    name: (*name).to_string(),
+                    detail: None,
+                    source: CommandSource::Path,
+                });
+            }
+        }
+        for entry in contextual {
+            if seen.insert(entry.name.as_str()) {
+                merged.push(entry.clone());
+            }
+        }
+
+        merged
+            .into_iter()
+            .filter(|entry| active.is_empty() || entry.name.starts_with(&active))
+            .map(|entry| {
+                let replacement = build_subcommand_replacement(tokenized, &entry.name);
+                let label = entry.name;
+                let label_len = label.len();
+                let prefix_len = active.len().min(label_len);
                 ScoredMatch {
                     item: Item {
-                        id: format!("{}::{}", base_cmd, name),
+                        id: if id_prefix.is_empty() {
+                            format!("subcommand::{label}")
+                        } else {
+                            format!("{id_prefix}::{label}")
+                        },
                         context: MenuContext::Trigger(Trigger::Backtick),
-                        label: (*name).to_string(),
+                        label,
                         detail: None,
                         replacement,
+                        command_source: Some(entry.source),
                     },
-                    score: name.len() as u32,
+                    score: label_len as u32,
                     indices: (0..prefix_len).collect(),
                 }
             })
             .collect()
     };
 
+    fn command_source_rank(item: &Item) -> u8 {
+        match item.command_source {
+            Some(CommandSource::Shell) => 2,
+            Some(CommandSource::Contextual) => 1,
+            _ => 0,
+        }
+    }
+
     results.sort_by(|a, b| {
-        let prefix_a = a.indices.len();
-        let prefix_b = b.indices.len();
-        prefix_b
-            .cmp(&prefix_a)
-            .then_with(|| a.item.label.len().cmp(&b.item.label.len()))
-            .then_with(|| a.item.label.cmp(&b.item.label))
+        let rank_a = command_source_rank(&a.item);
+        let rank_b = command_source_rank(&b.item);
+        rank_b.cmp(&rank_a).then_with(|| {
+            let prefix_a = a.indices.len();
+            let prefix_b = b.indices.len();
+            prefix_b
+                .cmp(&prefix_a)
+                .then_with(|| a.item.label.len().cmp(&b.item.label.len()))
+                .then_with(|| a.item.label.cmp(&b.item.label))
+        })
     });
     results
 }
@@ -1950,18 +2325,53 @@ fn build_command_string(
     out
 }
 
-fn subcommands_for(command: &str) -> Option<&'static [&'static str]> {
-    match command {
-        "git" => Some(&[
-            "add", "commit", "checkout", "status", "push", "pull", "fetch",
-        ]),
-        "cargo" => Some(&["build", "check", "test", "run", "fmt", "clippy"]),
-        "npm" => Some(&["install", "run", "test", "start"]),
-        "yarn" => Some(&["install", "run", "test", "start"]),
-        "pnpm" => Some(&["install", "run", "test", "start"]),
-        "docker" => Some(&["build", "run", "pull", "push", "compose"]),
-        _ => None,
-    }
+struct CommandSubcommands {
+    path: &'static [&'static str],
+    subcommands: &'static [&'static str],
+}
+
+const COMMAND_SUBCOMMANDS: &[CommandSubcommands] = &[
+    CommandSubcommands {
+        path: &["git"],
+        subcommands: &[
+            "add", "commit", "checkout", "status", "push", "pull", "fetch", "remote",
+        ],
+    },
+    CommandSubcommands {
+        path: &["git", "remote"],
+        subcommands: &["add", "rename", "remove", "set-url", "show", "prune"],
+    },
+    CommandSubcommands {
+        path: &["cargo"],
+        subcommands: &["build", "check", "test", "run", "fmt", "clippy"],
+    },
+    CommandSubcommands {
+        path: &["npm"],
+        subcommands: &["install", "run", "test", "start"],
+    },
+    CommandSubcommands {
+        path: &["yarn"],
+        subcommands: &["install", "run", "test", "start"],
+    },
+    CommandSubcommands {
+        path: &["pnpm"],
+        subcommands: &["install", "run", "test", "start"],
+    },
+    CommandSubcommands {
+        path: &["docker"],
+        subcommands: &["build", "run", "pull", "push", "compose"],
+    },
+    CommandSubcommands {
+        path: &["docker", "compose"],
+        subcommands: &["build", "up", "down", "logs", "ps"],
+    },
+];
+
+fn subcommands_for_path(path: &[&str]) -> Option<&'static [&'static str]> {
+    COMMAND_SUBCOMMANDS
+        .iter()
+        .find(|entry| entry.path == path)
+        .map(|entry| entry.subcommands)
 }
 
 fn build_path_commands(path_env: &str) -> Vec<CommandEntry> {
@@ -1989,6 +2399,7 @@ fn build_path_commands(path_env: &str) -> Vec<CommandEntry> {
                 entries.push(CommandEntry {
                     name: fname,
                     detail: None,
+                    source: CommandSource::Path,
                 });
             }
         }
@@ -2177,6 +2588,7 @@ impl WorkspaceIndex {
                         label: entry.path.clone(),
                         detail: None,
                         replacement: format!("@{}", entry.path),
+                        command_source: None,
                     },
                     score,
                     indices: Vec::new(),
@@ -2605,6 +3017,7 @@ fn complete_from_absolute_prefix(
             label: cand.replacement.clone(),
             detail: None,
             replacement: cand.replacement,
+            command_source: None,
         })
         .collect()
 }

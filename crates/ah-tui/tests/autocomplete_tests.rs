@@ -94,6 +94,13 @@ async fn prepare_command_palette(vm: &mut ViewModel, commands: Vec<String>, quer
     card.description = tui_textarea::TextArea::default();
 
     vm.autocomplete.set_path_commands_for_test(commands);
+    vm.autocomplete.set_shell_commands_for_test(Vec::new());
+
+    {
+        let mut state = vm.autocomplete.cache_state.lock().unwrap();
+        state.commands_refresh_in_progress = true;
+        state.shell_refresh_in_progress = true;
+    }
 
     let text = format!("`{}", query);
     for ch in text.chars() {
@@ -101,7 +108,27 @@ async fn prepare_command_palette(vm: &mut ViewModel, commands: Vec<String>, quer
         vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
     }
 
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    settle_command_palette(vm).await;
+}
+
+async fn settle_command_palette(vm: &mut ViewModel) {
+    const STEP_MS: u64 = 10;
+    const MAX_WAIT_MS: u64 = 250;
+
+    let mut waited = 0u64;
+    loop {
+        if vm.autocomplete.tick() {
+            break;
+        }
+
+        if waited >= MAX_WAIT_MS {
+            vm.autocomplete.tick();
+            break;
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(STEP_MS)).await;
+        waited += STEP_MS;
+    }
 }
 
 /// Verifies autocomplete navigation wraps around at list boundaries.
@@ -263,13 +290,13 @@ async fn command_palette_opens_and_lists_workflows() {
     let mut vm = common::build_view_model();
     let commands = vec!["alpha".to_string(), "bravo".to_string(), "git".to_string()];
 
+    vm.autocomplete.set_shell_contextual_completions_for_test(Vec::new());
     prepare_command_palette(&mut vm, commands, "a").await;
 
     let state = vm
         .autocomplete
         .menu_state()
         .expect("command palette should open after backtick trigger");
-
     assert_eq!(
         state.context,
         MenuContext::Trigger(Trigger::Backtick),
@@ -287,6 +314,8 @@ async fn command_palette_opens_and_lists_workflows() {
 async fn command_palette_commit_wraps_selection_in_backticks() {
     let mut vm = common::build_view_model();
     let commands = vec!["bravo".to_string(), "alpha".to_string(), "git".to_string()];
+
+    vm.autocomplete.set_shell_contextual_completions_for_test(Vec::new());
 
     prepare_command_palette(&mut vm, commands, "br").await;
 
@@ -343,6 +372,8 @@ async fn command_palette_stays_open_for_subcommands_after_accept() {
     let mut vm = common::build_view_model();
     let commands = vec!["git".to_string()];
 
+    vm.autocomplete.set_shell_contextual_completions_for_test(Vec::new());
+
     prepare_command_palette(&mut vm, commands, "git").await;
 
     let state = vm
@@ -357,6 +388,7 @@ async fn command_palette_stays_open_for_subcommands_after_accept() {
 
     // Accept the top-level command.
     vm.perform_mouse_action(MouseAction::AutocompleteSelect(0));
+    settle_command_palette(&mut vm).await;
 
     // After acceptance, palette should stay open and show subcommands.
     assert!(
@@ -376,6 +408,149 @@ async fn command_palette_stays_open_for_subcommands_after_accept() {
 }
 
 #[tokio::test]
+async fn command_palette_offers_nested_subcommands_on_deeper_tokens() {
+    let mut vm = common::build_view_model();
+    let (mut log_file, log_path) = common::create_test_log("command_palette_nested_subcommands");
+    let commands = vec!["git".to_string()];
+
+    prepare_command_palette(&mut vm, commands, "git remote ").await;
+
+    let state = vm
+        .autocomplete
+        .menu_state()
+        .expect("command palette should open for nested subcommands");
+
+    assert_eq!(
+        state.context,
+        MenuContext::Trigger(Trigger::Backtick),
+        "backtick trigger should drive command palette context"
+    );
+
+    let labels: Vec<_> = state.results.iter().map(|m| m.item.label.as_str()).collect();
+    writeln!(log_file, "git-remote-labels={labels:?}").ok();
+
+    assert!(
+        labels.contains(&"add"),
+        "nested subcommands should include git remote add (log: {})",
+        log_path.display()
+    );
+    assert!(
+        labels.contains(&"remove"),
+        "nested subcommands should include git remote remove (log: {})",
+        log_path.display()
+    );
+    assert!(
+        !labels.contains(&"checkout"),
+        "nested suggestions should filter to the active command path (log: {})",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn command_palette_stays_open_for_nested_subcommands_after_accept() {
+    let mut vm = common::build_view_model();
+    let (mut log_file, log_path) = common::create_test_log("command_palette_nested_acceptance");
+    let commands = vec!["docker".to_string()];
+
+    vm.autocomplete.set_shell_contextual_completions_for_test(Vec::new());
+
+    prepare_command_palette(&mut vm, commands, "docker").await;
+
+    let initial_state =
+        vm.autocomplete.menu_state().expect("command palette should open for docker");
+    let docker_idx = initial_state
+        .results
+        .iter()
+        .position(|m| m.item.label == "docker")
+        .expect("docker command should be suggested");
+    vm.perform_mouse_action(MouseAction::AutocompleteSelect(docker_idx));
+    settle_command_palette(&mut vm).await;
+
+    assert!(
+        vm.autocomplete.is_open(),
+        "palette should stay open after accepting docker to show its subcommands (log: {})",
+        log_path.display()
+    );
+
+    let docker_state = vm.autocomplete.menu_state().expect("docker subcommands should be visible");
+    let docker_labels: Vec<_> =
+        docker_state.results.iter().map(|m| m.item.label.as_str()).collect();
+    writeln!(log_file, "docker-subcommands={docker_labels:?}").ok();
+
+    let compose_idx = docker_state
+        .results
+        .iter()
+        .position(|m| m.item.label == "compose")
+        .expect("compose should be available as a docker subcommand");
+    vm.perform_mouse_action(MouseAction::AutocompleteSelect(compose_idx));
+    settle_command_palette(&mut vm).await;
+
+    assert!(
+        vm.autocomplete.is_open(),
+        "palette should stay open after accepting docker compose to show nested subcommands (log: {})",
+        log_path.display()
+    );
+
+    let compose_state = vm
+        .autocomplete
+        .menu_state()
+        .expect("compose nested subcommands should be visible");
+    let compose_labels: Vec<_> =
+        compose_state.results.iter().map(|m| m.item.label.as_str()).collect();
+    writeln!(log_file, "compose-subcommands={compose_labels:?}").ok();
+
+    assert!(
+        compose_labels.contains(&"up"),
+        "compose nested suggestions should include 'up' (log: {})",
+        log_path.display()
+    );
+
+    let up_idx = compose_state
+        .results
+        .iter()
+        .position(|m| m.item.label == "up")
+        .expect("compose subcommand 'up' should be suggested");
+    vm.perform_mouse_action(MouseAction::AutocompleteSelect(up_idx));
+    settle_command_palette(&mut vm).await;
+
+    assert!(
+        !vm.autocomplete.is_open(),
+        "palette should close when no deeper subcommands exist (log: {})",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
+async fn command_palette_uses_shell_contextual_completions() {
+    let mut vm = common::build_view_model();
+    vm.autocomplete.set_path_commands_for_test(vec!["git".to_string()]);
+    vm.autocomplete
+        .set_shell_contextual_completions_for_test(vec!["add".to_string(), "list".to_string()]);
+
+    prepare_command_palette(&mut vm, vec!["git".to_string()], "git worktree ").await;
+
+    let state = vm
+        .autocomplete
+        .menu_state()
+        .expect("command palette should open for contextual shell completions");
+    assert_eq!(
+        state.context,
+        MenuContext::Trigger(Trigger::Backtick),
+        "backtick trigger should drive command palette context"
+    );
+
+    let labels: Vec<_> = state.results.iter().map(|m| m.item.label.as_str()).collect();
+    assert!(
+        labels.contains(&"add"),
+        "contextual shell completions should be surfaced for nested commands"
+    );
+    assert!(
+        labels.contains(&"list"),
+        "contextual shell completions should include all provided candidates"
+    );
+}
+
+#[tokio::test]
 async fn command_palette_prefers_shell_commands_when_available() {
     let mut vm = common::build_view_model();
     let (mut log_file, log_path) =
@@ -383,7 +558,6 @@ async fn command_palette_prefers_shell_commands_when_available() {
 
     vm.autocomplete.set_shell_commands_for_test(vec!["shell-cmd".to_string()]);
     vm.autocomplete.set_path_commands_for_test(vec!["path-only".to_string()]);
-
     vm.focus_element = DashboardFocusState::DraftTask(0);
     vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
 
@@ -395,8 +569,7 @@ async fn command_palette_prefers_shell_commands_when_available() {
         vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
     }
 
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-
+    settle_command_palette(&mut vm).await;
     let state = vm
         .autocomplete
         .menu_state()
