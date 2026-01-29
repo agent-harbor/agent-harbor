@@ -54,6 +54,8 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
         target_branch: Some("main".to_string()),
         working_copy_mode: Some("Worktree".to_string()),
         fs_snapshot_mode: Some("btrfs".to_string()),
+        agent: None,
+        model: None,
     };
 
     TaskExecutionViewModel {
@@ -101,34 +103,64 @@ fn task_info_modal_contains_expected_lines() {
         })
         .collect();
 
-    // We now always render a full, labeled list of fields using an
-    // aligned "Label : Value" layout. The hint line is rendered by the
-    // view as a fixed footer, not as part of filtered_options.
-    assert_eq!(texts.len(), 6);
+    // New format has grouped fields with labels on top, tab-indented values below
+    // Expected structure:
+    // 1. ⚙ Working Copy Mode:              💾 FS Snapshot Mode:
+    // 2. \tWorktree                          \tbtrfs
+    // 3. (empty line)
+    // 4. 📁 Working Directory:
+    // 5. \t/workspaces/myrepo
+    // 6. (empty line)
+    // 7. 📦 Repo:
+    // 8. \tmyorg/myrepo
+    // 9. (empty line)
+    // 10. 🛠️ Working Branch:
+    // 11. \tfeature/xyz
+    // 12. (empty line)
+    // 13. 🌿 Base Branch:
+    // 14. \tmain{ESC_HINT}
 
-    let (label0, value0) = texts[0].split_once(':').expect("label/value");
-    assert_eq!(label0.trim_end(), "Working Dir");
-    assert_eq!(value0.trim_start(), "/workspaces/myrepo");
+    assert!(
+        texts.len() >= 14,
+        "Expected at least 14 lines, got {}",
+        texts.len()
+    );
 
-    let (label1, value1) = texts[1].split_once(':').expect("label/value");
-    assert_eq!(label1.trim_end(), "Project / Workspace");
-    assert_eq!(value1.trim_start(), "myorg/myrepo");
+    // Check Group 1: Sandbox Configuration (two-column: label on line 0, values on line 1)
+    assert!(texts[0].contains("⚙") && texts[0].contains("Working Copy Mode:"));
+    assert!(texts[0].contains("💾") && texts[0].contains("FS Snapshot Mode:"));
+    assert!(texts[1].starts_with('\t'));
+    assert!(texts[1].contains("Worktree"));
+    assert!(texts[1].contains("btrfs"));
 
-    let (label2, value2) = texts[2].split_once(':').expect("label/value");
-    assert_eq!(label2.trim_end(), "Target branch");
-    assert_eq!(value2.trim_start(), "main");
+    // Check spacing line
+    assert_eq!(texts[2], "");
 
-    let (label3, value3) = texts[3].split_once(':').expect("label/value");
-    assert_eq!(label3.trim_end(), "Source branch");
-    assert_eq!(value3.trim_start(), "feature/xyz");
+    // Check Group 3: Working Directory (label on line 3, value on line 4)
+    assert!(texts[3].contains("📁") && texts[3].contains("Working Directory:"));
+    assert!(texts[4].starts_with('\t'));
+    assert!(texts[4].contains("/workspaces/myrepo"));
 
-    let (label4, value4) = texts[4].split_once(':').expect("label/value");
-    assert_eq!(label4.trim_end(), "WorkingCopyMode");
-    assert_eq!(value4.trim_start(), "Worktree");
+    // Check spacing line
+    assert_eq!(texts[5], "");
 
-    let (label5, value5) = texts[5].split_once(':').expect("label/value");
-    assert_eq!(label5.trim_end(), "FS Snapshot mode");
-    assert_eq!(value5.trim_start(), "btrfs");
+    // Check Group 4: Repository Information (label/value pairs)
+    assert!(texts[6].contains("📦") && texts[6].contains("Repo:"));
+    assert!(texts[7].starts_with('\t'));
+    assert!(texts[7].contains("myorg/myrepo"));
+
+    assert_eq!(texts[8], "");
+
+    assert!(texts[9].contains("🛠") && texts[9].contains("Working Branch:"));
+    assert!(texts[10].starts_with('\t'));
+    assert!(texts[10].contains("task-1")); // Task ID is used for working branch
+
+    assert_eq!(texts[11], "");
+
+    assert!(texts[12].contains("🌿") && texts[12].contains("Base Branch:"));
+    assert!(texts[13].starts_with('\t'));
+    assert!(texts[13].contains("feature/xyz"));
+    assert!(texts[13].contains("{ESC_HINT}"));
 
     let _ = writeln!(
         _log,
@@ -145,6 +177,8 @@ fn task_info_modal_falls_back_when_no_fields() {
 
     // Attach a card with empty info
     let mut card = make_sample_task_card();
+    card.id = "task-no-info".to_string();
+    card.task.id = "task-no-info".to_string();
     card.info = TaskExecutionInfoViewModel::default();
     vm.task_cards.push(Arc::new(Mutex::new(card)));
 
@@ -161,34 +195,28 @@ fn task_info_modal_falls_back_when_no_fields() {
         })
         .collect();
 
-    // Even when no fields are populated we still render the full list
-    // with "<not available>" placeholders. The hint line is rendered
-    // separately by the view.
-    assert_eq!(texts.len(), 6);
+    // Even when no fields are populated we still render with "<not available>" placeholders
+    // New format: 2 sandbox lines + spacing + 2 working dir lines + spacing + 2 repo lines + spacing + 2 working branch lines + spacing + 2 base branch lines = 14 lines
+    assert!(texts.len() >= 14);
 
-    let (label0, value0) = texts[0].split_once(':').expect("label/value");
-    assert_eq!(label0.trim_end(), "Working Dir");
-    assert_eq!(value0.trim_start(), "<not available>");
-
-    let (label1, value1) = texts[1].split_once(':').expect("label/value");
-    assert_eq!(label1.trim_end(), "Project / Workspace");
-    assert_eq!(value1.trim_start(), "<not available>");
-
-    let (label2, value2) = texts[2].split_once(':').expect("label/value");
-    assert_eq!(label2.trim_end(), "Target branch");
-    assert_eq!(value2.trim_start(), "<not available>");
-
-    let (label3, value3) = texts[3].split_once(':').expect("label/value");
-    assert_eq!(label3.trim_end(), "Source branch");
-    assert_eq!(value3.trim_start(), "<not available>");
-
-    let (label4, value4) = texts[4].split_once(':').expect("label/value");
-    assert_eq!(label4.trim_end(), "WorkingCopyMode");
-    assert_eq!(value4.trim_start(), "<not available>");
-
-    let (label5, value5) = texts[5].split_once(':').expect("label/value");
-    assert_eq!(label5.trim_end(), "FS Snapshot mode");
-    assert_eq!(value5.trim_start(), "<not available>");
+    // Check that all displayed values are "<not available>"
+    // Line 0: ⚙ Working Copy Mode:              💾 FS Snapshot Mode:
+    // Line 1: \t<not available> (both values, tab-indented)
+    assert!(texts[1].starts_with('\t'));
+    assert!(texts[1].contains("<not available>"));
+    // Line 4: \t<not available> (working directory value, tab-indented)
+    assert!(texts[4].starts_with('\t'));
+    assert!(texts[4].contains("<not available>"));
+    // Line 7: \t<not available> (repo value, tab-indented)
+    assert!(texts[7].starts_with('\t'));
+    assert!(texts[7].contains("<not available>"));
+    // Line 10: Working Branch uses task ID, so it will show "task-no-info" even when other fields are missing
+    assert!(texts[10].starts_with('\t'));
+    assert!(texts[10].contains("task-no-info"));
+    // Line 13: \t<not available>{ESC_HINT} (base branch value with hint, tab-indented)
+    assert!(texts[13].starts_with('\t'));
+    assert!(texts[13].contains("<not available>"));
+    assert!(texts[13].contains("{ESC_HINT}"));
 }
 
 #[test]
@@ -252,4 +280,296 @@ fn pressing_c_in_task_info_sets_status_message() {
 
     assert!(handled, "Key event should be handled by Task Info modal");
     assert!(vm.status_bar.status_message.as_deref().unwrap_or("").contains("clipboard"));
+}
+
+#[test]
+fn task_info_modal_shows_agent_and_model() {
+    let (mut _log, _log_path) = create_test_log("task_info_modal_shows_agent_and_model");
+    let mut vm = new_view_model();
+
+    // Create a task card with agent and model info
+    let mut card = make_sample_task_card();
+    card.info.agent = Some("claude".to_string());
+    card.info.model = Some("sonnet-4.5".to_string());
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+
+    assert!(vm.open_task_info_for_index(0));
+
+    let modal = vm.active_modal.as_ref().expect("modal should be present");
+    let texts: Vec<String> = modal
+        .filtered_options
+        .iter()
+        .filter_map(|opt| match opt {
+            FilteredOption::Option { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // Expected structure with agent/model:
+    // 1. ⚙ Working Copy Mode:              💾 FS Snapshot Mode:
+    // 2. \tWorktree                          \tbtrfs
+    // 3. (empty line)
+    // 4. 🤖 Agent:                          🧠 Model:
+    // 5. \tclaude                            \tsonnet-4.5
+    // 6. (empty line)
+    // 7. 📁 Working Directory:
+    // ... rest of fields
+
+    // Check Agent/Model group exists (should be at index 3-5)
+    assert!(texts[3].contains("🤖") && texts[3].contains("Agent:"));
+    assert!(texts[3].contains("🧠") && texts[3].contains("Model:"));
+    assert!(texts[4].starts_with('\t'));
+    assert!(texts[4].contains("claude"));
+    assert!(texts[4].contains("sonnet-4.5"));
+    assert_eq!(texts[5], ""); // spacing line after agent/model
+
+    let _ = writeln!(_log, "Agent and model fields displayed correctly");
+}
+
+#[test]
+fn task_info_modal_uses_task_working_dir_over_info_working_dir() {
+    let (mut _log, _log_path) = create_test_log("task_info_modal_uses_task_working_dir");
+    let mut vm = new_view_model();
+
+    // Create a task card with both task.working_dir and info.working_dir set
+    let mut card = make_sample_task_card();
+    card.task.working_dir = Some(std::path::PathBuf::from("/actual/task/working/dir"));
+    card.info.working_dir = Some("/fallback/info/working/dir".to_string());
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+
+    assert!(vm.open_task_info_for_index(0));
+
+    let modal = vm.active_modal.as_ref().expect("modal should be present");
+    let texts: Vec<String> = modal
+        .filtered_options
+        .iter()
+        .filter_map(|opt| match opt {
+            FilteredOption::Option { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // Find the working directory value line
+    let working_dir_label_idx = texts
+        .iter()
+        .position(|t| t.contains("📁") && t.contains("Working Directory:"))
+        .unwrap();
+    let working_dir_value = &texts[working_dir_label_idx + 1];
+
+    // Should use task.working_dir, not info.working_dir
+    assert!(working_dir_value.contains("/actual/task/working/dir"));
+    assert!(!working_dir_value.contains("/fallback/info/working/dir"));
+
+    let _ = writeln!(
+        _log,
+        "Task working_dir takes precedence over info.working_dir"
+    );
+}
+
+#[test]
+fn task_info_modal_replaces_home_with_tilde() {
+    let (mut _log, _log_path) = create_test_log("task_info_modal_replaces_home_with_tilde");
+    let mut vm = new_view_model();
+
+    // Get the home directory
+    let home_dir = std::env::var("HOME").expect("HOME environment variable should be set");
+
+    // Create a task card with a working directory in the home folder
+    let mut card = make_sample_task_card();
+    card.task.working_dir = Some(std::path::PathBuf::from(format!(
+        "{}/projects/myproject",
+        home_dir
+    )));
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+
+    assert!(vm.open_task_info_for_index(0));
+
+    let modal = vm.active_modal.as_ref().expect("modal should be present");
+    let texts: Vec<String> = modal
+        .filtered_options
+        .iter()
+        .filter_map(|opt| match opt {
+            FilteredOption::Option { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // Find the working directory value line
+    let working_dir_label_idx = texts
+        .iter()
+        .position(|t| t.contains("📁") && t.contains("Working Directory:"))
+        .unwrap();
+    let working_dir_value = &texts[working_dir_label_idx + 1];
+
+    // Should show ~ instead of full home path
+    assert!(working_dir_value.contains("~/projects/myproject"));
+    assert!(!working_dir_value.contains(&home_dir));
+
+    let _ = writeln!(
+        _log,
+        "Home directory replaced with ~ in working directory path"
+    );
+}
+
+#[test]
+fn task_info_modal_working_branch_uses_task_id() {
+    let (mut _log, _log_path) = create_test_log("task_info_modal_working_branch_uses_task_id");
+    let mut vm = new_view_model();
+
+    // Create a task card with a specific ID and source branch
+    let mut card = make_sample_task_card();
+    card.id = "unique-task-id-12345".to_string();
+    card.task.id = "unique-task-id-12345".to_string();
+    card.info.source_branch = Some("main".to_string());
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+
+    assert!(vm.open_task_info_for_index(0));
+
+    let modal = vm.active_modal.as_ref().expect("modal should be present");
+    let texts: Vec<String> = modal
+        .filtered_options
+        .iter()
+        .filter_map(|opt| match opt {
+            FilteredOption::Option { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // Find Working Branch and Base Branch lines
+    let working_branch_label_idx = texts
+        .iter()
+        .position(|t| t.contains("🛠") && t.contains("Working Branch:"))
+        .unwrap();
+    let working_branch_value = &texts[working_branch_label_idx + 1];
+
+    let base_branch_label_idx = texts
+        .iter()
+        .position(|t| t.contains("🌿") && t.contains("Base Branch:"))
+        .unwrap();
+    let base_branch_value = &texts[base_branch_label_idx + 1];
+
+    // Working Branch should show task ID
+    assert!(working_branch_value.contains("unique-task-id-12345"));
+
+    // Base Branch should show source_branch
+    assert!(base_branch_value.contains("main"));
+
+    let _ = writeln!(
+        _log,
+        "Working Branch uses task ID, Base Branch uses source_branch"
+    );
+}
+
+#[test]
+fn task_info_modal_handles_missing_agent_and_model() {
+    let (mut _log, _log_path) = create_test_log("task_info_modal_handles_missing_agent_and_model");
+    let mut vm = new_view_model();
+
+    // Create a task card without agent and model info
+    let mut card = make_sample_task_card();
+    card.info.agent = None;
+    card.info.model = None;
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+
+    assert!(vm.open_task_info_for_index(0));
+
+    let modal = vm.active_modal.as_ref().expect("modal should be present");
+    let texts: Vec<String> = modal
+        .filtered_options
+        .iter()
+        .filter_map(|opt| match opt {
+            FilteredOption::Option { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // When agent/model are None, the Agent/Model group should not be present
+    // Structure should be:
+    // 1. ⚙ Working Copy Mode:              💾 FS Snapshot Mode:
+    // 2. \tWorktree                          \tbtrfs
+    // 3. (empty line)
+    // 4. 📁 Working Directory: (NOT Agent/Model)
+
+    assert!(texts[3].contains("📁") && texts[3].contains("Working Directory:"));
+    assert!(!texts.iter().any(|t| t.contains("🤖") && t.contains("Agent:")));
+
+    let _ = writeln!(
+        _log,
+        "Modal correctly omits Agent/Model section when not present"
+    );
+}
+
+#[test]
+fn task_info_modal_two_column_layout() {
+    let (mut _log, _log_path) = create_test_log("task_info_modal_two_column_layout");
+    let mut vm = new_view_model();
+
+    let mut card = make_sample_task_card();
+    card.info.agent = Some("claude".to_string());
+    card.info.model = Some("sonnet".to_string());
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+
+    assert!(vm.open_task_info_for_index(0));
+
+    let modal = vm.active_modal.as_ref().expect("modal should be present");
+    let texts: Vec<String> = modal
+        .filtered_options
+        .iter()
+        .filter_map(|opt| match opt {
+            FilteredOption::Option { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // Verify two-column layout for Group 1 (Sandbox Configuration)
+    let sandbox_label_line = &texts[0];
+    assert!(sandbox_label_line.contains("⚙"));
+    assert!(sandbox_label_line.contains("Working Copy Mode:"));
+    assert!(sandbox_label_line.contains("💾"));
+    assert!(sandbox_label_line.contains("FS Snapshot Mode:"));
+
+    let sandbox_value_line = &texts[1];
+    assert!(sandbox_value_line.starts_with('\t'));
+    assert!(sandbox_value_line.contains("Worktree"));
+    assert!(sandbox_value_line.contains("btrfs"));
+
+    // Verify two-column layout for Group 2 (Agent/Model)
+    let agent_label_line = &texts[3];
+    assert!(agent_label_line.contains("🤖"));
+    assert!(agent_label_line.contains("Agent:"));
+    assert!(agent_label_line.contains("🧠"));
+    assert!(agent_label_line.contains("Model:"));
+
+    let agent_value_line = &texts[4];
+    assert!(agent_value_line.starts_with('\t'));
+    assert!(agent_value_line.contains("claude"));
+    assert!(agent_value_line.contains("sonnet"));
+
+    let _ = writeln!(
+        _log,
+        "Two-column layouts verified for sandbox and agent/model groups"
+    );
+}
+
+#[test]
+fn task_info_modal_esc_closes_modal() {
+    let (mut _log, _log_path) = create_test_log("task_info_modal_esc_closes_modal");
+    let mut vm = new_view_model();
+
+    vm.task_cards.push(Arc::new(Mutex::new(make_sample_task_card())));
+
+    assert!(vm.open_task_info_for_index(0));
+    assert!(matches!(vm.modal_state, ModalState::TaskInfo));
+
+    // Press Esc to close the modal
+    let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+    let handled = vm.handle_key_event(key);
+
+    assert!(handled, "Esc key should be handled");
+    assert!(
+        matches!(vm.modal_state, ModalState::None),
+        "Modal should be closed"
+    );
+
+    let _ = writeln!(_log, "Esc key successfully closes Task Info modal");
 }

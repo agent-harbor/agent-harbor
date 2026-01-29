@@ -49,6 +49,10 @@ pub struct TaskExecutionInfoViewModel {
     pub working_copy_mode: Option<String>,
     /// Filesystem snapshot mode/provider description.
     pub fs_snapshot_mode: Option<String>,
+    /// Agent software being used (e.g., "claude", "codex", "cursor").
+    pub agent: Option<String>,
+    /// Model being used (e.g., "sonnet", "gpt-4").
+    pub model: Option<String>,
 }
 
 /// Activity entries for active task cards
