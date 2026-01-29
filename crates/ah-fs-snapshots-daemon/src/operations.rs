@@ -231,7 +231,15 @@ pub async fn handle_zfs_set_mountpoint(dataset: String, mountpoint: String) -> R
         Err(e) => {
             error!(operation = "zfs_set_mountpoint", dataset = %dataset, mountpoint = %mountpoint, error = %e, "Failed to set ZFS mountpoint");
             // Try to clean up the directory we created
-            let _ = std::fs::remove_dir(&mountpoint);
+            if let Err(cleanup_err) = std::fs::remove_dir(&mountpoint) {
+                error!(
+                    operation = "zfs_set_mountpoint",
+                    dataset = %dataset,
+                    mountpoint = %mountpoint,
+                    error = %cleanup_err,
+                    "Failed to remove mount directory during cleanup after mountpoint error"
+                );
+            }
             return Response::error(format!(
                 "Failed to set ZFS mountpoint {} on {}: {}",
                 mountpoint, dataset, e

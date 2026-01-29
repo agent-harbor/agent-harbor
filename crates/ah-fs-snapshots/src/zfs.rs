@@ -544,7 +544,13 @@ impl FsSnapshotProvider for ZfsProvider {
                 // Calculate the relative path of the repo within the dataset.
                 // For example, if dataset is mounted at /home and repo is at
                 // /home/user/project, then relative_path is "user/project".
-                let relative_path = repo.strip_prefix(&dataset_mountpoint).unwrap_or(Path::new(""));
+                let relative_path = repo.strip_prefix(&dataset_mountpoint).map_err(|_| {
+                    ah_fs_snapshots_traits::Error::provider(format!(
+                        "repository path {} is not under ZFS dataset mountpoint {}",
+                        repo.display(),
+                        dataset_mountpoint.display()
+                    ))
+                })?;
 
                 tracing::debug!(
                     dataset = %dataset,

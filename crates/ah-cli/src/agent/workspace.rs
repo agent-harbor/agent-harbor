@@ -383,6 +383,23 @@ pub fn ensure_task_branch(working_dir: &Path, task_id: &str) -> anyhow::Result<(
         anyhow::bail!("Not a git repository: {}", working_dir.display());
     }
 
+    // Check for uncommitted changes before attempting to switch branches
+    let status_check = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(working_dir)
+        .output()
+        .context("Failed to check git status")?;
+
+    if !status_check.stdout.is_empty() {
+        let uncommitted_files = String::from_utf8_lossy(&status_check.stdout);
+        anyhow::bail!(
+            "Cannot switch branches: working directory has uncommitted changes.\n\
+             Please commit or stash your changes before creating/switching to a task branch.\n\
+             Uncommitted files:\n{}",
+            uncommitted_files
+        );
+    }
+
     // Check if the branch already exists (locally or remotely)
     let branch_exists = Command::new("git")
         .args(["rev-parse", "--verify", &format!("refs/heads/{}", task_id)])
