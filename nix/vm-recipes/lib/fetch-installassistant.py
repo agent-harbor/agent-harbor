@@ -43,6 +43,7 @@ VERSION_NAMES = {
     13: "Ventura",
     14: "Sonoma",
     15: "Sequoia",
+    16: "Tahoe",
 }
 
 
@@ -222,7 +223,7 @@ Examples:
 """)
 
     parser.add_argument('--version', type=int, metavar='VERSION',
-                       help='macOS major version to download (11-15)')
+                       help='macOS major version to download (11-16)')
     parser.add_argument('--list', action='store_true',
                        help='List available macOS versions')
     parser.add_argument('--url-only', action='store_true',

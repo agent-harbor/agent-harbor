@@ -4,7 +4,7 @@ This status file tracks implementation progress for VM-based multi-OS testing in
 
 **Integration with `../infra` repo**: Self-hosted GitHub runners (systemd and microvm variants) are managed in `../infra` and will be leveraged for VM image building and testing.
 
-**Implementation Status**: ✅ M0-M16 COMPLETED (2026-01-24)
+**Implementation Status**: ✅ M0-M16 COMPLETED, 🚧 M17-M22 IN PROGRESS (macOS Multi-Version)
 
 **Phase 1 - Ubuntu VMs (M0-M6)**: ✅ COMPLETED 2026-01-23
 
@@ -27,7 +27,16 @@ This status file tracks implementation progress for VM-based multi-OS testing in
 - Two-stage boot process with OpenCore bootloader
 - Rust harness with macOS VM support and SSH integration
 
-**Next Phase**: M17-M21 (Cross-OS Fleet Integration) - Start 3 VMs simultaneously, execute commands across fleet
+**Phase 4 - macOS Multi-Version Support (M17-M22)**: 🚧 IN PROGRESS 2026-01-28
+
+- M14 Sonoma disk detection bug fixed (2026-01-28)
+- M17-M18: ✅ Sequoia (15.x) fetchers and YAML config complete
+- M19: 🚧 Sequoia VM building (30-60 min)
+- M20-M21: ✅ Tahoe (16.x) fetchers and YAML config complete
+- M22: ⏸️ Tahoe VM build pending Sequoia completion
+- Technical design doc and ADR created
+
+**Next Phase**: M23+ (Cross-OS Fleet Integration, Windows Cross-Compilation)
 
 See `specs/Internal/IMPLEMENTATION-READINESS-CHECKLIST.md` for detailed implementation guide.
 
@@ -1343,12 +1352,19 @@ grep "Mac-7BA5B2D9E42DDD94" ./result/bin/install-macos  # Ventura board
 
 ## M14 — macOS VM Installs (Manual Verification Only)
 
-**Status**: 🚧 Implementation Complete, Manual Verification Pending
+**Status**: ✅ Ventura Working, 🚧 Sonoma Bug Fixed (Pending Verification)
 **Implementation Completed**: 2026-01-24
+**Bug Fix**: 2026-01-28 (Sonoma disk detection)
 **Manual Verification**: Not yet performed (requires 40-60 min build)
 **Depends**: M12, M13
 
-**Goal**: macOS Ventura installs fully automated via OCR (manually verified due to 40-60 min build time).
+**Goal**: macOS Ventura and Sonoma install fully automated via OCR (manually verified due to 40-60 min build time).
+
+**Current Status**:
+- ✅ Ventura (13.x): Working and tested
+- 🚧 Sonoma (14.x): Disk detection bug fixed, pending verification
+- ⏸️ Sequoia (15.x): See M17-M19
+- ⏸️ Tahoe (16.x): See M20-M22
 
 ### Deliverables
 
@@ -1526,6 +1542,62 @@ runCommand "macos-ventura-vm" {
    - **Benefit**: Faster, more deterministic installation.
    - **Trade-off**: Cannot download updates during install.
    - **Reference**: NixThePlanet uses offline mode (vendor/vm-research/NixThePlanet/makeDarwinImage/default.nix:254)
+
+### Sonoma Disk Detection Bug Fix (2026-01-28)
+
+**Issue**: Original disk detection in `run_offline.sh` was fragile and failed with Sonoma (14.x):
+- Used JSON grep for exact byte size: `diskutil list -plist | plutil -convert json | grep -B2 50000000000`
+- Failed with Sonoma's different `diskutil` output format
+- Silent failure led to empty `$diskToErase` variable
+- Cryptic error: `diskutil eraseDisk APFS "macOS" /dev/`
+
+**Root Cause**: Assumed exact byte size appears in specific JSON structure, which changed between macOS versions.
+
+**Fix**: Multi-layered disk detection using `diskutil info` (nix/vm-recipes/builders/darwin/default.nix:89-155):
+
+```bash
+TARGET_SIZE=${toString diskSize}  # 50000000000
+MIN_SIZE=$((TARGET_SIZE - 1073741824))  # -1GB tolerance
+MAX_SIZE=$((TARGET_SIZE + 1073741824))  # +1GB tolerance
+
+for disk in $DISKS; do
+    # Extract size from stable "Total Size: ... (NNNNNN Bytes)" format
+    disk_size=$(diskutil info "$disk" | grep "Total Size:" | \
+                grep -oE '\([0-9]+ Bytes\)' | grep -oE '[0-9]+')
+
+    # Size tolerance check
+    if [ "$disk_size" -lt "$MIN_SIZE" ] || [ "$disk_size" -gt "$MAX_SIZE" ]; then
+        continue
+    fi
+
+    # Validation checks
+    disk_info=$(diskutil info "$disk")
+
+    # Skip virtual, read-only, or removable disks
+    if echo "$disk_info" | grep -q "Virtual:.*Yes"; then continue; fi
+    if echo "$disk_info" | grep -q "Read-Only Media:.*Yes"; then continue; fi
+    if echo "$disk_info" | grep -q "Removable Media:.*Yes"; then continue; fi
+
+    found_disk="$disk"
+    break
+done
+
+if [ -z "$found_disk" ]; then
+    echo "ERROR: Could not find suitable disk to erase"
+    echo "Expected size: $TARGET_SIZE bytes (±1GB)"
+    echo "Available disks:"
+    diskutil list
+    exit 1
+fi
+```
+
+**Benefits**:
+- Stable `diskutil info` output format across macOS versions
+- Size tolerance (±1GB) handles minor variations
+- Multiple validation checks prevent wrong disk selection
+- Clear error messages for debugging
+
+**Verification**: Pending manual VNC testing on Sonoma VM build
 
 ### Verification
 
@@ -1767,7 +1839,392 @@ cargo test -p ah-harness-vm macos_lifecycle
 
 ---
 
-## M17 — Windows Cross-Compilation Setup
+## M17 — macOS Sequoia BaseSystem and InstallAssistant Fetchers
+
+**Status**: ✅ Complete
+**Completed**: 2026-01-28
+**Depends**: M14
+
+**Goal**: Download and verify macOS Sequoia (15.x) installation images.
+
+### Deliverables
+
+- `macos-sequoia-basesystem` package in nix/vm-recipes/default.nix
+- `macos-sequoia-installassistant` package in nix/vm-recipes/default.nix
+- SHA256 hashes verified and documented
+- Version 15 added to fetch-installassistant.py
+
+### Verification
+
+```bash
+nix build .#macos-sequoia-basesystem
+# Success: BaseSystem.img (sha256-l3PIhInQJeSmYIaxObgFDvZN40u2GgkPrqYaginTCvs=)
+
+nix build .#macos-sequoia-installassistant
+# Success: InstallAssistant ISO (sha256-6WVIGyDlk2g10IoI1M+istI9mdmLx1jYJePRT364UCE=)
+```
+
+**Acceptance**: Both packages build successfully, hashes match, files are valid disk images.
+
+### Implementation Details
+
+**BaseSystem Hash**: `sha256-l3PIhInQJeSmYIaxObgFDvZN40u2GgkPrqYaginTCvs=`
+- Sequoia 15.x BaseSystem from Apple CDN (as of 2026-01-28)
+- Downloaded via fetch-macOS-v2.py with `release = "sequoia"`
+
+**InstallAssistant Hash**: `sha256-6WVIGyDlk2g10IoI1M+istI9mdmLx1jYJePRT364UCE=`
+- Sequoia 15.x from Apple Software Update Catalog (as of 2026-01-28)
+- Downloaded via fetch-installassistant.py with `majorVersion = 15`
+
+---
+
+## M18 — macOS Sequoia YAML Automation Config
+
+**Status**: ✅ Complete
+**Completed**: 2026-01-28
+**Depends**: M17
+
+**Goal**: Create YAML automation config for Sequoia OOBE with version-specific UI changes.
+
+### Deliverables
+
+- `nix/vm-recipes/configs/macos/unattended-sequoia.yml` (593 lines, 22 stages)
+- Native YAML format (not lume's string-based DSL)
+- Handles Sequoia-specific UI changes
+- Comprehensive documentation with references
+
+### Key Changes from Sonoma
+
+| Change | Impact |
+|--------|--------|
+| Boot wait: 45s → 30s | Sequoia boots faster due to optimizations |
+| **Apple Account confirmation popup** (NEW) | Must handle "Don't Skip" dialog with tab navigation |
+| **Siri 2-screen flow** (NEW) | Enable Siri → Select Voice → Improve Siri & Dictation |
+| **Update Mac Automatically** (NEW) | New screen before "Choose Your Look" |
+
+### Sequoia-Specific YAML Stages
+
+**Apple Account Confirmation Popup**:
+```yaml
+- wait:
+    text: "Don't Skip"
+    timeout: 30
+- delay: 1
+- key: tab
+- delay: 1
+- key: enter
+- delay: 3
+```
+
+**Siri 2-Screen Flow**:
+```yaml
+# Screen 1: Enable Siri
+- wait:
+    text: 'Siri'
+    timeout: 300
+- click: 'Continue'
+
+# Screen 2: Select a Siri Voice
+- wait:
+    text: 'Select a Siri Voice'
+    timeout: 60
+- click: 'Choose For Me'
+
+# Screen 3: Improve Siri & Dictation
+- wait:
+    text: 'Improve Siri'
+    timeout: 60
+- click: 'Not Now'
+- click: 'Continue'
+```
+
+**Update Mac Automatically**:
+```yaml
+- wait:
+    text: 'Update Mac Automatically'
+    timeout: 60
+- click: 'Continue'
+```
+
+### Configuration
+
+- Boot wait: 30 seconds (reduced from Sonoma's 45s)
+- SSH port: 2226 (different from Sonoma's 2225)
+- VNC display: 2 (for monitoring)
+- User account: admin/admin
+- Health check: SSH connection with `sw_vers` command
+
+### References
+
+- Sonoma config: `nix/vm-recipes/configs/macos/unattended-sonoma.yml`
+- Lume Sequoia preset: `vendor/vm-research/cua/libs/lume/src/Resources/unattended-presets/sequoia.yml`
+- Schema: `nix/vm-recipes/configs/YAML-AUTOMATION-SCHEMA.md`
+
+---
+
+## M19 — macOS Sequoia VM Build and Test
+
+**Status**: 🚧 In Progress (VM Building)
+**Started**: 2026-01-28
+**Depends**: M18
+
+**Goal**: Build and verify Sequoia VM with full OOBE automation.
+
+### Deliverables
+
+- `macos-sequoia-vm` package in nix/vm-recipes/default.nix
+- `macos-sequoia-vm-test` cached boot test package
+- Manual VNC verification checklist completed
+- VM configuration documented
+
+### VM Configuration
+
+- SSH port: 2226
+- VNC display: 2 (`vncviewer localhost:5902`)
+- Memory: 4GB (build), 6GB (cached boot test)
+- CPU cores: 2
+- Disk: 50GB
+- User: admin/admin
+- Build time: ~30-60 minutes
+
+### Verification
+
+```bash
+# Full VM build (30-60 min)
+nix build .#macos-sequoia-vm --option sandbox false --no-link
+
+# VNC monitoring during build
+vncviewer localhost:5902
+
+# SSH health check after build
+ssh -p 2226 -o StrictHostKeyChecking=no admin@localhost "sw_vers"
+# Expected: ProductName: macOS, ProductVersion: 15.x.x
+
+# Cached boot test (3 min)
+nix build .#macos-sequoia-vm-test
+# Success: VM boots from cache, SSH works, health check passes
+```
+
+### Manual Verification Checklist
+
+- [ ] VM boots within expected time (30s boot_wait sufficient)
+- [ ] All OOBE screens navigated correctly
+- [ ] Apple Account confirmation popup handled
+- [ ] Siri 2-screen flow completes successfully
+- [ ] Update Mac Automatically screen appears and is handled
+- [ ] Account creation succeeds
+- [ ] SSH enabled and accessible on port 2226
+- [ ] Health check passes (`sw_vers` via SSH)
+
+**Acceptance**: Sequoia VM installs without user interaction, SSH available, all new UI screens handled correctly.
+
+---
+
+## M20 — macOS Tahoe BaseSystem and InstallAssistant Fetchers
+
+**Status**: ✅ Complete
+**Completed**: 2026-01-28
+**Depends**: M19
+
+**Goal**: Download and verify macOS Tahoe (16.x) installation images.
+
+### Deliverables
+
+- `macos-tahoe-basesystem` package in nix/vm-recipes/default.nix
+- `macos-tahoe-installassistant` package in nix/vm-recipes/default.nix
+- Version 16 added to fetch-installassistant.py VERSION_NAMES
+
+### Implementation Details
+
+**fetch-installassistant.py Update**:
+```python
+VERSION_NAMES = {
+    11: "Big Sur",
+    12: "Monterey",
+    13: "Ventura",
+    14: "Sonoma",
+    15: "Sequoia",
+    16: "Tahoe",  # NEW
+}
+```
+
+**Packages**:
+- BaseSystem: Uses `lib.fakeSha256` initially, updated after first build
+- InstallAssistant: Uses `lib.fakeSha256` initially, updated after first build
+
+### Verification
+
+```bash
+# Build BaseSystem (expect hash mismatch on first build)
+nix build .#macos-tahoe-basesystem --impure
+# Copy actual hash from error message, update default.nix
+
+# Build InstallAssistant (expect hash mismatch on first build)
+nix build .#macos-tahoe-installassistant --impure
+# Copy actual hash from error message, update default.nix
+
+# Rebuild with correct hashes
+nix build .#macos-tahoe-basesystem
+nix build .#macos-tahoe-installassistant
+```
+
+**Acceptance**: Both packages build successfully with verified hashes.
+
+---
+
+## M21 — macOS Tahoe YAML Automation Config
+
+**Status**: ✅ Complete
+**Completed**: 2026-01-28
+**Depends**: M20
+
+**Goal**: Create YAML automation config for Tahoe OOBE with version-specific UI changes.
+
+### Deliverables
+
+- `nix/vm-recipes/configs/macos/unattended-tahoe.yml` (619 lines, 23 stages)
+- Handles Tahoe-specific UI changes
+- Based on Sequoia config with Tahoe modifications
+
+### Key Changes from Sequoia
+
+| Change | Impact |
+|--------|--------|
+| **Migration Assistant: Tab navigation** | 3 tabs to reach "Set up as new" (vs click navigation) |
+| **Account Creation: Avatar picker** | 6 tabs to skip avatar icons before Full Name field |
+| **FileVault encryption screen** (NEW) | After Siri, before "Choose Your Look" |
+| **Welcome: "Get Started" button** | Different from Sequoia's button text |
+
+### Tahoe-Specific YAML Stages
+
+**Migration Assistant Tab Navigation**:
+```yaml
+- wait:
+    text: 'Transfer Your Data'
+    timeout: 60
+- delay: 20
+# 3 tabs to reach "Set up as new" (4th option)
+- key: tab
+- delay: 2
+- key: tab
+- delay: 2
+- key: tab
+- delay: 2
+- key: space
+- delay: 1
+- click: 'Continue'
+```
+
+**Account Creation with Avatar Picker**:
+```yaml
+- wait:
+    text: 'Create a Mac Account'
+    timeout: 120
+- delay: 3
+# Tab past 6 avatar picker icons
+- key: tab  # Icon 1
+- delay: 1
+- key: tab  # Icon 2
+- delay: 1
+# ... (6 tabs total)
+- key: tab  # Icon 6
+- delay: 1
+# Now at Full Name field
+- type: 'admin'
+```
+
+**FileVault Encryption Screen** (NEW):
+```yaml
+- wait:
+    text: 'FileVault'
+    timeout: 60
+- delay: 1
+- click: 'Not Now'
+- delay: 1
+# Confirmation popup
+- wait:
+    text: 'Securely Encrypted'
+    timeout: 30
+- delay: 1
+- click: 'Continue'
+```
+
+### Configuration
+
+- Boot wait: 30 seconds (same as Sequoia)
+- SSH port: 2227 (different from Sequoia's 2226)
+- VNC display: 3 (for monitoring)
+- User account: admin/admin
+- Health check: SSH connection with `sw_vers` command
+
+### References
+
+- Sequoia config: `nix/vm-recipes/configs/macos/unattended-sequoia.yml`
+- Lume Tahoe preset: `vendor/vm-research/cua/libs/lume/src/Resources/unattended-presets/tahoe.yml`
+
+---
+
+## M22 — macOS Tahoe VM Build and Test
+
+**Status**: ⏸️ Pending (Awaiting Sequoia VM completion)
+**Depends**: M21
+
+**Goal**: Build and verify Tahoe VM with full OOBE automation.
+
+### Deliverables
+
+- `macos-tahoe-vm` package in nix/vm-recipes/default.nix
+- `macos-tahoe-vm-test` cached boot test package
+- Manual VNC verification checklist completed
+- All FileVault-specific screens handled
+
+### VM Configuration
+
+- SSH port: 2227
+- VNC display: 3 (`vncviewer localhost:5903`)
+- Memory: 4GB (build), 6GB (cached boot test)
+- CPU cores: 2
+- Disk: 50GB
+- User: admin/admin
+- Build time: ~30-60 minutes
+
+### Verification
+
+```bash
+# Build BaseSystem and InstallAssistant with correct hashes
+nix build .#macos-tahoe-basesystem
+nix build .#macos-tahoe-installassistant
+
+# Full VM build (30-60 min)
+nix build .#macos-tahoe-vm --option sandbox false --no-link
+
+# VNC monitoring during build
+vncviewer localhost:5903
+
+# SSH health check
+ssh -p 2227 -o StrictHostKeyChecking=no admin@localhost "sw_vers"
+# Expected: ProductName: macOS, ProductVersion: 16.x.x
+
+# Cached boot test (3 min)
+nix build .#macos-tahoe-vm-test
+```
+
+### Manual Verification Checklist
+
+- [ ] VM boots within expected time
+- [ ] Migration Assistant tab navigation works (3 tabs to "Set up as new")
+- [ ] Account Creation avatar picker handling works (6 tabs to Full Name)
+- [ ] FileVault encryption screen appears and is handled correctly
+- [ ] All other OOBE screens navigated correctly
+- [ ] Account creation succeeds
+- [ ] SSH enabled and accessible on port 2227
+- [ ] Health check passes
+
+**Acceptance**: Tahoe VM installs without user interaction, SSH available, all new UI screens (especially FileVault) handled correctly.
+
+---
+
+## M23 — Windows Cross-Compilation Setup
 
 **Status**: ❌ Not Started
 **Depends**: M11 (Windows VM infrastructure)

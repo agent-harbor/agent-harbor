@@ -107,6 +107,64 @@
         else
           null;
 
+      # macOS Sequoia BaseSystem image
+      # Downloaded dynamically from Apple CDN via fetch-macOS-v2.py from OSX-KVM
+      # Version: macOS Sequoia 15.x (latest)
+      macos-sequoia-basesystem =
+        if isLinux then
+          isoFetchers.fetchMacOSBaseSystem {
+            release = "sequoia";
+            # Hash of BaseSystem.img (output), not BaseSystem.dmg (input)
+            # Sequoia 15.x BaseSystem from Apple CDN (as of 2026-01-28)
+            sha256 = "sha256-l3PIhInQJeSmYIaxObgFDvZN40u2GgkPrqYaginTCvs=";
+          }
+        else
+          null;
+
+      # macOS Sequoia InstallAssistant ISO
+      # Contains the full macOS installer for automated VM setup
+      # Dynamically fetched from Apple's Software Update Catalog
+      # Version: 15.x (latest available)
+      macos-sequoia-installassistant =
+        if isLinux then
+          isoFetchers.fetchMacOSInstallAssistant {
+            majorVersion = 15;  # Sequoia
+            # Hash of InstallAssistant ISO (output) - includes extracted .app bundle + SharedSupport.dmg
+            # Sequoia 15.x from Apple Software Update Catalog (as of 2026-01-28)
+            sha256 = "sha256-6WVIGyDlk2g10IoI1M+istI9mdmLx1jYJePRT364UCE=";
+          }
+        else
+          null;
+
+      # macOS Tahoe BaseSystem image
+      # Downloaded dynamically from Apple CDN via fetch-macOS-v2.py from OSX-KVM
+      # Version: macOS Tahoe 16.x (latest)
+      macos-tahoe-basesystem =
+        if isLinux then
+          isoFetchers.fetchMacOSBaseSystem {
+            release = "tahoe";
+            # Hash of BaseSystem.img (output), not BaseSystem.dmg (input)
+            # Will be updated after first build
+            sha256 = lib.fakeSha256;
+          }
+        else
+          null;
+
+      # macOS Tahoe InstallAssistant ISO
+      # Contains the full macOS installer for automated VM setup
+      # Dynamically fetched from Apple's Software Update Catalog
+      # Version: 16.x (latest available)
+      macos-tahoe-installassistant =
+        if isLinux then
+          isoFetchers.fetchMacOSInstallAssistant {
+            majorVersion = 16;  # Tahoe
+            # Hash of InstallAssistant ISO (output) - includes extracted .app bundle + SharedSupport.dmg
+            # Will be updated after first build
+            sha256 = lib.fakeSha256;
+          }
+        else
+          null;
+
       # macOS VM builders for multi-OS testing (Linux only - requires KVM)
       # Uses OpenCore bootloader and YAML automation for OOBE
       darwinVMBuilder =
@@ -238,6 +296,98 @@
         else
           null;
 
+      # macOS Sequoia VM with automated OOBE setup (M17-M19)
+      # This VM boots macOS Sequoia with SSH enabled on port 2226
+      # User: admin / admin
+      # Build time: ~30-60 minutes (includes macOS installation)
+      # Key differences from Sonoma:
+      #   - Boot wait reduced from 45s to 30s (faster boot)
+      #   - Apple Account sign-in confirmation popup (NEW)
+      #   - Siri setup 2-screen flow (NEW)
+      #   - Update Mac Automatically screen (NEW)
+      macos-sequoia-vm =
+        if isLinux && darwinVMBuilder != null then
+          darwinVMBuilder.makeDarwinVM {
+            name = "macos-sequoia-vm";
+            baseSystemImg = macos-sequoia-basesystem;
+            installAssistantIso = macos-sequoia-installassistant;
+            automationConfig = ./configs/macos/unattended-sequoia.yml;
+            diskSizeBytes = 50000000000; # 50 GB
+            memoryMB = 4096;
+            sshPort = 2226;
+            username = "admin";
+            password = "admin";
+          }
+        else
+          null;
+
+      # macOS Sequoia VM Cached Boot Test (M19)
+      # This test verifies a pre-built macOS Sequoia VM can boot from its
+      # cached QCOW2 image and respond to SSH health checks.
+      # Requires: macos-sequoia-vm to be built first
+      macos-sequoia-vm-test =
+        if isLinux && darwinVMBuilder != null && macos-sequoia-vm != null then
+          darwinVMBuilder.makeDarwinCachedBootTest {
+            vmDir = macos-sequoia-vm;
+            sshPort = 2226;
+            memoryMB = 6144;
+            cpuCores = 2;
+            vncDisplay = 2;
+            username = "admin";
+            password = "admin";
+            bootTimeoutSeconds = 180;
+            sshRetries = 30;
+            sshRetryDelay = 6;
+          }
+        else
+          null;
+
+      # macOS Tahoe VM with automated OOBE setup (M20-M22)
+      # This VM boots macOS Tahoe with SSH enabled on port 2227
+      # User: admin / admin
+      # Build time: ~30-60 minutes (includes macOS installation)
+      # Key differences from Sequoia:
+      #   - Migration Assistant: Tab navigation (3 tabs to "Set up as new")
+      #   - Account Creation: Avatar picker (6 tabs before Full Name field)
+      #   - FileVault encryption screen (NEW)
+      #   - Welcome screen: "Get Started" button
+      macos-tahoe-vm =
+        if isLinux && darwinVMBuilder != null then
+          darwinVMBuilder.makeDarwinVM {
+            name = "macos-tahoe-vm";
+            baseSystemImg = macos-tahoe-basesystem;
+            installAssistantIso = macos-tahoe-installassistant;
+            automationConfig = ./configs/macos/unattended-tahoe.yml;
+            diskSizeBytes = 50000000000; # 50 GB
+            memoryMB = 4096;
+            sshPort = 2227;
+            username = "admin";
+            password = "admin";
+          }
+        else
+          null;
+
+      # macOS Tahoe VM Cached Boot Test (M22)
+      # This test verifies a pre-built macOS Tahoe VM can boot from its
+      # cached QCOW2 image and respond to SSH health checks.
+      # Requires: macos-tahoe-vm to be built first
+      macos-tahoe-vm-test =
+        if isLinux && darwinVMBuilder != null && macos-tahoe-vm != null then
+          darwinVMBuilder.makeDarwinCachedBootTest {
+            vmDir = macos-tahoe-vm;
+            sshPort = 2227;
+            memoryMB = 6144;
+            cpuCores = 2;
+            vncDisplay = 3;
+            username = "admin";
+            password = "admin";
+            bootTimeoutSeconds = 180;
+            sshRetries = 30;
+            sshRetryDelay = 6;
+          }
+        else
+          null;
+
       # macOS VM run script (for manually running a pre-built VM)
       # Usage: VM_DIR=/path/to/vm nix run .#run-darwin-vm
       run-darwin-vm =
@@ -280,6 +430,14 @@
           macos-sonoma-installassistant
           macos-sonoma-vm
           macos-sonoma-vm-test
+          macos-sequoia-basesystem
+          macos-sequoia-installassistant
+          macos-sequoia-vm
+          macos-sequoia-vm-test
+          macos-tahoe-basesystem
+          macos-tahoe-installassistant
+          macos-tahoe-vm
+          macos-tahoe-vm-test
           run-darwin-vm
           run-windows-vm
           ubuntu-2404-vm
