@@ -221,3 +221,23 @@ export const resetTestTime = (time = 0): Effect.Effect<void> =>
     testClockState.intervals.clear();
     testClockState.nextTimeoutId = 1;
   });
+
+/**
+ * Advances test time and waits for async effects to complete.
+ *
+ * CRITICAL: When advancing time triggers timeouts that call async functions
+ * (like flushDraftSave), we need to wait for those async operations to complete.
+ * This helper uses multiple setImmediate calls to ensure all microtasks and
+ * macrotasks have finished executing.
+ *
+ * @param ms - The amount of time to advance in milliseconds
+ * @returns Promise that resolves after time is advanced and async effects complete
+ */
+export async function advanceTimeAndFlush(ms: number): Promise<void> {
+  await Effect.runPromise(advanceTime(ms));
+  // Wait for async callbacks triggered by timeouts to complete
+  // Multiple setImmediate calls ensure we wait for promise chains
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+}

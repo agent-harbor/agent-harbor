@@ -18,7 +18,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Effect } from 'effect';
 import { createTestRuntime } from '~/test/TestRuntime';
-import { advanceTime, resetTestTime } from '~/services/clock';
+import { advanceTimeAndFlush, resetTestTime } from '~/services/clock';
 import { LiveStore } from '../live-store';
 
 const hoisted = vi.hoisted(() => ({
@@ -40,23 +40,6 @@ function createTestDraft(id = 'd1', prompt = 'Initial prompt') {
     createdAt: '2025-01-01T00:00:00Z',
     updatedAt: '2025-01-01T00:00:00Z',
   } as any;
-}
-
-/**
- * Helper to advance time and wait for async effects.
- *
- * CRITICAL: When advancing time triggers timeouts that call async functions
- * (like flushDraftSave), we need to wait for those async operations to complete.
- * This helper uses multiple setImmediate calls to ensure all microtasks and
- * macrotasks have finished executing.
- */
-async function advanceTimeAndWait(ms: number): Promise<void> {
-  await Effect.runPromise(advanceTime(ms));
-  // Wait for async callbacks triggered by timeouts to complete
-  // Multiple setImmediate calls ensure we wait for promise chains
-  await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
 }
 
 describe('M3: Draft Autosave Logic Tests', () => {
@@ -83,12 +66,12 @@ describe('M3: Draft Autosave Logic Tests', () => {
       expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
 
       // Before 500ms - should not save yet
-      await advanceTimeAndWait(400);
+      await advanceTimeAndFlush(400);
       expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
       expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
 
       // After 500ms - should trigger save
-      await advanceTimeAndWait(100);
+      await advanceTimeAndFlush(100);
       expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
       expect(store.getDraftSaveState('d1')?.status).toBe('saved');
     });
@@ -105,18 +88,18 @@ describe('M3: Draft Autosave Logic Tests', () => {
 
       // Multiple rapid edits within debounce window
       store.updateDraftLocal('d1', { prompt: 'Edit1' });
-      await advanceTimeAndWait(100);
+      await advanceTimeAndFlush(100);
       store.updateDraftLocal('d1', { prompt: 'Edit2' });
-      await advanceTimeAndWait(100);
+      await advanceTimeAndFlush(100);
       store.updateDraftLocal('d1', { prompt: 'Edit3' });
-      await advanceTimeAndWait(100);
+      await advanceTimeAndFlush(100);
       store.updateDraftLocal('d1', { prompt: 'Final' });
 
       // Should still be unsaved
       expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
 
       // After final debounce completes
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
       expect(hoisted.updateDraftMock).toHaveBeenCalledWith(
         'd1',
@@ -137,11 +120,11 @@ describe('M3: Draft Autosave Logic Tests', () => {
       store.updateDraftLocal('d1', { prompt: 'Updated' });
 
       // Should not save at 500ms with custom 1000ms debounce
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
 
       // Should save at 1000ms
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
       expect(store.getDraftSaveState('d1')?.status).toBe('saved');
     });
@@ -158,18 +141,18 @@ describe('M3: Draft Autosave Logic Tests', () => {
 
       // First edit and save
       store.updateDraftLocal('d1', { prompt: 'First' });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
       hoisted.updateDraftMock.mockClear();
 
       // Advance time further - should not trigger another save
-      await advanceTimeAndWait(1000);
+      await advanceTimeAndFlush(1000);
       expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
 
       // New edit should schedule new timer
       hoisted.updateDraftMock.mockResolvedValue({ ...draft, prompt: 'Second' });
       store.updateDraftLocal('d1', { prompt: 'Second' });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
     });
   });
@@ -195,7 +178,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       expect(store.getDraft('d1')?.prompt).toBe('User typing...');
 
       // During debounce window (400ms) → still Unsaved
-      await advanceTimeAndWait(400);
+      await advanceTimeAndFlush(400);
       expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
       expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
 
@@ -208,7 +191,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       );
 
       // After debounce completes (500ms total) → Saving
-      await advanceTimeAndWait(100);
+      await advanceTimeAndFlush(100);
       expect(store.getDraftSaveState('d1')?.status).toBe('saving');
       expect(store.getDraftSaveState('d1')?.inFlightRequestId).toBeDefined();
       expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
@@ -246,7 +229,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       hoisted.updateDraftMock.mockRejectedValueOnce(new Error('Network timeout'));
 
       // After debounce → attempt save → Error
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('error');
       expect(store.getDraftSaveState('d1')?.lastError).toBe('Network timeout');
       expect(store.getDraftSaveState('d1')?.inFlightRequestId).toBeUndefined();
@@ -264,7 +247,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       });
 
       // After debounce → Saving → Saved
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('saved');
       expect(store.getDraftSaveState('d1')?.lastError).toBeNull();
       expect(store.getDraft('d1')?.prompt).toBe('Second attempt');
@@ -304,7 +287,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       );
 
       store.updateDraftLocal('d1', { prompt: 'Updating' });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
 
       // During the API call, status should be 'saving'
       expect(store.getDraftSaveState('d1')?.status).toBe('saving');
@@ -331,7 +314,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       });
 
       store.updateDraftLocal('d1', { prompt: 'Saved text' });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
 
       expect(store.getDraftSaveState('d1')?.status).toBe('saved');
       expect(store.getDraftSaveState('d1')?.lastError).toBeNull();
@@ -349,7 +332,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       hoisted.updateDraftMock.mockRejectedValue(new Error('Network timeout'));
 
       store.updateDraftLocal('d1', { prompt: 'Will fail' });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
 
       expect(store.getDraftSaveState('d1')?.status).toBe('error');
       expect(store.getDraftSaveState('d1')?.lastError).toBe('Network timeout');
@@ -372,7 +355,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
 
       // During debounce - still unsaved
-      await advanceTimeAndWait(400);
+      await advanceTimeAndFlush(400);
       expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
 
       // During API call - saving
@@ -382,7 +365,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
           resolveUpdateDraft = resolve;
         }),
       );
-      await advanceTimeAndWait(100);
+      await advanceTimeAndFlush(100);
       expect(store.getDraftSaveState('d1')?.status).toBe('saving');
 
       // After success - saved
@@ -412,7 +395,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
         }),
       );
 
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('saving');
 
       // While first request is in-flight, make another edit
@@ -431,7 +414,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
         prompt: 'Second',
         updatedAt: '2025-01-01T00:00:02Z',
       });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('saved');
       expect(store.getDraft('d1')?.prompt).toBe('Second');
     });
@@ -454,7 +437,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
 
       // First edit and trigger save
       store.updateDraftLocal('d1', { prompt: 'First' });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('saving');
 
       // Second edit invalidates first request
@@ -467,7 +450,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
         prompt: 'Second',
         updatedAt: '2025-01-01T00:00:02Z',
       });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('saved');
       expect(store.getDraft('d1')?.prompt).toBe('Second');
 
@@ -495,7 +478,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
         prompt: 'Hello',
         updatedAt: '2025-01-01T00:00:01Z',
       });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
 
       // While saving, continue typing
       store.updateDraftLocal('d1', { prompt: 'Hello world' });
@@ -510,7 +493,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
         prompt: 'Hello world',
         updatedAt: '2025-01-01T00:00:02Z',
       });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraft('d1')?.prompt).toBe('Hello world');
       expect(store.getDraftSaveState('d1')?.status).toBe('saved');
     });
@@ -528,7 +511,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       // First attempt fails
       hoisted.updateDraftMock.mockRejectedValueOnce(new Error('Network error'));
       store.updateDraftLocal('d1', { prompt: 'Retry me' });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('error');
       expect(store.getDraftSaveState('d1')?.lastError).toBe('Network error');
 
@@ -542,7 +525,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
       expect(store.getDraftSaveState('d1')?.lastError).toBeNull();
 
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('saved');
       expect(store.getDraftSaveState('d1')?.lastError).toBeNull();
     });
@@ -558,7 +541,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       hoisted.updateDraftMock.mockRejectedValue(new Error('Server returned 500'));
 
       store.updateDraftLocal('d1', { prompt: 'Fail' });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
 
       const state = store.getDraftSaveState('d1');
       expect(state?.status).toBe('error');
@@ -584,13 +567,13 @@ describe('M3: Draft Autosave Logic Tests', () => {
       expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
 
       hoisted.updateDraftMock.mockResolvedValue({ ...draft, prompt: 'Test' });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('saved');
 
       // Error state also available
       hoisted.updateDraftMock.mockRejectedValue(new Error('Test error'));
       store.updateDraftLocal('d1', { prompt: 'Error' });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('error');
     });
   });
@@ -607,7 +590,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
 
       // Edit both drafts at different times
       store.updateDraftLocal('d1', { prompt: 'Updated 1' });
-      await advanceTimeAndWait(200);
+      await advanceTimeAndFlush(200);
       store.updateDraftLocal('d2', { prompt: 'Updated 2' });
 
       // d1 should save first
@@ -616,7 +599,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
         prompt: 'Updated 1',
         updatedAt: '2025-01-01T00:00:01Z',
       });
-      await advanceTimeAndWait(300);
+      await advanceTimeAndFlush(300);
       expect(hoisted.updateDraftMock).toHaveBeenCalledWith(
         'd1',
         expect.objectContaining({ prompt: 'Updated 1' }),
@@ -630,7 +613,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
         prompt: 'Updated 2',
         updatedAt: '2025-01-01T00:00:02Z',
       });
-      await advanceTimeAndWait(200);
+      await advanceTimeAndFlush(200);
       expect(hoisted.updateDraftMock).toHaveBeenCalledWith(
         'd2',
         expect.objectContaining({ prompt: 'Updated 2' }),
@@ -649,7 +632,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       const originalUpdatedAt = draft.updatedAt;
 
       // Advance time before edit
-      await advanceTimeAndWait(1000);
+      await advanceTimeAndFlush(1000);
 
       // Make local edit
       store.updateDraftLocal('d1', { prompt: 'New text' });
@@ -678,7 +661,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       } as any);
 
       store.updateDraftLocal('d1', { prompt: 'Updated' });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
 
       const saved = store.getDraft('d1');
       expect(saved?.prompt).toBe('Updated');
@@ -704,7 +687,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
 
       // Not yet flushed
-      await advanceTimeAndWait(400);
+      await advanceTimeAndFlush(400);
       expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
 
       // When debounce elapses, save triggers
@@ -713,7 +696,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
         prompt: 'A',
         updatedAt: '2025-01-01T00:00:01Z',
       });
-      await advanceTimeAndWait(100);
+      await advanceTimeAndFlush(100);
       expect(store.getDraftSaveState('d1')?.status).toBe('saved');
     });
 
@@ -735,7 +718,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
         prompt: 'First',
         updatedAt: '2025-01-01T00:00:01Z',
       });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
 
       // While that request is in-flight, make another local edit which should invalidate previous
       store.updateDraftLocal('d1', { prompt: 'Second' });
@@ -751,7 +734,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
         prompt: 'Second',
         updatedAt: '2025-01-01T00:00:02Z',
       });
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('saved');
     });
 
@@ -769,7 +752,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       // First edit -> schedule save
       store.updateDraftLocal('d1', { prompt: 'Err' });
       hoisted.updateDraftMock.mockRejectedValueOnce(new Error('network'));
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(store.getDraftSaveState('d1')?.status).toBe('error');
       expect(store.getDraftSaveState('d1')?.lastError).toBe('network');
     });
@@ -796,7 +779,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       for (let i = 0; i < 10; i++) {
         store.updateDraftLocal('d1', { prompt: `Edit ${i}` });
         // Each edit happens 40ms apart (much faster than 500ms debounce)
-        await advanceTimeAndWait(40);
+        await advanceTimeAndFlush(40);
       }
 
       // After rapid typing, should still be unsaved (timer keeps getting reset)
@@ -807,7 +790,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       store.updateDraftLocal('d1', { prompt: 'Final text after rapid typing' });
 
       // Now wait for full debounce period - should trigger exactly one save
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
       expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
       expect(hoisted.updateDraftMock).toHaveBeenCalledWith(
         'd1',
@@ -817,7 +800,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
 
       // Verify no timer leaks - advancing more time should not trigger additional saves
       hoisted.updateDraftMock.mockClear();
-      await advanceTimeAndWait(1000);
+      await advanceTimeAndFlush(1000);
       expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
     });
 
@@ -840,13 +823,13 @@ describe('M3: Draft Autosave Logic Tests', () => {
       expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
 
       // After 400ms, before debounce completes, make another edit
-      await advanceTimeAndWait(400);
+      await advanceTimeAndFlush(400);
       expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
       store.updateDraftLocal('d1', { prompt: 'AB' });
 
       // Timer should have been reset - waiting 400ms more (800ms total)
       // should still not trigger save
-      await advanceTimeAndWait(400);
+      await advanceTimeAndFlush(400);
       expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
       expect(store.getDraftSaveState('d1')?.status).toBe('unsaved');
 
@@ -854,11 +837,11 @@ describe('M3: Draft Autosave Logic Tests', () => {
       store.updateDraftLocal('d1', { prompt: 'ABC' });
 
       // Wait another 400ms (1200ms total) - still no save
-      await advanceTimeAndWait(400);
+      await advanceTimeAndFlush(400);
       expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
 
       // Finally wait full 500ms from last edit - now save should trigger
-      await advanceTimeAndWait(100);
+      await advanceTimeAndFlush(100);
       expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
       expect(hoisted.updateDraftMock).toHaveBeenCalledWith(
         'd1',
@@ -898,7 +881,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
         expect(store.getDraft('d1')?.prompt).toBe(currentText);
 
         // 10ms between edits = 100 chars/sec burst rate
-        await advanceTimeAndWait(10);
+        await advanceTimeAndFlush(10);
       }
 
       // Set final text
@@ -910,7 +893,7 @@ describe('M3: Draft Autosave Logic Tests', () => {
       expect(hoisted.updateDraftMock).not.toHaveBeenCalled();
 
       // Wait for debounce to complete
-      await advanceTimeAndWait(500);
+      await advanceTimeAndFlush(500);
 
       // Verify save was triggered exactly once with complete text
       expect(hoisted.updateDraftMock).toHaveBeenCalledTimes(1);
