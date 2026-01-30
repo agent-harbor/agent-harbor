@@ -135,21 +135,7 @@ pub fn record_skipped_test(test_name: &str, reason: &str) {
 
     let dir = skipped_tests_dir();
 
-    // Debug output to help diagnose CI issues
-    eprintln!(
-        "[ci-skip-tracker] Recording skip: test={}, dir={}, CI={:?}, CI_SKIP_TRACKER_WORKSPACE_ROOT={:?}",
-        test_name,
-        dir.display(),
-        std::env::var("CI").ok(),
-        std::env::var("CI_SKIP_TRACKER_WORKSPACE_ROOT").ok()
-    );
-
     if let Err(e) = fs::create_dir_all(&dir) {
-        eprintln!(
-            "[ci-skip-tracker] Failed to create directory {}: {}",
-            dir.display(),
-            e
-        );
         tracing::warn!(
             error = %e,
             dir = %dir.display(),
@@ -164,26 +150,14 @@ pub fn record_skipped_test(test_name: &str, reason: &str) {
     match OpenOptions::new().create(true).append(true).open(&file_path) {
         Ok(mut file) => {
             if let Err(e) = file.write_all(record.as_bytes()) {
-                eprintln!(
-                    "[ci-skip-tracker] Failed to write to {}: {}",
-                    file_path.display(),
-                    e
-                );
                 tracing::warn!(
                     error = %e,
                     file = %file_path.display(),
                     "Failed to write skip record"
                 );
-            } else {
-                eprintln!("[ci-skip-tracker] Successfully wrote skip record to {}", file_path.display());
             }
         }
         Err(e) => {
-            eprintln!(
-                "[ci-skip-tracker] Failed to open {}: {}",
-                file_path.display(),
-                e
-            );
             tracing::warn!(
                 error = %e,
                 file = %file_path.display(),
@@ -251,12 +225,6 @@ pub fn current_test_name() -> String {
 #[macro_export]
 macro_rules! skip_in_ci {
     ($reason:expr) => {
-        // Debug: always print CI detection status
-        eprintln!(
-            "[ci-skip-tracker] skip_in_ci! called: is_ci={}, CI={:?}",
-            $crate::is_ci(),
-            std::env::var("CI").ok()
-        );
         if $crate::is_ci() {
             let test_name = $crate::current_test_name();
             tracing::warn!(
@@ -292,12 +260,6 @@ macro_rules! skip_in_ci {
 #[macro_export]
 macro_rules! skip_in_ci_async {
     ($reason:expr) => {
-        // Debug: always print CI detection status
-        eprintln!(
-            "[ci-skip-tracker] skip_in_ci_async! called: is_ci={}, CI={:?}",
-            $crate::is_ci(),
-            std::env::var("CI").ok()
-        );
         if $crate::is_ci() {
             let test_name = $crate::current_test_name();
             tracing::warn!(
@@ -332,12 +294,6 @@ macro_rules! skip_in_ci_async {
 #[macro_export]
 macro_rules! skip_in_ci_result {
     ($reason:expr) => {
-        // Debug: always print CI detection status
-        eprintln!(
-            "[ci-skip-tracker] skip_in_ci_result! called: is_ci={}, CI={:?}",
-            $crate::is_ci(),
-            std::env::var("CI").ok()
-        );
         if $crate::is_ci() {
             let test_name = $crate::current_test_name();
             tracing::warn!(
