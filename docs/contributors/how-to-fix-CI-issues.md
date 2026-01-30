@@ -143,6 +143,28 @@ nix develop  # Enter dev shell
 nix build    # Build the package
 ```
 
+### 6. Flaky Infrastructure Issues
+
+**Symptoms**:
+
+- "Repository not found" during submodule checkout (transient)
+- "The runner has received a shutdown signal"
+- "Unable to find current revision in submodule path"
+- Timeouts or network errors that don't reproduce locally
+
+**Solution**: These are infrastructure issues, not code problems. Retry by pushing an empty commit:
+
+```bash
+git commit --allow-empty -m "ci(workflow): Retry CI due to infrastructure issue
+
+Previous run failed due to [describe the issue].
+This is an infrastructure issue, not a code problem."
+
+git push
+```
+
+**Key insight**: If the same code passed in a previous run and fails with infrastructure-related errors, it's likely a transient issue. Check the logs carefully to distinguish between code issues and infrastructure flakiness.
+
 ## Iterative Debugging Process
 
 When CI fails, follow this cycle:
@@ -204,10 +226,11 @@ gh auth login
 
 ## Quick Reference
 
-| Issue              | Local Command                | What to Check                     |
-| ------------------ | ---------------------------- | --------------------------------- |
-| Lint failure       | `pre-commit run --all-files` | Formatting, spelling              |
-| Commitlint failure | Review commit messages       | `type(scope): description` format |
-| Test failure       | `just test-rust-single NAME` | Test assertions, timeouts         |
-| Build failure      | `cargo build`                | Compilation errors                |
-| Permission error   | Check workflow YAML          | `permissions:` block              |
+| Issue                | Local Command                | What to Check                     |
+| -------------------- | ---------------------------- | --------------------------------- |
+| Lint failure         | `pre-commit run --all-files` | Formatting, spelling              |
+| Commitlint failure   | Review commit messages       | `type(scope): description` format |
+| Test failure         | `just test-rust-single NAME` | Test assertions, timeouts         |
+| Build failure        | `cargo build`                | Compilation errors                |
+| Permission error     | Check workflow YAML          | `permissions:` block              |
+| Infrastructure/flaky | Push empty commit to retry   | Runner issues, network errors     |
