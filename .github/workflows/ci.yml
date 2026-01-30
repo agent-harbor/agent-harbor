@@ -248,6 +248,7 @@ jobs:
           name: skipped-tests-${{ matrix.name }}-${{ matrix.shard }}
           path: .ci-skipped-tests/
           if-no-files-found: ignore
+          include-hidden-files: true
 
   # Collect and report all skipped tests as a PR comment
   report-skipped-tests:
