@@ -224,23 +224,6 @@ jobs:
       - name: Run tests (shard ${{ matrix.shard }}/${{ matrix.total }})
         run: just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
 
-      - name: Debug - List skipped tests directory
-        if: always()
-        run: |
-          echo "=== Checking .ci-skipped-tests directory ==="
-          echo "Current directory: $(pwd)"
-          echo "CI_SKIP_TRACKER_WORKSPACE_ROOT would be: $(pwd)"
-          if [ -d ".ci-skipped-tests" ]; then
-            echo "Directory exists!"
-            ls -la .ci-skipped-tests/
-            echo "=== Contents of skip files ==="
-            cat .ci-skipped-tests/*.txt 2>/dev/null || echo "No .txt files found"
-          else
-            echo "Directory does NOT exist"
-            echo "Listing current directory:"
-            ls -la
-          fi
-
       - name: Upload skipped tests report
         if: always()
         uses: actions/upload-artifact@v4
