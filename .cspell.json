@@ -1343,6 +1343,7 @@
     "shellapi",
     "shellwords",
     "Shellwords",
+    "shfmt",
     "shlex",
     "shortuuid",
     "Shouty",
