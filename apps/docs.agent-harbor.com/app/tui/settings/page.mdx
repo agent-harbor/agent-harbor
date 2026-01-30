@@ -1,0 +1,136 @@
+# Settings
+
+The TUI provides a Settings dialog for configuring Agent Harbor. Access it via the gear icon in the header.
+
+{/* TODO: Add screenshot /screenshots/tui-settings-overview.png */}
+
+## Opening Settings
+
+Click the gear icon (⚙) in the upper-right header to open the Settings dialog.
+
+## Settings Tabs
+
+The Settings dialog is organized into four tabs:
+
+| Tab                | Description                         |
+| ------------------ | ----------------------------------- |
+| General            | UI appearance and behavior          |
+| Keyboard Shortcuts | View and customize key bindings     |
+| Agent Settings     | Agent execution environment         |
+| Active Agents      | Select default agents for new tasks |
+
+Navigate between tabs using `Tab` / `Shift+Tab`.
+
+## General Settings
+
+{/* TODO: Add screenshot /screenshots/tui-settings-general.png */}
+
+Configure visual appearance and TUI behavior:
+
+| Setting         | Description                                  | Default          |
+| --------------- | -------------------------------------------- | ---------------- |
+| Theme           | Visual theme for the TUI                     | catppuccin-mocha |
+| Font Style      | Symbol rendering (Unicode, Nerd Font, ASCII) | Unicode          |
+| High Contrast   | Enhanced contrast for accessibility          | Off              |
+| Activity Lines  | Number of activity lines per task card       | 10               |
+| Card Height     | Default height for task cards                | 20               |
+| Dialog Style    | Selection dialog display style               | Modal            |
+| Word Wrap       | Wrap long lines in text areas                | On               |
+| Workspace Terms | Show suggestions menu for autocomplete       | Menu             |
+
+## Keyboard Shortcuts
+
+{/* TODO: Add screenshot /screenshots/tui-settings-keyboard.png */}
+
+View and customize key bindings for TUI operations.
+
+Select an operation and press `Enter` to edit its binding, or `Shift+Enter` to add an additional binding. Press `Esc` to cancel.
+
+{/* TODO: Add screenshot /screenshots/tui-settings-keyboard-edit.png */}
+
+## Agent Settings
+
+{/* TODO: Add screenshot /screenshots/tui-settings-agent.png */}
+
+Configure the default execution environment for agents:
+
+| Setting               | Description                            | Default |
+| --------------------- | -------------------------------------- | ------- |
+| Sandbox Profile       | Isolation level for agent execution    | local   |
+| Working Copy Mode     | Filesystem isolation strategy          | auto    |
+| FS Snapshots Provider | Snapshot backend selection             | auto    |
+| Output Format         | Agent output format                    | text    |
+| Agent UI Style        | Native agent TUI or unified interface  | Native  |
+| Network Permissions   | Allow agent network access             | Blocked |
+| Record Sessions       | Persist agent session recordings       | Off     |
+| MCP Config Path       | Path to MCP servers configuration file | —       |
+
+## Active Agents
+
+{/* TODO: Add screenshot /screenshots/tui-settings-agents.png */}
+
+Select which agents and models are available by default when creating new tasks.
+
+The tab displays a hierarchical list:
+
+- Toggle all agents at once
+- Toggle all models within an agent group
+- Toggle individual models
+
+Use `Space` to toggle the selected item.
+
+## Configuration Scope
+
+{/* TODO: Add screenshot /screenshots/tui-settings-scope.png */}
+
+At the bottom of the Settings dialog, select where to save your settings:
+
+| Scope     | Description                                   | Path                                 |
+| --------- | --------------------------------------------- | ------------------------------------ |
+| User      | Personal settings across all projects         | `~/.config/agent-harbor/config.toml` |
+| Project   | Project-wide settings (commit to VCS)         | `<repo>/.agents/config.toml`         |
+| Repo-User | Personal project settings (add to .gitignore) | `<repo>/.agents/config.user.toml`    |
+| System    | System-wide defaults (read-only)              | `/etc/agent-harbor/config.toml`      |
+
+Use `←`/`→` to cycle through scopes, then press `Enter` to save.
+
+## Keyboard Navigation
+
+| Action                 | Keys               |
+| ---------------------- | ------------------ |
+| Switch tabs            | `Tab`, `Shift+Tab` |
+| Navigate within tab    | `↑`, `↓`           |
+| Change option values   | `←`, `→`           |
+| Toggle option          | `Space`            |
+| Save to selected scope | `Enter`            |
+| Close dialog           | `Esc`              |
+
+## TOML Configuration
+
+Settings can also be configured directly in TOML files:
+
+```toml
+# ~/.config/agent-harbor/config.toml
+
+[general]
+theme = "catppuccin-mocha"
+font-style = "unicode"
+high-contrast = false
+activity-lines = 10
+card-height = 20
+dialog-style = "modal"
+workspace-terms-menu = true
+word-wrap = true
+
+[agent]
+sandbox-profile = "local"
+working-copy-mode = "auto"
+fs-snapshots-provider = "auto"
+output-format = "text"
+agent-ui-style = "native"
+allow-network = false
+record-sessions = false
+mcp-config-path = "/path/to/mcp-config.json"
+```
+
+See [Configuration](/configuration) for the full configuration reference.
