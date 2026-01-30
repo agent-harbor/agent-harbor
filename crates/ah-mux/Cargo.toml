@@ -57,6 +57,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 anyhow = "1.0"
+ci-skip-tracker = { workspace = true }
 expectrl = { version = "0.3", features = ["async"] }
 futures-lite = "1.13"
 insta = { version = "1.40", features = ["json"] }

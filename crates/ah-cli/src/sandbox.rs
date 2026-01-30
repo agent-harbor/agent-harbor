@@ -3119,6 +3119,7 @@ fn find_agentfs_mount_root(start_path: &Path) -> Option<PathBuf> {
 mod tests {
     #![allow(clippy::disallowed_methods)] // tests use println!/eprintln! for diagnostics
     use super::*;
+    use ci_skip_tracker::skip_in_ci;
 
     /// Tests parse_bool_flag handles yes/no, true/false, 1/0 values.
     #[test]
@@ -3135,11 +3136,8 @@ mod tests {
     /// Tests sandbox CLI command accepts parameters and attempts execution.
     #[test]
     fn test_sandbox_filesystem_isolation_cli_integration() {
-        // Skip this test in CI environments where filesystem snapshot providers may not be available
-        if std::env::var("CI").is_ok() {
-            println!("⚠️  Skipping sandbox filesystem isolation test in CI environment");
-            return;
-        }
+        // Skip in CI
+        skip_in_ci!("filesystem snapshot providers not available in CI");
         // Integration test for `ah agent sandbox` command CLI functionality
         // This tests that the sandbox command accepts parameters and attempts execution
         use std::process::Command;
@@ -3359,11 +3357,8 @@ mod tests {
             return;
         }
 
-        // Skip this test in CI environments where AgentFS harness may not be available
-        if std::env::var("CI").is_ok() {
-            println!("⚠️  Skipping AgentFS sandbox test in CI environment");
-            return;
-        }
+        // Skip in CI where AgentFS harness may not be available
+        skip_in_ci!("AgentFS harness not available in CI");
         // Test the new --fs-provider and --agentfs-socket flags
         // This test exercises the end-to-end sandbox command with AgentFS provider
         use std::process::Command;

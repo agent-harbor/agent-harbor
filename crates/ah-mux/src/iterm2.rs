@@ -479,6 +479,7 @@ impl Multiplexer for ITerm2Multiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ci_skip_tracker::skip_in_ci;
     use std::path::Path;
     use std::sync::Mutex;
     use std::thread;
@@ -731,11 +732,13 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_iterm2_multiplexer_creation() {
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let result = ITerm2Multiplexer::new();
         match result {
@@ -753,11 +756,13 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_iterm2_availability() {
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let mux = ITerm2Multiplexer::default();
         let available = mux.is_available();
@@ -774,11 +779,13 @@ end extractUUID
         init_test_tracing();
         tracing::info!("Starting test_open_window_with_title_and_cwd");
 
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
@@ -813,11 +820,13 @@ end extractUUID
         init_test_tracing();
         tracing::info!("Starting test_open_window_focus");
 
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
@@ -852,11 +861,13 @@ end extractUUID
         init_test_tracing();
         tracing::info!("Starting test_split_pane");
 
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
@@ -914,11 +925,13 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_split_pane_with_initial_command() {
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
@@ -957,11 +970,13 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_run_command_and_send_text() {
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
@@ -999,11 +1014,13 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_focus_window_and_pane() {
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
@@ -1048,11 +1065,13 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_list_windows_filtering() {
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
@@ -1117,11 +1136,13 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_current_window() {
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
@@ -1174,11 +1195,13 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_error_handling_invalid_pane() {
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
@@ -1225,11 +1248,13 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_complex_layout_creation() {
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
@@ -1303,11 +1328,13 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_list_panes() {
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
@@ -1335,11 +1362,13 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_run_applescript_basic() {
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let mux = ITerm2Multiplexer::default();
 
@@ -1357,11 +1386,13 @@ end extractUUID
     #[test]
     #[serial_test::file_serial]
     fn test_get_window_count() {
-        // Skip if not on macOS or in CI
-        if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
-            tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
+        // Skip if not on macOS
+        if cfg!(not(target_os = "macos")) {
+            tracing::info!("Skipping iTerm2 test (not on macOS)");
             return;
         }
+        // Skip in CI environments where iTerm2 is not available
+        skip_in_ci!("iTerm2 not available in CI environment");
 
         let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();

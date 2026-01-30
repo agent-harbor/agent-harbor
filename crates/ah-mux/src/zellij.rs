@@ -642,6 +642,7 @@ impl Multiplexer for ZellijMultiplexer {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use ci_skip_tracker::skip_in_ci;
     use std::{env, thread, time::Duration};
 
     use super::*;
@@ -936,11 +937,8 @@ mod tests {
     fn test_open_window_in_zellij() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_open_window_in_zellij in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-open-in-{}", std::process::id());
 
@@ -983,11 +981,8 @@ mod tests {
     fn test_open_window_with_cwd() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_open_window_with_cwd in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-open-cwd-{}", std::process::id());
 
@@ -1021,11 +1016,8 @@ mod tests {
     fn test_open_window_existing_session() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_open_window_existing_session in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-open-existing-{}", std::process::id());
 
@@ -1063,11 +1055,8 @@ mod tests {
     fn test_split_pane_vertical() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_split_pane_vertical in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-split-v-{}", std::process::id());
 
@@ -1107,11 +1096,8 @@ mod tests {
     fn test_split_pane_horizontal() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_split_pane_horizontal in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-split-h-{}", std::process::id());
 
@@ -1151,11 +1137,8 @@ mod tests {
     fn test_split_pane_with_cwd() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_split_pane_with_cwd in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-split-cwd-{}", std::process::id());
 
@@ -1196,11 +1179,8 @@ mod tests {
     fn test_split_pane_with_initial_cmd() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_split_pane_with_initial_cmd in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-split-cmd-{}", std::process::id());
 
@@ -1242,11 +1222,8 @@ mod tests {
     fn test_split_pane_with_env() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_split_pane_with_env in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-split-env-{}", std::process::id());
 
@@ -1289,11 +1266,8 @@ mod tests {
     fn test_split_pane_complex_command() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_split_pane_complex_command in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-split-complex-{}", std::process::id());
 
@@ -1334,11 +1308,8 @@ mod tests {
     fn test_run_command_basic() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_run_command_basic in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-run-basic-{}", std::process::id());
 
@@ -1372,11 +1343,8 @@ mod tests {
     fn test_run_command_with_cwd() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_run_command_with_cwd in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-run-cwd-{}", std::process::id());
 
@@ -1411,11 +1379,8 @@ mod tests {
     fn test_run_command_with_env() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_run_command_with_env in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-run-env-{}", std::process::id());
 
@@ -1450,11 +1415,8 @@ mod tests {
     fn test_run_command_invalid_session() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_run_command_invalid_session in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = "test-invalid-run-99999";
 
@@ -1484,11 +1446,8 @@ mod tests {
     fn test_send_text_basic() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_send_text_basic in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-send-basic-{}", std::process::id());
 
@@ -1517,11 +1476,8 @@ mod tests {
     fn test_send_text_with_newline() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_send_text_with_newline in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-send-newline-{}", std::process::id());
 
@@ -1550,11 +1506,8 @@ mod tests {
     fn test_send_text_special_chars() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_send_text_special_chars in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-send-special-{}", std::process::id());
 
@@ -1593,11 +1546,8 @@ mod tests {
     fn test_send_text_invalid_session() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_send_text_invalid_session in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = "test-invalid-send-99999";
 
@@ -1622,11 +1572,8 @@ mod tests {
     fn test_list_windows_all() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_list_windows_all in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-list-all-{}", std::process::id());
 
@@ -1654,11 +1601,8 @@ mod tests {
     fn test_list_windows_with_filter() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_list_windows_with_filter in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-list-filter-{}", std::process::id());
 
@@ -1688,11 +1632,8 @@ mod tests {
     fn test_list_windows_no_sessions() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_list_windows_no_sessions in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         if let Ok(mux) = ZellijMultiplexer::new() {
             // Try to list with a filter that won't match anything
@@ -1709,11 +1650,8 @@ mod tests {
     fn test_focus_window() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_focus_window in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-focus-{}", std::process::id());
 
@@ -1753,11 +1691,8 @@ mod tests {
     fn test_command_escaping_single_quotes() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_command_escaping_single_quotes in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-escape-sq-{}", std::process::id());
 
@@ -1791,11 +1726,8 @@ mod tests {
     fn test_command_escaping_double_quotes() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_command_escaping_double_quotes in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-escape-dq-{}", std::process::id());
 
@@ -1829,11 +1761,8 @@ mod tests {
     fn test_command_escaping_dollar_signs() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_command_escaping_dollar_signs in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-escape-dollar-{}", std::process::id());
 
@@ -1867,11 +1796,8 @@ mod tests {
     fn test_command_escaping_backslashes() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_command_escaping_backslashes in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-escape-bs-{}", std::process::id());
 
@@ -1905,11 +1831,8 @@ mod tests {
     fn test_command_escaping_mixed_special_chars() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_command_escaping_mixed_special_chars in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-escape-mixed-{}", std::process::id());
 
@@ -1943,11 +1866,8 @@ mod tests {
     fn test_zellij_integration_lifecycle() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_zellij_integration_lifecycle in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-lifecycle-{}", std::process::id());
 
@@ -2044,11 +1964,8 @@ mod tests {
     fn test_run_command_does_not_create_panes() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_run_command_does_not_create_panes in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-no-new-panes-{}", std::process::id());
 
@@ -2104,11 +2021,8 @@ mod tests {
     fn test_split_pane_creates_new_panes() {
         init_tracing();
 
-        // Skip this test in CI: zellij behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_split_pane_creates_new_panes in CI");
-            return;
-        }
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
 
         let session_name = format!("test-split-creates-panes-{}", std::process::id());
 

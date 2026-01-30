@@ -315,6 +315,7 @@ mod tests {
     use super::*;
     use ah_repo::test_helpers::create_git_repo;
     use ah_rest_api_contract::{Session, SessionEvent};
+    use ci_skip_tracker::skip_in_ci_async;
     use serde_json::json;
     use std::fs;
 
@@ -322,10 +323,7 @@ mod tests {
     #[tokio::test]
     async fn diff_emitted_after_second_file_edit() {
         //TODO:(zah): Fix this test
-        if std::env::var("CI").is_ok() {
-            warn!("Skipping test in CI environment");
-            return;
-        }
+        skip_in_ci_async!("test needs to be fixed for CI environment");
         reset_snapshot_state();
         let repo = create_git_repo(None).await.expect("git repo");
         let file_path = repo.path.join("foo.txt");

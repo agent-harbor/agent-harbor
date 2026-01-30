@@ -67,6 +67,7 @@ tokio = { version = "1.0", features = [
 ah-agents = { workspace = true }
 ah-core = { workspace = true }
 chrono = "0.4"
+ci-skip-tracker = { workspace = true }
 tempfile = "3"
 tokio = { version = "1.0", features = [
   "net",

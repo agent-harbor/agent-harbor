@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use anyhow::Context;
+use ci_skip_tracker::skip_in_ci_result;
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 use fs_snapshots_test_harness::assert_interpose_shim_exists;
 use fs_snapshots_test_harness::{assert_driver_exists, scenarios};
@@ -152,11 +153,8 @@ fn harness_driver_reports_unsupported() -> anyhow::Result<()> {
 /// Verifies Git snapshot creation and readonly mount work correctly.
 #[test]
 fn git_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
-    // Skip this test in CI environments where git snapshots may not work properly
-    if std::env::var("CI").is_ok() {
-        info!("Skipping git snapshot scenario test in CI environment");
-        return Ok(());
-    }
+    // Skip in CI
+    skip_in_ci_result!("git snapshot provider not available in CI");
 
     if !ah_repo::test_helpers::git_available() {
         info!("Skipping Git snapshot scenario: git command not available");
@@ -198,11 +196,8 @@ fn git_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
 /// Tests Git provider against the full provider-matrix test suite.
 #[test]
 fn git_provider_matrix_runs_successfully() -> anyhow::Result<()> {
-    // Skip this test in CI environments where git provider matrix may not work properly
-    if std::env::var("CI").is_ok() {
-        info!("Skipping git provider matrix test in CI environment");
-        return Ok(());
-    }
+    // Skip in CI
+    skip_in_ci_result!("git snapshot provider not available in CI");
 
     if !ah_repo::test_helpers::git_available() {
         info!("Skipping Git provider matrix: git command not available");
@@ -236,11 +231,8 @@ fn git_provider_matrix_runs_successfully() -> anyhow::Result<()> {
 /// Verifies Git snapshot scenario passes legacy snapshot validation checks.
 #[test]
 fn git_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
-    // Skip this test in CI environments where git snapshot scenario matching may not work properly
-    if std::env::var("CI").is_ok() {
-        info!("Skipping git snapshot scenario matches legacy checks test in CI environment");
-        return Ok(());
-    }
+    // Skip in CI
+    skip_in_ci_result!("git snapshot provider not available in CI");
 
     if !ah_repo::test_helpers::git_available() {
         info!("Skipping Git snapshot scenario: git command not available");

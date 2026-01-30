@@ -107,6 +107,7 @@ ah-credentials-tests = { path = "../ah-credentials-tests" }
 ah-scenario-format = { workspace = true }
 assert_cmd = "2.0"
 async-trait = "0.1"
+ci-skip-tracker = { workspace = true }
 # T15.3 Schema validation tests - agentfs-proto already in main dependencies
 ethereum_ssz = { workspace = true }
 serde_yaml = "0.9"

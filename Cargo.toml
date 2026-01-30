@@ -84,6 +84,7 @@ members = [
   "crates/ah-workflows",
   # Testing tools
   "crates/cargo-test-catalog",
+  "crates/ci-skip-tracker",
   "crates/cloud-automation-core",
   "crates/cloud-providers",
   "crates/config-core",
@@ -250,6 +251,7 @@ vm-enforcement = { path = "./tests/vm-enforcement" }
 
 # Testing tools
 cargo-test-catalog = { path = "./crates/cargo-test-catalog" }
+ci-skip-tracker = { path = "./crates/ci-skip-tracker" }
 
 agent-client-protocol-schema = { version = "0.4.11", features = ["unstable"] }
 anyhow = "1.0"

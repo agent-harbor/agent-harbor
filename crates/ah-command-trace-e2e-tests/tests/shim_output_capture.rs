@@ -3,6 +3,7 @@
 
 use ah_command_trace_proto::Request;
 use ah_command_trace_server::test_utils::TestServer;
+use ci_skip_tracker::skip_in_ci_async;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
@@ -32,10 +33,8 @@ fn find_mixed_output_path() -> PathBuf {
 #[tokio::test]
 #[allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]
 async fn shim_captures_mixed_output() {
-    if std::env::var("CI").is_ok() {
-        println!("⚠️  Skipping shim output capture test in CI environment");
-        return;
-    }
+    // Skip in CI environments where shim injection may not work
+    skip_in_ci_async!("shim output capture not available in CI environment");
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let socket_path = temp_dir.path().join("test_socket");

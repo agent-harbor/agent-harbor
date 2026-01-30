@@ -269,6 +269,7 @@ pub fn arb_quick_stress_test_config() -> impl Strategy<Value = StressTestConfig>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ci_skip_tracker::skip_in_ci;
     use proptest::test_runner::Config as ProptestConfig;
 
     /// Fast proptest config for unit tests: fewer iterations, quick timeout.
@@ -289,9 +290,7 @@ mod tests {
     #[test]
     fn test_arb_path_validity() {
         // Skip in CI where proptest may timeout
-        if std::env::var("CI").is_ok() {
-            return;
-        }
+        skip_in_ci!("proptest may timeout in CI environment");
 
         let config = fast_config();
         proptest!(config, |(path in arb_path())| {
@@ -313,9 +312,7 @@ mod tests {
     #[test]
     fn test_arb_file_content_size() {
         // Skip in CI where proptest may timeout
-        if std::env::var("CI").is_ok() {
-            return;
-        }
+        skip_in_ci!("proptest may timeout in CI environment");
 
         // Use small content for unit tests (the generator structure is the same)
         let config = fast_config();
@@ -329,9 +326,7 @@ mod tests {
     #[test]
     fn test_arb_file_size_bounds() {
         // Skip in CI where proptest may timeout
-        if std::env::var("CI").is_ok() {
-            return;
-        }
+        skip_in_ci!("proptest may timeout in CI environment");
 
         let config = fast_config();
         proptest!(config, |(size in arb_file_size())| {
@@ -344,9 +339,7 @@ mod tests {
     #[test]
     fn test_arb_fs_operation_validity() {
         // Skip in CI where proptest may timeout
-        if std::env::var("CI").is_ok() {
-            return;
-        }
+        skip_in_ci!("proptest may timeout in CI environment");
 
         let config = fast_config();
         proptest!(config, |(op in arb_fs_operation())| {
@@ -365,9 +358,7 @@ mod tests {
     #[test]
     fn test_arb_operation_sequence_non_empty() {
         // Skip in CI where proptest may timeout
-        if std::env::var("CI").is_ok() {
-            return;
-        }
+        skip_in_ci!("proptest may timeout in CI environment");
 
         // Use smaller sequence range for faster tests
         let config = fast_config();
@@ -386,9 +377,7 @@ mod tests {
     #[test]
     fn test_arb_stress_test_config_validity() {
         // Skip in CI where proptest may timeout
-        if std::env::var("CI").is_ok() {
-            return;
-        }
+        skip_in_ci!("proptest may timeout in CI environment");
 
         let config = fast_config();
         proptest!(config, |(config in arb_stress_test_config())| {
@@ -408,9 +397,7 @@ mod tests {
     #[test]
     fn test_arb_quick_stress_test_config_validity() {
         // Skip in CI where proptest may timeout
-        if std::env::var("CI").is_ok() {
-            return;
-        }
+        skip_in_ci!("proptest may timeout in CI environment");
 
         let config = fast_config();
         proptest!(config, |(config in arb_quick_stress_test_config())| {

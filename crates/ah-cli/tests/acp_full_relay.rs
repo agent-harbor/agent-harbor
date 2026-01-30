@@ -122,6 +122,7 @@
 use agent_client_protocol as acp;
 use agent_client_protocol::{Agent, ClientSideConnection};
 use anyhow::{Context, Result, bail};
+use ci_skip_tracker::skip_in_ci_result;
 use futures_util::future::join_all;
 use serde_json::json;
 use std::{
@@ -138,7 +139,7 @@ use tokio::{
     time::{Instant, sleep},
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-use tracing::{debug, warn};
+use tracing::debug;
 use uuid::Uuid;
 static LOG_INIT: std::sync::Once = std::sync::Once::new();
 
@@ -146,10 +147,7 @@ static LOG_INIT: std::sync::Once = std::sync::Once::new();
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acp_full_relay_integration() -> Result<()> {
     //TODO:(zah): Fix this test
-    if std::env::var("CI").is_ok() {
-        warn!("Skipping test in CI environment");
-        return Result::Ok(());
-    }
+    skip_in_ci_result!("test needs to be fixed for CI environment");
     let scenario = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/scenarios/session/acp_round_trip.yaml");
     let mock_agent_bin = cargo_bin_fallback("mock-agent");

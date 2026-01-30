@@ -218,8 +218,59 @@ jobs:
       #
       # - run: sudo just start-ah-fs-snapshots-daemon
 
+      - name: Clean CI skipped tests directory
+        run: just clean-ci-skipped-tests
+
       - name: Run tests (shard ${{ matrix.shard }}/${{ matrix.total }})
         run: just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
+
+      - name: Upload skipped tests report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skipped-tests-${{ matrix.name }}-${{ matrix.shard }}
+          path: .ci-skipped-tests/
+          if-no-files-found: ignore
+
+  # Collect and report all skipped tests as a PR comment
+  report-skipped-tests:
+    name: Report skipped tests
+    needs: [test]
+    runs-on: ubuntu-latest
+    if: always() && github.event.pull_request.number
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download all skipped test artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: skipped-tests-*
+          path: .ci-skipped-tests
+          merge-multiple: true
+
+      - name: Generate skipped tests report
+        id: report
+        run: ./scripts/collect-skipped-tests.sh --github-output
+
+      - name: Post skipped tests comment
+        if: steps.report.outputs.has_skipped == 'true'
+        uses: marocchino/sticky-pull-request-comment@v2.9.4
+        with:
+          header: 'skipped-tests-report'
+          number: ${{ github.event.pull_request.number }}
+          message: ${{ steps.report.outputs.body }}
+
+      - name: Remove skipped tests comment if none skipped
+        if: steps.report.outputs.has_skipped == 'false'
+        uses: marocchino/sticky-pull-request-comment@v2.9.4
+        with:
+          header: 'skipped-tests-report'
+          number: ${{ github.event.pull_request.number }}
+          delete: true
 
   cloud-automation-mock:
     name: Cloud automation mock (headless)
