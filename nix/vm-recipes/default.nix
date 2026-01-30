@@ -3,13 +3,13 @@
 
 # Flake-parts module for VM recipes used in multi-OS testing.
 #
-# This module defines packages for multi-OS fleet testing infrastructure,
-# including cloud images, VM builders, and related utilities.
+# This module wraps the VM image building functionality from nixos-modules
+# and adds fleets-specific packages like VMs with ah-followerd installed.
 #
-# Structure:
-#   ./lib/           - Helper functions (iso-fetchers, etc.)
-#   ./builders/      - OS-specific VM builders (linux/, darwin/, windows/)
-#   ./profiles/      - Reusable VM configuration profiles (future)
+# The core VM building infrastructure (builders, fetchers, automation) is
+# provided by nixos-modules/vm-images. This module only adds:
+# - Fleets-specific VM configurations with ah-followerd
+# - Automation configs for macOS OOBE (stored locally in configs/macos/)
 #
 # See specs/Public/VM-Recipes-for-Multi-OS-Testing.md for architecture details.
 
@@ -25,25 +25,23 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
 
-      # YAML automation engine from nixos-modules (Linux-only)
-      nixosModulesPackages = inputs'.nixos-modules.packages or { };
-      yaml-automation-runner =
-        if isLinux && nixosModulesPackages ? yaml-automation-runner then
-          nixosModulesPackages.yaml-automation-runner
-        else
-          null;
-
-      # VM image fetchers for multi-OS testing
-      isoFetchers = import ./lib/iso-fetchers.nix {
+      # Import the unified VM images module from nixos-modules
+      # This provides all VM building functionality: fetchers, linux/darwin/windows builders
+      vmImages = import (inputs.nixos-modules + /vm-images) {
         inherit pkgs;
+        lib = pkgs.lib;
         inherit (inputs) osx-kvm;
-        fetchInstallAssistantScript = ./lib/fetch-installassistant.py;
+        # yaml-automation-runner is auto-created by vmImages if not provided
       };
+
+      # ==========================================================================
+      # Cloud Images (fetched from upstream sources)
+      # ==========================================================================
 
       # Ubuntu 24.04 (Noble Numbat) cloud image
       # URL: https://cloud-images.ubuntu.com/releases/noble/release/
       # SHA256 verified on 2025-01-21
-      ubuntu-cloud-image-2404 = isoFetchers.fetchUbuntuCloudImage {
+      ubuntu-cloud-image-2404 = vmImages.fetchUbuntuCloudImage {
         version = "24.04";
         codename = "noble";
         sha256 = "2b5f90ffe8180def601c021c874e55d8303e8bcbfc66fee2b94414f43ac5eb1f";
@@ -52,7 +50,7 @@
       # Ubuntu 22.04 (Jammy Jellyfish) cloud image
       # URL: https://cloud-images.ubuntu.com/releases/jammy/release/
       # SHA256 verified on 2025-01-21
-      ubuntu-cloud-image-2204 = isoFetchers.fetchUbuntuCloudImage {
+      ubuntu-cloud-image-2204 = vmImages.fetchUbuntuCloudImage {
         version = "22.04";
         codename = "jammy";
         sha256 = "2cbbe814d84c9dc7d749ea0afda924d9e26f771a3f824b48f33cf3a438a21f4b";
@@ -69,7 +67,7 @@
       # If the hash fails, run `nix-prefetch-url --type sha256 <url>` to get the correct hash.
       virtio-win-drivers =
         if isLinux then
-          isoFetchers.fetchVirtIODrivers {
+          vmImages.fetchVirtIODrivers {
             version = "0.1.285";
             # SHA256 hash for virtio-win.iso version 0.1.285
             # To update: nix-prefetch-url --type sha256 https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso
@@ -78,12 +76,16 @@
         else
           null;
 
+      # ==========================================================================
+      # macOS Images and VMs
+      # ==========================================================================
+
       # macOS Sonoma BaseSystem image
       # Downloaded dynamically from Apple CDN via fetch-macOS-v2.py from OSX-KVM
       # Version: macOS Sonoma 14.x (latest)
       macos-sonoma-basesystem =
         if isLinux then
-          isoFetchers.fetchMacOSBaseSystem {
+          vmImages.fetchMacOSBaseSystem {
             release = "sonoma";
             # Hash of BaseSystem.img (output), not BaseSystem.dmg (input)
             # Sonoma 14.x BaseSystem from Apple CDN (as of 2026-01-27)
@@ -98,7 +100,7 @@
       # Version: 14.x (latest available - currently 14.8.3 as of 2026-01-08)
       macos-sonoma-installassistant =
         if isLinux then
-          isoFetchers.fetchMacOSInstallAssistant {
+          vmImages.fetchMacOSInstallAssistant {
             majorVersion = 14;  # Sonoma
             # Hash of InstallAssistant ISO (output) - includes extracted .app bundle + SharedSupport.dmg
             # Sonoma 14.8.3 (released 2026-01-08, fixed 2026-01-27)
@@ -112,7 +114,7 @@
       # Version: macOS Sequoia 15.x (latest)
       macos-sequoia-basesystem =
         if isLinux then
-          isoFetchers.fetchMacOSBaseSystem {
+          vmImages.fetchMacOSBaseSystem {
             release = "sequoia";
             # Hash of BaseSystem.img (output), not BaseSystem.dmg (input)
             # Sequoia 15.x BaseSystem from Apple CDN (as of 2026-01-28)
@@ -127,7 +129,7 @@
       # Version: 15.x (latest available)
       macos-sequoia-installassistant =
         if isLinux then
-          isoFetchers.fetchMacOSInstallAssistant {
+          vmImages.fetchMacOSInstallAssistant {
             majorVersion = 15;  # Sequoia
             # Hash of InstallAssistant ISO (output) - includes extracted .app bundle + SharedSupport.dmg
             # Sequoia 15.x from Apple Software Update Catalog (as of 2026-01-28)
@@ -141,7 +143,7 @@
       # Version: macOS Tahoe 16.x (latest)
       macos-tahoe-basesystem =
         if isLinux then
-          isoFetchers.fetchMacOSBaseSystem {
+          vmImages.fetchMacOSBaseSystem {
             release = "tahoe";
             # Hash of BaseSystem.img (output), not BaseSystem.dmg (input)
             # Tahoe 16.x BaseSystem from Apple CDN (as of 2026-01-29)
@@ -156,7 +158,7 @@
       # Version: 16.x (latest available)
       macos-tahoe-installassistant =
         if isLinux then
-          isoFetchers.fetchMacOSInstallAssistant {
+          vmImages.fetchMacOSInstallAssistant {
             majorVersion = 16;  # Tahoe
             # Hash of InstallAssistant ISO (output) - includes extracted .app bundle + SharedSupport.dmg
             # Will be updated after first build
@@ -165,94 +167,6 @@
         else
           null;
 
-      # macOS VM builders for multi-OS testing (Linux only - requires KVM)
-      # Uses OpenCore bootloader and YAML automation for OOBE
-      darwinVMBuilder =
-        if isLinux && yaml-automation-runner != null then
-          import ./builders/darwin {
-            inherit pkgs;
-            lib = pkgs.lib;
-            inherit (inputs) osx-kvm;
-            inherit yaml-automation-runner;
-          }
-        else
-          null;
-
-      # Windows VM builders for multi-OS testing (Linux only - requires KVM)
-      # Uses autounattend.xml for unattended Windows installation with VirtIO drivers
-      windowsVMBuilder =
-        if isLinux then
-          import ./builders/windows {
-            inherit pkgs;
-            lib = pkgs.lib;
-            virtio-win-drivers = virtio-win-drivers;
-          }
-        else
-          null;
-
-      # Linux VM builders for multi-OS testing (Linux only)
-      # Import from nixos-modules for reusability across projects.
-      linuxVMBuilder =
-        if isLinux then
-          import (inputs.nixos-modules + /vm-images/ubuntu) {
-            pkgs = pkgs;
-            lib = pkgs.lib;
-          }
-        else
-          null;
-
-      # Ubuntu 24.04 VM with cloud-init for testing
-      # This VM boots Ubuntu 24.04 with SSH access on port 2224
-      # User: agent (key-based auth only)
-      # Boot time: <60 seconds
-      ubuntu-2404-vm = linuxVMBuilder.makeLinuxVM {
-        name = "ubuntu-2404-vm";
-        cloudImage = ubuntu-cloud-image-2404;
-        hostname = "ubuntu-follower";
-        username = "agent";
-        sshPort = 2224;
-        memory = 2048;
-        cpus = 2;
-        diskSize = "20G";
-      };
-
-      # Ubuntu 24.04 VM with Nix pre-installed via cloud-init
-      # This VM extends ubuntu-2404-vm with automatic Nix installation
-      # during first boot via cloud-init. Nix is installed in multi-user
-      # mode with nix-daemon service running.
-      # User: agent (key-based auth only)
-      # Boot time: <90 seconds (includes Nix installation)
-      ubuntu-2404-vm-with-nix = linuxVMBuilder.makeLinuxVM {
-        name = "ubuntu-2404-vm-with-nix";
-        cloudImage = ubuntu-cloud-image-2404;
-        hostname = "ubuntu-follower";
-        username = "agent";
-        sshPort = 2224;
-        memory = 2048;
-        cpus = 2;
-        diskSize = "20G";
-        installNix = true;
-      };
-
-      # Ubuntu 24.04 VM with Nix and ah-followerd pre-installed
-      # This VM extends ubuntu-2404-vm-with-nix with the ah-followerd binary
-      # deployed to /usr/local/bin/ah-followerd during cloud-init.
-      # The binary is installed with correct permissions (755) and ownership (root:root).
-      # User: agent (key-based auth only)
-      # Boot time: <90 seconds (includes Nix installation + binary deployment)
-      ubuntu-2404-vm-with-followerd = linuxVMBuilder.makeLinuxVM {
-        name = "ubuntu-2404-vm-with-followerd";
-        cloudImage = ubuntu-cloud-image-2404;
-        hostname = "ubuntu-follower";
-        username = "agent";
-        sshPort = 2224;
-        memory = 2048;
-        cpus = 2;
-        diskSize = "20G";
-        installNix = true;
-        ahFollowerdPath = "${config.legacyPackages.ah-followerd}/bin/ah-followerd";
-      };
-
       # macOS Sonoma VM with automated OOBE setup (M14)
       # This VM boots macOS Sonoma with SSH enabled on port 2225
       # User: admin / admin
@@ -260,8 +174,8 @@
       # Note: Set allowImpure = true in the builder if you need
       # impure-derivations for manual verification runs.
       macos-sonoma-vm =
-        if isLinux && darwinVMBuilder != null then
-          darwinVMBuilder.makeDarwinVM {
+        if isLinux then
+          vmImages.darwin.makeDarwinVM {
             name = "macos-sonoma-vm";
             baseSystemImg = macos-sonoma-basesystem;
             installAssistantIso = macos-sonoma-installassistant;
@@ -280,8 +194,8 @@
       # QCOW2 image and respond to SSH health checks.
       # Requires: macos-sonoma-vm to be built first
       macos-sonoma-vm-test =
-        if isLinux && darwinVMBuilder != null && macos-sonoma-vm != null then
-          darwinVMBuilder.makeDarwinCachedBootTest {
+        if isLinux && macos-sonoma-vm != null then
+          vmImages.darwin.makeDarwinCachedBootTest {
             vmDir = macos-sonoma-vm;
             sshPort = 2225;
             memoryMB = 6144;
@@ -306,8 +220,8 @@
       #   - Siri setup 2-screen flow (NEW)
       #   - Update Mac Automatically screen (NEW)
       macos-sequoia-vm =
-        if isLinux && darwinVMBuilder != null then
-          darwinVMBuilder.makeDarwinVM {
+        if isLinux then
+          vmImages.darwin.makeDarwinVM {
             name = "macos-sequoia-vm";
             baseSystemImg = macos-sequoia-basesystem;
             installAssistantIso = macos-sequoia-installassistant;
@@ -326,8 +240,8 @@
       # cached QCOW2 image and respond to SSH health checks.
       # Requires: macos-sequoia-vm to be built first
       macos-sequoia-vm-test =
-        if isLinux && darwinVMBuilder != null && macos-sequoia-vm != null then
-          darwinVMBuilder.makeDarwinCachedBootTest {
+        if isLinux && macos-sequoia-vm != null then
+          vmImages.darwin.makeDarwinCachedBootTest {
             vmDir = macos-sequoia-vm;
             sshPort = 2226;
             memoryMB = 6144;
@@ -352,8 +266,8 @@
       #   - FileVault encryption screen (NEW)
       #   - Welcome screen: "Get Started" button
       macos-tahoe-vm =
-        if isLinux && darwinVMBuilder != null then
-          darwinVMBuilder.makeDarwinVM {
+        if isLinux then
+          vmImages.darwin.makeDarwinVM {
             name = "macos-tahoe-vm";
             baseSystemImg = macos-tahoe-basesystem;
             installAssistantIso = macos-tahoe-installassistant;
@@ -372,8 +286,8 @@
       # cached QCOW2 image and respond to SSH health checks.
       # Requires: macos-tahoe-vm to be built first
       macos-tahoe-vm-test =
-        if isLinux && darwinVMBuilder != null && macos-tahoe-vm != null then
-          darwinVMBuilder.makeDarwinCachedBootTest {
+        if isLinux && macos-tahoe-vm != null then
+          vmImages.darwin.makeDarwinCachedBootTest {
             vmDir = macos-tahoe-vm;
             sshPort = 2227;
             memoryMB = 6144;
@@ -391,8 +305,8 @@
       # macOS VM run script (for manually running a pre-built VM)
       # Usage: VM_DIR=/path/to/vm nix run .#run-darwin-vm
       run-darwin-vm =
-        if isLinux && darwinVMBuilder != null then
-          darwinVMBuilder.makeDarwinRunScript {
+        if isLinux then
+          vmImages.darwin.makeDarwinRunScript {
             sshPort = 2225;
             memoryMB = 6144;
             cpuCores = 2;
@@ -403,11 +317,15 @@
         else
           null;
 
+      # ==========================================================================
+      # Windows VM Support
+      # ==========================================================================
+
       # Windows VM run script (for manually running a pre-built VM)
       # Usage: VM_DIR=/path/to/vm nix run .#run-windows-vm
       run-windows-vm =
-        if isLinux && windowsVMBuilder != null then
-          windowsVMBuilder.makeWindowsRunScript {
+        if isLinux then
+          vmImages.windows.makeWindowsRunScript {
             sshPort = 2223;
             rdpPort = 3389;
             memoryMB = 4096;
@@ -418,6 +336,62 @@
           }
         else
           null;
+
+      # ==========================================================================
+      # Linux VMs
+      # ==========================================================================
+
+      # Ubuntu 24.04 VM with cloud-init for testing
+      # This VM boots Ubuntu 24.04 with SSH access on port 2224
+      # User: agent (key-based auth only)
+      # Boot time: <60 seconds
+      ubuntu-2404-vm = vmImages.linux.makeLinuxVM {
+        name = "ubuntu-2404-vm";
+        cloudImage = ubuntu-cloud-image-2404;
+        hostname = "ubuntu-follower";
+        username = "agent";
+        sshPort = 2224;
+        memory = 2048;
+        cpus = 2;
+        diskSize = "20G";
+      };
+
+      # Ubuntu 24.04 VM with Nix pre-installed via cloud-init
+      # This VM extends ubuntu-2404-vm with automatic Nix installation
+      # during first boot via cloud-init. Nix is installed in multi-user
+      # mode with nix-daemon service running.
+      # User: agent (key-based auth only)
+      # Boot time: <90 seconds (includes Nix installation)
+      ubuntu-2404-vm-with-nix = vmImages.linux.makeLinuxVM {
+        name = "ubuntu-2404-vm-with-nix";
+        cloudImage = ubuntu-cloud-image-2404;
+        hostname = "ubuntu-follower";
+        username = "agent";
+        sshPort = 2224;
+        memory = 2048;
+        cpus = 2;
+        diskSize = "20G";
+        installNix = true;
+      };
+
+      # Ubuntu 24.04 VM with Nix and ah-followerd pre-installed
+      # This VM extends ubuntu-2404-vm-with-nix with the ah-followerd binary
+      # deployed to /usr/local/bin/ah-followerd during cloud-init.
+      # The binary is installed with correct permissions (755) and ownership (root:root).
+      # User: agent (key-based auth only)
+      # Boot time: <90 seconds (includes Nix installation + binary deployment)
+      ubuntu-2404-vm-with-followerd = vmImages.linux.makeLinuxVM {
+        name = "ubuntu-2404-vm-with-followerd";
+        cloudImage = ubuntu-cloud-image-2404;
+        hostname = "ubuntu-follower";
+        username = "agent";
+        sshPort = 2224;
+        memory = 2048;
+        cpus = 2;
+        diskSize = "20G";
+        installNix = true;
+        ahFollowerdPath = "${config.legacyPackages.ah-followerd}/bin/ah-followerd";
+      };
 
     in
     {
