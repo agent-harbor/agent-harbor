@@ -73,5 +73,6 @@ optional = true
 [dev-dependencies]
 ah-logging = { workspace = true, features = ["test-utils"] }
 assert_cmd = "2.0"
+ci-skip-tracker = { workspace = true }
 regex = "1.0"
 tokio = { workspace = true, features = ["rt", "macros", "process"] }

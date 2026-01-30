@@ -197,22 +197,40 @@ check:
 build-rust-test-binaries: build-fuse-test-binaries
     cargo build {{CARGO_BUILD_RUST_TEST_BINARIES}}
 
-# Run Rust tests
-test-rust *args: build-rust-test-binaries
-    cargo nextest run --workspace {{args}}
+# Clean up the CI skipped tests directory before running tests
+# This ensures we start with a fresh slate for tracking skipped tests
+clean-ci-skipped-tests:
+    rm -rf "{{root-dir}}/.ci-skipped-tests"
 
-test-rust-single *args: build-rust-test-binaries
-    cargo nextest run --workspace --profile single {{args}}
+# Collect and display skipped tests report (markdown format)
+report-skipped-tests:
+    @"{{root-dir}}/scripts/collect-skipped-tests.sh" --format=markdown
+
+# Collect skipped tests report in text format
+report-skipped-tests-text:
+    @"{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text
+
+# Collect skipped tests report for GitHub Actions (writes to GITHUB_OUTPUT)
+report-skipped-tests-github:
+    @"{{root-dir}}/scripts/collect-skipped-tests.sh" --github-output
+
+# Run Rust tests
+test-rust *args: clean-ci-skipped-tests build-rust-test-binaries
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace {{args}}
+
+test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --profile single {{args}}
 
 # Run Rust tests with verbose output
-test-rust-verbose *args: build-rust-test-binaries
-    cargo nextest run --workspace --verbose {{args}}
+test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --verbose {{args}}
 
 # Run Rust tests with sharding (for CI parallelization)
 # Usage: just test-rust-shard <shard> <total>
 # Example: just test-rust-shard 1 3  (runs shard 1 of 3)
+# NOTE: For sharded CI, don't clean skipped tests here - clean once at start of CI run
 test-rust-shard shard total *args: build-rust-test-binaries
-    cargo nextest run --workspace --partition hash:{{shard}}/{{total}} {{args}}
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --partition hash:{{shard}}/{{total}} {{args}}
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:

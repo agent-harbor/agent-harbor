@@ -11,6 +11,7 @@ use agentfs_concurrency_stress_tests::{
     arb_file_size, arb_fs_operation, arb_operation_sequence, arb_path,
     arb_quick_stress_test_config, arb_stress_test_config,
 };
+use ci_skip_tracker::skip_in_ci;
 use proptest::prelude::*;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -322,11 +323,8 @@ fn test_basic_concurrent_operations() {
         DaemonMode, StressTestConfig, StressTestHarness, check_daemon_binaries_available,
     };
 
-    // Skip this test in CI environments where FUSE daemon may not work properly
-    if std::env::var("CI").is_ok() {
-        tracing::info!("Skipping test_basic_concurrent_operations in CI environment");
-        return;
-    }
+    // Skip in CI where FUSE daemon may not work
+    skip_in_ci!("FUSE daemon not available in CI environment");
 
     // Initialize tracing for debugging
     let _ = tracing_subscriber::fmt()
@@ -443,11 +441,8 @@ fn test_basic_concurrent_operations() {
 fn test_branch_isolation() {
     use agentfs_concurrency_stress_tests::check_daemon_binaries_available;
 
-    // Skip this test in CI environments where FUSE daemon may not work properly
-    if std::env::var("CI").is_ok() {
-        tracing::info!("Skipping test_branch_isolation in CI environment");
-        return;
-    }
+    // Skip in CI where FUSE daemon may not work
+    skip_in_ci!("FUSE daemon not available in CI environment");
 
     // Initialize tracing for debugging
     let _ = tracing_subscriber::fmt()
@@ -517,9 +512,7 @@ fn arb_small_file_content() -> impl Strategy<Value = Vec<u8>> {
 #[test]
 fn test_arb_path_generator() {
     // Skip in CI where proptest may timeout
-    if std::env::var("CI").is_ok() {
-        return;
-    }
+    skip_in_ci!("proptest may timeout in CI environment");
 
     let config = fast_config();
     proptest!(config, |(path in arb_path())| {
@@ -540,9 +533,7 @@ fn test_arb_path_generator() {
 #[test]
 fn test_arb_file_size_generator() {
     // Skip in CI where proptest may timeout
-    if std::env::var("CI").is_ok() {
-        return;
-    }
+    skip_in_ci!("proptest may timeout in CI environment");
 
     let config = fast_config();
     proptest!(config, |(size in arb_file_size())| {
@@ -556,9 +547,7 @@ fn test_arb_file_size_generator() {
 #[test]
 fn test_arb_file_content_generator() {
     // Skip in CI where proptest may timeout
-    if std::env::var("CI").is_ok() {
-        return;
-    }
+    skip_in_ci!("proptest may timeout in CI environment");
 
     // Use small content for fast tests
     let config = fast_config();
@@ -572,9 +561,7 @@ fn test_arb_file_content_generator() {
 #[test]
 fn test_arb_fs_operation_generator() {
     // Skip in CI where proptest may timeout
-    if std::env::var("CI").is_ok() {
-        return;
-    }
+    skip_in_ci!("proptest may timeout in CI environment");
 
     let config = fast_config();
     proptest!(config, |(op in arb_fs_operation())| {
@@ -608,9 +595,7 @@ fn test_arb_fs_operation_generator() {
 #[test]
 fn test_arb_operation_sequence_generator() {
     // Skip in CI where proptest may timeout
-    if std::env::var("CI").is_ok() {
-        return;
-    }
+    skip_in_ci!("proptest may timeout in CI environment");
 
     // Use smaller sequence range for faster tests
     let config = fast_config();
@@ -632,9 +617,7 @@ fn test_arb_operation_sequence_generator() {
 #[test]
 fn test_arb_stress_test_config_generator() {
     // Skip in CI where proptest may timeout
-    if std::env::var("CI").is_ok() {
-        return;
-    }
+    skip_in_ci!("proptest may timeout in CI environment");
 
     let config = fast_config();
     proptest!(config, |(config in arb_stress_test_config())| {
@@ -659,9 +642,7 @@ fn test_arb_stress_test_config_generator() {
 #[test]
 fn test_arb_quick_stress_test_config_generator() {
     // Skip in CI where proptest may timeout
-    if std::env::var("CI").is_ok() {
-        return;
-    }
+    skip_in_ci!("proptest may timeout in CI environment");
 
     let config = fast_config();
     proptest!(config, |(config in arb_quick_stress_test_config())| {

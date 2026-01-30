@@ -548,6 +548,8 @@ pub use macos_impl::{find_daemon_path, find_dylib_path};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use ci_skip_tracker::skip_in_ci;
 
     /// Verifies that InterposeMode returns the correct mode name "interpose".
     #[test]
@@ -576,10 +578,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn test_find_binaries() {
-        // These tests may fail in CI if binaries aren't built, but are useful for local development
-        if std::env::var("CI").is_ok() {
-            return; // Skip in CI
-        }
+        // These tests may fail in CI if binaries aren't built
+        skip_in_ci!("interpose binaries may not be built in CI");
 
         // Test daemon path finding - may fail if not built yet, which is acceptable
         match macos_impl::find_daemon_path() {

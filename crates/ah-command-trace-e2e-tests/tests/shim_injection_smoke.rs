@@ -2,6 +2,7 @@
 //! Smoke tests for shim injection and basic functionality
 
 use ah_command_trace_server::test_utils::TestServer;
+use ci_skip_tracker::skip_in_ci_async;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -29,14 +30,8 @@ async fn shim_injection_smoke_basic() {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_injection_smoke_with_socket() {
-    // Skip this test in CI environments where shim injection may not work properly
-    if std::env::var("CI").is_ok() {
-        let _ = writeln!(
-            io::stdout(),
-            "⚠️  Skipping shim injection smoke test with socket in CI environment"
-        );
-        return;
-    }
+    // Skip in CI environments where shim injection may not work
+    skip_in_ci_async!("shim injection not available in CI environment");
 
     // Create a temporary directory for the socket
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -146,14 +141,8 @@ async fn shim_disabled_dormant() {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_teardown_clean_exit() {
-    // Skip this test in CI environments where shim injection may not work properly
-    if std::env::var("CI").is_ok() {
-        let _ = writeln!(
-            io::stdout(),
-            "⚠️  Skipping shim teardown clean exit test in CI environment"
-        );
-        return;
-    }
+    // Skip in CI environments where shim injection may not work
+    skip_in_ci_async!("shim injection not available in CI environment");
 
     // Create a temporary directory for the socket
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -212,14 +201,8 @@ async fn shim_teardown_clean_exit() {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_teardown_underscore_exit() {
-    // Skip this test in CI environments where shim injection may not work properly
-    if std::env::var("CI").is_ok() {
-        let _ = writeln!(
-            io::stdout(),
-            "⚠️  Skipping shim teardown underscore exit test in CI environment"
-        );
-        return;
-    }
+    // Skip in CI environments where shim injection may not work
+    skip_in_ci_async!("shim injection not available in CI environment");
 
     // This test would require a special test helper that calls _exit
     // For now, we'll test with the normal exit path
@@ -346,14 +329,8 @@ fn find_spawn_tree_path() -> PathBuf {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_records_spawn_tree() {
-    // Skip this test in CI environments where shim injection may not work properly
-    if std::env::var("CI").is_ok() {
-        let _ = writeln!(
-            io::stdout(),
-            "⚠️  Skipping shim spawn tree test in CI environment"
-        );
-        return;
-    }
+    // Skip in CI environments where shim injection may not work
+    skip_in_ci_async!("shim injection not available in CI environment");
 
     // Create a temporary directory for the socket
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -451,14 +428,8 @@ async fn shim_records_spawn_tree() {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_stress_test_burst_subprocesses() {
-    // Skip this test in CI environments where shim injection may not work properly
-    if std::env::var("CI").is_ok() {
-        let _ = writeln!(
-            io::stdout(),
-            "⚠️  Skipping shim stress test in CI environment"
-        );
-        return;
-    }
+    // Skip in CI environments where shim injection may not work
+    skip_in_ci_async!("shim injection not available in CI environment");
 
     // Create a temporary directory for the socket
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -543,14 +514,8 @@ async fn shim_stress_test_burst_subprocesses() {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_shell_and_interpreter_coverage() {
-    // Skip this test in CI environments where shim injection may not work properly
-    if std::env::var("CI").is_ok() {
-        let _ = writeln!(
-            io::stdout(),
-            "⚠️  Skipping shim shell and interpreter coverage test in CI environment"
-        );
-        return;
-    }
+    // Skip in CI environments where shim injection may not work
+    skip_in_ci_async!("shim injection not available in CI environment");
 
     // Create a temporary directory for the socket
     let temp_dir = TempDir::new().expect("Failed to create temp dir");

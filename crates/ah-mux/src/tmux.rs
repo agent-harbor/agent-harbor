@@ -593,6 +593,7 @@ impl TestMultiplexer for TmuxMultiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ci_skip_tracker::skip_in_ci;
 
     /// Verifies that version() returns a valid version string when tmux is available.
     #[test]
@@ -647,10 +648,7 @@ mod tests {
     #[test]
     fn test_session_ensure_creates_session() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::info!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let tmux = TmuxMultiplexer::with_session_name("test-session-create".to_string());
         if tmux.is_available() {
@@ -677,10 +675,7 @@ mod tests {
     #[test]
     fn test_session_ensure_idempotent() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::info!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let tmux = TmuxMultiplexer::with_session_name("test-session-idempotent".to_string());
         if tmux.is_available() {
@@ -706,10 +701,7 @@ mod tests {
     #[test]
     fn test_open_window_with_title_and_cwd() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::info!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let tmux = TmuxMultiplexer::with_session_name("test-win-create-001".to_string());
         if tmux.is_available() {
@@ -741,10 +733,7 @@ mod tests {
     #[test]
     fn test_open_window_focus() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::info!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let tmux = TmuxMultiplexer::with_session_name("test-win-focus-002".to_string());
         if tmux.is_available() {
@@ -776,10 +765,7 @@ mod tests {
     #[test]
     fn test_split_pane_horizontal() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::info!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -870,10 +856,7 @@ mod tests {
     #[test]
     fn test_split_pane_vertical() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::info!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let tmux = TmuxMultiplexer::with_session_name("test-split-v-004".to_string());
         if tmux.is_available() {
@@ -919,10 +902,7 @@ mod tests {
     #[test]
     fn test_split_pane_with_initial_command() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::info!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let tmux = TmuxMultiplexer::with_session_name("test-split-cmd".to_string());
         if tmux.is_available() {
@@ -969,10 +949,7 @@ mod tests {
     #[test]
     fn test_run_command_and_send_text() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::info!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1034,10 +1011,7 @@ mod tests {
     #[test]
     fn test_focus_window_and_pane() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::info!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let tmux = TmuxMultiplexer::with_session_name("test-focus-005".to_string());
         if tmux.is_available() {
@@ -1102,10 +1076,7 @@ mod tests {
     #[test]
     fn test_list_windows_filtering() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::info!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let tmux = TmuxMultiplexer::with_session_name("test-list-win-006".to_string());
         if tmux.is_available() {
@@ -1179,10 +1150,7 @@ mod tests {
     #[test]
     fn test_error_handling_invalid_pane() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::info!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let tmux = TmuxMultiplexer::with_session_name("test-error-pane".to_string());
         if tmux.is_available() {
@@ -1216,10 +1184,7 @@ mod tests {
     #[test]
     fn test_complex_layout_creation() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::warn!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1327,10 +1292,7 @@ mod tests {
     #[test]
     fn test_session_isolation() {
         // Skip tmux tests in CI environments where tmux is not available
-        if std::env::var("CI").is_ok() {
-            tracing::warn!("Skipping tmux test in CI environment");
-            return;
-        }
+        skip_in_ci!("tmux not available in CI environment");
 
         let tmux1 = TmuxMultiplexer::with_session_name("session1-007".to_string());
         let tmux2 = TmuxMultiplexer::with_session_name("session2-007".to_string());

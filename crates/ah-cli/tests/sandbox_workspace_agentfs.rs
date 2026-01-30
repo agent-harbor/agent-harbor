@@ -3,6 +3,7 @@
 
 //! Integration tests for sandbox workspace preparation
 
+use ci_skip_tracker::skip_in_ci;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -31,10 +32,8 @@ fn test_sandbox_workspace_git() {
         return;
     }
 
-    if std::env::var("CI").is_ok() {
-        warn!("Skipping macOS sandbox test in CI environment");
-        return;
-    }
+    // Skip in CI
+    skip_in_ci!("macOS sandbox test not available in CI environment");
 
     let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
     let binary_path = if cargo_manifest_dir.contains("/crates/") {
@@ -126,10 +125,8 @@ fn test_sandbox_git_snapshot_isolation() {
         return;
     }
 
-    if std::env::var("CI").is_ok() {
-        warn!("Skipping macOS git snapshot test in CI environment");
-        return;
-    }
+    // Skip in CI
+    skip_in_ci!("macOS git snapshot test not available in CI environment");
 
     let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
     let binary_path = if cargo_manifest_dir.contains("/crates/") {
@@ -208,10 +205,8 @@ fn test_macos_sandbox_integration() {
     }
 
     // Skip this test in CI environments where sandboxing may not be fully functional
-    if std::env::var("CI").is_ok() {
-        warn!("Skipping macOS sandbox integration test in CI environment");
-        return;
-    }
+    // Skip in CI
+    skip_in_ci!("macOS sandbox integration test not available in CI environment");
     info!("Testing macOS sandbox integration with Seatbelt profiles");
 
     // Build path to the ah binary
@@ -429,10 +424,8 @@ fn test_ah_macos_launcher_binary_wrapper() {
     }
 
     // Skip this test in CI environments where the binary might not be available
-    if std::env::var("CI").is_ok() {
-        warn!("Skipping ah-macos-launcher binary test in CI environment");
-        return;
-    }
+    // Skip in CI
+    skip_in_ci!("ah-macos-launcher binary test not available in CI environment");
     info!("Testing ah-macos-launcher binary wrapper functionality");
 
     // Build path to the ah-macos-launcher binary
@@ -588,10 +581,8 @@ fn test_ah_macos_launcher_binary_wrapper() {
 fn test_sandbox_agentfs_daemon_reuse() {
     init_tracing();
     // Skip this test in CI environments or when AgentFS is not available
-    if std::env::var("CI").is_ok() {
-        warn!("Skipping AgentFS daemon reuse test in CI environment");
-        return;
-    }
+    // Skip in CI
+    skip_in_ci!("AgentFS daemon reuse test not available in CI environment");
 
     // Check if agentfs feature is enabled
     if !cfg!(feature = "agentfs") {
@@ -932,10 +923,8 @@ fn test_sandbox_workspace_agentfs_managed() {
         return;
     }
 
-    if std::env::var("CI").is_ok() {
-        warn!("Skipping AgentFS managed sandbox test in CI environment");
-        return;
-    }
+    // Skip in CI
+    skip_in_ci!("AgentFS managed sandbox test not available in CI environment");
 
     if !cfg!(feature = "agentfs") {
         warn!("Skipping AgentFS managed sandbox test (requires agentfs feature)");

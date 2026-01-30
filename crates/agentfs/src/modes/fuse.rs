@@ -700,6 +700,7 @@ pub use fuse_impl::find_fuse_host_path;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ci_skip_tracker::skip_in_ci;
 
     // =========================================================================
     // Unit tests (no filesystem operations)
@@ -742,9 +743,7 @@ mod tests {
     #[test]
     fn test_find_fuse_host_binary() {
         // This test may fail if the binary isn't built, which is acceptable
-        if std::env::var("CI").is_ok() {
-            return; // Skip in CI
-        }
+        skip_in_ci!("FUSE binary may not be built in CI");
 
         match fuse_impl::find_fuse_host_path() {
             Ok(path) => {

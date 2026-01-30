@@ -16,6 +16,7 @@ test-runs/
 tests/logs/
 manual-tests/
 tmp/
+.ci-skipped-tests/
 
 # Proof-of-concept experiments (not part of main codebase)
 PoC/

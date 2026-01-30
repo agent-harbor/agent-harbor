@@ -124,6 +124,7 @@ tungstenite = "0.23"
 
 [dev-dependencies]
 ah-rest-client = { workspace = true }
+ci-skip-tracker = { workspace = true }
 mockall = { workspace = true }
 serde_yaml = { workspace = true }
 serial_test = "3"

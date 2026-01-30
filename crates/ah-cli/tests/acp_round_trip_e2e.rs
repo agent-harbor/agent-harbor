@@ -7,9 +7,9 @@
 
 use ah_core::task_manager::SessionEvent;
 use ah_recorder::replay::{InterleavedItem, create_branch_points};
+use ci_skip_tracker::skip_in_ci;
 use serde_json::Value;
 use std::{path::PathBuf, process::Command};
-use tracing::warn;
 
 fn scenario_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -157,10 +157,7 @@ fn acp_round_trip_json_normalized() {
 #[test]
 fn acp_round_trip_recording() {
     //TODO:(zah): Fix this test
-    if std::env::var("CI").is_ok() {
-        warn!("Skipping test in CI environment");
-        return;
-    }
+    skip_in_ci!("test needs to be fixed for CI environment");
 
     if cfg!(windows) {
         return;

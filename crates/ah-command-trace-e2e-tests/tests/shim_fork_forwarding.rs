@@ -5,6 +5,7 @@
 
 use ah_command_trace_proto::Request;
 use ah_command_trace_server::test_utils::TestServer;
+use ci_skip_tracker::skip_in_ci_async;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
@@ -37,11 +38,8 @@ fn find_helper(name: &str) -> PathBuf {
 #[allow(clippy::disallowed_methods)] // println! used for explicit skip messaging
 #[tokio::test]
 async fn shim_forwards_indirect_child_output() {
-    // CI environments often disallow fork/LD_PRELOAD; keep parity with other shim e2e skips.
-    if std::env::var("CI").is_ok() {
-        println!("⚠️  Skipping fork forwarding test in CI environment");
-        return;
-    }
+    // CI environments often disallow fork/LD_PRELOAD
+    skip_in_ci_async!("fork/LD_PRELOAD not available in CI environment");
 
     let temp_dir = TempDir::new().expect("temp dir");
     let socket_path = temp_dir.path().join("trace.sock");
