@@ -77,24 +77,29 @@ pub fn is_ci() -> bool {
 
 /// Returns the path to the skipped tests directory.
 ///
-/// The directory is located at the workspace root (determined by `CARGO_MANIFEST_DIR`
-/// at compile time, walking up to find `Cargo.lock`).
+/// The directory is located at the workspace root. Detection priority:
+/// 1. `CI_SKIP_TRACKER_WORKSPACE_ROOT` - explicitly set by Justfile for CI
+/// 2. `CARGO_WORKSPACE_DIR` - set by cargo 1.62+ during builds
+/// 3. Current working directory as fallback
 pub fn skipped_tests_dir() -> PathBuf {
-    // Try to find workspace root by looking for CARGO_WORKSPACE_DIR (set by cargo)
-    // or walking up from CARGO_MANIFEST_DIR to find Cargo.lock
+    // Try to find workspace root using environment variables or fallback to current dir.
+    //
+    // IMPORTANT: CI_SKIP_TRACKER_WORKSPACE_ROOT takes precedence because:
+    // 1. It's explicitly set by the Justfile to the workspace root
+    // 2. CARGO_WORKSPACE_DIR might not be passed to test binaries by nextest
+    // 3. This ensures skip records are written to the expected location for CI artifact upload
     static WORKSPACE_ROOT: Lazy<PathBuf> = Lazy::new(|| {
-        // First, try CARGO_WORKSPACE_DIR if available (cargo 1.62+)
-        if let Ok(dir) = std::env::var("CARGO_WORKSPACE_DIR") {
-            return PathBuf::from(dir);
-        }
-
-        // Fallback: check for a well-known environment variable we set
+        // First, check for our explicit environment variable (set by Justfile in CI)
         if let Ok(dir) = std::env::var("CI_SKIP_TRACKER_WORKSPACE_ROOT") {
             return PathBuf::from(dir);
         }
 
+        // Fallback: try CARGO_WORKSPACE_DIR if available (cargo 1.62+)
+        if let Ok(dir) = std::env::var("CARGO_WORKSPACE_DIR") {
+            return PathBuf::from(dir);
+        }
+
         // Last resort: use current directory (should work in most test scenarios)
-        // The Justfile will set the workspace root via environment variable
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     });
 
