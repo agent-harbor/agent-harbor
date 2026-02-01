@@ -22,4 +22,10 @@ pub enum Error {
 
     #[error("Policy violation: {0}")]
     PolicyViolation(String),
+
+    #[error("FD injection failed: {0}")]
+    FdInjection(String),
+
+    #[error("Notification ID no longer valid (target process may have exited or been signaled)")]
+    NotificationIdInvalid,
 }
