@@ -4,14 +4,18 @@
  *
  * DraftCard ViewModel Tests
  *
- * Comprehensive test suite for draft card display logic covering:
+ * Comprehensive test suite for draft card state logic covering:
  * - Prompt display computation (truncation, empty detection, placeholder)
- * - Save status mapping (text, icon, color, background for all states)
+ * - Save status enum (state transitions - View layer handles display mapping)
  * - Agent selection display (summary text, instance counting, empty state)
  * - Validation state (empty prompt, no agents, can submit)
  * - Focus/selection state
  * - Submit button text
  * - Edge cases (whitespace-only prompts, very long prompts, zero-instance agents)
+ *
+ * **Architecture Note**: ViewModels expose state as ENUMS, not display values.
+ * Display mapping (status → colors/text/icons) is tested via Storybook stories
+ * for the SaveStatus component. These tests only verify enum state.
  *
  * Pure unit tests -- no browser, DOM, or SolidJS needed.
  */
@@ -21,7 +25,6 @@ import {
   DraftCardVM,
   type DraftCardVMConfig,
   type DraftCardViewProps,
-  getSaveStatusDisplayInfo,
   truncateDraftPrompt,
   countTotalAgentInstances,
   formatAgentSummary,
@@ -167,69 +170,37 @@ describe('DraftCard ViewModel Tests', () => {
   });
 
   // ---------------------------------------------------------------------------
-  // Save status mapping
+  // Save status (enum only - View layer handles display mapping)
   // ---------------------------------------------------------------------------
-  describe('Save Status Mapping', () => {
-    it('test_save_status_unsaved: maps unsaved to gray circle', () => {
-      const info = getSaveStatusDisplayInfo('unsaved');
-      expect(info.text).toBe('Unsaved');
-      expect(info.icon).toBe('\u25CB'); // ○
-      expect(info.color).toBe('text-gray-500');
-      expect(info.bgColor).toBe('bg-gray-50');
+  describe('Save Status', () => {
+    // NOTE: Display mapping (status → colors/text/icons) is tested via Storybook
+    // stories for the SaveStatus component. ViewModel tests only verify the enum.
+
+    it('test_vm_save_status_unsaved: returns unsaved enum value', () => {
+      const vm = new DraftCardVM(createTestConfig({ saveStatus: 'unsaved' }));
+      expect(vm.saveStatus).toBe('unsaved');
     });
 
-    it('test_save_status_saving: maps saving to orange spinner', () => {
-      const info = getSaveStatusDisplayInfo('saving');
-      expect(info.text).toBe('Saving...');
-      expect(info.icon).toBe('\u27F3'); // ⟳
-      expect(info.color).toBe('text-orange-600');
-      expect(info.bgColor).toBe('bg-orange-50');
-    });
-
-    it('test_save_status_saved: maps saved to green check', () => {
-      const info = getSaveStatusDisplayInfo('saved');
-      expect(info.text).toBe('Saved');
-      expect(info.icon).toBe('\u2713'); // ✓
-      expect(info.color).toBe('text-green-600');
-      expect(info.bgColor).toBe('bg-green-50');
-    });
-
-    it('test_save_status_error: maps error to red cross', () => {
-      const info = getSaveStatusDisplayInfo('error');
-      expect(info.text).toBe('Save failed');
-      expect(info.icon).toBe('\u2717'); // ✗
-      expect(info.color).toBe('text-red-600');
-      expect(info.bgColor).toBe('bg-red-50');
-    });
-
-    it('test_vm_save_status_getters: VM exposes all save status fields', () => {
+    it('test_vm_save_status_saving: returns saving enum value', () => {
       const vm = new DraftCardVM(createTestConfig({ saveStatus: 'saving' }));
       expect(vm.saveStatus).toBe('saving');
-      expect(vm.saveStatusText).toBe('Saving...');
-      expect(vm.saveStatusIcon).toBe('\u27F3');
-      expect(vm.saveStatusColor).toBe('text-orange-600');
-      expect(vm.saveStatusBgColor).toBe('bg-orange-50');
     });
 
-    it('test_vm_save_status_display_info: returns full display info object', () => {
+    it('test_vm_save_status_saved: returns saved enum value', () => {
+      const vm = new DraftCardVM(createTestConfig({ saveStatus: 'saved' }));
+      expect(vm.saveStatus).toBe('saved');
+    });
+
+    it('test_vm_save_status_error: returns error enum value', () => {
       const vm = new DraftCardVM(createTestConfig({ saveStatus: 'error' }));
-      const info = vm.saveStatusDisplayInfo;
-      expect(info).toEqual({
-        text: 'Save failed',
-        icon: '\u2717',
-        color: 'text-red-600',
-        bgColor: 'bg-red-50',
-      });
+      expect(vm.saveStatus).toBe('error');
     });
 
-    it('test_all_save_statuses_produce_valid_display: every status has text and color', () => {
+    it('test_all_save_statuses_are_valid: VM accepts all valid status values', () => {
       const allStatuses: SaveStatusType[] = ['unsaved', 'saving', 'saved', 'error'];
       for (const status of allStatuses) {
-        const info = getSaveStatusDisplayInfo(status);
-        expect(info.text.length).toBeGreaterThan(0);
-        expect(info.icon.length).toBeGreaterThan(0);
-        expect(info.color).toMatch(/^text-/);
-        expect(info.bgColor).toMatch(/^bg-/);
+        const vm = new DraftCardVM(createTestConfig({ saveStatus: status }));
+        expect(vm.saveStatus).toBe(status);
       }
     });
   });
@@ -493,11 +464,7 @@ describe('DraftCard ViewModel Tests', () => {
       expect(props.truncatedPrompt).toBe('Build a REST API for user management');
       expect(props.isPromptEmpty).toBe(false);
       expect(props.promptPlaceholder).toBe('Describe what you want the agent to do...');
-      expect(props.saveStatus).toBe('saving');
-      expect(props.saveStatusText).toBe('Saving...');
-      expect(props.saveStatusIcon).toBe('\u27F3');
-      expect(props.saveStatusColor).toBe('text-orange-600');
-      expect(props.saveStatusBgColor).toBe('bg-orange-50');
+      expect(props.saveStatus).toBe('saving'); // Enum only - View maps to colors/text
       expect(props.agentSelections).toEqual([{ model: 'Claude 3.5 Sonnet', instances: 2 }]);
       expect(props.hasAgentsSelected).toBe(true);
       expect(props.totalAgentInstances).toBe(2);
@@ -533,15 +500,15 @@ describe('DraftCard ViewModel Tests', () => {
       expect(vm.isSelected).toBe(false);
     });
 
-    it('test_vm_update_save_status: updates save status', () => {
+    it('test_vm_update_save_status: updates save status enum', () => {
       const vm = new DraftCardVM(createTestConfig({ saveStatus: 'saved' }));
-      expect(vm.saveStatusText).toBe('Saved');
+      expect(vm.saveStatus).toBe('saved');
 
       vm.update({ saveStatus: 'saving' });
-      expect(vm.saveStatusText).toBe('Saving...');
+      expect(vm.saveStatus).toBe('saving');
 
       vm.update({ saveStatus: 'error' });
-      expect(vm.saveStatusText).toBe('Save failed');
+      expect(vm.saveStatus).toBe('error');
     });
 
     it('test_vm_update_prompt: updates prompt and derived values', () => {

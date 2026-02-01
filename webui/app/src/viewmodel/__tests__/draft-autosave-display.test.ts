@@ -2,25 +2,26 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Draft Auto-Save ViewModel Display Tests
+ * Draft Auto-Save ViewModel State Transition Tests
  *
- * Integration tests verifying that the on-screen behavior described in the PRD
- * is correctly implemented. These tests verify the complete flow:
+ * Unit tests verifying that state transitions described in the PRD are correctly
+ * implemented. These tests verify the complete flow:
  *
- *   User Input → State Change → ViewModel → Display Properties
+ *   User Input → State Change → ViewModel → saveStatus enum
  *
  * PRD Requirements (WebUI-PRD.md - "Optimistic UI for Draft Auto-Save"):
  * - Visual Save Indicators: Draft textareas show real-time save status
- * - Status States: "Unsaved" (gray), "Saving..." (orange), "Saved" (green), "Error" (red)
+ * - Status States: 'unsaved', 'saving', 'saved', 'error' (enums)
  * - Save Timing: Save requests sent only after 500ms of continuous inactivity
  * - Request Invalidation: Typing while save is pending invalidates that request
  * - Concurrent Typing Protection: Ongoing typing prevents text truncation
  *
- * These tests ensure the ViewModel correctly reflects the state machine transitions
- * with proper display text, colors, and timing.
+ * **Architecture Note**: ViewModels expose state as ENUMS, not display values.
+ * The View layer (SaveStatus.tsx) maps enums → colors/text/icons for i18n support.
+ * These tests verify enum state transitions only.
  *
  * **Test Pattern**: Each test calls `createVM()` after state changes to verify
- * the ViewModel correctly maps the current store state to display properties.
+ * the ViewModel correctly maps the current store state to the saveStatus enum.
  * This simulates how a SolidJS component would re-render when store state changes.
  */
 
@@ -31,7 +32,6 @@ import { advanceTimeAndFlush, resetTestTime } from '~/services/clock';
 import { LiveStore } from '~/state/live-store';
 import {
   createDraftCardVMFromState,
-  getSaveStatusDisplayInfo,
   type DraftCardVMFactoryOptions,
 } from '../draft-card-vm';
 import type { DraftTask } from '~/lib/api';
@@ -97,30 +97,25 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
     hoisted.updateDraftMock.mockReset();
   });
 
-  describe('PRD: Save Status Display Properties', () => {
-    it('test_display_unsaved_gray: user types → ViewModel shows "Unsaved" in gray', async () => {
+  describe('PRD: Save Status State Transitions', () => {
+    it('test_state_unsaved: user types → saveStatus becomes "unsaved"', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
       const store = new LiveStore(services);
       store.initialize({ drafts: [createTestDraft()] });
 
-      // Initial state: Saved
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saved');
-      expect(createVM(store, 'draft-1').saveStatusColor).toBe('text-green-600');
+      // Initial state: saved
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saved');
 
-      // User types → Unsaved (gray)
+      // User types → unsaved
       store.updateDraftLocal('draft-1', { prompt: 'User is typing...' });
 
       const vm = createVM(store, 'draft-1');
       expect(vm.saveStatus).toBe('unsaved');
-      expect(vm.saveStatusText).toBe('Unsaved');
-      expect(vm.saveStatusColor).toBe('text-gray-500');
-      expect(vm.saveStatusBgColor).toBe('bg-gray-50');
-      expect(vm.saveStatusIcon).toBe('\u25CB'); // ○ circle
     });
 
-    it('test_display_saving_orange: after 500ms → ViewModel shows "Saving..." in orange', async () => {
+    it('test_state_saving: after 500ms debounce → saveStatus becomes "saving"', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -137,25 +132,20 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
 
       store.updateDraftLocal('draft-1', { prompt: 'New content' });
 
-      // Before 500ms - still Unsaved
+      // Before 500ms - still unsaved
       await advanceTimeAndFlush(400);
       expect(createVM(store, 'draft-1').saveStatus).toBe('unsaved');
 
-      // After 500ms - Saving (orange)
+      // After 500ms - saving
       await advanceTimeAndFlush(100);
-      const vm = createVM(store, 'draft-1');
-      expect(vm.saveStatus).toBe('saving');
-      expect(vm.saveStatusText).toBe('Saving...');
-      expect(vm.saveStatusColor).toBe('text-orange-600');
-      expect(vm.saveStatusBgColor).toBe('bg-orange-50');
-      expect(vm.saveStatusIcon).toBe('\u27F3'); // ⟳ spinner
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saving');
 
       // Cleanup
       resolveSave!({ ...createTestDraft(), prompt: 'New content' });
       await new Promise(resolve => setImmediate(resolve));
     });
 
-    it('test_display_saved_green: server responds successfully → ViewModel shows "Saved" in green', async () => {
+    it('test_state_saved: server responds successfully → saveStatus becomes "saved"', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -172,15 +162,10 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       store.updateDraftLocal('draft-1', { prompt: 'Saved content' });
       await advanceTimeAndFlush(500);
 
-      const vm = createVM(store, 'draft-1');
-      expect(vm.saveStatus).toBe('saved');
-      expect(vm.saveStatusText).toBe('Saved');
-      expect(vm.saveStatusColor).toBe('text-green-600');
-      expect(vm.saveStatusBgColor).toBe('bg-green-50');
-      expect(vm.saveStatusIcon).toBe('\u2713'); // ✓ check
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saved');
     });
 
-    it('test_display_error_red: server fails → ViewModel shows "Save failed" in red', async () => {
+    it('test_state_error: server fails → saveStatus becomes "error"', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -192,17 +177,12 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       store.updateDraftLocal('draft-1', { prompt: 'Will fail' });
       await advanceTimeAndFlush(500);
 
-      const vm = createVM(store, 'draft-1');
-      expect(vm.saveStatus).toBe('error');
-      expect(vm.saveStatusText).toBe('Save failed');
-      expect(vm.saveStatusColor).toBe('text-red-600');
-      expect(vm.saveStatusBgColor).toBe('bg-red-50');
-      expect(vm.saveStatusIcon).toBe('\u2717'); // ✗ cross
+      expect(createVM(store, 'draft-1').saveStatus).toBe('error');
     });
   });
 
   describe('PRD: 500ms Debounce Timing', () => {
-    it('test_display_debounce_exact_timing: status stays "Unsaved" until exactly 500ms passes', async () => {
+    it('test_debounce_exact_timing: saveStatus stays "unsaved" until exactly 500ms passes', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -219,22 +199,20 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
 
       store.updateDraftLocal('draft-1', { prompt: 'Testing timing' });
 
-      // At 499ms - still Unsaved
+      // At 499ms - still unsaved
       await advanceTimeAndFlush(499);
       expect(createVM(store, 'draft-1').saveStatus).toBe('unsaved');
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Unsaved');
 
-      // At 500ms - transitions to Saving
+      // At 500ms - transitions to saving
       await advanceTimeAndFlush(1);
       expect(createVM(store, 'draft-1').saveStatus).toBe('saving');
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saving...');
 
       // Cleanup
       resolveSave!({ ...draft, prompt: 'Testing timing' });
       await new Promise(resolve => setImmediate(resolve));
     });
 
-    it('test_display_debounce_resets_on_typing: continued typing resets the 500ms timer', async () => {
+    it('test_debounce_resets_on_typing: continued typing resets the 500ms timer', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -271,7 +249,7 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
   });
 
   describe('PRD: Request Invalidation', () => {
-    it('test_display_invalidation_shows_unsaved: typing during save shows "Unsaved" not "Saving"', async () => {
+    it('test_invalidation_shows_unsaved: typing during save → saveStatus becomes "unsaved"', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -292,19 +270,17 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       await advanceTimeAndFlush(500);
 
       expect(createVM(store, 'draft-1').saveStatus).toBe('saving');
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saving...');
 
-      // User types while save is in-flight → invalidates request → shows Unsaved
+      // User types while save is in-flight → invalidates request → unsaved
       store.updateDraftLocal('draft-1', { prompt: 'Second' });
 
       expect(createVM(store, 'draft-1').saveStatus).toBe('unsaved');
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Unsaved');
 
       // First request completes but is ignored
       resolveFirst!({ ...draft, prompt: 'First' });
       await new Promise(resolve => setImmediate(resolve));
 
-      // Should still show Unsaved (not Saved) because there's newer content
+      // Should still be unsaved because there's newer content
       expect(createVM(store, 'draft-1').saveStatus).toBe('unsaved');
 
       // Cleanup: wait for second save
@@ -312,7 +288,7 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       await advanceTimeAndFlush(500);
     });
 
-    it('test_display_invalidated_response_ignored: old save response does not change display to "Saved"', async () => {
+    it('test_invalidated_response_ignored: old save response does not change saveStatus', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -350,14 +326,14 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       resolveFirst!({ ...draft, prompt: 'First', updatedAt: '2025-01-01T00:00:01Z' });
       await new Promise(resolve => setImmediate(resolve));
 
-      // Display should still show "Saved" with the second prompt
+      // Should still be saved with the second prompt
       expect(createVM(store, 'draft-1').saveStatus).toBe('saved');
       expect(store.getDraft('draft-1')?.prompt).toBe('Second');
     });
   });
 
   describe('PRD: Complete Status Cycle', () => {
-    it('test_display_complete_cycle: verifies full Saved → Unsaved → Saving → Saved cycle', async () => {
+    it('test_complete_cycle: saved → unsaved → saving → saved', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -365,16 +341,14 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       const draft = createTestDraft();
       store.initialize({ drafts: [draft] });
 
-      // Step 1: Initial state is "Saved" (green)
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saved');
-      expect(createVM(store, 'draft-1').saveStatusColor).toBe('text-green-600');
+      // Step 1: Initial state is saved
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saved');
 
-      // Step 2: User starts typing → "Unsaved" (gray)
+      // Step 2: User starts typing → unsaved
       store.updateDraftLocal('draft-1', { prompt: 'User typing...' });
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Unsaved');
-      expect(createVM(store, 'draft-1').saveStatusColor).toBe('text-gray-500');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('unsaved');
 
-      // Step 3: During debounce window (400ms) → still "Unsaved"
+      // Step 3: During debounce window (400ms) → still unsaved
       let resolveSave: (value: any) => void;
       hoisted.updateDraftMock.mockReturnValue(
         new Promise(resolve => {
@@ -383,14 +357,13 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       );
 
       await advanceTimeAndFlush(400);
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Unsaved');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('unsaved');
 
-      // Step 4: After 500ms total → "Saving..." (orange)
+      // Step 4: After 500ms total → saving
       await advanceTimeAndFlush(100);
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saving...');
-      expect(createVM(store, 'draft-1').saveStatusColor).toBe('text-orange-600');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saving');
 
-      // Step 5: Server responds → "Saved" (green)
+      // Step 5: Server responds → saved
       resolveSave!({
         ...draft,
         prompt: 'User typing...',
@@ -398,11 +371,10 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       });
       await new Promise(resolve => setImmediate(resolve));
 
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saved');
-      expect(createVM(store, 'draft-1').saveStatusColor).toBe('text-green-600');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saved');
     });
 
-    it('test_display_error_then_recovery: Saved → Unsaved → Saving → Error → Unsaved → Saved', async () => {
+    it('test_error_then_recovery: saved → unsaved → saving → error → unsaved → saved', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -410,26 +382,24 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       const draft = createTestDraft();
       store.initialize({ drafts: [draft] });
 
-      // Initial: Saved
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saved');
+      // Initial: saved
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saved');
 
-      // User types → Unsaved
+      // User types → unsaved
       store.updateDraftLocal('draft-1', { prompt: 'Will fail' });
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Unsaved');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('unsaved');
 
-      // Server fails → Error (red)
+      // Server fails → error
       hoisted.updateDraftMock.mockRejectedValueOnce(new Error('Server error'));
       await advanceTimeAndFlush(500);
 
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Save failed');
-      expect(createVM(store, 'draft-1').saveStatusColor).toBe('text-red-600');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('error');
 
-      // User types again (retry) → clears error, back to Unsaved
+      // User types again (retry) → clears error, back to unsaved
       store.updateDraftLocal('draft-1', { prompt: 'Retry' });
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Unsaved');
-      expect(createVM(store, 'draft-1').saveStatusColor).toBe('text-gray-500');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('unsaved');
 
-      // Successful save → Saved
+      // Successful save → saved
       hoisted.updateDraftMock.mockResolvedValueOnce({
         ...draft,
         prompt: 'Retry',
@@ -437,13 +407,12 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       });
       await advanceTimeAndFlush(500);
 
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saved');
-      expect(createVM(store, 'draft-1').saveStatusColor).toBe('text-green-600');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saved');
     });
   });
 
   describe('PRD: Server Response Timing', () => {
-    it('test_display_fast_server_response: server responds immediately shows "Saved"', async () => {
+    it('test_fast_server_response: server responds immediately → saveStatus is "saved"', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -461,15 +430,15 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       store.updateDraftLocal('draft-1', { prompt: 'Quick save' });
 
       // Before debounce
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Unsaved');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('unsaved');
 
-      // After debounce - fast response means we go straight to Saved
+      // After debounce - fast response means we go straight to saved
       await advanceTimeAndFlush(500);
 
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saved');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saved');
     });
 
-    it('test_display_slow_server_response: server takes 2s shows "Saving" for duration', async () => {
+    it('test_slow_server_response: server takes 2s → saveStatus stays "saving" for duration', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -488,16 +457,16 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       store.updateDraftLocal('draft-1', { prompt: 'Slow save' });
       await advanceTimeAndFlush(500);
 
-      // Should be Saving
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saving...');
+      // Should be saving
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saving');
 
-      // Still Saving after 1 second
+      // Still saving after 1 second
       await advanceTimeAndFlush(1000);
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saving...');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saving');
 
-      // Still Saving after 2 seconds total
+      // Still saving after 2 seconds total
       await advanceTimeAndFlush(1000);
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saving...');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saving');
 
       // Server finally responds
       resolveSave!({
@@ -507,10 +476,10 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       });
       await new Promise(resolve => setImmediate(resolve));
 
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saved');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saved');
     });
 
-    it('test_display_server_timeout: server never responds keeps showing "Saving"', async () => {
+    it('test_server_timeout: server never responds → saveStatus stays "saving"', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -523,17 +492,17 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       store.updateDraftLocal('draft-1', { prompt: 'Timeout test' });
       await advanceTimeAndFlush(500);
 
-      // Should show Saving indefinitely
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saving...');
+      // Should be saving indefinitely
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saving');
 
       // Even after 10 seconds
       await advanceTimeAndFlush(10000);
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saving...');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saving');
     });
   });
 
   describe('PRD: Concurrent Typing Protection', () => {
-    it('test_display_rapid_typing_no_truncation: burst typing preserves all text', async () => {
+    it('test_rapid_typing_no_truncation: burst typing preserves all text', async () => {
       const services = await createTestRuntime({
         mockApiClient: { updateDraft: hoisted.updateDraftMock },
       });
@@ -557,8 +526,8 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
         await advanceTimeAndFlush(10);
       }
 
-      // During typing, should show Unsaved
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Unsaved');
+      // During typing, should be unsaved
+      expect(createVM(store, 'draft-1').saveStatus).toBe('unsaved');
 
       // Text should be complete (no truncation)
       expect(store.getDraft('draft-1')?.prompt).toBe(fullText);
@@ -566,41 +535,12 @@ describe('Draft Auto-Save ViewModel Display Tests', () => {
       // Wait for debounce and save
       await advanceTimeAndFlush(500);
 
-      expect(createVM(store, 'draft-1').saveStatusText).toBe('Saved');
+      expect(createVM(store, 'draft-1').saveStatus).toBe('saved');
       expect(store.getDraft('draft-1')?.prompt).toBe(fullText);
     });
   });
 
-  describe('ViewModel Display Helpers', () => {
-    it('test_getSaveStatusDisplayInfo_all_states: helper returns correct display info', () => {
-      // This tests the pure helper function that maps status → display
-      expect(getSaveStatusDisplayInfo('unsaved')).toEqual({
-        text: 'Unsaved',
-        icon: '\u25CB',
-        color: 'text-gray-500',
-        bgColor: 'bg-gray-50',
-      });
-
-      expect(getSaveStatusDisplayInfo('saving')).toEqual({
-        text: 'Saving...',
-        icon: '\u27F3',
-        color: 'text-orange-600',
-        bgColor: 'bg-orange-50',
-      });
-
-      expect(getSaveStatusDisplayInfo('saved')).toEqual({
-        text: 'Saved',
-        icon: '\u2713',
-        color: 'text-green-600',
-        bgColor: 'bg-green-50',
-      });
-
-      expect(getSaveStatusDisplayInfo('error')).toEqual({
-        text: 'Save failed',
-        icon: '\u2717',
-        color: 'text-red-600',
-        bgColor: 'bg-red-50',
-      });
-    });
-  });
+  // NOTE: Display mapping (status → colors/text/icons) is now tested via Storybook
+  // stories for the SaveStatus component in components/task-feed/draft/SaveStatus.tsx.
+  // ViewModel tests only verify enum state transitions.
 });

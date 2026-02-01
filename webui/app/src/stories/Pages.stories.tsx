@@ -35,7 +35,7 @@ import {
   shouldShowActivity,
   truncatePrompt,
 } from '../viewmodel/session-card-vm';
-import { getSaveStatusDisplayInfo, truncateDraftPrompt } from '../viewmodel/draft-card-vm';
+import { truncateDraftPrompt } from '../viewmodel/draft-card-vm';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
 
 // =============================================================================
@@ -82,12 +82,14 @@ const createSessionViewProps = (
 
 /**
  * Creates mock draft card view props for stories.
+ *
+ * The View component (DraftTaskCardView) receives the saveStatus enum and passes
+ * it to the SaveStatus component, which handles the mapping to colors/text/icons.
  */
 const createDraftViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardViewProps => {
   const draftId = overrides?.draftId ?? 'draft-1';
   const prompt = overrides?.prompt ?? '';
   const saveStatus: SaveStatusType = overrides?.saveStatus ?? 'saved';
-  const saveStatusInfo = getSaveStatusDisplayInfo(saveStatus);
   const agentSelections = overrides?.agentSelections ?? [];
   const totalInstances = agentSelections.reduce((sum, sel) => sum + sel.instances, 0);
   const canSubmit = overrides?.canSubmit ?? false;
@@ -100,10 +102,6 @@ const createDraftViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCar
     isPromptEmpty: overrides?.isPromptEmpty ?? prompt.trim().length === 0,
     promptPlaceholder: overrides?.promptPlaceholder ?? 'Describe what you want the agent to do...',
     saveStatus,
-    saveStatusText: overrides?.saveStatusText ?? saveStatusInfo.text,
-    saveStatusIcon: overrides?.saveStatusIcon ?? saveStatusInfo.icon,
-    saveStatusColor: overrides?.saveStatusColor ?? saveStatusInfo.color,
-    saveStatusBgColor: overrides?.saveStatusBgColor ?? saveStatusInfo.bgColor,
     agentSelections,
     hasAgentsSelected: overrides?.hasAgentsSelected ?? totalInstances > 0,
     totalAgentInstances: overrides?.totalAgentInstances ?? totalInstances,
