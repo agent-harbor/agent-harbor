@@ -8,8 +8,13 @@
 
 use crate::models::{DatabaseSessionStore, SessionStore};
 use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
+use ah_command_trace_proto::messages::{
+    CommandChunk as ProtoCommandChunk, CommandEnd as ProtoCommandEnd,
+    CommandStart as ProtoCommandStart, FileWrite as ProtoFileWrite,
+};
 use ah_core::{
-    AgentExecutionConfig, AgentExecutor,
+    AgentExecutionConfig, AgentExecutor, ShimEventAdapter,
+    observed_events::{AgentType, SessionMetadata},
     task_manager_wire::{TaskManagerMessage, socket_dir},
 };
 use ah_local_db::Database;
@@ -128,6 +133,13 @@ pub struct TaskExecutor {
     /// Active command trace bridges indexed by session ID.
     /// These are cleaned up when the corresponding task ends.
     command_trace_bridges: Arc<Mutex<HashMap<String, CommandTraceBridge>>>,
+    /// Shim event adapters for converting trace events to ObservedEvents.
+    ///
+    /// When command tracing is enabled, each session gets a ShimEventAdapter that
+    /// converts low-level shim events (CommandStart, CommandChunk, CommandEnd, FileWrite)
+    /// into ObservedEvents for the ObservedEventTimeline. This timeline is used for
+    /// session forking support.
+    shim_event_adapters: Arc<Mutex<HashMap<String, ShimEventAdapter>>>,
 }
 
 impl TaskExecutor {
@@ -188,6 +200,7 @@ impl TaskExecutor {
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             enable_command_tracing,
             command_trace_bridges: Arc::new(Mutex::new(HashMap::new())),
+            shim_event_adapters: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -393,6 +406,7 @@ impl TaskExecutor {
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             enable_command_tracing: self.enable_command_tracing,
             command_trace_bridges: Arc::clone(&self.command_trace_bridges),
+            shim_event_adapters: Arc::clone(&self.shim_event_adapters),
         });
 
         tokio::spawn(async move {
@@ -572,8 +586,10 @@ impl TaskExecutor {
     /// Start the command trace bridge for a session.
     ///
     /// Creates a Unix socket and starts a CommandTraceBridge that listens for
-    /// command execution events from the shim. Events are converted to SessionEvents
-    /// and forwarded to the session store's broadcast channel.
+    /// command execution events from the shim. Events are:
+    ///
+    /// 1. Converted to SessionEvents and forwarded to the session store (for SSE)
+    /// 2. Passed through ShimEventAdapter to create ObservedEvents (for session forking)
     ///
     /// Returns the socket path that should be passed to the agent via the
     /// `AH_CMDTRACE_SOCKET` environment variable.
@@ -586,19 +602,41 @@ impl TaskExecutor {
         // Remove any stale socket file
         let _ = std::fs::remove_file(&socket_path);
 
+        // Get the workspace path from the session for the ShimEventAdapter
+        let workspace_path =
+            if let Some(internal_session) = self.session_store.get_session(session_id).await? {
+                PathBuf::from(&internal_session.session.workspace.mount_path)
+            } else {
+                PathBuf::from("/tmp/workspace") // Fallback if session not found
+            };
+
+        // Create a ShimEventAdapter for converting events to ObservedEventTimeline
+        // The adapter accumulates events for session forking support
+        let session_metadata = SessionMetadata::new(session_id.to_string(), workspace_path.clone());
+        let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, session_metadata);
+        adapter.set_workspace_root(workspace_path);
+
+        // Store the adapter - it will be accessed by the event forwarding task
+        {
+            let mut adapters = self.shim_event_adapters.lock().await;
+            adapters.insert(session_id.to_string(), adapter);
+        }
+
         // Create a broadcast sender that forwards events to the session store.
         // We create a channel and spawn a task to forward received events.
         let (event_tx, mut event_rx) =
             broadcast::channel::<ah_core::task_manager::SessionEvent>(128);
 
         // Spawn a task to forward events from the bridge to the session store
+        // AND feed them through the ShimEventAdapter for ObservedEvent generation
         let session_store = Arc::clone(&self.session_store) as Arc<dyn SessionStore>;
+        let shim_adapters = Arc::clone(&self.shim_event_adapters);
         let session_id_clone = session_id.to_string();
         tokio::spawn(async move {
             loop {
                 match event_rx.recv().await {
                     Ok(core_event) => {
-                        // Convert ah_core::task_manager::SessionEvent to ah_rest_api_contract::SessionEvent
+                        // Path 1: Convert to API event and forward to session store (for SSE)
                         if let Some(api_event) = convert_core_event_to_api_event(&core_event) {
                             if let Err(e) =
                                 session_store.add_session_event(&session_id_clone, api_event).await
@@ -610,8 +648,51 @@ impl TaskExecutor {
                                 );
                             }
                         }
+
+                        // Path 2: Feed through ShimEventAdapter for ObservedEvent generation
+                        // This builds the ObservedEventTimeline for session forking
+                        {
+                            let mut adapters = shim_adapters.lock().await;
+                            if let Some(adapter) = adapters.get_mut(&session_id_clone) {
+                                feed_event_to_adapter(adapter, &core_event);
+
+                                // Update the timeline in the session store after certain events
+                                // (CommandEnd and FileWrite are particularly important as they
+                                // represent completed operations that might be fork points)
+                                if should_update_timeline(&core_event) {
+                                    let timeline = adapter.get_timeline().clone();
+                                    if let Err(e) = session_store
+                                        .set_observed_timeline(&session_id_clone, timeline)
+                                        .await
+                                    {
+                                        debug!(
+                                            session_id = %session_id_clone,
+                                            error = %e,
+                                            "Failed to update observed timeline in session store"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => {
+                        // Before exiting, persist the final timeline
+                        {
+                            let adapters = shim_adapters.lock().await;
+                            if let Some(adapter) = adapters.get(&session_id_clone) {
+                                let timeline = adapter.get_timeline().clone();
+                                if let Err(e) = session_store
+                                    .set_observed_timeline(&session_id_clone, timeline)
+                                    .await
+                                {
+                                    debug!(
+                                        session_id = %session_id_clone,
+                                        error = %e,
+                                        "Failed to persist final observed timeline"
+                                    );
+                                }
+                            }
+                        }
                         debug!(
                             session_id = %session_id_clone,
                             "Command trace event channel closed"
@@ -824,10 +905,30 @@ impl TaskExecutor {
         Ok(())
     }
 
-    /// Clean up the command trace bridge for a session.
+    /// Clean up the command trace bridge and shim event adapter for a session.
     ///
-    /// This gracefully shuts down the bridge and removes the socket file.
+    /// This gracefully shuts down the bridge, removes the socket file, and cleans
+    /// up the ShimEventAdapter. The final ObservedEventTimeline is persisted to
+    /// the session store before cleanup.
     async fn cleanup_command_trace_bridge(&self, session_id: &str) {
+        // Clean up the ShimEventAdapter and persist final timeline
+        {
+            let mut adapters = self.shim_event_adapters.lock().await;
+            if let Some(adapter) = adapters.remove(session_id) {
+                // Persist the final timeline before removing the adapter
+                let timeline = adapter.into_timeline();
+                if let Err(e) = self.session_store.set_observed_timeline(session_id, timeline).await
+                {
+                    debug!(
+                        session_id = %session_id,
+                        error = %e,
+                        "Failed to persist final observed timeline during cleanup"
+                    );
+                }
+            }
+        }
+
+        // Clean up the CommandTraceBridge
         let bridge = {
             let mut bridges = self.command_trace_bridges.lock().await;
             bridges.remove(session_id)
@@ -1051,6 +1152,117 @@ fn convert_core_event_to_api_event(
         // Other core events are not relevant for command tracing
         _ => None,
     }
+}
+
+/// Feed a core SessionEvent to the ShimEventAdapter.
+///
+/// This converts the ah_core::task_manager::SessionEvent variants to the
+/// corresponding protocol message types that the ShimEventAdapter expects.
+/// The adapter then converts these to ObservedEvents for the timeline.
+fn feed_event_to_adapter(
+    adapter: &mut ShimEventAdapter,
+    core_event: &ah_core::task_manager::SessionEvent,
+) {
+    use ah_core::task_manager::SessionEvent as CoreEvent;
+
+    match core_event {
+        CoreEvent::CommandStart {
+            execution_id,
+            executable,
+            args,
+            pid,
+            parent_pid,
+            cwd,
+            ts,
+        } => {
+            // Convert to protocol CommandStart message
+            let command_id = execution_id.parse::<u64>().unwrap_or(0);
+            let proto_start = ProtoCommandStart {
+                command_id,
+                pid: *pid,
+                ppid: parent_pid.unwrap_or(0),
+                cwd: cwd.as_ref().map(|s| s.as_bytes().to_vec()).unwrap_or_default(),
+                executable: executable.as_bytes().to_vec(),
+                args: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
+                env: vec![], // Environment not captured in SessionEvent
+                start_time_ns: ts.timestamp_nanos_opt().unwrap_or(0) as u64,
+            };
+            adapter.on_command_start(proto_start);
+        }
+        CoreEvent::CommandChunk {
+            execution_id,
+            data,
+            is_stderr,
+            ts,
+        } => {
+            // Convert to protocol CommandChunk message
+            let command_id = execution_id.parse::<u64>().unwrap_or(0);
+            let proto_chunk = ProtoCommandChunk {
+                command_id,
+                stream_type: if *is_stderr { 1 } else { 0 },
+                sequence_no: 0, // Sequence not tracked in SessionEvent
+                data: data.clone(),
+                pty_offset: None,
+                timestamp_ns: ts.timestamp_nanos_opt().unwrap_or(0) as u64,
+            };
+            adapter.on_command_chunk(proto_chunk);
+        }
+        CoreEvent::CommandEnd {
+            execution_id,
+            exit_code,
+            signal,
+            ts,
+        } => {
+            // Convert to protocol CommandEnd message
+            let command_id = execution_id.parse::<u64>().unwrap_or(0);
+            let proto_end = ProtoCommandEnd {
+                command_id,
+                exit_code: exit_code.map(|c| c as u32).unwrap_or(0),
+                signal: signal.map(|s| s as u32).unwrap_or(0),
+                end_time_ns: ts.timestamp_nanos_opt().unwrap_or(0) as u64,
+            };
+            adapter.on_command_end(proto_end);
+        }
+        CoreEvent::FileWrite {
+            execution_id,
+            file_path,
+            bytes_written,
+            is_create,
+            ts,
+        } => {
+            // Convert to protocol FileWrite message
+            let command_id = execution_id.parse::<u64>().unwrap_or(0);
+            let proto_file_write = ProtoFileWrite {
+                command_id,
+                path: file_path.as_bytes().to_vec(),
+                bytes_written: *bytes_written,
+                is_create: *is_create,
+                timestamp_ns: ts.timestamp_nanos_opt().unwrap_or(0) as u64,
+            };
+            adapter.on_file_write(proto_file_write);
+        }
+        // Other event types don't map to shim events
+        _ => {}
+    }
+}
+
+/// Determine if the timeline should be updated after a given event.
+///
+/// We update the timeline after events that represent completed operations,
+/// as these are potential fork points for session forking:
+///
+/// - CommandEnd: A command has completed execution
+/// - FileWrite: A file modification has occurred
+///
+/// CommandStart and CommandChunk events don't trigger updates since they
+/// represent in-progress operations.
+fn should_update_timeline(core_event: &ah_core::task_manager::SessionEvent) -> bool {
+    use ah_core::task_manager::SessionEvent as CoreEvent;
+
+    matches!(
+        core_event,
+        CoreEvent::CommandEnd { .. } | CoreEvent::FileWrite { .. }
+    )
 }
 
 #[cfg(test)]
@@ -1562,5 +1774,303 @@ mod tests {
             let message = String::from_utf8_lossy(&log_event.message);
             assert!(message.contains("signal=9"), "Should contain signal");
         }
+    }
+
+    /// Verifies ShimEventAdapter is created when command trace bridge starts.
+    #[tokio::test]
+    async fn shim_event_adapter_is_created_with_bridge() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory()?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let socket_dir = tempfile::tempdir()?;
+        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
+        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
+
+        // Create executor with command tracing enabled
+        let executor =
+            TaskExecutor::with_options(Arc::clone(&db), Arc::clone(&session_store), None, true);
+
+        // Create a session
+        let ids = session_store.create_session(&make_request()).await?;
+        let session_id = ids.first().cloned().expect("session id");
+
+        // Start the command trace bridge
+        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+
+        // Verify both the bridge and adapter were created
+        {
+            let bridges = executor.command_trace_bridges.lock().await;
+            assert!(
+                bridges.contains_key(&session_id),
+                "Bridge should be stored for session"
+            );
+        }
+        {
+            let adapters = executor.shim_event_adapters.lock().await;
+            assert!(
+                adapters.contains_key(&session_id),
+                "ShimEventAdapter should be stored for session"
+            );
+        }
+
+        // Clean up
+        executor.cleanup_command_trace_bridge(&session_id).await;
+
+        // Verify both were cleaned up
+        {
+            let bridges = executor.command_trace_bridges.lock().await;
+            assert!(
+                !bridges.contains_key(&session_id),
+                "Bridge should be removed after cleanup"
+            );
+        }
+        {
+            let adapters = executor.shim_event_adapters.lock().await;
+            assert!(
+                !adapters.contains_key(&session_id),
+                "ShimEventAdapter should be removed after cleanup"
+            );
+        }
+
+        if let Some(prev) = prior_socket_dir {
+            std::env::set_var("AH_SOCKET_DIR", prev);
+        } else {
+            std::env::remove_var("AH_SOCKET_DIR");
+        }
+
+        Ok(())
+    }
+
+    /// Verifies feed_event_to_adapter correctly converts events.
+    #[test]
+    fn test_feed_event_to_adapter_command_events() {
+        use ah_core::observed_events::{AgentType, ObservedEventKind, SessionMetadata};
+        use ah_core::task_manager::SessionEvent as CoreEvent;
+
+        let metadata =
+            SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+        let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, metadata);
+
+        let ts = chrono::Utc::now();
+
+        // Feed CommandStart
+        let start_event = CoreEvent::CommandStart {
+            execution_id: "123".to_string(),
+            executable: "/bin/bash".to_string(),
+            args: vec!["-c".to_string(), "echo hello".to_string()],
+            pid: 1234,
+            parent_pid: Some(1),
+            cwd: Some("/workspace".to_string()),
+            ts,
+        };
+        feed_event_to_adapter(&mut adapter, &start_event);
+
+        // Feed CommandChunk
+        let chunk_event = CoreEvent::CommandChunk {
+            execution_id: "123".to_string(),
+            data: b"hello\n".to_vec(),
+            is_stderr: false,
+            ts,
+        };
+        feed_event_to_adapter(&mut adapter, &chunk_event);
+
+        // Feed CommandEnd
+        let end_event = CoreEvent::CommandEnd {
+            execution_id: "123".to_string(),
+            exit_code: Some(0),
+            signal: None,
+            ts,
+        };
+        feed_event_to_adapter(&mut adapter, &end_event);
+
+        // Verify timeline was built
+        let timeline = adapter.get_timeline();
+        assert_eq!(timeline.len(), 1, "Should have one completed command event");
+
+        // Verify the event is a ToolExecution
+        if let Some(event) = timeline.get_event(0) {
+            match &event.kind {
+                ObservedEventKind::ToolExecution {
+                    tool_name, result, ..
+                } => {
+                    assert_eq!(tool_name, "Bash");
+                    assert!(!result.is_error);
+                    assert!(result.content.contains("hello"));
+                }
+                _ => panic!("Expected ToolExecution event"),
+            }
+        } else {
+            panic!("Expected at least one event in timeline");
+        }
+    }
+
+    /// Verifies feed_event_to_adapter correctly handles FileWrite events.
+    #[test]
+    fn test_feed_event_to_adapter_file_write() {
+        use ah_core::observed_events::{
+            AgentType, FileModificationType, ObservedEventKind, SessionMetadata,
+        };
+        use ah_core::task_manager::SessionEvent as CoreEvent;
+
+        let metadata =
+            SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+        let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, metadata);
+
+        let ts = chrono::Utc::now();
+
+        // Feed FileWrite for file creation
+        let write_event = CoreEvent::FileWrite {
+            execution_id: "456".to_string(),
+            file_path: "/workspace/test.txt".to_string(),
+            bytes_written: 1024,
+            is_create: true,
+            ts,
+        };
+        feed_event_to_adapter(&mut adapter, &write_event);
+
+        // Verify timeline has the file modification event
+        let timeline = adapter.get_timeline();
+        assert_eq!(timeline.len(), 1, "Should have one file write event");
+
+        if let Some(event) = timeline.get_event(0) {
+            match &event.kind {
+                ObservedEventKind::FileModification {
+                    path,
+                    modification_type,
+                    bytes_changed,
+                } => {
+                    assert_eq!(path, &PathBuf::from("/workspace/test.txt"));
+                    assert_eq!(*modification_type, FileModificationType::Created);
+                    assert_eq!(*bytes_changed, 1024);
+                }
+                _ => panic!("Expected FileModification event"),
+            }
+        }
+    }
+
+    /// Verifies should_update_timeline returns correct values.
+    #[test]
+    fn test_should_update_timeline() {
+        use ah_core::task_manager::SessionEvent as CoreEvent;
+
+        let ts = chrono::Utc::now();
+
+        // CommandEnd should trigger update
+        let end_event = CoreEvent::CommandEnd {
+            execution_id: "123".to_string(),
+            exit_code: Some(0),
+            signal: None,
+            ts,
+        };
+        assert!(
+            should_update_timeline(&end_event),
+            "CommandEnd should trigger timeline update"
+        );
+
+        // FileWrite should trigger update
+        let write_event = CoreEvent::FileWrite {
+            execution_id: "456".to_string(),
+            file_path: "/test.txt".to_string(),
+            bytes_written: 100,
+            is_create: true,
+            ts,
+        };
+        assert!(
+            should_update_timeline(&write_event),
+            "FileWrite should trigger timeline update"
+        );
+
+        // CommandStart should NOT trigger update
+        let start_event = CoreEvent::CommandStart {
+            execution_id: "123".to_string(),
+            executable: "/bin/bash".to_string(),
+            args: vec![],
+            pid: 1234,
+            parent_pid: None,
+            cwd: None,
+            ts,
+        };
+        assert!(
+            !should_update_timeline(&start_event),
+            "CommandStart should not trigger timeline update"
+        );
+
+        // CommandChunk should NOT trigger update
+        let chunk_event = CoreEvent::CommandChunk {
+            execution_id: "123".to_string(),
+            data: b"output".to_vec(),
+            is_stderr: false,
+            ts,
+        };
+        assert!(
+            !should_update_timeline(&chunk_event),
+            "CommandChunk should not trigger timeline update"
+        );
+    }
+
+    /// Verifies timeline is persisted to session store on cleanup.
+    #[tokio::test]
+    async fn timeline_persisted_on_cleanup() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory()?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let socket_dir = tempfile::tempdir()?;
+        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
+        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
+
+        // Create executor with command tracing enabled
+        let executor =
+            TaskExecutor::with_options(Arc::clone(&db), Arc::clone(&session_store), None, true);
+
+        // Create a session
+        let ids = session_store.create_session(&make_request()).await?;
+        let session_id = ids.first().cloned().expect("session id");
+
+        // Start the command trace bridge
+        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+
+        // Manually add an event to the adapter's timeline
+        {
+            let mut adapters = executor.shim_event_adapters.lock().await;
+            if let Some(adapter) = adapters.get_mut(&session_id) {
+                use ah_core::task_manager::SessionEvent as CoreEvent;
+
+                let ts = chrono::Utc::now();
+                let file_event = CoreEvent::FileWrite {
+                    execution_id: "789".to_string(),
+                    file_path: "/workspace/cleanup-test.txt".to_string(),
+                    bytes_written: 512,
+                    is_create: true,
+                    ts,
+                };
+                feed_event_to_adapter(adapter, &file_event);
+
+                // Verify event was added
+                assert_eq!(
+                    adapter.get_timeline().len(),
+                    1,
+                    "Event should be in adapter"
+                );
+            }
+        }
+
+        // Clean up - this should persist the timeline
+        executor.cleanup_command_trace_bridge(&session_id).await;
+
+        // Verify timeline was persisted to session store
+        let stored_timeline = session_store.get_observed_timeline(&session_id).await?;
+        assert!(
+            stored_timeline.is_some(),
+            "Timeline should be persisted to session store"
+        );
+
+        let timeline = stored_timeline.unwrap();
+        assert_eq!(timeline.len(), 1, "Timeline should have one event");
+
+        if let Some(prev) = prior_socket_dir {
+            std::env::set_var("AH_SOCKET_DIR", prev);
+        } else {
+            std::env::remove_var("AH_SOCKET_DIR");
+        }
+
+        Ok(())
     }
 }

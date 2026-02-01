@@ -135,6 +135,7 @@ impl SessionStore for MockControlSessionStore {
                         updated_at: chrono::Utc::now(),
                         logs: Vec::new(),
                         events: Vec::new(),
+                        observed_timeline: None,
                     }));
                 }
             }

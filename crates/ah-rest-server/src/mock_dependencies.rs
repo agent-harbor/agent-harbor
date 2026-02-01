@@ -259,6 +259,7 @@ impl SessionStore for ScenarioSessionStore {
                     updated_at: now,
                     logs: vec![],
                     events: vec![SessionEvent::status(SessionStatus::Queued, now_ms)],
+                    observed_timeline: None,
                 };
 
                 let (tx, _) = broadcast::channel(128);
