@@ -16,28 +16,51 @@ pub use path_resolver::PathResolver;
 
 pub type Result<T> = std::result::Result<T, error::Error>;
 
+use sandbox_proto::supervisor::SupervisorClient as ProtoSupervisorClient;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 /// Configuration for seccomp manager
-#[derive(Debug, Clone)]
+///
+/// This configuration controls the seccomp filter installation and
+/// supervisor communication for filesystem access decisions.
+#[derive(Clone)]
 pub struct SeccompConfig {
     /// Enable debug mode (allows ptrace operations)
     pub debug_mode: bool,
-    /// Supervisor communication channel (if None, denies all requests)
-    pub supervisor_tx: Option<mpsc::UnboundedSender<sandbox_proto::Message>>,
+    /// Protocol client for bidirectional supervisor communication (if None, denies all requests)
+    pub supervisor_client: Option<ProtoSupervisorClient>,
+    /// Channel for sending audit entries
+    pub audit_tx: Option<mpsc::UnboundedSender<sandbox_proto::Message>>,
     /// Root directory for path resolution
     pub root_dir: PathBuf,
+    /// Timeout for supervisor requests (defaults to 30 seconds)
+    pub supervisor_timeout: Duration,
 }
 
 impl Default for SeccompConfig {
     fn default() -> Self {
         Self {
             debug_mode: false,
-            supervisor_tx: None,
+            supervisor_client: None,
+            audit_tx: None,
             root_dir: PathBuf::from("/"),
+            supervisor_timeout: Duration::from_millis(sandbox_proto::DEFAULT_SUPERVISOR_TIMEOUT_MS),
         }
+    }
+}
+
+impl std::fmt::Debug for SeccompConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeccompConfig")
+            .field("debug_mode", &self.debug_mode)
+            .field("supervisor_client", &self.supervisor_client.is_some())
+            .field("audit_tx", &self.audit_tx.is_some())
+            .field("root_dir", &self.root_dir)
+            .field("supervisor_timeout", &self.supervisor_timeout)
+            .finish()
     }
 }
 
@@ -86,10 +109,16 @@ impl SeccompManager {
         // Install the filter with notification support
         self.filter.as_ref().unwrap().install()?;
 
-        // Start notification handler if we have a supervisor channel
-        if let Some(supervisor_tx) = &self.config.supervisor_tx {
+        // Start notification handler if we have a supervisor client
+        if let Some(supervisor_client) = self.config.supervisor_client.clone() {
+            // Create an audit channel if none was provided
+            let audit_tx = self.config.audit_tx.clone().unwrap_or_else(|| {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                tx
+            });
+
             let handler =
-                NotificationHandler::new(supervisor_tx.clone(), self.path_resolver.clone());
+                NotificationHandler::new(supervisor_client, audit_tx, self.path_resolver.clone());
 
             // Start the notification handler in background
             tokio::spawn(async move {
@@ -119,7 +148,8 @@ mod tests {
     fn test_seccomp_config_creation() {
         let config = SeccompConfig::default();
         assert!(!config.debug_mode);
-        assert!(config.supervisor_tx.is_none());
+        assert!(config.supervisor_client.is_none());
+        assert!(config.audit_tx.is_none());
         assert_eq!(config.root_dir, std::path::PathBuf::from("/"));
     }
 

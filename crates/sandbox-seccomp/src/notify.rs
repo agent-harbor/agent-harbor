@@ -29,9 +29,12 @@ use crate::error::Error;
 use crate::path_resolver::PathResolver;
 use async_trait::async_trait;
 use libseccomp_sys::*;
-use sandbox_proto::{AuditEntry, FilesystemRequest, FilesystemResponse, Message};
+use sandbox_proto::supervisor::SupervisorClient as ProtoSupervisorClient;
+use sandbox_proto::{
+    AuditEntry, DEFAULT_SUPERVISOR_TIMEOUT_MS, FilesystemRequest, FilesystemResponse, Message,
+};
 use std::os::unix::io::RawFd;
-use tokio::sync::Mutex;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -71,19 +74,99 @@ pub trait SupervisorClient: Send + Sync {
     async fn send_audit(&self, entry: AuditEntry) -> Result<()>;
 }
 
-/// Default supervisor client using mpsc channel
+/// Default supervisor client using the bidirectional protocol from sandbox-proto.
+///
+/// This client wraps the `ProtoSupervisorClient` from sandbox-proto and adapts it
+/// to the `SupervisorClient` trait used by the notification handler. It also maintains
+/// a separate channel for audit messages which don't require responses.
+///
+/// ## Request-Response Flow
+///
+/// When `request_access` is called:
+/// 1. A `SupervisorRequest` is created with a unique ID
+/// 2. The request is sent to the supervisor via the request channel
+/// 3. The client waits for a `SupervisorResponse` with the matching ID
+/// 4. If no response arrives within the timeout, access is denied
+///
+/// ## Timeout Behavior
+///
+/// By default, requests timeout after `DEFAULT_SUPERVISOR_TIMEOUT_MS` milliseconds.
+/// This can be configured via `ChannelSupervisorClient::with_timeout`.
 pub struct ChannelSupervisorClient {
-    tx: mpsc::UnboundedSender<Message>,
-    #[allow(dead_code)]
-    rx: Mutex<mpsc::UnboundedReceiver<Message>>,
+    /// The protocol client for bidirectional request-response communication
+    proto_client: ProtoSupervisorClient,
+    /// Channel for sending audit entries (fire-and-forget, no response needed)
+    audit_tx: mpsc::UnboundedSender<Message>,
+    /// Timeout for supervisor requests
+    timeout: Duration,
 }
 
 impl ChannelSupervisorClient {
-    pub fn new(tx: mpsc::UnboundedSender<Message>) -> Self {
-        let (_client_tx, rx) = mpsc::unbounded_channel();
+    /// Creates a new supervisor client with the default timeout.
+    ///
+    /// ## Arguments
+    ///
+    /// * `proto_client` - The protocol client for request-response communication
+    /// * `audit_tx` - Channel for sending audit entries
+    pub fn new(
+        proto_client: ProtoSupervisorClient,
+        audit_tx: mpsc::UnboundedSender<Message>,
+    ) -> Self {
         Self {
-            tx,
-            rx: Mutex::new(rx),
+            proto_client,
+            audit_tx,
+            timeout: Duration::from_millis(DEFAULT_SUPERVISOR_TIMEOUT_MS),
+        }
+    }
+
+    /// Creates a new supervisor client with a custom timeout.
+    ///
+    /// ## Arguments
+    ///
+    /// * `proto_client` - The protocol client for request-response communication
+    /// * `audit_tx` - Channel for sending audit entries
+    /// * `timeout` - Maximum time to wait for supervisor responses
+    pub fn with_timeout(
+        proto_client: ProtoSupervisorClient,
+        audit_tx: mpsc::UnboundedSender<Message>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            proto_client,
+            audit_tx,
+            timeout,
+        }
+    }
+
+    /// Creates a legacy-compatible client that sends requests to a message channel
+    /// but doesn't wait for responses (always denies).
+    ///
+    /// This is useful for backward compatibility with code that uses the old
+    /// unidirectional message channel approach.
+    ///
+    /// ## Arguments
+    ///
+    /// * `tx` - Channel for sending messages (used for both requests and audit entries)
+    ///
+    /// ## Warning
+    ///
+    /// This client will always deny requests since there's no response channel.
+    /// Use `new()` with a proper `ProtoSupervisorClient` for bidirectional communication.
+    #[deprecated(
+        since = "0.2.0",
+        note = "Use new() with ProtoSupervisorClient for bidirectional communication"
+    )]
+    pub fn legacy(tx: mpsc::UnboundedSender<Message>) -> LegacyChannelSupervisorClient {
+        LegacyChannelSupervisorClient { tx }
+    }
+}
+
+impl Clone for ChannelSupervisorClient {
+    fn clone(&self) -> Self {
+        Self {
+            proto_client: self.proto_client.clone(),
+            audit_tx: self.audit_tx.clone(),
+            timeout: self.timeout,
         }
     }
 }
@@ -91,18 +174,98 @@ impl ChannelSupervisorClient {
 #[async_trait]
 impl SupervisorClient for ChannelSupervisorClient {
     async fn request_access(&self, request: FilesystemRequest) -> Result<FilesystemResponse> {
+        // Use the protocol client to send the request and wait for a response
+        match self.proto_client.request_access(request.clone(), self.timeout).await {
+            Ok(response) => Ok(response),
+            Err(sandbox_proto::supervisor::SupervisorError::Timeout) => {
+                warn!(
+                    "Supervisor request timed out after {:?} for path: {}",
+                    self.timeout, request.path
+                );
+                Ok(FilesystemResponse {
+                    allow: false,
+                    reason: Some(format!(
+                        "Request timed out after {} seconds",
+                        self.timeout.as_secs()
+                    )),
+                })
+            }
+            Err(sandbox_proto::supervisor::SupervisorError::RequestChannelClosed) => {
+                warn!(
+                    "Supervisor disconnected while processing request for: {}",
+                    request.path
+                );
+                Ok(FilesystemResponse {
+                    allow: false,
+                    reason: Some("Supervisor disconnected".into()),
+                })
+            }
+            Err(sandbox_proto::supervisor::SupervisorError::ResponseChannelClosed) => {
+                warn!(
+                    "Response channel closed while waiting for: {}",
+                    request.path
+                );
+                Ok(FilesystemResponse {
+                    allow: false,
+                    reason: Some("Response channel closed".into()),
+                })
+            }
+            Err(e) => {
+                warn!("Supervisor protocol error for {}: {}", request.path, e);
+                Ok(FilesystemResponse {
+                    allow: false,
+                    reason: Some(format!("Protocol error: {}", e)),
+                })
+            }
+        }
+    }
+
+    async fn send_audit(&self, entry: AuditEntry) -> Result<()> {
+        let message = Message::Audit(entry);
+        self.audit_tx
+            .send(message)
+            .map_err(|e| Error::Notification(format!("Failed to send audit entry: {}", e)))?;
+        Ok(())
+    }
+}
+
+/// Legacy supervisor client for backward compatibility.
+///
+/// This client uses the old unidirectional message channel approach.
+/// It sends requests but cannot receive responses, so it always denies.
+///
+/// ## Migration
+///
+/// To migrate to the bidirectional protocol:
+///
+/// ```rust,ignore
+/// // Old code:
+/// let client = ChannelSupervisorClient::legacy(tx);
+///
+/// // New code:
+/// use sandbox_proto::supervisor::SupervisorChannel;
+/// let (proto_client, server) = SupervisorChannel::new();
+/// let client = ChannelSupervisorClient::new(proto_client, audit_tx);
+/// // Spawn server to handle requests...
+/// ```
+pub struct LegacyChannelSupervisorClient {
+    tx: mpsc::UnboundedSender<Message>,
+}
+
+#[async_trait]
+impl SupervisorClient for LegacyChannelSupervisorClient {
+    async fn request_access(&self, request: FilesystemRequest) -> Result<FilesystemResponse> {
         let message = Message::FilesystemRequest(request.clone());
 
-        // Send request
+        // Send request (fire-and-forget)
         self.tx.send(message).map_err(|e| {
             Error::Notification(format!("Failed to send filesystem request: {}", e))
         })?;
 
-        // For now, deny all requests since we don't have a response mechanism
-        // TODO: Implement proper request-response protocol
+        // Cannot receive responses - always deny
         Ok(FilesystemResponse {
             allow: false,
-            reason: Some("No supervisor configured".into()),
+            reason: Some("No supervisor configured (legacy client)".into()),
         })
     }
 
@@ -123,9 +286,57 @@ pub struct NotificationHandler {
 }
 
 impl NotificationHandler {
-    /// Create a new notification handler
-    pub fn new(supervisor_tx: mpsc::UnboundedSender<Message>, path_resolver: PathResolver) -> Self {
-        let supervisor = Box::new(ChannelSupervisorClient::new(supervisor_tx));
+    /// Create a new notification handler with a bidirectional supervisor client.
+    ///
+    /// ## Arguments
+    ///
+    /// * `supervisor_client` - The protocol client for request-response communication
+    /// * `audit_tx` - Channel for sending audit entries (fire-and-forget)
+    /// * `path_resolver` - Resolver for securely resolving filesystem paths
+    pub fn new(
+        supervisor_client: ProtoSupervisorClient,
+        audit_tx: mpsc::UnboundedSender<Message>,
+        path_resolver: PathResolver,
+    ) -> Self {
+        let supervisor = Box::new(ChannelSupervisorClient::new(supervisor_client, audit_tx));
+
+        Self {
+            supervisor,
+            path_resolver,
+            notify_fd: None,
+        }
+    }
+
+    /// Create a new notification handler with a custom supervisor client implementation.
+    ///
+    /// This is useful for testing or for implementing custom supervisor policies.
+    pub fn with_supervisor(
+        supervisor: Box<dyn SupervisorClient>,
+        path_resolver: PathResolver,
+    ) -> Self {
+        Self {
+            supervisor,
+            path_resolver,
+            notify_fd: None,
+        }
+    }
+
+    /// Create a new notification handler using the legacy unidirectional channel.
+    ///
+    /// ## Warning
+    ///
+    /// This method creates a client that always denies requests since there's
+    /// no response channel. Use `new()` for production use.
+    #[deprecated(
+        since = "0.2.0",
+        note = "Use new() with SupervisorChannel for bidirectional communication"
+    )]
+    #[allow(deprecated)]
+    pub fn legacy(
+        supervisor_tx: mpsc::UnboundedSender<Message>,
+        path_resolver: PathResolver,
+    ) -> Self {
+        let supervisor = Box::new(ChannelSupervisorClient::legacy(supervisor_tx));
 
         Self {
             supervisor,
@@ -740,21 +951,9 @@ impl Drop for NotificationHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sandbox_proto::supervisor::SupervisorChannel;
     use std::sync::Arc;
     use tokio::sync::Mutex as TokioMutex;
-
-    /// Verifies that a ChannelSupervisorClient can be instantiated with an mpsc channel.
-    #[test]
-    fn test_channel_supervisor_client_creation() {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let client = ChannelSupervisorClient::new(tx);
-        // Client should be created successfully
-        // Verify the internal state is properly initialized
-        assert!(
-            !client.tx.is_closed(),
-            "Channel should be open after creation"
-        );
-    }
 
     /// A mock supervisor client that always denies requests.
     /// Used for testing the denial flow and EACCES response.
@@ -881,54 +1080,154 @@ mod tests {
         );
     }
 
-    /// Verifies that the ChannelSupervisorClient always denies requests
-    /// (current implementation - no response mechanism).
+    // =========================================================================
+    // BIDIRECTIONAL PROTOCOL TESTS
+    // =========================================================================
+
+    /// Verifies that ChannelSupervisorClient correctly receives allow responses
+    /// from the supervisor via the bidirectional protocol.
     #[tokio::test]
-    async fn test_channel_supervisor_client_denies_by_default() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let client = ChannelSupervisorClient::new(tx);
+    async fn test_channel_supervisor_client_receives_allow_response() {
+        let (proto_client, server) = SupervisorChannel::new();
+        let (audit_tx, _audit_rx) = mpsc::unbounded_channel();
+        let client = ChannelSupervisorClient::new(proto_client, audit_tx);
+
+        // Spawn server task that allows all requests
+        let server_handle = tokio::spawn(async move {
+            let request = server.recv_request().await.unwrap();
+            server.send_allow(request.request_id).await.unwrap();
+        });
 
         let request = FilesystemRequest {
-            path: "/some/path".to_string(),
+            path: "/etc/passwd".to_string(),
             operation: "read".to_string(),
-            pid: 1000,
+            pid: 1234,
         };
 
-        let response = client.request_access(request.clone()).await.unwrap();
+        let response = client.request_access(request).await.unwrap();
 
-        // The current implementation always denies because there's no response mechanism
+        assert!(response.allow, "Response should allow access");
         assert!(
-            !response.allow,
-            "ChannelSupervisorClient should deny by default (no response mechanism)"
+            response.reason.is_none(),
+            "Allow response should have no reason"
         );
-        assert!(
-            response.reason.is_some(),
-            "Deny response should include a reason"
+
+        server_handle.await.unwrap();
+    }
+
+    /// Verifies that ChannelSupervisorClient correctly receives deny responses
+    /// from the supervisor via the bidirectional protocol.
+    #[tokio::test]
+    async fn test_channel_supervisor_client_receives_deny_response() {
+        let (proto_client, server) = SupervisorChannel::new();
+        let (audit_tx, _audit_rx) = mpsc::unbounded_channel();
+        let client = ChannelSupervisorClient::new(proto_client, audit_tx);
+
+        // Spawn server task that denies all requests
+        let server_handle = tokio::spawn(async move {
+            let request = server.recv_request().await.unwrap();
+            server
+                .send_deny(request.request_id, Some("Policy violation".to_string()))
+                .await
+                .unwrap();
+        });
+
+        let request = FilesystemRequest {
+            path: "/etc/shadow".to_string(),
+            operation: "read".to_string(),
+            pid: 1234,
+        };
+
+        let response = client.request_access(request).await.unwrap();
+
+        assert!(!response.allow, "Response should deny access");
+        assert_eq!(
+            response.reason,
+            Some("Policy violation".to_string()),
+            "Deny reason should match"
         );
+
+        server_handle.await.unwrap();
+    }
+
+    /// Verifies that ChannelSupervisorClient handles request timeouts correctly.
+    #[tokio::test]
+    async fn test_channel_supervisor_client_timeout() {
+        let (proto_client, _server) = SupervisorChannel::new();
+        let (audit_tx, _audit_rx) = mpsc::unbounded_channel();
+
+        // Create client with a short timeout
+        let client = ChannelSupervisorClient::with_timeout(
+            proto_client,
+            audit_tx,
+            Duration::from_millis(50),
+        );
+
+        // Don't respond to the request - it should timeout
+        let request = FilesystemRequest {
+            path: "/test".to_string(),
+            operation: "read".to_string(),
+            pid: 1,
+        };
+
+        let start = std::time::Instant::now();
+        let response = client.request_access(request).await.unwrap();
+        let elapsed = start.elapsed();
+
+        // Should deny due to timeout
+        assert!(!response.allow, "Timed out request should be denied");
         assert!(
-            response.reason.as_ref().unwrap().contains("supervisor"),
-            "Reason should indicate no supervisor: {:?}",
+            response.reason.as_ref().unwrap().contains("timed out"),
+            "Reason should mention timeout: {:?}",
             response.reason
         );
 
-        // Verify the request was sent to the channel
-        let received = rx.recv().await;
-        assert!(received.is_some(), "Request should be sent to channel");
-        match received.unwrap() {
-            Message::FilesystemRequest(req) => {
-                assert_eq!(req.path, "/some/path");
-                assert_eq!(req.operation, "read");
-                assert_eq!(req.pid, 1000);
-            }
-            _ => panic!("Expected FilesystemRequest message"),
-        }
+        // Should have waited approximately the timeout duration
+        assert!(
+            elapsed >= Duration::from_millis(50),
+            "Should wait at least the timeout"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "Should not wait much longer than timeout"
+        );
     }
 
-    /// Verifies that audit entries can be sent through the channel.
+    /// Verifies that ChannelSupervisorClient handles supervisor disconnect gracefully.
+    #[tokio::test]
+    async fn test_channel_supervisor_client_handles_disconnect() {
+        let (proto_client, server) = SupervisorChannel::new();
+        let (audit_tx, _audit_rx) = mpsc::unbounded_channel();
+        let client =
+            ChannelSupervisorClient::with_timeout(proto_client, audit_tx, Duration::from_secs(5));
+
+        // Drop the server to simulate disconnect
+        drop(server);
+
+        let request = FilesystemRequest {
+            path: "/test".to_string(),
+            operation: "read".to_string(),
+            pid: 1,
+        };
+
+        let response = client.request_access(request).await.unwrap();
+
+        // Should deny due to disconnection
+        assert!(!response.allow, "Disconnected request should be denied");
+        assert!(
+            response.reason.as_ref().unwrap().contains("disconnected")
+                || response.reason.as_ref().unwrap().contains("channel"),
+            "Reason should indicate disconnection: {:?}",
+            response.reason
+        );
+    }
+
+    /// Verifies that audit entries can be sent through the audit channel.
     #[tokio::test]
     async fn test_channel_supervisor_client_sends_audit() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let client = ChannelSupervisorClient::new(tx);
+        let (proto_client, _server) = SupervisorChannel::new();
+        let (audit_tx, mut audit_rx) = mpsc::unbounded_channel();
+        let client = ChannelSupervisorClient::new(proto_client, audit_tx);
 
         let audit_entry = AuditEntry {
             timestamp: 1234567890,
@@ -944,7 +1243,7 @@ mod tests {
         assert!(result.is_ok(), "send_audit should succeed");
 
         // Verify the audit was sent to the channel
-        let received = rx.recv().await;
+        let received = audit_rx.recv().await;
         assert!(received.is_some(), "Audit should be sent to channel");
         match received.unwrap() {
             Message::Audit(entry) => {
@@ -956,34 +1255,112 @@ mod tests {
         }
     }
 
-    /// Verifies that sending on a closed channel returns an error.
+    /// Verifies that multiple concurrent requests work correctly with the bidirectional protocol.
     #[tokio::test]
-    async fn test_channel_supervisor_client_handles_closed_channel() {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let client = ChannelSupervisorClient::new(tx);
+    async fn test_channel_supervisor_client_concurrent_requests() {
+        let (proto_client, server) = SupervisorChannel::new();
+        let (audit_tx, _audit_rx) = mpsc::unbounded_channel();
+        let client = ChannelSupervisorClient::new(proto_client, audit_tx);
 
-        // Drop the receiver to close the channel
-        drop(rx);
+        // Spawn server task that handles multiple requests
+        let server_handle = tokio::spawn(async move {
+            for _ in 0..3 {
+                let request = server.recv_request().await.unwrap();
+                // Allow requests to /allowed, deny others
+                if request.payload.path.contains("allowed") {
+                    server.send_allow(request.request_id).await.unwrap();
+                } else {
+                    server.send_deny(request.request_id, None).await.unwrap();
+                }
+            }
+        });
+
+        // Send three concurrent requests
+        let client1 = client.clone();
+        let client2 = client.clone();
+        let client3 = client.clone();
+
+        let handle1 = tokio::spawn(async move {
+            let req = FilesystemRequest {
+                path: "/allowed/file1".to_string(),
+                operation: "read".to_string(),
+                pid: 1,
+            };
+            client1.request_access(req).await
+        });
+
+        let handle2 = tokio::spawn(async move {
+            let req = FilesystemRequest {
+                path: "/denied/file2".to_string(),
+                operation: "read".to_string(),
+                pid: 2,
+            };
+            client2.request_access(req).await
+        });
+
+        let handle3 = tokio::spawn(async move {
+            let req = FilesystemRequest {
+                path: "/allowed/file3".to_string(),
+                operation: "read".to_string(),
+                pid: 3,
+            };
+            client3.request_access(req).await
+        });
+
+        let (r1, r2, r3) = tokio::join!(handle1, handle2, handle3);
+
+        assert!(r1.unwrap().unwrap().allow, "Request 1 should be allowed");
+        assert!(!r2.unwrap().unwrap().allow, "Request 2 should be denied");
+        assert!(r3.unwrap().unwrap().allow, "Request 3 should be allowed");
+
+        server_handle.await.unwrap();
+    }
+
+    // =========================================================================
+    // LEGACY CLIENT TESTS
+    // =========================================================================
+
+    /// Verifies that the legacy client always denies requests.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_legacy_channel_supervisor_client_denies_by_default() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = ChannelSupervisorClient::legacy(tx);
 
         let request = FilesystemRequest {
-            path: "/test".to_string(),
+            path: "/some/path".to_string(),
             operation: "read".to_string(),
-            pid: 1,
+            pid: 1000,
         };
 
-        let result = client.request_access(request).await;
+        let response = client.request_access(request.clone()).await.unwrap();
+
+        // The legacy implementation always denies because there's no response mechanism
         assert!(
-            result.is_err(),
-            "Should return error when channel is closed"
+            !response.allow,
+            "Legacy client should deny by default (no response mechanism)"
+        );
+        assert!(
+            response.reason.is_some(),
+            "Deny response should include a reason"
+        );
+        assert!(
+            response.reason.as_ref().unwrap().contains("legacy"),
+            "Reason should indicate legacy client: {:?}",
+            response.reason
         );
 
-        let err = result.unwrap_err();
-        let err_msg = format!("{}", err);
-        assert!(
-            err_msg.contains("send") || err_msg.contains("Failed"),
-            "Error should indicate send failure: {}",
-            err_msg
-        );
+        // Verify the request was sent to the channel
+        let received = rx.recv().await;
+        assert!(received.is_some(), "Request should be sent to channel");
+        match received.unwrap() {
+            Message::FilesystemRequest(req) => {
+                assert_eq!(req.path, "/some/path");
+                assert_eq!(req.operation, "read");
+                assert_eq!(req.pid, 1000);
+            }
+            _ => panic!("Expected FilesystemRequest message"),
+        }
     }
 
     /// Verifies that multiple requests can be sent and tracked.
@@ -1026,16 +1403,32 @@ mod tests {
         assert_eq!(val, -13, "EACCES as i64 should be -13");
     }
 
-    /// Verifies that NotificationHandler can be created with proper components.
+    /// Verifies that NotificationHandler can be created with the new API.
     #[test]
     fn test_notification_handler_creation() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (proto_client, _server) = SupervisorChannel::new();
+        let (audit_tx, _audit_rx) = mpsc::unbounded_channel();
         let temp_dir = std::env::temp_dir();
         let path_resolver = PathResolver::new(temp_dir);
 
-        let handler = NotificationHandler::new(tx, path_resolver);
+        let handler = NotificationHandler::new(proto_client, audit_tx, path_resolver);
 
         // Handler should be created successfully with no notify_fd yet
+        assert!(
+            handler.notify_fd.is_none(),
+            "notify_fd should be None before run()"
+        );
+    }
+
+    /// Verifies that NotificationHandler can be created with a custom supervisor.
+    #[test]
+    fn test_notification_handler_with_custom_supervisor() {
+        let supervisor = Box::new(MockAllowingSupervisor::new());
+        let temp_dir = std::env::temp_dir();
+        let path_resolver = PathResolver::new(temp_dir);
+
+        let handler = NotificationHandler::with_supervisor(supervisor, path_resolver);
+
         assert!(
             handler.notify_fd.is_none(),
             "notify_fd should be None before run()"
