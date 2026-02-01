@@ -61,6 +61,7 @@ fst = "0.4"
 futures = { workspace = true }
 interprocess = { version = "2.0", features = ["tokio"] }
 regex = "1.0"
+sandbox-proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3.0"

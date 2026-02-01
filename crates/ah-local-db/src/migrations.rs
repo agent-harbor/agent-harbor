@@ -49,6 +49,9 @@ impl MigrationManager {
         if current_version < 8 {
             Self::apply_migration_8(conn)?;
         }
+        if current_version < 9 {
+            Self::apply_migration_9(conn)?;
+        }
 
         Ok(())
     }
@@ -601,6 +604,69 @@ impl MigrationManager {
 
         // Record the migration
         conn.execute("INSERT INTO schema_migrations (version) VALUES (8)", [])?;
+
+        Ok(())
+    }
+
+    /// Apply migration version 9 - M10: Sandbox Audit Events
+    ///
+    /// This migration adds the audit_events table for recording sandbox filesystem
+    /// access decisions. Audit events capture security-relevant information about
+    /// what operations were attempted and whether they were allowed or denied.
+    ///
+    /// Key design decisions:
+    /// - session_id is optional to allow audit events from sandbox sessions that
+    ///   don't have a corresponding database session record
+    /// - Both unix timestamp and ISO 8601 created_at are stored for flexibility
+    /// - Details field stores additional JSON for extensibility
+    ///
+    /// See: M10 Audit milestone
+    fn apply_migration_9(conn: &Connection) -> crate::Result<()> {
+        conn.execute_batch(
+            r#"
+            -- Create audit_events table for sandbox filesystem access logging
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                -- Correlation ID for grouping events (optional).
+                -- This is NOT a foreign key because sandbox sessions may not
+                -- have corresponding database session records. The sandbox operates
+                -- independently and creates audit events before any session is persisted.
+                session_id TEXT,
+                -- Unix timestamp when the event occurred (seconds since epoch)
+                timestamp INTEGER NOT NULL,
+                -- Event type (e.g., 'fs_access_decision')
+                event_type TEXT NOT NULL,
+                -- Filesystem path that was accessed
+                path TEXT NOT NULL,
+                -- Operation type (read, write, execute, etc.)
+                operation TEXT NOT NULL,
+                -- Process ID that made the request
+                pid INTEGER NOT NULL,
+                -- Whether the access was allowed (1 = allowed, 0 = denied)
+                allowed INTEGER NOT NULL,
+                -- Reason for denial (NULL if allowed)
+                reason TEXT,
+                -- Additional details as JSON
+                details TEXT,
+                -- Timestamp when the record was created (ISO 8601 format)
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            );
+
+            -- Indexes for common query patterns
+            -- Query audit events by session
+            CREATE INDEX IF NOT EXISTS idx_audit_events_session_id ON audit_events(session_id);
+            -- Query audit events by timestamp (for time-range queries)
+            CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp ON audit_events(timestamp);
+            -- Query audit events by path (for finding access to specific files)
+            CREATE INDEX IF NOT EXISTS idx_audit_events_path ON audit_events(path);
+            -- Query denied events for security analysis
+            CREATE INDEX IF NOT EXISTS idx_audit_events_denied ON audit_events(allowed)
+                WHERE allowed = 0;
+            "#,
+        )?;
+
+        // Record the migration
+        conn.execute("INSERT INTO schema_migrations (version) VALUES (9)", [])?;
 
         Ok(())
     }

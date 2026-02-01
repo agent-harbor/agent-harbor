@@ -827,6 +827,7 @@ dependencies = [
  "interprocess",
  "mockall 0.12.1",
  "regex",
+ "sandbox-proto",
  "serde",
  "serde_json",
  "tempfile",

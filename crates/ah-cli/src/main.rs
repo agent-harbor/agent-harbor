@@ -139,6 +139,7 @@ async fn main() -> Result<()> {
             }
             AgentCommands::FollowCloudTask(args) => args.clone().run().await,
             AgentCommands::AskExpert(args) => args.clone().run().await,
+            AgentCommands::Audit(args) => ah_cli::agent::audit::execute(args.clone()).await,
         },
         Commands::ShowSandboxExecution(args) => args.run().await,
         Commands::Tui(args) => {
