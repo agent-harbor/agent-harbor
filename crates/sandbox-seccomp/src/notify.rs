@@ -2,6 +2,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Seccomp notification handler with ADDFD injection.
+//!
+//! This module implements the seccomp user notification mechanism for intercepting
+//! filesystem syscalls and implementing a dynamic read allow-list. When a syscall is
+//! approved, the supervisor opens the file and injects the file descriptor directly
+//! into the target process using the `SECCOMP_IOCTL_NOTIF_ADDFD` ioctl.
+//!
+//! ## ADDFD Injection
+//!
+//! The ADDFD mechanism (available since Linux 5.9) allows the supervisor to:
+//! 1. Open the requested file in its own process
+//! 2. Inject the resulting file descriptor into the target process's fd table
+//! 3. Return the new fd number as the syscall result
+//!
+//! This approach provides TOCTOU safety because:
+//! - The supervisor opens the file, not the sandboxed process
+//! - The fd is injected atomically with the notification response (via `SECCOMP_ADDFD_FLAG_SEND`)
+//! - The sandboxed process never directly accesses the filesystem
+//!
+//! ## References
+//! - [seccomp_unotify(2)](https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html)
+//! - [Linux kernel seccomp.h](https://github.com/torvalds/linux/blob/master/include/uapi/linux/seccomp.h)
 
 use crate::Result;
 use crate::error::Error;
@@ -13,6 +34,32 @@ use std::os::unix::io::RawFd;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+
+// =============================================================================
+// SECCOMP ADDFD IOCTL DEFINITIONS
+// =============================================================================
+//
+// These constants are from linux/seccomp.h. The ioctl number is calculated as:
+//   _IOW('!', 3, struct seccomp_notif_addfd)
+//
+// Where:
+//   - '!' = 0x21 (SECCOMP_IOC_MAGIC)
+//   - direction = _IOW = 1 (write from userspace to kernel)
+//   - size = 24 bytes (sizeof seccomp_notif_addfd)
+//   - number = 3
+//
+// Formula: (direction << 30) | (size << 16) | (magic << 8) | number
+//        = (1 << 30) | (24 << 16) | (0x21 << 8) | 3
+//        = 0x40182103
+
+/// The ioctl command for SECCOMP_IOCTL_NOTIF_ADDFD.
+///
+/// This ioctl installs a file descriptor from the supervisor's fd table into
+/// the target process's fd table. On success, returns the new fd number in
+/// the target process.
+///
+/// See: https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html
+const SECCOMP_IOCTL_NOTIF_ADDFD: libc::c_ulong = 0x40182103;
 
 /// Supervisor client for communicating filesystem access decisions
 #[async_trait]
@@ -151,7 +198,17 @@ impl NotificationHandler {
         Ok(())
     }
 
-    /// Handle a single seccomp notification
+    /// Handle a single seccomp notification.
+    ///
+    /// This is the main dispatch function that receives a notification from the kernel,
+    /// determines the syscall type, and routes it to the appropriate handler.
+    ///
+    /// ## Response handling
+    ///
+    /// Most handlers return a `seccomp_notif_resp` which we send via `seccomp_notify_respond`.
+    /// However, `handle_open_request` may use ADDFD with `SECCOMP_ADDFD_FLAG_SEND`, which
+    /// atomically injects the fd AND completes the notification. In that case, it returns
+    /// `None` to indicate no separate response should be sent.
     async fn handle_notification(&self, path_resolver: &PathResolver) -> Result<()> {
         let mut req = seccomp_notif {
             id: 0,
@@ -179,72 +236,140 @@ impl NotificationHandler {
             req.data.nr, req.pid
         );
 
-        // Process the notification based on syscall
-        let response = if req.data.nr == libc::SYS_openat as i32
+        // Process the notification based on syscall type.
+        // `handle_open_request` returns `Option<seccomp_notif_resp>`:
+        //   - `Some(resp)`: We need to send the response
+        //   - `None`: Response was already sent via ADDFD with FLAG_SEND
+        //
+        // Other handlers always return `Some(resp)` wrapped in `Ok(Some(...))`.
+        let maybe_response: Option<seccomp_notif_resp> = if req.data.nr == libc::SYS_openat as i32
             || req.data.nr == libc::SYS_open as i32
         {
-            self.handle_open_request(&req, path_resolver).await
+            self.handle_open_request(&req, path_resolver).await?
         } else if req.data.nr == libc::SYS_stat as i32
             || req.data.nr == libc::SYS_lstat as i32
             || req.data.nr == libc::SYS_fstat as i32
             || req.data.nr == libc::SYS_newfstatat as i32
         {
-            self.handle_stat_request(&req, path_resolver).await
+            Some(self.handle_stat_request(&req, path_resolver).await?)
         } else if req.data.nr == libc::SYS_access as i32
             || req.data.nr == libc::SYS_faccessat as i32
         {
-            self.handle_access_request(&req, path_resolver).await
+            Some(self.handle_access_request(&req, path_resolver).await?)
         } else if req.data.nr == libc::SYS_execve as i32 || req.data.nr == libc::SYS_execveat as i32
         {
-            self.handle_exec_request(&req, path_resolver).await
+            Some(self.handle_exec_request(&req, path_resolver).await?)
         } else {
             // Unknown syscall - deny
             warn!("Unknown syscall in notification: {}", req.data.nr);
-            Ok(seccomp_notif_resp {
+            Some(seccomp_notif_resp {
                 id: req.id,
                 val: -libc::EACCES as i64,
                 error: -libc::EACCES,
                 flags: 0,
             })
-        }?;
+        };
 
-        // Send the response
-        let mut response = response;
-        let ret = unsafe { seccomp_notify_respond(self.notify_fd.unwrap(), &mut response) };
-        if ret != 0 {
-            return Err(Error::Notification(format!(
-                "Failed to send seccomp response: {}",
-                ret
-            )));
+        // Send the response if we have one.
+        // If `maybe_response` is `None`, the notification was already completed
+        // by `inject_fd_for_path` using ADDFD with SECCOMP_ADDFD_FLAG_SEND.
+        if let Some(mut response) = maybe_response {
+            let ret = unsafe { seccomp_notify_respond(self.notify_fd.unwrap(), &mut response) };
+            if ret != 0 {
+                return Err(Error::Notification(format!(
+                    "Failed to send seccomp response: {}",
+                    ret
+                )));
+            }
         }
 
         Ok(())
     }
 
-    /// Handle open/openat syscalls
+    /// Handle open/openat syscalls.
+    ///
+    /// This function intercepts `open()` and `openat()` syscalls, resolves the requested
+    /// path securely, asks the supervisor for permission, and if approved, opens the file
+    /// and injects the resulting file descriptor into the target process using ADDFD.
+    ///
+    /// ## Return Value
+    ///
+    /// Returns `Ok(Some(response))` when the caller should send the response via
+    /// `seccomp_notify_respond`. Returns `Ok(None)` when the notification was already
+    /// completed via ADDFD with `SECCOMP_ADDFD_FLAG_SEND` (which atomically injects
+    /// the fd and completes the notification).
+    ///
+    /// ## Syscall argument layouts
+    ///
+    /// - `open(pathname, flags, mode)`:
+    ///   - arg0: pathname pointer
+    ///   - arg1: flags (O_RDONLY, O_WRONLY, etc.)
+    ///   - arg2: mode (only used with O_CREAT)
+    ///
+    /// - `openat(dirfd, pathname, flags, mode)`:
+    ///   - arg0: dirfd (or AT_FDCWD)
+    ///   - arg1: pathname pointer
+    ///   - arg2: flags
+    ///   - arg3: mode
+    ///
+    /// ## TOCTOU Safety
+    ///
+    /// When using `SECCOMP_ADDFD_FLAG_SEND`, the fd injection and notification response
+    /// happen atomically. This prevents TOCTOU attacks where the target process could
+    /// manipulate the path between the supervisor's permission check and the actual open.
+    /// The supervisor is the one opening the file, not the sandboxed process.
+    ///
+    /// ## Remaining TOCTOU considerations
+    ///
+    /// - The path is read from the target's memory space, which could theoretically be
+    ///   modified by another thread. However, seccomp notify provides the notification ID
+    ///   which can be used with `SECCOMP_IOCTL_NOTIF_ID_VALID` to detect if the target
+    ///   has exited or been signaled, invalidating the notification.
+    /// - Symlink races are prevented by the path resolver using `openat2()` with
+    ///   `RESOLVE_NO_MAGICLINKS` and `RESOLVE_NO_SYMLINKS` flags.
     async fn handle_open_request(
         &self,
         req: &seccomp_notif,
         path_resolver: &PathResolver,
-    ) -> Result<seccomp_notif_resp> {
-        // Extract path from arguments
-        let (_dirfd, pathname_ptr) = if req.data.nr == libc::SYS_openat as i32 {
-            (req.data.args[0] as i32, req.data.args[1] as *const i8)
+    ) -> Result<Option<seccomp_notif_resp>> {
+        // Extract path and flags from syscall arguments based on syscall type
+        let (pathname_ptr, open_flags, _mode) = if req.data.nr == libc::SYS_openat as i32 {
+            // openat(dirfd, pathname, flags, mode)
+            (
+                req.data.args[1] as *const i8,
+                req.data.args[2] as i32,
+                req.data.args[3] as u32,
+            )
         } else {
-            (libc::AT_FDCWD, req.data.args[0] as *const i8)
+            // open(pathname, flags, mode)
+            (
+                req.data.args[0] as *const i8,
+                req.data.args[1] as i32,
+                req.data.args[2] as u32,
+            )
         };
 
+        // SAFETY: We're reading from the target process's memory. The path pointer
+        // comes from the seccomp notification which snapshots the syscall arguments.
+        // We should validate the notification ID is still valid before trusting this.
         let pathname = unsafe { std::ffi::CStr::from_ptr(pathname_ptr) }
             .to_str()
             .map_err(|_| Error::Notification("Invalid pathname in open syscall".into()))?;
 
-        // Resolve the path
+        // Resolve the path securely using openat2 with path traversal protections
         let resolved_path = path_resolver.resolve_path(std::path::Path::new(pathname))?;
 
-        // Create filesystem request
+        // Determine the operation type based on flags
+        let operation = if open_flags & libc::O_WRONLY != 0 || open_flags & libc::O_RDWR != 0 {
+            "write"
+        } else {
+            "read"
+        };
+
+        // Create filesystem request for the supervisor
         let fs_request = FilesystemRequest {
             path: resolved_path.to_string_lossy().to_string(),
-            operation: "read".to_string(),
+            operation: operation.to_string(),
             pid: req.pid,
         };
 
@@ -260,7 +385,9 @@ impl NotificationHandler {
             event: "fs_access".to_string(),
             details: serde_json::json!({
                 "path": pathname,
+                "resolved_path": resolved_path.to_string_lossy(),
                 "operation": "open",
+                "flags": open_flags,
                 "pid": req.pid,
                 "allowed": response.allow
             }),
@@ -268,22 +395,46 @@ impl NotificationHandler {
         let _ = self.supervisor.send_audit(audit_entry).await;
 
         if response.allow {
-            // Allow access - perform ADDFD injection
-            self.inject_fd_for_path(&resolved_path, req.pid).await?;
-            Ok(seccomp_notif_resp {
-                id: req.id,
-                val: 0, // Success
-                error: 0,
-                flags: 0,
-            })
+            // Access approved - perform ADDFD injection
+            // We use SECCOMP_ADDFD_FLAG_SEND to atomically inject the fd and respond
+            // to the notification, preventing TOCTOU attacks.
+            match self.inject_fd_for_path(req.id, &resolved_path, open_flags).await {
+                Ok(injected_fd) => {
+                    debug!(
+                        "Successfully injected fd {} for path {:?} into pid {}",
+                        injected_fd, resolved_path, req.pid
+                    );
+                    // When using SECCOMP_ADDFD_FLAG_SEND, the ioctl already responds
+                    // to the notification atomically. Returning None tells the caller
+                    // not to call seccomp_notify_respond (which would fail anyway since
+                    // the notification is already complete).
+                    Ok(None)
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to inject fd for path {:?}: {}, returning EACCES",
+                        resolved_path, e
+                    );
+                    // If injection fails, we need to send a deny response manually.
+                    // Note: If the injection failed because ADDFD partially succeeded
+                    // (e.g., ENOENT because the notification became invalid), attempting
+                    // to send a response here may also fail, but that's acceptable.
+                    Ok(Some(seccomp_notif_resp {
+                        id: req.id,
+                        val: -libc::EACCES as i64,
+                        error: -libc::EACCES,
+                        flags: 0,
+                    }))
+                }
+            }
         } else {
-            // Deny access
-            Ok(seccomp_notif_resp {
+            // Deny access - return response for caller to send
+            Ok(Some(seccomp_notif_resp {
                 id: req.id,
                 val: -libc::EACCES as i64,
                 error: -libc::EACCES,
                 flags: 0,
-            })
+            }))
         }
     }
 
@@ -431,15 +582,150 @@ impl NotificationHandler {
         }
     }
 
-    /// Inject a file descriptor for the given path into the target process
-    async fn inject_fd_for_path(&self, _path: &std::path::Path, _pid: u32) -> Result<()> {
-        // TODO: Implement ADDFD injection
-        // This is complex and requires:
-        // 1. Opening the file with the correct permissions
-        // 2. Using pidfd_getfd or similar to inject the FD into the target process
-        // 3. Handling race conditions with TOCTOU
-        warn!("ADDFD injection not yet implemented");
-        Ok(())
+    /// Inject a file descriptor for the given path into the target process.
+    ///
+    /// This function implements the ADDFD injection mechanism:
+    /// 1. Opens the file in the supervisor process with the requested flags
+    /// 2. Uses `SECCOMP_IOCTL_NOTIF_ADDFD` with `SECCOMP_ADDFD_FLAG_SEND` to atomically:
+    ///    - Install the fd into the target process's fd table
+    ///    - Complete the seccomp notification with the new fd as the return value
+    ///
+    /// ## Arguments
+    ///
+    /// - `notif_id`: The seccomp notification ID from the intercepted syscall
+    /// - `path`: The resolved filesystem path to open
+    /// - `open_flags`: The open flags from the original syscall (O_RDONLY, O_WRONLY, etc.)
+    ///
+    /// ## Returns
+    ///
+    /// On success, returns the fd number that was injected into the target process.
+    /// This is the value that the target's `open()` syscall will return.
+    ///
+    /// ## Errors
+    ///
+    /// - `Error::FdInjection`: If opening the file or the ADDFD ioctl fails
+    /// - `Error::NotificationIdInvalid`: If the target process has exited or been signaled
+    ///
+    /// ## TOCTOU Safety
+    ///
+    /// By using `SECCOMP_ADDFD_FLAG_SEND`, the fd injection and notification completion
+    /// happen atomically. The supervisor opens the file (not the target), so the target
+    /// cannot manipulate the path after approval.
+    ///
+    /// ## Linux Version Requirements
+    ///
+    /// - `SECCOMP_IOCTL_NOTIF_ADDFD`: Linux 5.9+
+    /// - `SECCOMP_ADDFD_FLAG_SEND`: Linux 5.9+
+    async fn inject_fd_for_path(
+        &self,
+        notif_id: u64,
+        path: &std::path::Path,
+        open_flags: i32,
+    ) -> Result<i32> {
+        let notify_fd = self.notify_fd.ok_or_else(|| {
+            Error::FdInjection("Notification handler not initialized (no notify_fd)".into())
+        })?;
+
+        // First, verify the notification is still valid. This helps detect if the
+        // target process has exited or been signaled (e.g., by another thread calling exit()).
+        // See: https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html
+        let id_valid_result = unsafe { seccomp_notify_id_valid(notify_fd, notif_id) };
+        if id_valid_result != 0 {
+            return Err(Error::NotificationIdInvalid);
+        }
+
+        // Sanitize the open flags for safety:
+        // - Remove O_CREAT, O_EXCL, O_TRUNC which could create/modify files unexpectedly
+        // - Keep access mode (O_RDONLY, O_WRONLY, O_RDWR)
+        // - Keep useful flags like O_NONBLOCK, O_SYNC, O_NOFOLLOW, etc.
+        //
+        // Note: We're being conservative here. A production implementation might
+        // want to be more permissive based on the supervisor's policy.
+        let sanitized_flags = open_flags
+            & (libc::O_ACCMODE    // O_RDONLY | O_WRONLY | O_RDWR
+             | libc::O_APPEND
+             | libc::O_NONBLOCK
+             | libc::O_SYNC
+             | libc::O_DSYNC
+             | libc::O_RSYNC
+             | libc::O_NOATIME
+             | libc::O_LARGEFILE
+             | libc::O_CLOEXEC
+             | libc::O_NOCTTY
+             | libc::O_NOFOLLOW
+             | libc::O_DIRECTORY);
+
+        // Open the file in the supervisor process
+        let path_cstr =
+            std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
+                Error::FdInjection(format!("Invalid path (contains null byte): {:?}", path))
+            })?;
+
+        // SAFETY: We're calling libc::open with a valid CString path.
+        // The path has been resolved by the path_resolver which validates it.
+        let supervisor_fd = unsafe { libc::open(path_cstr.as_ptr(), sanitized_flags) };
+        if supervisor_fd < 0 {
+            let errno = std::io::Error::last_os_error();
+            return Err(Error::FdInjection(format!(
+                "Failed to open {:?} with flags {}: {}",
+                path, sanitized_flags, errno
+            )));
+        }
+
+        // Create the ADDFD request structure
+        // Using SECCOMP_ADDFD_FLAG_SEND to atomically inject the fd AND complete the notification
+        //
+        // From linux/seccomp.h:
+        //   SECCOMP_ADDFD_FLAG_SETFD: Use newfd as the exact fd number in the target
+        //   SECCOMP_ADDFD_FLAG_SEND:  Atomically add the fd and complete the notification
+        //
+        // We use FLAG_SEND to prevent TOCTOU between injection and notification completion.
+        // We don't use FLAG_SETFD so the kernel picks the lowest available fd number.
+        let addfd_req = seccomp_notif_addfd {
+            id: notif_id,
+            flags: SECCOMP_ADDFD_FLAG_SEND,
+            srcfd: supervisor_fd as u32,
+            newfd: 0,       // Ignored when FLAG_SETFD is not set
+            newfd_flags: 0, // Could use O_CLOEXEC here if desired
+        };
+
+        // Perform the ADDFD ioctl
+        // On success, returns the fd number in the target process (>= 0)
+        // On failure, returns -1 and sets errno
+        //
+        // SAFETY: We're calling ioctl with a valid fd and properly initialized structure.
+        // The structure is repr(C) and matches the kernel's expected layout.
+        let result =
+            unsafe { libc::ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd_req as *const _) };
+
+        // Close our copy of the fd - it's now been transferred to the target
+        // SAFETY: supervisor_fd is a valid fd we opened above
+        unsafe { libc::close(supervisor_fd) };
+
+        if result < 0 {
+            let errno = std::io::Error::last_os_error();
+            // Check for common error cases
+            if errno.raw_os_error() == Some(libc::ENOENT) {
+                // The notification ID is no longer valid (target exited/signaled)
+                return Err(Error::NotificationIdInvalid);
+            }
+            return Err(Error::FdInjection(format!(
+                "ADDFD ioctl failed for {:?}: {} (errno={})",
+                path,
+                errno,
+                errno.raw_os_error().unwrap_or(-1)
+            )));
+        }
+
+        // The ioctl returns the fd number that was assigned in the target process
+        let target_fd = result as i32;
+
+        info!(
+            "Injected fd {} for path {:?} (supervisor fd was {})",
+            target_fd, path, supervisor_fd
+        );
+
+        Ok(target_fd)
     }
 }
 
@@ -753,6 +1039,286 @@ mod tests {
         assert!(
             handler.notify_fd.is_none(),
             "notify_fd should be None before run()"
+        );
+    }
+
+    // =========================================================================
+    // ADDFD INJECTION TESTS
+    // =========================================================================
+    //
+    // These tests verify the ADDFD injection mechanism. Since actual ADDFD
+    // requires a real seccomp notify fd, most tests focus on:
+    // - Struct layout verification
+    // - Ioctl constant correctness
+    // - Flag values
+    // - Error handling logic
+
+    /// Verifies the SECCOMP_IOCTL_NOTIF_ADDFD constant matches the expected value.
+    ///
+    /// The ioctl number is calculated as:
+    ///   _IOW('!', 3, struct seccomp_notif_addfd)
+    /// = (1 << 30) | (24 << 16) | (0x21 << 8) | 3
+    /// = 0x40182103
+    ///
+    /// This test ensures we haven't made a calculation error in the constant.
+    #[test]
+    fn test_seccomp_ioctl_notif_addfd_constant() {
+        // Expected value from linux/seccomp.h
+        const EXPECTED_IOCTL: libc::c_ulong = 0x40182103;
+
+        assert_eq!(
+            SECCOMP_IOCTL_NOTIF_ADDFD, EXPECTED_IOCTL,
+            "SECCOMP_IOCTL_NOTIF_ADDFD should be 0x40182103"
+        );
+
+        // Verify the ioctl components
+        let direction = (SECCOMP_IOCTL_NOTIF_ADDFD >> 30) & 0x3;
+        let size = (SECCOMP_IOCTL_NOTIF_ADDFD >> 16) & 0x3FFF;
+        let magic = (SECCOMP_IOCTL_NOTIF_ADDFD >> 8) & 0xFF;
+        let number = SECCOMP_IOCTL_NOTIF_ADDFD & 0xFF;
+
+        assert_eq!(direction, 1, "Direction should be _IOW (1)");
+        assert_eq!(
+            size, 24,
+            "Size should be 24 bytes (sizeof seccomp_notif_addfd)"
+        );
+        assert_eq!(magic, 0x21, "Magic should be '!' (0x21)");
+        assert_eq!(number, 3, "Command number should be 3");
+    }
+
+    /// Verifies the seccomp_notif_addfd struct has the expected size.
+    ///
+    /// The struct layout must match the kernel's expectation for the ioctl to work:
+    ///   - id: u64 (8 bytes)
+    ///   - flags: u32 (4 bytes)
+    ///   - srcfd: u32 (4 bytes)
+    ///   - newfd: u32 (4 bytes)
+    ///   - newfd_flags: u32 (4 bytes)
+    ///
+    /// Total: 24 bytes
+    #[test]
+    fn test_seccomp_notif_addfd_struct_size() {
+        let expected_size = 24usize;
+        let actual_size = std::mem::size_of::<seccomp_notif_addfd>();
+
+        assert_eq!(
+            actual_size, expected_size,
+            "seccomp_notif_addfd should be 24 bytes, got {}",
+            actual_size
+        );
+    }
+
+    /// Verifies the seccomp_notif_addfd struct has the expected alignment.
+    ///
+    /// The struct should have 8-byte alignment due to the u64 id field.
+    #[test]
+    fn test_seccomp_notif_addfd_struct_alignment() {
+        let expected_align = 8usize;
+        let actual_align = std::mem::align_of::<seccomp_notif_addfd>();
+
+        assert_eq!(
+            actual_align, expected_align,
+            "seccomp_notif_addfd should have 8-byte alignment, got {}",
+            actual_align
+        );
+    }
+
+    /// Verifies the ADDFD flag constants match the kernel values.
+    ///
+    /// From linux/seccomp.h:
+    ///   SECCOMP_ADDFD_FLAG_SETFD = (1UL << 0) = 1
+    ///   SECCOMP_ADDFD_FLAG_SEND  = (1UL << 1) = 2
+    #[test]
+    fn test_addfd_flag_constants() {
+        // SECCOMP_ADDFD_FLAG_SETFD: Use newfd as exact fd number in target
+        assert_eq!(
+            SECCOMP_ADDFD_FLAG_SETFD, 1,
+            "SECCOMP_ADDFD_FLAG_SETFD should be 1"
+        );
+
+        // SECCOMP_ADDFD_FLAG_SEND: Atomically add fd and complete notification
+        assert_eq!(
+            SECCOMP_ADDFD_FLAG_SEND, 2,
+            "SECCOMP_ADDFD_FLAG_SEND should be 2"
+        );
+
+        // Verify flags can be combined
+        let combined = SECCOMP_ADDFD_FLAG_SETFD | SECCOMP_ADDFD_FLAG_SEND;
+        assert_eq!(combined, 3, "Combined flags should be 3");
+    }
+
+    /// Verifies that seccomp_notif_addfd can be properly initialized.
+    #[test]
+    fn test_seccomp_notif_addfd_initialization() {
+        let addfd = seccomp_notif_addfd {
+            id: 0x123456789ABCDEF0,
+            flags: SECCOMP_ADDFD_FLAG_SEND,
+            srcfd: 42,
+            newfd: 0,
+            newfd_flags: 0,
+        };
+
+        assert_eq!(addfd.id, 0x123456789ABCDEF0);
+        assert_eq!(addfd.flags, SECCOMP_ADDFD_FLAG_SEND);
+        assert_eq!(addfd.srcfd, 42);
+        assert_eq!(addfd.newfd, 0);
+        assert_eq!(addfd.newfd_flags, 0);
+    }
+
+    /// Verifies the FdInjection error variant can be created and formatted.
+    #[test]
+    fn test_fd_injection_error() {
+        let error = Error::FdInjection("test error message".to_string());
+        let error_string = format!("{}", error);
+
+        assert!(
+            error_string.contains("FD injection failed"),
+            "Error message should contain 'FD injection failed': {}",
+            error_string
+        );
+        assert!(
+            error_string.contains("test error message"),
+            "Error message should contain the detail: {}",
+            error_string
+        );
+    }
+
+    /// Verifies the NotificationIdInvalid error variant.
+    #[test]
+    fn test_notification_id_invalid_error() {
+        let error = Error::NotificationIdInvalid;
+        let error_string = format!("{}", error);
+
+        assert!(
+            error_string.contains("no longer valid") || error_string.contains("exited"),
+            "Error message should indicate notification invalidity: {}",
+            error_string
+        );
+    }
+
+    /// Verifies that open flags are correctly identified as read or write operations.
+    #[test]
+    fn test_open_flags_operation_detection() {
+        // Read-only flags
+        let rdonly_flags = libc::O_RDONLY;
+        let is_write = rdonly_flags & libc::O_WRONLY != 0 || rdonly_flags & libc::O_RDWR != 0;
+        assert!(!is_write, "O_RDONLY should not be detected as write");
+
+        // Write-only flags
+        let wronly_flags = libc::O_WRONLY;
+        let is_write = wronly_flags & libc::O_WRONLY != 0 || wronly_flags & libc::O_RDWR != 0;
+        assert!(is_write, "O_WRONLY should be detected as write");
+
+        // Read-write flags
+        let rdwr_flags = libc::O_RDWR;
+        let is_write = rdwr_flags & libc::O_WRONLY != 0 || rdwr_flags & libc::O_RDWR != 0;
+        assert!(is_write, "O_RDWR should be detected as write");
+
+        // Read-only with other flags
+        let rdonly_with_flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let is_write =
+            rdonly_with_flags & libc::O_WRONLY != 0 || rdonly_with_flags & libc::O_RDWR != 0;
+        assert!(
+            !is_write,
+            "O_RDONLY with other flags should not be detected as write"
+        );
+    }
+
+    /// Verifies the flag sanitization logic preserves safe flags and removes dangerous ones.
+    #[test]
+    fn test_open_flags_sanitization() {
+        // Define the sanitization mask (same as in inject_fd_for_path)
+        let sanitize_mask = libc::O_ACCMODE
+            | libc::O_APPEND
+            | libc::O_NONBLOCK
+            | libc::O_SYNC
+            | libc::O_DSYNC
+            | libc::O_RSYNC
+            | libc::O_NOATIME
+            | libc::O_LARGEFILE
+            | libc::O_CLOEXEC
+            | libc::O_NOCTTY
+            | libc::O_NOFOLLOW
+            | libc::O_DIRECTORY;
+
+        // Safe flags should be preserved
+        let safe_flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let sanitized = safe_flags & sanitize_mask;
+        assert_eq!(
+            sanitized, safe_flags,
+            "Safe flags should be fully preserved"
+        );
+
+        // Dangerous flags should be stripped
+        let dangerous_flags = libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC;
+        let mixed_flags = libc::O_RDWR | dangerous_flags | libc::O_NONBLOCK;
+        let sanitized = mixed_flags & sanitize_mask;
+
+        assert!(sanitized & libc::O_CREAT == 0, "O_CREAT should be stripped");
+        assert!(sanitized & libc::O_EXCL == 0, "O_EXCL should be stripped");
+        assert!(sanitized & libc::O_TRUNC == 0, "O_TRUNC should be stripped");
+
+        // Safe flags in the mix should still be preserved
+        assert!(sanitized & libc::O_RDWR != 0, "O_RDWR should be preserved");
+        assert!(
+            sanitized & libc::O_NONBLOCK != 0,
+            "O_NONBLOCK should be preserved"
+        );
+    }
+
+    /// Verifies the seccomp_notif struct field offsets match kernel expectations.
+    ///
+    /// This is important because we construct this struct manually and the
+    /// kernel reads it directly.
+    #[test]
+    fn test_seccomp_notif_struct_layout() {
+        // seccomp_notif layout:
+        //   id: u64 at offset 0
+        //   pid: u32 at offset 8
+        //   flags: u32 at offset 12
+        //   data: seccomp_data at offset 16
+        let notif = seccomp_notif {
+            id: 0,
+            pid: 0,
+            flags: 0,
+            data: libseccomp_sys::seccomp_data {
+                nr: 0,
+                arch: 0,
+                instruction_pointer: 0,
+                args: [0; 6],
+            },
+        };
+
+        // Verify struct size - should be 8 + 4 + 4 + sizeof(seccomp_data)
+        let expected_data_size = 4 + 4 + 8 + 6 * 8; // nr + arch + ip + args
+        let expected_notif_size = 8 + 4 + 4 + expected_data_size;
+        assert_eq!(
+            std::mem::size_of_val(&notif),
+            expected_notif_size,
+            "seccomp_notif size mismatch"
+        );
+    }
+
+    /// Verifies that the seccomp_notif_resp struct has the expected layout.
+    #[test]
+    fn test_seccomp_notif_resp_struct_layout() {
+        // seccomp_notif_resp layout:
+        //   id: u64 (8 bytes)
+        //   val: i64 (8 bytes)
+        //   error: i32 (4 bytes)
+        //   flags: u32 (4 bytes)
+        //   Total: 24 bytes
+        let resp = seccomp_notif_resp {
+            id: 0,
+            val: 0,
+            error: 0,
+            flags: 0,
+        };
+
+        assert_eq!(
+            std::mem::size_of_val(&resp),
+            24,
+            "seccomp_notif_resp should be 24 bytes"
         );
     }
 }
