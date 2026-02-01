@@ -90,9 +90,7 @@ async fn test_m4_command_end_normal_exit() {
     // Run a shell command that spawns a child process
     // The shell will be traced, and when it waits for "true" to exit,
     // the wait hook should send CommandEnd for "true".
-    let result = harness
-        .run_command("sh", &["-c", "true"])
-        .await;
+    let result = harness.run_command("sh", &["-c", "true"]).await;
 
     let result = match result {
         Ok(r) => r,
@@ -103,7 +101,11 @@ async fn test_m4_command_end_normal_exit() {
         }
     };
 
-    assert_eq!(result.exit_code, Some(0), "sh -c 'true' should exit with code 0");
+    assert_eq!(
+        result.exit_code,
+        Some(0),
+        "sh -c 'true' should exit with code 0"
+    );
 
     let events = harness.events();
 
@@ -111,11 +113,21 @@ async fn test_m4_command_end_normal_exit() {
     println!("Captured {} events:", events.len());
     for (i, event) in events.iter().enumerate() {
         match event {
-            SessionEvent::CommandStart { executable, pid, .. } => {
+            SessionEvent::CommandStart {
+                executable, pid, ..
+            } => {
                 println!("  [{}] CommandStart: {} (pid {})", i, executable, pid);
             }
-            SessionEvent::CommandEnd { execution_id, exit_code, signal, .. } => {
-                println!("  [{}] CommandEnd: {} exit_code={:?} signal={:?}", i, execution_id, exit_code, signal);
+            SessionEvent::CommandEnd {
+                execution_id,
+                exit_code,
+                signal,
+                ..
+            } => {
+                println!(
+                    "  [{}] CommandEnd: {} exit_code={:?} signal={:?}",
+                    i, execution_id, exit_code, signal
+                );
             }
             SessionEvent::CommandChunk { is_stderr, .. } => {
                 println!("  [{}] CommandChunk: stderr={}", i, is_stderr);
@@ -131,10 +143,14 @@ async fn test_m4_command_end_normal_exit() {
         SessionEvent::CommandStart { executable, .. } => executable.contains("sh"),
         _ => false,
     });
-    assert!(has_shell_start, "CommandStart event for 'sh' should be captured");
+    assert!(
+        has_shell_start,
+        "CommandStart event for 'sh' should be captured"
+    );
 
     // Check for any CommandEnd events
-    let command_ends: Vec<_> = events.iter().filter(|e| matches!(e, SessionEvent::CommandEnd { .. })).collect();
+    let command_ends: Vec<_> =
+        events.iter().filter(|e| matches!(e, SessionEvent::CommandEnd { .. })).collect();
 
     println!("Found {} CommandEnd events", command_ends.len());
 
@@ -144,16 +160,26 @@ async fn test_m4_command_end_normal_exit() {
     if command_ends.is_empty() {
         // It's possible the shell optimized away the subshell or used exec
         // In this case, check if we at least have CommandStart events
-        let start_count = events.iter().filter(|e| matches!(e, SessionEvent::CommandStart { .. })).count();
+        let start_count =
+            events.iter().filter(|e| matches!(e, SessionEvent::CommandStart { .. })).count();
         println!("Note: No CommandEnd captured. This may be due to shell optimization.");
         println!("Captured {} CommandStart events", start_count);
 
         // The test should still verify core functionality works
-        assert!(start_count > 0, "Should have captured at least one CommandStart");
+        assert!(
+            start_count > 0,
+            "Should have captured at least one CommandStart"
+        );
     } else {
         // Verify we have CommandEnd with exit code 0
         let has_exit_0 = command_ends.iter().any(|e| {
-            matches!(e, SessionEvent::CommandEnd { exit_code: Some(0), .. })
+            matches!(
+                e,
+                SessionEvent::CommandEnd {
+                    exit_code: Some(0),
+                    ..
+                }
+            )
         });
 
         if !has_exit_0 {
@@ -163,10 +189,14 @@ async fn test_m4_command_end_normal_exit() {
     }
 
     // Verify event ordering: any CommandStart should come before its matching CommandEnd
-    let start_indices: Vec<_> = events.iter().enumerate()
+    let start_indices: Vec<_> = events
+        .iter()
+        .enumerate()
         .filter_map(|(i, e)| matches!(e, SessionEvent::CommandStart { .. }).then_some(i))
         .collect();
-    let end_indices: Vec<_> = events.iter().enumerate()
+    let end_indices: Vec<_> = events
+        .iter()
+        .enumerate()
         .filter_map(|(i, e)| matches!(e, SessionEvent::CommandEnd { .. }).then_some(i))
         .collect();
 
@@ -215,7 +245,11 @@ async fn test_m4_command_end_abnormal_exit() {
         }
     };
 
-    assert_eq!(result.exit_code, Some(42), "sh -c 'exit 42' should exit with code 42");
+    assert_eq!(
+        result.exit_code,
+        Some(42),
+        "sh -c 'exit 42' should exit with code 42"
+    );
 
     let events = harness.events();
 
@@ -223,11 +257,21 @@ async fn test_m4_command_end_abnormal_exit() {
     println!("Captured {} events:", events.len());
     for (i, event) in events.iter().enumerate() {
         match event {
-            SessionEvent::CommandStart { executable, pid, .. } => {
+            SessionEvent::CommandStart {
+                executable, pid, ..
+            } => {
                 println!("  [{}] CommandStart: {} (pid {})", i, executable, pid);
             }
-            SessionEvent::CommandEnd { execution_id, exit_code, signal, .. } => {
-                println!("  [{}] CommandEnd: {} exit_code={:?} signal={:?}", i, execution_id, exit_code, signal);
+            SessionEvent::CommandEnd {
+                execution_id,
+                exit_code,
+                signal,
+                ..
+            } => {
+                println!(
+                    "  [{}] CommandEnd: {} exit_code={:?} signal={:?}",
+                    i, execution_id, exit_code, signal
+                );
             }
             _ => {
                 println!("  [{}] {:?}", i, std::mem::discriminant(event));
@@ -240,7 +284,8 @@ async fn test_m4_command_end_abnormal_exit() {
     assert!(has_start, "CommandStart event should be captured");
 
     // Check for any CommandEnd events
-    let command_ends: Vec<_> = events.iter().filter(|e| matches!(e, SessionEvent::CommandEnd { .. })).collect();
+    let command_ends: Vec<_> =
+        events.iter().filter(|e| matches!(e, SessionEvent::CommandEnd { .. })).collect();
 
     println!("Found {} CommandEnd events", command_ends.len());
 
@@ -300,7 +345,10 @@ async fn test_m4_command_end_signal_termination() {
     // The shell should exit with signal-induced status
     match &result {
         Ok(r) => {
-            println!("Shell exited with code {:?}, signal {:?}", r.exit_code, r.signal);
+            println!(
+                "Shell exited with code {:?}, signal {:?}",
+                r.exit_code, r.signal
+            );
             println!("stdout: {}", r.stdout_str());
             println!("stderr: {}", r.stderr_str());
         }
@@ -367,7 +415,10 @@ async fn test_m4_command_end_signal_termination() {
         println!("  signal: {:?}", signal);
         println!("  timestamp: {:?}", ts);
 
-        assert!(signal.is_some(), "Signal should be present for signal termination");
+        assert!(
+            signal.is_some(),
+            "Signal should be present for signal termination"
+        );
         // SIGTERM is signal 15
         if let Some(sig) = signal {
             assert_eq!(*sig, 15, "Signal should be SIGTERM (15)");
@@ -428,7 +479,11 @@ async fn test_m4_command_end_multiple_children() {
         }
     };
 
-    assert_eq!(result.exit_code, Some(0), "test-child-spawner should exit with 0");
+    assert_eq!(
+        result.exit_code,
+        Some(0),
+        "test-child-spawner should exit with 0"
+    );
 
     let events = harness.events();
 
@@ -468,7 +523,10 @@ async fn test_m4_command_end_multiple_children() {
     }
 
     // We should have at least the parent's CommandStart
-    assert!(start_count >= 1, "Should capture at least 1 CommandStart event");
+    assert!(
+        start_count >= 1,
+        "Should capture at least 1 CommandStart event"
+    );
 
     // Ideally, we'd have CommandEnd for each started process
     // But the exact count depends on shim propagation and child process handling
@@ -504,9 +562,7 @@ async fn test_m4_command_end_various_exit_codes() {
     for &code in &exit_codes {
         harness.clear_events();
 
-        let result = harness
-            .run_test_program("test-exit", &["--code", &code.to_string()])
-            .await;
+        let result = harness.run_test_program("test-exit", &["--code", &code.to_string()]).await;
 
         match result {
             Ok(r) => {
@@ -537,10 +593,7 @@ async fn test_m4_command_end_various_exit_codes() {
                     let any_end =
                         events.iter().find(|e| matches!(e, SessionEvent::CommandEnd { .. }));
                     if let Some(end) = any_end {
-                        println!(
-                            "Exit code {} - found different CommandEnd: {:?}",
-                            code, end
-                        );
+                        println!("Exit code {} - found different CommandEnd: {:?}", code, end);
                     } else {
                         println!("Exit code {} - no CommandEnd captured", code);
                     }
@@ -594,7 +647,10 @@ async fn test_m4_command_end_quick_process() {
 
     // Verify CommandStart was captured
     let has_start = events.iter().any(|e| matches!(e, SessionEvent::CommandStart { .. }));
-    assert!(has_start, "CommandStart event should be captured for 'true'");
+    assert!(
+        has_start,
+        "CommandStart event should be captured for 'true'"
+    );
 
     // Look for CommandEnd
     let has_end = events.iter().any(|e| {

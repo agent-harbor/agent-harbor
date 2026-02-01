@@ -567,6 +567,18 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
                 execution_id, file_path, bytes_written, is_create
             ),
         }],
+        // Agent message detected from PTY output (M7)
+        SessionEvent::AgentMessage {
+            content,
+            is_thinking,
+            ..
+        } => {
+            if is_thinking {
+                vec![AgentEvent::Thinking { content }]
+            } else {
+                vec![AgentEvent::Output { content }]
+            }
+        }
     }
 }
 

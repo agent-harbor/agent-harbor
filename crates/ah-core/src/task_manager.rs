@@ -1042,6 +1042,27 @@ pub enum SessionEvent {
         is_create: bool,
         ts: DateTime<Utc>,
     },
+    /// Agent message detected from PTY output
+    ///
+    /// This event is emitted when the AgentMessageDetector identifies an agent
+    /// message in the terminal output. Agent messages are the text the agent
+    /// displays to explain its reasoning (e.g., "I'll create a file for you").
+    ///
+    /// These events are used to:
+    /// - Populate the ObservedEventTimeline for session forking
+    /// - Provide real-time visibility into agent thinking
+    /// - Enable message replay in forked sessions
+    AgentMessage {
+        /// Unique identifier for this message
+        message_id: String,
+        /// The clean text content of the message (ANSI codes stripped)
+        content: String,
+        /// Whether this is a "thinking" message (internal reasoning) vs user-facing
+        is_thinking: bool,
+        /// PTY byte offset where this message was detected
+        pty_byte_offset: u64,
+        ts: DateTime<Utc>,
+    },
 }
 
 /// Abstract trait for task launching functionality

@@ -408,6 +408,19 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
                 execution_id, op, file_path, bytes_written
             ))
         }
+        CoreSessionEvent::AgentMessage {
+            content,
+            is_thinking,
+            ..
+        } => {
+            // Format agent messages for basic-text mode
+            // Thinking messages are prefixed differently from user-facing messages
+            if *is_thinking {
+                Some(format!("[thinking] {}", content))
+            } else {
+                Some(format!("[agent] {}", content))
+            }
+        }
     }
 }
 
@@ -729,6 +742,20 @@ fn task_event_to_activity_row(
             // They could be accumulated into a file operations summary
             None
         }
+        CoreSessionEvent::AgentMessage {
+            content,
+            is_thinking,
+            ..
+        } => {
+            // Agent messages are displayed as thought entries in the activity log
+            // Both thinking and user-facing messages appear as thoughts in the TUI
+            let formatted = if *is_thinking {
+                format!("[thinking] {}", content)
+            } else {
+                content.clone()
+            };
+            Some(AgentActivityRow::AgentThought { thought: formatted })
+        }
     }
 }
 
@@ -838,6 +865,9 @@ fn task_event_to_session_event(
         | CoreSessionEvent::CommandChunk { .. }
         | CoreSessionEvent::CommandEnd { .. }
         | CoreSessionEvent::FileWrite { .. } => None,
+        // AgentMessage events are captured for timeline but not converted to REST SessionEvents
+        // They are internal events from PTY stream processing
+        CoreSessionEvent::AgentMessage { .. } => None,
     }
 }
 

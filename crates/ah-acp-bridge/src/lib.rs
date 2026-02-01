@@ -366,6 +366,35 @@ pub fn task_event_to_notification(
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        // Agent message detected from PTY output (M7)
+        CoreSessionEvent::AgentMessage {
+            message_id,
+            content,
+            is_thinking,
+            pty_byte_offset,
+            ts,
+        } => (
+            // Map to agent chunk for display, with thinking flag in the update variant
+            if *is_thinking {
+                SessionUpdate::AgentThoughtChunk {
+                    content: ContentBlock::Text(TextContent {
+                        annotations: None,
+                        text: content.clone(),
+                        meta: None,
+                    }),
+                }
+            } else {
+                agent_chunk(content)
+            },
+            json!({
+                "type": "agent_message",
+                "messageId": message_id,
+                "content": content,
+                "isThinking": is_thinking,
+                "ptyByteOffset": pty_byte_offset,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {
