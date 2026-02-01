@@ -42,6 +42,7 @@
 use ah_core::observed_events::AgentType;
 use ah_recorder::{LineIndex, TerminalState};
 
+use super::text_utils::strip_ansi_codes;
 use super::{AgentOutputMatcher, find_indicator_line_default};
 
 /// Goose tool prefix constant.
@@ -151,6 +152,98 @@ impl GooseOutputMatcher {
     pub fn get_tool_suffix(tool_name: &str) -> Option<&str> {
         tool_name.strip_prefix(DEVELOPER_PREFIX)
     }
+
+    /// Check if a line is an agent message (not a tool invocation or tool output).
+    ///
+    /// In Goose, agent messages appear as plain text between `developer__*:` blocks.
+    /// They are NOT:
+    /// - Lines starting with `developer__*:` (tool invocations)
+    /// - Lines that look like command output (file listings, errors, etc.)
+    /// - Empty lines
+    ///
+    /// Goose typically structures output as:
+    /// ```text
+    /// [Agent reasoning/explanation]
+    /// developer__shell: command
+    /// [command output]
+    /// [Agent explanation of result]
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line content to check
+    ///
+    /// # Returns
+    ///
+    /// `true` if this is an agent message, `false` otherwise.
+    pub fn is_message_line(line: &str) -> bool {
+        let clean = strip_ansi_codes(line);
+        let trimmed = clean.trim();
+
+        // Empty lines are not messages
+        if trimmed.is_empty() {
+            return false;
+        }
+
+        // Developer tool lines are NOT messages
+        if Self::is_developer_tool_line(&clean) {
+            return false;
+        }
+
+        // Lines that look like command output are NOT messages
+        // Similar heuristics to Codex
+
+        // File listing patterns
+        if trimmed.starts_with("total ") {
+            return false;
+        }
+        if trimmed.starts_with("-r") || trimmed.starts_with("dr") {
+            return false;
+        }
+
+        // Error/warning patterns
+        if trimmed.starts_with("error:") || trimmed.starts_with("Error:") {
+            return false;
+        }
+        if trimmed.starts_with("warning:") || trimmed.starts_with("Warning:") {
+            return false;
+        }
+
+        // Path-like patterns at start
+        if trimmed.starts_with('/') || trimmed.starts_with("./") {
+            return false;
+        }
+
+        // Agent messages typically have spaces (sentences)
+        // Single words are often command output or file names
+        trimmed.contains(' ')
+    }
+
+    /// Extract message content from a Goose message line.
+    ///
+    /// For Goose, messages don't have a special prefix, so we just
+    /// strip ANSI codes and return the trimmed text.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line content to parse
+    ///
+    /// # Returns
+    ///
+    /// The clean message content, or `None` if not a message line.
+    pub fn extract_message(line: &str) -> Option<String> {
+        if !Self::is_message_line(line) {
+            return None;
+        }
+
+        let clean = strip_ansi_codes(line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
 }
 
 impl AgentOutputMatcher for GooseOutputMatcher {
@@ -180,6 +273,37 @@ impl AgentOutputMatcher for GooseOutputMatcher {
         snapshot_line: LineIndex,
     ) -> LineIndex {
         find_indicator_line_default(terminal, snapshot_line, self.max_search_lines)
+    }
+
+    fn is_agent_message(&self, line_content: &str) -> bool {
+        Self::is_message_line(line_content)
+    }
+
+    fn extract_message_content(&self, line_content: &str) -> Option<String> {
+        Self::extract_message(line_content)
+    }
+
+    fn is_tool_output(&self, line_content: &str) -> bool {
+        let clean = strip_ansi_codes(line_content);
+        let trimmed = clean.trim();
+
+        // Empty lines are not tool output
+        if trimmed.is_empty() {
+            return false;
+        }
+
+        // Developer tool lines are NOT tool output (they're tool starts)
+        if Self::is_developer_tool_line(&clean) {
+            return false;
+        }
+
+        // Agent messages are NOT tool output
+        if Self::is_message_line(line_content) {
+            return false;
+        }
+
+        // Everything else in Goose between tool invocations is typically tool output
+        true
     }
 }
 
@@ -319,5 +443,140 @@ mod tests {
     fn test_goose_output_matcher_agent_type() {
         let matcher = GooseOutputMatcher::new();
         assert_eq!(matcher.agent_type(), AgentType::Goose);
+    }
+
+    // ========================================================================
+    // Agent Message Detection Tests
+    // ========================================================================
+
+    /// Verifies agent message detection.
+    #[test]
+    fn test_goose_is_agent_message() {
+        let matcher = GooseOutputMatcher::new();
+
+        // Agent messages (conversational text with spaces)
+        assert!(matcher.is_agent_message("I'll read the file for you."));
+        assert!(matcher.is_agent_message("Let me list the directory contents."));
+        assert!(matcher.is_agent_message("The file has been created successfully."));
+
+        // Developer tool lines should NOT be messages
+        assert!(!matcher.is_agent_message("developer__shell: ls -la"));
+        assert!(!matcher.is_agent_message("developer__read_file: test.txt"));
+
+        // Empty lines should NOT be messages
+        assert!(!matcher.is_agent_message(""));
+        assert!(!matcher.is_agent_message("   "));
+
+        // Command output patterns should NOT be messages
+        assert!(!matcher.is_agent_message("total 16"));
+        assert!(!matcher.is_agent_message("-rw-r--r-- 1 user staff 42 file.txt"));
+        assert!(!matcher.is_agent_message("/usr/bin/something"));
+        assert!(!matcher.is_agent_message("./relative/path"));
+        assert!(!matcher.is_agent_message("error: something failed"));
+        assert!(!matcher.is_agent_message("warning: deprecation notice"));
+    }
+
+    /// Verifies message content extraction.
+    #[test]
+    fn test_goose_extract_message_content() {
+        let matcher = GooseOutputMatcher::new();
+
+        // Basic extraction
+        assert_eq!(
+            matcher.extract_message_content("I'll help you with that."),
+            Some("I'll help you with that.".to_string())
+        );
+
+        // With ANSI codes
+        assert_eq!(
+            matcher.extract_message_content("\x1b[32mHere's the result.\x1b[0m"),
+            Some("Here's the result.".to_string())
+        );
+
+        // Non-message lines should return None
+        assert_eq!(
+            matcher.extract_message_content("developer__shell: cat file"),
+            None
+        );
+        assert_eq!(matcher.extract_message_content("total 16"), None);
+        assert_eq!(matcher.extract_message_content(""), None);
+    }
+
+    /// Verifies tool output detection.
+    #[test]
+    fn test_goose_is_tool_output() {
+        let matcher = GooseOutputMatcher::new();
+
+        // Command output patterns
+        assert!(matcher.is_tool_output("total 16"));
+        assert!(matcher.is_tool_output("-rw-r--r-- 1 user staff 42 file.txt"));
+        assert!(matcher.is_tool_output("/usr/bin/something"));
+        assert!(matcher.is_tool_output("error: command failed"));
+
+        // Single words (often file names or simple output)
+        assert!(matcher.is_tool_output("filename.txt"));
+
+        // Developer tool lines are NOT tool output
+        assert!(!matcher.is_tool_output("developer__shell: ls"));
+        assert!(!matcher.is_tool_output("developer__read_file: test.txt"));
+
+        // Agent messages are NOT tool output
+        assert!(!matcher.is_tool_output("I'll read the file for you."));
+
+        // Empty lines are NOT tool output
+        assert!(!matcher.is_tool_output(""));
+    }
+
+    /// Verifies message detection with ANSI codes.
+    #[test]
+    fn test_goose_message_detection_with_ansi() {
+        let matcher = GooseOutputMatcher::new();
+
+        // Message with color codes
+        assert!(matcher.is_agent_message("\x1b[32mI'll help you.\x1b[0m"));
+
+        // Developer tool line with color codes should NOT be a message
+        assert!(!matcher.is_agent_message("\x1b[34mdeveloper__shell:\x1b[0m ls -la"));
+    }
+
+    /// Test message detection with unicode.
+    #[test]
+    fn test_goose_message_detection_unicode() {
+        let matcher = GooseOutputMatcher::new();
+
+        // Unicode in message content
+        assert!(matcher.is_agent_message("Creating file: \u{4e2d}\u{6587}.txt"));
+
+        // Emoji in message
+        assert!(matcher.is_agent_message("Done! \u{2728} The file is ready."));
+    }
+
+    /// Test the is_message_line helper.
+    #[test]
+    fn test_goose_is_message_line() {
+        // Text with spaces is a message
+        assert!(GooseOutputMatcher::is_message_line("This is a message"));
+
+        // Single words without spaces are typically not messages
+        assert!(!GooseOutputMatcher::is_message_line("filename"));
+
+        // But short phrases with spaces are messages
+        assert!(GooseOutputMatcher::is_message_line("Got it"));
+    }
+
+    /// Test extract_message helper.
+    #[test]
+    fn test_goose_extract_message() {
+        assert_eq!(
+            GooseOutputMatcher::extract_message("Hello world"),
+            Some("Hello world".to_string())
+        );
+
+        assert_eq!(
+            GooseOutputMatcher::extract_message("developer__shell: ls"),
+            None
+        );
+
+        assert_eq!(GooseOutputMatcher::extract_message(""), None);
     }
 }
