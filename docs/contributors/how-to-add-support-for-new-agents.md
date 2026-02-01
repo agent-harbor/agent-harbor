@@ -214,8 +214,8 @@ Add at least minimal tests for the new agent:
 **ah-cli**
 
 - `crates/ah-cli/src/agent/start.rs` (8 points):
-  - Add to `CliAgentType`
-  - Add to `From<CliAgentType> for AgentType`
+  - Add to `AgentSoftware`
+  - Add to `From<AgentSoftware> for AgentType`
   - `--your-agent-model` flag
   - Agent executor creation
   - Proxy configuration
@@ -248,6 +248,22 @@ impl AgentOutputMatcher for YourAgentOutputMatcher {
         AgentType::YourAgent
     }
 
+    fn is_tool_start(&self, line_content: &str) -> Option<String> {
+        // Return Some(tool_name) if this line starts a tool execution
+        // Return None otherwise
+    }
+
+    fn is_tool_end(&self, line_content: &str, tool_name: &str) -> bool {
+        // Return true if this line indicates tool execution end
+        // tool_name is the name returned by is_tool_start
+    }
+
+    fn find_indicator_line(&self, terminal: &TerminalState,
+        tool_start_line: LineIndex, snapshot_line: LineIndex) -> LineIndex {
+        // Return the best line for placing a snapshot indicator
+        // Default implementation looks for empty line after tool output
+    }
+
     fn is_agent_message(&self, line_content: &str) -> bool {
         // Return true if this line is part of an agent message
         // Look for agent-specific patterns (prompts, indicators, etc.)
@@ -261,14 +277,6 @@ impl AgentOutputMatcher for YourAgentOutputMatcher {
     fn is_tool_output(&self, line_content: &str) -> bool {
         // Return true if this line is tool output (not agent message)
         // Used to distinguish agent reasoning from tool results
-    }
-
-    fn is_tool_start(&self, line: &str) -> bool {
-        // Return true if this line indicates tool execution start
-    }
-
-    fn is_tool_end(&self, line: &str) -> bool {
-        // Return true if this line indicates tool execution end
     }
 }
 ```
@@ -343,27 +351,51 @@ If the agent writes session files (JSONL conversation logs), implement a session
 
 ```rust
 pub struct YourAgentSessionWatcher {
+    session_path: PathBuf,
     parser: IncrementalJsonlParser,
-    agent_type: AgentType,
+    running: bool,
+    offset: u64,
 }
 
+#[async_trait]
 impl SessionFileWatcher for YourAgentSessionWatcher {
     fn agent_type(&self) -> AgentType {
-        self.agent_type.clone()
+        AgentType::YourAgent
     }
 
-    async fn start_watching(&mut self, session_file_path: &Path) -> SessionWatcherResult<()> {
-        self.parser.open(session_file_path)?;
+    fn session_path(&self) -> &Path {
+        &self.session_path
+    }
+
+    async fn start(&mut self, start_from_end: bool)
+        -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        // Create channel, spawn background task to watch file
+        // Events are sent through the channel as they're parsed
+        let (tx, rx) = mpsc::channel(100);
+        self.running = true;
+        // ... spawn watcher task that sends events to tx
+        Ok(rx)
+    }
+
+    async fn stop(&mut self) -> SessionWatcherResult<()> {
+        self.running = false;
         Ok(())
     }
 
-    async fn next_event(&mut self) -> Option<SessionFileEvent> {
-        // Read new entries from parser, convert to SessionFileEvent
+    fn is_running(&self) -> bool {
+        self.running
     }
 
+    fn current_offset(&self) -> u64 {
+        self.offset
+    }
+}
+
+// Note: parse_entry() is an implementation detail, not a trait method.
+// Each watcher implements its own parsing logic internally.
+impl YourAgentSessionWatcher {
     fn parse_entry(&self, json: &str, offset: u64) -> SessionWatcherResult<Vec<SessionFileEvent>> {
         // Parse agent-specific JSONL entry
-        // Return Vec<SessionFileEvent> (some entries may produce multiple events)
     }
 }
 ```
@@ -427,7 +459,8 @@ mod tests {
 
     #[test]
     fn test_parse_agent_message_entry() {
-        let watcher = YourAgentSessionWatcher::new();
+        // Test the internal parsing logic (not a trait method)
+        let watcher = YourAgentSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = r#"{"type": "assistant", "content": "Hello"}"#;
         let events = watcher.parse_entry(json, 0).unwrap();
 
@@ -439,8 +472,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_incremental_parsing() {
-        // Test that watcher correctly handles file appends
+    async fn test_watcher_emits_events() {
+        // Test that watcher correctly emits events via the channel
+        let mut watcher = YourAgentSessionWatcher::new(session_file_path);
+        let rx = watcher.start(false).await.unwrap();
+        // Write to session file, then receive events from rx
     }
 }
 ```
@@ -654,7 +690,7 @@ for your agent.
 ** Responsibilities by Crate
 
    - =ah-agents=: AgentExecutor implementation, output matcher, session watcher
-   - =ah-cli=: CLI integration (CliAgentType, model flags, output format mapping)
+   - =ah-cli=: CLI integration (AgentSoftware, model flags, output format mapping)
    - =ah-core=: AgentType enum variant (if adding new agent type)
    - =ah-credentials=: Credential extraction helpers (if agent has unique credential format)
 
@@ -881,8 +917,8 @@ for your agent.
    See [[file:../../crates/ah-cli/src/agent/start.rs][start.rs]] for integration points.
 
 *** Deliverables
-    - [ ] Add to =CliAgentType= enum
-    - [ ] Add =From<CliAgentType> for AgentType= conversion
+    - [ ] Add to =AgentSoftware= enum
+    - [ ] Add =From<AgentSoftware> for AgentType= conversion
     - [ ] Add =--<agent>-model= flag (if agent supports model selection)
     - [ ] Add output format mapping (text, json, stream-json)
     - [ ] Add to =build_home_dir()= naming
@@ -914,6 +950,8 @@ for your agent.
 
 *** Deliverables
     - [ ] Create =crates/ah-agents/src/output_matchers/<agent>.rs=
+    - [ ] Implement =is_tool_start()= - returns =Option<String>= (tool name) if line starts tool execution
+    - [ ] Implement =is_tool_end(line, tool_name)= - takes tool name from =is_tool_start=
     - [ ] Implement =is_agent_message()= - detect message indicator patterns
     - [ ] Implement =extract_message_content()= - strip prefixes, extract text
     - [ ] Implement =is_tool_output()= - distinguish tool results from messages
@@ -960,9 +998,10 @@ for your agent.
 
 *** Deliverables
     - [ ] Create =crates/ah-agents/src/session_watchers/<agent>.rs=
-    - [ ] Implement =parse_entry()= for agent's JSONL format
+    - [ ] Implement =SessionFileWatcher= trait (=start()=, =stop()=, =is_running()=, etc.)
+    - [ ] Implement internal parsing logic for agent's JSONL format
     - [ ] Handle =SessionEntryType::AgentMessage= entries
-    - [ ] Handle =SessionEntryType::ToolUse= entries
+    - [ ] Handle =SessionEntryType::ToolUse= entries (note: =tool_id= is =Option<String>=, field is =args= not =input=)
     - [ ] Handle =SessionEntryType::ToolResult= entries (if output in same entry, emit both)
     - [ ] Update =infer_agent_type_from_path()= in =mod.rs=
     - [ ] Add unit tests with sample session entries from M4
