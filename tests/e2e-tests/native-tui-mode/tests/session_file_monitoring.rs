@@ -272,8 +272,14 @@ fn test_session_file_buffered_writes() {
     // First chunk: incomplete line
     let chunk1 = b"{\"type\":\"messa";
     let results1 = parser.parse_new_content(chunk1);
-    assert!(results1.is_empty(), "Incomplete line should not yield results");
-    assert!(parser.has_partial_line(), "Should have partial line buffered");
+    assert!(
+        results1.is_empty(),
+        "Incomplete line should not yield results"
+    );
+    assert!(
+        parser.has_partial_line(),
+        "Should have partial line buffered"
+    );
 
     // Second chunk: completes the line
     let chunk2 = b"ge\",\"content\":\"hello\"}\n";
@@ -352,7 +358,10 @@ fn test_content_hash_whitespace_normalization() {
 
     // All should normalize to the same hash
     assert_eq!(hash1, hash2, "Multiple spaces should be normalized");
-    assert_eq!(hash2, hash3, "Leading/trailing whitespace should be normalized");
+    assert_eq!(
+        hash2, hash3,
+        "Leading/trailing whitespace should be normalized"
+    );
 
     info!("test_content_hash_whitespace_normalization: PASSED");
 }
@@ -364,7 +373,10 @@ fn test_content_hash_different_content() {
 
     let hash1 = content_hash("Hello, world!");
     let hash2 = content_hash("Goodbye, world!");
-    assert_ne!(hash1, hash2, "Different content should produce different hashes");
+    assert_ne!(
+        hash1, hash2,
+        "Different content should produce different hashes"
+    );
 
     info!("test_content_hash_different_content: PASSED");
 }
@@ -388,10 +400,7 @@ async fn test_session_file_watcher_detects_writes_claude_code() {
         .expect("Failed to write initial file");
 
     let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
-    let mut rx = watcher
-        .start(false)
-        .await
-        .expect("Failed to start watcher");
+    let mut rx = watcher.start(false).await.expect("Failed to start watcher");
 
     // Wait for initial entry to be detected
     let event = timeout(Duration::from_secs(2), rx.recv())
@@ -452,10 +461,7 @@ async fn test_session_file_watcher_start_from_end_claude_code() {
     let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
 
     // Start from end - should not receive existing entries
-    let mut rx = watcher
-        .start(true)
-        .await
-        .expect("Failed to start watcher");
+    let mut rx = watcher.start(true).await.expect("Failed to start watcher");
 
     // Give watcher time to start and seek to end
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -500,15 +506,10 @@ async fn test_session_file_watcher_batched_claude_code() {
     let session_path = temp_dir.path().join("session.jsonl");
 
     // Start with empty file
-    fs::write(&session_path, "")
-        .await
-        .expect("Failed to create file");
+    fs::write(&session_path, "").await.expect("Failed to create file");
 
     let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
-    let mut rx = watcher
-        .start(false)
-        .await
-        .expect("Failed to start watcher");
+    let mut rx = watcher.start(false).await.expect("Failed to start watcher");
 
     // Write multiple entries at once
     let entries = vec![
@@ -520,9 +521,7 @@ async fn test_session_file_watcher_batched_claude_code() {
     ];
 
     let content = entries.join("\n") + "\n";
-    fs::write(&session_path, content)
-        .await
-        .expect("Failed to write");
+    fs::write(&session_path, content).await.expect("Failed to write");
 
     // Should receive all entries
     let mut received = 0;
@@ -602,6 +601,10 @@ async fn test_session_file_watcher_detects_writes_codex() {
 }
 
 /// Test CodexSessionWatcher with shell call entries.
+///
+/// Note: Shell calls with output emit BOTH ToolUse and ToolResult events.
+/// This test verifies the correct event sequence after the fix that ensures
+/// tool output is not lost.
 #[tokio::test]
 async fn test_session_file_watcher_shell_calls_codex() {
     init_test_tracing();
@@ -624,8 +627,15 @@ async fn test_session_file_watcher_shell_calls_codex() {
     let mut rx = watcher.start(false).await.expect("Failed to start");
 
     // Collect all events
+    // The 4 JSONL entries produce 5 events because shell calls with output
+    // emit both ToolUse and ToolResult:
+    // 1. SessionHeader (from session_meta)
+    // 2. UserMessage (from user message)
+    // 3. ToolUse (from shell call)
+    // 4. ToolResult (from shell call output)
+    // 5. AgentMessage (from assistant message)
     let mut events = Vec::new();
-    while events.len() < 4 {
+    while events.len() < 5 {
         match timeout(Duration::from_secs(2), rx.recv()).await {
             Ok(Some(e)) => events.push(e),
             Ok(None) => break,
@@ -633,18 +643,49 @@ async fn test_session_file_watcher_shell_calls_codex() {
         }
     }
 
-    assert_eq!(events.len(), 4, "Should receive 4 events");
+    assert_eq!(events.len(), 5, "Should receive 5 events (shell call with output emits both ToolUse and ToolResult)");
 
     // Verify event types
-    assert!(matches!(events[0].entry_type, SessionEntryType::SessionHeader { .. }));
-    assert!(matches!(events[1].entry_type, SessionEntryType::UserMessage { .. }));
-    assert!(matches!(events[2].entry_type, SessionEntryType::ToolUse { .. }));
-    assert!(matches!(events[3].entry_type, SessionEntryType::AgentMessage { .. }));
+    assert!(matches!(
+        events[0].entry_type,
+        SessionEntryType::SessionHeader { .. }
+    ));
+    assert!(matches!(
+        events[1].entry_type,
+        SessionEntryType::UserMessage { .. }
+    ));
+    assert!(matches!(
+        events[2].entry_type,
+        SessionEntryType::ToolUse { .. }
+    ));
+    assert!(matches!(
+        events[3].entry_type,
+        SessionEntryType::ToolResult { .. }
+    ));
+    assert!(matches!(
+        events[4].entry_type,
+        SessionEntryType::AgentMessage { .. }
+    ));
 
-    // Verify shell call details
-    if let SessionEntryType::ToolUse { tool_name, args, .. } = &events[2].entry_type {
+    // Verify shell call ToolUse details
+    if let SessionEntryType::ToolUse {
+        tool_name, args, ..
+    } = &events[2].entry_type
+    {
         assert_eq!(tool_name, "Bash");
         assert_eq!(args.get("command").unwrap(), "ls -la");
+    }
+
+    // Verify shell call ToolResult details
+    if let SessionEntryType::ToolResult {
+        tool_id,
+        content,
+        is_error,
+    } = &events[3].entry_type
+    {
+        assert_eq!(tool_id, "call_abc123");
+        assert!(content.contains("file1.txt"));
+        assert!(!is_error, "Completed shell call should not be an error");
     }
 
     watcher.stop().await.expect("Failed to stop");
@@ -749,11 +790,26 @@ async fn test_session_file_watcher_conversation_goose() {
     assert_eq!(events.len(), 5, "Should receive 5 events");
 
     // Verify alternating message types
-    assert!(matches!(events[0].entry_type, SessionEntryType::SessionHeader { .. }));
-    assert!(matches!(events[1].entry_type, SessionEntryType::UserMessage { .. }));
-    assert!(matches!(events[2].entry_type, SessionEntryType::AgentMessage { .. }));
-    assert!(matches!(events[3].entry_type, SessionEntryType::UserMessage { .. }));
-    assert!(matches!(events[4].entry_type, SessionEntryType::AgentMessage { .. }));
+    assert!(matches!(
+        events[0].entry_type,
+        SessionEntryType::SessionHeader { .. }
+    ));
+    assert!(matches!(
+        events[1].entry_type,
+        SessionEntryType::UserMessage { .. }
+    ));
+    assert!(matches!(
+        events[2].entry_type,
+        SessionEntryType::AgentMessage { .. }
+    ));
+    assert!(matches!(
+        events[3].entry_type,
+        SessionEntryType::UserMessage { .. }
+    ));
+    assert!(matches!(
+        events[4].entry_type,
+        SessionEntryType::AgentMessage { .. }
+    ));
 
     watcher.stop().await.expect("Failed to stop");
 
@@ -773,10 +829,7 @@ async fn test_session_file_watcher_waits_for_file() {
     let session_path = temp_dir.path().join("nonexistent.jsonl");
 
     let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
-    let mut rx = watcher
-        .start(false)
-        .await
-        .expect("Failed to start watcher");
+    let mut rx = watcher.start(false).await.expect("Failed to start watcher");
 
     // Give watcher time to start waiting
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -814,9 +867,7 @@ async fn test_session_file_watcher_stop_and_restart() {
     let session_path = temp_dir.path().join("session.jsonl");
 
     let entry = claude_user_message("Test message", None);
-    fs::write(&session_path, format!("{}\n", entry))
-        .await
-        .expect("Failed to write");
+    fs::write(&session_path, format!("{}\n", entry)).await.expect("Failed to write");
 
     let mut watcher = ClaudeCodeSessionWatcher::new(session_path);
 

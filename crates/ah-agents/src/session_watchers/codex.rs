@@ -36,8 +36,8 @@
 //! ```
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
@@ -48,13 +48,13 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    IncrementalJsonlParser, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, DEFAULT_POLL_INTERVAL,
+    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
+    SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
 };
 
 // Re-export Codex session entry types for parsing
 use crate::codex_session::{
-    CodexContentBlock, CodexRolloutItem, CodexRolloutLine,
+    CodexContentBlock, CodexMessagePayload, CodexRolloutItem, CodexRolloutLine,
 };
 
 /// Codex session file watcher.
@@ -98,30 +98,97 @@ impl CodexSessionWatcher {
         }
     }
 
-    /// Parse a Codex rollout line into a SessionFileEvent.
+    /// Parse a Codex rollout line into one or more SessionFileEvents.
+    ///
+    /// Most entry types produce a single event, but `LocalShellCall` entries
+    /// with output produce two events: a `ToolUse` followed by a `ToolResult`.
+    /// This allows consumers to see both the tool invocation and its result.
     fn parse_entry(
         &self,
         line_offset: u64,
         json_line: &str,
-    ) -> SessionWatcherResult<SessionFileEvent> {
-        let line: CodexRolloutLine = serde_json::from_str(json_line).map_err(|e| {
-            SessionWatcherError::JsonParse {
+    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+        let line: CodexRolloutLine =
+            serde_json::from_str(json_line).map_err(|e| SessionWatcherError::JsonParse {
                 offset: line_offset,
                 message: format!("Failed to parse CodexRolloutLine: {}", e),
+            })?;
+
+        let mut events = Vec::new();
+
+        // Convert the entry type and check if we need to emit additional events
+        match &line.item {
+            CodexRolloutItem::LocalShellCall { payload } => {
+                // Always emit ToolUse for the shell call
+                let tool_use_event_id = format!("codex-{}", Uuid::new_v4());
+                let tool_use = SessionEntryType::ToolUse {
+                    tool_name: "Bash".to_string(),
+                    tool_id: Some(payload.call_id.clone()),
+                    args: serde_json::json!({
+                        "command": payload.action.command,
+                        "cwd": payload.action.cwd,
+                        "status": payload.status,
+                    }),
+                };
+
+                let mut tool_use_event = SessionFileEvent::new(
+                    tool_use_event_id,
+                    tool_use,
+                    line_offset,
+                    AgentType::Codex,
+                );
+                tool_use_event.raw_json = Some(json_line.to_string());
+                events.push(tool_use_event);
+
+                // If there's output, also emit a ToolResult event
+                if let Some(output) = &payload.output {
+                    let tool_result_event_id = format!("codex-{}", Uuid::new_v4());
+                    let is_error = payload.status == "failed";
+                    let tool_result = SessionEntryType::ToolResult {
+                        tool_id: payload.call_id.clone(),
+                        content: output.clone(),
+                        is_error,
+                    };
+
+                    let mut tool_result_event = SessionFileEvent::new(
+                        tool_result_event_id,
+                        tool_result,
+                        line_offset,
+                        AgentType::Codex,
+                    );
+                    tool_result_event.raw_json = Some(json_line.to_string());
+                    events.push(tool_result_event);
+                }
             }
-        })?;
+            CodexRolloutItem::Message { payload } => {
+                // Check for tool_result content blocks in messages
+                let entry_type = self.convert_message_entry(payload);
+                let event_id = format!("codex-{}", Uuid::new_v4());
+                let mut event =
+                    SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::Codex);
+                event.raw_json = Some(json_line.to_string());
+                events.push(event);
+            }
+            _ => {
+                // For all other entry types, emit a single event
+                let entry_type = self.convert_entry_type(&line.item);
+                let event_id = format!("codex-{}", Uuid::new_v4());
+                let mut event =
+                    SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::Codex);
+                event.raw_json = Some(json_line.to_string());
+                events.push(event);
+            }
+        }
 
-        let entry_type = self.convert_entry_type(&line.item);
-        let event_id = format!("codex-{}", Uuid::new_v4());
-
-        let mut event =
-            SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::Codex);
-        event.raw_json = Some(json_line.to_string());
-
-        Ok(event)
+        Ok(events)
     }
 
     /// Convert a CodexRolloutItem into a SessionEntryType.
+    ///
+    /// Note: `LocalShellCall` is handled specially in `parse_entry()` to emit
+    /// both `ToolUse` and `ToolResult` events when output is present. This
+    /// method is only used for `LocalShellCall` when called from contexts
+    /// other than `parse_entry()`.
     fn convert_entry_type(&self, item: &CodexRolloutItem) -> SessionEntryType {
         match item {
             CodexRolloutItem::SessionMeta { payload } => SessionEntryType::SessionHeader {
@@ -134,16 +201,7 @@ impl CodexSessionWatcher {
                 }),
             },
 
-            CodexRolloutItem::Message { payload } => {
-                // Extract text content from message blocks
-                let (content, is_thinking) = self.extract_message_content(&payload.content);
-
-                if payload.role == "user" {
-                    SessionEntryType::UserMessage { content }
-                } else {
-                    SessionEntryType::AgentMessage { content, is_thinking }
-                }
-            }
+            CodexRolloutItem::Message { payload } => self.convert_message_entry(payload),
 
             CodexRolloutItem::LocalShellCall { payload } => SessionEntryType::ToolUse {
                 tool_name: "Bash".to_string(),
@@ -152,7 +210,6 @@ impl CodexSessionWatcher {
                     "command": payload.action.command,
                     "cwd": payload.action.cwd,
                     "status": payload.status,
-                    "output": payload.output,
                 }),
             },
 
@@ -175,6 +232,24 @@ impl CodexSessionWatcher {
                     payload.level.as_deref().unwrap_or("info")
                 ),
             },
+        }
+    }
+
+    /// Convert a CodexMessagePayload into a SessionEntryType.
+    ///
+    /// Handles both user and assistant messages, including content blocks
+    /// with text, thinking, and tool_result types.
+    fn convert_message_entry(&self, payload: &CodexMessagePayload) -> SessionEntryType {
+        // Extract text content from message blocks
+        let (content, is_thinking) = self.extract_message_content(&payload.content);
+
+        if payload.role == "user" {
+            SessionEntryType::UserMessage { content }
+        } else {
+            SessionEntryType::AgentMessage {
+                content,
+                is_thinking,
+            }
         }
     }
 
@@ -287,18 +362,19 @@ impl CodexSessionWatcher {
                     let data = &buffer[..bytes_read];
                     trace!(
                         "CodexSessionWatcher: Read {} bytes at offset {}",
-                        bytes_read,
-                        current_offset
+                        bytes_read, current_offset
                     );
 
                     let lines = parser.parse_new_content(data);
 
                     for (line_offset, json_line) in lines {
                         match watcher.parse_entry(line_offset, &json_line) {
-                            Ok(event) => {
-                                if event_tx.send(event).await.is_err() {
-                                    running.store(false, Ordering::Relaxed);
-                                    return;
+                            Ok(events) => {
+                                for event in events {
+                                    if event_tx.send(event).await.is_err() {
+                                        running.store(false, Ordering::Relaxed);
+                                        return;
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -417,7 +493,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::fs;
     use tokio::io::AsyncWriteExt;
-    use tokio::time::{timeout, Duration};
+    use tokio::time::{Duration, timeout};
 
     /// Helper to create a Codex session_meta header.
     fn make_session_meta() -> String {
@@ -440,7 +516,7 @@ mod tests {
         )
     }
 
-    /// Helper to create a Codex local_shell_call entry.
+    /// Helper to create a Codex local_shell_call entry with output.
     fn make_shell_call(command: &str, output: &str) -> String {
         format!(
             r#"{{"timestamp":"2025-01-15T12:00:02.000Z","type":"local_shell_call","payload":{{"call_id":"call_abc123","status":"completed","action":{{"command":"{}","cwd":"/workspace"}},"output":"{}"}}}}"#,
@@ -448,11 +524,28 @@ mod tests {
         )
     }
 
+    /// Helper to create a Codex local_shell_call entry without output (in_progress status).
+    fn make_shell_call_no_output(command: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2025-01-15T12:00:02.000Z","type":"local_shell_call","payload":{{"call_id":"call_xyz789","status":"in_progress","action":{{"command":"{}","cwd":"/workspace"}}}}}}"#,
+            command
+        )
+    }
+
+    /// Helper to create a Codex local_shell_call entry with failed status.
+    fn make_shell_call_failed(command: &str, error_output: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2025-01-15T12:00:02.000Z","type":"local_shell_call","payload":{{"call_id":"call_err456","status":"failed","action":{{"command":"{}","cwd":"/workspace"}},"output":"{}"}}}}"#,
+            command, error_output
+        )
+    }
+
     /// Helper to create a Codex function_call entry.
     fn make_function_call(name: &str, args: &str) -> String {
         format!(
             r#"{{"timestamp":"2025-01-15T12:00:03.000Z","type":"function_call","payload":{{"name":"{}","arguments":"{}","call_id":"call_def456"}}}}"#,
-            name, args.replace('"', r#"\""#)
+            name,
+            args.replace('"', r#"\""#)
         )
     }
 
@@ -475,9 +568,11 @@ mod tests {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_session_meta();
 
-        let event = watcher.parse_entry(0, &json).expect("Should parse");
+        let events = watcher.parse_entry(0, &json).expect("Should parse");
+        assert_eq!(events.len(), 1, "SessionMeta should produce one event");
+        let event = &events[0];
 
-        match event.entry_type {
+        match &event.entry_type {
             SessionEntryType::SessionHeader {
                 session_id,
                 cwd,
@@ -496,9 +591,11 @@ mod tests {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_message("user", "Hello, Codex!");
 
-        let event = watcher.parse_entry(100, &json).expect("Should parse");
+        let events = watcher.parse_entry(100, &json).expect("Should parse");
+        assert_eq!(events.len(), 1, "User message should produce one event");
+        let event = &events[0];
 
-        match event.entry_type {
+        match &event.entry_type {
             SessionEntryType::UserMessage { content } => {
                 assert_eq!(content, "Hello, Codex!");
             }
@@ -511,10 +608,19 @@ mod tests {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_message("assistant", "I'll help you!");
 
-        let event = watcher.parse_entry(100, &json).expect("Should parse");
+        let events = watcher.parse_entry(100, &json).expect("Should parse");
+        assert_eq!(
+            events.len(),
+            1,
+            "Assistant message should produce one event"
+        );
+        let event = &events[0];
 
-        match event.entry_type {
-            SessionEntryType::AgentMessage { content, is_thinking } => {
+        match &event.entry_type {
+            SessionEntryType::AgentMessage {
+                content,
+                is_thinking,
+            } => {
                 assert_eq!(content, "I'll help you!");
                 assert!(!is_thinking);
             }
@@ -527,10 +633,15 @@ mod tests {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_thinking_message("Let me think...");
 
-        let event = watcher.parse_entry(100, &json).expect("Should parse");
+        let events = watcher.parse_entry(100, &json).expect("Should parse");
+        assert_eq!(events.len(), 1, "Thinking message should produce one event");
+        let event = &events[0];
 
-        match event.entry_type {
-            SessionEntryType::AgentMessage { content, is_thinking } => {
+        match &event.entry_type {
+            SessionEntryType::AgentMessage {
+                content,
+                is_thinking,
+            } => {
                 assert_eq!(content, "Let me think...");
                 assert!(is_thinking);
             }
@@ -539,23 +650,120 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_shell_call() {
+    fn test_parse_shell_call_with_output_emits_both_events() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_shell_call("ls -la", "file1.txt\\nfile2.txt");
 
-        let event = watcher.parse_entry(200, &json).expect("Should parse");
+        let events = watcher.parse_entry(200, &json).expect("Should parse");
 
-        match event.entry_type {
+        // LocalShellCall with output should produce two events: ToolUse and ToolResult
+        assert_eq!(
+            events.len(),
+            2,
+            "LocalShellCall with output should produce two events"
+        );
+
+        // First event: ToolUse
+        match &events[0].entry_type {
             SessionEntryType::ToolUse {
                 tool_name,
                 tool_id,
                 args,
             } => {
                 assert_eq!(tool_name, "Bash");
-                assert_eq!(tool_id, Some("call_abc123".to_string()));
+                assert_eq!(tool_id, &Some("call_abc123".to_string()));
                 assert_eq!(args.get("command").unwrap(), "ls -la");
             }
-            _ => panic!("Expected ToolUse, got {:?}", event.entry_type),
+            _ => panic!(
+                "Expected ToolUse as first event, got {:?}",
+                events[0].entry_type
+            ),
+        }
+
+        // Second event: ToolResult
+        match &events[1].entry_type {
+            SessionEntryType::ToolResult {
+                tool_id,
+                content,
+                is_error,
+            } => {
+                assert_eq!(tool_id, "call_abc123");
+                assert!(content.contains("file1.txt"));
+                assert!(!is_error, "Status 'completed' should not be an error");
+            }
+            _ => panic!(
+                "Expected ToolResult as second event, got {:?}",
+                events[1].entry_type
+            ),
+        }
+    }
+
+    #[test]
+    fn test_parse_shell_call_without_output_emits_only_tool_use() {
+        let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let json = make_shell_call_no_output("ls -la");
+
+        let events = watcher.parse_entry(200, &json).expect("Should parse");
+
+        // LocalShellCall without output should produce only one event: ToolUse
+        assert_eq!(
+            events.len(),
+            1,
+            "LocalShellCall without output should produce one event"
+        );
+
+        match &events[0].entry_type {
+            SessionEntryType::ToolUse {
+                tool_name,
+                tool_id,
+                args,
+            } => {
+                assert_eq!(tool_name, "Bash");
+                assert_eq!(tool_id, &Some("call_xyz789".to_string()));
+                assert_eq!(args.get("command").unwrap(), "ls -la");
+                assert_eq!(args.get("status").unwrap(), "in_progress");
+            }
+            _ => panic!("Expected ToolUse, got {:?}", events[0].entry_type),
+        }
+    }
+
+    #[test]
+    fn test_parse_shell_call_failed_emits_error_tool_result() {
+        let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let json = make_shell_call_failed("cat /nonexistent", "No such file or directory");
+
+        let events = watcher.parse_entry(200, &json).expect("Should parse");
+
+        // LocalShellCall with output (even failed) should produce two events
+        assert_eq!(
+            events.len(),
+            2,
+            "Failed LocalShellCall with output should produce two events"
+        );
+
+        // First event: ToolUse
+        match &events[0].entry_type {
+            SessionEntryType::ToolUse { tool_name, .. } => {
+                assert_eq!(tool_name, "Bash");
+            }
+            _ => panic!("Expected ToolUse as first event"),
+        }
+
+        // Second event: ToolResult with is_error = true
+        match &events[1].entry_type {
+            SessionEntryType::ToolResult {
+                tool_id,
+                content,
+                is_error,
+            } => {
+                assert_eq!(tool_id, "call_err456");
+                assert!(content.contains("No such file or directory"));
+                assert!(*is_error, "Failed status should produce is_error = true");
+            }
+            _ => panic!(
+                "Expected ToolResult as second event, got {:?}",
+                events[1].entry_type
+            ),
         }
     }
 
@@ -564,16 +772,18 @@ mod tests {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_function_call("Read", r#"{"path": "test.txt"}"#);
 
-        let event = watcher.parse_entry(300, &json).expect("Should parse");
+        let events = watcher.parse_entry(300, &json).expect("Should parse");
+        assert_eq!(events.len(), 1, "FunctionCall should produce one event");
+        let event = &events[0];
 
-        match event.entry_type {
+        match &event.entry_type {
             SessionEntryType::ToolUse {
                 tool_name,
                 tool_id,
                 args,
             } => {
                 assert_eq!(tool_name, "Read");
-                assert_eq!(tool_id, Some("call_def456".to_string()));
+                assert_eq!(tool_id, &Some("call_def456".to_string()));
                 assert!(args.get("path").is_some());
             }
             _ => panic!("Expected ToolUse, got {:?}", event.entry_type),
@@ -647,22 +857,22 @@ mod tests {
         let mut rx = watcher.start(false).await.expect("Failed to start");
 
         // Write multiple entries at once
+        // Note: make_shell_call produces 2 events (ToolUse + ToolResult), so 5 entries = 6 events
         let entries = vec![
-            make_session_meta(),
-            make_message("user", "Message 1"),
-            make_message("assistant", "Response 1"),
-            make_shell_call("ls", "files"),
-            make_message("assistant", "Done!"),
+            make_session_meta(),                     // 1 event
+            make_message("user", "Message 1"),       // 1 event
+            make_message("assistant", "Response 1"), // 1 event
+            make_shell_call("ls", "files"),          // 2 events (ToolUse + ToolResult)
+            make_message("assistant", "Done!"),      // 1 event
         ];
 
         let content = entries.join("\n") + "\n";
-        fs::write(&session_path, content)
-            .await
-            .expect("Failed to write");
+        fs::write(&session_path, content).await.expect("Failed to write");
 
-        // Should receive all entries
+        // Should receive all events (5 entries but 6 events due to shell call with output)
+        let expected_events = 6;
         let mut received = 0;
-        while received < 5 {
+        while received < expected_events {
             match timeout(Duration::from_secs(2), rx.recv()).await {
                 Ok(Some(_)) => received += 1,
                 Ok(None) => panic!("Channel closed after {} events", received),
@@ -670,7 +880,7 @@ mod tests {
             }
         }
 
-        assert_eq!(received, 5);
+        assert_eq!(received, expected_events);
         watcher.stop().await.expect("Failed to stop");
     }
 
@@ -680,10 +890,7 @@ mod tests {
         let session_path = temp_dir.path().join("session.rollout.jsonl");
 
         // Create file with existing entries
-        let entries = vec![
-            make_session_meta(),
-            make_message("user", "Old message"),
-        ];
+        let entries = vec![make_session_meta(), make_message("user", "Old message")];
         fs::write(&session_path, entries.join("\n") + "\n")
             .await
             .expect("Failed to write");

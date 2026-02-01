@@ -153,7 +153,10 @@ impl SessionFileEvent {
     pub fn is_thinking(&self) -> bool {
         matches!(
             &self.entry_type,
-            SessionEntryType::AgentMessage { is_thinking: true, .. }
+            SessionEntryType::AgentMessage {
+                is_thinking: true,
+                ..
+            }
         )
     }
 }
@@ -510,12 +513,7 @@ mod tests {
 
         for path in paths {
             let result = infer_agent_type_from_path(Path::new(path));
-            assert_eq!(
-                result,
-                AgentType::ClaudeCode,
-                "Failed for path: {}",
-                path
-            );
+            assert_eq!(result, AgentType::ClaudeCode, "Failed for path: {}", path);
         }
     }
 
@@ -603,7 +601,10 @@ mod tests {
         // First chunk: incomplete line
         let chunk1 = b"{\"type\":\"messa";
         let results1 = parser.parse_new_content(chunk1);
-        assert!(results1.is_empty(), "Incomplete line should not yield results");
+        assert!(
+            results1.is_empty(),
+            "Incomplete line should not yield results"
+        );
         assert!(parser.has_partial_line());
 
         // Second chunk: completes the line
