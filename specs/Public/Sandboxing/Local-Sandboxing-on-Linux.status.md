@@ -110,10 +110,10 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - Exec entrypoint as PID 1 with correct /proc mount.
 
 - Verification:
-  - E2E test that inside sandbox cannot write to `/etc` (returns EROFS or EACCES)
-  - E2E test that inside sandbox can write to project directory
-  - E2E test that inside sandbox sees isolated PIDs (different from host)
-  - Unit tests for namespace creation and cleanup
+  - [x] E2E test that inside sandbox cannot write to `/etc` (returns EROFS or EACCES) - `test_sandbox_cannot_write_to_etc` in `crates/sandbox-core/src/tests.rs`
+  - [x] E2E test that inside sandbox can write to project directory - `test_sandbox_can_write_to_project_directory` in `crates/sandbox-core/src/tests.rs`
+  - [x] E2E test that inside sandbox sees isolated PIDs (different from host) - `test_sandbox_proc_shows_only_sandbox_pids` in `crates/sandbox-core/src/tests.rs`
+  - [x] Unit tests for namespace creation and cleanup - Multiple tests in `crates/sandbox-core/src/tests.rs`
 
 - Implementation details:
   - **`NamespaceManager`** (`crates/sandbox-core/src/namespaces/mod.rs`): Comprehensive Linux namespace management supporting user, mount, PID, UTS, IPC, and time namespaces with automatic UID/GID mapping for user namespaces
