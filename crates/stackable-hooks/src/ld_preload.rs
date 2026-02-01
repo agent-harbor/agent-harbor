@@ -723,4 +723,63 @@ mod stub_dispatchers {
             call_next!(fd, msg, flags)
         }
     }
+
+    // Wait family stubs - needed for CommandEnd event tracking in ah-command-trace-shim
+    crate::hook! {
+        priority: STUB_PRIORITY,
+        unsafe fn wait(status: *mut libc::c_int) -> libc::pid_t
+            => __stackable_stub_wait {
+            call_next!(status)
+        }
+    }
+
+    crate::hook! {
+        priority: STUB_PRIORITY,
+        unsafe fn waitpid(
+            pid: libc::pid_t,
+            status: *mut libc::c_int,
+            options: libc::c_int
+        ) -> libc::pid_t => __stackable_stub_waitpid {
+            call_next!(pid, status, options)
+        }
+    }
+
+    crate::hook! {
+        priority: STUB_PRIORITY,
+        unsafe fn wait4(
+            pid: libc::pid_t,
+            status: *mut libc::c_int,
+            options: libc::c_int,
+            rusage: *mut libc::rusage
+        ) -> libc::pid_t => __stackable_stub_wait4 {
+            call_next!(pid, status, options, rusage)
+        }
+    }
+
+    crate::hook! {
+        priority: STUB_PRIORITY,
+        unsafe fn waitid(
+            idtype: libc::idtype_t,
+            id: libc::id_t,
+            infop: *mut libc::siginfo_t,
+            options: libc::c_int
+        ) -> libc::c_int => __stackable_stub_waitid {
+            call_next!(idtype, id, infop, options)
+        }
+    }
+
+    // Exit stubs - needed for self-reporting CommandEnd in ah-command-trace-shim
+    crate::hook! {
+        priority: STUB_PRIORITY,
+        unsafe fn exit(status: libc::c_int) -> ! => __stackable_stub_exit {
+            call_next!(status)
+        }
+    }
+
+    crate::hook! {
+        priority: STUB_PRIORITY,
+        unsafe fn _exit(status: libc::c_int) -> ! => __stackable_stub__exit {
+            call_next!(status)
+        }
+    }
 }
