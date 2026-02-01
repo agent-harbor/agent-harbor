@@ -4,12 +4,14 @@
 //! Agent Output Pattern Matching for Terminal Line Mapping
 //!
 //! This module provides agent-specific pattern matchers that identify tool execution
-//! boundaries in terminal output. Different AI coding agents display tool executions
-//! in recognizable patterns, and these matchers help:
+//! boundaries and agent messages in terminal output. Different AI coding agents display
+//! tool executions and messages in recognizable patterns, and these matchers help:
 //!
 //! 1. **Find tool execution start**: Identify the first on-screen line for a tool execution
 //! 2. **Find indicator position**: Determine where to place snapshot indicators
 //!    (preferring empty lines after output)
+//! 3. **Detect agent messages**: Identify text the agent displays to explain its reasoning
+//! 4. **Extract message content**: Get clean text from agent messages (stripping ANSI codes)
 //!
 //! # Agent Output Patterns
 //!
@@ -51,14 +53,30 @@
 //! The matchers are used by the SessionViewer to determine optimal placement of snapshot
 //! indicators in the gutter, creating a clear visual association between snapshots and
 //! the tool executions that triggered them.
+//!
+//! # Agent Message Detection
+//!
+//! Agent messages are the text that an agent displays to explain its reasoning
+//! (e.g., "I'll create a file for you", "Let me search for that function").
+//! Without capturing agent messages, the `ObservedEventTimeline` only contains
+//! tool executions but misses the agent's explanations, making forked sessions
+//! feel incomplete.
+//!
+//! Each agent has distinct patterns for messages vs tool output:
+//! - **Claude Code**: Messages start with ⏺ (activity indicator) or appear without tool prefixes
+//! - **Codex**: Messages appear between `shell>` prompts
+//! - **Goose**: Messages appear between `developer__*` tool blocks
 
 pub mod claude_code;
 pub mod codex;
 pub mod goose;
 
+mod text_utils;
+
 pub use claude_code::ClaudeCodeOutputMatcher;
 pub use codex::CodexOutputMatcher;
 pub use goose::GooseOutputMatcher;
+pub use text_utils::{MessageBuffer, strip_ansi_codes};
 
 use ah_core::observed_events::AgentType;
 use ah_recorder::{LineIndex, TerminalState};
@@ -158,6 +176,81 @@ pub trait AgentOutputMatcher: Send + Sync {
         tool_start_line: LineIndex,
         snapshot_line: LineIndex,
     ) -> LineIndex;
+
+    /// Check if a line is an agent message (not tool output or tool invocation).
+    ///
+    /// Agent messages are the text the agent displays to explain its reasoning,
+    /// such as "I'll create a file for you" or "Let me search for that function".
+    /// This method distinguishes agent messages from:
+    /// - Tool invocation lines (detected by `is_tool_start`)
+    /// - Tool output lines (indented content, command results)
+    /// - Tool completion lines (detected by `is_tool_end`)
+    /// - Empty lines
+    ///
+    /// # Arguments
+    ///
+    /// * `line_content` - The text content of the terminal line (may contain ANSI codes)
+    ///
+    /// # Returns
+    ///
+    /// * `true` - If this line is an agent message
+    /// * `false` - If this line is tool-related content or empty
+    ///
+    /// # Implementation Notes
+    ///
+    /// Each agent has distinct patterns:
+    /// - **Claude Code**: Messages start with ⏺ or appear without tool prefixes (✦/✓/✗)
+    /// - **Codex**: Messages appear as text without `shell>` or `python>` prefixes
+    /// - **Goose**: Messages appear without `developer__*:` prefixes
+    fn is_agent_message(&self, line_content: &str) -> bool;
+
+    /// Extract clean message content from an agent message line.
+    ///
+    /// This method removes:
+    /// - ANSI escape codes (colors, cursor movement, etc.)
+    /// - Agent-specific prefixes (like ⏺ for Claude Code)
+    /// - Leading/trailing whitespace
+    ///
+    /// # Arguments
+    ///
+    /// * `line_content` - The raw text content of the terminal line
+    ///
+    /// # Returns
+    ///
+    /// * `Some(String)` - The clean message text if this is an agent message
+    /// * `None` - If this is not an agent message
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let matcher = ClaudeCodeOutputMatcher::new();
+    /// assert_eq!(
+    ///     matcher.extract_message_content("⏺ I'll create the file."),
+    ///     Some("I'll create the file.".to_string())
+    /// );
+    /// ```
+    fn extract_message_content(&self, line_content: &str) -> Option<String>;
+
+    /// Check if a line is tool output (indented content, command results, etc.).
+    ///
+    /// This helps distinguish between:
+    /// - Agent messages (the agent's explanatory text)
+    /// - Tool output (results from tool execution)
+    ///
+    /// Tool output typically appears:
+    /// - Indented under tool invocations
+    /// - After command prompts
+    /// - Between tool start and tool end markers
+    ///
+    /// # Arguments
+    ///
+    /// * `line_content` - The text content of the terminal line
+    ///
+    /// # Returns
+    ///
+    /// * `true` - If this line appears to be tool output
+    /// * `false` - If this line is not tool output
+    fn is_tool_output(&self, line_content: &str) -> bool;
 }
 
 /// Get an output matcher for the given agent type.
