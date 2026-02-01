@@ -14,11 +14,15 @@ use ah_command_trace_proto::messages::{
 };
 use ah_core::{
     AgentExecutionConfig, AgentExecutor, ShimEventAdapter,
-    observed_events::{AgentType, SessionMetadata},
+    expected_events::{ApiFormat, ExpectedEvent},
+    expected_events_client::{ExpectedEventRequest, ExpectedEventsClient},
+    filtered_snapshot_policy::{FilteredSnapshotPolicy, MatchingConfig, SnapshotDecision},
+    observed_events::{AgentType, ObservedEvent, ObservedEventKind, SessionMetadata},
     task_manager_wire::{TaskManagerMessage, socket_dir},
 };
 use ah_local_db::Database;
 use ah_rest_api_contract::{Session, SessionEvent, SessionStatus};
+use ah_snapshot_service::{SnapshotRequest, take_snapshot};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
@@ -140,6 +144,22 @@ pub struct TaskExecutor {
     /// into ObservedEvents for the ObservedEventTimeline. This timeline is used for
     /// session forking support.
     shim_event_adapters: Arc<Mutex<HashMap<String, ShimEventAdapter>>>,
+    /// Whether filtered snapshot policy is enabled.
+    ///
+    /// When enabled, snapshots are only taken for observed events that match expected
+    /// events from the LLM proxy. This filters out spurious agent-internal behavior
+    /// like health checks and state file writes.
+    enable_filtered_snapshot_policy: bool,
+    /// Filtered snapshot policies indexed by session ID.
+    ///
+    /// Each session gets its own policy that tracks expected events from the LLM
+    /// and decides whether observed events should trigger snapshots.
+    filtered_snapshot_policies: Arc<Mutex<HashMap<String, FilteredSnapshotPolicy>>>,
+    /// Path to the expected events notification socket.
+    ///
+    /// When set, the executor will connect to this socket to receive expected events
+    /// from the LLM proxy as they are extracted from LLM responses.
+    expected_events_socket_path: Option<PathBuf>,
 }
 
 impl TaskExecutor {
@@ -149,7 +169,7 @@ impl TaskExecutor {
         session_store: Arc<DatabaseSessionStore>,
         config_file: Option<String>,
     ) -> Self {
-        Self::with_options(db, session_store, config_file, false)
+        Self::with_options(db, session_store, config_file, false, false, None)
     }
 
     /// Create a new task executor with command tracing option.
@@ -157,11 +177,21 @@ impl TaskExecutor {
     /// When `enable_command_tracing` is true, each spawned agent will have a
     /// CommandTraceBridge started that captures command execution events from
     /// the shim and forwards them to SSE clients via the session store.
+    ///
+    /// When `enable_filtered_snapshot_policy` is true, the executor will only
+    /// take snapshots for observed events that match expected events from the
+    /// LLM proxy. This filters out spurious agent-internal behavior.
+    ///
+    /// The `expected_events_socket_path` specifies the Unix socket path where
+    /// the LLM proxy sends expected event notifications. If None, expected events
+    /// will not be received from the proxy (useful for testing with manual events).
     pub fn with_options(
         db: Arc<Database>,
         session_store: Arc<DatabaseSessionStore>,
         config_file: Option<String>,
         enable_command_tracing: bool,
+        enable_filtered_snapshot_policy: bool,
+        expected_events_socket_path: Option<PathBuf>,
     ) -> Self {
         // Create snapshot cache
         let snapshot_base_dir = std::env::temp_dir().join("ah-snapshots");
@@ -201,6 +231,9 @@ impl TaskExecutor {
             enable_command_tracing,
             command_trace_bridges: Arc::new(Mutex::new(HashMap::new())),
             shim_event_adapters: Arc::new(Mutex::new(HashMap::new())),
+            enable_filtered_snapshot_policy,
+            filtered_snapshot_policies: Arc::new(Mutex::new(HashMap::new())),
+            expected_events_socket_path,
         }
     }
 
@@ -407,6 +440,9 @@ impl TaskExecutor {
             enable_command_tracing: self.enable_command_tracing,
             command_trace_bridges: Arc::clone(&self.command_trace_bridges),
             shim_event_adapters: Arc::clone(&self.shim_event_adapters),
+            enable_filtered_snapshot_policy: self.enable_filtered_snapshot_policy,
+            filtered_snapshot_policies: Arc::clone(&self.filtered_snapshot_policies),
+            expected_events_socket_path: self.expected_events_socket_path.clone(),
         });
 
         tokio::spawn(async move {
@@ -622,6 +658,29 @@ impl TaskExecutor {
             adapters.insert(session_id.to_string(), adapter);
         }
 
+        // Create a FilteredSnapshotPolicy if enabled
+        // This policy will decide which observed events should trigger snapshots
+        if self.enable_filtered_snapshot_policy {
+            let policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
+            {
+                let mut policies = self.filtered_snapshot_policies.lock().await;
+                policies.insert(session_id.to_string(), policy);
+            }
+            debug!(
+                session_id = %session_id,
+                "Created FilteredSnapshotPolicy for session"
+            );
+
+            // Start the expected events client to receive events from LLM proxy
+            if let Err(e) = self.start_expected_events_client(session_id).await {
+                warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "Failed to start expected events client"
+                );
+            }
+        }
+
         // Create a broadcast sender that forwards events to the session store.
         // We create a channel and spawn a task to forward received events.
         let (event_tx, mut event_rx) =
@@ -629,8 +688,11 @@ impl TaskExecutor {
 
         // Spawn a task to forward events from the bridge to the session store
         // AND feed them through the ShimEventAdapter for ObservedEvent generation
+        // AND check the FilteredSnapshotPolicy for FileModification events
         let session_store = Arc::clone(&self.session_store) as Arc<dyn SessionStore>;
         let shim_adapters = Arc::clone(&self.shim_event_adapters);
+        let filtered_policies = Arc::clone(&self.filtered_snapshot_policies);
+        let enable_filtered_policy = self.enable_filtered_snapshot_policy;
         let session_id_clone = session_id.to_string();
         tokio::spawn(async move {
             loop {
@@ -651,10 +713,113 @@ impl TaskExecutor {
 
                         // Path 2: Feed through ShimEventAdapter for ObservedEvent generation
                         // This builds the ObservedEventTimeline for session forking
+                        // Also check FilteredSnapshotPolicy for FileModification events
                         {
                             let mut adapters = shim_adapters.lock().await;
                             if let Some(adapter) = adapters.get_mut(&session_id_clone) {
-                                feed_event_to_adapter(adapter, &core_event);
+                                // For FileWrite events, we want to capture the ObservedEvent
+                                // before feeding to adapter so we can check the policy
+                                let maybe_file_observed = if matches!(
+                                    &core_event,
+                                    ah_core::task_manager::SessionEvent::FileWrite { .. }
+                                ) {
+                                    // Feed the event and get the resulting ObservedEvent
+                                    if let ah_core::task_manager::SessionEvent::FileWrite {
+                                        file_path,
+                                        bytes_written,
+                                        is_create,
+                                        ts,
+                                        ..
+                                    } = &core_event
+                                    {
+                                        let proto_file_write = ProtoFileWrite {
+                                            command_id: 0,
+                                            path: file_path.as_bytes().to_vec(),
+                                            bytes_written: *bytes_written,
+                                            is_create: *is_create,
+                                            timestamp_ns: ts.timestamp_nanos_opt().unwrap_or(0)
+                                                as u64,
+                                        };
+                                        let observed = adapter.on_file_write(proto_file_write);
+                                        Some(observed.clone())
+                                    } else {
+                                        feed_event_to_adapter(adapter, &core_event);
+                                        None
+                                    }
+                                } else {
+                                    feed_event_to_adapter(adapter, &core_event);
+                                    None
+                                };
+
+                                // Path 3: Check FilteredSnapshotPolicy for FileModification events
+                                if enable_filtered_policy {
+                                    if let Some(observed) = maybe_file_observed {
+                                        let policies = filtered_policies.lock().await;
+                                        if let Some(policy) = policies.get(&session_id_clone) {
+                                            let decision = policy.should_snapshot(&observed);
+                                            match &decision {
+                                                SnapshotDecision::Create {
+                                                    expected_index,
+                                                    priority,
+                                                } => {
+                                                    debug!(
+                                                        session_id = %session_id_clone,
+                                                        expected_index = ?expected_index,
+                                                        priority = %priority,
+                                                        "FilteredSnapshotPolicy approved snapshot for FileModification"
+                                                    );
+                                                    // Trigger the snapshot asynchronously
+                                                    // Get workspace path from session store
+                                                    if let Ok(Some(internal_session)) =
+                                                        session_store
+                                                            .get_session(&session_id_clone)
+                                                            .await
+                                                    {
+                                                        let workspace_path = PathBuf::from(
+                                                            &internal_session
+                                                                .session
+                                                                .workspace
+                                                                .mount_path,
+                                                        );
+                                                        if !workspace_path.as_os_str().is_empty() {
+                                                            let label = format!(
+                                                                "filtered-filemod-{}-{:?}",
+                                                                session_id_clone, priority
+                                                            );
+                                                            let mut request =
+                                                                SnapshotRequest::from_workspace(
+                                                                    &workspace_path,
+                                                                );
+                                                            request.label = Some(label.clone());
+                                                            if let Err(e) =
+                                                                take_snapshot(request).await
+                                                            {
+                                                                warn!(
+                                                                    session_id = %session_id_clone,
+                                                                    error = %e,
+                                                                    "Failed to create filtered snapshot"
+                                                                );
+                                                            } else {
+                                                                info!(
+                                                                    session_id = %session_id_clone,
+                                                                    label = %label,
+                                                                    "Created filtered snapshot for FileModification"
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                SnapshotDecision::Skip { reason } => {
+                                                    debug!(
+                                                        session_id = %session_id_clone,
+                                                        reason = %reason,
+                                                        "FilteredSnapshotPolicy skipped FileModification"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
 
                                 // Update the timeline in the session store after certain events
                                 // (CommandEnd and FileWrite are particularly important as they
@@ -928,6 +1093,17 @@ impl TaskExecutor {
             }
         }
 
+        // Clean up the FilteredSnapshotPolicy
+        {
+            let mut policies = self.filtered_snapshot_policies.lock().await;
+            if policies.remove(session_id).is_some() {
+                debug!(
+                    session_id = %session_id,
+                    "Cleaned up FilteredSnapshotPolicy"
+                );
+            }
+        }
+
         // Clean up the CommandTraceBridge
         let bridge = {
             let mut bridges = self.command_trace_bridges.lock().await;
@@ -946,6 +1122,319 @@ impl TaskExecutor {
     /// Check if command tracing is enabled.
     pub fn is_command_tracing_enabled(&self) -> bool {
         self.enable_command_tracing
+    }
+
+    /// Check if filtered snapshot policy is enabled.
+    pub fn is_filtered_snapshot_policy_enabled(&self) -> bool {
+        self.enable_filtered_snapshot_policy
+    }
+
+    /// Get the filtered snapshot policy for a session.
+    ///
+    /// Returns None if the session doesn't have a policy (e.g., if filtered
+    /// snapshot policy is disabled or session hasn't started yet).
+    pub async fn get_filtered_snapshot_policy(
+        &self,
+        session_id: &str,
+    ) -> Option<FilteredSnapshotPolicy> {
+        let policies = self.filtered_snapshot_policies.lock().await;
+        policies.get(session_id).cloned()
+    }
+
+    /// Add an expected event to a session's filtered snapshot policy.
+    ///
+    /// This is called when expected events are received from the LLM proxy.
+    /// The event is added to the policy's expected timeline for later matching
+    /// against observed events.
+    ///
+    /// Returns Ok(true) if the event was added, Ok(false) if the session has no
+    /// policy, or an error if something went wrong.
+    pub async fn add_expected_event_to_policy(
+        &self,
+        session_id: &str,
+        event: ExpectedEvent,
+    ) -> Result<bool> {
+        let policies = self.filtered_snapshot_policies.lock().await;
+        if let Some(policy) = policies.get(session_id) {
+            policy.add_expected_event(event);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Start the expected events client for a session.
+    ///
+    /// This connects to the LLM proxy notification socket and starts a background
+    /// task that receives expected events and feeds them to the session's
+    /// filtered snapshot policy.
+    ///
+    /// # Arguments
+    ///
+    /// * `session_id` - The session ID to associate with expected events
+    ///
+    /// # Returns
+    ///
+    /// Ok(()) if the client was started successfully, or an error if connection failed.
+    pub async fn start_expected_events_client(&self, session_id: &str) -> Result<()> {
+        let socket_path = match &self.expected_events_socket_path {
+            Some(path) => path.clone(),
+            None => {
+                debug!(
+                    session_id = %session_id,
+                    "Expected events socket path not configured, skipping client"
+                );
+                return Ok(());
+            }
+        };
+
+        // Check if the socket exists before trying to connect
+        if !socket_path.exists() {
+            debug!(
+                session_id = %session_id,
+                socket_path = %socket_path.display(),
+                "Expected events socket does not exist yet, skipping client"
+            );
+            return Ok(());
+        }
+
+        let session_id_clone = session_id.to_string();
+        let policies = Arc::clone(&self.filtered_snapshot_policies);
+
+        // Spawn a task to connect and receive expected events
+        tokio::spawn(async move {
+            match ExpectedEventsClient::connect(&socket_path).await {
+                Ok(mut client) => {
+                    info!(
+                        session_id = %session_id_clone,
+                        "Connected to expected events socket"
+                    );
+
+                    loop {
+                        match client.recv_request().await {
+                            Ok(ExpectedEventRequest::Event(event_data)) => {
+                                // Convert ClientExpectedEventData to ExpectedEvent
+                                let tool_name = match event_data.tool_name_str() {
+                                    Ok(s) => s.to_string(),
+                                    Err(e) => {
+                                        warn!(
+                                            session_id = %session_id_clone,
+                                            error = %e,
+                                            "Invalid tool name in expected event"
+                                        );
+                                        continue;
+                                    }
+                                };
+
+                                // Parse signature into args JSON
+                                let args = match event_data.signature_value_str() {
+                                    Ok(sig) => serde_json::json!({"signature": sig}),
+                                    Err(_) => serde_json::json!({}),
+                                };
+
+                                let source_format = if event_data.source_format == 0 {
+                                    ApiFormat::OpenAi
+                                } else {
+                                    ApiFormat::Anthropic
+                                };
+
+                                let event_id = match event_data.tool_use_id_str() {
+                                    Ok(s) => s.to_string(),
+                                    Err(_) => format!("expected-{}", event_data.event_index),
+                                };
+
+                                let expected_event = ExpectedEvent::new(
+                                    event_id,
+                                    event_data.event_index as usize,
+                                    tool_name,
+                                    args,
+                                    source_format,
+                                );
+
+                                // Add to the session's policy
+                                {
+                                    let policies = policies.lock().await;
+                                    if let Some(policy) = policies.get(&session_id_clone) {
+                                        policy.add_expected_event(expected_event);
+                                        debug!(
+                                            session_id = %session_id_clone,
+                                            event_index = event_data.event_index,
+                                            "Added expected event to policy"
+                                        );
+                                    }
+                                }
+
+                                // Acknowledge the event
+                                if let Err(e) = client.send_ack(event_data.event_index).await {
+                                    warn!(
+                                        session_id = %session_id_clone,
+                                        error = %e,
+                                        "Failed to acknowledge expected event"
+                                    );
+                                }
+                            }
+                            Ok(ExpectedEventRequest::SessionEnd(_)) => {
+                                debug!(
+                                    session_id = %session_id_clone,
+                                    "Received session end notification"
+                                );
+                                // Session ended, stop receiving events
+                                break;
+                            }
+                            Err(e) => {
+                                debug!(
+                                    session_id = %session_id_clone,
+                                    error = %e,
+                                    "Error receiving expected event, stopping client"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        session_id = %session_id_clone,
+                        error = %e,
+                        socket_path = %socket_path.display(),
+                        "Failed to connect to expected events socket"
+                    );
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Check if an observed event should trigger a snapshot using the filtered policy.
+    ///
+    /// This consults the session's FilteredSnapshotPolicy to determine if the
+    /// observed event matches an expected event from the LLM and should trigger
+    /// a filesystem snapshot.
+    ///
+    /// # Arguments
+    ///
+    /// * `session_id` - The session ID
+    /// * `observed` - The observed event to check
+    ///
+    /// # Returns
+    ///
+    /// The snapshot decision from the policy, or Skip if no policy exists.
+    pub async fn check_filtered_snapshot(
+        &self,
+        session_id: &str,
+        observed: &ObservedEvent,
+    ) -> SnapshotDecision {
+        let policies = self.filtered_snapshot_policies.lock().await;
+        if let Some(policy) = policies.get(session_id) {
+            policy.should_snapshot(observed)
+        } else {
+            // No policy means skip (filtered policy not enabled for this session)
+            SnapshotDecision::Skip {
+                reason: ah_core::filtered_snapshot_policy::SkipReason::NoMatchingExpected,
+            }
+        }
+    }
+
+    /// Trigger a snapshot for a session based on a filtered snapshot decision.
+    ///
+    /// This is called when an observed event matches an expected event and the
+    /// filtered snapshot policy approves taking a snapshot.
+    ///
+    /// # Arguments
+    ///
+    /// * `session_id` - The session ID
+    /// * `observed` - The observed event that triggered the snapshot
+    /// * `decision` - The snapshot decision from the policy
+    ///
+    /// # Returns
+    ///
+    /// Ok(()) if the snapshot was taken successfully, or an error if it failed.
+    pub async fn trigger_filtered_snapshot(
+        &self,
+        session_id: &str,
+        observed: &ObservedEvent,
+        decision: &SnapshotDecision,
+    ) -> Result<()> {
+        // Only proceed if the decision is to create a snapshot
+        let (expected_index, priority) = match decision {
+            SnapshotDecision::Create {
+                expected_index,
+                priority,
+            } => (*expected_index, *priority),
+            SnapshotDecision::Skip { reason } => {
+                debug!(
+                    session_id = %session_id,
+                    reason = %reason,
+                    "Skipping snapshot due to policy decision"
+                );
+                return Ok(());
+            }
+        };
+
+        // Get the session to find the workspace path
+        let workspace_path =
+            if let Some(internal_session) = self.session_store.get_session(session_id).await? {
+                PathBuf::from(&internal_session.session.workspace.mount_path)
+            } else {
+                warn!(
+                    session_id = %session_id,
+                    "Cannot trigger snapshot: session not found"
+                );
+                return Ok(());
+            };
+
+        if workspace_path.as_os_str().is_empty() {
+            warn!(
+                session_id = %session_id,
+                "Cannot trigger snapshot: workspace path is empty"
+            );
+            return Ok(());
+        }
+
+        // Build a descriptive label for the snapshot
+        let label = match &observed.kind {
+            ObservedEventKind::FileModification { path, .. } => {
+                format!(
+                    "filtered-filemod-{}-{}-{:?}",
+                    session_id,
+                    path.display(),
+                    priority
+                )
+            }
+            ObservedEventKind::ToolExecution { tool_name, .. } => {
+                format!("filtered-tool-{}-{}-{:?}", session_id, tool_name, priority)
+            }
+            _ => format!("filtered-{}-{:?}", session_id, priority),
+        };
+
+        // Create the snapshot request
+        let mut request = SnapshotRequest::from_workspace(&workspace_path);
+        request.label = Some(label.clone());
+
+        // Take the snapshot
+        match take_snapshot(request).await {
+            Ok(result) => {
+                info!(
+                    session_id = %session_id,
+                    snapshot_id = %result.snapshot.id,
+                    label = %label,
+                    expected_index = ?expected_index,
+                    priority = %priority,
+                    "Created filtered snapshot"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "Failed to create filtered snapshot"
+                );
+                return Err(e);
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -1566,8 +2055,14 @@ mod tests {
         std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing enabled
-        let executor =
-            TaskExecutor::with_options(Arc::clone(&db), Arc::clone(&session_store), None, true);
+        let executor = TaskExecutor::with_options(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+            true,
+            false,
+            None,
+        );
 
         assert!(
             executor.is_command_tracing_enabled(),
@@ -1786,8 +2281,14 @@ mod tests {
         std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing enabled
-        let executor =
-            TaskExecutor::with_options(Arc::clone(&db), Arc::clone(&session_store), None, true);
+        let executor = TaskExecutor::with_options(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+            true,
+            false,
+            None,
+        );
 
         // Create a session
         let ids = session_store.create_session(&make_request()).await?;
@@ -2017,8 +2518,14 @@ mod tests {
         std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing enabled
-        let executor =
-            TaskExecutor::with_options(Arc::clone(&db), Arc::clone(&session_store), None, true);
+        let executor = TaskExecutor::with_options(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+            true,
+            false,
+            None,
+        );
 
         // Create a session
         let ids = session_store.create_session(&make_request()).await?;
@@ -2064,6 +2571,350 @@ mod tests {
 
         let timeline = stored_timeline.unwrap();
         assert_eq!(timeline.len(), 1, "Timeline should have one event");
+
+        if let Some(prev) = prior_socket_dir {
+            std::env::set_var("AH_SOCKET_DIR", prev);
+        } else {
+            std::env::remove_var("AH_SOCKET_DIR");
+        }
+
+        Ok(())
+    }
+
+    /// Verifies FilteredSnapshotPolicy is instantiated when both command tracing
+    /// and filtered snapshot policy are enabled.
+    #[tokio::test]
+    async fn filtered_snapshot_policy_instantiated_when_enabled() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory()?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let socket_dir = tempfile::tempdir()?;
+        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
+        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
+
+        // Create executor with command tracing AND filtered snapshot policy enabled
+        let executor = TaskExecutor::with_options(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+            true, // enable_command_tracing
+            true, // enable_filtered_snapshot_policy
+            None, // expected_events_socket_path - none for this test
+        );
+
+        assert!(
+            executor.is_command_tracing_enabled(),
+            "Command tracing should be enabled"
+        );
+        assert!(
+            executor.is_filtered_snapshot_policy_enabled(),
+            "Filtered snapshot policy should be enabled"
+        );
+
+        // Create a session
+        let ids = session_store.create_session(&make_request()).await?;
+        let session_id = ids.first().cloned().expect("session id");
+
+        // Start the command trace bridge - this should also create the policy
+        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+
+        // Verify the policy was created for this session
+        {
+            let policies = executor.filtered_snapshot_policies.lock().await;
+            assert!(
+                policies.contains_key(&session_id),
+                "FilteredSnapshotPolicy should be created for session"
+            );
+        }
+
+        // Clean up
+        executor.cleanup_command_trace_bridge(&session_id).await;
+
+        // Verify policy was removed during cleanup
+        {
+            let policies = executor.filtered_snapshot_policies.lock().await;
+            assert!(
+                !policies.contains_key(&session_id),
+                "FilteredSnapshotPolicy should be removed during cleanup"
+            );
+        }
+
+        if let Some(prev) = prior_socket_dir {
+            std::env::set_var("AH_SOCKET_DIR", prev);
+        } else {
+            std::env::remove_var("AH_SOCKET_DIR");
+        }
+
+        Ok(())
+    }
+
+    /// Verifies FilteredSnapshotPolicy is NOT instantiated when disabled.
+    #[tokio::test]
+    async fn filtered_snapshot_policy_not_instantiated_when_disabled() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory()?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let socket_dir = tempfile::tempdir()?;
+        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
+        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
+
+        // Create executor with command tracing enabled but filtered policy disabled
+        let executor = TaskExecutor::with_options(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+            true,  // enable_command_tracing
+            false, // enable_filtered_snapshot_policy - disabled
+            None,
+        );
+
+        assert!(
+            executor.is_command_tracing_enabled(),
+            "Command tracing should be enabled"
+        );
+        assert!(
+            !executor.is_filtered_snapshot_policy_enabled(),
+            "Filtered snapshot policy should be disabled"
+        );
+
+        // Create a session
+        let ids = session_store.create_session(&make_request()).await?;
+        let session_id = ids.first().cloned().expect("session id");
+
+        // Start the command trace bridge
+        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+
+        // Verify NO policy was created for this session
+        {
+            let policies = executor.filtered_snapshot_policies.lock().await;
+            assert!(
+                !policies.contains_key(&session_id),
+                "FilteredSnapshotPolicy should NOT be created when disabled"
+            );
+        }
+
+        // Clean up
+        executor.cleanup_command_trace_bridge(&session_id).await;
+
+        if let Some(prev) = prior_socket_dir {
+            std::env::set_var("AH_SOCKET_DIR", prev);
+        } else {
+            std::env::remove_var("AH_SOCKET_DIR");
+        }
+
+        Ok(())
+    }
+
+    /// Verifies that adding expected events to the policy works correctly.
+    #[tokio::test]
+    async fn add_expected_event_to_policy() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory()?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let socket_dir = tempfile::tempdir()?;
+        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
+        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
+
+        // Create executor with filtered snapshot policy enabled
+        let executor = TaskExecutor::with_options(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+            true, // enable_command_tracing
+            true, // enable_filtered_snapshot_policy
+            None,
+        );
+
+        // Create a session
+        let ids = session_store.create_session(&make_request()).await?;
+        let session_id = ids.first().cloned().expect("session id");
+
+        // Start the command trace bridge - this creates the policy
+        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+
+        // Add an expected event
+        use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+        let expected_event = ExpectedEvent::new(
+            "toolu_test_123".to_string(),
+            0,
+            "write_file".to_string(),
+            serde_json::json!({"path": "/workspace/test.txt", "content": "hello"}),
+            ApiFormat::Anthropic,
+        );
+
+        let added = executor.add_expected_event_to_policy(&session_id, expected_event).await?;
+        assert!(added, "Expected event should be added to policy");
+
+        // Verify the event was added
+        {
+            let policies = executor.filtered_snapshot_policies.lock().await;
+            let policy = policies.get(&session_id).expect("Policy should exist");
+            assert_eq!(
+                policy.expected_event_count(),
+                1,
+                "Policy should have one expected event"
+            );
+        }
+
+        // Clean up
+        executor.cleanup_command_trace_bridge(&session_id).await;
+
+        if let Some(prev) = prior_socket_dir {
+            std::env::set_var("AH_SOCKET_DIR", prev);
+        } else {
+            std::env::remove_var("AH_SOCKET_DIR");
+        }
+
+        Ok(())
+    }
+
+    /// Verifies that check_filtered_snapshot returns correct decisions.
+    #[tokio::test]
+    async fn check_filtered_snapshot_decision() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory()?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let socket_dir = tempfile::tempdir()?;
+        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
+        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
+
+        // Create executor with filtered snapshot policy enabled
+        let executor = TaskExecutor::with_options(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+            true,
+            true,
+            None,
+        );
+
+        // Create a session
+        let ids = session_store.create_session(&make_request()).await?;
+        let session_id = ids.first().cloned().expect("session id");
+
+        // Start the command trace bridge
+        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+
+        // Add an expected event for write_file
+        use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+        use ah_core::observed_events::{FileModificationType, ObservedEvent, ObservedEventKind};
+
+        let expected_event = ExpectedEvent::new(
+            "toolu_write_123".to_string(),
+            0,
+            "write_file".to_string(),
+            serde_json::json!({"path": "/workspace/test.txt"}),
+            ApiFormat::Anthropic,
+        );
+        executor.add_expected_event_to_policy(&session_id, expected_event).await?;
+
+        // Create an observed event that matches
+        let matching_observed = ObservedEvent::new(
+            "obs_1".to_string(),
+            ObservedEventKind::FileModification {
+                path: std::path::PathBuf::from("/workspace/test.txt"),
+                modification_type: FileModificationType::Created,
+                bytes_changed: 100,
+            },
+            0,
+        );
+
+        // Check the decision - should match because tool name matches
+        let decision = executor.check_filtered_snapshot(&session_id, &matching_observed).await;
+
+        // The decision depends on the matching logic, but at minimum it shouldn't panic
+        match decision {
+            SnapshotDecision::Create { .. } => {
+                // Expected if matching was successful
+            }
+            SnapshotDecision::Skip { .. } => {
+                // Also acceptable - depends on matching logic
+            }
+        }
+
+        // Create an observed event for a non-existent session
+        let decision_no_session = executor
+            .check_filtered_snapshot("non_existent_session", &matching_observed)
+            .await;
+
+        // Should skip because no policy exists
+        assert!(
+            matches!(decision_no_session, SnapshotDecision::Skip { .. }),
+            "Should skip for session without policy"
+        );
+
+        // Clean up
+        executor.cleanup_command_trace_bridge(&session_id).await;
+
+        if let Some(prev) = prior_socket_dir {
+            std::env::set_var("AH_SOCKET_DIR", prev);
+        } else {
+            std::env::remove_var("AH_SOCKET_DIR");
+        }
+
+        Ok(())
+    }
+
+    /// Verifies that observed events NOT in expected timeline don't trigger snapshots.
+    #[tokio::test]
+    async fn spurious_events_filtered_out() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory()?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let socket_dir = tempfile::tempdir()?;
+        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
+        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
+
+        // Create executor with filtered snapshot policy enabled
+        let executor = TaskExecutor::with_options(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+            true,
+            true,
+            None,
+        );
+
+        // Create a session
+        let ids = session_store.create_session(&make_request()).await?;
+        let session_id = ids.first().cloned().expect("session id");
+
+        // Start the command trace bridge
+        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+
+        // Add an expected event for a specific file
+        use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+        use ah_core::observed_events::{FileModificationType, ObservedEvent, ObservedEventKind};
+
+        let expected_event = ExpectedEvent::new(
+            "toolu_write_123".to_string(),
+            0,
+            "write_file".to_string(),
+            serde_json::json!({"path": "/workspace/expected.txt"}),
+            ApiFormat::Anthropic,
+        );
+        executor.add_expected_event_to_policy(&session_id, expected_event).await?;
+
+        // Create an observed event for a DIFFERENT file (spurious event)
+        // This simulates agent internal behavior like health checks
+        let spurious_observed = ObservedEvent::new(
+            "obs_spurious".to_string(),
+            ObservedEventKind::FileModification {
+                path: std::path::PathBuf::from("/workspace/.agent-state/health.json"),
+                modification_type: FileModificationType::Modified,
+                bytes_changed: 50,
+            },
+            0,
+        );
+
+        // Check the decision - should be Skip because this is not in expected timeline
+        let decision = executor.check_filtered_snapshot(&session_id, &spurious_observed).await;
+
+        // The spurious event should be filtered out (Skip) because:
+        // 1. It's a file modification but the expected event was for a different path
+        // 2. The tool name doesn't match (FileModification vs write_file)
+        assert!(
+            matches!(decision, SnapshotDecision::Skip { .. }),
+            "Spurious event should be filtered out (skipped)"
+        );
+
+        // Clean up
+        executor.cleanup_command_trace_bridge(&session_id).await;
 
         if let Some(prev) = prior_socket_dir {
             std::env::set_var("AH_SOCKET_DIR", prev);

@@ -175,6 +175,7 @@ impl MatchingConfig {
 /// This type uses internal synchronization via `Arc<RwLock<...>>` for the
 /// expected timeline, allowing safe concurrent access from multiple threads.
 /// The policy itself maintains minimal mutable state (enabled flag and config).
+#[derive(Clone)]
 pub struct FilteredSnapshotPolicy {
     /// Expected events from LLM responses (via proxy)
     expected_timeline: Arc<RwLock<ExpectedEventTimeline>>,
