@@ -4,8 +4,8 @@
  *
  * SessionCard ViewModel Tests
  *
- * Comprehensive test suite for session card display logic covering:
- * - Status icon/color mapping for all session statuses
+ * Comprehensive test suite for session card state logic covering:
+ * - Session status enum (state only - View layer handles display mapping)
  * - Prompt truncation at 60-character boundary
  * - Repository name extraction from Git URLs
  * - Date formatting
@@ -13,6 +13,10 @@
  * - Branch display text
  * - Focus/selection state
  * - Edge cases (empty events, missing fields, very long prompts)
+ *
+ * **Architecture Note**: ViewModels expose state as ENUMS, not display values.
+ * Display mapping (status → icons/colors) is tested via Storybook stories
+ * for the SessionCardView component. These tests only verify enum state.
  *
  * Pure unit tests — no browser, DOM, or SolidJS needed.
  */
@@ -22,7 +26,6 @@ import {
   SessionCardVM,
   type SessionCardVMConfig,
   type SessionCardViewProps,
-  getStatusDisplayInfo,
   truncatePrompt,
   formatSessionDate,
   getRepoName,
@@ -88,91 +91,51 @@ function createTestConfig(overrides?: Partial<SessionCardVMConfig>): SessionCard
 
 describe('SessionCard ViewModel Tests', () => {
   // ---------------------------------------------------------------------------
-  // Status display mapping
+  // Session status (enum only - View layer handles display mapping)
   // ---------------------------------------------------------------------------
-  describe('Status Display Mapping', () => {
-    it('test_status_running: maps running status to green dot', () => {
-      const info = getStatusDisplayInfo('running');
-      expect(info.icon).toBe('●');
-      expect(info.color).toBe('text-green-600');
-      expect(info.bg).toBe('bg-green-50');
+  describe('Session Status', () => {
+    // NOTE: Display mapping (status → icons/colors) is tested via Storybook
+    // stories for the SessionCardView component. ViewModel tests only verify
+    // that the enum value is correctly exposed.
+
+    it('test_vm_session_status_running: returns running enum value', () => {
+      const vm = new SessionCardVM(createTestConfig({ sessionStatus: 'running' }));
+      expect(vm.sessionStatus).toBe('running');
     });
 
-    it('test_status_queued: maps queued status to yellow dot', () => {
-      const info = getStatusDisplayInfo('queued');
-      expect(info.icon).toBe('●');
-      expect(info.color).toBe('text-yellow-600');
-      expect(info.bg).toBe('bg-yellow-50');
+    it('test_vm_session_status_queued: returns queued enum value', () => {
+      const vm = new SessionCardVM(createTestConfig({ sessionStatus: 'queued' }));
+      expect(vm.sessionStatus).toBe('queued');
     });
 
-    it('test_status_provisioning: maps provisioning status to blue dot', () => {
-      const info = getStatusDisplayInfo('provisioning');
-      expect(info.icon).toBe('●');
-      expect(info.color).toBe('text-blue-600');
-      expect(info.bg).toBe('bg-blue-50');
+    it('test_vm_session_status_completed: returns completed enum value', () => {
+      const vm = new SessionCardVM(createTestConfig({ sessionStatus: 'completed' }));
+      expect(vm.sessionStatus).toBe('completed');
     });
 
-    it('test_status_paused: maps paused status to orange pause icon', () => {
-      const info = getStatusDisplayInfo('paused');
-      expect(info.icon).toBe('⏸');
-      expect(info.color).toBe('text-orange-600');
-      expect(info.bg).toBe('bg-orange-50');
+    it('test_vm_session_status_failed: returns failed enum value', () => {
+      const vm = new SessionCardVM(createTestConfig({ sessionStatus: 'failed' }));
+      expect(vm.sessionStatus).toBe('failed');
     });
 
-    it('test_status_pausing: maps pausing status to orange pause icon', () => {
-      const info = getStatusDisplayInfo('pausing');
-      expect(info.icon).toBe('⏸');
-      expect(info.color).toBe('text-orange-600');
-      expect(info.bg).toBe('bg-orange-50');
-    });
-
-    it('test_status_resuming: maps resuming status to blue dot', () => {
-      const info = getStatusDisplayInfo('resuming');
-      expect(info.icon).toBe('●');
-      expect(info.color).toBe('text-blue-600');
-      expect(info.bg).toBe('bg-blue-50');
-    });
-
-    it('test_status_stopping: maps stopping status to red stop icon', () => {
-      const info = getStatusDisplayInfo('stopping');
-      expect(info.icon).toBe('⏹');
-      expect(info.color).toBe('text-red-600');
-      expect(info.bg).toBe('bg-red-50');
-    });
-
-    it('test_status_stopped: maps stopped status to gray check', () => {
-      const info = getStatusDisplayInfo('stopped');
-      expect(info.icon).toBe('✓');
-      expect(info.color).toBe('text-gray-600');
-      expect(info.bg).toBe('bg-gray-50');
-    });
-
-    it('test_status_completed: maps completed status to gray check', () => {
-      const info = getStatusDisplayInfo('completed');
-      expect(info.icon).toBe('✓');
-      expect(info.color).toBe('text-gray-600');
-      expect(info.bg).toBe('bg-gray-50');
-    });
-
-    it('test_status_failed: maps failed status to red cross', () => {
-      const info = getStatusDisplayInfo('failed');
-      expect(info.icon).toBe('✗');
-      expect(info.color).toBe('text-red-600');
-      expect(info.bg).toBe('bg-red-50');
-    });
-
-    it('test_status_cancelled: maps cancelled status to red cross', () => {
-      const info = getStatusDisplayInfo('cancelled');
-      expect(info.icon).toBe('✗');
-      expect(info.color).toBe('text-red-600');
-      expect(info.bg).toBe('bg-red-50');
-    });
-
-    it('test_status_unknown: maps unknown status to gray question mark', () => {
-      const info = getStatusDisplayInfo('something-unexpected');
-      expect(info.icon).toBe('?');
-      expect(info.color).toBe('text-gray-600');
-      expect(info.bg).toBe('bg-gray-50');
+    it('test_vm_session_status_all_values: all valid statuses are returned correctly', () => {
+      const allStatuses = [
+        'running',
+        'queued',
+        'provisioning',
+        'paused',
+        'pausing',
+        'resuming',
+        'stopping',
+        'stopped',
+        'completed',
+        'failed',
+        'cancelled',
+      ];
+      for (const status of allStatuses) {
+        const vm = new SessionCardVM(createTestConfig({ sessionStatus: status }));
+        expect(vm.sessionStatus).toBe(status);
+      }
     });
   });
 
@@ -326,18 +289,6 @@ describe('SessionCard ViewModel Tests', () => {
       expect(vm.detailHref).toBe('/tasks/test-session-1');
     });
 
-    it('test_vm_status_icon_running: returns green dot for running', () => {
-      const vm = new SessionCardVM(createTestConfig({ sessionStatus: 'running' }));
-      expect(vm.statusIcon).toBe('●');
-      expect(vm.statusColor).toBe('text-green-600');
-    });
-
-    it('test_vm_status_icon_failed: returns red cross for failed', () => {
-      const vm = new SessionCardVM(createTestConfig({ sessionStatus: 'failed' }));
-      expect(vm.statusIcon).toBe('✗');
-      expect(vm.statusColor).toBe('text-red-600');
-    });
-
     it('test_vm_repo_name: extracts repo name from VCS URL', () => {
       const vm = new SessionCardVM(createTestConfig());
       expect(vm.repoName).toBe('project');
@@ -474,8 +425,8 @@ describe('SessionCard ViewModel Tests', () => {
       expect(props.truncatedPrompt).toBe('Short prompt');
       expect(props.detailHref).toBe('/tasks/session-abc');
       expect(props.sessionStatus).toBe('queued');
-      expect(props.statusIcon).toBe('●');
-      expect(props.statusColor).toBe('text-yellow-600');
+      // Note: statusIcon/statusColor are now View-layer responsibilities
+      // Display mapping is tested via Storybook stories for SessionCardView
       expect(props.repoName).toBe('myrepo');
       expect(props.branch).toBe('develop');
       expect(props.agentType).toBe('opencode');
@@ -510,13 +461,11 @@ describe('SessionCard ViewModel Tests', () => {
 
     it('test_vm_update_status: updates session status', () => {
       const vm = new SessionCardVM(createTestConfig({ sessionStatus: 'running' }));
-      expect(vm.statusIcon).toBe('●');
-      expect(vm.statusColor).toBe('text-green-600');
+      expect(vm.sessionStatus).toBe('running');
       expect(vm.showActivity).toBe(true);
 
       vm.update({ sessionStatus: 'completed' });
-      expect(vm.statusIcon).toBe('✓');
-      expect(vm.statusColor).toBe('text-gray-600');
+      expect(vm.sessionStatus).toBe('completed');
       expect(vm.showActivity).toBe(false);
     });
 
@@ -585,44 +534,8 @@ describe('SessionCard ViewModel Tests', () => {
       expect(vm.prompt).toBe('');
     });
 
-    it('test_edge_all_statuses_produce_valid_display: every status has icon and color', () => {
-      const allStatuses = [
-        'running',
-        'queued',
-        'provisioning',
-        'pausing',
-        'paused',
-        'resuming',
-        'stopping',
-        'stopped',
-        'completed',
-        'failed',
-        'cancelled',
-      ];
-
-      for (const status of allStatuses) {
-        const info = getStatusDisplayInfo(status);
-        expect(info.icon.length).toBeGreaterThan(0);
-        expect(info.color).toMatch(/^text-/);
-        expect(info.bg).toMatch(/^bg-/);
-      }
-    });
-
-    it('test_edge_status_display_consistency: VM statusIcon and statusColor match statusDisplayInfo', () => {
-      const statuses = ['running', 'queued', 'paused', 'completed', 'failed', 'stopping'];
-      for (const status of statuses) {
-        const vm = new SessionCardVM(createTestConfig({ sessionStatus: status }));
-        const expected = getStatusDisplayInfo(status);
-        expect(vm.statusIcon).toBe(expected.icon);
-        expect(vm.statusColor).toBe(expected.color);
-        expect(vm.statusDisplayInfo).toEqual(expected);
-      }
-    });
-
-    it('test_edge_pausing_status: pausing is treated like paused', () => {
-      const vm = new SessionCardVM(createTestConfig({ sessionStatus: 'pausing' }));
-      expect(vm.statusIcon).toBe('⏸');
-      expect(vm.statusColor).toBe('text-orange-600');
-    });
+    // Note: Status display mapping (status → icons/colors) is now a View-layer
+    // responsibility. See SessionStatusDisplay.ts and SessionCardView.stories.tsx
+    // for visual testing of these mappings.
   });
 });

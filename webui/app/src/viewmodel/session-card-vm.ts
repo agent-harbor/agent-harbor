@@ -5,9 +5,12 @@
  * SessionCard ViewModel
  *
  * Pure presentation ViewModel for the SessionCard component. Encapsulates all
- * display logic: status icon/color mapping, prompt truncation, repo name
- * extraction, branch display, date formatting, activity row computation, and
- * action button visibility.
+ * state logic: prompt truncation, repo name extraction, branch display, date
+ * formatting, activity row computation, and action button visibility.
+ *
+ * **Architecture Note**: ViewModels store state as ENUMS, not presentation values.
+ * The View layer (SessionCardView) maps `sessionStatus` to icons/colors via a
+ * View-layer helper (getStatusDisplay). This enables i18n and theme flexibility.
  *
  * **Architecture Pattern**: This is a pure ViewModel with no SolidJS or
  * framework dependencies. All calculations are synchronous and derive state
@@ -25,8 +28,7 @@
  *   canCancel: true,
  * });
  *
- * vm.statusIcon;       // '●'
- * vm.statusColor;      // 'text-green-600'
+ * vm.sessionStatus;    // 'running' (enum - View maps to icon/color)
  * vm.truncatedPrompt;  // 'Implement new auth...'
  * vm.showActivity;     // true
  * ```
@@ -35,63 +37,12 @@
 import type { Session, SessionStatus } from '~/lib/api';
 
 // =============================================================================
-// Status display configuration
-// =============================================================================
-
-/** Visual properties for a session status indicator. */
-export interface StatusDisplayInfo {
-  /** Unicode icon character for the status */
-  icon: string;
-  /** Tailwind CSS text color class for the icon */
-  color: string;
-  /** Tailwind CSS background color class for the status badge */
-  bg: string;
-}
-
-/**
- * Maps a session status to its visual representation (icon, color, background).
- *
- * The mapping follows these conventions:
- * - Green dot: actively running
- * - Yellow dot: queued/waiting
- * - Blue dot: provisioning or resuming
- * - Orange pause: paused/pausing
- * - Red stop: stopping
- * - Gray check: completed/stopped
- * - Red cross: failed/cancelled
- *
- * @param status - The session status to map
- * @returns Visual properties for the status indicator
- */
-export const getStatusDisplayInfo = (status: SessionStatus | string): StatusDisplayInfo => {
-  switch (status) {
-    case 'running':
-      return { icon: '●', color: 'text-green-600', bg: 'bg-green-50' };
-    case 'queued':
-      return { icon: '●', color: 'text-yellow-600', bg: 'bg-yellow-50' };
-    case 'provisioning':
-      return { icon: '●', color: 'text-blue-600', bg: 'bg-blue-50' };
-    case 'pausing':
-    case 'paused':
-      return { icon: '⏸', color: 'text-orange-600', bg: 'bg-orange-50' };
-    case 'resuming':
-      return { icon: '●', color: 'text-blue-600', bg: 'bg-blue-50' };
-    case 'stopping':
-      return { icon: '⏹', color: 'text-red-600', bg: 'bg-red-50' };
-    case 'stopped':
-    case 'completed':
-      return { icon: '✓', color: 'text-gray-600', bg: 'bg-gray-50' };
-    case 'failed':
-    case 'cancelled':
-      return { icon: '✗', color: 'text-red-600', bg: 'bg-red-50' };
-    default:
-      return { icon: '?', color: 'text-gray-600', bg: 'bg-gray-50' };
-  }
-};
-
-// =============================================================================
 // Pure helper functions
 // =============================================================================
+
+// NOTE: Status → display mapping (icons, colors, CSS classes) belongs in the View layer.
+// The ViewModel exposes only the enum value `sessionStatus: SessionStatus`.
+// See: components/task-feed/session/SessionStatusDisplay.ts for the View-layer mapping.
 
 /** Maximum number of characters shown in the prompt before truncation. */
 const PROMPT_TRUNCATION_LENGTH = 60;
@@ -206,14 +157,8 @@ export interface SessionCardViewProps {
 
   // -- Status display --
 
-  /** Current session status string (e.g. 'running', 'completed') */
+  /** Current session status (enum). View layer maps this to icons/colors. */
   sessionStatus: string;
-
-  /** Status indicator icon character */
-  statusIcon: string;
-
-  /** Tailwind CSS text color class for the status icon */
-  statusColor: string;
 
   // -- Metadata row --
 
@@ -374,24 +319,9 @@ export class SessionCardVM {
     return `/tasks/${this.config.session.id}`;
   }
 
-  /** Current session status (live, may differ from initial). */
+  /** Current session status (enum). View layer maps this to icons/colors. */
   get sessionStatus(): string {
     return this.config.sessionStatus;
-  }
-
-  /** Status indicator icon character. */
-  get statusIcon(): string {
-    return getStatusDisplayInfo(this.config.sessionStatus).icon;
-  }
-
-  /** Tailwind text color class for the status icon. */
-  get statusColor(): string {
-    return getStatusDisplayInfo(this.config.sessionStatus).color;
-  }
-
-  /** Status display info (icon, color, bg). */
-  get statusDisplayInfo(): StatusDisplayInfo {
-    return getStatusDisplayInfo(this.config.sessionStatus);
   }
 
   /** Repository display name extracted from the VCS URL. */
@@ -479,8 +409,6 @@ export class SessionCardVM {
       truncatedPrompt: this.truncatedPrompt,
       detailHref: this.detailHref,
       sessionStatus: this.sessionStatus,
-      statusIcon: this.statusIcon,
-      statusColor: this.statusColor,
       repoName: this.repoName,
       branch: this.branch,
       agentType: this.agentType,

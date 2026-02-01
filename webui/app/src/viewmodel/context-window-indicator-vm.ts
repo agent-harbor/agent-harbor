@@ -22,7 +22,7 @@
  * });
  *
  * indicator.percentage; // 30 (60000 / 200000 * 100)
- * indicator.color; // 'green'
+ * indicator.usageLevel; // 'low' (View maps to green color)
  * indicator.toggleExpanded(); // Show detailed tooltip
  * ```
  */
@@ -44,12 +44,16 @@ export interface ContextWindowConfig {
 }
 
 /**
- * Color coding for context window usage.
- * - green: 0-60% (safe usage)
- * - yellow: 60-80% (approaching limit)
- * - red: 80-100% (near or at limit)
+ * Usage level for context window usage.
+ *
+ * The ViewModel exposes semantic state (low/medium/high), not colors.
+ * The View layer maps these to visual properties (colors, icons).
+ *
+ * - low: 0-59% (safe usage)
+ * - medium: 60-79% (approaching limit)
+ * - high: 80-100% (near or at limit)
  */
-export type ContextWindowColor = 'green' | 'yellow' | 'red';
+export type ContextWindowUsageLevel = 'low' | 'medium' | 'high';
 
 /**
  * Breakdown of token usage for detailed tooltip.
@@ -153,18 +157,21 @@ export class ContextWindowIndicatorVM {
   }
 
   /**
-   * Determines color coding based on usage percentage.
+   * Determines usage level based on percentage.
+   *
+   * The ViewModel exposes semantic state, not colors.
+   * The View layer maps usageLevel to visual properties.
    *
    * Thresholds:
-   * - Green: 0-59% (inclusive)
-   * - Yellow: 60-79% (inclusive)
-   * - Red: 80-100% (inclusive)
+   * - low: 0-59% (inclusive)
+   * - medium: 60-79% (inclusive)
+   * - high: 80-100% (inclusive)
    */
-  get color(): ContextWindowColor {
+  get usageLevel(): ContextWindowUsageLevel {
     const pct = this.percentage;
-    if (pct >= 80) return 'red';
-    if (pct >= 60) return 'yellow';
-    return 'green';
+    if (pct >= 80) return 'high';
+    if (pct >= 60) return 'medium';
+    return 'low';
   }
 
   /**

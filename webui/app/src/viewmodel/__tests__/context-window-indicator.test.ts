@@ -6,10 +6,13 @@
  *
  * Comprehensive test suite for context window indicator functionality covering:
  * - Percentage calculation from token counts
- * - Color coding thresholds (green/yellow/red)
+ * - Usage level thresholds (low/medium/high) - View maps to colors
  * - Hover state transitions (collapsed ↔ expanded)
  * - Real-time updates from SSE streaming
  * - Cost accumulation tracking
+ *
+ * **Architecture Note**: ViewModels expose state as ENUMS (usageLevel), not
+ * colors. Display mapping (usageLevel → colors) is a View-layer responsibility.
  *
  * Pure unit tests - no browser or TestClock needed.
  */
@@ -122,131 +125,134 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
     });
   });
 
-  describe('Color Coding Thresholds', () => {
-    it('test_context_window_color_transitions: verifies color changes at threshold boundaries', () => {
-      // Test green zone (0-59%)
-      const green = new ContextWindowIndicatorVM(
+  describe('Usage Level Thresholds', () => {
+    // NOTE: The ViewModel exposes usageLevel (low/medium/high) as semantic state.
+    // The View layer maps these to colors (green/yellow/red).
+
+    it('test_context_window_usage_level_transitions: verifies level changes at threshold boundaries', () => {
+      // Test low zone (0-59%)
+      const low = new ContextWindowIndicatorVM(
         createTestConfig({
           maxTokens: 200000,
           inputTokens: 100000,
           outputTokens: 18000, // 59% (118000 / 200000)
         }),
       );
-      expect(green.percentage).toBe(59);
-      expect(green.color).toBe('green');
+      expect(low.percentage).toBe(59);
+      expect(low.usageLevel).toBe('low');
 
-      // Test yellow zone boundary (60%)
-      const yellowBoundary = new ContextWindowIndicatorVM(
+      // Test medium zone boundary (60%)
+      const mediumBoundary = new ContextWindowIndicatorVM(
         createTestConfig({
           maxTokens: 200000,
           inputTokens: 100000,
           outputTokens: 20000, // 60% (120000 / 200000)
         }),
       );
-      expect(yellowBoundary.percentage).toBe(60);
-      expect(yellowBoundary.color).toBe('yellow');
+      expect(mediumBoundary.percentage).toBe(60);
+      expect(mediumBoundary.usageLevel).toBe('medium');
 
-      // Test yellow zone (61-79%)
-      const yellow = new ContextWindowIndicatorVM(
+      // Test medium zone (61-79%)
+      const medium = new ContextWindowIndicatorVM(
         createTestConfig({
           maxTokens: 200000,
           inputTokens: 120000,
           outputTokens: 20000, // 70% (140000 / 200000)
         }),
       );
-      expect(yellow.percentage).toBe(70);
-      expect(yellow.color).toBe('yellow');
+      expect(medium.percentage).toBe(70);
+      expect(medium.usageLevel).toBe('medium');
 
-      // Test red zone boundary (80%)
-      const redBoundary = new ContextWindowIndicatorVM(
+      // Test high zone boundary (80%)
+      const highBoundary = new ContextWindowIndicatorVM(
         createTestConfig({
           maxTokens: 200000,
           inputTokens: 130000,
           outputTokens: 30000, // 80% (160000 / 200000)
         }),
       );
-      expect(redBoundary.percentage).toBe(80);
-      expect(redBoundary.color).toBe('red');
+      expect(highBoundary.percentage).toBe(80);
+      expect(highBoundary.usageLevel).toBe('high');
 
-      // Test red zone (81-100%)
-      const red = new ContextWindowIndicatorVM(
+      // Test high zone (81-100%)
+      const high = new ContextWindowIndicatorVM(
         createTestConfig({
           maxTokens: 200000,
           inputTokens: 150000,
           outputTokens: 40000, // 95% (190000 / 200000)
         }),
       );
-      expect(red.percentage).toBe(95);
-      expect(red.color).toBe('red');
+      expect(high.percentage).toBe(95);
+      expect(high.usageLevel).toBe('high');
     });
 
-    it('test_context_window_color_green_zone: verifies green for 0-59%', () => {
+    it('test_context_window_usage_level_low_zone: verifies low for 0-59%', () => {
       // Test at 0%
       const zero = new ContextWindowIndicatorVM(
         createTestConfig({ inputTokens: 0, outputTokens: 0 }),
       );
       expect(zero.percentage).toBe(0);
-      expect(zero.color).toBe('green');
+      expect(zero.usageLevel).toBe('low');
 
       // Test at 30%
       const mid = new ContextWindowIndicatorVM(
         createTestConfig({ inputTokens: 50000, outputTokens: 10000 }),
       );
       expect(mid.percentage).toBe(30);
-      expect(mid.color).toBe('green');
+      expect(mid.usageLevel).toBe('low');
 
       // Test at 59%
-      const high = new ContextWindowIndicatorVM(
+      const nearMedium = new ContextWindowIndicatorVM(
         createTestConfig({ inputTokens: 100000, outputTokens: 18000 }),
       );
-      expect(high.percentage).toBe(59);
-      expect(high.color).toBe('green');
+      expect(nearMedium.percentage).toBe(59);
+      expect(nearMedium.usageLevel).toBe('low');
     });
 
-    it('test_context_window_color_yellow_zone: verifies yellow for 60-79%', () => {
+    it('test_context_window_usage_level_medium_zone: verifies medium for 60-79%', () => {
       // Test at 60%
-      const low = new ContextWindowIndicatorVM(
+      const atBoundary = new ContextWindowIndicatorVM(
         createTestConfig({ inputTokens: 100000, outputTokens: 20000 }),
       );
-      expect(low.percentage).toBe(60);
-      expect(low.color).toBe('yellow');
+      expect(atBoundary.percentage).toBe(60);
+      expect(atBoundary.usageLevel).toBe('medium');
 
       // Test at 70%
       const mid = new ContextWindowIndicatorVM(
         createTestConfig({ inputTokens: 120000, outputTokens: 20000 }),
       );
       expect(mid.percentage).toBe(70);
-      expect(mid.color).toBe('yellow');
+      expect(mid.usageLevel).toBe('medium');
 
       // Test at 79%
-      const high = new ContextWindowIndicatorVM(
+      const nearHigh = new ContextWindowIndicatorVM(
         createTestConfig({ inputTokens: 130000, outputTokens: 28000 }),
       );
-      expect(high.percentage).toBe(79);
-      expect(high.color).toBe('yellow');
+      expect(nearHigh.percentage).toBe(79);
+      expect(nearHigh.usageLevel).toBe('medium');
     });
 
-    it('test_context_window_color_red_zone: verifies red for 80-100%', () => {
+    it('test_context_window_usage_level_high_zone: verifies high for 80-100%', () => {
       // Test at 80%
-      const low = new ContextWindowIndicatorVM(
+      const atBoundary = new ContextWindowIndicatorVM(
         createTestConfig({ inputTokens: 130000, outputTokens: 30000 }),
       );
-      expect(low.percentage).toBe(80);
-      expect(low.color).toBe('red');
+      expect(atBoundary.percentage).toBe(80);
+      expect(atBoundary.usageLevel).toBe('high');
 
       // Test at 90%
       const mid = new ContextWindowIndicatorVM(
         createTestConfig({ inputTokens: 150000, outputTokens: 30000 }),
       );
       expect(mid.percentage).toBe(90);
-      expect(mid.color).toBe('red');
+      expect(mid.usageLevel).toBe('high');
 
       // Test at 100%
-      const high = new ContextWindowIndicatorVM(
+      const full = new ContextWindowIndicatorVM(
         createTestConfig({ inputTokens: 150000, outputTokens: 50000 }),
       );
-      expect(high.percentage).toBe(100);
-      expect(high.color).toBe('red');
+      expect(full.percentage).toBe(100);
+      expect(full.usageLevel).toBe('high');
     });
   });
 
@@ -368,7 +374,7 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
 
       // Assert: Initial state
       expect(indicator.percentage).toBe(6); // (10000 + 2000) / 200000 = 6%
-      expect(indicator.color).toBe('green');
+      expect(indicator.usageLevel).toBe('low');
 
       // Act: Simulate SSE update (new message adds tokens)
       indicator.updateTokens({
@@ -378,27 +384,27 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
 
       // Assert: State updated
       expect(indicator.percentage).toBe(17); // (30000 + 5000) / 200000 = 17.5% → 17%
-      expect(indicator.color).toBe('green');
+      expect(indicator.usageLevel).toBe('low');
 
-      // Act: Simulate another SSE update (approaching yellow zone)
+      // Act: Simulate another SSE update (approaching medium zone)
       indicator.updateTokens({
         inputTokens: 100000,
         outputTokens: 20000,
       });
 
-      // Assert: State updated to yellow zone
+      // Assert: State updated to medium zone
       expect(indicator.percentage).toBe(60);
-      expect(indicator.color).toBe('yellow');
+      expect(indicator.usageLevel).toBe('medium');
 
-      // Act: Simulate another SSE update (reaching red zone)
+      // Act: Simulate another SSE update (reaching high zone)
       indicator.updateTokens({
         inputTokens: 140000,
         outputTokens: 30000,
       });
 
-      // Assert: State updated to red zone
+      // Assert: State updated to high zone
       expect(indicator.percentage).toBe(85);
-      expect(indicator.color).toBe('red');
+      expect(indicator.usageLevel).toBe('high');
     });
 
     it('test_context_window_sse_partial_updates: verifies partial token updates work correctly', () => {
@@ -437,21 +443,21 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
 
       // Assert: Initial state (60%)
       expect(indicator.percentage).toBe(60);
-      expect(indicator.color).toBe('yellow');
+      expect(indicator.usageLevel).toBe('medium');
 
       // Act: Switch to model with larger context window (e.g., Claude Opus with 400k)
       indicator.updateMaxTokens(400000);
 
       // Assert: Percentage recalculated with new max (30%)
       expect(indicator.percentage).toBe(30); // (100000 + 20000) / 400000 = 30%
-      expect(indicator.color).toBe('green');
+      expect(indicator.usageLevel).toBe('low');
 
       // Act: Switch to model with smaller context window (e.g., 100k)
       indicator.updateMaxTokens(100000);
 
       // Assert: Percentage recalculated with new max (over capacity)
       expect(indicator.percentage).toBe(100); // (100000 + 20000) / 100000 = 120% → capped at 100%
-      expect(indicator.color).toBe('red');
+      expect(indicator.usageLevel).toBe('high');
     });
   });
 
@@ -608,7 +614,7 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
 
       // Assert: Calculations still correct
       expect(indicator.percentage).toBe(70); // (500000 + 200000) / 1000000 = 70%
-      expect(indicator.color).toBe('yellow');
+      expect(indicator.usageLevel).toBe('medium');
       expect(indicator.breakdown.totalTokens).toBe(700000);
       expect(indicator.breakdown.remainingTokens).toBe(300000);
     });

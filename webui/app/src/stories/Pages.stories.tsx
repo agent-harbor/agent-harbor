@@ -31,10 +31,10 @@ import type { DraftCardViewProps } from '../viewmodel/draft-card-vm';
 import {
   formatSessionDate,
   getRepoName,
-  getStatusDisplayInfo,
   shouldShowActivity,
   truncatePrompt,
 } from '../viewmodel/session-card-vm';
+import { getStatusDisplay } from '../components/task-feed/session/SessionStatusDisplay';
 import { truncateDraftPrompt } from '../viewmodel/draft-card-vm';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
 
@@ -44,6 +44,9 @@ import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
 
 /**
  * Creates mock session card view props for stories.
+ *
+ * The View component (SessionCardView) receives the sessionStatus enum and
+ * maps it to icons/colors using the View-layer helper getStatusDisplay().
  */
 const createSessionViewProps = (
   overrides?: Partial<SessionCardViewProps>,
@@ -53,7 +56,6 @@ const createSessionViewProps = (
   const prompt = overrides?.prompt ?? 'Implement new authentication feature with OAuth2 support';
   const repoUrl = 'https://github.com/example/project.git';
   const createdAtIso = overrides?.createdAtIso ?? '2026-01-26T10:00:00Z';
-  const statusInfo = getStatusDisplayInfo(sessionStatus);
 
   return {
     sessionId,
@@ -61,8 +63,6 @@ const createSessionViewProps = (
     truncatedPrompt: overrides?.truncatedPrompt ?? truncatePrompt(prompt),
     detailHref: `/tasks/${sessionId}`,
     sessionStatus,
-    statusIcon: overrides?.statusIcon ?? statusInfo.icon,
-    statusColor: overrides?.statusColor ?? statusInfo.color,
     repoName: overrides?.repoName ?? getRepoName(repoUrl),
     branch: overrides?.branch ?? 'main',
     agentType: overrides?.agentType ?? 'claude-code',
@@ -308,6 +308,9 @@ const MockTaskDetails = (props: { session: SessionCardViewProps }) => {
     { path: 'tests/auth.test.ts', status: 'added' as const, additions: 120, deletions: 0 },
   ];
 
+  // Map status enum to display properties (View-layer responsibility)
+  const statusDisplay = () => getStatusDisplay(props.session.sessionStatus);
+
   return (
     <div class="min-h-full bg-gray-50" data-testid="task-details">
       <div class="flex h-full">
@@ -372,8 +375,8 @@ const MockTaskDetails = (props: { session: SessionCardViewProps }) => {
         <div class="flex-1 overflow-y-auto bg-white p-4">
           <div class="mb-4 flex items-center justify-between">
             <h2 class="text-lg font-medium text-gray-900">{props.session.prompt}</h2>
-            <span class={`text-sm ${props.session.statusColor}`}>
-              {props.session.statusIcon} {props.session.sessionStatus}
+            <span class={`text-sm ${statusDisplay().color}`}>
+              {statusDisplay().icon} {props.session.sessionStatus}
             </span>
           </div>
 

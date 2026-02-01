@@ -13,6 +13,7 @@ import { For, Show } from 'solid-js';
 import { A } from '@solidjs/router';
 
 import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm';
+import { getStatusDisplay } from './SessionStatusDisplay';
 
 /**
  * Pure presentational view for a session card.
@@ -20,8 +21,14 @@ import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm';
  * Renders the exact same HTML structure, CSS classes, and data-testid
  * attributes as the original SessionCard component, but derives all
  * display values from the provided props rather than from contexts or hooks.
+ *
+ * The View maps `sessionStatus` (enum) to visual properties (icon, color)
+ * using the View-layer helper getStatusDisplay().
  */
 export const SessionCardView = (props: SessionCardViewProps) => {
+  // Map status enum to display properties (View-layer responsibility)
+  const statusDisplay = () => getStatusDisplay(props.sessionStatus);
+
   return (
     <article
       data-testid="task-card"
@@ -42,11 +49,11 @@ export const SessionCardView = (props: SessionCardViewProps) => {
           <span
             class={`
               text-sm
-              ${props.statusColor}
+              ${statusDisplay().color}
             `}
             aria-label={`Status: ${props.sessionStatus}`}
           >
-            <span aria-hidden="true">{props.statusIcon}</span>
+            <span aria-hidden="true">{statusDisplay().icon}</span>
           </span>
           <h3
             id={`session-heading-${props.sessionId}`}
