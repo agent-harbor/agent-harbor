@@ -6581,6 +6581,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "native-tui-mode"
+version = "0.1.0"
+dependencies = [
+ "ah-agents",
+ "ah-command-trace-e2e-tests",
+ "ah-command-trace-proto",
+ "ah-core",
+ "anyhow",
+ "chrono",
+ "ci-skip-tracker",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "network-enforcement-tests"
 version = "0.1.0"
 dependencies = [
