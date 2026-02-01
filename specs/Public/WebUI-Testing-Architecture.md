@@ -135,6 +135,22 @@ The WebUI follows the same pattern:
 
 ### WebUI ViewModel Guidelines
 
+**A ViewModel stores state, not presentation**:
+
+ViewModels represent the *logical state* of the UI, not how that state is visually rendered.
+This separation enables:
+- **i18n support**: Display text lives in the View layer where it can be translated
+- **Theme flexibility**: Colors and CSS classes can change without touching business logic
+- **Testability**: ViewModel tests verify state transitions, not visual output strings
+
+| ViewModel stores (state)              | View handles (presentation)                        |
+| ------------------------------------- | -------------------------------------------------- |
+| `saveStatus: 'saved' \| 'saving'`     | Text: "Saved", "Saving..." (i18n)                  |
+| `usageLevel: 'low' \| 'medium'`       | Colors: `text-green-600`, `text-yellow-600`        |
+| `isExpanded: boolean`                 | CSS classes, icon rotation                         |
+| `errorCode: string \| null`           | Error message text (i18n), error styling           |
+| `activityType: 'thinking' \| 'tool'`  | Icons, row styling                                 |
+
 **A ViewModel can**:
 
 - Be a TypeScript class or module with state management logic
@@ -144,6 +160,14 @@ The WebUI follows the same pattern:
   - Purely computational, OR
   - Mockable with simulated delays using fake time (Effect.ts TestClock)
 - Expose state as reactive stores or computed properties that Views bind to
+- Store state as **enums or semantic values** (e.g., `'saved'`, `'error'`, `75` percent)
+
+**A ViewModel must NOT store**:
+
+- CSS class names (e.g., `'text-green-600'`, `'bg-red-50'`)
+- Display text that should be translated (e.g., `'Saved'`, `'Save failed'`)
+- Icon characters or icon component references
+- Theme-specific values
 
 **ViewModel Testing with Fake Time**:
 
@@ -175,6 +199,40 @@ test('save status transitions through saving → saved', async () => {
 - Subscribe to ViewModel's reactive state (stores, signals)
 - Contain no business logic beyond JSX conditional rendering
 - Delegate all user interactions to ViewModel methods
+- **Map enum states to presentation**: colors, CSS classes, i18n text, icons
+- Use presentation helper functions (co-located with View or in `view/presentation/`)
+
+**View-layer presentation helpers**:
+
+Views may use helper functions to map ViewModel state to presentation. These helpers
+belong in the View layer (not ViewModel) and should be co-located with the View component
+or in a shared `view/presentation/` directory:
+
+```typescript
+// view/presentation/save-status-display.ts
+import type { SaveStatusType } from '~/viewmodel/types';
+import { t } from '~/i18n'; // hypothetical i18n function
+
+export interface SaveStatusDisplay {
+  text: string;      // Localized text
+  icon: string;      // Icon character or component
+  colorClass: string; // Tailwind CSS class
+  bgClass: string;    // Tailwind CSS class
+}
+
+export const getSaveStatusDisplay = (status: SaveStatusType): SaveStatusDisplay => {
+  switch (status) {
+    case 'saved':
+      return { text: t('status.saved'), icon: '✓', colorClass: 'text-green-600', bgClass: 'bg-green-50' };
+    case 'saving':
+      return { text: t('status.saving'), icon: '⟳', colorClass: 'text-orange-600', bgClass: 'bg-orange-50' };
+    case 'unsaved':
+      return { text: t('status.unsaved'), icon: '○', colorClass: 'text-gray-500', bgClass: 'bg-gray-50' };
+    case 'error':
+      return { text: t('status.saveFailed'), icon: '✗', colorClass: 'text-red-600', bgClass: 'bg-red-50' };
+  }
+};
+```
 
 ### Existing ViewModels
 
@@ -182,11 +240,12 @@ The `viewmodel/` directory already contains pure ViewModels following this patte
 
 | ViewModel                  | File                                       | Purpose                                             |
 | -------------------------- | ------------------------------------------ | --------------------------------------------------- |
-| `ContextWindowIndicatorVM` | `viewmodel/context-window-indicator-vm.ts` | Token usage percentage, color coding, cost tracking |
+| `ContextWindowIndicatorVM` | `viewmodel/context-window-indicator-vm.ts` | Token usage percentage, usage level enum, cost data |
 | `MessageComposerVM`        | `viewmodel/message-composer-vm.ts`         | Message input validation, submit state              |
 | `ResponseStreamingVM`      | `viewmodel/response-streaming-vm.ts`       | Streaming response display state                    |
 | `FileContextSelectorVM`    | `viewmodel/file-context-selector-vm.ts`    | File attachment selection state                     |
 | `ToolConfigurationVM`      | `viewmodel/tool-configuration-vm.ts`       | Tool panel configuration state                      |
+| `DraftCardVM`              | `viewmodel/draft-card-vm.ts`               | Draft save status enum, validation, prompt state    |
 
 Each has unit tests in `viewmodel/__tests__/` that verify state transitions with no browser or DOM.
 
@@ -201,7 +260,6 @@ refactored to extract the state management and business logic into a ViewModel t
 | Component       | Current Pattern                  | Needed ViewModel                                                 |
 | --------------- | -------------------------------- | ---------------------------------------------------------------- |
 | `SessionCard`   | Props + 3 context providers      | `SessionCardVM` — activity row computation, status display logic |
-| `DraftTaskCard` | `DraftCardStateProvider` context | `DraftCardVM` — validation, save status, prompt state            |
 | `AgentActivity` | Inline computed values           | `AgentActivityVM` — row formatting, overflow handling            |
 | `TaskFeed`      | Context-heavy orchestration      | `TaskFeedVM` — section visibility, card ordering, keyboard focus |
 | `DiffViewer`    | Inline file diff logic           | `DiffViewerVM` — hunk parsing, line classification               |
@@ -371,7 +429,9 @@ are tested using Effect.ts TestClock for deterministic fake time:
 import { test, expect } from 'vitest';
 import { ContextWindowIndicatorVM } from '../context-window-indicator-vm';
 
-test('color is green when usage below 60%', () => {
+// ViewModel tests verify STATE (enums), not presentation (colors/text)
+
+test('usage level is "low" when below 60%', () => {
   const vm = new ContextWindowIndicatorVM({
     maxTokens: 200000,
     inputTokens: 50000,
@@ -381,10 +441,10 @@ test('color is green when usage below 60%', () => {
   });
 
   expect(vm.percentage).toBe(30);
-  expect(vm.color).toBe('green');
+  expect(vm.usageLevel).toBe('low');  // Enum, not 'green'
 });
 
-test('color transitions to yellow at 60%', () => {
+test('usage level transitions to "medium" at 60%', () => {
   const vm = new ContextWindowIndicatorVM({
     maxTokens: 100000,
     inputTokens: 50000,
@@ -394,7 +454,7 @@ test('color transitions to yellow at 60%', () => {
   });
 
   expect(vm.percentage).toBe(60);
-  expect(vm.color).toBe('yellow');
+  expect(vm.usageLevel).toBe('medium');  // Enum, not 'yellow'
 });
 
 test('toggleExpanded flips state', () => {
@@ -405,6 +465,11 @@ test('toggleExpanded flips state', () => {
   vm.toggleExpanded();
   expect(vm.isExpanded).toBe(true);
 });
+
+// The View maps usageLevel → colors:
+// - 'low' → text-green-600
+// - 'medium' → text-yellow-600
+// - 'high' → text-red-600
 ```
 
 **Best Practices**:
@@ -707,9 +772,9 @@ When adding or modifying a feature, use this guide to determine which test layer
 
 | Scenario                           | Test Layer               | Example                                                            |
 | ---------------------------------- | ------------------------ | ------------------------------------------------------------------ |
-| State transition logic             | **ViewModel unit test**  | "Draft save status changes from 'saving' to 'saved' after timeout" |
-| Async operations with services     | **ViewModel unit test**  | "API call failure sets error state" (with mocked service)          |
-| Visual appearance from known state | **Storybook story**      | "SessionCard with 3 activity rows looks correct"                   |
+| State transition logic             | **ViewModel unit test**  | `expect(vm.saveStatus).toBe('saved')` — enum, not text             |
+| Async operations with services     | **ViewModel unit test**  | "API call failure sets `errorState` to `'network'`"                |
+| State → color/text mapping         | **Storybook story**      | "SaveStatus with `status='error'` renders red text"                |
 | All visual variants of a component | **Storybook stories**    | "SessionCard in each of 8 status states"                           |
 | CSS layout, pixel heights          | **E2E (Playwright)**     | "Task cards have fixed 180px height"                               |
 | Browser storage, navigation        | **E2E (Playwright)**     | "LocalStorage persists draft between reloads"                      |
@@ -717,8 +782,14 @@ When adding or modifying a feature, use this guide to determine which test layer
 | Full-page visual regression        | **E2E (Playwright)**     | "Main page layout matches baseline screenshot"                     |
 | SSE-driven state transitions       | **Scenario test (YAML)** | "Session status changes from queued→running via SSE event"         |
 
+**What ViewModel tests should NOT verify**:
+
+- Display text (e.g., `"Saved"`, `"Error"`) — this is i18n-dependent, belongs in View
+- CSS classes (e.g., `"text-green-600"`) — this is theme-dependent, belongs in View
+- Icon characters — belongs in View
+
 **Rule of thumb**: If the test doesn't need a browser, it shouldn't use Playwright.
-ViewModel logic (including async operations) should be tested with unit tests using fake time.
+ViewModel tests verify *state enum values*. View/Storybook tests verify *visual rendering*.
 
 ## References
 

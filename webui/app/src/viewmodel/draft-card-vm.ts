@@ -28,13 +28,12 @@
  *   isSubmitting: false,
  * });
  *
- * vm.promptDisplay;         // 'Build a REST API'
- * vm.saveStatusText;        // 'Saved'
- * vm.saveStatusColor;       // 'text-green-600'
+ * vm.prompt;                // 'Build a REST API'
+ * vm.saveStatus;            // 'saved' (enum - View maps to colors/text)
  * vm.isPromptEmpty;         // false
  * vm.hasAgentsSelected;     // true
  * vm.totalAgentInstances;   // 2
- * vm.canExecute;            // true
+ * vm.canSubmit;             // true
  * ```
  */
 
@@ -45,59 +44,12 @@ import type { DraftRepository } from '~/components/task-feed/draft/draftCardUtil
 import type { DraftSaveState } from '~/state/types';
 
 // =============================================================================
-// Save status display configuration
-// =============================================================================
-
-/** Visual properties for a save status indicator. */
-export interface SaveStatusDisplayInfo {
-  /** Display text for the save status */
-  text: string;
-  /** Unicode icon character for the status */
-  icon: string;
-  /** Tailwind CSS text color class */
-  color: string;
-  /** Tailwind CSS background color class */
-  bgColor: string;
-}
-
-/**
- * Maps a save status to its visual representation (text, icon, color, background).
- *
- * The mapping follows these conventions:
- * - Gray circle: unsaved changes
- * - Orange spinner: actively saving
- * - Green check: saved successfully
- * - Red cross: save failed
- *
- * @param status - The save status to map
- * @returns Visual properties for the save status indicator
- */
-export const getSaveStatusDisplayInfo = (status: SaveStatusType): SaveStatusDisplayInfo => {
-  switch (status) {
-    case 'unsaved':
-      return { text: 'Unsaved', icon: '\u25CB', color: 'text-gray-500', bgColor: 'bg-gray-50' };
-    case 'saving':
-      return {
-        text: 'Saving...',
-        icon: '\u27F3',
-        color: 'text-orange-600',
-        bgColor: 'bg-orange-50',
-      };
-    case 'saved':
-      return { text: 'Saved', icon: '\u2713', color: 'text-green-600', bgColor: 'bg-green-50' };
-    case 'error':
-      return {
-        text: 'Save failed',
-        icon: '\u2717',
-        color: 'text-red-600',
-        bgColor: 'bg-red-50',
-      };
-  }
-};
-
-// =============================================================================
 // Pure helper functions
 // =============================================================================
+
+// NOTE: Save status → display mapping (colors, text, icons) belongs in the View layer.
+// The ViewModel exposes only the enum value `saveStatus: SaveStatusType`.
+// See: components/task-feed/draft/SaveStatus.tsx for the View-layer mapping.
 
 /** Maximum number of characters shown in the prompt before truncation. */
 const PROMPT_TRUNCATION_LENGTH = 100;
@@ -185,20 +137,8 @@ export interface DraftCardViewProps {
 
   // -- Save status --
 
-  /** Current save status */
+  /** Current save status (enum). View layer maps this to colors/text/icons. */
   saveStatus: SaveStatusType;
-
-  /** Save status display text (e.g. 'Saved', 'Saving...') */
-  saveStatusText: string;
-
-  /** Save status icon character */
-  saveStatusIcon: string;
-
-  /** Tailwind CSS text color class for save status */
-  saveStatusColor: string;
-
-  /** Tailwind CSS background color class for save status */
-  saveStatusBgColor: string;
 
   // -- Agent selection --
 
@@ -401,34 +341,9 @@ export class DraftCardVM {
 
   // -- Save status --
 
-  /** Current save status. */
+  /** Current save status (enum). View layer maps this to colors/text/icons. */
   get saveStatus(): SaveStatusType {
     return this.config.saveStatus;
-  }
-
-  /** Save status display info (text, icon, color, bgColor). */
-  get saveStatusDisplayInfo(): SaveStatusDisplayInfo {
-    return getSaveStatusDisplayInfo(this.config.saveStatus);
-  }
-
-  /** Save status display text. */
-  get saveStatusText(): string {
-    return this.saveStatusDisplayInfo.text;
-  }
-
-  /** Save status icon character. */
-  get saveStatusIcon(): string {
-    return this.saveStatusDisplayInfo.icon;
-  }
-
-  /** Tailwind CSS text color class for save status. */
-  get saveStatusColor(): string {
-    return this.saveStatusDisplayInfo.color;
-  }
-
-  /** Tailwind CSS background color class for save status. */
-  get saveStatusBgColor(): string {
-    return this.saveStatusDisplayInfo.bgColor;
   }
 
   // -- Agent selection --
@@ -552,10 +467,6 @@ export class DraftCardVM {
       isPromptEmpty: this.isPromptEmpty,
       promptPlaceholder: this.promptPlaceholder,
       saveStatus: this.saveStatus,
-      saveStatusText: this.saveStatusText,
-      saveStatusIcon: this.saveStatusIcon,
-      saveStatusColor: this.saveStatusColor,
-      saveStatusBgColor: this.saveStatusBgColor,
       agentSelections: this.agentSelections,
       hasAgentsSelected: this.hasAgentsSelected,
       totalAgentInstances: this.totalAgentInstances,
@@ -636,7 +547,7 @@ export interface DraftCardVMFactoryOptions {
  *   store.getDraftSaveState('draft-1')!,
  *   testOptions
  * );
- * expect(vm.saveStatusText).toBe('Saved');
+ * expect(vm.saveStatus).toBe('saved'); // Enum, View maps to colors/text
  * ```
  *
  * @param draft - The draft task data from the store
