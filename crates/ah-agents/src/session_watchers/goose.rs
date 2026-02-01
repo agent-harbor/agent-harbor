@@ -36,8 +36,8 @@
 //! ```
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
@@ -48,8 +48,8 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    IncrementalJsonlParser, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, DEFAULT_POLL_INTERVAL,
+    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
+    SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
 };
 
 // Re-export Goose session entry types for parsing
@@ -122,12 +122,11 @@ impl GooseSessionWatcher {
         line_offset: u64,
         json_line: &str,
     ) -> SessionWatcherResult<SessionEntryType> {
-        let header: GooseHeader = serde_json::from_str(json_line).map_err(|e| {
-            SessionWatcherError::JsonParse {
+        let header: GooseHeader =
+            serde_json::from_str(json_line).map_err(|e| SessionWatcherError::JsonParse {
                 offset: line_offset,
                 message: format!("Failed to parse GooseHeader: {}", e),
-            }
-        })?;
+            })?;
 
         Ok(SessionEntryType::SessionHeader {
             session_id: header.session_id,
@@ -149,12 +148,11 @@ impl GooseSessionWatcher {
         line_offset: u64,
         json_line: &str,
     ) -> SessionWatcherResult<SessionEntryType> {
-        let message: GooseMessage = serde_json::from_str(json_line).map_err(|e| {
-            SessionWatcherError::JsonParse {
+        let message: GooseMessage =
+            serde_json::from_str(json_line).map_err(|e| SessionWatcherError::JsonParse {
                 offset: line_offset,
                 message: format!("Failed to parse GooseMessage: {}", e),
-            }
-        })?;
+            })?;
 
         self.convert_message(&message)
     }
@@ -310,8 +308,7 @@ impl GooseSessionWatcher {
                     let data = &buffer[..bytes_read];
                     trace!(
                         "GooseSessionWatcher: Read {} bytes at offset {}",
-                        bytes_read,
-                        current_offset
+                        bytes_read, current_offset
                     );
 
                     let lines = parser.parse_new_content(data);
@@ -444,7 +441,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::fs;
     use tokio::io::AsyncWriteExt;
-    use tokio::time::{timeout, Duration};
+    use tokio::time::{Duration, timeout};
 
     /// Helper to create a Goose header.
     fn make_header(session_id: &str) -> String {
@@ -505,9 +502,7 @@ mod tests {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_header("test-session-001");
 
-        let event = watcher
-            .parse_entry(0, &json, true)
-            .expect("Should parse");
+        let event = watcher.parse_entry(0, &json, true).expect("Should parse");
 
         match event.entry_type {
             SessionEntryType::SessionHeader {
@@ -528,9 +523,7 @@ mod tests {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_user_message("Hello, Goose!");
 
-        let event = watcher
-            .parse_entry(100, &json, false)
-            .expect("Should parse");
+        let event = watcher.parse_entry(100, &json, false).expect("Should parse");
 
         match event.entry_type {
             SessionEntryType::UserMessage { content } => {
@@ -545,12 +538,13 @@ mod tests {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_assistant_message("I'll help you!");
 
-        let event = watcher
-            .parse_entry(100, &json, false)
-            .expect("Should parse");
+        let event = watcher.parse_entry(100, &json, false).expect("Should parse");
 
         match event.entry_type {
-            SessionEntryType::AgentMessage { content, is_thinking } => {
+            SessionEntryType::AgentMessage {
+                content,
+                is_thinking,
+            } => {
                 assert_eq!(content, "I'll help you!");
                 assert!(!is_thinking);
             }
@@ -563,9 +557,7 @@ mod tests {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_tool_request("developer__shell", "tc_abc123");
 
-        let event = watcher
-            .parse_entry(200, &json, false)
-            .expect("Should parse");
+        let event = watcher.parse_entry(200, &json, false).expect("Should parse");
 
         match event.entry_type {
             SessionEntryType::ToolUse {
@@ -586,9 +578,7 @@ mod tests {
         let watcher = GooseSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_tool_response("tc_abc123", "file1.txt\\nfile2.txt");
 
-        let event = watcher
-            .parse_entry(300, &json, false)
-            .expect("Should parse");
+        let event = watcher.parse_entry(300, &json, false).expect("Should parse");
 
         match event.entry_type {
             SessionEntryType::ToolResult {
@@ -680,9 +670,7 @@ mod tests {
         ];
 
         let content = entries.join("\n") + "\n";
-        fs::write(&session_path, content)
-            .await
-            .expect("Failed to write");
+        fs::write(&session_path, content).await.expect("Failed to write");
 
         // Should receive all entries
         let mut received = 0;
@@ -777,10 +765,7 @@ mod tests {
             .expect("Timeout")
             .expect("Channel closed");
 
-        assert!(matches!(
-            event.entry_type,
-            SessionEntryType::ToolUse { .. }
-        ));
+        assert!(matches!(event.entry_type, SessionEntryType::ToolUse { .. }));
 
         // Receive tool response
         let event = timeout(Duration::from_secs(2), rx.recv())

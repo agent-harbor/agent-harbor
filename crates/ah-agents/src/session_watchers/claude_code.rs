@@ -38,8 +38,8 @@
 //! ```
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
@@ -50,8 +50,8 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    IncrementalJsonlParser, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, DEFAULT_POLL_INTERVAL,
+    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
+    SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
 };
 
 // Re-export Claude session entry types for parsing
@@ -119,12 +119,11 @@ impl ClaudeCodeSessionWatcher {
         line_offset: u64,
         json_line: &str,
     ) -> SessionWatcherResult<SessionFileEvent> {
-        let entry: ClaudeSessionEntry = serde_json::from_str(json_line).map_err(|e| {
-            SessionWatcherError::JsonParse {
+        let entry: ClaudeSessionEntry =
+            serde_json::from_str(json_line).map_err(|e| SessionWatcherError::JsonParse {
                 offset: line_offset,
                 message: format!("Failed to parse ClaudeSessionEntry: {}", e),
-            }
-        })?;
+            })?;
 
         let entry_type = self.convert_entry_type(&entry);
         let event_id = format!("claude-{}", Uuid::new_v4());
@@ -347,8 +346,7 @@ impl ClaudeCodeSessionWatcher {
                     let data = &buffer[..bytes_read];
                     trace!(
                         "ClaudeCodeSessionWatcher: Read {} bytes at offset {}",
-                        bytes_read,
-                        current_offset
+                        bytes_read, current_offset
                     );
 
                     // Parse new content
@@ -386,9 +384,7 @@ impl ClaudeCodeSessionWatcher {
                     // Check if file was truncated or replaced
                     if let Ok(metadata) = tokio::fs::metadata(&session_path).await {
                         if metadata.len() < current_offset {
-                            debug!(
-                                "ClaudeCodeSessionWatcher: File truncated, resetting to start"
-                            );
+                            debug!("ClaudeCodeSessionWatcher: File truncated, resetting to start");
                             offset.store(0, Ordering::Relaxed);
                             parser.reset(0);
 
@@ -396,10 +392,7 @@ impl ClaudeCodeSessionWatcher {
                             match File::open(&session_path).await {
                                 Ok(f) => file = f,
                                 Err(e) => {
-                                    warn!(
-                                        "ClaudeCodeSessionWatcher: Error reopening file: {}",
-                                        e
-                                    );
+                                    warn!("ClaudeCodeSessionWatcher: Error reopening file: {}", e);
                                 }
                             }
                         }
@@ -494,7 +487,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::fs;
     use tokio::io::AsyncWriteExt;
-    use tokio::time::{timeout, Duration};
+    use tokio::time::{Duration, timeout};
 
     /// Helper to create a valid Claude session entry JSON line.
     fn make_user_message(content: &str, parent_uuid: Option<&str>) -> String {
@@ -575,7 +568,10 @@ mod tests {
 
         assert_eq!(event.file_offset, 100);
         match event.entry_type {
-            SessionEntryType::AgentMessage { content, is_thinking } => {
+            SessionEntryType::AgentMessage {
+                content,
+                is_thinking,
+            } => {
                 assert_eq!(content, "I'll help you with that.");
                 assert!(!is_thinking);
             }
@@ -658,10 +654,7 @@ mod tests {
             .expect("Failed to write initial file");
 
         let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
-        let mut rx = watcher
-            .start(false)
-            .await
-            .expect("Failed to start watcher");
+        let mut rx = watcher.start(false).await.expect("Failed to start watcher");
 
         // Wait for initial entry to be detected
         let event = timeout(Duration::from_secs(2), rx.recv())
@@ -717,10 +710,7 @@ mod tests {
         let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
 
         // Start from end - should not receive existing entries
-        let mut rx = watcher
-            .start(true)
-            .await
-            .expect("Failed to start watcher");
+        let mut rx = watcher.start(true).await.expect("Failed to start watcher");
 
         // Give watcher time to start and seek to end
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -760,15 +750,10 @@ mod tests {
         let session_path = temp_dir.path().join("session.jsonl");
 
         // Start with empty file
-        fs::write(&session_path, "")
-            .await
-            .expect("Failed to create file");
+        fs::write(&session_path, "").await.expect("Failed to create file");
 
         let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
-        let mut rx = watcher
-            .start(false)
-            .await
-            .expect("Failed to start watcher");
+        let mut rx = watcher.start(false).await.expect("Failed to start watcher");
 
         // Write multiple entries at once
         let entries = vec![
@@ -780,9 +765,7 @@ mod tests {
         ];
 
         let content = entries.join("\n") + "\n";
-        fs::write(&session_path, content)
-            .await
-            .expect("Failed to write");
+        fs::write(&session_path, content).await.expect("Failed to write");
 
         // Should receive all entries
         let mut received = 0;
@@ -804,10 +787,7 @@ mod tests {
         let session_path = temp_dir.path().join("nonexistent.jsonl");
 
         let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
-        let mut rx = watcher
-            .start(false)
-            .await
-            .expect("Failed to start watcher");
+        let mut rx = watcher.start(false).await.expect("Failed to start watcher");
 
         // Give watcher time to start waiting
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -840,9 +820,7 @@ mod tests {
         let session_path = temp_dir.path().join("session.jsonl");
 
         let entry = make_user_message("Test message", None);
-        fs::write(&session_path, format!("{}\n", entry))
-            .await
-            .expect("Failed to write");
+        fs::write(&session_path, format!("{}\n", entry)).await.expect("Failed to write");
 
         let mut watcher = ClaudeCodeSessionWatcher::new(session_path);
 
