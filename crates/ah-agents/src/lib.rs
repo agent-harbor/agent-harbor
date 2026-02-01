@@ -150,6 +150,9 @@ pub mod message_detector;
 // Integration of message detector with recording session
 pub mod message_detector_integration;
 
+// Session file watchers for monitoring agent native session files
+pub mod session_watchers;
+
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]
 pub mod acp;
@@ -240,6 +243,13 @@ pub use message_detector::{AgentMessageDetector, DetectedAgentMessage};
 pub use message_detector_integration::{
     MessageAwareConfig, MessageAwareRecording, to_observed_event, to_observed_event_kind,
     to_session_event,
+};
+
+// Re-export session watcher types
+pub use session_watchers::{
+    ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher, IncrementalJsonlParser,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
+    SessionWatcherResult, content_hash, create_watcher_for_path, infer_agent_type_from_path,
 };
 
 // Convenience constructors for each agent

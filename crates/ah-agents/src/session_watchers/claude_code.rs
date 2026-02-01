@@ -1,0 +1,869 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Claude Code Session File Watcher
+//!
+//! This module provides [`ClaudeCodeSessionWatcher`] for monitoring Claude Code
+//! session files and parsing new entries as they're written.
+//!
+//! # Session File Location
+//!
+//! Claude Code session files are stored at:
+//! ```text
+//! ~/.claude/projects/<encoded-path>/<session-id>.jsonl
+//! ```
+//!
+//! The path is encoded by replacing `/` with `-`, e.g., `/home/user/project`
+//! becomes `-home-user-project`.
+//!
+//! # Entry Format
+//!
+//! Each line in the JSONL file contains a [`ClaudeSessionEntry`] with fields
+//! like `parentUuid`, `type`, `message`, `uuid`, and `timestamp`. Entry types
+//! include "user" for user messages and "assistant" for agent responses.
+//!
+//! # Usage
+//!
+//! ```rust,ignore
+//! use ah_agents::session_watchers::ClaudeCodeSessionWatcher;
+//! use std::path::PathBuf;
+//!
+//! let path = PathBuf::from("/home/user/.claude/projects/-home-user-code/session.jsonl");
+//! let mut watcher = ClaudeCodeSessionWatcher::new(path);
+//!
+//! let mut rx = watcher.start(true).await?;
+//! while let Some(event) = rx.recv().await {
+//!     println!("New entry: {:?}", event.entry_type);
+//! }
+//! ```
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use ah_core::observed_events::AgentType;
+use async_trait::async_trait;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio::sync::mpsc;
+use tracing::{debug, trace, warn};
+use uuid::Uuid;
+
+use super::{
+    IncrementalJsonlParser, SessionEntryType, SessionFileEvent, SessionFileWatcher,
+    SessionWatcherError, SessionWatcherResult, DEFAULT_POLL_INTERVAL,
+};
+
+// Re-export Claude session entry types for parsing
+use crate::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
+
+/// Claude Code session file watcher.
+///
+/// This watcher monitors a Claude Code session file (JSONL format) and emits
+/// [`SessionFileEvent`]s as new entries are written by the Claude Code CLI.
+///
+/// # Implementation Details
+///
+/// The watcher uses polling-based file monitoring because:
+/// 1. It works reliably across all platforms
+/// 2. Claude Code writes are typically infrequent and batched
+/// 3. Polling avoids inotify/FSEvents complexity for cross-platform support
+///
+/// The watcher tracks the current file position and only reads new content.
+/// It handles file truncation (unusual but possible) by resetting to the
+/// beginning of the file.
+#[derive(Debug)]
+pub struct ClaudeCodeSessionWatcher {
+    /// Path to the session file being watched
+    session_path: PathBuf,
+    /// Whether the watcher is currently running
+    running: Arc<AtomicBool>,
+    /// Current byte offset in the file
+    offset: Arc<AtomicU64>,
+    /// Shutdown signal sender (used to stop the background task)
+    shutdown_tx: Option<mpsc::Sender<()>>,
+}
+
+impl ClaudeCodeSessionWatcher {
+    /// Create a new Claude Code session watcher.
+    ///
+    /// # Arguments
+    ///
+    /// * `session_path` - Path to the session JSONL file to watch
+    ///
+    /// # Note
+    ///
+    /// The file does not need to exist when the watcher is created. The
+    /// watcher will wait for the file to be created if it doesn't exist.
+    pub fn new(session_path: PathBuf) -> Self {
+        Self {
+            session_path,
+            running: Arc::new(AtomicBool::new(false)),
+            offset: Arc::new(AtomicU64::new(0)),
+            shutdown_tx: None,
+        }
+    }
+
+    /// Parse a Claude session entry into a SessionFileEvent.
+    ///
+    /// # Arguments
+    ///
+    /// * `line_offset` - Byte offset where this line started in the file
+    /// * `json_line` - The raw JSON string to parse
+    ///
+    /// # Returns
+    ///
+    /// A `SessionFileEvent` if parsing succeeds, or an error if the JSON is invalid.
+    fn parse_entry(
+        &self,
+        line_offset: u64,
+        json_line: &str,
+    ) -> SessionWatcherResult<SessionFileEvent> {
+        let entry: ClaudeSessionEntry = serde_json::from_str(json_line).map_err(|e| {
+            SessionWatcherError::JsonParse {
+                offset: line_offset,
+                message: format!("Failed to parse ClaudeSessionEntry: {}", e),
+            }
+        })?;
+
+        let entry_type = self.convert_entry_type(&entry);
+        let event_id = format!("claude-{}", Uuid::new_v4());
+
+        let mut event =
+            SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::ClaudeCode);
+        event.raw_json = Some(json_line.to_string());
+
+        Ok(event)
+    }
+
+    /// Convert a ClaudeSessionEntry into a SessionEntryType.
+    fn convert_entry_type(&self, entry: &ClaudeSessionEntry) -> SessionEntryType {
+        match entry.entry_type.as_str() {
+            "user" => self.convert_user_entry(entry),
+            "assistant" => self.convert_assistant_entry(entry),
+            _ => SessionEntryType::Unknown {
+                description: format!("Unknown entry type: {}", entry.entry_type),
+            },
+        }
+    }
+
+    /// Convert a user-type entry to SessionEntryType.
+    fn convert_user_entry(&self, entry: &ClaudeSessionEntry) -> SessionEntryType {
+        match &entry.message.content {
+            ClaudeContent::Text(text) => SessionEntryType::UserMessage {
+                content: text.clone(),
+            },
+            ClaudeContent::Blocks(blocks) => {
+                // User entries with blocks are typically tool results
+                for block in blocks {
+                    if let ClaudeContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } = block
+                    {
+                        return SessionEntryType::ToolResult {
+                            tool_id: tool_use_id.clone(),
+                            content: content.clone(),
+                            is_error: *is_error,
+                        };
+                    }
+                }
+
+                // If no tool_result block found, try to extract text
+                let text = blocks
+                    .iter()
+                    .filter_map(|b| {
+                        if let ClaudeContentBlock::Text { text } = b {
+                            Some(text.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                if !text.is_empty() {
+                    SessionEntryType::UserMessage { content: text }
+                } else {
+                    SessionEntryType::Unknown {
+                        description: "User entry with unknown block types".to_string(),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Convert an assistant-type entry to SessionEntryType.
+    fn convert_assistant_entry(&self, entry: &ClaudeSessionEntry) -> SessionEntryType {
+        match &entry.message.content {
+            ClaudeContent::Text(text) => SessionEntryType::AgentMessage {
+                content: text.clone(),
+                is_thinking: false,
+            },
+            ClaudeContent::Blocks(blocks) => {
+                // Look for tool_use blocks first
+                for block in blocks {
+                    if let ClaudeContentBlock::ToolUse { id, name, input } = block {
+                        return SessionEntryType::ToolUse {
+                            tool_name: name.clone(),
+                            tool_id: Some(id.clone()),
+                            args: input.clone(),
+                        };
+                    }
+                }
+
+                // Otherwise, extract text content
+                let text = blocks
+                    .iter()
+                    .filter_map(|b| {
+                        if let ClaudeContentBlock::Text { text } = b {
+                            Some(text.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                SessionEntryType::AgentMessage {
+                    content: text,
+                    is_thinking: false,
+                }
+            }
+        }
+    }
+
+    /// Watch the file and emit events on the channel.
+    ///
+    /// This is the main loop that runs in a background task.
+    async fn watch_loop(
+        session_path: PathBuf,
+        running: Arc<AtomicBool>,
+        offset: Arc<AtomicU64>,
+        event_tx: mpsc::Sender<SessionFileEvent>,
+        mut shutdown_rx: mpsc::Receiver<()>,
+        start_from_end: bool,
+    ) {
+        let watcher = ClaudeCodeSessionWatcher {
+            session_path: session_path.clone(),
+            running: running.clone(),
+            offset: offset.clone(),
+            shutdown_tx: None,
+        };
+
+        let mut parser = IncrementalJsonlParser::new(0);
+        let mut buffer = vec![0u8; 8192]; // Read buffer
+
+        // Wait for file to exist or be created
+        let mut file = loop {
+            if !running.load(Ordering::Relaxed) {
+                debug!("ClaudeCodeSessionWatcher: Shutdown requested before file found");
+                return;
+            }
+
+            // Check for shutdown signal
+            if shutdown_rx.try_recv().is_ok() {
+                debug!("ClaudeCodeSessionWatcher: Shutdown signal received");
+                running.store(false, Ordering::Relaxed);
+                return;
+            }
+
+            match File::open(&session_path).await {
+                Ok(f) => {
+                    break f;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    trace!(
+                        "ClaudeCodeSessionWatcher: File not found, waiting: {}",
+                        session_path.display()
+                    );
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                }
+                Err(e) => {
+                    warn!(
+                        "ClaudeCodeSessionWatcher: Error opening file: {} - {}",
+                        session_path.display(),
+                        e
+                    );
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                }
+            }
+        };
+
+        // If starting from end, seek to end of file
+        if start_from_end {
+            match file.seek(SeekFrom::End(0)).await {
+                Ok(pos) => {
+                    offset.store(pos, Ordering::Relaxed);
+                    parser.reset(pos);
+                    debug!(
+                        "ClaudeCodeSessionWatcher: Starting from end at offset {}",
+                        pos
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        "ClaudeCodeSessionWatcher: Error seeking to end: {} - {}",
+                        session_path.display(),
+                        e
+                    );
+                }
+            }
+        }
+
+        // Main watch loop
+        loop {
+            if !running.load(Ordering::Relaxed) {
+                debug!("ClaudeCodeSessionWatcher: Shutdown requested");
+                return;
+            }
+
+            // Check for shutdown signal
+            if shutdown_rx.try_recv().is_ok() {
+                debug!("ClaudeCodeSessionWatcher: Shutdown signal received");
+                running.store(false, Ordering::Relaxed);
+                return;
+            }
+
+            // Read new data from file
+            let current_offset = offset.load(Ordering::Relaxed);
+            if let Err(e) = file.seek(SeekFrom::Start(current_offset)).await {
+                warn!(
+                    "ClaudeCodeSessionWatcher: Error seeking: {} - {}",
+                    session_path.display(),
+                    e
+                );
+                tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                continue;
+            }
+
+            match file.read(&mut buffer).await {
+                Ok(0) => {
+                    // No new data, wait and try again
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                }
+                Ok(bytes_read) => {
+                    let data = &buffer[..bytes_read];
+                    trace!(
+                        "ClaudeCodeSessionWatcher: Read {} bytes at offset {}",
+                        bytes_read,
+                        current_offset
+                    );
+
+                    // Parse new content
+                    let lines = parser.parse_new_content(data);
+
+                    for (line_offset, json_line) in lines {
+                        match watcher.parse_entry(line_offset, &json_line) {
+                            Ok(event) => {
+                                if event_tx.send(event).await.is_err() {
+                                    debug!("ClaudeCodeSessionWatcher: Event channel closed");
+                                    running.store(false, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "ClaudeCodeSessionWatcher: Error parsing entry at offset {}: {}",
+                                    line_offset, e
+                                );
+                            }
+                        }
+                    }
+
+                    // Update offset
+                    offset.store(parser.offset(), Ordering::Relaxed);
+                }
+                Err(e) => {
+                    warn!(
+                        "ClaudeCodeSessionWatcher: Error reading file: {} - {}",
+                        session_path.display(),
+                        e
+                    );
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+
+                    // Check if file was truncated or replaced
+                    if let Ok(metadata) = tokio::fs::metadata(&session_path).await {
+                        if metadata.len() < current_offset {
+                            debug!(
+                                "ClaudeCodeSessionWatcher: File truncated, resetting to start"
+                            );
+                            offset.store(0, Ordering::Relaxed);
+                            parser.reset(0);
+
+                            // Reopen the file
+                            match File::open(&session_path).await {
+                                Ok(f) => file = f,
+                                Err(e) => {
+                                    warn!(
+                                        "ClaudeCodeSessionWatcher: Error reopening file: {}",
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl SessionFileWatcher for ClaudeCodeSessionWatcher {
+    fn agent_type(&self) -> AgentType {
+        AgentType::ClaudeCode
+    }
+
+    fn session_path(&self) -> &Path {
+        &self.session_path
+    }
+
+    async fn start(
+        &mut self,
+        start_from_end: bool,
+    ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        if self.running.load(Ordering::Relaxed) {
+            return Err(SessionWatcherError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Watcher is already running",
+            )));
+        }
+
+        let (event_tx, event_rx) = mpsc::channel(100);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
+
+        self.running.store(true, Ordering::Relaxed);
+        self.shutdown_tx = Some(shutdown_tx);
+
+        let session_path = self.session_path.clone();
+        let running = self.running.clone();
+        let offset = self.offset.clone();
+
+        tokio::spawn(async move {
+            Self::watch_loop(
+                session_path,
+                running,
+                offset,
+                event_tx,
+                shutdown_rx,
+                start_from_end,
+            )
+            .await;
+        });
+
+        debug!(
+            "ClaudeCodeSessionWatcher: Started watching {}",
+            self.session_path.display()
+        );
+        Ok(event_rx)
+    }
+
+    async fn stop(&mut self) -> SessionWatcherResult<()> {
+        if !self.running.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        self.running.store(false, Ordering::Relaxed);
+
+        // Send shutdown signal
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(()).await;
+        }
+
+        debug!(
+            "ClaudeCodeSessionWatcher: Stopped watching {}",
+            self.session_path.display()
+        );
+        Ok(())
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    fn current_offset(&self) -> u64 {
+        self.offset.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use tokio::fs;
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{timeout, Duration};
+
+    /// Helper to create a valid Claude session entry JSON line.
+    fn make_user_message(content: &str, parent_uuid: Option<&str>) -> String {
+        let parent_json = match parent_uuid {
+            Some(uuid) => format!("\"{}\"", uuid),
+            None => "null".to_string(),
+        };
+        let uuid = Uuid::new_v4().to_string();
+        format!(
+            r#"{{"parentUuid":{},"isSidechain":false,"userType":"external","cwd":"/workspace","sessionId":"test-session","version":"2.0.15","type":"user","message":{{"role":"user","content":"{}"}},"uuid":"{}","timestamp":"2025-01-15T12:00:00.000Z"}}"#,
+            parent_json, content, uuid
+        )
+    }
+
+    fn make_assistant_message(content: &str, parent_uuid: &str) -> String {
+        let uuid = Uuid::new_v4().to_string();
+        format!(
+            r#"{{"parentUuid":"{}","isSidechain":false,"userType":"external","cwd":"/workspace","sessionId":"test-session","version":"2.0.15","type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"{}"}}],"id":"msg_123","type":"message"}},"uuid":"{}","timestamp":"2025-01-15T12:00:01.000Z"}}"#,
+            parent_uuid, content, uuid
+        )
+    }
+
+    fn make_tool_use(tool_name: &str, tool_id: &str, parent_uuid: &str) -> String {
+        let uuid = Uuid::new_v4().to_string();
+        format!(
+            r#"{{"parentUuid":"{}","isSidechain":false,"userType":"external","cwd":"/workspace","sessionId":"test-session","version":"2.0.15","type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"{}","name":"{}","input":{{"path":"test.txt"}}}}],"id":"msg_456","type":"message"}},"uuid":"{}","timestamp":"2025-01-15T12:00:02.000Z"}}"#,
+            parent_uuid, tool_id, tool_name, uuid
+        )
+    }
+
+    fn make_tool_result(tool_use_id: &str, content: &str, parent_uuid: &str) -> String {
+        let uuid = Uuid::new_v4().to_string();
+        format!(
+            r#"{{"parentUuid":"{}","isSidechain":false,"userType":"external","cwd":"/workspace","sessionId":"test-session","version":"2.0.15","type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{}","content":"{}","is_error":false}}]}},"uuid":"{}","timestamp":"2025-01-15T12:00:03.000Z"}}"#,
+            parent_uuid, tool_use_id, content, uuid
+        )
+    }
+
+    // ========================================================================
+    // Basic Tests
+    // ========================================================================
+
+    #[test]
+    fn test_watcher_creation() {
+        let path = PathBuf::from("/tmp/test-session.jsonl");
+        let watcher = ClaudeCodeSessionWatcher::new(path.clone());
+
+        assert_eq!(watcher.session_path(), path.as_path());
+        assert_eq!(watcher.agent_type(), AgentType::ClaudeCode);
+        assert!(!watcher.is_running());
+        assert_eq!(watcher.current_offset(), 0);
+    }
+
+    #[test]
+    fn test_parse_user_message() {
+        let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let json = make_user_message("Hello, Claude!", None);
+
+        let event = watcher.parse_entry(0, &json).expect("Should parse");
+
+        assert_eq!(event.agent_type, AgentType::ClaudeCode);
+        assert!(event.raw_json.is_some());
+
+        match event.entry_type {
+            SessionEntryType::UserMessage { content } => {
+                assert_eq!(content, "Hello, Claude!");
+            }
+            _ => panic!("Expected UserMessage, got {:?}", event.entry_type),
+        }
+    }
+
+    #[test]
+    fn test_parse_assistant_message() {
+        let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let json = make_assistant_message("I'll help you with that.", "parent-uuid");
+
+        let event = watcher.parse_entry(100, &json).expect("Should parse");
+
+        assert_eq!(event.file_offset, 100);
+        match event.entry_type {
+            SessionEntryType::AgentMessage { content, is_thinking } => {
+                assert_eq!(content, "I'll help you with that.");
+                assert!(!is_thinking);
+            }
+            _ => panic!("Expected AgentMessage, got {:?}", event.entry_type),
+        }
+    }
+
+    #[test]
+    fn test_parse_tool_use() {
+        let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let json = make_tool_use("Read", "toolu_abc123", "parent-uuid");
+
+        let event = watcher.parse_entry(200, &json).expect("Should parse");
+
+        match event.entry_type {
+            SessionEntryType::ToolUse {
+                tool_name,
+                tool_id,
+                args,
+            } => {
+                assert_eq!(tool_name, "Read");
+                assert_eq!(tool_id, Some("toolu_abc123".to_string()));
+                assert!(args.get("path").is_some());
+            }
+            _ => panic!("Expected ToolUse, got {:?}", event.entry_type),
+        }
+    }
+
+    #[test]
+    fn test_parse_tool_result() {
+        let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let json = make_tool_result("toolu_abc123", "File contents here", "parent-uuid");
+
+        let event = watcher.parse_entry(300, &json).expect("Should parse");
+
+        match event.entry_type {
+            SessionEntryType::ToolResult {
+                tool_id,
+                content,
+                is_error,
+            } => {
+                assert_eq!(tool_id, "toolu_abc123");
+                assert_eq!(content, "File contents here");
+                assert!(!is_error);
+            }
+            _ => panic!("Expected ToolResult, got {:?}", event.entry_type),
+        }
+    }
+
+    #[test]
+    fn test_parse_invalid_json() {
+        let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let json = "{ invalid json }";
+
+        let result = watcher.parse_entry(0, json);
+        assert!(result.is_err());
+
+        match result {
+            Err(SessionWatcherError::JsonParse { offset, message }) => {
+                assert_eq!(offset, 0);
+                assert!(message.contains("Failed to parse"));
+            }
+            _ => panic!("Expected JsonParse error"),
+        }
+    }
+
+    // ========================================================================
+    // Integration Tests (with actual file I/O)
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_watcher_detects_writes() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_path = temp_dir.path().join("session.jsonl");
+
+        // Create initial file with one entry
+        let entry1 = make_user_message("First message", None);
+        fs::write(&session_path, format!("{}\n", entry1))
+            .await
+            .expect("Failed to write initial file");
+
+        let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
+        let mut rx = watcher
+            .start(false)
+            .await
+            .expect("Failed to start watcher");
+
+        // Wait for initial entry to be detected
+        let event = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("Timeout waiting for first event")
+            .expect("Channel closed");
+
+        assert!(matches!(
+            event.entry_type,
+            SessionEntryType::UserMessage { .. }
+        ));
+
+        // Append another entry
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&session_path)
+            .await
+            .expect("Failed to open file for append");
+
+        let entry2 = make_assistant_message("Response", "parent-uuid");
+        file.write_all(format!("{}\n", entry2).as_bytes())
+            .await
+            .expect("Failed to append");
+        file.flush().await.expect("Failed to flush");
+
+        // Wait for second entry
+        let event = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("Timeout waiting for second event")
+            .expect("Channel closed");
+
+        assert!(matches!(
+            event.entry_type,
+            SessionEntryType::AgentMessage { .. }
+        ));
+
+        watcher.stop().await.expect("Failed to stop watcher");
+        assert!(!watcher.is_running());
+    }
+
+    #[tokio::test]
+    async fn test_watcher_start_from_end() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_path = temp_dir.path().join("session.jsonl");
+
+        // Create file with multiple entries
+        let entry1 = make_user_message("Old message 1", None);
+        let entry2 = make_assistant_message("Old message 2", "uuid-1");
+        fs::write(&session_path, format!("{}\n{}\n", entry1, entry2))
+            .await
+            .expect("Failed to write initial file");
+
+        let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
+
+        // Start from end - should not receive existing entries
+        let mut rx = watcher
+            .start(true)
+            .await
+            .expect("Failed to start watcher");
+
+        // Give watcher time to start and seek to end
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Append new entry
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&session_path)
+            .await
+            .expect("Failed to open file");
+
+        let entry3 = make_user_message("New message", Some("uuid-2"));
+        file.write_all(format!("{}\n", entry3).as_bytes())
+            .await
+            .expect("Failed to append");
+        file.flush().await.expect("Failed to flush");
+
+        // Should only receive the new entry
+        let event = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("Timeout")
+            .expect("Channel closed");
+
+        match &event.entry_type {
+            SessionEntryType::UserMessage { content } => {
+                assert_eq!(content, "New message");
+            }
+            _ => panic!("Expected UserMessage, got {:?}", event.entry_type),
+        }
+
+        watcher.stop().await.expect("Failed to stop");
+    }
+
+    #[tokio::test]
+    async fn test_watcher_batched_writes() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_path = temp_dir.path().join("session.jsonl");
+
+        // Start with empty file
+        fs::write(&session_path, "")
+            .await
+            .expect("Failed to create file");
+
+        let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
+        let mut rx = watcher
+            .start(false)
+            .await
+            .expect("Failed to start watcher");
+
+        // Write multiple entries at once
+        let entries = vec![
+            make_user_message("Message 1", None),
+            make_assistant_message("Response 1", "uuid-1"),
+            make_user_message("Message 2", None),
+            make_assistant_message("Response 2", "uuid-2"),
+            make_user_message("Message 3", None),
+        ];
+
+        let content = entries.join("\n") + "\n";
+        fs::write(&session_path, content)
+            .await
+            .expect("Failed to write");
+
+        // Should receive all entries
+        let mut received = 0;
+        while received < 5 {
+            match timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Some(_)) => received += 1,
+                Ok(None) => panic!("Channel closed after {} events", received),
+                Err(_) => panic!("Timeout after {} events", received),
+            }
+        }
+
+        assert_eq!(received, 5);
+        watcher.stop().await.expect("Failed to stop");
+    }
+
+    #[tokio::test]
+    async fn test_watcher_waits_for_file() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_path = temp_dir.path().join("nonexistent.jsonl");
+
+        let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
+        let mut rx = watcher
+            .start(false)
+            .await
+            .expect("Failed to start watcher");
+
+        // Give watcher time to start waiting
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Now create the file with an entry
+        let entry = make_user_message("Created after start", None);
+        fs::write(&session_path, format!("{}\n", entry))
+            .await
+            .expect("Failed to write file");
+
+        // Should receive the entry
+        let event = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("Timeout")
+            .expect("Channel closed");
+
+        match &event.entry_type {
+            SessionEntryType::UserMessage { content } => {
+                assert_eq!(content, "Created after start");
+            }
+            _ => panic!("Expected UserMessage"),
+        }
+
+        watcher.stop().await.expect("Failed to stop");
+    }
+
+    #[tokio::test]
+    async fn test_watcher_stop_and_restart() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_path = temp_dir.path().join("session.jsonl");
+
+        let entry = make_user_message("Test message", None);
+        fs::write(&session_path, format!("{}\n", entry))
+            .await
+            .expect("Failed to write");
+
+        let mut watcher = ClaudeCodeSessionWatcher::new(session_path);
+
+        // Start
+        let mut rx1 = watcher.start(false).await.expect("Failed to start");
+        assert!(watcher.is_running());
+
+        // Receive entry
+        timeout(Duration::from_secs(2), rx1.recv())
+            .await
+            .expect("Timeout")
+            .expect("Channel closed");
+
+        // Stop
+        watcher.stop().await.expect("Failed to stop");
+        assert!(!watcher.is_running());
+
+        // Restart
+        let _ = watcher.start(true).await.expect("Failed to restart");
+        assert!(watcher.is_running());
+
+        watcher.stop().await.expect("Failed to stop again");
+    }
+}
