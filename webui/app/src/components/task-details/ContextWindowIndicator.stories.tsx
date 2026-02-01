@@ -8,10 +8,10 @@
  * outputTokens, inputCostPerToken, outputCostPerToken). The ViewModel is
  * created internally from these props. No context providers are needed.
  *
- * Color thresholds (from the ViewModel):
- * - Green: 0-59% usage
- * - Yellow: 60-79% usage
- * - Red: 80-100% usage
+ * Usage level thresholds (from ViewModel) mapped to colors by View:
+ * - low (0-59%): Green color
+ * - medium (60-79%): Yellow color
+ * - high (80-100%): Red color
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -40,12 +40,12 @@ const OUTPUT_COST_PER_TOKEN = 0.000015;
 const MAX_TOKENS = 200_000;
 
 /**
- * Green state: low token usage (<60%).
+ * Low usage state (<60%) - displays in green.
  *
  * 30% usage: 50,000 input + 10,000 output = 60,000 / 200,000.
- * The circular progress ring and percentage text should appear in green.
+ * ViewModel usageLevel: 'low' → View maps to green color.
  */
-export const GreenLowUsage: Story = {
+export const LowUsage: Story = {
   args: {
     maxTokens: MAX_TOKENS,
     inputTokens: 50_000,
@@ -56,12 +56,12 @@ export const GreenLowUsage: Story = {
 };
 
 /**
- * Yellow state: medium token usage (60-79%).
+ * Medium usage state (60-79%) - displays in yellow.
  *
  * 70% usage: 120,000 input + 20,000 output = 140,000 / 200,000.
- * The circular progress ring and percentage text should appear in yellow.
+ * ViewModel usageLevel: 'medium' → View maps to yellow color.
  */
-export const YellowMediumUsage: Story = {
+export const MediumUsage: Story = {
   args: {
     maxTokens: MAX_TOKENS,
     inputTokens: 120_000,
@@ -72,12 +72,12 @@ export const YellowMediumUsage: Story = {
 };
 
 /**
- * Red state: high token usage (>=80%).
+ * High usage state (>=80%) - displays in red.
  *
  * 90% usage: 160,000 input + 20,000 output = 180,000 / 200,000.
- * The circular progress ring and percentage text should appear in red.
+ * ViewModel usageLevel: 'high' → View maps to red color.
  */
-export const RedHighUsage: Story = {
+export const HighUsage: Story = {
   args: {
     maxTokens: MAX_TOKENS,
     inputTokens: 160_000,
@@ -110,7 +110,7 @@ export const ExpandedTooltip: Story = {
 
 /**
  * Edge case: zero tokens used.
- * Should display 0% with green color.
+ * Should display 0% with usageLevel 'low' (green color).
  */
 export const ZeroUsage: Story = {
   args: {
@@ -124,7 +124,7 @@ export const ZeroUsage: Story = {
 
 /**
  * Edge case: 100% usage (completely full context window).
- * Should display 100% with red color.
+ * Should display 100% with usageLevel 'high' (red color).
  */
 export const FullUsage: Story = {
   args: {

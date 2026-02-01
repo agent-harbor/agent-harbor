@@ -15,7 +15,6 @@ import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm';
 import {
   formatSessionDate,
   getRepoName,
-  getStatusDisplayInfo,
   shouldShowActivity,
   truncatePrompt,
 } from '../../../viewmodel/session-card-vm';
@@ -27,8 +26,8 @@ import {
 /**
  * Creates a complete SessionCardViewProps object from partial overrides.
  *
- * Computes derived fields (truncatedPrompt, statusIcon, statusColor, etc.)
- * using the same VM helper functions, so the stories match real rendering.
+ * The View component (SessionCardView) receives the sessionStatus enum and
+ * maps it to icons/colors using the View-layer helper getStatusDisplay().
  */
 const createViewProps = (overrides?: Partial<SessionCardViewProps>): SessionCardViewProps => {
   const sessionId = overrides?.sessionId ?? 'test-session-1';
@@ -36,7 +35,6 @@ const createViewProps = (overrides?: Partial<SessionCardViewProps>): SessionCard
   const prompt = overrides?.prompt ?? 'Implement new authentication feature with OAuth2 support';
   const repoUrl = 'https://github.com/example/project.git';
   const createdAtIso = overrides?.createdAtIso ?? '2026-01-26T10:00:00Z';
-  const statusInfo = getStatusDisplayInfo(sessionStatus);
 
   return {
     sessionId,
@@ -44,8 +42,6 @@ const createViewProps = (overrides?: Partial<SessionCardViewProps>): SessionCard
     truncatedPrompt: overrides?.truncatedPrompt ?? truncatePrompt(prompt),
     detailHref: `/tasks/${sessionId}`,
     sessionStatus,
-    statusIcon: overrides?.statusIcon ?? statusInfo.icon,
-    statusColor: overrides?.statusColor ?? statusInfo.color,
     repoName: overrides?.repoName ?? getRepoName(repoUrl),
     branch: overrides?.branch ?? 'main',
     agentType: overrides?.agentType ?? 'claude-code',

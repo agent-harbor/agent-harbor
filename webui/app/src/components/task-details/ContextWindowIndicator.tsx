@@ -85,15 +85,15 @@ export function ContextWindowIndicator(props: ContextWindowIndicatorProps) {
     viewModel().setExpanded(false);
   };
 
-  // Get color class for styling
+  // Map usageLevel (from ViewModel) to CSS color classes (View-layer responsibility)
   const colorClass = createMemo(() => {
-    const color = viewModel().color;
-    switch (color) {
-      case 'green':
+    const level = viewModel().usageLevel;
+    switch (level) {
+      case 'low':
         return 'text-green-500 border-green-500';
-      case 'yellow':
+      case 'medium':
         return 'text-yellow-500 border-yellow-500';
-      case 'red':
+      case 'high':
         return 'text-red-500 border-red-500';
     }
   });
