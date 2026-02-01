@@ -621,9 +621,9 @@ When integrating a new agent, create a status.org file to track progress systema
 specs/Public/<Agent-Name>-Integration.status.org
 ```
 
-Use this template as a starting point. The template follows the patterns established in
-[Credentials-Management.status.md](../../specs/Public/Credentials-Management.status.md) and
-[E2E-Infrastructure-Unification.status.org](../../specs/Public/E2E-Infrastructure-Unification.status.org).
+Use this template as a starting point. The primary deliverable of the research phase (M0-M1)
+is to fill out the [3rd-Party-Agent-Description-Template.md](../../specs/Public/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md)
+for your agent.
 
 ```org
 #+TITLE: <Agent-Name> Integration Status
@@ -638,7 +638,7 @@ Use this template as a starting point. The template follows the patterns establi
 * Introduction
   :PROPERTIES:
   :initiative_goals: Integrate <Agent-Name> into Agent Harbor with full Native TUI mode support
-  :related_specs: [[file:3rd-Party-Agents/<Agent-Name>.md][Agent Spec]], [[file:E2E-Infrastructure-Unification.status.org][E2E Infrastructure]], [[file:Credentials-Management.md][Credentials Management]]
+  :related_specs: [[file:3rd-Party-Agents/<Agent-Name>.md][Agent Spec]], [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:Credentials-Management.md][Credentials Management]]
   :END:
 
   This initiative tracks the integration of <Agent-Name> into Agent Harbor.
@@ -666,31 +666,35 @@ Use this template as a starting point. The template follows the patterns establi
    :prerequisites: none
    :END:
 
-   Conduct comprehensive research on the agent using web search, official documentation,
-   and existing community resources. This follows the research phase pattern from
-   [[file:Spec-Writing.md][Spec-Writing.md]] and can leverage deep research tools.
+   Conduct comprehensive research to answer the questions in
+   [[file:3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][3rd-Party-Agent-Description-Template.md]].
+   Use web search, official documentation, and community resources.
 
-*** Research Questions
+*** Research Questions (from Template)
 
-    1. What are the CLI invocation patterns and available flags?
-    2. Where does the agent store credentials and how does authentication work?
-    3. Where are session/conversation files stored and what is their format?
-    4. What environment variables does the agent respect for API configuration?
-    5. How can initial onboarding screens be bypassed for automation?
-    6. What is the terminal output format (colors, prefixes, indicators)?
-    7. Does the agent support MCP servers and how are they configured?
+    The template defines the authoritative list of questions. Key areas include:
+
+    - *Overview*: Website, documentation, source repo, version
+    - *Task start-up commands*: CLI invocation, interactive vs non-interactive modes
+    - *Custom hooks*: Does the agent support post-step hooks for Agent Time Travel?
+    - *Onboarding bypass*: How to skip setup screens for automated testing
+    - *Checkpointing*: Point-in-time restore of chat + filesystem
+    - *Session continuation*: Resuming conversations
+    - *Session storage*: Where are chat sessions stored and in what format?
+    - *MCP server configuration*: How to run with MCP servers
+    - *Credentials*: Where are login credentials stored?
+    - *Output options mapping*: How do AH options map to native agent options?
+    - *Known issues and quirks*: Platform limitations, stability notes
 
 *** Deliverables
-    - [ ] Create initial =specs/Public/3rd-Party-Agents/<Agent-Name>.md= from template
-    - [ ] Document CLI help output and invocation patterns
-    - [ ] Document known credential storage locations (from web research)
-    - [ ] Document known session file locations (from web research)
-    - [ ] Document environment variables for API redirection
-    - [ ] Capture any community knowledge about automation/scripting
+    - [ ] Create =specs/Public/3rd-Party-Agents/<Agent-Name>.md= from template
+    - [ ] Answer all questions from the template using web research
+    - [ ] Cite sources (URLs) for each answer where applicable
+    - [ ] Note which questions require PoC experimentation (M1) to answer
 
 *** Verification
-    - Agent spec has Overview, CLI, and preliminary Credentials sections populated
-    - Research sources are cited in the spec document
+    - Agent spec created with all template sections addressed
+    - Each section either has answers or is marked "requires experimentation"
 
 ** M1: PoC Experimentation with LLM API Proxy
    :PROPERTIES:
@@ -698,12 +702,11 @@ Use this template as a starting point. The template follows the patterns establi
    :prerequisites: M0
    :END:
 
-   Validate research findings through hands-on experimentation. Run the agent against
-   [[file:../../crates/llm-api-proxy/README.md][LLM API Proxy]] to observe actual behavior, capture terminal output,
-   and discover session file formats empirically.
+   Validate research findings and fill in gaps by running the agent against
+   [[file:../../crates/llm-api-proxy/README.md][LLM API Proxy]]. This empirically answers template questions
+   that web research couldn't resolve.
 
-   This milestone follows the "mock only the LLM" testing approach from
-   [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][ACP Client Runs Scenario DESIGN.md]].
+   See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for the "mock only the LLM" testing approach.
 
 *** Experiment Setup
 
@@ -719,22 +722,24 @@ Use this template as a starting point. The template follows the patterns establi
     <agent-binary> "Create a file hello.py that prints hello world"
     #+END_SRC
 
+*** Template Questions to Validate/Answer Empirically
+
+    - *Session storage*: Locate actual session files, capture format examples
+    - *Onboarding bypass*: Discover which prompts appear, test bypass methods
+    - *Output options mapping*: Test =--json=, =--print=, etc. to fill mapping table
+    - *Environment variables*: Verify which env vars control API endpoints
+
 *** Deliverables
     - [ ] Successfully run agent against LLM API Proxy
-    - [ ] Capture sample terminal output (with ANSI codes) to file
-    - [ ] Locate and capture sample session files created by agent
-    - [ ] Identify message vs tool output patterns in terminal
-    - [ ] Verify environment variables for API redirection work
-    - [ ] Document any onboarding prompts encountered and how to bypass
+    - [ ] Capture sample terminal output (with ANSI codes)
+    - [ ] Capture sample session files with example entries
+    - [ ] Complete the "Session File Format" section in agent spec
+    - [ ] Complete the "Output Options Mapping" table in agent spec
+    - [ ] Document any gaps or surprises discovered
 
 *** Verification
-    - test_name: poc_agent_connects_to_proxy
-      description: Agent successfully connects and receives responses from LLM API Proxy
-      status: pending
-
-    - test_name: poc_session_file_created
-      description: Session file is created in expected location with parseable format
-      status: pending
+    - Agent spec has all template sections answered (web research + experimentation)
+    - Session file format documented with real examples
 
 ** M2: Onboarding Bypass and Minimal Config
    :PROPERTIES:
@@ -887,8 +892,8 @@ Use this template as a starting point. The template follows the patterns establi
    Implement AgentOutputMatcher for detecting messages from PTY output.
    This enables real-time message capture in Native TUI mode.
 
-   See [[file:../../crates/ah-agents/src/output_matchers/mod.rs][output_matchers/mod.rs]] for trait definition
-   and [[file:E2E-Infrastructure-Unification.status.org][E2E-Infrastructure-Unification.status.org]] M6 for context.
+   See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for the event capture pipeline
+   and [[file:../../crates/ah-agents/src/output_matchers/mod.rs][output_matchers/mod.rs]] for trait definition.
 
 *** Deliverables
     - [ ] Create =crates/ah-agents/src/output_matchers/<agent>.rs=
@@ -929,8 +934,8 @@ Use this template as a starting point. The template follows the patterns establi
    Implement SessionFileWatcher for parsing agent session files.
    This provides structured message data as complement to PTY parsing.
 
-   See [[file:../../crates/ah-agents/src/session_watchers/mod.rs][session_watchers/mod.rs]] for trait definition
-   and [[file:E2E-Infrastructure-Unification.status.org][E2E-Infrastructure-Unification.status.org]] M8 for context.
+   See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for the session watcher role
+   and [[file:../../crates/ah-agents/src/session_watchers/mod.rs][session_watchers/mod.rs]] for trait definition.
 
 *** Deliverables
     - [ ] Create =crates/ah-agents/src/session_watchers/<agent>.rs=
@@ -1022,7 +1027,7 @@ Use this template as a starting point. The template follows the patterns establi
 * Cross-Spec Dependencies
 
   - [[file:Credentials-Management.md][Credentials-Management.md]]: Credential storage architecture and CLI commands
-  - [[file:E2E-Infrastructure-Unification.status.org][E2E-Infrastructure-Unification.status.org]]: Native TUI mode pipeline (M6-M8)
+  - [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]]: Native TUI mode event capture pipeline (M7-M8)
   - [[file:Scenario-Format.md][Scenario-Format.md]]: YAML scenario format for E2E tests
   - [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][ACP Client Runs Scenario DESIGN.md]]: "Mock only the LLM" testing approach
   - [[file:3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]]: Template for agent spec documents
