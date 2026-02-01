@@ -240,7 +240,10 @@ async fn test_file_write_detection() -> Result<()> {
     let result = orchestrator
         .run_command(
             "sh",
-            &["-c", &format!("echo 'test content' > {}", test_file.display())],
+            &[
+                "-c",
+                &format!("echo 'test content' > {}", test_file.display()),
+            ],
         )
         .await?;
 
@@ -284,9 +287,7 @@ async fn test_command_arguments_capture() -> Result<()> {
     let mut orchestrator = TestOrchestrator::new().await?;
 
     // Run a command with specific arguments
-    let result = orchestrator
-        .run_command("echo", &["arg1", "arg2", "arg3"])
-        .await?;
+    let result = orchestrator.run_command("echo", &["arg1", "arg2", "arg3"]).await?;
 
     assert!(result.success());
 
@@ -296,10 +297,13 @@ async fn test_command_arguments_capture() -> Result<()> {
         .events()
         .iter()
         .filter_map(|e| {
-            if let TestEvent::CommandStart { executable, args, .. } = e {
+            if let TestEvent::CommandStart {
+                executable, args, ..
+            } = e
+            {
                 // Check if executable contains "echo" OR if args[0] is "echo"
-                let is_echo = executable.contains("echo")
-                    || args.first().is_some_and(|a| a == "echo");
+                let is_echo =
+                    executable.contains("echo") || args.first().is_some_and(|a| a == "echo");
                 if is_echo {
                     return Some(args.clone());
                 }
@@ -367,10 +371,15 @@ async fn test_command_cwd_capture() -> Result<()> {
         .events()
         .iter()
         .filter_map(|e| {
-            if let TestEvent::CommandStart { cwd, executable, args, .. } = e {
+            if let TestEvent::CommandStart {
+                cwd,
+                executable,
+                args,
+                ..
+            } = e
+            {
                 // Check if executable contains "pwd" OR if args[0] is "pwd"
-                let is_pwd = executable.contains("pwd")
-                    || args.first().is_some_and(|a| a == "pwd");
+                let is_pwd = executable.contains("pwd") || args.first().is_some_and(|a| a == "pwd");
                 if is_pwd {
                     return Some(cwd.clone());
                 }
@@ -389,9 +398,9 @@ async fn test_command_cwd_capture() -> Result<()> {
 
     // Verify the captured cwd matches the temp directory
     let expected_cwd = temp_dir.path().to_string_lossy().to_string();
-    let has_matching_cwd = cwd_events.iter().any(|cwd| {
-        cwd.as_ref().is_some_and(|c| c.contains(&expected_cwd))
-    });
+    let has_matching_cwd = cwd_events
+        .iter()
+        .any(|cwd| cwd.as_ref().is_some_and(|c| c.contains(&expected_cwd)));
     info!(
         "Expected cwd to contain: {}, has_matching: {}",
         expected_cwd, has_matching_cwd
@@ -416,7 +425,10 @@ async fn test_stderr_capture() -> Result<()> {
 
     // Run a command that outputs to both stdout and stderr
     let result = orchestrator
-        .run_command("sh", &["-c", "echo 'stdout message'; echo 'stderr message' >&2"])
+        .run_command(
+            "sh",
+            &["-c", "echo 'stdout message'; echo 'stderr message' >&2"],
+        )
         .await?;
 
     assert!(result.success());
@@ -428,25 +440,35 @@ async fn test_stderr_capture() -> Result<()> {
     info!("stdout: {}", stdout.trim());
     info!("stderr: {}", stderr.trim());
 
-    assert!(
-        stdout.contains("stdout message"),
-        "Should capture stdout"
-    );
-    assert!(
-        stderr.contains("stderr message"),
-        "Should capture stderr"
-    );
+    assert!(stdout.contains("stdout message"), "Should capture stdout");
+    assert!(stderr.contains("stderr message"), "Should capture stderr");
 
     // Check that we have CommandChunk events for both streams
     let stdout_chunks = orchestrator
         .events()
         .iter()
-        .filter(|e| matches!(e, TestEvent::CommandChunk { is_stderr: false, .. }))
+        .filter(|e| {
+            matches!(
+                e,
+                TestEvent::CommandChunk {
+                    is_stderr: false,
+                    ..
+                }
+            )
+        })
         .count();
     let stderr_chunks = orchestrator
         .events()
         .iter()
-        .filter(|e| matches!(e, TestEvent::CommandChunk { is_stderr: true, .. }))
+        .filter(|e| {
+            matches!(
+                e,
+                TestEvent::CommandChunk {
+                    is_stderr: true,
+                    ..
+                }
+            )
+        })
         .count();
 
     info!(
@@ -471,8 +493,7 @@ async fn test_long_running_command() -> Result<()> {
 
     info!("Starting test_long_running_command");
 
-    let config =
-        OrchestratorConfig::default().with_timeout(Duration::from_secs(10));
+    let config = OrchestratorConfig::default().with_timeout(Duration::from_secs(10));
 
     let mut orchestrator = TestOrchestrator::with_config(config).await?;
 
@@ -480,7 +501,10 @@ async fn test_long_running_command() -> Result<()> {
     let result = orchestrator
         .run_command(
             "sh",
-            &["-c", "for i in 1 2 3; do echo \"iteration $i\"; sleep 0.1; done"],
+            &[
+                "-c",
+                "for i in 1 2 3; do echo \"iteration $i\"; sleep 0.1; done",
+            ],
         )
         .await?;
 
@@ -521,19 +545,14 @@ async fn test_child_process_tracking() -> Result<()> {
     let mut orchestrator = TestOrchestrator::new().await?;
 
     // Run a shell that spawns a child process
-    let result = orchestrator
-        .run_command("sh", &["-c", "sh -c 'echo from child'"])
-        .await?;
+    let result = orchestrator.run_command("sh", &["-c", "sh -c 'echo from child'"]).await?;
 
     assert!(result.success());
 
     let output = result.stdout_str();
     info!("Child process output: {}", output.trim());
 
-    assert!(
-        output.contains("from child"),
-        "Should see child output"
-    );
+    assert!(output.contains("from child"), "Should see child output");
 
     // We should have multiple CommandStart events (parent and child)
     let start_count = orchestrator.command_start_count();
@@ -566,15 +585,10 @@ async fn test_failing_command() -> Result<()> {
     let mut orchestrator = TestOrchestrator::new().await?;
 
     // Run a command that doesn't exist
-    let result = orchestrator
-        .run_command("sh", &["-c", "nonexistent_command_12345"])
-        .await?;
+    let result = orchestrator.run_command("sh", &["-c", "nonexistent_command_12345"]).await?;
 
     // The shell should return non-zero
-    assert!(
-        !result.success(),
-        "Command should fail"
-    );
+    assert!(!result.success(), "Command should fail");
 
     // Verify we still captured the events
     assert!(

@@ -446,6 +446,20 @@ impl LocalTaskHarness {
             SessionEvent::CommandChunk { .. } => None,
             SessionEvent::CommandEnd { .. } => None,
             SessionEvent::FileWrite { .. } => None,
+            // Agent messages from PTY stream processing
+            SessionEvent::AgentMessage {
+                content,
+                is_thinking,
+                ts,
+                ..
+            } => {
+                // Map AgentMessage to Thinking events in test harness
+                if is_thinking {
+                    Some(TestEvent::Thinking { content, ts })
+                } else {
+                    Some(TestEvent::Text { content, ts })
+                }
+            }
         }
     }
 }

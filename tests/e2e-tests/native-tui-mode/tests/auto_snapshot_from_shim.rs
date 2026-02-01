@@ -71,11 +71,7 @@ fn create_expected_event(
 }
 
 /// Helper to create an observed tool execution event.
-fn create_observed_tool_event(
-    id: &str,
-    tool_name: &str,
-    args: serde_json::Value,
-) -> ObservedEvent {
+fn create_observed_tool_event(id: &str, tool_name: &str, args: serde_json::Value) -> ObservedEvent {
     ObservedEvent::new(
         id.to_string(),
         ObservedEventKind::ToolExecution {
@@ -416,7 +412,10 @@ async fn test_filtering_disabled_allows_all() -> Result<()> {
             );
         }
         SnapshotDecision::Skip { reason } => {
-            panic!("Expected Create when filtering disabled, got Skip: {:?}", reason);
+            panic!(
+                "Expected Create when filtering disabled, got Skip: {:?}",
+                reason
+            );
         }
     }
 
@@ -464,7 +463,13 @@ async fn test_multiple_expected_events() -> Result<()> {
     );
     let decision1 = policy.should_snapshot(&observed1);
     assert!(
-        matches!(decision1, SnapshotDecision::Create { expected_index: Some(0), .. }),
+        matches!(
+            decision1,
+            SnapshotDecision::Create {
+                expected_index: Some(0),
+                ..
+            }
+        ),
         "First event should match index 0"
     );
 
@@ -476,7 +481,13 @@ async fn test_multiple_expected_events() -> Result<()> {
     );
     let decision2 = policy.should_snapshot(&observed2);
     assert!(
-        matches!(decision2, SnapshotDecision::Create { expected_index: Some(1), .. }),
+        matches!(
+            decision2,
+            SnapshotDecision::Create {
+                expected_index: Some(1),
+                ..
+            }
+        ),
         "Second event should match index 1"
     );
 
@@ -488,7 +499,13 @@ async fn test_multiple_expected_events() -> Result<()> {
     );
     let decision3 = policy.should_snapshot(&observed3);
     assert!(
-        matches!(decision3, SnapshotDecision::Create { expected_index: Some(2), .. }),
+        matches!(
+            decision3,
+            SnapshotDecision::Create {
+                expected_index: Some(2),
+                ..
+            }
+        ),
         "Third event should match index 2"
     );
 
@@ -520,7 +537,10 @@ async fn test_file_modification_triggers_snapshot() -> Result<()> {
             assert_eq!(priority, SnapshotPriority::Low);
         }
         SnapshotDecision::Skip { reason } => {
-            panic!("Expected Create for FileModification, got Skip: {:?}", reason);
+            panic!(
+                "Expected Create for FileModification, got Skip: {:?}",
+                reason
+            );
         }
     }
 
@@ -566,7 +586,10 @@ async fn test_shim_events_with_filtered_policy() -> Result<()> {
 
     // Verify we can convert shim events to ObservedEvents and evaluate them
     for event in events {
-        if let TestEvent::CommandStart { executable, args, .. } = event {
+        if let TestEvent::CommandStart {
+            executable, args, ..
+        } = event
+        {
             // Create an observed event from the shim event
             let observed = create_observed_tool_event(
                 "obs_from_shim",
@@ -612,15 +635,17 @@ async fn test_clear_expected_events() -> Result<()> {
     assert_eq!(policy.expected_event_count(), 0);
 
     // Now any observed event should not match
-    let observed = create_observed_tool_event(
-        "obs_001",
-        "bash",
-        serde_json::json!({"command": "test"}),
-    );
+    let observed =
+        create_observed_tool_event("obs_001", "bash", serde_json::json!({"command": "test"}));
     let decision = policy.should_snapshot(&observed);
 
     assert!(
-        matches!(decision, SnapshotDecision::Skip { reason: SkipReason::NoMatchingExpected }),
+        matches!(
+            decision,
+            SnapshotDecision::Skip {
+                reason: SkipReason::NoMatchingExpected
+            }
+        ),
         "Should skip when no expected events"
     );
 

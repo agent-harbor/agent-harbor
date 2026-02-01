@@ -1182,6 +1182,8 @@ fn task_event_to_session_event(
         | CoreSessionEvent::CommandChunk { .. }
         | CoreSessionEvent::CommandEnd { .. }
         | CoreSessionEvent::FileWrite { .. } => None,
+        // AgentMessage events from PTY stream processing are not forwarded to REST API
+        CoreSessionEvent::AgentMessage { .. } => None,
     }
 }
 

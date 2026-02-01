@@ -618,6 +618,22 @@ pub fn process_activity_event(
             // FileWrite events are tracked for monitoring but don't produce activity rows
             // They could be accumulated into a file operations summary in the future
         }
+        SessionEvent::AgentMessage {
+            content,
+            is_thinking,
+            ..
+        } => {
+            // Agent messages from PTY stream processing are displayed as thoughts
+            // Both thinking and user-facing messages appear in the activity log
+            let formatted = if *is_thinking {
+                format!("[thinking] {}", content)
+            } else {
+                content.clone()
+            };
+            let activity_entry = AgentActivityRow::AgentThought { thought: formatted };
+            activity_entries.push(activity_entry);
+            modified = true;
+        }
     };
 
     // Keep only the most recent N events

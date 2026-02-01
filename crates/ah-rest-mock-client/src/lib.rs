@@ -498,6 +498,7 @@ impl ah_core::RestApiClient for MockRestClient {
                             ts.timestamp() as u64
                         }
                         ah_core::SessionEvent::FileWrite { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::AgentMessage { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -775,6 +776,27 @@ impl ah_core::RestApiClient for MockRestClient {
                                 timestamp,
                             },
                         ),
+                        ah_core::SessionEvent::AgentMessage {
+                            message_id,
+                            content,
+                            is_thinking,
+                            ..
+                        } => {
+                            // Convert AgentMessage to a log event for REST API compatibility
+                            let prefix = if is_thinking {
+                                "[thinking] "
+                            } else {
+                                "[agent] "
+                            };
+                            ah_rest_api_contract::SessionEvent::Log(
+                                ah_rest_api_contract::SessionLogEvent {
+                                    message: format!("{}{}", prefix, content).into_bytes(),
+                                    level: ah_rest_api_contract::SessionLogLevel::Info,
+                                    tool_execution_id: Some(message_id.into_bytes()),
+                                    timestamp,
+                                },
+                            )
+                        }
                     };
 
                     Some((Ok(session_event), receiver))

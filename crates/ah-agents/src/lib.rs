@@ -144,6 +144,12 @@ pub mod snapshot;
 // Output matchers for terminal line mapping
 pub mod output_matchers;
 
+// Agent message detector for real-time PTY stream processing
+pub mod message_detector;
+
+// Integration of message detector with recording session
+pub mod message_detector_integration;
+
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]
 pub mod acp;
@@ -225,6 +231,15 @@ pub use terminal_interceptor::{
 pub use command_trace_bridge::{
     CommandTraceBridge, CommandTraceBridgeConfig, convert_command_end,
     convert_request_to_session_event, shim_environment_vars,
+};
+
+// Re-export message detector types
+pub use message_detector::{AgentMessageDetector, DetectedAgentMessage};
+
+// Re-export message detector integration types
+pub use message_detector_integration::{
+    MessageAwareConfig, MessageAwareRecording, to_observed_event, to_observed_event_kind,
+    to_session_event,
 };
 
 // Convenience constructors for each agent

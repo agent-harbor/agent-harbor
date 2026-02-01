@@ -64,7 +64,8 @@ async fn test_shim_adapter_accumulates_events() -> Result<()> {
     init_test_tracing();
     info!("Starting test_shim_adapter_accumulates_events");
 
-    let session_metadata = SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+    let session_metadata =
+        SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
     let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, session_metadata);
     adapter.set_workspace_root(PathBuf::from("/workspace"));
 
@@ -98,11 +99,7 @@ async fn test_shim_adapter_accumulates_events() -> Result<()> {
 
     // Get the timeline
     let timeline = adapter.into_timeline();
-    assert_eq!(
-        timeline.len(),
-        1,
-        "Timeline should have one event"
-    );
+    assert_eq!(timeline.len(), 1, "Timeline should have one event");
 
     // Verify the event type - ShimEventAdapter creates ToolExecution events
     // with tool_name inferred from the executable (e.g., "/bin/bash" -> "Bash")
@@ -114,7 +111,10 @@ async fn test_shim_adapter_accumulates_events() -> Result<()> {
 
     // Verify the tool name was inferred correctly
     if let ObservedEventKind::ToolExecution { tool_name, .. } = &first_event.kind {
-        assert_eq!(tool_name, "Bash", "Tool name should be inferred from /bin/bash");
+        assert_eq!(
+            tool_name, "Bash",
+            "Tool name should be inferred from /bin/bash"
+        );
     }
 
     Ok(())
@@ -129,7 +129,8 @@ async fn test_multiple_commands_create_timeline() -> Result<()> {
     init_test_tracing();
     info!("Starting test_multiple_commands_create_timeline");
 
-    let session_metadata = SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+    let session_metadata =
+        SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
     let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, session_metadata);
 
     // First command
@@ -187,11 +188,7 @@ async fn test_multiple_commands_create_timeline() -> Result<()> {
     });
 
     let timeline = adapter.into_timeline();
-    assert_eq!(
-        timeline.len(),
-        3,
-        "Timeline should have three events"
-    );
+    assert_eq!(timeline.len(), 3, "Timeline should have three events");
 
     Ok(())
 }
@@ -205,7 +202,8 @@ async fn test_timeline_trimming_for_fork() -> Result<()> {
     init_test_tracing();
     info!("Starting test_timeline_trimming_for_fork");
 
-    let session_metadata = SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+    let session_metadata =
+        SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
     let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, session_metadata);
 
     // Add 5 commands
@@ -306,7 +304,8 @@ async fn test_pending_commands_handling() -> Result<()> {
     init_test_tracing();
     info!("Starting test_pending_commands_handling");
 
-    let session_metadata = SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+    let session_metadata =
+        SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
     let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, session_metadata);
 
     // Complete first command
@@ -361,11 +360,7 @@ async fn test_pending_commands_handling() -> Result<()> {
     let timeline = adapter.into_timeline();
 
     // Should have 2 completed events (pending command is not in timeline)
-    assert_eq!(
-        timeline.len(),
-        2,
-        "Timeline should have 2 completed events"
-    );
+    assert_eq!(timeline.len(), 2, "Timeline should have 2 completed events");
 
     Ok(())
 }
@@ -379,7 +374,8 @@ async fn test_fork_at_tool_boundary() -> Result<()> {
     init_test_tracing();
     info!("Starting test_fork_at_tool_boundary");
 
-    let session_metadata = SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+    let session_metadata =
+        SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
     let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, session_metadata);
 
     // Simulate a typical agent workflow:
@@ -468,11 +464,7 @@ async fn test_fork_at_tool_boundary() -> Result<()> {
 
     // Now simulate forking from the snapshot (after command 2)
     // The forked session should only have events 0 and 1 (the read and write)
-    let forked_events: Vec<_> = timeline
-        .events
-        .iter()
-        .take(snapshot_boundary_index)
-        .collect();
+    let forked_events: Vec<_> = timeline.events.iter().take(snapshot_boundary_index).collect();
 
     assert_eq!(
         forked_events.len(),
@@ -510,13 +502,11 @@ async fn test_session_metadata_preservation() -> Result<()> {
 
     // Verify metadata is preserved using the `session` field
     assert_eq!(
-        timeline.session.session_id,
-        session_id,
+        timeline.session.session_id, session_id,
         "Session ID should be preserved"
     );
     assert_eq!(
-        timeline.session.cwd,
-        workspace,
+        timeline.session.cwd, workspace,
         "Workspace path (cwd) should be preserved"
     );
 
@@ -531,7 +521,8 @@ async fn test_agent_type_preservation() -> Result<()> {
     init_test_tracing();
     info!("Starting test_agent_type_preservation");
 
-    let session_metadata = SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+    let session_metadata =
+        SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
 
     // Test with ClaudeCode
     let adapter1 = ShimEventAdapter::new(AgentType::ClaudeCode, session_metadata.clone());
@@ -572,7 +563,8 @@ async fn test_workspace_path_filtering() -> Result<()> {
     init_test_tracing();
     info!("Starting test_workspace_path_filtering");
 
-    let session_metadata = SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+    let session_metadata =
+        SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
     let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, session_metadata);
     adapter.set_workspace_root(PathBuf::from("/workspace"));
 

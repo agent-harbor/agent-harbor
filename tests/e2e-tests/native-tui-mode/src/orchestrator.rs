@@ -296,16 +296,11 @@ impl TestOrchestrator {
             .await
             .context("Failed to start command trace bridge")?;
 
-        info!(
-            "CommandTraceBridge started on {}",
-            socket_path.display()
-        );
+        info!("CommandTraceBridge started on {}", socket_path.display());
 
         // Create the shim event adapter for timeline tracking
-        let workspace_path = config
-            .working_dir
-            .clone()
-            .unwrap_or_else(|| temp_dir.path().to_path_buf());
+        let workspace_path =
+            config.working_dir.clone().unwrap_or_else(|| temp_dir.path().to_path_buf());
         let session_metadata =
             SessionMetadata::new(config.session_id.clone(), workspace_path.clone());
         let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, session_metadata);
@@ -585,18 +580,12 @@ impl TestOrchestrator {
 
     /// Get the number of CommandEnd events collected.
     pub fn command_end_count(&self) -> usize {
-        self.events
-            .iter()
-            .filter(|e| matches!(e, TestEvent::CommandEnd { .. }))
-            .count()
+        self.events.iter().filter(|e| matches!(e, TestEvent::CommandEnd { .. })).count()
     }
 
     /// Get the number of FileWrite events collected.
     pub fn file_write_count(&self) -> usize {
-        self.events
-            .iter()
-            .filter(|e| matches!(e, TestEvent::FileWrite { .. }))
-            .count()
+        self.events.iter().filter(|e| matches!(e, TestEvent::FileWrite { .. })).count()
     }
 
     /// Assert that a command was captured with the given executable.
