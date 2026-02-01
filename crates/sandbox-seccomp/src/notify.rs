@@ -454,12 +454,305 @@ impl Drop for NotificationHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use tokio::sync::Mutex as TokioMutex;
 
     /// Verifies that a ChannelSupervisorClient can be instantiated with an mpsc channel.
     #[test]
     fn test_channel_supervisor_client_creation() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let _client = ChannelSupervisorClient::new(tx);
+        let client = ChannelSupervisorClient::new(tx);
         // Client should be created successfully
+        // Verify the internal state is properly initialized
+        assert!(
+            !client.tx.is_closed(),
+            "Channel should be open after creation"
+        );
+    }
+
+    /// A mock supervisor client that always denies requests.
+    /// Used for testing the denial flow and EACCES response.
+    struct MockDenyingSupervisor {
+        /// Records all requests received for verification
+        requests: Arc<TokioMutex<Vec<FilesystemRequest>>>,
+        /// The reason to include in deny responses
+        deny_reason: String,
+    }
+
+    impl MockDenyingSupervisor {
+        fn new(deny_reason: &str) -> Self {
+            Self {
+                requests: Arc::new(TokioMutex::new(Vec::new())),
+                deny_reason: deny_reason.to_string(),
+            }
+        }
+
+        async fn get_requests(&self) -> Vec<FilesystemRequest> {
+            self.requests.lock().await.clone()
+        }
+    }
+
+    #[async_trait]
+    impl SupervisorClient for MockDenyingSupervisor {
+        async fn request_access(&self, request: FilesystemRequest) -> Result<FilesystemResponse> {
+            // Record the request
+            self.requests.lock().await.push(request);
+
+            // Always deny with the configured reason
+            Ok(FilesystemResponse {
+                allow: false,
+                reason: Some(self.deny_reason.clone()),
+            })
+        }
+
+        async fn send_audit(&self, _entry: AuditEntry) -> Result<()> {
+            // Accept but don't do anything with audit entries in this mock
+            Ok(())
+        }
+    }
+
+    /// A mock supervisor client that always allows requests.
+    struct MockAllowingSupervisor {
+        requests: Arc<TokioMutex<Vec<FilesystemRequest>>>,
+    }
+
+    impl MockAllowingSupervisor {
+        fn new() -> Self {
+            Self {
+                requests: Arc::new(TokioMutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SupervisorClient for MockAllowingSupervisor {
+        async fn request_access(&self, request: FilesystemRequest) -> Result<FilesystemResponse> {
+            self.requests.lock().await.push(request);
+            Ok(FilesystemResponse {
+                allow: true,
+                reason: None,
+            })
+        }
+
+        async fn send_audit(&self, _entry: AuditEntry) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Verifies that the denying supervisor returns EACCES-style response.
+    /// This tests the protocol message flow for denied access.
+    #[tokio::test]
+    async fn test_denying_supervisor_returns_deny_response() {
+        let supervisor = MockDenyingSupervisor::new("Access denied by policy");
+
+        let request = FilesystemRequest {
+            path: "/etc/passwd".to_string(),
+            operation: "read".to_string(),
+            pid: 12345,
+        };
+
+        let response = supervisor.request_access(request.clone()).await.unwrap();
+
+        // Verify the response indicates denial
+        assert!(
+            !response.allow,
+            "Denying supervisor should return allow=false"
+        );
+        assert_eq!(
+            response.reason,
+            Some("Access denied by policy".to_string()),
+            "Deny reason should match configured reason"
+        );
+
+        // Verify the request was recorded
+        let requests = supervisor.get_requests().await;
+        assert_eq!(requests.len(), 1, "Should have recorded one request");
+        assert_eq!(requests[0].path, "/etc/passwd");
+        assert_eq!(requests[0].operation, "read");
+        assert_eq!(requests[0].pid, 12345);
+    }
+
+    /// Verifies that the allowing supervisor returns allow response.
+    #[tokio::test]
+    async fn test_allowing_supervisor_returns_allow_response() {
+        let supervisor = MockAllowingSupervisor::new();
+
+        let request = FilesystemRequest {
+            path: "/home/user/allowed.txt".to_string(),
+            operation: "read".to_string(),
+            pid: 54321,
+        };
+
+        let response = supervisor.request_access(request).await.unwrap();
+
+        assert!(
+            response.allow,
+            "Allowing supervisor should return allow=true"
+        );
+        assert!(
+            response.reason.is_none(),
+            "Allow response should have no reason"
+        );
+    }
+
+    /// Verifies that the ChannelSupervisorClient always denies requests
+    /// (current implementation - no response mechanism).
+    #[tokio::test]
+    async fn test_channel_supervisor_client_denies_by_default() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = ChannelSupervisorClient::new(tx);
+
+        let request = FilesystemRequest {
+            path: "/some/path".to_string(),
+            operation: "read".to_string(),
+            pid: 1000,
+        };
+
+        let response = client.request_access(request.clone()).await.unwrap();
+
+        // The current implementation always denies because there's no response mechanism
+        assert!(
+            !response.allow,
+            "ChannelSupervisorClient should deny by default (no response mechanism)"
+        );
+        assert!(
+            response.reason.is_some(),
+            "Deny response should include a reason"
+        );
+        assert!(
+            response.reason.as_ref().unwrap().contains("supervisor"),
+            "Reason should indicate no supervisor: {:?}",
+            response.reason
+        );
+
+        // Verify the request was sent to the channel
+        let received = rx.recv().await;
+        assert!(received.is_some(), "Request should be sent to channel");
+        match received.unwrap() {
+            Message::FilesystemRequest(req) => {
+                assert_eq!(req.path, "/some/path");
+                assert_eq!(req.operation, "read");
+                assert_eq!(req.pid, 1000);
+            }
+            _ => panic!("Expected FilesystemRequest message"),
+        }
+    }
+
+    /// Verifies that audit entries can be sent through the channel.
+    #[tokio::test]
+    async fn test_channel_supervisor_client_sends_audit() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = ChannelSupervisorClient::new(tx);
+
+        let audit_entry = AuditEntry {
+            timestamp: 1234567890,
+            event: "fs_access".to_string(),
+            details: serde_json::json!({
+                "path": "/test/path",
+                "operation": "read",
+                "allowed": false
+            }),
+        };
+
+        let result = client.send_audit(audit_entry.clone()).await;
+        assert!(result.is_ok(), "send_audit should succeed");
+
+        // Verify the audit was sent to the channel
+        let received = rx.recv().await;
+        assert!(received.is_some(), "Audit should be sent to channel");
+        match received.unwrap() {
+            Message::Audit(entry) => {
+                assert_eq!(entry.timestamp, 1234567890);
+                assert_eq!(entry.event, "fs_access");
+                assert!(entry.details.get("path").is_some());
+            }
+            _ => panic!("Expected Audit message"),
+        }
+    }
+
+    /// Verifies that sending on a closed channel returns an error.
+    #[tokio::test]
+    async fn test_channel_supervisor_client_handles_closed_channel() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let client = ChannelSupervisorClient::new(tx);
+
+        // Drop the receiver to close the channel
+        drop(rx);
+
+        let request = FilesystemRequest {
+            path: "/test".to_string(),
+            operation: "read".to_string(),
+            pid: 1,
+        };
+
+        let result = client.request_access(request).await;
+        assert!(
+            result.is_err(),
+            "Should return error when channel is closed"
+        );
+
+        let err = result.unwrap_err();
+        let err_msg = format!("{}", err);
+        assert!(
+            err_msg.contains("send") || err_msg.contains("Failed"),
+            "Error should indicate send failure: {}",
+            err_msg
+        );
+    }
+
+    /// Verifies that multiple requests can be sent and tracked.
+    #[tokio::test]
+    async fn test_denying_supervisor_tracks_multiple_requests() {
+        let supervisor = MockDenyingSupervisor::new("Not allowed");
+
+        // Send multiple requests
+        for i in 0..5 {
+            let request = FilesystemRequest {
+                path: format!("/path/{}", i),
+                operation: "read".to_string(),
+                pid: 1000 + i,
+            };
+            let _ = supervisor.request_access(request).await;
+        }
+
+        let requests = supervisor.get_requests().await;
+        assert_eq!(requests.len(), 5, "Should have recorded all 5 requests");
+
+        for i in 0..5 {
+            assert_eq!(requests[i as usize].path, format!("/path/{}", i));
+            assert_eq!(requests[i as usize].pid, 1000 + i);
+        }
+    }
+
+    /// Verifies that the EACCES error value is correctly formed.
+    /// This tests the constant values used in seccomp responses.
+    #[test]
+    fn test_eacces_error_value() {
+        // EACCES on Linux is typically 13
+        assert_eq!(libc::EACCES, 13, "EACCES should be 13 on Linux");
+
+        // The seccomp response uses negative EACCES
+        let error_value = -libc::EACCES;
+        assert_eq!(error_value, -13, "Negative EACCES should be -13");
+
+        // When returned as i64 val field
+        let val: i64 = -libc::EACCES as i64;
+        assert_eq!(val, -13, "EACCES as i64 should be -13");
+    }
+
+    /// Verifies that NotificationHandler can be created with proper components.
+    #[test]
+    fn test_notification_handler_creation() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let temp_dir = std::env::temp_dir();
+        let path_resolver = PathResolver::new(temp_dir);
+
+        let handler = NotificationHandler::new(tx, path_resolver);
+
+        // Handler should be created successfully with no notify_fd yet
+        assert!(
+            handler.notify_fd.is_none(),
+            "notify_fd should be None before run()"
+        );
     }
 }
