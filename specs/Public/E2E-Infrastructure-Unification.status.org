@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement agent message capture via PTY parsing (M6-M7) and session file monitoring (M8)
+  :next_steps: All milestones complete. Consider real agent E2E tests with LLM API Proxy.
   :last_updated: 2026-02-01
-  :current_milestone: M6
+  :current_milestone: COMPLETE
   :END:
 
 * Introduction
@@ -311,8 +311,9 @@
 
 ** M6: Extend AgentOutputMatcher for Agent Message Detection
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: none
+   :completed: 2026-02-01
    :END:
 
    The current =AgentOutputMatcher= implementations detect tool start/end patterns for
@@ -480,8 +481,9 @@
 
 ** M7: Real-time PTY Stream Processing for Message Events
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M6
+   :completed: 2026-02-01
    :END:
 
    Wire the =AgentOutputMatcher= into the PTY recording pipeline to emit
@@ -630,8 +632,9 @@
 
 ** M8: Session File Monitoring for Agent Messages (Alternative/Complement)
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M6
+   :completed: 2026-02-01
    :END:
 
    Monitor the agent's native session file and parse new entries as they're written.
