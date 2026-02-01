@@ -497,6 +497,7 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::WorkspacePrepared { ts, .. } => {
                             ts.timestamp() as u64
                         }
+                        ah_core::SessionEvent::FileWrite { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -756,6 +757,24 @@ impl ah_core::RestApiClient for MockRestClient {
                                 },
                             )
                         }
+                        ah_core::SessionEvent::FileWrite {
+                            execution_id,
+                            file_path,
+                            bytes_written,
+                            is_create,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::Log(
+                            ah_rest_api_contract::SessionLogEvent {
+                                message: format!(
+                                    "[file_write:{}] {} ({} bytes, create={})",
+                                    execution_id, file_path, bytes_written, is_create
+                                )
+                                .into_bytes(),
+                                level: ah_rest_api_contract::SessionLogLevel::Info,
+                                tool_execution_id: Some(execution_id.into_bytes()),
+                                timestamp,
+                            },
+                        ),
                     };
 
                     Some((Ok(session_event), receiver))

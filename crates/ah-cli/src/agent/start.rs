@@ -1180,7 +1180,8 @@ fn task_event_to_session_event(
         // Fine-grained command trace events are not forwarded to REST API
         CoreSessionEvent::CommandStart { .. }
         | CoreSessionEvent::CommandChunk { .. }
-        | CoreSessionEvent::CommandEnd { .. } => None,
+        | CoreSessionEvent::CommandEnd { .. }
+        | CoreSessionEvent::FileWrite { .. } => None,
     }
 }
 

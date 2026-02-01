@@ -10,6 +10,10 @@ use ssz_derive::{Decode, Encode};
 // Using Vec<u8> for strings as SSZ supports variable-length byte vectors
 
 /// Request union - each variant contains operation-specific data
+///
+/// The ordering of variants matters for SSZ union encoding - new variants
+/// must be added at the end to maintain backward compatibility with existing
+/// encoded messages.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[ssz(enum_behaviour = "union")]
 pub enum Request {
@@ -19,6 +23,10 @@ pub enum Request {
     CommandStart(CommandStart),
     /// Command output chunk from shim
     CommandChunk(CommandChunk),
+    /// Command execution ended notification from shim
+    CommandEnd(CommandEnd),
+    /// File write detected by shim
+    FileWrite(FileWrite),
 }
 
 /// Response union - each variant contains operation-specific response data

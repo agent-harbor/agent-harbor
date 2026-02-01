@@ -10,7 +10,8 @@
 pub mod io_trait;
 
 use ah_command_trace_proto::{
-    CommandChunk, CommandStart, HandshakeMessage, Request, Response, decode_ssz, encode_ssz,
+    CommandChunk, CommandEnd, CommandStart, FileWrite, HandshakeMessage, Request, Response,
+    decode_ssz, encode_ssz,
 };
 use anyhow::{Context, Result, anyhow};
 use io_trait::UnixSocketIO;
@@ -270,6 +271,22 @@ impl<IO: UnixSocketIO> CommandTraceClient<IO> {
     /// Send a CommandChunk notification.
     pub fn send_command_chunk(&mut self, command_chunk: CommandChunk) -> Result<()> {
         self.send_request(Request::CommandChunk(command_chunk))
+    }
+
+    /// Send a CommandEnd notification.
+    ///
+    /// This notifies the server that a command has completed execution,
+    /// either with an exit code or due to a signal.
+    pub fn send_command_end(&mut self, command_end: CommandEnd) -> Result<()> {
+        self.send_request(Request::CommandEnd(command_end))
+    }
+
+    /// Send a FileWrite notification.
+    ///
+    /// This notifies the server that a file write operation was intercepted
+    /// by the shim. Used for tracking file modifications made by commands.
+    pub fn send_file_write(&mut self, file_write: FileWrite) -> Result<()> {
+        self.send_request(Request::FileWrite(file_write))
     }
 }
 

@@ -614,6 +614,10 @@ pub fn process_activity_event(
                 modified = true;
             }
         }
+        SessionEvent::FileWrite { .. } => {
+            // FileWrite events are tracked for monitoring but don't produce activity rows
+            // They could be accumulated into a file operations summary in the future
+        }
     };
 
     // Keep only the most recent N events
