@@ -567,6 +567,7 @@
     "getcwd",
     "getenv",
     "getfattr",
+    "getfd",
     "getgid",
     "GETINFO",
     "GETLK",

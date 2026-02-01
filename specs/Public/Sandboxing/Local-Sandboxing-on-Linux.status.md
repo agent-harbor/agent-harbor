@@ -247,15 +247,22 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
 - Deliverables:
   - Build seccomp filters for open*/stat*/access/execve\*; install with NO_NEW_PRIVS.
   - Implement canonical path resolution via openat2() with RESOLVE_BENEATH|RESOLVE_NO_MAGICLINKS|RESOLVE_IN_ROOT.
-  - Implement ADDFD injection path for proxy opens; allow/deny replies.
+  - ~~Implement ADDFD injection path for proxy opens; allow/deny replies.~~ **NOT IMPLEMENTED** - See note below.
   - JSON protocol: `event.fs_request` + approve/deny + audit emission.
 
+- **Known Limitations**:
+  - **ADDFD injection is NOT implemented**: The `inject_fd_for_path()` method in `crates/sandbox-seccomp/src/notify.rs` (line 435) contains only a TODO comment. This means:
+    - The approve workflow cannot fully function - when a supervisor approves a request, the file descriptor is not actually injected into the sandboxed process
+    - TOCTOU (time-of-check-time-of-use) race condition protections that would be provided by ADDFD injection are not in place
+    - The current implementation always returns success for approved requests but doesn't actually provide the file to the process
+  - **Supervisor always denies**: The `ChannelSupervisorClient::request_access()` method (line 54-59) always returns `allow: false` because the response mechanism is not implemented. This is intentional fail-safe behavior until the full protocol is wired up.
+
 - Verification:
-  - Unit tests: path resolution handles symlinks, .. traversal, and absolute paths correctly
-  - E2E test: blocked read unblocks on approve via supervisor protocol
-  - E2E test: denied read returns EACCES to sandboxed process
-  - Race condition tests: TOCTOU scenarios handled safely with ADDFD injection
-  - Integration tests: JSON protocol messages parsed and handled correctly
+  - ✅ Unit tests: path resolution handles symlinks, .. traversal, and absolute paths correctly (13 tests in `path_resolver.rs`)
+  - ⚠️ E2E test: blocked read unblocks on approve via supervisor protocol - **CANNOT BE FULLY TESTED** (ADDFD injection not implemented)
+  - ✅ E2E test: denied read returns EACCES to sandboxed process (tested via mock supervisor in `notify.rs`)
+  - ⚠️ Race condition tests: TOCTOU scenarios handled safely with ADDFD injection - **CANNOT BE TESTED** (ADDFD injection not implemented)
+  - ✅ Integration tests: JSON protocol messages parsed and handled correctly (26 tests in `sandbox-proto`)
 
 - Implementation details:
   - **`SeccompManager`** (`crates/sandbox-seccomp/src/lib.rs`): Main seccomp orchestration with configurable supervisor communication and path resolution
@@ -275,10 +282,17 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - `crates/sbx-helper/src/main.rs` - CLI options and seccomp enablement
 
 - Test Coverage:
-  - **Unit tests** (8 tests): Seccomp manager creation, filter building, path resolution, notification handling
+  - **Path resolver unit tests** (13 tests): PathResolver creation, initialization, existing/non-existent file resolution, .. traversal rejection, deep traversal rejection, symlinks outside root rejected, symlinks within root, absolute paths, confined absolute paths, can_resolve helper, uninitialized resolution, non-existent root directory
+  - **Notification handler tests** (11 tests): ChannelSupervisorClient creation, mock denying supervisor returns EACCES, mock allowing supervisor returns allow, default deny behavior, audit entry sending, closed channel handling, multiple request tracking, EACCES error value verification, NotificationHandler creation
+  - **Protocol tests** (26 tests): FilesystemRequest serialization/deserialization/roundtrip/special characters/missing fields, FilesystemResponse allow/deny serialization/deserialization/roundtrip, AuditEntry simple/complex details/deserialization/roundtrip, Message envelope serialization for all variants, unknown type rejection, malformed JSON handling, pretty JSON parsing, Clone/Debug trait verification
   - **Integration tests** (3 tests): Sandbox lifecycle with seccomp, async filter installation
   - **Feature-gated testing**: Separate test runs with `--features seccomp` for optional functionality
-  - **Protocol testing**: Message serialization/deserialization for fs_request/fs_response/audit
+
+- Outstanding Work for Full M5 Completion:
+  - Implement ADDFD injection in `inject_fd_for_path()` using `pidfd_getfd` or `seccomp_notify_addfd`
+  - Implement request-response protocol for supervisor communication
+  - Add E2E tests for the full approve workflow once ADDFD is implemented
+  - Add TOCTOU race condition tests once ADDFD provides atomic file delivery
 
 - Integration Points:
   - **M2 namespace isolation**: Seccomp filters complement namespace isolation with syscall-level access control
