@@ -554,6 +554,19 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
             // Return an empty vec as this doesn't need to be sent to the agent.
             vec![]
         }
+        SessionEvent::FileWrite {
+            execution_id,
+            file_path,
+            bytes_written,
+            is_create,
+            ..
+        } => vec![AgentEvent::Log {
+            level: "debug".into(),
+            message: format!(
+                "[cmd-trace] FileWrite cmd={}: {} ({} bytes, create={})",
+                execution_id, file_path, bytes_written, is_create
+            ),
+        }],
     }
 }
 

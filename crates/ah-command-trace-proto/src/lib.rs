@@ -13,8 +13,8 @@ pub mod messages;
 
 // Re-export key types
 pub use messages::{
-    CommandChunk, CommandEnd, CommandEvent, CommandStart, CommandTraceMessage, HandshakeMessage,
-    HandshakeResponse, Request, Response,
+    CommandChunk, CommandEnd, CommandEvent, CommandStart, CommandTraceMessage, FileWrite,
+    HandshakeMessage, HandshakeResponse, Request, Response,
 };
 
 // SSZ encoding/decoding functions for interpose communication

@@ -241,7 +241,7 @@ pub mod test_utils {
                 async move {
                     requests.lock().await.push(request.clone());
 
-                    // Auto-respond to handshake requests (CommandStart requests are one-way)
+                    // Auto-respond to handshake requests (other requests are one-way notifications)
                     match request {
                         Request::Handshake(_) => Some(Response::Handshake(
                             ah_command_trace_proto::HandshakeResponse {
@@ -249,14 +249,11 @@ pub mod test_utils {
                                 error_message: None,
                             },
                         )),
-                        Request::CommandStart(_) => {
-                            // CommandStart is a notification, no response needed
-                            None
-                        }
-                        Request::CommandChunk(_) => {
-                            // CommandChunk is a notification, no response needed
-                            None
-                        }
+                        // All other message types are notifications (no response needed)
+                        Request::CommandStart(_)
+                        | Request::CommandChunk(_)
+                        | Request::CommandEnd(_)
+                        | Request::FileWrite(_) => None,
                     }
                 }
             };

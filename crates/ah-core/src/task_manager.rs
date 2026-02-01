@@ -1024,6 +1024,24 @@ pub enum SessionEvent {
         provider: String,
         ts: DateTime<Utc>,
     },
+    /// File write event detected by the command trace shim
+    ///
+    /// This event is emitted when the shim intercepts a file write operation,
+    /// allowing the recorder to track file modifications made by commands.
+    /// Unlike `FileEdit` which captures structured diff information, this event
+    /// captures raw write operations at the syscall level.
+    FileWrite {
+        /// Command execution ID that performed the write (if attributable)
+        /// "0" indicates the write could not be attributed to a specific command
+        execution_id: String,
+        /// Full path to the file that was written
+        file_path: String,
+        /// Number of bytes written in this operation
+        bytes_written: u64,
+        /// Whether this was a file creation (true) or modification of existing file (false)
+        is_create: bool,
+        ts: DateTime<Utc>,
+    },
 }
 
 /// Abstract trait for task launching functionality

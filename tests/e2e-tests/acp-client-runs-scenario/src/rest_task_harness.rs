@@ -662,6 +662,7 @@ impl RestTaskHarness {
             SessionEvent::CommandStart { .. } => None,
             SessionEvent::CommandChunk { .. } => None,
             SessionEvent::CommandEnd { .. } => None,
+            SessionEvent::FileWrite { .. } => None,
         }
     }
 }

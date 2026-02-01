@@ -395,6 +395,19 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
             };
             Some(format!("[end:{}] {}", execution_id, status))
         }
+        CoreSessionEvent::FileWrite {
+            execution_id,
+            file_path,
+            bytes_written,
+            is_create,
+            ..
+        } => {
+            let op = if *is_create { "created" } else { "modified" };
+            Some(format!(
+                "[write:{}] {} {} ({} bytes)",
+                execution_id, op, file_path, bytes_written
+            ))
+        }
     }
 }
 
@@ -711,6 +724,11 @@ fn task_event_to_activity_row(
             // This is handled by process_activity_event
             None
         }
+        CoreSessionEvent::FileWrite { .. } => {
+            // FileWrite events are logged but don't create new activity rows
+            // They could be accumulated into a file operations summary
+            None
+        }
     }
 }
 
@@ -818,7 +836,8 @@ fn task_event_to_session_event(
         // They are internal events for local display only
         CoreSessionEvent::CommandStart { .. }
         | CoreSessionEvent::CommandChunk { .. }
-        | CoreSessionEvent::CommandEnd { .. } => None,
+        | CoreSessionEvent::CommandEnd { .. }
+        | CoreSessionEvent::FileWrite { .. } => None,
     }
 }
 

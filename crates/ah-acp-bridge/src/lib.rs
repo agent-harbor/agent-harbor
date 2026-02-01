@@ -346,6 +346,26 @@ pub fn task_event_to_notification(
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        CoreSessionEvent::FileWrite {
+            execution_id,
+            file_path,
+            bytes_written,
+            is_create,
+            ts,
+        } => (
+            agent_chunk(&format!(
+                "[file_write:{}] {} ({} bytes, create={})",
+                execution_id, file_path, bytes_written, is_create
+            )),
+            json!({
+                "type": "file_write",
+                "executionId": execution_id,
+                "filePath": file_path,
+                "bytesWritten": bytes_written,
+                "isCreate": is_create,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {
