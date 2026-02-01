@@ -351,17 +351,22 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - **M5 seccomp**: slirp4netns runs with seccomp filters for syscall-level security
   - **Future milestones**: Foundation for container/VM networking and supervisor policy enforcement
 
-**M7. Debugging toggles** ⚠️ PARTIAL PROGRESS - Test Infrastructure Ready, E2E Tests Require Privileges
+**M7. Debugging toggles** ⚠️ PARTIAL PROGRESS - Unit Tests Complete, E2E Tests Require Privileges
 
 - Deliverables:
   - Default deny ptrace/process*vm*\*; debug mode enables ptrace within sandbox only.
 
 - Verification:
-  - ✅ **Unit tests: seccomp filter rules applied correctly in debug vs normal modes** - Added comprehensive unit tests for FilterBuilder debug mode
-  - ⚠️ **E2E test: gdb attach inside sandbox works in debug mode** - Test infrastructure exists but SKIPPED due to insufficient privileges (requires elevated permissions to create sandbox)
-  - ⚠️ **E2E test: gdb attach inside sandbox fails in normal mode (EPERM)** - Test infrastructure exists but SKIPPED due to insufficient privileges (requires elevated permissions to create sandbox)
-  - ⚠️ **E2E test: host processes remain invisible from within sandbox (cannot ptrace host processes)** - Test infrastructure exists but SKIPPED due to insufficient privileges (requires elevated permissions to create sandbox)
+  - ✅ **Unit tests: seccomp filter rules verified via PFC export** - Comprehensive unit tests verify filter configuration using libseccomp's Pseudo Filter Code (PFC) export, no kernel privileges required
+  - ✅ **Unit tests: debug mode adds ALLOW rules for ptrace syscalls** - Test `test_debug_mode_enabled_adds_allow_rules` verifies no ERRNO rules for ptrace
+  - ✅ **Unit tests: normal mode adds ERRNO(EPERM) rules for ptrace syscalls** - Test `test_debug_mode_disabled_adds_errno_rules` verifies ERRNO(1) rules present
+  - ✅ **Unit tests: debug mode affects all ptrace-related syscalls** - Test `test_debug_mode_affects_ptrace_syscalls` verifies ptrace, process_vm_readv, process_vm_writev
   - ✅ **Integration tests: debugging tests work with corrected user namespace mapping** - Fixed `--map-root-user` equivalent mapping enables full debugging functionality
+  - ⚠️ **E2E test: gdb attach inside sandbox works in debug mode** - Test infrastructure exists but SKIPPED in CI due to insufficient privileges (requires elevated permissions to create sandbox)
+  - ⚠️ **E2E test: gdb attach inside sandbox fails in normal mode (EPERM)** - Test infrastructure exists but SKIPPED in CI due to insufficient privileges (requires elevated permissions to create sandbox)
+  - ⚠️ **E2E test: host processes remain invisible from within sandbox (cannot ptrace host processes)** - Test infrastructure exists but SKIPPED in CI due to insufficient privileges (requires elevated permissions to create sandbox)
+
+- **Unit Test Strategy:** The E2E tests in `tests/debugging-enforcement/` require kernel privileges to create sandboxes and are expected to skip in CI. The unit tests in `crates/sandbox-seccomp/src/filter.rs` verify the seccomp filter configuration is correct by using libseccomp's PFC (Pseudo Filter Code) export feature. This allows verifying the filter rules without actually installing them in the kernel.
 
 - **Detailed Issue Analysis:** [Debugging-Enforcement-Implementation-Issues.md](../Research/Debugging-Enforcement-Implementation-Issues.md) (guru's fork solution implemented, user namespace CAP_SYS_ADMIN limitations resolved with proper mapping)
 
@@ -373,21 +378,23 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
 
 - Implementation details:
   - **`FilterBuilder::set_debug_mode()`** (`crates/sandbox-seccomp/src/filter.rs`): Configurable ptrace syscall handling - allows in debug mode, blocks with EPERM in normal mode
+  - **`SeccompFilter::export_pfc()`** (`crates/sandbox-seccomp/src/filter.rs`): Test-only method to export filter as human-readable PFC for verification
+  - **`SeccompFilter::syscall_name()`** (`crates/sandbox-seccomp/src/filter.rs`): Test helper to resolve syscall numbers to names
   - **CLI integration**: `--seccomp-debug` flag in `sbx-helper` enables ptrace operations within sandbox
   - **Test infrastructure**: Complete E2E test suite with `debugging-enforcement` package including `ptrace_tester`, `process_visibility_tester`, and `debugging_test_orchestrator`
   - **Security-first design**: Default deny policy for debugging operations, explicit opt-in via debug mode flag
 
 - Key Source Files:
-  - `crates/sandbox-seccomp/src/filter.rs` - Seccomp filter debug mode implementation
+  - `crates/sandbox-seccomp/src/filter.rs` - Seccomp filter debug mode implementation and unit tests (12 tests)
   - `crates/sbx-helper/src/main.rs` - CLI debug mode flag integration
   - `tests/debugging-enforcement/src/` - Complete E2E test suite for debugging functionality
   - `Justfile` - Build and test commands for debugging enforcement
 
 - Test Coverage:
-  - **Unit tests** (3 tests): Filter builder debug mode configuration and rule application
-  - **E2E tests** (3 test programs + orchestrator): ptrace functionality testing, process isolation verification, comprehensive test orchestration
+  - **Unit tests** (12 tests in filter.rs): Filter builder creation, filesystem operations, basic operations, debug mode enabled/disabled, ptrace syscall verification, filter chaining, syscall name resolution, PFC export format, basic filter export, ptrace syscall numbers documentation
+  - **E2E tests** (3 test programs + orchestrator): ptrace functionality testing, process isolation verification, comprehensive test orchestration (require privileges, skip in CI)
   - **Feature-gated testing**: Separate test runs with debugging enforcement package
-  - **CI integration**: All tests pass in `cargo test --workspace` pipeline (requires appropriate privileges for E2E tests)
+  - **CI integration**: Unit tests always run and pass; E2E tests gracefully skip when privileges unavailable
 
 - Integration Points:
   - **M5 seccomp notify**: Extends dynamic filesystem access control with debugging toggles
