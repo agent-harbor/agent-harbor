@@ -165,18 +165,26 @@ async fn main() -> anyhow::Result<()> {
 
     // Enable seccomp if requested
     if args.seccomp {
+        use sandbox_proto::supervisor::SupervisorChannel;
         use sandbox_seccomp::SeccompConfig;
         use tokio::sync::mpsc;
 
-        // Create a channel for supervisor communication
-        // In this simple implementation, we deny all requests since there's no supervisor
-        // TODO: Implement proper supervisor integration
-        let (supervisor_tx, _supervisor_rx) = mpsc::unbounded_channel();
+        // Create channels for supervisor communication
+        // The supervisor client enables bidirectional request-response communication
+        let (supervisor_client, _supervisor_server) = SupervisorChannel::new();
 
+        // Create an audit channel for logging filesystem access attempts
+        let (audit_tx, _audit_rx) = mpsc::unbounded_channel();
+
+        // TODO: Implement proper supervisor integration that uses _supervisor_server
+        // to receive requests and send responses. For now, requests will timeout
+        // and be denied since nothing is receiving from the server.
         let seccomp_config = SeccompConfig {
             debug_mode: args.seccomp_debug,
-            supervisor_tx: Some(supervisor_tx),
+            supervisor_client: Some(supervisor_client),
+            audit_tx: Some(audit_tx),
             root_dir: std::path::PathBuf::from("/"),
+            ..Default::default()
         };
 
         sandbox = sandbox.with_seccomp(seccomp_config);

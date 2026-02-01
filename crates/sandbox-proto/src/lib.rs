@@ -2,8 +2,60 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Protocol definitions for communication between sandbox helper and supervisor.
+//!
+//! This module defines the message types used for bidirectional communication
+//! between the sandboxed process (via the seccomp notification handler) and
+//! the supervisor (which makes allow/deny decisions).
+//!
+//! ## Protocol Overview
+//!
+//! The supervisor protocol uses a request-response pattern:
+//!
+//! 1. The sandbox intercepts a filesystem syscall via seccomp notify
+//! 2. It sends a `SupervisorRequest` containing:
+//!    - A unique `request_id` for correlation
+//!    - A `FilesystemRequest` with path, operation, and pid
+//! 3. The supervisor evaluates the request against its policy
+//! 4. It sends back a `SupervisorResponse` with:
+//!    - The matching `request_id`
+//!    - A `FilesystemResponse` with allow/deny and optional reason
+//!
+//! ## Message Correlation
+//!
+//! Each request is assigned a unique monotonically increasing ID. This allows
+//! the client to match responses to their original requests, even if responses
+//! arrive out of order (though this is unlikely with the current design).
+//!
+//! ## Timeout Handling
+//!
+//! Clients should implement timeouts when waiting for responses. If a response
+//! is not received within the timeout period, the client should treat the
+//! request as denied to avoid blocking the sandboxed process indefinitely.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub mod supervisor;
+
+/// Global request ID counter for generating unique request IDs.
+///
+/// This counter is shared across all supervisor clients in the process.
+/// Using `Relaxed` ordering is sufficient since we only need uniqueness,
+/// not any particular ordering relationship with other memory operations.
+static REQUEST_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a new unique request ID.
+///
+/// Request IDs are monotonically increasing u64 values starting from 1.
+/// ID 0 is reserved and never returned.
+///
+/// # Thread Safety
+///
+/// This function is thread-safe and can be called concurrently from
+/// multiple threads.
+pub fn generate_request_id() -> u64 {
+    REQUEST_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Message types for helper-supervisor communication
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +96,125 @@ pub struct AuditEntry {
     pub event: String,
     pub details: serde_json::Value,
 }
+
+// =============================================================================
+// SUPERVISOR REQUEST-RESPONSE PROTOCOL
+// =============================================================================
+//
+// These types wrap the basic request/response types with correlation IDs
+// to enable reliable bidirectional communication.
+
+/// A filesystem access request wrapped with a unique correlation ID.
+///
+/// This envelope type is used in the supervisor protocol to enable
+/// request-response correlation. The `request_id` allows the client
+/// to match incoming responses with their original requests.
+///
+/// ## Wire Format
+///
+/// When serialized to JSON:
+/// ```json
+/// {
+///   "request_id": 12345,
+///   "payload": {
+///     "path": "/etc/passwd",
+///     "operation": "read",
+///     "pid": 1234
+///   }
+/// }
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupervisorRequest {
+    /// Unique identifier for this request, used to correlate responses.
+    pub request_id: u64,
+    /// The actual filesystem request payload.
+    pub payload: FilesystemRequest,
+}
+
+impl SupervisorRequest {
+    /// Creates a new supervisor request with an auto-generated unique ID.
+    pub fn new(payload: FilesystemRequest) -> Self {
+        Self {
+            request_id: generate_request_id(),
+            payload,
+        }
+    }
+
+    /// Creates a new supervisor request with a specific ID.
+    ///
+    /// This is primarily useful for testing or when implementing
+    /// custom ID generation strategies.
+    pub fn with_id(request_id: u64, payload: FilesystemRequest) -> Self {
+        Self {
+            request_id,
+            payload,
+        }
+    }
+}
+
+/// A filesystem access response wrapped with the correlation ID.
+///
+/// This envelope type contains the response to a `SupervisorRequest`.
+/// The `request_id` must match the original request's ID so the client
+/// can correctly route the response.
+///
+/// ## Wire Format
+///
+/// When serialized to JSON:
+/// ```json
+/// {
+///   "request_id": 12345,
+///   "payload": {
+///     "allow": true,
+///     "reason": null
+///   }
+/// }
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupervisorResponse {
+    /// The ID of the request this response is for.
+    pub request_id: u64,
+    /// The actual response payload.
+    pub payload: FilesystemResponse,
+}
+
+impl SupervisorResponse {
+    /// Creates a new response for the given request ID.
+    pub fn new(request_id: u64, payload: FilesystemResponse) -> Self {
+        Self {
+            request_id,
+            payload,
+        }
+    }
+
+    /// Creates an allow response for the given request ID.
+    pub fn allow(request_id: u64) -> Self {
+        Self {
+            request_id,
+            payload: FilesystemResponse {
+                allow: true,
+                reason: None,
+            },
+        }
+    }
+
+    /// Creates a deny response for the given request ID with an optional reason.
+    pub fn deny(request_id: u64, reason: Option<String>) -> Self {
+        Self {
+            request_id,
+            payload: FilesystemResponse {
+                allow: false,
+                reason,
+            },
+        }
+    }
+}
+
+/// Default timeout for supervisor requests in milliseconds.
+///
+/// If a response is not received within this time, the request is
+/// considered timed out and will be denied by default.
+pub const DEFAULT_SUPERVISOR_TIMEOUT_MS: u64 = 30_000; // 30 seconds
 
 #[cfg(test)]
 mod tests {
@@ -525,5 +696,263 @@ mod tests {
         let message = Message::Audit(audit);
         let debug_str = format!("{:?}", message);
         assert!(debug_str.contains("Audit"));
+    }
+
+    // ==========================================================================
+    // SupervisorRequest Tests
+    // ==========================================================================
+
+    /// Verifies that generate_request_id returns unique, monotonically increasing IDs.
+    #[test]
+    fn test_generate_request_id_uniqueness() {
+        let id1 = generate_request_id();
+        let id2 = generate_request_id();
+        let id3 = generate_request_id();
+
+        assert!(id1 > 0, "Request ID should be non-zero");
+        assert!(id2 > id1, "Request IDs should be monotonically increasing");
+        assert!(id3 > id2, "Request IDs should be monotonically increasing");
+    }
+
+    /// Verifies that SupervisorRequest::new generates a unique ID automatically.
+    #[test]
+    fn test_supervisor_request_new_generates_id() {
+        let payload = FilesystemRequest {
+            path: "/test".to_string(),
+            operation: "read".to_string(),
+            pid: 1234,
+        };
+
+        let request1 = SupervisorRequest::new(payload.clone());
+        let request2 = SupervisorRequest::new(payload.clone());
+
+        assert!(request1.request_id > 0, "Request ID should be non-zero");
+        assert_ne!(
+            request1.request_id, request2.request_id,
+            "Each request should have a unique ID"
+        );
+        assert_eq!(request1.payload.path, "/test");
+    }
+
+    /// Verifies that SupervisorRequest::with_id uses the provided ID.
+    #[test]
+    fn test_supervisor_request_with_id() {
+        let payload = FilesystemRequest {
+            path: "/test".to_string(),
+            operation: "read".to_string(),
+            pid: 1234,
+        };
+
+        let request = SupervisorRequest::with_id(42, payload);
+
+        assert_eq!(
+            request.request_id, 42,
+            "Request ID should be the provided value"
+        );
+        assert_eq!(request.payload.path, "/test");
+    }
+
+    /// Verifies SupervisorRequest serialization.
+    #[test]
+    fn test_supervisor_request_serialization() {
+        let request = SupervisorRequest::with_id(
+            12345,
+            FilesystemRequest {
+                path: "/etc/passwd".to_string(),
+                operation: "read".to_string(),
+                pid: 1234,
+            },
+        );
+
+        let json = serde_json::to_string(&request).unwrap();
+
+        assert!(
+            json.contains(r#""request_id":12345"#),
+            "JSON should contain request_id: {}",
+            json
+        );
+        assert!(
+            json.contains(r#""payload":"#),
+            "JSON should contain payload: {}",
+            json
+        );
+        assert!(
+            json.contains(r#""/etc/passwd""#),
+            "JSON should contain path: {}",
+            json
+        );
+    }
+
+    /// Verifies SupervisorRequest deserialization.
+    #[test]
+    fn test_supervisor_request_deserialization() {
+        let json = r#"{"request_id":99999,"payload":{"path":"/home/user/file.txt","operation":"write","pid":5678}}"#;
+
+        let request: SupervisorRequest = serde_json::from_str(json).unwrap();
+
+        assert_eq!(request.request_id, 99999);
+        assert_eq!(request.payload.path, "/home/user/file.txt");
+        assert_eq!(request.payload.operation, "write");
+        assert_eq!(request.payload.pid, 5678);
+    }
+
+    /// Verifies SupervisorRequest round-trips correctly.
+    #[test]
+    fn test_supervisor_request_roundtrip() {
+        let original = SupervisorRequest::with_id(
+            999,
+            FilesystemRequest {
+                path: "/path/with spaces/file.txt".to_string(),
+                operation: "execute".to_string(),
+                pid: 1,
+            },
+        );
+
+        let json = serde_json::to_string(&original).unwrap();
+        let deserialized: SupervisorRequest = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.request_id, original.request_id);
+        assert_eq!(deserialized.payload.path, original.payload.path);
+        assert_eq!(deserialized.payload.operation, original.payload.operation);
+        assert_eq!(deserialized.payload.pid, original.payload.pid);
+    }
+
+    // ==========================================================================
+    // SupervisorResponse Tests
+    // ==========================================================================
+
+    /// Verifies SupervisorResponse::new creates a response with the given payload.
+    #[test]
+    fn test_supervisor_response_new() {
+        let payload = FilesystemResponse {
+            allow: true,
+            reason: Some("Allowed by policy".to_string()),
+        };
+
+        let response = SupervisorResponse::new(42, payload);
+
+        assert_eq!(response.request_id, 42);
+        assert!(response.payload.allow);
+        assert_eq!(
+            response.payload.reason,
+            Some("Allowed by policy".to_string())
+        );
+    }
+
+    /// Verifies SupervisorResponse::allow creates an allow response.
+    #[test]
+    fn test_supervisor_response_allow() {
+        let response = SupervisorResponse::allow(123);
+
+        assert_eq!(response.request_id, 123);
+        assert!(response.payload.allow);
+        assert!(response.payload.reason.is_none());
+    }
+
+    /// Verifies SupervisorResponse::deny creates a deny response.
+    #[test]
+    fn test_supervisor_response_deny() {
+        let response = SupervisorResponse::deny(456, Some("Not in allow list".to_string()));
+
+        assert_eq!(response.request_id, 456);
+        assert!(!response.payload.allow);
+        assert_eq!(
+            response.payload.reason,
+            Some("Not in allow list".to_string())
+        );
+    }
+
+    /// Verifies SupervisorResponse::deny with no reason.
+    #[test]
+    fn test_supervisor_response_deny_no_reason() {
+        let response = SupervisorResponse::deny(789, None);
+
+        assert_eq!(response.request_id, 789);
+        assert!(!response.payload.allow);
+        assert!(response.payload.reason.is_none());
+    }
+
+    /// Verifies SupervisorResponse serialization.
+    #[test]
+    fn test_supervisor_response_serialization() {
+        let response = SupervisorResponse::deny(12345, Some("Access denied".to_string()));
+
+        let json = serde_json::to_string(&response).unwrap();
+
+        assert!(
+            json.contains(r#""request_id":12345"#),
+            "JSON should contain request_id: {}",
+            json
+        );
+        assert!(
+            json.contains(r#""allow":false"#),
+            "JSON should contain allow:false: {}",
+            json
+        );
+        assert!(
+            json.contains(r#""reason":"Access denied""#),
+            "JSON should contain reason: {}",
+            json
+        );
+    }
+
+    /// Verifies SupervisorResponse deserialization.
+    #[test]
+    fn test_supervisor_response_deserialization() {
+        let json = r#"{"request_id":99999,"payload":{"allow":true,"reason":null}}"#;
+
+        let response: SupervisorResponse = serde_json::from_str(json).unwrap();
+
+        assert_eq!(response.request_id, 99999);
+        assert!(response.payload.allow);
+        assert!(response.payload.reason.is_none());
+    }
+
+    /// Verifies SupervisorResponse round-trips correctly.
+    #[test]
+    fn test_supervisor_response_roundtrip() {
+        let original = SupervisorResponse::deny(888, Some("Policy violation".to_string()));
+
+        let json = serde_json::to_string(&original).unwrap();
+        let deserialized: SupervisorResponse = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.request_id, original.request_id);
+        assert_eq!(deserialized.payload.allow, original.payload.allow);
+        assert_eq!(deserialized.payload.reason, original.payload.reason);
+    }
+
+    /// Verifies SupervisorRequest and SupervisorResponse are cloneable.
+    #[test]
+    fn test_supervisor_types_are_cloneable() {
+        let request = SupervisorRequest::with_id(
+            1,
+            FilesystemRequest {
+                path: "/test".to_string(),
+                operation: "read".to_string(),
+                pid: 1,
+            },
+        );
+        let cloned_request = request.clone();
+        assert_eq!(cloned_request.request_id, request.request_id);
+        assert_eq!(cloned_request.payload.path, request.payload.path);
+
+        let response = SupervisorResponse::allow(2);
+        let cloned_response = response.clone();
+        assert_eq!(cloned_response.request_id, response.request_id);
+        assert_eq!(cloned_response.payload.allow, response.payload.allow);
+    }
+
+    /// Verifies the default timeout constant is reasonable.
+    #[test]
+    fn test_default_supervisor_timeout() {
+        // Should be at least 1 second and at most 5 minutes
+        assert!(
+            DEFAULT_SUPERVISOR_TIMEOUT_MS >= 1000,
+            "Timeout should be at least 1 second"
+        );
+        assert!(
+            DEFAULT_SUPERVISOR_TIMEOUT_MS <= 300_000,
+            "Timeout should be at most 5 minutes"
+        );
     }
 }
