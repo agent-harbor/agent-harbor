@@ -89,7 +89,8 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 - Two complementary approaches capture agent messages:
   1. **PTY Stream Processing** - Real-time parsing of terminal output via `AgentOutputMatcher`
   2. **Session File Monitoring** - Watch agent's native session file (JSONL) for structured data
-- Command trace shim (LD_PRELOAD) captures subprocess launches and file writes
+- Command trace shim (`LD_PRELOAD`) captures subprocess launches - see [Command-Execution-Tracing.md](../../specs/Public/Command-Execution-Tracing.md)
+- Filesystem snapshots enable time-travel and session branching - see [Agent-Time-Travel.md](../../specs/Public/Agent-Time-Travel.md)
 
 **Agents using Native TUI Mode:**
 
@@ -210,6 +211,80 @@ pub fn content_hash(content: &str) -> String {
 }
 ```
 
+## Command Execution Tracing
+
+When agents execute tools that spawn subprocesses (shell commands, scripts, etc.), Agent Harbor captures these executions using the command trace shim:
+
+```
+┌─────────────────┐                    ┌──────────────────┐
+│  Agent Process  │───── fork/exec ────►│  Child Process   │
+│  (Claude Code)  │                     │  (git, npm, etc) │
+└─────────────────┘                     └──────────────────┘
+        │                                        │
+        │ LD_PRELOAD                             │ LD_PRELOAD
+        │ ah-command-trace-shim                  │ (inherited)
+        ▼                                        ▼
+┌─────────────────────────────────────────────────────────┐
+│              ah-command-trace-server                     │
+│  - CommandStart events (PID, argv, cwd, env)            │
+│  - CommandChunk events (stdout/stderr attribution)       │
+│  - Passthrough recorder mode for direct tool capture     │
+└─────────────────────────────────────────────────────────┘
+```
+
+**Key features:**
+
+- **Self-reporting shim**: Processes report themselves after exec, avoiding async-signal-safety issues
+- **Passthrough recorder mode**: Direct agent-launched tools run under `ah agent record --passthrough` for byte-perfect capture
+- **Stream attribution**: stdout/stderr bytes attributed to correct process via FD table tracking
+- **Fail-open**: If tracing infrastructure unavailable, workload continues uninterrupted
+
+See [Command-Execution-Tracing.md](../../specs/Public/Command-Execution-Tracing.md) for full design rationale.
+
+## Agent Time Travel and Filesystem Snapshots
+
+Agent Harbor enables "time travel" - seeking to any point in a session and branching with a new instruction. This requires synchronizing terminal playback with filesystem state:
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                    Session Recording                     │
+│  ──●────●────●────●────●────●────●────●──►              │
+│    │    │    │    │    │    │    │    │                 │
+│    ▼    ▼    ▼    ▼    ▼    ▼    ▼    ▼                 │
+│   S1   S2   S3   S4   S5   S6   S7   S8  (FsSnapshots)  │
+└─────────────────────────────────────────────────────────┘
+                         │
+                         │ User seeks to S4, branches
+                         ▼
+              ┌──────────────────────┐
+              │   SessionBranch      │
+              │   - Writable clone   │
+              │   - Injected message │
+              │   - New session      │
+              └──────────────────────┘
+```
+
+**Components:**
+
+- **SessionRecording**: Terminal I/O timeline (AHR format) for visual playback
+- **SessionMoment**: Labeled points in the timeline (auto at tool boundaries, or manual)
+- **FsSnapshot**: Filesystem snapshot associated with a SessionMoment
+- **SessionBranch**: New session created from a snapshot with injected instruction
+
+**Snapshot providers** (selected per host capabilities):
+
+| Provider | Platform      | CoW Support         | Notes                   |
+| -------- | ------------- | ------------------- | ----------------------- |
+| ZFS      | Linux         | Native clones       | Instantaneous snapshots |
+| Btrfs    | Linux         | Subvolume snapshots | Constant-time           |
+| AgentFS  | macOS/Windows | FSKit/WinFsp        | User-space CoW overlay  |
+| Git      | All           | Worktrees           | Universal fallback      |
+
+See:
+
+- [Agent-Time-Travel.md](../../specs/Public/Agent-Time-Travel.md) - Full time travel specification
+- [FS-Snapshots-Overview.md](../../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md) - Snapshot provider abstraction
+
 ## Testing Infrastructure
 
 ### "Mock Only the LLM" Architecture
@@ -327,8 +402,19 @@ See the [status.org template](how-to-add-support-for-new-agents.md#appendix-3-st
 
 ## References
 
+### Agent Integration
+
 - [How to Add Support for New Agents](../contributors/how-to-add-support-for-new-agents.md)
 - [3rd Party Agent Description Template](../../specs/Public/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md)
+- [Credentials Management](../../specs/Public/Credentials-Management.md)
+
+### Command Tracing & Time Travel
+
+- [Command-Execution-Tracing.md](../../specs/Public/Command-Execution-Tracing.md)
+- [Agent-Time-Travel.md](../../specs/Public/Agent-Time-Travel.md)
+- [FS-Snapshots-Overview.md](../../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md)
+
+### Testing
+
 - [E2E Test Design](../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md)
 - [Scenario Format](../../specs/Public/Scenario-Format.md)
-- [E2E Infrastructure Unification Status](../../specs/Public/E2E-Infrastructure-Unification.status.org)
