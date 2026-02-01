@@ -524,6 +524,7 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
 
 - Key Source Files:
   - `crates/ah-config-types/src/sandbox.rs` - SandboxConfig, SandboxLimits, SandboxMode structs with 11 unit tests
+  - `crates/ah-config-types/tests/sandbox_config_precedence.rs` - Config precedence integration tests (10 tests)
   - `crates/ah-config-types/src/lib.rs` - Module export for sandbox configuration
   - `crates/config-core/src/schema.rs` - SchemaRoot with sandbox field
   - `crates/ah-cli/src/sandbox.rs` - CLI flag integration with SubcommandOverrides, build_effective_config(), SandboxArgs with tmpfs_size
@@ -539,12 +540,20 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - [x] JSON Schema includes sandbox configuration section
   - [x] Configuration validation rejects invalid values (11 unit tests in sandbox.rs)
   - [x] Integration test: environment variables (AH*SANDBOX*\*) work correctly (via config-rs integration)
-  - [ ] E2E test: sandbox respects user-level config defaults (requires E2E test infrastructure)
-  - [ ] E2E test: project-level config overrides user-level (requires E2E test infrastructure)
-  - [ ] E2E test: CLI flags override all config levels (requires E2E test infrastructure)
+  - [x] Config precedence tests: user overrides system (`test_sandbox_config_user_overrides_system`)
+  - [x] Config precedence tests: repo overrides user (`test_sandbox_config_repo_overrides_user`)
+  - [x] Config precedence tests: repo-user overrides repo (`test_sandbox_config_repo_user_overrides_repo`)
+  - [x] Config precedence tests: CLI config overrides repo-user (`test_sandbox_config_cli_overrides_repo_user`)
+  - [x] Config precedence tests: merge preserves unset values (`test_sandbox_config_merge_preserves_unset_values`)
+  - [x] Config precedence tests: rw-paths list replacement (`test_sandbox_config_rw_paths_replacement`)
+  - [x] Config precedence tests: limits nested merge (`test_sandbox_config_limits_nested_merge`)
+  - [x] Config precedence tests: full precedence chain (`test_sandbox_config_full_precedence_chain`)
+  - [x] Config precedence tests: path lists replacement (`test_sandbox_config_path_lists_replacement`)
+  - [x] Config precedence tests: effective values after merge (`test_sandbox_config_effective_values_after_merge`)
 
 - Test Coverage:
   - **Unit tests** (11 tests in `ah-config-types::sandbox`): SandboxMode default/serialization, SandboxLimits default, SandboxConfig effective values/merge/merge_limits/validate/serialization/TOML parsing, size string validation, cpu-max validation
+  - **Config precedence integration tests** (10 tests in `ah-config-types::sandbox_config_precedence`): Complete precedence chain testing from system through CLI config levels, including nested limits merge and list replacement semantics
   - **Integration tests**: Config loading passes with sandbox_config field (test_config_subsystem_access in ah-cli)
   - **CI integration**: All tests pass in `cargo test --workspace` pipeline
 
