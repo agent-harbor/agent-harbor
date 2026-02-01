@@ -522,6 +522,47 @@ impl AgentExecutor {
         task_manager_socket_path: Option<std::path::PathBuf>,
         session_socket_path: Option<std::path::PathBuf>,
     ) -> Result<JoinHandle<()>> {
+        // Delegate to the new method with empty environment variables
+        self.spawn_agent_process_with_env(
+            session_id,
+            agent_type,
+            model,
+            prompt,
+            working_copy_mode,
+            cwd,
+            snapshot_id,
+            task_manager_socket_path,
+            session_socket_path,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Spawn the agent process with additional environment variables.
+    ///
+    /// This extends `spawn_agent_process` to allow callers to pass custom environment
+    /// variables to the spawned agent process. This is useful for features like
+    /// command tracing where the `AH_CMDTRACE_SOCKET` environment variable needs
+    /// to be set for the shim to communicate with the trace server.
+    ///
+    /// # Arguments
+    ///
+    /// * `env_vars` - Additional environment variables to set for the spawned process.
+    ///   Each entry is a (key, value) tuple.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_agent_process_with_env(
+        &self,
+        session_id: &str,
+        agent_type: &str,
+        model: &str,
+        prompt: &str,
+        working_copy_mode: WorkingCopyMode,
+        cwd: Option<&Path>,
+        snapshot_id: Option<String>,
+        task_manager_socket_path: Option<std::path::PathBuf>,
+        session_socket_path: Option<std::path::PathBuf>,
+        env_vars: Vec<(String, String)>,
+    ) -> Result<JoinHandle<()>> {
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
         let model = model.to_string();
@@ -579,6 +620,11 @@ impl AgentExecutor {
 
             let mut cmd = Command::new(&command_args[0]);
             cmd.args(&command_args[1..]);
+
+            // Set additional environment variables for the spawned process
+            for (key, value) in env_vars {
+                cmd.env(key, value);
+            }
 
             match cmd.status() {
                 Ok(status) => {
