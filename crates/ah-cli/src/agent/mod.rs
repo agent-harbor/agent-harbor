@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod access_point;
+pub mod audit;
 pub mod fs;
 pub mod models;
 pub mod start;

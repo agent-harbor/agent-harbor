@@ -105,6 +105,8 @@ pub enum AgentCommands {
     FollowCloudTask(cloud_coding::FollowCloudTaskArgs),
     /// Submit research brief to AI chat service and get expert feedback
     AskExpert(cloud_coding::AskExpertArgs),
+    /// Query sandbox filesystem access audit logs
+    Audit(agent::audit::AuditArgs),
 }
 
 impl ToJsonOverrides for Cli {

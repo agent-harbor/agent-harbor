@@ -54,6 +54,14 @@ pub use connection::Database;
 pub use models::{
     AgentRecord,
     AgentStore,
+    // Audit event types (M10 Audit milestone)
+    AuditEventFilter,
+    AuditEventId,
+    AuditEventRecord,
+    AuditEventStats,
+    AuditEventStore,
+    AuditEventType,
+    CreateAuditEventParams,
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,
     // Task types (first-class user entity)
@@ -64,6 +72,8 @@ pub use models::{
     FeedbackRequestStore,
     FeedbackStatus,
     FeedbackType,
+    // Filesystem operation types
+    FsOperation,
     // Other types
     FsSnapshotRecord,
     FsSnapshotStore,

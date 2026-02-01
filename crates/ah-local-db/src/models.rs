@@ -1531,6 +1531,535 @@ impl<'a> FeedbackRequestStore<'a> {
 }
 
 // =============================================================================
+// Audit Event Types
+// =============================================================================
+
+/// Unique identifier for an audit event in the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AuditEventId(pub i64);
+
+impl std::fmt::Display for AuditEventId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Type of audit event.
+///
+/// Categorizes the kind of operation that was audited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditEventType {
+    /// Filesystem access decision (read, write, execute, etc.)
+    FsAccessDecision,
+    /// Process execution attempt
+    ProcessExec,
+    /// Network access attempt
+    NetworkAccess,
+    /// Other/unknown event type
+    Other(String),
+}
+
+impl std::fmt::Display for AuditEventType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuditEventType::FsAccessDecision => write!(f, "fs_access_decision"),
+            AuditEventType::ProcessExec => write!(f, "process_exec"),
+            AuditEventType::NetworkAccess => write!(f, "network_access"),
+            AuditEventType::Other(s) => write!(f, "{}", s),
+        }
+    }
+}
+
+impl FromStr for AuditEventType {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.to_lowercase().as_str() {
+            "fs_access_decision" => AuditEventType::FsAccessDecision,
+            "process_exec" => AuditEventType::ProcessExec,
+            "network_access" => AuditEventType::NetworkAccess,
+            other => AuditEventType::Other(other.to_string()),
+        })
+    }
+}
+
+/// Operation type for filesystem access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsOperation {
+    /// Read operation
+    Read,
+    /// Write operation
+    Write,
+    /// Execute operation
+    Execute,
+    /// Delete operation
+    Delete,
+    /// Create operation
+    Create,
+    /// Other/unknown operation
+    Other(String),
+}
+
+impl std::fmt::Display for FsOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FsOperation::Read => write!(f, "read"),
+            FsOperation::Write => write!(f, "write"),
+            FsOperation::Execute => write!(f, "execute"),
+            FsOperation::Delete => write!(f, "delete"),
+            FsOperation::Create => write!(f, "create"),
+            FsOperation::Other(s) => write!(f, "{}", s),
+        }
+    }
+}
+
+impl FromStr for FsOperation {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.to_lowercase().as_str() {
+            "read" => FsOperation::Read,
+            "write" => FsOperation::Write,
+            "execute" => FsOperation::Execute,
+            "delete" => FsOperation::Delete,
+            "create" => FsOperation::Create,
+            other => FsOperation::Other(other.to_string()),
+        })
+    }
+}
+
+/// Database model for audit events.
+///
+/// An AuditEventRecord captures a security-relevant event from the sandbox,
+/// such as a filesystem access attempt and whether it was allowed or denied.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEventRecord {
+    /// Unique identifier for this audit event
+    pub id: AuditEventId,
+    /// Session ID that produced this event (optional)
+    pub session_id: Option<String>,
+    /// Unix timestamp when the event occurred (seconds since epoch)
+    pub timestamp: i64,
+    /// Type of event
+    pub event_type: AuditEventType,
+    /// Filesystem path that was accessed
+    pub path: String,
+    /// Operation type (read, write, execute, etc.)
+    pub operation: FsOperation,
+    /// Process ID that made the request
+    pub pid: i64,
+    /// Whether the access was allowed
+    pub allowed: bool,
+    /// Reason for denial (None if allowed)
+    pub reason: Option<String>,
+    /// Additional details as JSON
+    pub details: Option<serde_json::Value>,
+    /// Timestamp when the record was created (ISO 8601 format)
+    pub created_at: String,
+}
+
+impl AuditEventRecord {
+    /// Check if this event represents a denied access
+    pub fn is_denied(&self) -> bool {
+        !self.allowed
+    }
+
+    /// Get a human-readable summary of this event
+    pub fn summary(&self) -> String {
+        let decision = if self.allowed { "ALLOWED" } else { "DENIED" };
+        format!(
+            "[{}] {} {} on '{}' (pid: {})",
+            decision, self.event_type, self.operation, self.path, self.pid
+        )
+    }
+}
+
+/// Parameters for creating a new audit event.
+#[derive(Debug, Clone)]
+pub struct CreateAuditEventParams {
+    /// Session ID that produced this event (optional)
+    pub session_id: Option<String>,
+    /// Unix timestamp when the event occurred
+    pub timestamp: i64,
+    /// Type of event
+    pub event_type: AuditEventType,
+    /// Filesystem path that was accessed
+    pub path: String,
+    /// Operation type
+    pub operation: FsOperation,
+    /// Process ID that made the request
+    pub pid: i64,
+    /// Whether the access was allowed
+    pub allowed: bool,
+    /// Reason for denial (if denied)
+    pub reason: Option<String>,
+    /// Additional details as JSON
+    pub details: Option<serde_json::Value>,
+}
+
+/// Filter options for querying audit events.
+#[derive(Debug, Clone, Default)]
+pub struct AuditEventFilter {
+    /// Filter by session ID
+    pub session_id: Option<String>,
+    /// Filter by event type
+    pub event_type: Option<AuditEventType>,
+    /// Filter by path prefix
+    pub path_prefix: Option<String>,
+    /// Filter by operation type
+    pub operation: Option<FsOperation>,
+    /// Filter for denied events only
+    pub denied_only: bool,
+    /// Filter by timestamp range (start, inclusive)
+    pub timestamp_start: Option<i64>,
+    /// Filter by timestamp range (end, inclusive)
+    pub timestamp_end: Option<i64>,
+    /// Maximum number of results to return
+    pub limit: Option<i64>,
+    /// Number of results to skip (for pagination)
+    pub offset: Option<i64>,
+}
+
+/// Statistics about audit events.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuditEventStats {
+    /// Total number of events
+    pub total_events: i64,
+    /// Number of allowed events
+    pub allowed_events: i64,
+    /// Number of denied events
+    pub denied_events: i64,
+    /// Most common denied paths (path, count)
+    pub top_denied_paths: Vec<(String, i64)>,
+}
+
+// =============================================================================
+// Audit Event Store
+// =============================================================================
+
+/// Database operations for audit events.
+///
+/// Provides CRUD operations and query methods for AuditEventRecord entities.
+/// Audit events capture security-relevant information about sandbox operations.
+pub struct AuditEventStore<'a> {
+    conn: &'a rusqlite::Connection,
+}
+
+impl<'a> AuditEventStore<'a> {
+    /// Create a new AuditEventStore with the given database connection.
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
+    }
+
+    /// Create a new audit event and return the created record.
+    pub fn create(&self, params: &CreateAuditEventParams) -> crate::Result<AuditEventRecord> {
+        let details_json = params.details.as_ref().map(serde_json::to_string).transpose()?;
+
+        self.conn.execute(
+            r#"
+            INSERT INTO audit_events (
+                session_id, timestamp, event_type, path, operation, pid,
+                allowed, reason, details
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+            params![
+                params.session_id,
+                params.timestamp,
+                params.event_type.to_string(),
+                params.path,
+                params.operation.to_string(),
+                params.pid,
+                params.allowed,
+                params.reason,
+                details_json
+            ],
+        )?;
+
+        let id = AuditEventId(self.conn.last_insert_rowid());
+        self.get(id)?
+            .ok_or_else(|| crate::Error::generic("Failed to retrieve created audit event"))
+    }
+
+    /// Insert multiple audit events in a batch (more efficient for bulk inserts).
+    pub fn create_batch(&self, events: &[CreateAuditEventParams]) -> crate::Result<usize> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            INSERT INTO audit_events (
+                session_id, timestamp, event_type, path, operation, pid,
+                allowed, reason, details
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )?;
+
+        let mut count = 0;
+        for params in events {
+            let details_json = params.details.as_ref().map(serde_json::to_string).transpose()?;
+
+            stmt.execute(params![
+                params.session_id,
+                params.timestamp,
+                params.event_type.to_string(),
+                params.path,
+                params.operation.to_string(),
+                params.pid,
+                params.allowed,
+                params.reason,
+                details_json
+            ])?;
+            count += 1;
+        }
+
+        Ok(count)
+    }
+
+    /// Get an audit event by its ID.
+    pub fn get(&self, id: AuditEventId) -> crate::Result<Option<AuditEventRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, session_id, timestamp, event_type, path, operation, pid,
+                   allowed, reason, details, created_at
+            FROM audit_events WHERE id = ?
+            "#,
+        )?;
+
+        let mut rows = stmt.query_map(params![id.0], Self::map_row)?;
+
+        match rows.next() {
+            Some(Ok(record)) => Ok(Some(record)),
+            Some(Err(e)) => Err(e.into()),
+            None => Ok(None),
+        }
+    }
+
+    /// List audit events for a session.
+    pub fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<AuditEventRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, session_id, timestamp, event_type, path, operation, pid,
+                   allowed, reason, details, created_at
+            FROM audit_events
+            WHERE session_id = ?
+            ORDER BY timestamp DESC
+            "#,
+        )?;
+
+        let records = stmt.query_map(params![session_id], Self::map_row)?;
+
+        let mut result = Vec::new();
+        for record in records {
+            result.push(record?);
+        }
+        Ok(result)
+    }
+
+    /// List audit events with optional filtering.
+    pub fn list(&self, filter: &AuditEventFilter) -> crate::Result<Vec<AuditEventRecord>> {
+        let mut sql = String::from(
+            "SELECT id, session_id, timestamp, event_type, path, operation, pid, \
+             allowed, reason, details, created_at \
+             FROM audit_events WHERE 1=1",
+        );
+        let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+        if let Some(ref session_id) = filter.session_id {
+            sql.push_str(" AND session_id = ?");
+            param_values.push(Box::new(session_id.clone()));
+        }
+
+        if let Some(ref event_type) = filter.event_type {
+            sql.push_str(" AND event_type = ?");
+            param_values.push(Box::new(event_type.to_string()));
+        }
+
+        if let Some(ref path_prefix) = filter.path_prefix {
+            sql.push_str(" AND path LIKE ?");
+            param_values.push(Box::new(format!("{}%", path_prefix)));
+        }
+
+        if let Some(ref operation) = filter.operation {
+            sql.push_str(" AND operation = ?");
+            param_values.push(Box::new(operation.to_string()));
+        }
+
+        if filter.denied_only {
+            sql.push_str(" AND allowed = 0");
+        }
+
+        if let Some(start) = filter.timestamp_start {
+            sql.push_str(" AND timestamp >= ?");
+            param_values.push(Box::new(start));
+        }
+
+        if let Some(end) = filter.timestamp_end {
+            sql.push_str(" AND timestamp <= ?");
+            param_values.push(Box::new(end));
+        }
+
+        sql.push_str(" ORDER BY timestamp DESC");
+
+        if let Some(limit) = filter.limit {
+            sql.push_str(&format!(" LIMIT {}", limit));
+        }
+
+        if let Some(offset) = filter.offset {
+            sql.push_str(&format!(" OFFSET {}", offset));
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let param_refs: Vec<&dyn rusqlite::ToSql> =
+            param_values.iter().map(|p| p.as_ref()).collect();
+
+        let records = stmt.query_map(param_refs.as_slice(), Self::map_row)?;
+
+        let mut result = Vec::new();
+        for record in records {
+            result.push(record?);
+        }
+        Ok(result)
+    }
+
+    /// Get statistics about audit events for a session.
+    pub fn stats_by_session(&self, session_id: &str) -> crate::Result<AuditEventStats> {
+        let mut stats = AuditEventStats::default();
+
+        // Count total and allowed/denied events
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT
+                COUNT(*) as total,
+                SUM(CASE WHEN allowed = 1 THEN 1 ELSE 0 END) as allowed,
+                SUM(CASE WHEN allowed = 0 THEN 1 ELSE 0 END) as denied
+            FROM audit_events
+            WHERE session_id = ?
+            "#,
+        )?;
+
+        let mut rows = stmt.query(params![session_id])?;
+        if let Some(row) = rows.next()? {
+            stats.total_events = row.get(0)?;
+            stats.allowed_events = row.get(1)?;
+            stats.denied_events = row.get(2)?;
+        }
+
+        // Get top denied paths
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT path, COUNT(*) as cnt
+            FROM audit_events
+            WHERE session_id = ? AND allowed = 0
+            GROUP BY path
+            ORDER BY cnt DESC
+            LIMIT 10
+            "#,
+        )?;
+
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+
+        for row in rows {
+            stats.top_denied_paths.push(row?);
+        }
+
+        Ok(stats)
+    }
+
+    /// Get global statistics about audit events.
+    pub fn stats(&self) -> crate::Result<AuditEventStats> {
+        let mut stats = AuditEventStats::default();
+
+        // Count total and allowed/denied events
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT
+                COUNT(*) as total,
+                SUM(CASE WHEN allowed = 1 THEN 1 ELSE 0 END) as allowed,
+                SUM(CASE WHEN allowed = 0 THEN 1 ELSE 0 END) as denied
+            FROM audit_events
+            "#,
+        )?;
+
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            stats.total_events = row.get(0)?;
+            stats.allowed_events = row.get(1)?;
+            stats.denied_events = row.get(2)?;
+        }
+
+        // Get top denied paths
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT path, COUNT(*) as cnt
+            FROM audit_events
+            WHERE allowed = 0
+            GROUP BY path
+            ORDER BY cnt DESC
+            LIMIT 10
+            "#,
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+
+        for row in rows {
+            stats.top_denied_paths.push(row?);
+        }
+
+        Ok(stats)
+    }
+
+    /// Delete all audit events for a session.
+    pub fn delete_by_session(&self, session_id: &str) -> crate::Result<usize> {
+        let count = self.conn.execute(
+            "DELETE FROM audit_events WHERE session_id = ?",
+            params![session_id],
+        )?;
+        Ok(count)
+    }
+
+    /// Delete audit events older than a given timestamp.
+    ///
+    /// This is useful for implementing retention policies.
+    pub fn delete_older_than(&self, timestamp: i64) -> crate::Result<usize> {
+        let count = self.conn.execute(
+            "DELETE FROM audit_events WHERE timestamp < ?",
+            params![timestamp],
+        )?;
+        Ok(count)
+    }
+
+    /// Helper function to map a database row to an AuditEventRecord.
+    ///
+    /// Expected column order:
+    /// id, session_id, timestamp, event_type, path, operation, pid,
+    /// allowed, reason, details, created_at
+    fn map_row(row: &rusqlite::Row) -> rusqlite::Result<AuditEventRecord> {
+        let event_type_str: String = row.get(3)?;
+        let operation_str: String = row.get(5)?;
+        let details_str: Option<String> = row.get(9)?;
+
+        Ok(AuditEventRecord {
+            id: AuditEventId(row.get(0)?),
+            session_id: row.get(1)?,
+            timestamp: row.get(2)?,
+            event_type: AuditEventType::from_str(&event_type_str).unwrap(),
+            path: row.get(4)?,
+            operation: FsOperation::from_str(&operation_str).unwrap(),
+            pid: row.get(6)?,
+            allowed: row.get::<_, i64>(7)? != 0,
+            reason: row.get(8)?,
+            details: details_str.and_then(|s| serde_json::from_str(&s).ok()),
+            created_at: row.get(10)?,
+        })
+    }
+}
+
+// =============================================================================
 // Tests
 // =============================================================================
 
@@ -1997,5 +2526,644 @@ mod tests {
         let mut withdrawn = record.clone();
         withdrawn.status = FeedbackStatus::Withdrawn;
         assert!(withdrawn.is_terminal());
+    }
+
+    // =========================================================================
+    // AuditEventType tests
+    // =========================================================================
+
+    #[test]
+    fn test_audit_event_type_display() {
+        assert_eq!(
+            AuditEventType::FsAccessDecision.to_string(),
+            "fs_access_decision"
+        );
+        assert_eq!(AuditEventType::ProcessExec.to_string(), "process_exec");
+        assert_eq!(AuditEventType::NetworkAccess.to_string(), "network_access");
+        assert_eq!(
+            AuditEventType::Other("custom".to_string()).to_string(),
+            "custom"
+        );
+    }
+
+    #[test]
+    fn test_audit_event_type_from_str() {
+        assert_eq!(
+            AuditEventType::from_str("fs_access_decision").unwrap(),
+            AuditEventType::FsAccessDecision
+        );
+        assert_eq!(
+            AuditEventType::from_str("PROCESS_EXEC").unwrap(),
+            AuditEventType::ProcessExec
+        );
+        assert_eq!(
+            AuditEventType::from_str("network_access").unwrap(),
+            AuditEventType::NetworkAccess
+        );
+        // Unknown types become Other
+        assert_eq!(
+            AuditEventType::from_str("unknown_type").unwrap(),
+            AuditEventType::Other("unknown_type".to_string())
+        );
+    }
+
+    // =========================================================================
+    // FsOperation tests
+    // =========================================================================
+
+    #[test]
+    fn test_fs_operation_display() {
+        assert_eq!(FsOperation::Read.to_string(), "read");
+        assert_eq!(FsOperation::Write.to_string(), "write");
+        assert_eq!(FsOperation::Execute.to_string(), "execute");
+        assert_eq!(FsOperation::Delete.to_string(), "delete");
+        assert_eq!(FsOperation::Create.to_string(), "create");
+        assert_eq!(
+            FsOperation::Other("custom".to_string()).to_string(),
+            "custom"
+        );
+    }
+
+    #[test]
+    fn test_fs_operation_from_str() {
+        assert_eq!(FsOperation::from_str("read").unwrap(), FsOperation::Read);
+        assert_eq!(FsOperation::from_str("WRITE").unwrap(), FsOperation::Write);
+        assert_eq!(
+            FsOperation::from_str("Execute").unwrap(),
+            FsOperation::Execute
+        );
+        // Unknown operations become Other
+        assert_eq!(
+            FsOperation::from_str("chmod").unwrap(),
+            FsOperation::Other("chmod".to_string())
+        );
+    }
+
+    // =========================================================================
+    // AuditEventRecord tests
+    // =========================================================================
+
+    #[test]
+    fn test_audit_event_record_is_denied() {
+        let allowed_event = AuditEventRecord {
+            id: AuditEventId(1),
+            session_id: Some("session-1".to_string()),
+            timestamp: 1234567890,
+            event_type: AuditEventType::FsAccessDecision,
+            path: "/home/user/file.txt".to_string(),
+            operation: FsOperation::Read,
+            pid: 1234,
+            allowed: true,
+            reason: None,
+            details: None,
+            created_at: "2025-01-01T00:00:00Z".to_string(),
+        };
+        assert!(!allowed_event.is_denied());
+
+        let denied_event = AuditEventRecord {
+            allowed: false,
+            reason: Some("Policy denied".to_string()),
+            ..allowed_event.clone()
+        };
+        assert!(denied_event.is_denied());
+    }
+
+    #[test]
+    fn test_audit_event_record_summary() {
+        let event = AuditEventRecord {
+            id: AuditEventId(1),
+            session_id: Some("session-1".to_string()),
+            timestamp: 1234567890,
+            event_type: AuditEventType::FsAccessDecision,
+            path: "/etc/passwd".to_string(),
+            operation: FsOperation::Read,
+            pid: 5678,
+            allowed: false,
+            reason: Some("Blacklisted path".to_string()),
+            details: None,
+            created_at: "2025-01-01T00:00:00Z".to_string(),
+        };
+
+        let summary = event.summary();
+        assert!(summary.contains("DENIED"));
+        assert!(summary.contains("/etc/passwd"));
+        assert!(summary.contains("read"));
+        assert!(summary.contains("5678"));
+    }
+
+    // =========================================================================
+    // AuditEventStore tests
+    // =========================================================================
+
+    #[test]
+    fn test_audit_event_create_and_get() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let audit_store = AuditEventStore::new(&conn);
+        let event = audit_store
+            .create(&CreateAuditEventParams {
+                session_id: Some("session-1".to_string()),
+                timestamp: 1234567890,
+                event_type: AuditEventType::FsAccessDecision,
+                path: "/home/user/file.txt".to_string(),
+                operation: FsOperation::Read,
+                pid: 1234,
+                allowed: true,
+                reason: None,
+                details: Some(serde_json::json!({"extra": "data"})),
+            })
+            .unwrap();
+
+        assert_eq!(event.session_id, Some("session-1".to_string()));
+        assert_eq!(event.timestamp, 1234567890);
+        assert_eq!(event.event_type, AuditEventType::FsAccessDecision);
+        assert_eq!(event.path, "/home/user/file.txt");
+        assert_eq!(event.operation, FsOperation::Read);
+        assert_eq!(event.pid, 1234);
+        assert!(event.allowed);
+        assert!(event.reason.is_none());
+        assert!(event.details.is_some());
+
+        // Verify we can retrieve it
+        let retrieved = audit_store.get(event.id).unwrap().unwrap();
+        assert_eq!(retrieved.id, event.id);
+        assert_eq!(retrieved.path, event.path);
+    }
+
+    #[test]
+    fn test_audit_event_create_denied() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let audit_store = AuditEventStore::new(&conn);
+        let event = audit_store
+            .create(&CreateAuditEventParams {
+                session_id: Some("session-1".to_string()),
+                timestamp: 1234567890,
+                event_type: AuditEventType::FsAccessDecision,
+                path: "/etc/shadow".to_string(),
+                operation: FsOperation::Read,
+                pid: 1234,
+                allowed: false,
+                reason: Some("Blacklisted path".to_string()),
+                details: None,
+            })
+            .unwrap();
+
+        assert!(!event.allowed);
+        assert!(event.is_denied());
+        assert_eq!(event.reason, Some("Blacklisted path".to_string()));
+    }
+
+    #[test]
+    fn test_audit_event_create_batch() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let audit_store = AuditEventStore::new(&conn);
+        let events = vec![
+            CreateAuditEventParams {
+                session_id: Some("session-1".to_string()),
+                timestamp: 1000,
+                event_type: AuditEventType::FsAccessDecision,
+                path: "/file1".to_string(),
+                operation: FsOperation::Read,
+                pid: 100,
+                allowed: true,
+                reason: None,
+                details: None,
+            },
+            CreateAuditEventParams {
+                session_id: Some("session-1".to_string()),
+                timestamp: 2000,
+                event_type: AuditEventType::FsAccessDecision,
+                path: "/file2".to_string(),
+                operation: FsOperation::Write,
+                pid: 100,
+                allowed: false,
+                reason: Some("Read-only".to_string()),
+                details: None,
+            },
+            CreateAuditEventParams {
+                session_id: Some("session-1".to_string()),
+                timestamp: 3000,
+                event_type: AuditEventType::FsAccessDecision,
+                path: "/file3".to_string(),
+                operation: FsOperation::Execute,
+                pid: 100,
+                allowed: true,
+                reason: None,
+                details: None,
+            },
+        ];
+
+        let count = audit_store.create_batch(&events).unwrap();
+        assert_eq!(count, 3);
+
+        // Verify all events were created
+        let all_events = audit_store.list_by_session("session-1").unwrap();
+        assert_eq!(all_events.len(), 3);
+    }
+
+    #[test]
+    fn test_audit_event_list_by_session() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let audit_store = AuditEventStore::new(&conn);
+
+        // Create events for two sessions
+        for i in 0..3 {
+            audit_store
+                .create(&CreateAuditEventParams {
+                    session_id: Some("session-1".to_string()),
+                    timestamp: 1000 + i,
+                    event_type: AuditEventType::FsAccessDecision,
+                    path: format!("/file{}", i),
+                    operation: FsOperation::Read,
+                    pid: 100,
+                    allowed: true,
+                    reason: None,
+                    details: None,
+                })
+                .unwrap();
+        }
+        for i in 0..2 {
+            audit_store
+                .create(&CreateAuditEventParams {
+                    session_id: Some("session-2".to_string()),
+                    timestamp: 2000 + i,
+                    event_type: AuditEventType::FsAccessDecision,
+                    path: format!("/other{}", i),
+                    operation: FsOperation::Write,
+                    pid: 200,
+                    allowed: false,
+                    reason: Some("Denied".to_string()),
+                    details: None,
+                })
+                .unwrap();
+        }
+
+        let session1_events = audit_store.list_by_session("session-1").unwrap();
+        assert_eq!(session1_events.len(), 3);
+        for event in &session1_events {
+            assert_eq!(event.session_id, Some("session-1".to_string()));
+        }
+
+        let session2_events = audit_store.list_by_session("session-2").unwrap();
+        assert_eq!(session2_events.len(), 2);
+    }
+
+    #[test]
+    fn test_audit_event_filter_by_type() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let audit_store = AuditEventStore::new(&conn);
+
+        audit_store
+            .create(&CreateAuditEventParams {
+                session_id: None,
+                timestamp: 1000,
+                event_type: AuditEventType::FsAccessDecision,
+                path: "/file".to_string(),
+                operation: FsOperation::Read,
+                pid: 100,
+                allowed: true,
+                reason: None,
+                details: None,
+            })
+            .unwrap();
+        audit_store
+            .create(&CreateAuditEventParams {
+                session_id: None,
+                timestamp: 2000,
+                event_type: AuditEventType::ProcessExec,
+                path: "/bin/ls".to_string(),
+                operation: FsOperation::Execute,
+                pid: 100,
+                allowed: true,
+                reason: None,
+                details: None,
+            })
+            .unwrap();
+
+        let filter = AuditEventFilter {
+            event_type: Some(AuditEventType::FsAccessDecision),
+            ..Default::default()
+        };
+        let results = audit_store.list(&filter).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].event_type, AuditEventType::FsAccessDecision);
+    }
+
+    #[test]
+    fn test_audit_event_filter_denied_only() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let audit_store = AuditEventStore::new(&conn);
+
+        // Create some allowed and denied events
+        for i in 0..5 {
+            audit_store
+                .create(&CreateAuditEventParams {
+                    session_id: None,
+                    timestamp: 1000 + i,
+                    event_type: AuditEventType::FsAccessDecision,
+                    path: format!("/file{}", i),
+                    operation: FsOperation::Read,
+                    pid: 100,
+                    allowed: i % 2 == 0, // 0, 2, 4 allowed; 1, 3 denied
+                    reason: if i % 2 != 0 {
+                        Some("Denied".to_string())
+                    } else {
+                        None
+                    },
+                    details: None,
+                })
+                .unwrap();
+        }
+
+        let filter = AuditEventFilter {
+            denied_only: true,
+            ..Default::default()
+        };
+        let results = audit_store.list(&filter).unwrap();
+        assert_eq!(results.len(), 2);
+        for event in &results {
+            assert!(event.is_denied());
+        }
+    }
+
+    #[test]
+    fn test_audit_event_filter_path_prefix() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let audit_store = AuditEventStore::new(&conn);
+
+        audit_store
+            .create(&CreateAuditEventParams {
+                session_id: None,
+                timestamp: 1000,
+                event_type: AuditEventType::FsAccessDecision,
+                path: "/home/user/file.txt".to_string(),
+                operation: FsOperation::Read,
+                pid: 100,
+                allowed: true,
+                reason: None,
+                details: None,
+            })
+            .unwrap();
+        audit_store
+            .create(&CreateAuditEventParams {
+                session_id: None,
+                timestamp: 2000,
+                event_type: AuditEventType::FsAccessDecision,
+                path: "/home/user/subdir/other.txt".to_string(),
+                operation: FsOperation::Write,
+                pid: 100,
+                allowed: true,
+                reason: None,
+                details: None,
+            })
+            .unwrap();
+        audit_store
+            .create(&CreateAuditEventParams {
+                session_id: None,
+                timestamp: 3000,
+                event_type: AuditEventType::FsAccessDecision,
+                path: "/etc/passwd".to_string(),
+                operation: FsOperation::Read,
+                pid: 100,
+                allowed: false,
+                reason: Some("Denied".to_string()),
+                details: None,
+            })
+            .unwrap();
+
+        let filter = AuditEventFilter {
+            path_prefix: Some("/home/user".to_string()),
+            ..Default::default()
+        };
+        let results = audit_store.list(&filter).unwrap();
+        assert_eq!(results.len(), 2);
+        for event in &results {
+            assert!(event.path.starts_with("/home/user"));
+        }
+    }
+
+    #[test]
+    fn test_audit_event_filter_timestamp_range() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let audit_store = AuditEventStore::new(&conn);
+
+        for i in 0..10 {
+            audit_store
+                .create(&CreateAuditEventParams {
+                    session_id: None,
+                    timestamp: 1000 + i * 100,
+                    event_type: AuditEventType::FsAccessDecision,
+                    path: format!("/file{}", i),
+                    operation: FsOperation::Read,
+                    pid: 100,
+                    allowed: true,
+                    reason: None,
+                    details: None,
+                })
+                .unwrap();
+        }
+
+        let filter = AuditEventFilter {
+            timestamp_start: Some(1300),
+            timestamp_end: Some(1600),
+            ..Default::default()
+        };
+        let results = audit_store.list(&filter).unwrap();
+        // Timestamps 1300, 1400, 1500, 1600 = 4 events
+        assert_eq!(results.len(), 4);
+        for event in &results {
+            assert!(event.timestamp >= 1300 && event.timestamp <= 1600);
+        }
+    }
+
+    #[test]
+    fn test_audit_event_stats() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let audit_store = AuditEventStore::new(&conn);
+
+        // Create events: 5 allowed, 3 denied (2 for /etc/shadow, 1 for /etc/passwd)
+        for i in 0..5 {
+            audit_store
+                .create(&CreateAuditEventParams {
+                    session_id: Some("session-1".to_string()),
+                    timestamp: 1000 + i,
+                    event_type: AuditEventType::FsAccessDecision,
+                    path: format!("/home/user/file{}", i),
+                    operation: FsOperation::Read,
+                    pid: 100,
+                    allowed: true,
+                    reason: None,
+                    details: None,
+                })
+                .unwrap();
+        }
+        for _ in 0..2 {
+            audit_store
+                .create(&CreateAuditEventParams {
+                    session_id: Some("session-1".to_string()),
+                    timestamp: 2000,
+                    event_type: AuditEventType::FsAccessDecision,
+                    path: "/etc/shadow".to_string(),
+                    operation: FsOperation::Read,
+                    pid: 100,
+                    allowed: false,
+                    reason: Some("Blacklisted".to_string()),
+                    details: None,
+                })
+                .unwrap();
+        }
+        audit_store
+            .create(&CreateAuditEventParams {
+                session_id: Some("session-1".to_string()),
+                timestamp: 3000,
+                event_type: AuditEventType::FsAccessDecision,
+                path: "/etc/passwd".to_string(),
+                operation: FsOperation::Read,
+                pid: 100,
+                allowed: false,
+                reason: Some("Blacklisted".to_string()),
+                details: None,
+            })
+            .unwrap();
+
+        let stats = audit_store.stats_by_session("session-1").unwrap();
+        assert_eq!(stats.total_events, 8);
+        assert_eq!(stats.allowed_events, 5);
+        assert_eq!(stats.denied_events, 3);
+        assert!(!stats.top_denied_paths.is_empty());
+        // /etc/shadow should be first (2 denials)
+        assert_eq!(stats.top_denied_paths[0].0, "/etc/shadow");
+        assert_eq!(stats.top_denied_paths[0].1, 2);
+    }
+
+    #[test]
+    fn test_audit_event_delete_by_session() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let audit_store = AuditEventStore::new(&conn);
+
+        // Create events for two sessions
+        for i in 0..3 {
+            audit_store
+                .create(&CreateAuditEventParams {
+                    session_id: Some("session-1".to_string()),
+                    timestamp: 1000 + i,
+                    event_type: AuditEventType::FsAccessDecision,
+                    path: format!("/file{}", i),
+                    operation: FsOperation::Read,
+                    pid: 100,
+                    allowed: true,
+                    reason: None,
+                    details: None,
+                })
+                .unwrap();
+            audit_store
+                .create(&CreateAuditEventParams {
+                    session_id: Some("session-2".to_string()),
+                    timestamp: 2000 + i,
+                    event_type: AuditEventType::FsAccessDecision,
+                    path: format!("/other{}", i),
+                    operation: FsOperation::Write,
+                    pid: 200,
+                    allowed: true,
+                    reason: None,
+                    details: None,
+                })
+                .unwrap();
+        }
+
+        // Delete session-1 events
+        let deleted = audit_store.delete_by_session("session-1").unwrap();
+        assert_eq!(deleted, 3);
+
+        // Verify session-1 events are gone
+        let session1_events = audit_store.list_by_session("session-1").unwrap();
+        assert!(session1_events.is_empty());
+
+        // Verify session-2 events remain
+        let session2_events = audit_store.list_by_session("session-2").unwrap();
+        assert_eq!(session2_events.len(), 3);
+    }
+
+    #[test]
+    fn test_audit_event_delete_older_than() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let audit_store = AuditEventStore::new(&conn);
+
+        // Create events with different timestamps
+        for i in 0..10 {
+            audit_store
+                .create(&CreateAuditEventParams {
+                    session_id: None,
+                    timestamp: 1000 + i * 100,
+                    event_type: AuditEventType::FsAccessDecision,
+                    path: format!("/file{}", i),
+                    operation: FsOperation::Read,
+                    pid: 100,
+                    allowed: true,
+                    reason: None,
+                    details: None,
+                })
+                .unwrap();
+        }
+
+        // Delete events older than timestamp 1500
+        let deleted = audit_store.delete_older_than(1500).unwrap();
+        // Events with timestamps 1000, 1100, 1200, 1300, 1400 = 5 events deleted
+        assert_eq!(deleted, 5);
+
+        // Verify remaining events
+        let remaining = audit_store.list(&AuditEventFilter::default()).unwrap();
+        assert_eq!(remaining.len(), 5);
+        for event in &remaining {
+            assert!(event.timestamp >= 1500);
+        }
+    }
+
+    #[test]
+    fn test_audit_event_without_session_id() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
+
+        let audit_store = AuditEventStore::new(&conn);
+        let event = audit_store
+            .create(&CreateAuditEventParams {
+                session_id: None, // No session ID
+                timestamp: 1234567890,
+                event_type: AuditEventType::FsAccessDecision,
+                path: "/standalone/file.txt".to_string(),
+                operation: FsOperation::Read,
+                pid: 1234,
+                allowed: true,
+                reason: None,
+                details: None,
+            })
+            .unwrap();
+
+        assert!(event.session_id.is_none());
+
+        // Can still retrieve it
+        let retrieved = audit_store.get(event.id).unwrap().unwrap();
+        assert!(retrieved.session_id.is_none());
     }
 }

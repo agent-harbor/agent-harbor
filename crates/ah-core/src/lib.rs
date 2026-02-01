@@ -12,6 +12,7 @@ pub mod agent_binary;
 pub mod agent_catalog;
 pub mod agent_executor;
 pub mod agent_tasks;
+pub mod audit_manager;
 pub mod branches_enumerator;
 pub mod db;
 pub mod devshell;
@@ -203,3 +204,10 @@ pub use filtered_snapshot_policy::{
 /// restoring filesystem state, generating trimmed session files, injecting user messages,
 /// and preparing launch configurations.
 pub use session_forker::{AgentLaunchConfig, ForkError, ForkedSession, SessionForker};
+
+/// Audit management for sandbox filesystem access logging.
+///
+/// This module provides the [`AuditManager`] for collecting and persisting
+/// audit events from the sandbox supervisor. It supports both real-time streaming
+/// and database persistence.
+pub use audit_manager::{AuditManager, AuditManagerConfig, AuditQuery};

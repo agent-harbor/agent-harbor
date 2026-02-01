@@ -13,7 +13,8 @@
 /// Version 8: Created proper Tasks table as first-class user entity, made feedback task-centric.
 /// Tasks are the user's unit of work. Sessions belong to tasks. Feedback belongs to tasks.
 /// Loop-specific state (strategy, iteration, phase) is managed by the loop driver in files.
-pub const SCHEMA_VERSION: u32 = 8;
+/// Version 9: Added audit_events table for sandbox filesystem access audit logging.
+pub const SCHEMA_VERSION: u32 = 9;
 
 // Table names
 pub const TABLE_SCHEMA_MIGRATIONS: &str = "schema_migrations";
@@ -28,6 +29,7 @@ pub const TABLE_EVENTS: &str = "events";
 pub const TABLE_FS_SNAPSHOTS: &str = "fs_snapshots";
 pub const TABLE_KV: &str = "kv";
 pub const TABLE_FEEDBACK_REQUESTS: &str = "feedback_requests";
+pub const TABLE_AUDIT_EVENTS: &str = "audit_events";
 
 // Column names for repos table
 pub mod repos {
@@ -169,4 +171,33 @@ pub mod feedback_requests {
     pub const UPDATED_AT: &str = "updated_at";
     /// Optional expiration timestamp
     pub const EXPIRES_AT: &str = "expires_at";
+}
+
+// Column names for audit_events table
+/// Audit events table - records sandbox filesystem access decisions.
+/// Audit events can optionally be correlated with a session via session_id,
+/// but this is NOT a foreign key because sandbox sessions may not have
+/// corresponding database session records (the sandbox operates independently).
+pub mod audit_events {
+    pub const ID: &str = "id";
+    /// Correlation ID for grouping events (NOT a foreign key)
+    pub const SESSION_ID: &str = "session_id";
+    /// Unix timestamp when the event occurred
+    pub const TIMESTAMP: &str = "timestamp";
+    /// Event type (e.g., "fs_access_decision")
+    pub const EVENT_TYPE: &str = "event_type";
+    /// Filesystem path that was accessed
+    pub const PATH: &str = "path";
+    /// Operation type (read, write, execute, etc.)
+    pub const OPERATION: &str = "operation";
+    /// Process ID that made the request
+    pub const PID: &str = "pid";
+    /// Whether the access was allowed
+    pub const ALLOWED: &str = "allowed";
+    /// Reason for denial (if denied)
+    pub const REASON: &str = "reason";
+    /// Additional details as JSON
+    pub const DETAILS: &str = "details";
+    /// ISO 8601 timestamp when the record was created
+    pub const CREATED_AT: &str = "created_at";
 }
