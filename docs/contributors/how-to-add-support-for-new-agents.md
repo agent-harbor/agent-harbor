@@ -676,6 +676,7 @@ for your agent.
 
     - *Overview*: Website, documentation, source repo, version
     - *Task start-up commands*: CLI invocation, interactive vs non-interactive modes
+    - *ACP Support*: Does the agent implement the Agent Control Protocol? (CRITICAL - determines integration path)
     - *Custom hooks*: Does the agent support post-step hooks for Agent Time Travel?
     - *Onboarding bypass*: How to skip setup screens for automated testing
     - *Checkpointing*: Point-in-time restore of chat + filesystem
@@ -686,9 +687,21 @@ for your agent.
     - *Output options mapping*: How do AH options map to native agent options?
     - *Known issues and quirks*: Platform limitations, stability notes
 
+*** Integration Path Decision
+
+    *If ACP is supported*: Prioritize ACP mode integration first. ACP provides structured
+    protocol messages without terminal parsing complexities. This allows exploring session
+    files, credentials, and core behavior without output matcher or interpose shim issues
+    getting in the way. Native TUI mode support (M7-M8) can be added later if needed.
+
+    *If ACP is not supported*: Follow the full Native TUI mode path (M7-M8 required).
+
+    See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for details on both execution modes.
+
 *** Deliverables
     - [ ] Create =specs/Public/3rd-Party-Agents/<Agent-Name>.md= from template
     - [ ] Answer all questions from the template using web research
+    - [ ] *Determine ACP support status* - this is critical for planning remaining milestones
     - [ ] Cite sources (URLs) for each answer where applicable
     - [ ] Note which questions require PoC experimentation (M1) to answer
 
@@ -883,14 +896,18 @@ for your agent.
     - Agent appears in =cargo run --bin ah agent start --help=
     - Output format options produce expected results
 
-** M7: Output Matcher Implementation
+** M7: Output Matcher Implementation (Native TUI Mode Only)
    :PROPERTIES:
    :status: pending
    :prerequisites: M1, M5
+   :conditional: Skip if agent supports ACP - not needed for protocol-based integration
    :END:
 
    Implement AgentOutputMatcher for detecting messages from PTY output.
    This enables real-time message capture in Native TUI mode.
+
+   *Note*: If the agent supports ACP (determined in M0), skip this milestone.
+   ACP provides structured protocol messages without terminal parsing.
 
    See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for the event capture pipeline
    and [[file:../../crates/ah-agents/src/output_matchers/mod.rs][output_matchers/mod.rs]] for trait definition.
@@ -925,14 +942,18 @@ for your agent.
       status: pending
       location: crates/ah-agents/src/output_matchers/<agent>.rs
 
-** M8: Session File Watcher Implementation
+** M8: Session File Watcher Implementation (Native TUI Mode Only)
    :PROPERTIES:
    :status: pending
    :prerequisites: M4
+   :conditional: Skip if agent supports ACP - not needed for protocol-based integration
    :END:
 
    Implement SessionFileWatcher for parsing agent session files.
    This provides structured message data as complement to PTY parsing.
+
+   *Note*: If the agent supports ACP (determined in M0), skip this milestone.
+   ACP provides structured event data through the protocol.
 
    See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for the session watcher role
    and [[file:../../crates/ah-agents/src/session_watchers/mod.rs][session_watchers/mod.rs]] for trait definition.
