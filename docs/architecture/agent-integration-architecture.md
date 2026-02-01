@@ -1,0 +1,334 @@
+# Agent Integration Architecture
+
+This document explains how third-party coding agents integrate with Agent Harbor. It covers the two execution modes, event capture pipelines, and the testing infrastructure.
+
+## Overview
+
+Agent Harbor supports multiple third-party coding agents (Claude Code, Codex, Goose, Gemini CLI, Cursor CLI, etc.). Each agent has different capabilities, output formats, and session file structures. Agent Harbor provides a unified abstraction layer that:
+
+1. **Launches agents** with configured credentials, working directories, and MCP servers
+2. **Captures events** (tool executions, agent messages, file modifications)
+3. **Records sessions** for replay and analysis
+4. **Enables session forking** to explore alternative approaches from any point
+
+## Two Execution Modes
+
+Agent Harbor supports two fundamentally different execution modes, depending on whether the agent implements the ACP (Agent Control Protocol) or runs in its native terminal UI.
+
+### ACP Mode (Protocol-Based)
+
+```
+┌─────────────────────┐         ACP Protocol          ┌──────────────────┐
+│   Agent Harbor      │◄────────────────────────────►│   ACP Agent      │
+│   (ACP Client)      │    (JSON-RPC over stdio)      │   (e.g., mock)   │
+└─────────────────────┘                               └──────────────────┘
+         │
+         ▼
+┌─────────────────────┐
+│ ObservedEventTimeline│
+│  - ToolExecution    │
+│  - AgentMessage     │
+│  - FileModification │
+└─────────────────────┘
+```
+
+**How it works:**
+
+- Agent Harbor acts as the ACP Client, receiving structured protocol messages
+- The agent reports tool use, results, and messages through ACP JSON-RPC
+- Full visibility into agent actions via protocol - no parsing needed
+- Agent Harbor executes tools on behalf of the agent (sandboxed)
+
+**Agents supporting ACP:**
+
+- `mock-agent` (test agent)
+- Any agent with ACP adapter
+
+**Advantages:**
+
+- Complete visibility into agent actions
+- Structured data, no parsing ambiguity
+- Agent Harbor controls tool execution
+
+### Native TUI Mode (Terminal UI Interception)
+
+```
+┌─────────────────────┐                              ┌──────────────────┐
+│   Agent Harbor      │◄───── PTY output stream ─────│  Native Agent    │
+│   (Terminal Host)   │                              │  (Claude Code,   │
+└─────────────────────┘                              │   Codex, etc.)   │
+         │                                           └──────────────────┘
+         │                                                    │
+    ┌────┴────┐                                              │
+    │         │                                              │
+    ▼         ▼                                              ▼
+┌────────┐ ┌──────────────────┐                    ┌──────────────────┐
+│ AHR    │ │AgentMessageDetector│                    │ Session File     │
+│ (replay)│ │(output_matchers)  │                    │ (~/.claude/...)  │
+└────────┘ └──────────────────┘                    └──────────────────┘
+                    │                                        │
+                    ▼                                        ▼
+           ┌──────────────────┐                    ┌──────────────────┐
+           │ PTY-detected     │                    │ SessionFileWatcher│
+           │ messages         │                    │ (session_watchers)│
+           └──────────────────┘                    └──────────────────┘
+                    │                                        │
+                    └────────────────┬───────────────────────┘
+                                     │
+                                     ▼
+                            ┌──────────────────┐
+                            │ObservedEventTimeline│
+                            │  (deduplicated)   │
+                            └──────────────────┘
+```
+
+**How it works:**
+
+- Agent runs in a PTY (pseudo-terminal) with its native terminal UI
+- Agent Harbor captures PTY output for recording (AHR format)
+- Two complementary approaches capture agent messages:
+  1. **PTY Stream Processing** - Real-time parsing of terminal output via `AgentOutputMatcher`
+  2. **Session File Monitoring** - Watch agent's native session file (JSONL) for structured data
+- Command trace shim (LD_PRELOAD) captures subprocess launches and file writes
+
+**Agents using Native TUI Mode:**
+
+- Claude Code
+- Codex (OpenAI CLI)
+- Goose
+- Gemini CLI
+- Cursor CLI
+- And others...
+
+**Challenges:**
+
+- Terminal output includes ANSI escape codes, formatting, colors
+- Output formats vary by agent and version
+- Need agent-specific matchers to parse messages
+- Session file formats and locations differ by agent
+
+## Event Capture Pipeline (Native TUI Mode)
+
+### Component Overview
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                        ah-agents crate                                  │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                         │
+│  ┌──────────────────────────────────────────────────────────────────┐  │
+│  │ output_matchers/                                                  │  │
+│  │   mod.rs         - AgentOutputMatcher trait                      │  │
+│  │   text_utils.rs  - ANSI stripping, MessageBuffer                 │  │
+│  │   claude_code.rs - ClaudeCodeOutputMatcher                       │  │
+│  │   codex.rs       - CodexOutputMatcher                            │  │
+│  │   goose.rs       - GooseOutputMatcher                            │  │
+│  └──────────────────────────────────────────────────────────────────┘  │
+│                                                                         │
+│  ┌──────────────────────────────────────────────────────────────────┐  │
+│  │ session_watchers/                                                 │  │
+│  │   mod.rs         - SessionFileWatcher trait, IncrementalJsonlParser│
+│  │   claude_code.rs - ClaudeCodeSessionWatcher                      │  │
+│  │   codex.rs       - CodexSessionWatcher                           │  │
+│  │   goose.rs       - GooseSessionWatcher                           │  │
+│  └──────────────────────────────────────────────────────────────────┘  │
+│                                                                         │
+│  ┌──────────────────────────────────────────────────────────────────┐  │
+│  │ message_detector.rs        - AgentMessageDetector (PTY processing)│ │
+│  │ message_detector_integration.rs - MessageAwareRecording wrapper  │  │
+│  └──────────────────────────────────────────────────────────────────┘  │
+│                                                                         │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### AgentOutputMatcher Trait
+
+The `AgentOutputMatcher` trait defines how to parse terminal output for each agent:
+
+```rust
+pub trait AgentOutputMatcher {
+    // Existing methods (for tool detection)
+    fn is_tool_start(&self, line: &str) -> bool;
+    fn is_tool_end(&self, line: &str) -> bool;
+
+    // Message detection methods (M6)
+    fn is_agent_message(&self, line_content: &str) -> bool;
+    fn extract_message_content(&self, line_content: &str) -> Option<String>;
+    fn is_tool_output(&self, line_content: &str) -> bool;
+}
+```
+
+**Agent-specific patterns:**
+
+| Agent       | Message Indicator                   | Tool Output Indicator                |
+| ----------- | ----------------------------------- | ------------------------------------ |
+| Claude Code | Activity indicator: `⏺`            | Prefixes: `✦`, `✓`, `✗`, indentation |
+| Codex       | Lines between `shell>` prompts      | Lines after prompts                  |
+| Goose       | Lines outside `developer__*` blocks | Indented tool output                 |
+
+### SessionFileWatcher Trait
+
+Monitors agent-native session files for structured message data:
+
+```rust
+pub trait SessionFileWatcher: Send + Sync {
+    fn agent_type(&self) -> AgentType;
+    async fn start_watching(&mut self, session_file_path: &Path) -> SessionWatcherResult<()>;
+    async fn next_event(&mut self) -> Option<SessionFileEvent>;
+    fn parse_entry(&self, json: &str, offset: u64) -> SessionWatcherResult<Vec<SessionFileEvent>>;
+}
+```
+
+**Session file locations:**
+
+| Agent       | Session File Pattern                                      |
+| ----------- | --------------------------------------------------------- |
+| Claude Code | `~/.claude/projects/<encoded-path>/<session-id>.jsonl`    |
+| Codex       | `~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl` |
+| Goose       | `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl`     |
+
+### Event Types (SessionFileEvent)
+
+```rust
+pub enum SessionEntryType {
+    AgentMessage { content: String, is_thinking: bool },
+    UserMessage { content: String },
+    ToolUse { tool_name: String, tool_id: String, input: serde_json::Value },
+    ToolResult { tool_id: String, content: String, is_error: bool },
+    SessionHeader { model: Option<String>, version: Option<String> },
+    Unknown,
+}
+```
+
+### Deduplication
+
+Both PTY parsing and session file watching may detect the same message. The `content_hash()` function creates fingerprints for deduplication:
+
+```rust
+pub fn content_hash(content: &str) -> String {
+    // Normalize whitespace, strip ANSI codes, compute hash
+}
+```
+
+## Testing Infrastructure
+
+### "Mock Only the LLM" Architecture
+
+E2E tests use real agents running against the LLM API Proxy, which serves deterministic responses from scenario files:
+
+```
+┌─────────────────┐      API calls       ┌──────────────────┐
+│   Real Agent    │─────────────────────►│  LLM API Proxy   │
+│ (Claude Code)   │◄─────────────────────│  (test-server)   │
+└─────────────────┘    scenario response └──────────────────┘
+        │                                        │
+        │                                        │
+        ▼                                        │
+  Terminal Output                                │
+  Session Files                                  │
+        │                                        │
+        ▼                                        │
+┌─────────────────┐                    ┌──────────────────┐
+│  Message        │                    │  Scenario File   │
+│  Detectors      │                    │  (YAML)          │
+└─────────────────┘                    └──────────────────┘
+        │                                        │
+        └────────────────┬───────────────────────┘
+                         │
+                         ▼
+              ┌──────────────────────┐
+              │ Assertion:           │
+              │ detected == expected │
+              └──────────────────────┘
+```
+
+### Scenario Files
+
+Scenario files define the expected conversation flow:
+
+```yaml
+timeline:
+  - llmResponse:
+      - assistant:
+          - [100, "I'll create a file for you."] # Expected message
+  - agentToolUse:
+      toolName: 'writeFile'
+      args: { path: 'hello.py', content: 'print("hello")' }
+  - llmResponse:
+      - assistant:
+          - [100, 'The file has been created successfully.']
+```
+
+The `llmResponse.assistant` blocks define the ground truth for expected agent messages.
+
+### Test Infrastructure Components
+
+Located in `tests/e2e-tests/acp-client-runs-scenario/`:
+
+- **`orchestrator.rs`** - `TestOrchestrator` for proxy/agent lifecycle
+- **`agent_launcher.rs`** - Agent availability detection and spawning
+- **`port_allocator.rs`** - Dynamic port allocation for parallel tests
+
+### Running Tests
+
+```bash
+# Run all Rust tests
+just test-rust
+
+# Run specific test
+just test-rust-single test_session_file_watcher_claude_code
+```
+
+## Adding Support for a New Agent
+
+When integrating a new agent, you need to implement components at multiple levels:
+
+### Phase 1: Research & Specification
+
+1. Create agent spec in `specs/Public/3rd-Party-Agents/<Agent-Name>.md`
+2. Document session file location and format
+3. Document credential storage and configuration
+4. Document how to skip onboarding screens
+
+### Phase 2: Core Integration
+
+1. Implement `AgentExecutor` trait in `crates/ah-agents/src/<agent>.rs`
+2. Wire into agent registry in `crates/ah-agents/src/lib.rs`
+3. Add CLI integration in `crates/ah-cli/src/agent/start.rs`
+
+### Phase 3: Native TUI Mode Support (M6-M8)
+
+For agents running in Native TUI mode, implement:
+
+1. **Output Matcher** (`output_matchers/<agent>.rs`)
+   - Implement `AgentOutputMatcher` trait
+   - Define message detection patterns
+   - Handle ANSI escape codes
+
+2. **Session Watcher** (`session_watchers/<agent>.rs`)
+   - Implement `SessionFileWatcher` trait
+   - Parse agent-specific JSONL format
+   - Extract message content and tool calls
+
+3. **E2E Tests**
+   - Create scenario files for the agent
+   - Test message detection against scenarios
+   - Test session file parsing
+
+### Tracking Progress with status.org Files
+
+Use a status.org file to track integration progress:
+
+```
+specs/Public/<Agent-Name>-Integration.status.org
+```
+
+See the [status.org template](how-to-add-support-for-new-agents.md#appendix-3-statusorg-milestone-template) for a complete milestone structure.
+
+## References
+
+- [How to Add Support for New Agents](../contributors/how-to-add-support-for-new-agents.md)
+- [3rd Party Agent Description Template](../../specs/Public/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md)
+- [E2E Test Design](../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md)
+- [Scenario Format](../../specs/Public/Scenario-Format.md)
+- [E2E Infrastructure Unification Status](../../specs/Public/E2E-Infrastructure-Unification.status.org)
