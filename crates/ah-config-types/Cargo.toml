@@ -17,5 +17,8 @@ schemars = { version = "0.8", features = ["preserve_order"] }
 serde = { workspace = true }
 
 [dev-dependencies]
+config-core = { path = "../config-core" }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 toml = { workspace = true }
