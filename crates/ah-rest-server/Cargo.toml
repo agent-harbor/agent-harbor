@@ -78,6 +78,7 @@ rust-embed = { workspace = true }
 
 # Core functionality
 ah-agents = { workspace = true }
+ah-command-trace-proto = { workspace = true }
 ah-core = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-logging = { workspace = true }
