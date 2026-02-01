@@ -1,8 +1,10 @@
 # How to Add Support for New Agents
 
-This guide explains the minimal steps to integrate a third‑party agent into Agent Harbor (AH): documenting the agent, running it locally, understanding AH CLI’s abstraction, and implementing the adapter in `ah-agents`.
+This guide explains the steps to integrate a third‑party agent into Agent Harbor (AH): documenting the agent, running it locally, understanding AH CLI's abstraction, implementing the adapter in `ah-agents`, and adding Native TUI mode support (output parsing and session file monitoring).
 
 > Paths below are relative to the repo root.
+>
+> For the big picture of how agents integrate with Agent Harbor, see [Agent Integration Architecture](../architecture/agent-integration-architecture.md).
 
 ---
 
@@ -227,15 +229,293 @@ Add at least minimal tests for the new agent:
 
 ---
 
+## 7) Implement Output Matcher for Native TUI Mode (M6)
+
+If the agent runs in Native TUI mode (not ACP), you need to implement an output matcher to detect agent messages from terminal output. This enables Agent Harbor to capture the agent's explanations and reasoning for the ObservedEventTimeline.
+
+### 7.1 Files to create/modify
+
+- `crates/ah-agents/src/output_matchers/your_agent.rs` — new matcher implementation
+- `crates/ah-agents/src/output_matchers/mod.rs` — add module and factory function
+
+### 7.2 Implementation requirements
+
+#### Implement `AgentOutputMatcher` trait
+
+```rust
+impl AgentOutputMatcher for YourAgentOutputMatcher {
+    fn agent_type(&self) -> AgentType {
+        AgentType::YourAgent
+    }
+
+    fn is_agent_message(&self, line_content: &str) -> bool {
+        // Return true if this line is part of an agent message
+        // Look for agent-specific patterns (prompts, indicators, etc.)
+    }
+
+    fn extract_message_content(&self, line_content: &str) -> Option<String> {
+        // Extract clean text content from the line
+        // Strip ANSI codes, prefixes, formatting
+    }
+
+    fn is_tool_output(&self, line_content: &str) -> bool {
+        // Return true if this line is tool output (not agent message)
+        // Used to distinguish agent reasoning from tool results
+    }
+
+    fn is_tool_start(&self, line: &str) -> bool {
+        // Return true if this line indicates tool execution start
+    }
+
+    fn is_tool_end(&self, line: &str) -> bool {
+        // Return true if this line indicates tool execution end
+    }
+}
+```
+
+#### Research agent output patterns
+
+Before implementing, study the agent's terminal output:
+
+1. Run the agent interactively and observe the output format
+2. Identify message indicators (prompts, icons, prefixes)
+3. Identify tool output patterns (indentation, prefixes, formatting)
+4. Test with ANSI color codes enabled and disabled
+
+#### Handle common challenges
+
+- **ANSI escape codes**: Use `strip_ansi_codes()` from `text_utils.rs`
+- **Multi-line messages**: Use `MessageBuffer` to accumulate lines until boundary
+- **Streaming output**: Handle partial lines gracefully
+- **Unicode**: Support emoji and special characters in output
+
+### 7.3 Tests
+
+Add unit tests in your matcher file:
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_agent_message() {
+        let matcher = YourAgentOutputMatcher::default();
+        assert!(matcher.is_agent_message("agent output line"));
+        assert!(!matcher.is_agent_message("$ command output"));
+    }
+
+    #[test]
+    fn test_extract_message_content() {
+        let matcher = YourAgentOutputMatcher::default();
+        let content = matcher.extract_message_content("⏺ Hello world");
+        assert_eq!(content, Some("Hello world".to_string()));
+    }
+}
+```
+
+---
+
+## 8) Implement Session File Watcher (M8)
+
+If the agent writes session files (JSONL conversation logs), implement a session file watcher. This provides structured message data that complements PTY parsing.
+
+### 8.1 Research session file location and format
+
+1. Find where the agent stores session files:
+   - Check agent documentation
+   - Run agent and search `~/.config/`, `~/.local/share/`, `~/.<agent>/`
+   - Look for JSONL, JSON, or SQLite files created during sessions
+
+2. Document in your agent spec (`specs/Public/3rd-Party-Agents/YourAgent.md`):
+   - Session file path pattern (with placeholders like `<session-id>`)
+   - File format (JSONL, JSON, etc.)
+   - Entry structure (fields, types, message format)
+
+### 8.2 Files to create/modify
+
+- `crates/ah-agents/src/session_watchers/your_agent.rs` — new watcher implementation
+- `crates/ah-agents/src/session_watchers/mod.rs` — add module and update `infer_agent_type_from_path()`
+
+### 8.3 Implementation requirements
+
+#### Implement `SessionFileWatcher` trait
+
+```rust
+pub struct YourAgentSessionWatcher {
+    parser: IncrementalJsonlParser,
+    agent_type: AgentType,
+}
+
+impl SessionFileWatcher for YourAgentSessionWatcher {
+    fn agent_type(&self) -> AgentType {
+        self.agent_type.clone()
+    }
+
+    async fn start_watching(&mut self, session_file_path: &Path) -> SessionWatcherResult<()> {
+        self.parser.open(session_file_path)?;
+        Ok(())
+    }
+
+    async fn next_event(&mut self) -> Option<SessionFileEvent> {
+        // Read new entries from parser, convert to SessionFileEvent
+    }
+
+    fn parse_entry(&self, json: &str, offset: u64) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+        // Parse agent-specific JSONL entry
+        // Return Vec<SessionFileEvent> (some entries may produce multiple events)
+    }
+}
+```
+
+#### Parse agent-specific entry format
+
+Each agent has different JSONL schema. Common patterns:
+
+```rust
+// Parse the agent's JSON entry
+let entry: serde_json::Value = serde_json::from_str(json)?;
+
+// Extract entry type (varies by agent)
+let entry_type = entry["type"].as_str().unwrap_or("unknown");
+
+match entry_type {
+    "assistant" | "response" => {
+        // Agent message
+        let content = entry["content"].as_str()?;
+        Ok(vec![SessionFileEvent::new(
+            generate_event_id(),
+            SessionEntryType::AgentMessage {
+                content: content.to_string(),
+                is_thinking: false,
+            },
+            offset,
+            self.agent_type.clone(),
+        )])
+    }
+    "tool_use" | "function_call" => {
+        // Tool invocation
+        // May need to emit both ToolUse and ToolResult if output included
+    }
+    _ => Ok(vec![])
+}
+```
+
+#### Update path inference
+
+Add pattern matching in `session_watchers/mod.rs`:
+
+```rust
+pub fn infer_agent_type_from_path(path: &Path) -> Option<AgentType> {
+    let path_str = path.to_string_lossy();
+    if path_str.contains("/.your_agent/") || path_str.contains("/your_agent/sessions/") {
+        Some(AgentType::YourAgent)
+    } else if /* other agents */ {
+        // ...
+    } else {
+        None
+    }
+}
+```
+
+### 8.4 Tests
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_agent_message_entry() {
+        let watcher = YourAgentSessionWatcher::new();
+        let json = r#"{"type": "assistant", "content": "Hello"}"#;
+        let events = watcher.parse_entry(json, 0).unwrap();
+
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0].entry_type,
+            SessionEntryType::AgentMessage { content, .. } if content == "Hello"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_incremental_parsing() {
+        // Test that watcher correctly handles file appends
+    }
+}
+```
+
+---
+
+## 9) Add E2E Tests with Scenario Files
+
+E2E tests verify that output matchers and session watchers correctly detect messages when running real agents against the LLM API Proxy.
+
+### 9.1 Create scenario files
+
+Create scenarios in `tests/scenarios/e2e/` or `tests/e2e-tests/native-tui-mode/scenarios/`:
+
+```yaml
+# your-agent-simple-message.yaml
+---
+timeline:
+  - llmResponse:
+      - assistant:
+          - [100, "I'll help you with that task."]
+  - agentToolUse:
+      toolName: 'readFile'
+      args: { path: 'README.md' }
+  - llmResponse:
+      - assistant:
+          - [100, "I've read the file. Here's what I found..."]
+```
+
+### 9.2 Create E2E tests
+
+Add tests in `tests/e2e-tests/native-tui-mode/tests/`:
+
+```rust
+#[tokio::test]
+#[ignore = "requires your-agent binary"]
+async fn test_your_agent_message_detection_via_scenario() {
+    // 1. Start LLM API Proxy with scenario
+    // 2. Spawn agent pointing to proxy
+    // 3. Capture PTY output and/or monitor session file
+    // 4. Verify detected messages match scenario llmResponse.assistant blocks
+}
+```
+
+### 9.3 Test checklist
+
+- [ ] Message detection matches scenario's `llmResponse.assistant` count
+- [ ] Message content matches (allowing for formatting differences)
+- [ ] Tool output is NOT detected as agent messages
+- [ ] Multi-turn conversations work correctly
+- [ ] Unicode and special characters handled properly
+
+---
+
 # Appendix 1: Quick Implementation Checklist
 
-This appendix provides a condensed checklist for agent integration. Refer to sections 5-6 for detailed implementation guidance.
+This appendix provides a condensed checklist for agent integration. Refer to the relevant sections for detailed implementation guidance.
 
-## Phase 1: Core Implementation
+## Phase 1: Research & Specification
 
 ### Files to Create
 
 - [ ] `specs/Public/3rd-Party-Agents/YourAgent.md` (see section 1)
+
+### Research Tasks
+
+- [ ] Document session file location and format
+- [ ] Document credential storage paths
+- [ ] Document how to skip onboarding screens
+- [ ] Document output format patterns (for Native TUI mode)
+
+## Phase 2: Core Implementation (Sections 4-6)
+
+### Files to Create
+
 - [ ] `crates/ah-agents/src/your_agent.rs` (see section 5.2)
 
 ### Files to Modify
@@ -245,11 +525,7 @@ This appendix provides a condensed checklist for agent integration. Refer to sec
 - [ ] `crates/ah-cli/src/agent/start.rs` - Add CLI integration (8 points)
 - [ ] `crates/ah-core/src/agent_types.rs` - Add enum variant (if needed)
 
-## Phase 2: Implementation Requirements
-
 ### AgentExecutor Trait (9 required methods)
-
-Refer to section 5.2 for detailed requirements:
 
 - [ ] Basic methods: `name()`, `detect_version()`, `config_dir()`
 - [ ] Launch: `prepare_launch()` with env vars, stdio, flags
@@ -257,17 +533,33 @@ Refer to section 5.2 for detailed requirements:
 - [ ] Sessions: `export_session()`, `import_session()`
 - [ ] Output: `parse_output()`
 
-### Minimal Tests (5 required tests)
+## Phase 3: Native TUI Mode Support (Sections 7-9)
 
-- [ ] Version parsing, agent name, config paths - see section 5.2
+### Output Matcher (M6)
 
-## Phase 3: Verification
+- [ ] `crates/ah-agents/src/output_matchers/your_agent.rs` - AgentOutputMatcher impl
+- [ ] `crates/ah-agents/src/output_matchers/mod.rs` - Register matcher
+- [ ] Unit tests for message detection patterns
+
+### Session File Watcher (M8)
+
+- [ ] `crates/ah-agents/src/session_watchers/your_agent.rs` - SessionFileWatcher impl
+- [ ] `crates/ah-agents/src/session_watchers/mod.rs` - Register watcher, update path inference
+- [ ] Unit tests for JSONL parsing
+
+### E2E Tests (Section 9)
+
+- [ ] Scenario files in `tests/scenarios/e2e/` or `tests/e2e-tests/native-tui-mode/scenarios/`
+- [ ] E2E tests that run agent against LLM API Proxy
+- [ ] Verify message detection matches scenario expectations
+
+## Phase 4: Verification
 
 ### Quick Commands
 
 ```bash
-cargo build -p ah-agents     # Verify agent builds
-cargo build -p ah-cli        # Verify CLI builds
+just test-rust              # Run all tests
+just lint-rust              # Verify no clippy warnings
 cargo run --bin ah agent start --agent your-agent --prompt "hello"
 ```
 
@@ -276,12 +568,17 @@ cargo run --bin ah agent start --agent your-agent --prompt "hello"
 - [ ] Agent starts: `cargo run --bin ah agent start --agent your-agent --prompt "hello"`
 - [ ] Appears in help: `cargo run --bin ah agent start --help`
 - [ ] All tests pass, no clippy warnings, rustfmt clean
+- [ ] Output matcher detects messages correctly (Native TUI mode)
+- [ ] Session watcher parses JSONL correctly (if agent has session files)
 
 ## References
 
-- **Implementation details**: Sections 5-6 of this document
+- **Architecture overview**: [Agent Integration Architecture](../architecture/agent-integration-architecture.md)
+- **Implementation details**: Sections 5-9 of this document
 - **Code examples**: `crates/ah-agents/src/{gemini,claude,codex}.rs`
 - **AgentExecutor trait**: `crates/ah-agents/src/traits.rs`
+- **Output matchers**: `crates/ah-agents/src/output_matchers/`
+- **Session watchers**: `crates/ah-agents/src/session_watchers/`
 
 ---
 
@@ -313,3 +610,259 @@ When implementing an agent adapter to support synthetic HOME environments, you s
 While not all cases require this level of isolation, supporting synthetic HOME environments enables Agent Harbor's advanced security features like workspace sharing and reproducible agent sessions.
 
 > TODO: Add examples of how to run the agents with `just manual-test-agent-start` once it is stable
+
+---
+
+# Appendix 3: Status.org Milestone Template for New Agent Integration
+
+When integrating a new agent, create a status.org file to track progress systematically:
+
+```
+specs/Public/<Agent-Name>-Integration.status.org
+```
+
+Use this template as a starting point:
+
+```org
+#+TITLE: <Agent-Name> Integration Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Research agent capabilities and document spec
+  :last_updated: YYYY-MM-DD
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Integrate <Agent-Name> into Agent Harbor with full Native TUI mode support
+  :related_specs: [[file:3rd-Party-Agents/<Agent-Name>.md][Agent Spec]], [[file:E2E-Infrastructure-Unification.status.org][E2E Infrastructure]]
+  :END:
+
+  This initiative tracks the integration of <Agent-Name> into Agent Harbor.
+
+** Agent Overview
+
+   - Website: <URL>
+   - Documentation: <URL>
+   - Version: <version>
+   - License: <license>
+
+* Milestones
+
+** M0: Research and Specification
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: none
+   :END:
+
+   Create comprehensive agent specification document.
+
+*** Deliverables
+    - [ ] Create `specs/Public/3rd-Party-Agents/<Agent-Name>.md`
+    - [ ] Document CLI invocation patterns
+    - [ ] Document session file location and format
+    - [ ] Document credential storage paths
+    - [ ] Document how to skip onboarding screens
+    - [ ] Document output format patterns (for message detection)
+
+*** Verification
+    - Agent spec document reviewed and complete
+    - Can run agent manually with custom API endpoint
+
+** M1: Skip Onboarding and First Launch Setup
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M0
+   :END:
+
+   Configure agent to bypass initial setup screens for automated testing.
+
+*** Deliverables
+    - [ ] Identify required config files/env vars to skip onboarding
+    - [ ] Document minimal config for clean launch
+    - [ ] Test automated launch without human intervention
+
+*** Verification
+    - Agent starts without interactive prompts
+    - API calls route to custom endpoint
+
+** M2: Credential Management
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M1
+   :END:
+
+   Implement credential handling for synthetic HOME environments.
+
+*** Deliverables
+    - [ ] Identify credential file paths
+    - [ ] Implement `credential_paths()` method
+    - [ ] Implement `get_user_api_key()` method
+    - [ ] Test credential copying to synthetic HOME
+
+*** Verification
+    - Credentials resolve correctly in isolated environment
+    - No credential leakage between sessions
+
+** M3: Core AgentExecutor Implementation
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M2
+   :END:
+
+   Implement the AgentExecutor trait for launching the agent.
+
+*** Deliverables
+    - [ ] Create `crates/ah-agents/src/<agent>.rs`
+    - [ ] Implement `name()`, `detect_version()`, `config_dir()`
+    - [ ] Implement `prepare_launch()` with env vars, flags
+    - [ ] Implement `export_session()`, `import_session()`
+    - [ ] Add feature flag to Cargo.toml
+    - [ ] Wire into agent registry
+
+*** Verification
+    - `cargo run --bin ah agent start --agent <agent> --prompt "hello"` works
+    - Agent appears in `--help` output
+
+** M4: CLI Integration
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M3
+   :END:
+
+   Complete CLI integration with model selection and output options.
+
+*** Deliverables
+    - [ ] Add to CliAgentType enum
+    - [ ] Add model selection flag
+    - [ ] Add output format mapping
+    - [ ] Add to build_home_dir()
+
+*** Verification
+    - All output format options work
+    - Model selection works
+
+** M5: Session File Discovery and Format Documentation
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M1
+   :END:
+
+   Document and test session file handling.
+
+*** Deliverables
+    - [ ] Identify session file path pattern
+    - [ ] Document JSONL/JSON schema
+    - [ ] Provide example session entries
+    - [ ] Document message vs tool entry formats
+
+*** Verification
+    - Session file location correctly identified
+    - Can parse session entries manually
+
+** M6: Output Matcher Implementation
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M0, M3
+   :END:
+
+   Implement AgentOutputMatcher for detecting messages from PTY output.
+
+*** Deliverables
+    - [ ] Create `crates/ah-agents/src/output_matchers/<agent>.rs`
+    - [ ] Implement `is_agent_message()` - detect message lines
+    - [ ] Implement `extract_message_content()` - extract clean text
+    - [ ] Implement `is_tool_output()` - distinguish tool output
+    - [ ] Handle ANSI escape codes
+    - [ ] Handle multi-line messages
+    - [ ] Add unit tests
+
+*** Verification
+    - Unit tests pass for message detection patterns
+    - Messages correctly distinguished from tool output
+
+** M7: Session File Watcher Implementation
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M5
+   :END:
+
+   Implement SessionFileWatcher for parsing agent session files.
+
+*** Deliverables
+    - [ ] Create `crates/ah-agents/src/session_watchers/<agent>.rs`
+    - [ ] Implement `parse_entry()` for agent's JSONL format
+    - [ ] Handle AgentMessage, ToolUse, ToolResult entry types
+    - [ ] Update `infer_agent_type_from_path()`
+    - [ ] Add unit tests
+
+*** Verification
+    - Unit tests pass for JSONL parsing
+    - All entry types correctly parsed
+
+** M8: E2E Tests with Scenario Files
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M6, M7
+   :END:
+
+   Create E2E tests using LLM API Proxy with scenario files.
+
+*** Deliverables
+    - [ ] Create scenario files for agent
+    - [ ] Create E2E test for message detection via scenario
+    - [ ] Verify detected messages match scenario expectations
+    - [ ] Test message vs tool output classification
+
+*** Verification
+    - E2E tests pass against LLM API Proxy
+    - Message count and content match scenarios
+
+** M9: Documentation and Final Review
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M8
+   :END:
+
+   Complete documentation and final integration review.
+
+*** Deliverables
+    - [ ] Update agent spec with any new findings
+    - [ ] Ensure all tests pass (`just test-rust`)
+    - [ ] No clippy warnings
+    - [ ] Code review complete
+
+*** Verification
+    - Full test suite passes
+    - Documentation complete and accurate
+
+* References
+
+  - [[file:../../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]]
+  - [[file:../../../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]]
+  - [[file:E2E-Infrastructure-Unification.status.org][E2E Infrastructure Unification]] - Reference for testing approach
+```
+
+## Using the Template
+
+1. **Copy the template** to create a new status file for your agent
+2. **Update placeholders** (`<Agent-Name>`, URLs, etc.)
+3. **Mark milestones** as `done`, `in_progress`, or `pending`
+4. **Update `:last_updated:` and `:current_milestone:`** as you progress
+5. **Add verification results** with test names and completion dates
+6. **Adjust milestones** based on agent-specific needs (some agents may not have session files, etc.)
+
+## Status Values
+
+- `pending` - Not yet started
+- `in_progress` - Currently being worked on
+- `done` - Completed (add `:completed: YYYY-MM-DD` property)
+- `blocked` - Waiting on external dependency
+
+## Tips
+
+- Keep the status file updated as you work
+- Use sub-agents to implement milestones systematically
+- Verify each milestone with automated tests before marking complete
+- Reference existing implementations (Claude Code, Codex, Goose) for patterns
