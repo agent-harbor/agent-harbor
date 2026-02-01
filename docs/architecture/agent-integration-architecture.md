@@ -147,12 +147,18 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 The `AgentOutputMatcher` trait defines how to parse terminal output for each agent:
 
 ```rust
-pub trait AgentOutputMatcher {
-    // Existing methods (for tool detection)
-    fn is_tool_start(&self, line: &str) -> bool;
-    fn is_tool_end(&self, line: &str) -> bool;
+pub trait AgentOutputMatcher: Send + Sync {
+    fn agent_type(&self) -> AgentType;
 
-    // Message detection methods (M6)
+    // Tool detection - returns tool name if line starts a tool execution
+    fn is_tool_start(&self, line_content: &str) -> Option<String>;
+    fn is_tool_end(&self, line_content: &str, tool_name: &str) -> bool;
+
+    // Snapshot indicator placement
+    fn find_indicator_line(&self, terminal: &TerminalState,
+        tool_start_line: LineIndex, snapshot_line: LineIndex) -> LineIndex;
+
+    // Message detection
     fn is_agent_message(&self, line_content: &str) -> bool;
     fn extract_message_content(&self, line_content: &str) -> Option<String>;
     fn is_tool_output(&self, line_content: &str) -> bool;
@@ -172,13 +178,22 @@ pub trait AgentOutputMatcher {
 Monitors agent-native session files for structured message data:
 
 ```rust
+#[async_trait]
 pub trait SessionFileWatcher: Send + Sync {
     fn agent_type(&self) -> AgentType;
-    async fn start_watching(&mut self, session_file_path: &Path) -> SessionWatcherResult<()>;
-    async fn next_event(&mut self) -> Option<SessionFileEvent>;
-    fn parse_entry(&self, json: &str, offset: u64) -> SessionWatcherResult<Vec<SessionFileEvent>>;
+    fn session_path(&self) -> &Path;
+
+    // Start watching - returns channel receiver for events
+    async fn start(&mut self, start_from_end: bool)
+        -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>>;
+
+    async fn stop(&mut self) -> SessionWatcherResult<()>;
+    fn is_running(&self) -> bool;
+    fn current_offset(&self) -> u64;
 }
 ```
+
+Events are received via the channel returned by `start()`, not by calling a `next_event()` method.
 
 **Session file locations:**
 
@@ -188,16 +203,16 @@ pub trait SessionFileWatcher: Send + Sync {
 | Codex       | `~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl` |
 | Goose       | `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl`     |
 
-### Event Types (SessionFileEvent)
+### Event Types (SessionEntryType)
 
 ```rust
 pub enum SessionEntryType {
     AgentMessage { content: String, is_thinking: bool },
     UserMessage { content: String },
-    ToolUse { tool_name: String, tool_id: String, input: serde_json::Value },
+    ToolUse { tool_name: String, tool_id: Option<String>, args: serde_json::Value },
     ToolResult { tool_id: String, content: String, is_error: bool },
-    SessionHeader { model: Option<String>, version: Option<String> },
-    Unknown,
+    SessionHeader { session_id: String, cwd: String, metadata: serde_json::Value },
+    Unknown { description: String },
 }
 ```
 
