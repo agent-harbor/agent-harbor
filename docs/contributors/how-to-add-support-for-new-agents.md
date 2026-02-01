@@ -1018,7 +1018,7 @@ for your agent.
       location: crates/ah-agents/src/session_watchers/<agent>.rs
 
     - test_name: test_<agent>_parse_tool_use
-      description: Parses tool use entries with name, id, input
+      description: Parses tool use entries with name, id, args
       status: pending
       location: crates/ah-agents/src/session_watchers/<agent>.rs
 
