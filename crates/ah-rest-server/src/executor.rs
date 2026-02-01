@@ -7,6 +7,7 @@
 //! queued → provisioning → running → completed/failed
 
 use crate::models::{DatabaseSessionStore, SessionStore};
+use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
 use ah_core::{
     AgentExecutionConfig, AgentExecutor,
     task_manager_wire::{TaskManagerMessage, socket_dir},
@@ -22,7 +23,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tokio::time::{Duration, sleep};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use uuid;
 
 /// Global snapshot cache for workspace snapshots
@@ -120,6 +121,13 @@ pub struct TaskExecutor {
     task_socket_hub: Arc<crate::task_socket::TaskSocketHub>,
     task_manager_socket_path: PathBuf,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
+    /// Whether command tracing is enabled for spawned agents.
+    /// When enabled, a CommandTraceBridge is started for each task to capture
+    /// command execution events from the shim and forward them to SSE clients.
+    enable_command_tracing: bool,
+    /// Active command trace bridges indexed by session ID.
+    /// These are cleaned up when the corresponding task ends.
+    command_trace_bridges: Arc<Mutex<HashMap<String, CommandTraceBridge>>>,
 }
 
 impl TaskExecutor {
@@ -128,6 +136,20 @@ impl TaskExecutor {
         db: Arc<Database>,
         session_store: Arc<DatabaseSessionStore>,
         config_file: Option<String>,
+    ) -> Self {
+        Self::with_options(db, session_store, config_file, false)
+    }
+
+    /// Create a new task executor with command tracing option.
+    ///
+    /// When `enable_command_tracing` is true, each spawned agent will have a
+    /// CommandTraceBridge started that captures command execution events from
+    /// the shim and forwards them to SSE clients via the session store.
+    pub fn with_options(
+        db: Arc<Database>,
+        session_store: Arc<DatabaseSessionStore>,
+        config_file: Option<String>,
+        enable_command_tracing: bool,
     ) -> Self {
         // Create snapshot cache
         let snapshot_base_dir = std::env::temp_dir().join("ah-snapshots");
@@ -164,6 +186,8 @@ impl TaskExecutor {
             task_socket_hub: Arc::new(crate::task_socket::TaskSocketHub::new()),
             task_manager_socket_path,
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
+            enable_command_tracing,
+            command_trace_bridges: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -367,6 +391,8 @@ impl TaskExecutor {
             task_socket_hub: Arc::clone(&self.task_socket_hub),
             task_manager_socket_path: self.task_manager_socket_path.clone(),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
+            enable_command_tracing: self.enable_command_tracing,
+            command_trace_bridges: Arc::clone(&self.command_trace_bridges),
         });
 
         tokio::spawn(async move {
@@ -487,10 +513,41 @@ impl TaskExecutor {
             path
         };
 
+        // Set up command tracing if enabled.
+        // The CommandTraceBridge listens on a Unix socket for command execution events
+        // from the shim (LD_PRELOAD/DYLD_INSERT_LIBRARIES) and forwards them as
+        // SessionEvents to SSE clients.
+        let mut env_vars: Vec<(String, String)> = Vec::new();
+        if self.enable_command_tracing {
+            match self.start_command_trace_bridge(session_id).await {
+                Ok(socket_path) => {
+                    info!(
+                        session_id = %session_id,
+                        socket_path = %socket_path.display(),
+                        "Command trace bridge started"
+                    );
+                    // Pass the socket path to the agent via environment variable
+                    env_vars.push((
+                        "AH_CMDTRACE_SOCKET".to_string(),
+                        socket_path.to_string_lossy().to_string(),
+                    ));
+                    env_vars.push(("AH_CMDTRACE_ENABLED".to_string(), "1".to_string()));
+                }
+                Err(e) => {
+                    // Log the error but don't fail the task - command tracing is optional
+                    warn!(
+                        session_id = %session_id,
+                        error = %e,
+                        "Failed to start command trace bridge, continuing without command tracing"
+                    );
+                }
+            }
+        }
+
         // Start the agent process
         let handle = self
             .agent_executor
-            .spawn_agent_process(
+            .spawn_agent_process_with_env(
                 session_id,
                 &format!("{:?}", internal_session.session.agent.agent.software),
                 "sonnet", // Default model for REST server
@@ -502,6 +559,7 @@ impl TaskExecutor {
                 snapshot_id,
                 Some(tm_socket),
                 Some(session_socket_path),
+                env_vars,
             )
             .await?;
 
@@ -509,6 +567,81 @@ impl TaskExecutor {
         self.running_tasks.write().await.insert(session_id.to_string(), handle);
 
         Ok(())
+    }
+
+    /// Start the command trace bridge for a session.
+    ///
+    /// Creates a Unix socket and starts a CommandTraceBridge that listens for
+    /// command execution events from the shim. Events are converted to SessionEvents
+    /// and forwarded to the session store's broadcast channel.
+    ///
+    /// Returns the socket path that should be passed to the agent via the
+    /// `AH_CMDTRACE_SOCKET` environment variable.
+    async fn start_command_trace_bridge(&self, session_id: &str) -> Result<PathBuf> {
+        // Create a unique socket path for this session's command trace.
+        // Keep the path short to satisfy Unix socket path length limits (108 bytes on Linux).
+        let short = session_id.chars().take(12).collect::<String>();
+        let socket_path = socket_dir().join(format!("ct-{short}.sock"));
+
+        // Remove any stale socket file
+        let _ = std::fs::remove_file(&socket_path);
+
+        // Create a broadcast sender that forwards events to the session store.
+        // We create a channel and spawn a task to forward received events.
+        let (event_tx, mut event_rx) =
+            broadcast::channel::<ah_core::task_manager::SessionEvent>(128);
+
+        // Spawn a task to forward events from the bridge to the session store
+        let session_store = Arc::clone(&self.session_store) as Arc<dyn SessionStore>;
+        let session_id_clone = session_id.to_string();
+        tokio::spawn(async move {
+            loop {
+                match event_rx.recv().await {
+                    Ok(core_event) => {
+                        // Convert ah_core::task_manager::SessionEvent to ah_rest_api_contract::SessionEvent
+                        if let Some(api_event) = convert_core_event_to_api_event(&core_event) {
+                            if let Err(e) =
+                                session_store.add_session_event(&session_id_clone, api_event).await
+                            {
+                                debug!(
+                                    session_id = %session_id_clone,
+                                    error = %e,
+                                    "Failed to forward command trace event to session store"
+                                );
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        debug!(
+                            session_id = %session_id_clone,
+                            "Command trace event channel closed"
+                        );
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(
+                            session_id = %session_id_clone,
+                            skipped = n,
+                            "Command trace event receiver lagged, some events may be lost"
+                        );
+                    }
+                }
+            }
+        });
+
+        // Create and start the bridge
+        let config = CommandTraceBridgeConfig {
+            socket_path: socket_path.clone(),
+        };
+        let bridge = CommandTraceBridge::start(config, event_tx).await?;
+
+        // Store the bridge so it stays alive and can be cleaned up later
+        {
+            let mut bridges = self.command_trace_bridges.lock().await;
+            bridges.insert(session_id.to_string(), bridge);
+        }
+
+        Ok(socket_path)
     }
 
     /// Provision workspace for the task
@@ -656,6 +789,9 @@ impl TaskExecutor {
             running_tasks.remove(&session_id);
             self.cleanup_session_socket(&session_id).await;
 
+            // Clean up command trace bridge if it exists
+            self.cleanup_command_trace_bridge(&session_id).await;
+
             // Update session status to completed
             if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
                 internal_session.session.status = SessionStatus::Completed;
@@ -682,7 +818,33 @@ impl TaskExecutor {
         self.running_tasks.write().await.remove(session_id);
         self.cleanup_session_socket(session_id).await;
 
+        // Clean up command trace bridge if it exists
+        self.cleanup_command_trace_bridge(session_id).await;
+
         Ok(())
+    }
+
+    /// Clean up the command trace bridge for a session.
+    ///
+    /// This gracefully shuts down the bridge and removes the socket file.
+    async fn cleanup_command_trace_bridge(&self, session_id: &str) {
+        let bridge = {
+            let mut bridges = self.command_trace_bridges.lock().await;
+            bridges.remove(session_id)
+        };
+
+        if let Some(bridge) = bridge {
+            debug!(
+                session_id = %session_id,
+                "Shutting down command trace bridge"
+            );
+            bridge.shutdown().await;
+        }
+    }
+
+    /// Check if command tracing is enabled.
+    pub fn is_command_tracing_enabled(&self) -> bool {
+        self.enable_command_tracing
     }
 }
 
@@ -797,6 +959,98 @@ async fn handle_recorder_connection(
 
     let _ = writer_task.await;
     Ok(())
+}
+
+/// Convert an ah_core::task_manager::SessionEvent to an ah_rest_api_contract::SessionEvent.
+///
+/// This conversion is needed because the CommandTraceBridge emits events using the
+/// core task manager types, but the REST server session store uses the API contract types.
+///
+/// Command trace events (CommandStart, CommandChunk, CommandEnd) are converted to
+/// Log events for SSE streaming to clients.
+fn convert_core_event_to_api_event(
+    core_event: &ah_core::task_manager::SessionEvent,
+) -> Option<SessionEvent> {
+    use ah_core::task_manager::SessionEvent as CoreEvent;
+
+    match core_event {
+        CoreEvent::CommandStart {
+            execution_id,
+            executable,
+            args,
+            pid,
+            cwd,
+            ts,
+            ..
+        } => {
+            // Format the command start as a log message
+            let cmd_line = if args.is_empty() {
+                executable.clone()
+            } else {
+                format!("{} {}", executable, args.join(" "))
+            };
+            let cwd_info = cwd.as_ref().map(|c| format!(" in {}", c)).unwrap_or_default();
+            let message = format!("[cmd:start] {} (pid={}{})", cmd_line, pid, cwd_info);
+
+            Some(SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Info,
+                message,
+                Some(execution_id.clone()),
+                ts.timestamp_millis() as u64,
+            ))
+        }
+        CoreEvent::CommandChunk {
+            execution_id,
+            data,
+            is_stderr,
+            ts,
+        } => {
+            // Convert command output to a log event
+            let level = if *is_stderr {
+                ah_rest_api_contract::SessionLogLevel::Error
+            } else {
+                ah_rest_api_contract::SessionLogLevel::Info
+            };
+
+            // Convert bytes to string, handling non-UTF8 gracefully
+            let message = String::from_utf8_lossy(data).to_string();
+
+            // Skip empty chunks
+            if message.trim().is_empty() {
+                return None;
+            }
+
+            Some(SessionEvent::log(
+                level,
+                message,
+                Some(execution_id.clone()),
+                ts.timestamp_millis() as u64,
+            ))
+        }
+        CoreEvent::CommandEnd {
+            execution_id,
+            exit_code,
+            signal,
+            ts,
+        } => {
+            // Format the command end as a log message
+            let status = match (exit_code, signal) {
+                (Some(code), _) => format!("exit_code={}", code),
+                (None, Some(sig)) => format!("signal={}", sig),
+                (None, None) => "unknown".to_string(),
+            };
+            let message = format!("[cmd:end] {}", status);
+
+            Some(SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Info,
+                message,
+                Some(execution_id.clone()),
+                ts.timestamp_millis() as u64,
+            ))
+        }
+        // Other core events are not relevant for command tracing
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1088,5 +1342,225 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    /// Verifies CommandTraceBridge is instantiated when command tracing is enabled.
+    #[tokio::test]
+    async fn command_trace_bridge_starts_when_enabled() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory()?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let socket_dir = tempfile::tempdir()?;
+        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
+        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
+
+        // Create executor with command tracing enabled
+        let executor =
+            TaskExecutor::with_options(Arc::clone(&db), Arc::clone(&session_store), None, true);
+
+        assert!(
+            executor.is_command_tracing_enabled(),
+            "Command tracing should be enabled"
+        );
+
+        // Create a session
+        let ids = session_store.create_session(&make_request()).await?;
+        let session_id = ids.first().cloned().expect("session id");
+
+        // Start the command trace bridge manually (simulating what start_task would do)
+        let socket_path = executor.start_command_trace_bridge(&session_id).await?;
+
+        // Verify the socket path was created
+        assert!(
+            socket_path.exists(),
+            "Command trace socket should be created at {}",
+            socket_path.display()
+        );
+        assert!(
+            socket_path.to_string_lossy().contains("ct-"),
+            "Socket path should contain 'ct-' prefix"
+        );
+
+        // Verify the bridge was stored
+        {
+            let bridges = executor.command_trace_bridges.lock().await;
+            assert!(
+                bridges.contains_key(&session_id),
+                "Bridge should be stored for session"
+            );
+        }
+
+        // Clean up the bridge
+        executor.cleanup_command_trace_bridge(&session_id).await;
+
+        // Verify cleanup removed the bridge
+        {
+            let bridges = executor.command_trace_bridges.lock().await;
+            assert!(
+                !bridges.contains_key(&session_id),
+                "Bridge should be removed after cleanup"
+            );
+        }
+
+        // Verify the socket file was cleaned up
+        // Give a brief moment for the cleanup to complete
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !socket_path.exists(),
+            "Socket file should be removed after cleanup"
+        );
+
+        if let Some(prev) = prior_socket_dir {
+            std::env::set_var("AH_SOCKET_DIR", prev);
+        } else {
+            std::env::remove_var("AH_SOCKET_DIR");
+        }
+
+        Ok(())
+    }
+
+    /// Verifies CommandTraceBridge is NOT instantiated when command tracing is disabled.
+    #[tokio::test]
+    async fn command_trace_bridge_disabled_by_default() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory()?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+
+        // Create executor with default options (command tracing disabled)
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+
+        assert!(
+            !executor.is_command_tracing_enabled(),
+            "Command tracing should be disabled by default"
+        );
+
+        Ok(())
+    }
+
+    /// Verifies the core event to API event conversion works correctly.
+    #[test]
+    fn test_convert_command_start_event() {
+        use ah_core::task_manager::SessionEvent as CoreEvent;
+
+        let ts = chrono::Utc::now();
+        let core_event = CoreEvent::CommandStart {
+            execution_id: "exec-123".to_string(),
+            executable: "/bin/ls".to_string(),
+            args: vec!["-la".to_string()],
+            pid: 12345,
+            parent_pid: Some(1),
+            cwd: Some("/home/user".to_string()),
+            ts,
+        };
+
+        let api_event = convert_core_event_to_api_event(&core_event);
+        assert!(
+            api_event.is_some(),
+            "Command start should convert to API event"
+        );
+
+        if let Some(SessionEvent::Log(log_event)) = api_event {
+            let message = String::from_utf8_lossy(&log_event.message);
+            assert!(
+                message.contains("[cmd:start]"),
+                "Should contain command start marker"
+            );
+            assert!(message.contains("/bin/ls"), "Should contain executable");
+            assert!(message.contains("-la"), "Should contain args");
+            assert!(message.contains("pid=12345"), "Should contain PID");
+            assert!(message.contains("/home/user"), "Should contain cwd");
+        } else {
+            panic!("Expected Log event");
+        }
+    }
+
+    /// Verifies command chunk events are converted correctly.
+    #[test]
+    fn test_convert_command_chunk_event() {
+        use ah_core::task_manager::SessionEvent as CoreEvent;
+
+        let ts = chrono::Utc::now();
+
+        // Test stdout chunk
+        let stdout_chunk = CoreEvent::CommandChunk {
+            execution_id: "exec-123".to_string(),
+            data: b"Hello, world!".to_vec(),
+            is_stderr: false,
+            ts,
+        };
+
+        let api_event = convert_core_event_to_api_event(&stdout_chunk);
+        assert!(api_event.is_some(), "Stdout chunk should convert");
+        if let Some(SessionEvent::Log(log_event)) = api_event {
+            assert_eq!(log_event.level, ah_rest_api_contract::SessionLogLevel::Info);
+            assert_eq!(String::from_utf8_lossy(&log_event.message), "Hello, world!");
+        }
+
+        // Test stderr chunk
+        let stderr_chunk = CoreEvent::CommandChunk {
+            execution_id: "exec-123".to_string(),
+            data: b"Error occurred".to_vec(),
+            is_stderr: true,
+            ts,
+        };
+
+        let api_event = convert_core_event_to_api_event(&stderr_chunk);
+        assert!(api_event.is_some(), "Stderr chunk should convert");
+        if let Some(SessionEvent::Log(log_event)) = api_event {
+            assert_eq!(
+                log_event.level,
+                ah_rest_api_contract::SessionLogLevel::Error
+            );
+        }
+
+        // Test empty chunk is skipped
+        let empty_chunk = CoreEvent::CommandChunk {
+            execution_id: "exec-123".to_string(),
+            data: b"   ".to_vec(),
+            is_stderr: false,
+            ts,
+        };
+
+        let api_event = convert_core_event_to_api_event(&empty_chunk);
+        assert!(api_event.is_none(), "Empty chunk should be skipped");
+    }
+
+    /// Verifies command end events are converted correctly.
+    #[test]
+    fn test_convert_command_end_event() {
+        use ah_core::task_manager::SessionEvent as CoreEvent;
+
+        let ts = chrono::Utc::now();
+
+        // Test normal exit
+        let exit_event = CoreEvent::CommandEnd {
+            execution_id: "exec-123".to_string(),
+            exit_code: Some(0),
+            signal: None,
+            ts,
+        };
+
+        let api_event = convert_core_event_to_api_event(&exit_event);
+        assert!(api_event.is_some(), "Command end should convert");
+        if let Some(SessionEvent::Log(log_event)) = api_event {
+            let message = String::from_utf8_lossy(&log_event.message);
+            assert!(
+                message.contains("[cmd:end]"),
+                "Should contain command end marker"
+            );
+            assert!(message.contains("exit_code=0"), "Should contain exit code");
+        }
+
+        // Test signal termination
+        let signal_event = CoreEvent::CommandEnd {
+            execution_id: "exec-123".to_string(),
+            exit_code: None,
+            signal: Some(9),
+            ts,
+        };
+
+        let api_event = convert_core_event_to_api_event(&signal_event);
+        if let Some(SessionEvent::Log(log_event)) = api_event {
+            let message = String::from_utf8_lossy(&log_event.message);
+            assert!(message.contains("signal=9"), "Should contain signal");
+        }
     }
 }
