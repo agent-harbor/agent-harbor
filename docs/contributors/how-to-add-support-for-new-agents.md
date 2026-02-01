@@ -621,14 +621,16 @@ When integrating a new agent, create a status.org file to track progress systema
 specs/Public/<Agent-Name>-Integration.status.org
 ```
 
-Use this template as a starting point:
+Use this template as a starting point. The template follows the patterns established in
+[Credentials-Management.status.md](../../specs/Public/Credentials-Management.status.md) and
+[E2E-Infrastructure-Unification.status.org](../../specs/Public/E2E-Infrastructure-Unification.status.org).
 
 ```org
 #+TITLE: <Agent-Name> Integration Status
 
 * Document
   :PROPERTIES:
-  :next_steps: Research agent capabilities and document spec
+  :next_steps: Research agent via web search and PoC experimentation
   :last_updated: YYYY-MM-DD
   :current_milestone: M0
   :END:
@@ -636,7 +638,7 @@ Use this template as a starting point:
 * Introduction
   :PROPERTIES:
   :initiative_goals: Integrate <Agent-Name> into Agent Harbor with full Native TUI mode support
-  :related_specs: [[file:3rd-Party-Agents/<Agent-Name>.md][Agent Spec]], [[file:E2E-Infrastructure-Unification.status.org][E2E Infrastructure]]
+  :related_specs: [[file:3rd-Party-Agents/<Agent-Name>.md][Agent Spec]], [[file:E2E-Infrastructure-Unification.status.org][E2E Infrastructure]], [[file:Credentials-Management.md][Credentials Management]]
   :END:
 
   This initiative tracks the integration of <Agent-Name> into Agent Harbor.
@@ -645,213 +647,405 @@ Use this template as a starting point:
 
    - Website: <URL>
    - Documentation: <URL>
+   - GitHub: <URL>
    - Version: <version>
    - License: <license>
 
+** Responsibilities by Crate
+
+   - =ah-agents=: AgentExecutor implementation, output matcher, session watcher
+   - =ah-cli=: CLI integration (CliAgentType, model flags, output format mapping)
+   - =ah-core=: AgentType enum variant (if adding new agent type)
+   - =ah-credentials=: Credential extraction helpers (if agent has unique credential format)
+
 * Milestones
 
-** M0: Research and Specification
+** M0: Web Research and Documentation Review
    :PROPERTIES:
    :status: pending
    :prerequisites: none
    :END:
 
-   Create comprehensive agent specification document.
+   Conduct comprehensive research on the agent using web search, official documentation,
+   and existing community resources. This follows the research phase pattern from
+   [[file:Spec-Writing.md][Spec-Writing.md]] and can leverage deep research tools.
+
+*** Research Questions
+
+    1. What are the CLI invocation patterns and available flags?
+    2. Where does the agent store credentials and how does authentication work?
+    3. Where are session/conversation files stored and what is their format?
+    4. What environment variables does the agent respect for API configuration?
+    5. How can initial onboarding screens be bypassed for automation?
+    6. What is the terminal output format (colors, prefixes, indicators)?
+    7. Does the agent support MCP servers and how are they configured?
 
 *** Deliverables
-    - [ ] Create `specs/Public/3rd-Party-Agents/<Agent-Name>.md`
-    - [ ] Document CLI invocation patterns
-    - [ ] Document session file location and format
-    - [ ] Document credential storage paths
-    - [ ] Document how to skip onboarding screens
-    - [ ] Document output format patterns (for message detection)
+    - [ ] Create initial =specs/Public/3rd-Party-Agents/<Agent-Name>.md= from template
+    - [ ] Document CLI help output and invocation patterns
+    - [ ] Document known credential storage locations (from web research)
+    - [ ] Document known session file locations (from web research)
+    - [ ] Document environment variables for API redirection
+    - [ ] Capture any community knowledge about automation/scripting
 
 *** Verification
-    - Agent spec document reviewed and complete
-    - Can run agent manually with custom API endpoint
+    - Agent spec has Overview, CLI, and preliminary Credentials sections populated
+    - Research sources are cited in the spec document
 
-** M1: Skip Onboarding and First Launch Setup
+** M1: PoC Experimentation with LLM API Proxy
    :PROPERTIES:
    :status: pending
    :prerequisites: M0
    :END:
 
-   Configure agent to bypass initial setup screens for automated testing.
+   Validate research findings through hands-on experimentation. Run the agent against
+   [[file:../../crates/llm-api-proxy/README.md][LLM API Proxy]] to observe actual behavior, capture terminal output,
+   and discover session file formats empirically.
+
+   This milestone follows the "mock only the LLM" testing approach from
+   [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][ACP Client Runs Scenario DESIGN.md]].
+
+*** Experiment Setup
+
+    #+BEGIN_SRC bash
+    # Start LLM API Proxy in recording mode
+    llm-api-proxy --record /tmp/<agent>-experiment.jsonl --port 18080
+
+    # Configure agent to use proxy (agent-specific env vars)
+    export <AGENT>_API_BASE="http://127.0.0.1:18080"
+    export <AGENT>_API_KEY="test-key"
+
+    # Run agent with simple prompt, observe behavior
+    <agent-binary> "Create a file hello.py that prints hello world"
+    #+END_SRC
 
 *** Deliverables
-    - [ ] Identify required config files/env vars to skip onboarding
-    - [ ] Document minimal config for clean launch
-    - [ ] Test automated launch without human intervention
+    - [ ] Successfully run agent against LLM API Proxy
+    - [ ] Capture sample terminal output (with ANSI codes) to file
+    - [ ] Locate and capture sample session files created by agent
+    - [ ] Identify message vs tool output patterns in terminal
+    - [ ] Verify environment variables for API redirection work
+    - [ ] Document any onboarding prompts encountered and how to bypass
 
 *** Verification
-    - Agent starts without interactive prompts
-    - API calls route to custom endpoint
+    - test_name: poc_agent_connects_to_proxy
+      description: Agent successfully connects and receives responses from LLM API Proxy
+      status: pending
 
-** M2: Credential Management
+    - test_name: poc_session_file_created
+      description: Session file is created in expected location with parseable format
+      status: pending
+
+** M2: Onboarding Bypass and Minimal Config
    :PROPERTIES:
    :status: pending
    :prerequisites: M1
    :END:
 
-   Implement credential handling for synthetic HOME environments.
+   Configure agent to bypass initial setup screens for automated testing.
+   Document the minimal configuration required for clean, non-interactive launch.
+
+   See [[file:3rd-Party-Agents/Claude-Code.md][Claude-Code.md]] "How to skip onboarding screens" section for reference.
 
 *** Deliverables
-    - [ ] Identify credential file paths
-    - [ ] Implement `credential_paths()` method
-    - [ ] Implement `get_user_api_key()` method
-    - [ ] Test credential copying to synthetic HOME
+    - [ ] Identify all interactive prompts during first launch
+    - [ ] Document config files/env vars to skip each prompt
+    - [ ] Create minimal config template for synthetic HOME
+    - [ ] Test automated launch without human intervention
+    - [ ] Update agent spec with "Skip Onboarding" section
 
 *** Verification
-    - Credentials resolve correctly in isolated environment
-    - No credential leakage between sessions
+    - test_name: agent_starts_without_prompts
+      description: Agent starts and accepts prompt without interactive onboarding
+      status: pending
 
-** M3: Core AgentExecutor Implementation
+    - test_name: agent_uses_custom_api_endpoint
+      description: Agent routes API calls to configured custom endpoint
+      status: pending
+
+** M3: Credential Discovery and Documentation
    :PROPERTIES:
    :status: pending
    :prerequisites: M2
    :END:
 
-   Implement the AgentExecutor trait for launching the agent.
+   Document credential storage locations and formats. This informs the
+   [[file:Credentials-Management.md][Credentials-Management]] integration.
 
 *** Deliverables
-    - [ ] Create `crates/ah-agents/src/<agent>.rs`
-    - [ ] Implement `name()`, `detect_version()`, `config_dir()`
-    - [ ] Implement `prepare_launch()` with env vars, flags
-    - [ ] Implement `export_session()`, `import_session()`
-    - [ ] Add feature flag to Cargo.toml
-    - [ ] Wire into agent registry
+    - [ ] Identify all credential file paths (tokens, API keys, OAuth state)
+    - [ ] Document credential file format (JSON, TOML, etc.)
+    - [ ] Identify secure storage mechanisms (keychain, encrypted files)
+    - [ ] Document credential refresh/expiry behavior
+    - [ ] Update agent spec "Credentials" section
+
+*** Files to Reference
+    - =crates/ah-agents/src/claude.rs=: =credential_paths()=, =get_user_api_key()=
+    - =crates/ah-agents/src/codex.rs=: Codex credential handling
+    - =specs/Public/Credentials-Management.md=: Overall credential architecture
 
 *** Verification
-    - `cargo run --bin ah agent start --agent <agent> --prompt "hello"` works
-    - Agent appears in `--help` output
+    - Credential paths documented and verified on at least one OS
+    - Can extract API key programmatically from credential files
 
-** M4: CLI Integration
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M3
-   :END:
-
-   Complete CLI integration with model selection and output options.
-
-*** Deliverables
-    - [ ] Add to CliAgentType enum
-    - [ ] Add model selection flag
-    - [ ] Add output format mapping
-    - [ ] Add to build_home_dir()
-
-*** Verification
-    - All output format options work
-    - Model selection works
-
-** M5: Session File Discovery and Format Documentation
+** M4: Session File Format Documentation
    :PROPERTIES:
    :status: pending
    :prerequisites: M1
    :END:
 
-   Document and test session file handling.
+   Document the agent's native session file format. This is critical for
+   implementing the SessionFileWatcher in M8.
 
 *** Deliverables
-    - [ ] Identify session file path pattern
-    - [ ] Document JSONL/JSON schema
-    - [ ] Provide example session entries
-    - [ ] Document message vs tool entry formats
+    - [ ] Identify session file path pattern (with placeholders)
+    - [ ] Document JSONL/JSON schema with field descriptions
+    - [ ] Capture 3-5 example session entries (varied: messages, tools, errors)
+    - [ ] Document message entry structure (role, content, timestamps)
+    - [ ] Document tool use entry structure (name, input, output)
+    - [ ] Update agent spec "Session File Format" section
+
+*** Files to Reference
+    - =crates/ah-agents/src/session_watchers/claude_code.rs=: Claude JSONL parsing
+    - =crates/ah-agents/src/session_watchers/codex.rs=: Codex rollout.jsonl parsing
+    - =specs/Public/3rd-Party-Agents/Claude-Code.md=: Session file documentation
 
 *** Verification
-    - Session file location correctly identified
-    - Can parse session entries manually
+    - Session file format fully documented with examples
+    - Can manually parse session entries and extract messages
 
-** M6: Output Matcher Implementation
+** M5: Core AgentExecutor Implementation
    :PROPERTIES:
    :status: pending
-   :prerequisites: M0, M3
+   :prerequisites: M2, M3
    :END:
 
-   Implement AgentOutputMatcher for detecting messages from PTY output.
+   Implement the AgentExecutor trait for launching the agent.
+   See [[file:../../crates/ah-agents/src/traits.rs][traits.rs]] for trait definition.
 
 *** Deliverables
-    - [ ] Create `crates/ah-agents/src/output_matchers/<agent>.rs`
-    - [ ] Implement `is_agent_message()` - detect message lines
-    - [ ] Implement `extract_message_content()` - extract clean text
-    - [ ] Implement `is_tool_output()` - distinguish tool output
-    - [ ] Handle ANSI escape codes
-    - [ ] Handle multi-line messages
-    - [ ] Add unit tests
+    - [ ] Create =crates/ah-agents/src/<agent>.rs=
+    - [ ] Implement =name()=, =detect_version()=, =config_dir()=
+    - [ ] Implement =prepare_launch()= with env vars, flags, stdio config
+    - [ ] Implement =credential_paths()=, =get_user_api_key()=
+    - [ ] Implement =export_session()=, =import_session()=
+    - [ ] Add feature flag to =crates/ah-agents/Cargo.toml=
+    - [ ] Wire into agent registry in =crates/ah-agents/src/lib.rs=
+
+*** Files to Modify
+    - =crates/ah-agents/Cargo.toml=: Add feature flag
+    - =crates/ah-agents/src/lib.rs=: Module declaration, =agent_by_name()=, =available_agents()=
+    - =crates/ah-core/src/agent_types.rs=: Add AgentType variant (if needed)
 
 *** Verification
-    - Unit tests pass for message detection patterns
-    - Messages correctly distinguished from tool output
+    - test_name: test_<agent>_parse_version
+      description: Version parsing works for various output formats
+      status: pending
+      location: crates/ah-agents/src/<agent>.rs
 
-** M7: Session File Watcher Implementation
+    - test_name: test_<agent>_config_dir
+      description: Config directory path is correct for given HOME
+      status: pending
+      location: crates/ah-agents/src/<agent>.rs
+
+    - test_name: test_<agent>_credential_paths
+      description: Credential paths list includes expected files
+      status: pending
+      location: crates/ah-agents/src/<agent>.rs
+
+** M6: CLI Integration
    :PROPERTIES:
    :status: pending
    :prerequisites: M5
    :END:
 
-   Implement SessionFileWatcher for parsing agent session files.
+   Complete CLI integration with model selection and output options.
+   See [[file:../../crates/ah-cli/src/agent/start.rs][start.rs]] for integration points.
 
 *** Deliverables
-    - [ ] Create `crates/ah-agents/src/session_watchers/<agent>.rs`
-    - [ ] Implement `parse_entry()` for agent's JSONL format
-    - [ ] Handle AgentMessage, ToolUse, ToolResult entry types
-    - [ ] Update `infer_agent_type_from_path()`
-    - [ ] Add unit tests
+    - [ ] Add to =CliAgentType= enum
+    - [ ] Add =From<CliAgentType> for AgentType= conversion
+    - [ ] Add =--<agent>-model= flag (if agent supports model selection)
+    - [ ] Add output format mapping (text, json, stream-json)
+    - [ ] Add to =build_home_dir()= naming
+    - [ ] Ensure not in =run_legacy_agent()= fallback
+
+*** Files to Modify
+    - =crates/ah-cli/src/agent/start.rs=: 8 integration points (see guide section 6)
 
 *** Verification
-    - Unit tests pass for JSONL parsing
-    - All entry types correctly parsed
+    - =cargo run --bin ah agent start --agent <agent> --prompt "hello"= works
+    - Agent appears in =cargo run --bin ah agent start --help=
+    - Output format options produce expected results
 
-** M8: E2E Tests with Scenario Files
+** M7: Output Matcher Implementation
    :PROPERTIES:
    :status: pending
-   :prerequisites: M6, M7
+   :prerequisites: M1, M5
+   :END:
+
+   Implement AgentOutputMatcher for detecting messages from PTY output.
+   This enables real-time message capture in Native TUI mode.
+
+   See [[file:../../crates/ah-agents/src/output_matchers/mod.rs][output_matchers/mod.rs]] for trait definition
+   and [[file:E2E-Infrastructure-Unification.status.org][E2E-Infrastructure-Unification.status.org]] M6 for context.
+
+*** Deliverables
+    - [ ] Create =crates/ah-agents/src/output_matchers/<agent>.rs=
+    - [ ] Implement =is_agent_message()= - detect message indicator patterns
+    - [ ] Implement =extract_message_content()= - strip prefixes, extract text
+    - [ ] Implement =is_tool_output()= - distinguish tool results from messages
+    - [ ] Handle ANSI escape codes (use =strip_ansi_codes()= from =text_utils.rs=)
+    - [ ] Handle multi-line messages (use =MessageBuffer= if needed)
+    - [ ] Add unit tests with sample terminal output from M1
+
+*** Files to Reference
+    - =crates/ah-agents/src/output_matchers/claude_code.rs=: Activity indicator pattern
+    - =crates/ah-agents/src/output_matchers/codex.rs=: Shell prompt heuristics
+    - =crates/ah-agents/src/output_matchers/text_utils.rs=: ANSI stripping, MessageBuffer
+
+*** Verification
+    - test_name: test_<agent>_is_agent_message
+      description: Correctly identifies message lines vs other output
+      status: pending
+      location: crates/ah-agents/src/output_matchers/<agent>.rs
+
+    - test_name: test_<agent>_extract_message_content
+      description: Extracts clean text content from formatted output
+      status: pending
+      location: crates/ah-agents/src/output_matchers/<agent>.rs
+
+    - test_name: test_<agent>_is_tool_output
+      description: Distinguishes tool output from agent messages
+      status: pending
+      location: crates/ah-agents/src/output_matchers/<agent>.rs
+
+** M8: Session File Watcher Implementation
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M4
+   :END:
+
+   Implement SessionFileWatcher for parsing agent session files.
+   This provides structured message data as complement to PTY parsing.
+
+   See [[file:../../crates/ah-agents/src/session_watchers/mod.rs][session_watchers/mod.rs]] for trait definition
+   and [[file:E2E-Infrastructure-Unification.status.org][E2E-Infrastructure-Unification.status.org]] M8 for context.
+
+*** Deliverables
+    - [ ] Create =crates/ah-agents/src/session_watchers/<agent>.rs=
+    - [ ] Implement =parse_entry()= for agent's JSONL format
+    - [ ] Handle =SessionEntryType::AgentMessage= entries
+    - [ ] Handle =SessionEntryType::ToolUse= entries
+    - [ ] Handle =SessionEntryType::ToolResult= entries (if output in same entry, emit both)
+    - [ ] Update =infer_agent_type_from_path()= in =mod.rs=
+    - [ ] Add unit tests with sample session entries from M4
+
+*** Files to Reference
+    - =crates/ah-agents/src/session_watchers/claude_code.rs=: Claude JSONL parsing
+    - =crates/ah-agents/src/session_watchers/codex.rs=: Codex format with ToolResult handling
+    - =crates/ah-agents/src/session_watchers/goose.rs=: Goose format
+
+*** Verification
+    - test_name: test_<agent>_parse_assistant_message
+      description: Parses assistant message entries correctly
+      status: pending
+      location: crates/ah-agents/src/session_watchers/<agent>.rs
+
+    - test_name: test_<agent>_parse_tool_use
+      description: Parses tool use entries with name, id, input
+      status: pending
+      location: crates/ah-agents/src/session_watchers/<agent>.rs
+
+    - test_name: test_<agent>_infer_agent_type
+      description: infer_agent_type_from_path() recognizes agent's session paths
+      status: pending
+      location: crates/ah-agents/src/session_watchers/mod.rs
+
+** M9: E2E Tests with Scenario Files
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M7, M8
    :END:
 
    Create E2E tests using LLM API Proxy with scenario files.
+   Validates that message detection works correctly with real agent execution.
+
+   See [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][ACP Client Runs Scenario DESIGN.md]] for testing architecture
+   and [[file:Scenario-Format.md][Scenario-Format.md]] for scenario file format.
 
 *** Deliverables
-    - [ ] Create scenario files for agent
-    - [ ] Create E2E test for message detection via scenario
-    - [ ] Verify detected messages match scenario expectations
-    - [ ] Test message vs tool output classification
+    - [ ] Create scenario files in =tests/e2e-tests/native-tui-mode/scenarios/<agent>/=
+    - [ ] Create =<agent>-simple-message.yaml= (single message, single tool)
+    - [ ] Create =<agent>-multi-message.yaml= (interleaved messages and tools)
+    - [ ] Create E2E tests in =tests/e2e-tests/native-tui-mode/tests/=
+    - [ ] Test output matcher message detection against scenario expectations
+    - [ ] Test session watcher parsing against scenario expectations
+
+*** Files to Reference
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/real_agent_integration.rs=
+    - =tests/e2e-tests/native-tui-mode/tests/agent_message_detection.rs=
+    - =tests/scenarios/e2e/simple_text.yaml=: Example scenario
 
 *** Verification
-    - E2E tests pass against LLM API Proxy
-    - Message count and content match scenarios
+    - test_name: test_<agent>_message_detection_via_scenario
+      description: E2E test with real agent, message count matches scenario
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/agent_message_detection.rs
 
-** M9: Documentation and Final Review
+    - test_name: test_<agent>_session_file_parsing_e2e
+      description: Session watcher detects same messages as scenario defines
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+
+** M10: Documentation and Final Review
    :PROPERTIES:
    :status: pending
-   :prerequisites: M8
+   :prerequisites: M9
    :END:
 
    Complete documentation and final integration review.
 
 *** Deliverables
-    - [ ] Update agent spec with any new findings
-    - [ ] Ensure all tests pass (`just test-rust`)
-    - [ ] No clippy warnings
+    - [ ] Update agent spec with all findings from implementation
+    - [ ] Add agent to =docs/architecture/agent-integration-architecture.md= tables
+    - [ ] Ensure all tests pass (=just test-rust=)
+    - [ ] Ensure lints pass (=just lint-rust=)
+    - [ ] Run =pre-commit run= with no issues
     - [ ] Code review complete
 
 *** Verification
     - Full test suite passes
     - Documentation complete and accurate
+    - Agent appears in all relevant registry functions
 
-* References
+* Cross-Spec Dependencies
 
-  - [[file:../../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]]
-  - [[file:../../../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]]
-  - [[file:E2E-Infrastructure-Unification.status.org][E2E Infrastructure Unification]] - Reference for testing approach
+  - [[file:Credentials-Management.md][Credentials-Management.md]]: Credential storage architecture and CLI commands
+  - [[file:E2E-Infrastructure-Unification.status.org][E2E-Infrastructure-Unification.status.org]]: Native TUI mode pipeline (M6-M8)
+  - [[file:Scenario-Format.md][Scenario-Format.md]]: YAML scenario format for E2E tests
+  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][ACP Client Runs Scenario DESIGN.md]]: "Mock only the LLM" testing approach
+  - [[file:3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]]: Template for agent spec documents
+
+* Key Implementation References
+
+  - =crates/ah-agents/src/traits.rs=: AgentExecutor trait definition
+  - =crates/ah-agents/src/output_matchers/mod.rs=: AgentOutputMatcher trait
+  - =crates/ah-agents/src/session_watchers/mod.rs=: SessionFileWatcher trait
+  - =crates/ah-agents/src/claude.rs=: Reference implementation (well-documented agent)
+  - =crates/ah-agents/src/codex.rs=: Another reference implementation
 ```
 
 ## Using the Template
 
 1. **Copy the template** to create a new status file for your agent
-2. **Update placeholders** (`<Agent-Name>`, URLs, etc.)
-3. **Mark milestones** as `done`, `in_progress`, or `pending`
-4. **Update `:last_updated:` and `:current_milestone:`** as you progress
-5. **Add verification results** with test names and completion dates
-6. **Adjust milestones** based on agent-specific needs (some agents may not have session files, etc.)
+2. **Update placeholders** (`<Agent-Name>`, URLs, agent-specific env vars)
+3. **Begin with research** (M0) using web search and official documentation
+4. **Validate through PoC** (M1) by running agent against LLM API Proxy
+5. **Mark milestones** as `done`, `in_progress`, or `pending`
+6. **Update `:last_updated:` and `:current_milestone:`** as you progress
+7. **Add verification results** with test names and completion dates
+8. **Adjust milestones** based on agent-specific needs (some agents may not have session files)
 
 ## Status Values
 
@@ -862,7 +1056,10 @@ Use this template as a starting point:
 
 ## Tips
 
-- Keep the status file updated as you work
+- **Research first**: M0-M1 establish the foundation - don't skip to implementation
+- **PoC validates research**: M1 experimentation often reveals undocumented behavior
 - Use sub-agents to implement milestones systematically
 - Verify each milestone with automated tests before marking complete
 - Reference existing implementations (Claude Code, Codex, Goose) for patterns
+- Keep the agent spec document updated as you discover new information
+- Link to related specs and key files in milestone descriptions
