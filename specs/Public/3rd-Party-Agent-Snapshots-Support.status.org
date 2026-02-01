@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement ObservedEventTimeline data structure and ACP event capture in ah-core
-  :last_updated: 2025-01-25
-  :current_milestone: M0
+  :next_steps: All milestones complete. Consider additional agent integrations or UX improvements.
+  :last_updated: 2026-02-01
+  :current_milestone: COMPLETE
   :END:
 
 * Introduction
@@ -30,8 +30,9 @@
 
 ** M0: ACP Event Capture Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: none
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Build the foundational data structures and event capture pipeline for ACP mode.
@@ -98,8 +99,9 @@
 
 ** M1: Expected Events from LLM Proxy
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M0
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Extract expected tool use events from LLM API responses intercepted by the proxy.
@@ -232,8 +234,9 @@
 
 ** M2: SnapshotEventAssociation and AHR Integration
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M0, M1
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Store snapshot-event associations in the AHR recording format. This enables
@@ -304,8 +307,9 @@
 
 ** M3: AgentSessionWriter Trait and Mock-Agent Writer
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M0
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Define the AgentSessionWriter trait and implement it for mock-agent as a
@@ -370,8 +374,9 @@
 
 ** M4: Claude Code Session Writer
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M3
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Implement AgentSessionWriter for Claude Code, generating JSONL session files
@@ -433,8 +438,9 @@
 
 ** M5: Claude Code Integration with Hooks
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M4
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Integrate with real Claude Code agent using its hook system. Capture events
@@ -478,8 +484,9 @@
 
 ** M6: Codex Session Writer
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M3
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Implement AgentSessionWriter for Codex CLI, generating rollout JSONL files
@@ -536,8 +543,9 @@
 
 ** M7: Codex Integration
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M6
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Integrate with real Codex agent in both ACP mode and native mode with hooks.
@@ -599,8 +607,9 @@
 
 ** M8: Goose and OpenCode Session Writers
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M3
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Implement AgentSessionWriter for Goose and OpenCode agents.
@@ -677,8 +686,9 @@
 
 ** M9: Command Tracing Shim Integration
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M0, M2
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Integrate the command-execution tracing shim (ah-command-trace-shim) to capture
@@ -745,8 +755,9 @@
 
 ** M10: Filtered Snapshot Policy (Non-ACP Mode)
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M1, M9
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Implement filtered snapshot creation that only triggers snapshots for tool
@@ -820,8 +831,9 @@
 
 ** M11: Session Forking Workflow
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M2, M3, M4
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Implement the complete session forking workflow: create branch workspace from
@@ -884,8 +896,9 @@
 
 ** M12: Claude Code Fork and Resume E2E
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M4, M5, M11
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    End-to-end validation that a Claude Code session can be forked and resumed
@@ -940,8 +953,9 @@
 
 ** M13: Terminal Line Mapping in SessionViewer
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M2
+   :completed: 2026-01-XX (PR #312)
    :END:
 
    Integrate snapshot-event associations with the SessionViewer UI to show
