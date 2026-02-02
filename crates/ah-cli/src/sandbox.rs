@@ -1243,6 +1243,63 @@ pub async fn prepare_workspace_with_fallback(
                         std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
                     }
 
+                    // On Linux with FUSE transport, the prepare_writable_workspace_with_socket
+                    // expects the FUSE control file path, not the daemon socket path.
+                    // We need to translate daemon socket paths to the FUSE control file.
+                    //
+                    // The daemon socket is at: $BASE/agentfsd/ah-fs-snapshots-daemon
+                    // The FUSE control file is at: $BASE/agentfs/.agentfs/control
+                    //
+                    // We check two locations:
+                    // 1. workspace_path/.agentfs/control - for when workspace IS the FUSE mount
+                    // 2. Derived from daemon socket path - for external workspaces
+                    #[cfg(target_os = "linux")]
+                    let effective_socket = {
+                        // First, check if the workspace itself has a control file
+                        // (i.e., workspace_path IS the FUSE mount)
+                        let workspace_control = workspace_path.join(".agentfs/control");
+                        if workspace_control.exists() {
+                            tracing::debug!(
+                                target: "ah::sandbox::agentfs",
+                                daemon_socket = %effective_socket.display(),
+                                fuse_control = %workspace_control.display(),
+                                "Using FUSE control file at workspace path"
+                            );
+                            workspace_control
+                        } else {
+                            // For external workspaces, derive the FUSE mount from daemon socket.
+                            // Pattern: $BASE/agentfsd/ah-fs-snapshots-daemon → $BASE/agentfs
+                            let derived_control = effective_socket
+                                .parent() // $BASE/agentfsd
+                                .and_then(|agentfsd_dir| agentfsd_dir.parent()) // $BASE
+                                .map(|base| base.join("agentfs/.agentfs/control"));
+
+                            match derived_control {
+                                Some(ref fuse_control) if fuse_control.exists() => {
+                                    tracing::debug!(
+                                        target: "ah::sandbox::agentfs",
+                                        daemon_socket = %effective_socket.display(),
+                                        fuse_control = %fuse_control.display(),
+                                        "Derived FUSE control file from daemon socket path"
+                                    );
+                                    fuse_control.clone()
+                                }
+                                _ => {
+                                    // If we couldn't find the FUSE control file, keep the original socket
+                                    // (this may fail downstream, but preserves old behavior for debugging)
+                                    tracing::debug!(
+                                        target: "ah::sandbox::agentfs",
+                                        daemon_socket = %effective_socket.display(),
+                                        workspace_control = %workspace_control.display(),
+                                        derived_control = ?derived_control,
+                                        "Could not find FUSE control file, using daemon socket as-is"
+                                    );
+                                    effective_socket
+                                }
+                            }
+                        }
+                    };
+
                     // Use existing daemon socket
                     tracing::info!(
                         target: "ah::sandbox::agentfs",

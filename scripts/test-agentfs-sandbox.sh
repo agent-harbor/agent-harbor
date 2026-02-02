@@ -47,7 +47,9 @@ else
   if [[ "$(uname -s)" == "Darwin" ]]; then
     AGENTFS_SOCKET="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/agent-harbor/run}/agentfs-interpose/agentfs.sock"
   else
-    AGENTFS_SOCKET="/tmp/agent-harbor/ah-fs-snapshots-daemon"
+    # Match the socket path used by start-ah-fs-snapshots-daemon.sh
+    RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    AGENTFS_SOCKET="$RUNTIME_BASE/agentfsd/ah-fs-snapshots-daemon"
   fi
 fi
 
@@ -124,6 +126,10 @@ log_skip() {
 
 log_xfail() {
   log "${MAGENTA}[XFAIL]${NC} $*" # Expected failure
+}
+
+log_warn() {
+  log "${YELLOW}[WARN]${NC} $*"
 }
 
 log_section() {
@@ -948,6 +954,14 @@ test_orphan_cleanup_on_restart() {
     local fallback_log="$LOG_DIR/t19_user_mode_restart.log"
     local fallback_dir="$LOG_DIR/user-mode-restart"
     local fallback_status=0
+
+    # Check if python3 is available for the fallback test
+    if ! command -v python3 >/dev/null 2>&1; then
+      record_result "6 Orphan Cleanup on Restart" "skip" "0" "python3 not available for user-mode fallback test" "T19"
+      rm -rf "$workspace"
+      return 0
+    fi
+
     AGENTFS_USER_SESSION_DIR="$fallback_dir" "$SCRIPT_DIR/test-agentfs-user-restart.py" \
       >"$fallback_log" 2>&1 || fallback_status=$?
 

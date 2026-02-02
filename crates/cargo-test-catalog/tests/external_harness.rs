@@ -26,8 +26,12 @@
 //!
 //! # Discovery
 //!
-//! The harness discovers YAML test files from `tests/catalog/` by default.
-//! Each `.yml` or `.yaml` file in that directory (recursively) is parsed for test definitions.
+//! The harness discovers YAML test files from two locations:
+//! 1. `{crate}/tests/catalog/` - Crate-specific tests (e.g., smoke tests for cargo-test-catalog)
+//! 2. `{workspace}/tests/catalog/` - Workspace-wide tests (e.g., AgentFS sandbox integration tests)
+//!
+//! Each `.yml` or `.yaml` file in these directories (recursively) is parsed for test definitions.
+//! Tests from both locations are merged, with duplicate IDs being skipped with a warning.
 //!
 //! # Usage
 //!
@@ -86,11 +90,12 @@ const EXTERNAL_TEST_PREFIX: &str = "ext::";
 /// # Arguments
 ///
 /// * `test` - The external test definition from a YAML file.
+/// * `cwd_override` - Optional working directory override (e.g., workspace root for workspace tests).
 ///
 /// # Returns
 ///
 /// A Trial configured with the test name and a stub execution function.
-fn create_trial(test: ExternalTestDefinition) -> Trial {
+fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> Trial {
     // Use ext:: prefix for consistent naming and filtering
     let test_name = format!("{}{}", EXTERNAL_TEST_PREFIX, test.id);
 
@@ -116,7 +121,7 @@ fn create_trial(test: ExternalTestDefinition) -> Trial {
 
         let config = ExecutionConfig {
             test: test_clone,
-            cwd_override: None,
+            cwd_override: cwd_override.clone(),
         };
 
         match execute_test(&config) {
@@ -138,11 +143,36 @@ fn create_trial(test: ExternalTestDefinition) -> Trial {
     })
 }
 
+/// Find the workspace root by walking up from a directory looking for Cargo.toml with [workspace].
+///
+/// Returns None if no workspace root is found.
+fn find_workspace_root(start: &std::path::Path) -> Option<PathBuf> {
+    let mut current = start.to_path_buf();
+    loop {
+        let cargo_toml = current.join("Cargo.toml");
+        if cargo_toml.exists() {
+            // Check if this Cargo.toml defines a workspace
+            if let Ok(content) = std::fs::read_to_string(&cargo_toml) {
+                if content.contains("[workspace]") {
+                    return Some(current);
+                }
+            }
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    None
+}
+
 /// Discover YAML tests and convert them to libtest-mimic trials.
 ///
-/// This function searches for YAML test files in the `tests/catalog/` directory
-/// (relative to the manifest directory) and converts each test definition into
-/// a Trial that can be run by libtest-mimic.
+/// This function searches for YAML test files in two locations:
+/// 1. `{crate}/tests/catalog/` - Crate-specific tests
+/// 2. `{workspace}/tests/catalog/` - Workspace-wide tests (e.g., AgentFS sandbox tests)
+///
+/// Tests from both locations are merged into a single list. If duplicate test IDs
+/// are found across locations, an error is reported.
 ///
 /// # Returns
 ///
@@ -150,7 +180,7 @@ fn create_trial(test: ExternalTestDefinition) -> Trial {
 /// an error is printed and an empty vector is returned (allowing the harness
 /// to run without crashing).
 fn discover_tests() -> Vec<Trial> {
-    // Determine the project root for discovery
+    // Determine the crate directory for discovery
     // In tests, CARGO_MANIFEST_DIR points to the crate directory
     let manifest_dir =
         std::env::var("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap_or_else(|_| {
@@ -159,32 +189,95 @@ fn discover_tests() -> Vec<Trial> {
             std::env::current_dir().expect("failed to get current directory")
         });
 
-    // Configure discovery to use the tests/catalog directory
-    let config = DiscoveryConfig::default_for_project(manifest_dir);
+    let mut all_tests = Vec::new();
+    let mut total_files = 0;
+    let mut all_warnings = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
 
-    // Discover and parse YAML tests
-    match discover_yaml_tests(&config) {
+    // Track which cwd_override to use for each test
+    let mut test_cwd_overrides: std::collections::HashMap<String, Option<PathBuf>> =
+        std::collections::HashMap::new();
+
+    // 1. Discover crate-level tests from {manifest_dir}/tests/catalog/
+    let crate_config = DiscoveryConfig::default_for_project(manifest_dir.clone());
+    match discover_yaml_tests(&crate_config) {
         Ok(result) => {
-            // Log discovery statistics (only visible with --nocapture or on failure)
-            if !result.tests.is_empty() {
-                eprintln!("{}", result.summary());
+            total_files += result.files_found;
+            for warning in result.warnings {
+                all_warnings.push(format!("[crate] {}", warning));
             }
-
-            // Log any warnings from discovery
-            for warning in &result.warnings {
-                eprintln!("Warning: {}", warning);
+            for test in result.tests {
+                seen_ids.insert(test.id.clone());
+                // Crate-level tests run from the crate directory
+                test_cwd_overrides.insert(test.id.clone(), Some(manifest_dir.clone()));
+                all_tests.push(test);
             }
-
-            // Convert each test definition to a Trial
-            result.tests.into_iter().map(create_trial).collect()
         }
         Err(e) => {
-            // Log the error but don't crash - allow the harness to run with zero tests
-            // This is important for CI/CD where the catalog directory might not exist yet
-            eprintln!("Failed to discover YAML tests: {}", e);
-            Vec::new()
+            eprintln!("Warning: Failed to discover crate-level YAML tests: {}", e);
         }
     }
+
+    // 2. Discover workspace-level tests from {workspace_root}/tests/catalog/
+    let workspace_root = find_workspace_root(&manifest_dir);
+    if let Some(ref ws_root) = workspace_root {
+        // Only discover if workspace root is different from manifest dir
+        if ws_root != &manifest_dir {
+            let workspace_config = DiscoveryConfig::default_for_project(ws_root.clone());
+            match discover_yaml_tests(&workspace_config) {
+                Ok(result) => {
+                    total_files += result.files_found;
+                    for warning in result.warnings {
+                        all_warnings.push(format!("[workspace] {}", warning));
+                    }
+                    for test in result.tests {
+                        if seen_ids.contains(&test.id) {
+                            eprintln!(
+                                "Warning: Duplicate test ID '{}' found in workspace tests, skipping",
+                                test.id
+                            );
+                        } else {
+                            seen_ids.insert(test.id.clone());
+                            // Workspace-level tests run from the workspace root
+                            test_cwd_overrides.insert(test.id.clone(), Some(ws_root.clone()));
+                            all_tests.push(test);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Warning: Failed to discover workspace-level YAML tests: {}", e);
+                }
+            }
+        }
+    }
+
+    // Log discovery statistics (only visible with --nocapture or on failure)
+    if !all_tests.is_empty() {
+        eprintln!(
+            "Discovered {} test{} from {} file{}",
+            all_tests.len(),
+            if all_tests.len() == 1 { "" } else { "s" },
+            total_files,
+            if total_files == 1 { "" } else { "s" }
+        );
+    }
+
+    // Log any warnings from discovery
+    for warning in &all_warnings {
+        eprintln!("Warning: {}", warning);
+    }
+
+    // Sort tests by ID for deterministic ordering
+    all_tests.sort_by(|a, b| a.id.cmp(&b.id));
+
+    // Convert each test definition to a Trial with its cwd_override
+    all_tests
+        .into_iter()
+        .map(|test| {
+            let cwd_override = test_cwd_overrides.get(&test.id).cloned().flatten();
+            create_trial(test, cwd_override)
+        })
+        .collect()
 }
 
 fn main() {
