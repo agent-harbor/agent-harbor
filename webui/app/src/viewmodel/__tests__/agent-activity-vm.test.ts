@@ -566,4 +566,395 @@ describe('AgentActivity ViewModel Tests', () => {
       expect(rows[2]!.icon).toBe(getEventIcon('file_edit'));
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // Time-Travel and Branching
+  // ---------------------------------------------------------------------------
+  describe('Time-Travel and Branching', () => {
+    it('test_vm_autoscroll_default: Auto-scroll is not paused by default', () => {
+      const vm = new AgentActivityVM(createTestConfig({ events: [] }));
+      expect(vm.isAutoScrollPaused).toBe(false);
+    });
+
+    it('test_vm_autoscroll_pause: pauseAutoScroll() sets isAutoScrollPaused to true', () => {
+      const vm = new AgentActivityVM(createTestConfig({ events: [] }));
+      vm.pauseAutoScroll();
+      expect(vm.isAutoScrollPaused).toBe(true);
+    });
+
+    it('test_vm_autoscroll_resume: resumeAutoScroll() sets isAutoScrollPaused to false', () => {
+      const vm = new AgentActivityVM(createTestConfig({ events: [] }));
+      vm.pauseAutoScroll();
+      expect(vm.isAutoScrollPaused).toBe(true);
+      vm.resumeAutoScroll();
+      expect(vm.isAutoScrollPaused).toBe(false);
+    });
+
+    it('test_vm_autoscroll_resume_clears_selection: Resuming auto-scroll clears event selection', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      vm.selectEventForBranch(0);
+      expect(vm.selectedEventIndex).toBe(0);
+      vm.resumeAutoScroll();
+      expect(vm.selectedEventIndex).toBeNull();
+    });
+
+    it('test_vm_select_event_for_branch: selectEventForBranch() sets selectedEventIndex', () => {
+      const events = [createThinkingEvent(), createToolEvent(), createFileEditEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      vm.selectEventForBranch(1);
+      expect(vm.selectedEventIndex).toBe(1);
+    });
+
+    it('test_vm_select_event_pauses_autoscroll: Selecting an event pauses auto-scroll', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      expect(vm.isAutoScrollPaused).toBe(false);
+      vm.selectEventForBranch(0);
+      expect(vm.isAutoScrollPaused).toBe(true);
+    });
+
+    it('test_vm_branch_point_calculation: branchPoint is selectedEventIndex when valid', () => {
+      const events = [createThinkingEvent(), createToolEvent(), createFileEditEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      vm.selectEventForBranch(2);
+      expect(vm.branchPoint).toBe(2);
+    });
+
+    it('test_vm_branch_point_null_no_selection: branchPoint is null when no selection', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      expect(vm.branchPoint).toBeNull();
+    });
+
+    it('test_vm_can_branch_true: canBranch is true when valid selection exists', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      vm.selectEventForBranch(1);
+      expect(vm.canBranch).toBe(true);
+    });
+
+    it('test_vm_can_branch_false_empty: canBranch is false when no events', () => {
+      const vm = new AgentActivityVM(createTestConfig({ events: [] }));
+      expect(vm.canBranch).toBe(false);
+    });
+
+    it('test_vm_can_branch_false_no_selection: canBranch is false when no selection', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      expect(vm.canBranch).toBe(false);
+    });
+
+    it('test_vm_clear_selection: clearSelection() resets selectedEventIndex to null', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      vm.selectEventForBranch(1);
+      expect(vm.selectedEventIndex).toBe(1);
+      vm.clearSelection();
+      expect(vm.selectedEventIndex).toBeNull();
+    });
+
+    it('test_vm_navigate_to_event: navigateToEvent() updates navigation state', () => {
+      const events = [
+        createThinkingEvent({ timestamp: '10:00:00' }),
+        createToolEvent({ timestamp: '10:01:00' }),
+        createFileEditEvent({ timestamp: '10:02:00' }),
+      ];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+
+      // Navigate to middle event - should change scroll position
+      vm.navigateToEvent(1);
+      expect(vm.scrollPosition).toBe('middle');
+    });
+
+    it('test_vm_navigate_pauses_autoscroll: navigateToEvent() pauses auto-scroll', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      expect(vm.isAutoScrollPaused).toBe(false);
+      vm.navigateToEvent(0);
+      expect(vm.isAutoScrollPaused).toBe(true);
+    });
+
+    it('test_vm_branchable_events: getBranchableEvents() returns indices of all non-thinking events', () => {
+      const events = [
+        createThinkingEvent(), // 0 - not branchable
+        createToolEvent(), // 1 - branchable
+        createThinkingEvent(), // 2 - not branchable
+        createFileEditEvent(), // 3 - branchable
+        createToolEvent(), // 4 - branchable
+      ];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      const branchable = vm.getBranchableEvents();
+      expect(branchable).toEqual([1, 3, 4]);
+    });
+
+    it('test_vm_select_out_of_range: Selecting index out of range is ignored', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+
+      // Select out of range - should be ignored
+      vm.selectEventForBranch(10);
+      expect(vm.selectedEventIndex).toBeNull();
+
+      // Negative index - should be ignored
+      vm.selectEventForBranch(-1);
+      expect(vm.selectedEventIndex).toBeNull();
+
+      // Auto-scroll should not be paused for invalid selections
+      expect(vm.isAutoScrollPaused).toBe(false);
+    });
+
+    it('test_vm_navigate_out_of_range: Navigating to index out of range is ignored', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+
+      // Navigate out of range - should be ignored
+      vm.navigateToEvent(10);
+      expect(vm.scrollPosition).toBe('bottom'); // Default position unchanged
+
+      // Negative index - should be ignored
+      vm.navigateToEvent(-1);
+      expect(vm.scrollPosition).toBe('bottom');
+
+      // Auto-scroll should not be paused for invalid navigation
+      expect(vm.isAutoScrollPaused).toBe(false);
+    });
+
+    it('test_vm_scroll_position_default: scrollPosition is "bottom" by default (newest at bottom)', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      expect(vm.scrollPosition).toBe('bottom');
+    });
+
+    it('test_vm_scroll_position_top: scrollPosition is "top" when at first event', () => {
+      const events = [
+        createThinkingEvent({ timestamp: '10:00:00' }),
+        createToolEvent({ timestamp: '10:01:00' }),
+        createFileEditEvent({ timestamp: '10:02:00' }),
+      ];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      vm.navigateToEvent(0);
+      expect(vm.scrollPosition).toBe('top');
+    });
+
+    it('test_vm_scroll_position_custom: scrollPosition is "custom" when paused at arbitrary position', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+
+      // Just pause without navigating to a specific event
+      vm.pauseAutoScroll();
+      expect(vm.scrollPosition).toBe('custom');
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Time-Travel and Branching Edge Cases
+  // ---------------------------------------------------------------------------
+  describe('Time-Travel and Branching Edge Cases', () => {
+    it('test_vm_branch_empty_events: Branching operations safe with no events', () => {
+      const vm = new AgentActivityVM(createTestConfig({ events: [] }));
+
+      // All branching operations should be safe with empty events
+      vm.selectEventForBranch(0);
+      expect(vm.selectedEventIndex).toBeNull();
+      expect(vm.branchPoint).toBeNull();
+      expect(vm.canBranch).toBe(false);
+
+      vm.navigateToEvent(0);
+      expect(vm.scrollPosition).toBe('bottom'); // No navigation happened
+
+      const branchable = vm.getBranchableEvents();
+      expect(branchable).toEqual([]);
+    });
+
+    it('test_vm_branch_single_event: Branching from single event timeline', () => {
+      const vm = new AgentActivityVM(createTestConfig({ events: [createToolEvent()] }));
+
+      // Can select the only event
+      vm.selectEventForBranch(0);
+      expect(vm.selectedEventIndex).toBe(0);
+      expect(vm.branchPoint).toBe(0);
+      expect(vm.canBranch).toBe(true);
+
+      // Navigate to the only event should set position to both top and bottom (edge case)
+      vm.navigateToEvent(0);
+      // With single event at index 0, it's both first and last
+      // Our implementation: index 0 = 'top' takes precedence
+      expect(vm.scrollPosition).toBe('top');
+
+      // Branchable events for tool event
+      const branchable = vm.getBranchableEvents();
+      expect(branchable).toEqual([0]);
+    });
+
+    it('test_vm_select_last_event: Selecting the most recent event', () => {
+      const events = [
+        createThinkingEvent({ timestamp: '10:00:00' }),
+        createToolEvent({ timestamp: '10:01:00' }),
+        createFileEditEvent({ timestamp: '10:02:00' }),
+      ];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+
+      // Select last event
+      vm.selectEventForBranch(2);
+      expect(vm.selectedEventIndex).toBe(2);
+      expect(vm.branchPoint).toBe(2);
+      expect(vm.canBranch).toBe(true);
+    });
+
+    it('test_vm_select_first_event: Selecting the oldest event', () => {
+      const events = [
+        createThinkingEvent({ timestamp: '10:00:00' }),
+        createToolEvent({ timestamp: '10:01:00' }),
+        createFileEditEvent({ timestamp: '10:02:00' }),
+      ];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+
+      // Select first event
+      vm.selectEventForBranch(0);
+      expect(vm.selectedEventIndex).toBe(0);
+      expect(vm.branchPoint).toBe(0);
+      expect(vm.canBranch).toBe(true);
+    });
+
+    it('test_vm_consecutive_selections: Multiple selection changes tracked correctly', () => {
+      const events = [
+        createThinkingEvent({ timestamp: '10:00:00' }),
+        createToolEvent({ timestamp: '10:01:00' }),
+        createFileEditEvent({ timestamp: '10:02:00' }),
+        createToolEvent({ timestamp: '10:03:00' }),
+        createFileEditEvent({ timestamp: '10:04:00' }),
+      ];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+
+      // Make multiple consecutive selections
+      vm.selectEventForBranch(0);
+      expect(vm.selectedEventIndex).toBe(0);
+
+      vm.selectEventForBranch(2);
+      expect(vm.selectedEventIndex).toBe(2);
+
+      vm.selectEventForBranch(4);
+      expect(vm.selectedEventIndex).toBe(4);
+
+      // Clear and select again
+      vm.clearSelection();
+      expect(vm.selectedEventIndex).toBeNull();
+
+      vm.selectEventForBranch(1);
+      expect(vm.selectedEventIndex).toBe(1);
+    });
+
+    it('test_vm_pause_resume_cycle: Multiple pause/resume cycles work correctly', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+
+      // First cycle
+      expect(vm.isAutoScrollPaused).toBe(false);
+      vm.pauseAutoScroll();
+      expect(vm.isAutoScrollPaused).toBe(true);
+      vm.resumeAutoScroll();
+      expect(vm.isAutoScrollPaused).toBe(false);
+
+      // Second cycle with selection
+      vm.selectEventForBranch(0);
+      expect(vm.isAutoScrollPaused).toBe(true);
+      expect(vm.selectedEventIndex).toBe(0);
+      vm.resumeAutoScroll();
+      expect(vm.isAutoScrollPaused).toBe(false);
+      expect(vm.selectedEventIndex).toBeNull();
+
+      // Third cycle
+      vm.pauseAutoScroll();
+      expect(vm.isAutoScrollPaused).toBe(true);
+      vm.pauseAutoScroll(); // Double pause is idempotent
+      expect(vm.isAutoScrollPaused).toBe(true);
+      vm.resumeAutoScroll();
+      expect(vm.isAutoScrollPaused).toBe(false);
+      vm.resumeAutoScroll(); // Double resume is idempotent
+      expect(vm.isAutoScrollPaused).toBe(false);
+    });
+
+    it('test_vm_scroll_position_middle: scrollPosition is "middle" when navigated to middle event', () => {
+      const events = [
+        createThinkingEvent({ timestamp: '10:00:00' }),
+        createToolEvent({ timestamp: '10:01:00' }),
+        createFileEditEvent({ timestamp: '10:02:00' }),
+        createToolEvent({ timestamp: '10:03:00' }),
+        createFileEditEvent({ timestamp: '10:04:00' }),
+      ];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+
+      vm.navigateToEvent(2);
+      expect(vm.scrollPosition).toBe('middle');
+    });
+
+    it('test_vm_navigate_to_last_event: navigating to last event sets position to bottom', () => {
+      const events = [
+        createThinkingEvent({ timestamp: '10:00:00' }),
+        createToolEvent({ timestamp: '10:01:00' }),
+        createFileEditEvent({ timestamp: '10:02:00' }),
+      ];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+
+      vm.navigateToEvent(2); // Last event
+      expect(vm.scrollPosition).toBe('bottom');
+      // But auto-scroll should still be paused
+      expect(vm.isAutoScrollPaused).toBe(true);
+    });
+
+    it('test_vm_branchable_events_all_thinking: returns empty when all events are thinking', () => {
+      const events = [
+        createThinkingEvent({ timestamp: '10:00:00' }),
+        createThinkingEvent({ timestamp: '10:01:00' }),
+        createThinkingEvent({ timestamp: '10:02:00' }),
+      ];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      const branchable = vm.getBranchableEvents();
+      expect(branchable).toEqual([]);
+    });
+
+    it('test_vm_branchable_events_no_thinking: returns all indices when no thinking events', () => {
+      const events = [
+        createToolEvent({ timestamp: '10:00:00' }),
+        createFileEditEvent({ timestamp: '10:01:00' }),
+        createToolEvent({ timestamp: '10:02:00' }),
+      ];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+      const branchable = vm.getBranchableEvents();
+      expect(branchable).toEqual([0, 1, 2]);
+    });
+
+    it('test_vm_selection_persistence_through_update: selection persists after config update', () => {
+      const events = [createThinkingEvent(), createToolEvent(), createFileEditEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+
+      vm.selectEventForBranch(1);
+      expect(vm.selectedEventIndex).toBe(1);
+
+      // Update config with new events
+      vm.update({
+        events: [...events, createToolEvent({ timestamp: '10:05:00' })],
+      });
+
+      // Selection should persist
+      expect(vm.selectedEventIndex).toBe(1);
+      expect(vm.branchPoint).toBe(1);
+      expect(vm.canBranch).toBe(true);
+    });
+
+    it('test_vm_clear_selection_preserves_pause: clearing selection does not resume auto-scroll', () => {
+      const events = [createThinkingEvent(), createToolEvent()];
+      const vm = new AgentActivityVM(createTestConfig({ events }));
+
+      vm.selectEventForBranch(0);
+      expect(vm.isAutoScrollPaused).toBe(true);
+      expect(vm.selectedEventIndex).toBe(0);
+
+      vm.clearSelection();
+      expect(vm.selectedEventIndex).toBeNull();
+      // Auto-scroll should still be paused
+      expect(vm.isAutoScrollPaused).toBe(true);
+    });
+  });
 });
