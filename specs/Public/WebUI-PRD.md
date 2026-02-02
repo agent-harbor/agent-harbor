@@ -138,6 +138,85 @@ An empty task card is always visible at the top of the task feed for immediate t
   - Enter key launches the task (calls Go button action)
   - Shift+Enter creates a new line in the text area
 
+##### Task Description Text Area
+
+- **Multi-line editor** with auto-expand up to a maximum height
+- **Placeholder**: "Describe what you want the agent to do..."
+- **Auto-save indicator**: Visual indicator in bottom-right corner
+  - Unsaved (gray) → Saving... (yellow) → Saved (green) → Error (red)
+- **AI assistance indicator**: Shows when AI suggestions are available
+
+##### Repository Selector Details
+
+- **Dropdown with fuzzy search** using TOM Select
+- **Enterprise mode**: Curated list from workspace configuration
+- **Local mode**: Auto-populated from previously used repositories
+- **Validation state**: Shows reachability check status
+  - idle → validating (spinner) → valid (green check) → invalid (red X with error message)
+- **Recent repositories**: Quick access to recently used repos
+
+##### Branch Selector Details
+
+- **Dropdown with fuzzy search** using TOM Select
+- **Live autocomplete** from git repository
+- **Branch caching**: Per-repository branch cache with debounce refresh
+- **Validation state**: Branch existence check
+- **Default**: Current branch or main/master
+
+##### Agent Multi-Selector Details
+
+- **Multi-select interface** with instance counts
+- **Display format**:
+  - Single model: "Claude 3.5 Sonnet"
+  - Multiple models: "Claude 3.5 Sonnet, GPT-4o"
+  - With counts: "Claude 3.5 Sonnet ×2, GPT-4o"
+- **Instance controls**: +/- buttons to adjust instance count per model
+- **Model status**: Real-time availability indicators
+- **Model capabilities**: Hover tooltip with context window, pricing
+
+##### Advanced Options Modal
+
+Accessed via an Options button, the Advanced Options Modal provides:
+
+- **Execution strategy**: Auto (default), One-off, Planning, Research, Custom
+- **Max iterations**: For iterative strategies
+- **Review mode**: Enabled/disabled, parallel/sequential
+- **Timeout settings**: Session duration limits
+- **Delivery options**: Target branch, PR creation settings
+- **Context attachments**: Files to include in initial context
+
+##### Autocomplete System
+
+The task description supports context-aware autocomplete following the TUI specification:
+
+**Triggers:**
+- **Files (`@`)**: Fuzzy search of repository files
+- **Workflows (`/`)**: Available workflows from `.agents/workflows/`
+- **Workspace terms**: Automatic suggestions from repository tokens
+
+**Visual Presentation:**
+- **Popup menu**: Vertical list of ranked suggestions below cursor
+- **Ghost text**: Inline suggestions displayed ahead of cursor (dimmed)
+- **Immediate opening**: Opens on trigger character with cached results
+- **Live updates**: Refreshes when background indexing completes
+
+**Interaction:**
+- **Tab**: Accept shared continuation or shortest completion
+- **Arrow Down/Up**: Navigate suggestions
+- **Enter**: Accept selected suggestion
+- **Escape**: Dismiss menu
+
+##### Task Launch Keyboard Shortcuts
+
+| Action | Shortcut |
+|--------|----------|
+| Launch task | Enter (in text area) |
+| New line | Shift+Enter |
+| Open options | Ctrl+Shift+O / Cmd+Shift+O |
+| Next field | Tab |
+| Previous field | Shift+Tab |
+| Dismiss | Escape |
+
 #### Task Details Page
 
 Clicking on any task card navigates to a task-specific details page (route-linked), preserving browser history for back/forward navigation:
@@ -166,6 +245,40 @@ Clicking on any task card navigates to a task-specific details page (route-linke
         - **Hover Indicators**: Mouse hover shows a horizontal line with the text "click to branch here" between the session moments
         - **Click-to-Branch**: Clicking within the timeline causes the chat box to be moved in the position of the click to branch indicator. Entering a new prompt in the chat starts a sub-session, starting from that moment.
         - **Edit-to-Branch**: Previously sent instructions/prompts feature an edit button turning them into the standard chat box, allowing the prompt to be edited and resent. This is another way to start a sub-session.
+        - **Activity Card Types**:
+          - **THOUGHT Card**: "THOUGHT" label header, markdown-rendered agent thoughts, neutral border
+          - **RAN Card (Tool Execution)**: "RAN" + command name header, colored by exit status (green for success, red for failure), command line with `$` prefix, truncated/expandable output, output size indicator (bytes/tokens count)
+          - **EDITED Card (File Modifications)**: "EDITED" label in green, list of modified files with git-style summary (+A -D), click file to scroll to diff in right panel
+          - **READ Card**: "READ" label header, filenames with line ranges, subtle informational style
+          - **DELETED Card**: "DELETED" label header, deleted filenames with removal summary, red accent
+          - **TASK COMPLETED Card**: "TASK COMPLETED" label, summary of accomplishments with markdown and code blocks, prominent success accent
+          - **User Instructions Card (YOU WROTE)**: "YOU WROTE" or user name in collaborative mode, user's input message, primary accent color, optimistic state spinner while awaiting server confirmation
+        - **Hero Card (Active State)**: The currently executing action displayed prominently
+          - **Position**: Chronologically in timeline; docks to bottom when scrolled out of view
+          - **Style**: Bold border, accent color, prominent
+          - **Time display**: Elapsed duration while active (e.g., "00:45"), freezes to end time on completion
+          - **Stop button**: Visible for running commands
+        - **Card Control Box**: Each activity card has a control box in the header
+          - **Copy button** (❐): Copy card content to clipboard
+          - **Expand button** (▼): Toggle expanded/collapsed view
+          - **Timestamp**: HH:MM format, dimmed
+        - **Forking Behavior**: Users can branch the session by repositioning the Instructions Card
+          - **Fork tooltip**: "Click here to fork" appears on hover between cards
+          - **Dimmed events**: Events after fork point are rendered dimmed
+          - **Branch creation**: Submitting instructions from a fork point creates a new session branch
+        - **Timeline Search Mode**: Incremental search within the activity timeline
+          - **Trigger**: Ctrl+F or `/` shortcut
+          - **UI**: Search input replaces footer temporarily
+          - **Navigation**: Ctrl+G next, Ctrl+Shift+G previous
+          - **Highlighting**: Matching cards/text highlighted
+        - **Footer Shortcuts**: Context-sensitive shortcuts displayed at bottom
+          - **Timeline focused**: "↑↓ Navigate • Enter Expand • Ctrl+↑↓ Move Fork • Ctrl+F Search"
+          - **Input focused**: "Enter Send • Shift+Enter New Line • Esc Cancel"
+          - **Search active**: "Enter Next • Shift+Enter Prev • Esc Cancel"
+      - **Instructions Card (User Input)**: A persistent input area for providing instructions to the active agent
+        - **Position**: Below the Hero Card, or movable for forking
+        - **Components**: Text area for instructions, Agents selector (inherited from task, can override), Send button, Options button
+        - **Forking behavior**: Dragging/positioning the card between events sets the fork point; events below fork point become "dimmed" (discarded timeline)
       - **Chat box** (bottom 20% of panel): Chat box for sending agent instructions/prompts
         - **Context Window Indicator** (upper right corner): Advanced token usage tracking
           - **Visual Indicator**: Circular progress indicator with percentage display
@@ -261,6 +374,134 @@ Clicking on any task card navigates to a task-specific details page (route-linke
       - **Lazy Loading**: Diff sections load as they come into view
       - **Memory Management**: Large file diffs are loaded on-demand
 - **Actions**: Pause/Resume, Archive (Delete available through a dropdown menu triggered from the Archive button), Open IDE (positioned in top-right corner)
+
+#### Task/Session Model & Feedback UI
+
+Supporting long-horizon task execution with multi-session management and human feedback integration.
+
+##### Task/Session Hierarchy
+
+A **Task** is the user's unit of work that may spawn multiple **Sessions**:
+
+```
+Task: "Implement user authentication with JWT"
+├── Session 1: Planning (completed)
+├── Session 2: Implementation (completed)
+├── Session 3: Review + Fixes (in progress)
+└── [Pending feedback: 1]
+```
+
+##### Task Details Header
+
+Enhanced task header showing session information:
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Task: Implement user authentication with JWT              [▸] [⏸] [×]   │
+├─────────────────────────────────────────────────────────────────────────┤
+│ Status: Running • Session 3 of 3 • 2h 15m elapsed • 🔔 1 pending        │
+│                                                                         │
+│ Sessions: [Session 1 ✓] [Session 2 ✓] [Session 3 ▸ active]              │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+##### Session Tabs/Pills
+
+Visual indicators for sessions under a task:
+
+- **Completed** (✓): Green checkmark
+- **Active** (▸): Blue animated indicator
+- **Failed** (✗): Red X
+- **Queued** (○): Gray outline
+
+Clicking a session tab switches the activity timeline to that session's history.
+
+##### Feedback Request UI
+
+When an agent requests feedback, a notification badge appears and a feedback panel slides in.
+
+**Feedback Types:**
+
+| Type | UI Element | Response |
+|------|-----------|----------|
+| `question` | Text input | Free-form text |
+| `options` | Radio/checkbox buttons | Selected option ID(s) |
+| `confirmation` | Yes/No buttons | Boolean |
+| `information` | Acknowledge button | Acknowledgment |
+
+**Feedback Panel Layout:**
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ 🔔 Agent Feedback Request                                      [×]   │
+├──────────────────────────────────────────────────────────────────────┤
+│                                                                      │
+│  Which authentication method should we use?                          │
+│                                                                      │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │ [View Detailed Comparison →]                                   │  │
+│  │                                                                │  │
+│  │ The agent has prepared a detailed comparison of the options    │  │
+│  │ with screenshots, architecture diagrams, and benchmark data.   │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+│                                                                      │
+│  ○ JWT Tokens                                                        │
+│    Stateless, good for APIs and mobile apps                          │
+│                                                                      │
+│  ○ Session Cookies                                                   │
+│    Traditional approach, simpler server-side                         │
+│                                                                      │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │ Additional comments (optional)                                 │  │
+│  │                                                                │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+│                                                                      │
+│  Expires in: 23h 45m                          [Cancel] [Submit]      │
+│                                                                      │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+**Rich Content View:**
+
+Clicking "View Detailed Comparison" opens the agent's prepared HTML content in:
+- **Embedded iframe**: Within the WebUI for simple content
+- **New tab/window**: For complex content with live previews
+
+Content is served from: `GET /api/v1/tasks/{id}/feedback/{fid}/`
+
+**Feedback Queue:**
+
+When multiple feedback requests are pending:
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ 🔔 Pending Feedback (3)                                              │
+├──────────────────────────────────────────────────────────────────────┤
+│ 1. Authentication method choice              [Expires: 23h] [Open →] │
+│ 2. Database schema approval                  [Expires: 47h] [Open →] │
+│ 3. UI layout preference                      [Expires: 71h] [Open →] │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+##### Feedback Indicators
+
+**Task Feed Badge:**
+- **Badge**: Orange bell icon with count
+- **Tooltip**: "N feedback requests pending"
+
+**Global Notification:**
+- **Badge**: Bell icon in top navigation
+- **Dropdown**: Quick access to all pending requests
+
+##### Feedback Submission Flow
+
+1. User opens feedback request
+2. Views rich content (if provided)
+3. Selects option(s) or enters response
+4. Optionally adds comment
+5. Submits response
+6. UI shows confirmation
+7. Agent receives response via SSE/ACP
 
 #### Global Controls
 
@@ -436,6 +677,11 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 
 - WCAG AA color contrast; keyboard navigation; ARIA landmarks.
 - Strings externalized for localization; LTR/RTL aware layouts.
+- **Keyboard navigation**: Full keyboard control of timeline and dialogs
+- **Screen reader support**: ARIA labels for activity cards and controls
+- **Focus management**: Logical focus order through components
+- **High contrast**: Activity card types distinguishable without color alone
+- **Reduced motion**: Option to disable timeline animations
 
 ### Telemetry and Audit
 
@@ -471,6 +717,29 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 ### Performance Targets
 
 - TTI < 2s on 3G Fast; live log latency < 300ms; lists virtualized beyond 200 rows.
+
+### API Integration
+
+#### New Endpoints Required
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/api/v1/tasks/{id}/sessions` | GET | List sessions for a task |
+| `/api/v1/tasks/{id}/feedback` | GET | List pending feedback |
+| `/api/v1/tasks/{id}/feedback` | POST | Create feedback request |
+| `/api/v1/tasks/{id}/feedback/{fid}` | GET | Get feedback details |
+| `/api/v1/tasks/{id}/feedback/{fid}/respond` | POST | Submit response |
+| `/api/v1/tasks/{id}/feedback/{fid}/` | GET | Serve feedback HTML content |
+| `/api/v1/repos/{id}/branches` | GET | Branch autocomplete |
+
+#### SSE Events
+
+| Event | Payload | Trigger |
+|-------|---------|---------|
+| `session_created` | Session details | New session spawned |
+| `session_completed` | Final status | Session finished |
+| `feedback_requested` | Feedback details | Agent requests input |
+| `feedback_responded` | Response summary | User submits response |
 
 ### Tech Notes (non-binding)
 
