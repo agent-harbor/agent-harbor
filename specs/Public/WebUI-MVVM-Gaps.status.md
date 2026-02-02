@@ -2,8 +2,9 @@
 
 This document tracks the implementation of missing ViewModels and test coverage gaps identified in the WebUI PRD analysis. The goal is to ensure complete MVVM architecture compliance with proper separation between ViewModels (state/logic) and Views (presentation).
 
-**Current Status**: 🟡 **ANALYSIS COMPLETE** - Gaps identified, implementation pending
+**Current Status**: 🟢 **COMPLETE** - All ViewModels and tests implemented
 **Last Updated**: February 2, 2026
+**Completion Date**: February 2, 2026
 
 **Architecture Principle**: ViewModels expose semantic state as enums, not presentation values (colors, CSS classes, icons). Display mapping belongs in the View layer for i18n support and proper separation of concerns.
 
@@ -34,7 +35,7 @@ This document tracks the implementation of missing ViewModels and test coverage 
 
 **Priority**: High
 **PRD Reference**: Lines 273-285 (Repository Management)
-**Status**: 🔴 Not Started
+**Status**: 🟢 Complete (commit 49bf10ea)
 
 **Rationale**: The PRD describes comprehensive repository selection with enterprise vs local mode, fuzzy search, and validation. Currently uses TOM Select directly without ViewModel abstraction.
 
@@ -71,7 +72,7 @@ just webui-test-unit -- --grep "Repository Selector"
 
 **Priority**: High
 **PRD Reference**: Lines 283-285 (Branch suggestions)
-**Status**: 🔴 Not Started
+**Status**: 🟢 Complete (commit e87ccf90)
 
 **Rationale**: Branch selection requires live autocomplete from git repository, validation, and caching. Currently lacks dedicated ViewModel.
 
@@ -109,7 +110,7 @@ just webui-test-unit -- --grep "Branch Selector"
 
 **Priority**: Medium
 **PRD Reference**: Lines 126-130, 200-204 (Model Management)
-**Status**: 🔴 Not Started
+**Status**: 🟢 Complete (commit 815db2fa)
 
 **Rationale**: Model selection with instance counters is currently embedded in ModelMultiSelect component. Needs dedicated ViewModel for testability and separation of concerns.
 
@@ -145,7 +146,7 @@ just webui-test-unit -- --grep "Model Selector"
 
 **Priority**: Medium
 **PRD Reference**: Lines 314-329 (Keyboard Shortcuts Footer)
-**Status**: 🟡 Partial (state logic exists, needs ViewModel extraction)
+**Status**: 🟢 Complete (commit a024197e)
 
 **Rationale**: Footer shortcuts are currently managed in `live-store.ts`. Should be extracted into a dedicated ViewModel for better testability and MVVM compliance.
 
@@ -180,7 +181,7 @@ just webui-test-unit -- --grep "Footer Shortcuts"
 
 **Priority**: Medium
 **PRD Reference**: Lines 174-180 (Model Performance Metrics)
-**Status**: 🟡 ViewModel exists, tests incomplete
+**Status**: 🟢 Complete (68 tests)
 
 **Rationale**: The ContextWindowIndicatorVM exists but lacks tests for PRD-specified real-time metrics features.
 
@@ -215,7 +216,7 @@ just webui-test-unit -- --grep "Context Window Indicator"
 
 **Priority**: Medium
 **PRD Reference**: Lines 205-224 (Message Composer features)
-**Status**: 🟡 ViewModel exists, tests incomplete
+**Status**: 🟢 Complete (commit 6a12fe5f, 76 tests)
 
 **Rationale**: MessageComposerVM exists with autocomplete tests but lacks coverage for attachment handling and advanced features.
 
@@ -250,7 +251,7 @@ just webui-test-unit -- --grep "Message Composer"
 
 **Priority**: Medium
 **PRD Reference**: Lines 163-168 (Time-travel and branching)
-**Status**: 🟡 ViewModel exists, tests incomplete
+**Status**: 🟢 Complete (commit 9f1f5239, 78 tests)
 
 **Rationale**: AgentActivityVM handles event display but lacks tests for time-travel and branching features described in PRD.
 
@@ -282,7 +283,7 @@ just webui-test-unit -- --grep "Agent Activity"
 
 **Priority**: Low
 **PRD Reference**: Lines 340-415 (Activity Row requirements)
-**Status**: 🟡 Logic exists, tests incomplete
+**Status**: 🟢 Complete (commit e3f51239, 34 tests)
 
 **Rationale**: Activity row logic exists in `activity-rows.ts` but lacks tests for visual constraints.
 
@@ -309,7 +310,7 @@ just webui-test-unit -- --grep "Activity Rows"
 
 **Priority**: Low
 **PRD Reference**: Lines 239-262 (Diff Viewer features)
-**Status**: 🔴 Not Started
+**Status**: 🟢 Complete (commit 7ede53a7, 56 tests)
 
 **Rationale**: Diff viewer component exists but lacks ViewModel for complex state management.
 
@@ -345,7 +346,7 @@ just webui-test-unit -- --grep "Diff Viewer"
 
 **Priority**: Low
 **PRD Reference**: Lines 154-158 (Modified Files Panel)
-**Status**: 🔴 Not Started
+**Status**: 🟢 Complete (commit 0c48f5c4, 64 tests)
 
 **Rationale**: Modified files panel exists but lacks ViewModel for state management.
 
