@@ -44,6 +44,54 @@ export interface ContextWindowConfig {
 }
 
 /**
+ * Budget warning semantic states.
+ *
+ * The ViewModel exposes semantic state, not visual presentation.
+ * The View layer maps these to colors, icons, or text.
+ *
+ * - none: Budget is well within limits (< 80%)
+ * - approaching: Budget is nearing the limit (>= 80% and < 100%)
+ * - exceeded: Budget has been exceeded (>= 100%)
+ */
+export type BudgetWarning = 'none' | 'approaching' | 'exceeded';
+
+/**
+ * Metrics tracked for a single model for comparison purposes.
+ *
+ * Used for side-by-side model performance comparison.
+ */
+export interface ModelMetrics {
+  /** Model identifier */
+  modelId: string;
+  /** Average response time in milliseconds */
+  responseTimeMs: number;
+  /** Running average tokens per second */
+  tokensPerSecond: number;
+  /** Success rate as percentage (0-100) */
+  successRate: number;
+  /** Total cost accumulated in USD */
+  costAccumulated: number;
+  /** Total number of requests */
+  requestCount: number;
+  /** Number of failed requests */
+  failedRequestCount: number;
+}
+
+/**
+ * Data for a single request to track metrics.
+ */
+export interface RequestMetrics {
+  /** Response time in milliseconds */
+  responseTimeMs: number;
+  /** Number of tokens generated in this response */
+  tokensGenerated: number;
+  /** Whether the request succeeded */
+  success: boolean;
+  /** Cost of this request in USD */
+  costUsd: number;
+}
+
+/**
  * Usage level for context window usage.
  *
  * The ViewModel exposes semantic state (low/medium/high), not colors.
@@ -85,10 +133,25 @@ export interface TokenBreakdown {
  * - Color coding based on usage thresholds
  * - Hover state for expanded/collapsed display
  * - Cost tracking and accumulation
+ * - Real-time performance metrics (response time, TPS, success rate)
+ * - Budget management with warning thresholds
+ * - Multi-model comparison data
  */
 export class ContextWindowIndicatorVM {
   private config: ContextWindowConfig;
   private _isExpanded: boolean = false;
+
+  // Real-time metrics tracking
+  private _totalResponseTimeMs: number = 0;
+  private _totalTokensGenerated: number = 0;
+  private _totalRequestDurationMs: number = 0;
+  private _requestCount: number = 0;
+  private _failedRequestCount: number = 0;
+  private _costAccumulated: number = 0;
+  private _budgetLimit: number | null = null;
+
+  // Model comparison tracking
+  private _modelMetrics: Map<string, ModelMetrics> = new Map();
 
   /**
    * Creates a new ContextWindowIndicatorVM instance.
@@ -219,5 +282,209 @@ export class ContextWindowIndicatorVM {
       `Remaining: ${b.remainingTokens.toLocaleString()} tokens`,
       `Total Cost: $${b.totalCostUsd.toFixed(4)}`,
     ].join('\n');
+  }
+
+  // =========================================================================
+  // Real-time Performance Metrics (PRD Lines 174-180)
+  // =========================================================================
+
+  /**
+   * Average response time in milliseconds across all tracked requests.
+   *
+   * Returns 0 if no requests have been recorded.
+   */
+  get responseTime(): number {
+    if (this._requestCount === 0) return 0;
+    return this._totalResponseTimeMs / this._requestCount;
+  }
+
+  /**
+   * Running average tokens per second across all tracked requests.
+   *
+   * Calculated as total tokens generated divided by total request duration.
+   * Returns 0 if no requests have been recorded or total duration is 0.
+   */
+  get tokensPerSecond(): number {
+    if (this._totalRequestDurationMs === 0) return 0;
+    // Convert ms to seconds for the calculation
+    return (this._totalTokensGenerated / this._totalRequestDurationMs) * 1000;
+  }
+
+  /**
+   * Success rate as a percentage (0-100).
+   *
+   * Calculated as (successful requests / total requests) * 100.
+   * Returns 100 if no requests have been recorded (optimistic default).
+   */
+  get successRate(): number {
+    if (this._requestCount === 0) return 100;
+    const successfulRequests = this._requestCount - this._failedRequestCount;
+    return (successfulRequests / this._requestCount) * 100;
+  }
+
+  /**
+   * Total number of requests tracked.
+   */
+  get requestCount(): number {
+    return this._requestCount;
+  }
+
+  /**
+   * Number of failed requests tracked.
+   */
+  get failedRequestCount(): number {
+    return this._failedRequestCount;
+  }
+
+  /**
+   * Total cost accumulated across all tracked requests in USD.
+   */
+  get costAccumulated(): number {
+    return this._costAccumulated;
+  }
+
+  /**
+   * Current budget limit in USD, or null if no limit is set.
+   */
+  get budgetLimit(): number | null {
+    return this._budgetLimit;
+  }
+
+  /**
+   * Budget warning semantic state.
+   *
+   * Thresholds:
+   * - none: < 80% of budget used
+   * - approaching: >= 80% and < 100% of budget used
+   * - exceeded: >= 100% of budget used
+   *
+   * Returns 'none' if no budget limit is set.
+   */
+  get budgetWarning(): BudgetWarning {
+    if (this._budgetLimit === null || this._budgetLimit <= 0) return 'none';
+
+    const percentUsed = (this._costAccumulated / this._budgetLimit) * 100;
+
+    if (percentUsed >= 100) return 'exceeded';
+    if (percentUsed >= 80) return 'approaching';
+    return 'none';
+  }
+
+  /**
+   * Records metrics from a completed request.
+   *
+   * Updates running averages for response time, tokens per second,
+   * success rate, and cost accumulation.
+   *
+   * @param metrics - Metrics from the completed request
+   */
+  recordRequest(metrics: RequestMetrics): void {
+    this._requestCount++;
+    this._totalResponseTimeMs += metrics.responseTimeMs;
+    this._totalTokensGenerated += metrics.tokensGenerated;
+    this._totalRequestDurationMs += metrics.responseTimeMs;
+    this._costAccumulated += metrics.costUsd;
+
+    if (!metrics.success) {
+      this._failedRequestCount++;
+    }
+  }
+
+  /**
+   * Sets the budget limit for cost tracking.
+   *
+   * @param limit - Budget limit in USD, or null to remove the limit
+   */
+  setBudgetLimit(limit: number | null): void {
+    this._budgetLimit = limit;
+  }
+
+  /**
+   * Resets all performance metrics to their initial state.
+   *
+   * Clears response time averages, TPS calculations, success rate,
+   * and cost accumulation. Does not reset token counts or budget limit.
+   */
+  resetMetrics(): void {
+    this._totalResponseTimeMs = 0;
+    this._totalTokensGenerated = 0;
+    this._totalRequestDurationMs = 0;
+    this._requestCount = 0;
+    this._failedRequestCount = 0;
+    this._costAccumulated = 0;
+  }
+
+  // =========================================================================
+  // Model Comparison (PRD Lines 174-180)
+  // =========================================================================
+
+  /**
+   * Adds or updates metrics for a specific model.
+   *
+   * Used for side-by-side model performance comparison.
+   *
+   * @param modelId - Unique identifier for the model
+   * @param metrics - Request metrics to add to this model's tracking
+   */
+  addModelMetrics(modelId: string, metrics: RequestMetrics): void {
+    const existing = this._modelMetrics.get(modelId);
+
+    if (existing) {
+      // Update existing model metrics
+      const newRequestCount = existing.requestCount + 1;
+      const newFailedCount = existing.failedRequestCount + (metrics.success ? 0 : 1);
+      const totalResponseTime =
+        existing.responseTimeMs * existing.requestCount + metrics.responseTimeMs;
+      const totalTokens =
+        existing.tokensPerSecond *
+          (existing.responseTimeMs * existing.requestCount / 1000) +
+        metrics.tokensGenerated;
+      const totalDuration =
+        existing.responseTimeMs * existing.requestCount + metrics.responseTimeMs;
+
+      this._modelMetrics.set(modelId, {
+        modelId,
+        responseTimeMs: totalResponseTime / newRequestCount,
+        tokensPerSecond: totalDuration > 0 ? (totalTokens / totalDuration) * 1000 : 0,
+        successRate: ((newRequestCount - newFailedCount) / newRequestCount) * 100,
+        costAccumulated: existing.costAccumulated + metrics.costUsd,
+        requestCount: newRequestCount,
+        failedRequestCount: newFailedCount,
+      });
+    } else {
+      // Create new model metrics entry
+      this._modelMetrics.set(modelId, {
+        modelId,
+        responseTimeMs: metrics.responseTimeMs,
+        tokensPerSecond:
+          metrics.responseTimeMs > 0
+            ? (metrics.tokensGenerated / metrics.responseTimeMs) * 1000
+            : 0,
+        successRate: metrics.success ? 100 : 0,
+        costAccumulated: metrics.costUsd,
+        requestCount: 1,
+        failedRequestCount: metrics.success ? 0 : 1,
+      });
+    }
+  }
+
+  /**
+   * Gets comparison data for all tracked models.
+   *
+   * Returns an array of model metrics sorted by model ID for consistent ordering.
+   *
+   * @returns Array of ModelMetrics for side-by-side comparison
+   */
+  getModelComparison(): ModelMetrics[] {
+    return Array.from(this._modelMetrics.values()).sort((a, b) =>
+      a.modelId.localeCompare(b.modelId),
+    );
+  }
+
+  /**
+   * Clears all model comparison data.
+   */
+  clearModelComparison(): void {
+    this._modelMetrics.clear();
   }
 }
