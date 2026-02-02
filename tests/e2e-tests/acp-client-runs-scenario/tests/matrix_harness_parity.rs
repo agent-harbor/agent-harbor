@@ -923,14 +923,15 @@ mod tests {
         );
     }
 
-    /// Verifies all 3 harness types are defined: AcpClient, LocalTask, RestTask.
+    /// Verifies all 4 harness types are defined: AcpClient, LocalTask, RestTask, NativeTui.
     #[test]
     fn test_harness_types_complete() {
         let harness_types = HarnessType::all();
-        assert_eq!(harness_types.len(), 3, "Should have 3 harness types");
+        assert_eq!(harness_types.len(), 4, "Should have 4 harness types");
         assert!(harness_types.contains(&HarnessType::AcpClient));
         assert!(harness_types.contains(&HarnessType::LocalTask));
         assert!(harness_types.contains(&HarnessType::RestTask));
+        assert!(harness_types.contains(&HarnessType::NativeTui));
     }
 
     /// Documents that parity tests use MockAgent for consistent testing.
