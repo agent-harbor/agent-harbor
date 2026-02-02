@@ -948,14 +948,9 @@ mod tests {
     /// Verifies the default timeout constant is reasonable.
     #[test]
     fn test_default_supervisor_timeout() {
-        // Should be at least 1 second and at most 5 minutes
-        assert!(
-            DEFAULT_SUPERVISOR_TIMEOUT_MS >= 1000,
-            "Timeout should be at least 1 second"
-        );
-        assert!(
-            DEFAULT_SUPERVISOR_TIMEOUT_MS <= 300_000,
-            "Timeout should be at most 5 minutes"
-        );
+        // Should be at least 1 second and at most 5 minutes.
+        // Use const blocks since these are compile-time constant checks.
+        const { assert!(DEFAULT_SUPERVISOR_TIMEOUT_MS >= 1000) };
+        const { assert!(DEFAULT_SUPERVISOR_TIMEOUT_MS <= 300_000) };
     }
 }
