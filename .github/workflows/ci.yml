@@ -45,8 +45,8 @@ jobs:
         with:
           submodules: 'recursive'
 
-      - name: Install Nix
-        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
           cachix-cache: ${{ vars.CACHIX_CACHE }}
@@ -75,8 +75,8 @@ jobs:
         with:
           submodules: 'recursive'
 
-      - name: Install Nix
-        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
           cachix-cache: ${{ vars.CACHIX_CACHE }}
@@ -105,8 +105,8 @@ jobs:
         with:
           submodules: 'recursive'
 
-      - name: Install Nix
-        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
           cachix-cache: ${{ vars.CACHIX_CACHE }}
@@ -184,8 +184,8 @@ jobs:
         with:
           submodules: 'recursive'
 
-      - name: Install Nix
-        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
           cachix-cache: ${{ vars.CACHIX_CACHE }}
@@ -283,8 +283,8 @@ jobs:
         with:
           submodules: 'recursive'
 
-      - name: Install Nix
-        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
           cachix-cache: ${{ vars.CACHIX_CACHE }}
@@ -319,8 +319,8 @@ jobs:
           submodules: recursive
           fetch-depth: 0
 
-      - name: Install Nix
-        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
           cachix-cache: ${{ vars.CACHIX_CACHE }}
@@ -347,8 +347,8 @@ jobs:
         with:
           submodules: 'recursive'
 
-      - name: Install Nix
-        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
           cachix-cache: ${{ vars.CACHIX_CACHE }}
