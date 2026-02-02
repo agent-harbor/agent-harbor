@@ -17,6 +17,7 @@ export default {
         'feat', // New user-facing functionality or public API changes
         'fix', // Bug fixes to existing functionality
         'refactor', // Changes that improve implementation without changing functionality
+        'revert', // Reverts a previous commit
         'ci', // Changes to CI/CD pipelines
         'build', // Changes to build system
         'perf', // Performance optimization without functional changes
