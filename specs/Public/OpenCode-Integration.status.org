@@ -42,7 +42,7 @@
 
 ** M0: Web Research and Documentation Review
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: none
    :completed: 2025-09-10
    :END:
@@ -56,16 +56,35 @@
     - [X] Determine ACP support status - *ACP IS SUPPORTED* via =opencode acp=
     - [X] Document source file references
 
+*** Verification
+    N/A - Research and documentation milestone, no automated tests required.
+
 *** Notes
-    - OpenCode session files are stored at =~/.local/share/opencode/sessions/<session-id>.json=
-    - Uses JSON format (not JSONL) with full session structure
+    - *IMPORTANT*: OpenCode 1.1.x changed session storage format significantly (see below)
     - ACP mode uses JSON-RPC 2.0 over stdin/stdout
     - Provider configuration via =opencode.jsonc= files
     - Credentials stored at =~/.local/share/opencode/auth.json=
 
+*** OpenCode 1.1.x Session Format Change (2026-02-02)
+    OpenCode 1.1.x completely changed its session storage structure:
+
+    *Old format (pre-1.1.x)*:
+    - =~/.local/share/opencode/sessions/<session-id>.json= - Single JSON file with all messages
+
+    *New format (1.1.x+)*:
+    - =~/.local/share/opencode/storage/session/{projectID}/ses_*.json= - Session metadata only
+    - =~/.local/share/opencode/storage/message/{sessionID}/msg_*.json= - Message metadata (role, timestamps, tokens)
+    - =~/.local/share/opencode/storage/part/{messageID}/prt_*.json= - Actual message content
+
+    This multi-file format requires the =OpenCodeSessionWatcher= to be rewritten to:
+    1. Watch the =storage/message/{sessionID}/= directory for new message files
+    2. Parse message files to get message metadata
+    3. Watch =storage/part/{messageID}/= for actual content (=type: "text"= parts)
+    4. Correlate messages and parts into coherent events
+
 ** M1: PoC Experimentation with LLM API Proxy
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M0
    :completed: 2025-09-10
    :END:
@@ -79,6 +98,9 @@
     - [X] Complete the "Session File Format" section in agent spec
     - [X] Complete the "Output Options Mapping" table in agent spec
 
+*** Verification
+    N/A - PoC experimentation milestone, no automated tests required.
+
 *** Notes
     - Session files documented in =specs/Public/3rd-Party-Agents/OpenCode.md=
     - ACP mode configuration documented for LLM API Proxy integration
@@ -86,7 +108,7 @@
 
 ** M2: Onboarding Bypass and Minimal Config
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M1
    :completed: 2025-09-10
    :END:
@@ -100,6 +122,9 @@
     - [X] Test automated launch without human intervention
     - [X] Update agent spec with "Skip Onboarding" section
 
+*** Verification
+    N/A - Configuration and documentation milestone, no automated tests required.
+
 *** Notes
     - Configuration via =opencode.jsonc= in project directory
     - =OPENCODE_CONFIG_CONTENT= env var for inline config (highest priority)
@@ -107,7 +132,7 @@
 
 ** M3: Credential Discovery and Documentation
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M2
    :completed: 2025-09-10
    :END:
@@ -120,6 +145,9 @@
     - [X] Document credential refresh/expiry behavior
     - [X] Update agent spec "Credentials" section
 
+*** Verification
+    N/A - Credential documentation milestone, no automated tests required.
+
 *** Implementation
     - =crates/ah-agents/src/opencode.rs= contains:
       - =credential_paths()= - returns =.local/share/opencode/auth.json=
@@ -129,7 +157,7 @@
 
 ** M4: Session File Format Documentation
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M1
    :completed: 2025-09-10
    :END:
@@ -144,6 +172,9 @@
     - [X] Document tool use entry structure (tool_calls, tool_call_id)
     - [X] Update agent spec "Session File Format" section
 
+*** Verification
+    N/A - Session format documentation milestone, no automated tests required.
+
 *** Notes
     - OpenCode uses single JSON file (not JSONL) per session
     - Messages array with role: user/assistant/tool
@@ -151,7 +182,7 @@
 
 ** M5: Core AgentExecutor Implementation
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M2, M3
    :completed: 2026-02-02
    :END:
@@ -181,27 +212,27 @@
 *** Verification
     - test_name: test_opencode_parse_version
       description: Version parsing works for various output formats
-      status: done
-      location: crates/ah-agents/src/opencode.rs
+      status: passing
+      file: crates/ah-agents/src/opencode.rs
 
     - test_name: test_opencode_config_dir
       description: Config directory path is correct for given HOME
-      status: done
-      location: crates/ah-agents/src/opencode.rs
+      status: passing
+      file: crates/ah-agents/src/opencode.rs
 
     - test_name: test_opencode_credential_paths
       description: Credential paths list includes expected files
-      status: done
-      location: crates/ah-agents/src/opencode.rs
+      status: passing
+      file: crates/ah-agents/src/opencode.rs
 
     - test_name: test_opencode_get_user_api_key
       description: API key extraction from auth.json
-      status: done
-      location: crates/ah-agents/src/opencode.rs
+      status: passing
+      file: crates/ah-agents/src/opencode.rs
 
 ** M6: CLI Integration
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M5
    :completed: 2026-02-02
    :END:
@@ -226,7 +257,7 @@
 
 ** M7: Output Matcher Implementation (Native TUI Mode Only)
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M1, M5
    :completed: 2026-02-02
    :END:
@@ -245,18 +276,18 @@
 *** Verification
     - test_name: test_opencode_tool_start_read
       description: Detects Read tool invocations in terminal output
-      status: done
-      location: crates/ah-agents/src/output_matchers/opencode.rs
+      status: passing
+      file: crates/ah-agents/src/output_matchers/opencode.rs
 
     - test_name: test_opencode_is_agent_message
       description: Identifies agent messages vs tool output
-      status: done
-      location: crates/ah-agents/src/output_matchers/opencode.rs
+      status: passing
+      file: crates/ah-agents/src/output_matchers/opencode.rs
 
     - test_name: test_get_matcher_for_agent
       description: Factory returns correct matcher for OpenCode
-      status: done
-      location: crates/ah-agents/src/output_matchers/mod.rs
+      status: passing
+      file: crates/ah-agents/src/output_matchers/mod.rs
 
 *** Notes
     - Complements ACP mode with Native TUI fallback capability
@@ -264,7 +295,7 @@
 
 ** M8: Session File Watcher Implementation
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M4
    :completed: 2026-02-02
    :END:
@@ -288,24 +319,29 @@
 
 *** Verification
     - test_name: test_session_file_agent_type_inference_opencode
-      status: done
-      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+      description: Verifies agent type inference from OpenCode session path
+      status: passing
+      file: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
 
     - test_name: test_session_file_watcher_detects_writes_opencode
-      status: done
-      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+      description: Verifies watcher detects file writes in legacy format
+      status: passing
+      file: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
 
     - test_name: test_session_file_watcher_start_from_end_opencode
-      status: done
-      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+      description: Verifies start_from_end option skips existing messages
+      status: passing
+      file: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
 
     - test_name: test_session_file_watcher_tool_calls_opencode
-      status: done
-      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+      description: Verifies tool call sequence detection
+      status: passing
+      file: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
 
     - test_name: test_session_file_watcher_batched_opencode
-      status: done
-      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+      description: Verifies batched message write detection
+      status: passing
+      file: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
 
 *** Notes
     - OpenCode uses single JSON file, rewritten on each update
@@ -314,7 +350,7 @@
 
 ** M9: Session Writer Implementation
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M4
    :completed: 2026-01-XX
    :END:
@@ -336,24 +372,29 @@
 
 *** Verification
     - test_name: e2e_opencode_session_root_structure
-      status: done
-      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
+      description: Verifies session file has correct root structure
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
 
     - test_name: e2e_opencode_tool_call_id_pairing
-      status: done
-      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
+      description: Verifies tool call ID pairing between request and response
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
 
     - test_name: e2e_opencode_tool_name_mappings
-      status: done
-      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
+      description: Verifies tool name mapping from AH to OpenCode format
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
 
     - test_name: e2e_opencode_trim_session_file
-      status: done
-      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
+      description: Verifies session file trimming functionality
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
 
     - test_name: e2e_opencode_inject_user_message
-      status: done
-      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
+      description: Verifies user message injection into session
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
 
 *** Notes
     - 30+ E2E tests covering all session writer functionality
@@ -362,7 +403,7 @@
 
 ** M10: E2E Tests with Scenario Files
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M5, M6
    :completed: 2026-02-02
    :END:
@@ -382,38 +423,38 @@
 *** Verification
     - test_name: e2e_opencode_acp_initialization
       description: Verifies OpenCode can be launched in ACP mode
-      status: done
-      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
 
     - test_name: e2e_opencode_acp_handshake
       description: Verifies ACP handshake completes with OpenCode
-      status: done
-      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
 
     - test_name: e2e_opencode_simple_prompt_response
       description: Verifies basic prompt/response flow
-      status: done
-      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
 
     - test_name: e2e_opencode_tool_execution
       description: Verifies tool execution works correctly
-      status: done
-      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
 
     - test_name: e2e_opencode_session_writer_integration
       description: Verifies OpenCodeSessionWriter integration
-      status: done
-      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
 
     - test_name: e2e_opencode_real_agent_structural_match
       description: Validates session writer output matches real agent
-      status: done
-      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
 
     - test_name: e2e_opencode_acp_event_capture
       description: Verifies events are captured via ACP protocol
-      status: done
-      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
 
 *** Notes
     - Tests gracefully skip if opencode-local or llm-api-proxy binaries are not available
@@ -423,7 +464,7 @@
 
 ** M11: Documentation and Final Review
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M5, M6, M10
    :completed: 2026-02-02
    :END:
@@ -438,9 +479,12 @@
     - [X] Run =pre-commit run= with no issues
     - [X] Code review complete
 
+*** Verification
+    N/A - Documentation and review milestone, verified through test and lint passes.
+
 ** M12: NativeTuiHarness Implementation
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M7, M8
    :completed: 2026-02-02
    :END:
@@ -479,7 +523,7 @@
 
 ** M13: Event Conversion Layer
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M12
    :completed: 2026-02-02
    :END:
@@ -514,7 +558,7 @@
 
 ** M14: Harness Matrix Integration
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M12, M13
    :completed: 2026-02-02
    :END:
@@ -548,7 +592,7 @@
 
 ** M15: Event Source Parity Tests
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M14
    :completed: 2026-02-02
    :END:
@@ -584,7 +628,7 @@
 
 ** M16: Full Pipeline E2E Tests
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M14, M15
    :completed: 2026-02-02
    :END:

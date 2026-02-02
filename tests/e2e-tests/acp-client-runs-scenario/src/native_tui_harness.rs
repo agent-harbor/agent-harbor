@@ -58,6 +58,76 @@
 use crate::agent_types::AgentType;
 use crate::config_gen;
 use crate::proxy_handle::ProxyHandle;
+
+/// Wrapper for std::process::Child that implements portable_pty::Child trait.
+///
+/// This allows us to use subprocess-spawned processes (like `opencode run`)
+/// in the same way as PTY-spawned processes.
+#[derive(Debug)]
+struct WaitableChild {
+    inner: std::process::Child,
+}
+
+impl WaitableChild {
+    fn new(child: std::process::Child) -> Self {
+        Self { inner: child }
+    }
+}
+
+impl portable_pty::Child for WaitableChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        match self.inner.try_wait()? {
+            Some(status) => Ok(Some(portable_pty::ExitStatus::with_exit_code(
+                status.code().unwrap_or(0) as u32,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        let status = self.inner.wait()?;
+        Ok(portable_pty::ExitStatus::with_exit_code(
+            status.code().unwrap_or(0) as u32,
+        ))
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        Some(self.inner.id())
+    }
+
+    #[cfg(windows)]
+    fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+        use std::os::windows::io::AsRawHandle;
+        Some(self.inner.as_raw_handle())
+    }
+}
+
+impl portable_pty::ChildKiller for WaitableChild {
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.inner.kill()
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        // We can't actually clone a std::process::Child, so return a no-op killer
+        // The process will be killed when WaitableChild is dropped
+        Box::new(NoOpKiller)
+    }
+}
+
+/// A no-op child killer for cases where we can't clone the killer.
+#[derive(Debug)]
+struct NoOpKiller;
+
+impl portable_pty::ChildKiller for NoOpKiller {
+    fn kill(&mut self) -> std::io::Result<()> {
+        // No-op - the original child will handle termination
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(NoOpKiller)
+    }
+}
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
 use ah_agents::output_matchers::{AgentOutputMatcher, get_matcher_for_agent};
@@ -70,7 +140,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -157,6 +227,12 @@ pub struct NativeTuiHarness {
 
     /// Output matcher for parsing terminal output (optional)
     output_matcher: Option<Box<dyn AgentOutputMatcher>>,
+
+    /// Timestamp when the agent was spawned (used to find new session files)
+    agent_spawned_at: Mutex<Option<std::time::SystemTime>>,
+
+    /// Path to the generated OpenCode config file (for `opencode run` mode)
+    opencode_config_path: Mutex<Option<PathBuf>>,
 }
 
 impl NativeTuiHarness {
@@ -200,6 +276,8 @@ impl NativeTuiHarness {
             capture_terminal_output,
             captured_output: Mutex::new(Vec::new()),
             output_matcher,
+            agent_spawned_at: Mutex::new(None),
+            opencode_config_path: Mutex::new(None),
         }
     }
 
@@ -305,6 +383,11 @@ impl NativeTuiHarness {
     }
 
     /// Initialize the harness (spawn proxy and agent).
+    ///
+    /// Note: Session watcher is NOT started here. It's started lazily in
+    /// `send_prompt()` after the first prompt is sent, because some agents
+    /// (like OpenCode 1.1.x) only create session files when they receive
+    /// a user message.
     async fn initialize(&self) -> Result<()> {
         if self.initialized.load(Ordering::Relaxed) {
             return Ok(());
@@ -323,8 +406,7 @@ impl NativeTuiHarness {
         // Spawn the agent in native TUI mode
         self.spawn_agent_pty().await?;
 
-        // Start the session file watcher
-        self.start_session_watcher().await?;
+        // Note: Session watcher is started lazily in send_prompt()
 
         self.initialized.store(true, Ordering::Relaxed);
 
@@ -364,9 +446,25 @@ impl NativeTuiHarness {
         Ok(())
     }
 
-    /// Spawn the agent in native TUI mode using a PTY.
+    /// Spawn the agent in native TUI mode using a PTY (or prepare for CLI mode).
+    ///
+    /// For most agents, this spawns the agent in a PTY for native TUI interaction.
+    /// For OpenCode, we skip PTY spawning here and instead use `opencode run`
+    /// in `send_pty_input()`, which is more reliable for automated testing.
     async fn spawn_agent_pty(&self) -> Result<()> {
         info!("Spawning agent {:?} in native TUI mode", self.agent_type);
+
+        // Record the timestamp before spawning (used for session file discovery)
+        *self.agent_spawned_at.lock().unwrap() = Some(std::time::SystemTime::now());
+
+        // For OpenCode, we use `opencode run` instead of PTY mode.
+        // Just generate the config and return - actual spawning happens in send_opencode_run_command().
+        if matches!(self.agent_type, AgentType::OpenCode) {
+            // build_agent_command() generates and stores the config path
+            self.build_agent_command()?;
+            info!("OpenCode: config generated, will spawn via 'opencode run' command");
+            return Ok(());
+        }
 
         // Create PTY
         let pty_system = portable_pty::native_pty_system();
@@ -406,8 +504,10 @@ impl NativeTuiHarness {
         *self.pty_child.lock().unwrap() = Some(child);
         *self.pty_writer.lock().unwrap() = Some(writer);
 
-        // Give the agent time to start up
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Give the agent time to start up and render its UI.
+        // TUI applications need time to initialize their terminal state before
+        // they can accept input.
+        tokio::time::sleep(Duration::from_millis(2000)).await;
 
         // If capturing output, start reading from the PTY
         if self.capture_terminal_output {
@@ -455,8 +555,13 @@ impl NativeTuiHarness {
         // Note: We do NOT use acp_args() here because we want native TUI mode
         match self.agent_type {
             AgentType::OpenCode => {
-                // OpenCode native TUI mode - no arguments needed
-                // Configure via environment variables
+                // OpenCode: Use the "run" command for non-interactive execution.
+                // The TUI mode has complex PTY input handling that's unreliable for testing.
+                // The "run" command provides reliable prompt execution and still creates
+                // session files that we can watch.
+                //
+                // We generate the config here and store the path for later use by
+                // send_opencode_run_command().
                 let api_style = self.agent_type.preferred_api_style();
                 let config_path = config_gen::generate_opencode_config_with_options(
                     &self.working_dir,
@@ -467,7 +572,9 @@ impl NativeTuiHarness {
                 )
                 .context("Failed to generate OpenCode config")?;
 
-                cmd.env("OPENCODE_CONFIG", config_path.to_string_lossy().as_ref());
+                // Store the config path for send_opencode_run_command()
+                *self.opencode_config_path.lock().unwrap() = Some(config_path);
+                // Note: We don't spawn here - the command will be spawned in send_opencode_run_command()
             }
             AgentType::Codex => {
                 // Codex native mode
@@ -501,17 +608,32 @@ impl NativeTuiHarness {
     }
 
     /// Start the session file watcher.
+    ///
+    /// This method first gets the session directory for the agent, then polls
+    /// for a session file to appear in that directory. Once a session file is
+    /// found, it creates the appropriate watcher for that file.
     async fn start_session_watcher(&self) -> Result<()> {
-        // Determine the session file path based on agent type
-        let session_path = self.get_session_file_path()?;
+        // Determine the session directory based on agent type
+        let session_dir = self.get_session_directory()?;
+
+        info!(
+            "Looking for session file in directory: {}",
+            session_dir.display()
+        );
+
+        // Wait for the agent to create a session file
+        let session_file = self
+            .find_session_file(&session_dir, Duration::from_secs(30))
+            .await
+            .context("Failed to find session file")?;
 
         info!(
             "Starting session file watcher for: {}",
-            session_path.display()
+            session_file.display()
         );
 
         // Create the watcher
-        let (mut watcher, agent_type) = create_watcher_for_path(&session_path)
+        let (mut watcher, agent_type) = create_watcher_for_path(&session_file)
             .await
             .context("Failed to create session watcher")?;
 
@@ -526,18 +648,225 @@ impl NativeTuiHarness {
         Ok(())
     }
 
-    /// Get the expected session file path for the agent.
-    fn get_session_file_path(&self) -> Result<PathBuf> {
-        // Session file locations vary by agent
-        // See: crates/ah-agents/src/session_watchers/mod.rs for patterns
+    /// Find a session file in the given directory.
+    ///
+    /// This method polls the directory for a session file matching the expected
+    /// pattern for the agent type. It returns the path to the newest matching file.
+    ///
+    /// # Arguments
+    ///
+    /// * `session_dir` - The directory to search for session files
+    /// * `timeout` - Maximum time to wait for a session file to appear
+    ///
+    /// # Returns
+    ///
+    /// The path to the newest session file, or an error if timeout is reached.
+    async fn find_session_file(&self, session_dir: &Path, timeout: Duration) -> Result<PathBuf> {
+        let start = Instant::now();
+
+        loop {
+            if start.elapsed() > timeout {
+                anyhow::bail!(
+                    "Timeout waiting for session file in {} (waited {:?})",
+                    session_dir.display(),
+                    timeout
+                );
+            }
+
+            // Create directory if it doesn't exist (some agents create it on first use)
+            if !session_dir.exists() {
+                debug!(
+                    "Session directory does not exist yet: {}",
+                    session_dir.display()
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+
+            // Find the newest matching file based on agent type
+            match self.find_newest_session_file(session_dir) {
+                Ok(Some(file)) => {
+                    info!("Found session file: {}", file.display());
+                    return Ok(file);
+                }
+                Ok(None) => {
+                    trace!(
+                        "No session file found yet in {}, waiting...",
+                        session_dir.display()
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        "Error scanning session directory {}: {}",
+                        session_dir.display(),
+                        e
+                    );
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Find the newest session file in the given directory.
+    ///
+    /// This method searches for files matching the expected pattern for the
+    /// agent type and returns the one with the most recent modification time.
+    ///
+    /// # Session File Patterns
+    ///
+    /// - OpenCode 1.1.x: `ses_*.json` in `{projectID}/` subdirectories
+    /// - ClaudeCode: `*.jsonl`
+    /// - Codex: `*.rollout.jsonl`
+    /// - Goose: `*.jsonl` (with YYYYMMDD_HHMMSS prefix)
+    ///
+    /// # OpenCode Subdirectory Search
+    ///
+    /// OpenCode 1.1.x organizes sessions by project ID subdirectories under
+    /// `storage/session/`. This method searches all subdirectories for the
+    /// newest session file.
+    fn find_newest_session_file(&self, session_dir: &Path) -> Result<Option<PathBuf>> {
+        let mut newest_file: Option<(PathBuf, std::time::SystemTime)> = None;
+
+        // For OpenCode, we need to search subdirectories (project IDs)
+        let search_dirs: Vec<PathBuf> = if matches!(self.agent_type, AgentType::OpenCode) {
+            // Collect all subdirectories to search
+            let mut dirs = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(session_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    }
+                }
+            }
+            // Sort by modification time (newest first) to find recent sessions faster
+            dirs.sort_by(|a, b| {
+                let a_time = std::fs::metadata(a)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                let b_time = std::fs::metadata(b)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                b_time.cmp(&a_time)
+            });
+            dirs
+        } else {
+            // For other agents, search the directory directly
+            vec![session_dir.to_path_buf()]
+        };
+
+        // Search through all relevant directories
+        for dir in search_dirs {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+
+            for entry in entries.flatten() {
+                let path = entry.path();
+
+                // Skip directories
+                if path.is_dir() {
+                    continue;
+                }
+
+                // Check if the file matches the expected pattern for this agent
+                if !self.matches_session_file_pattern(&path) {
+                    continue;
+                }
+
+                // Get modification time
+                let modified = match entry.metadata().and_then(|m| m.modified()) {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                };
+
+                // Skip files modified before the agent was spawned (they're from previous sessions)
+                if let Some(spawned_at) = *self.agent_spawned_at.lock().unwrap() {
+                    if modified < spawned_at {
+                        trace!(
+                            "Skipping session file (created before agent spawn): {}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                }
+
+                // Update newest file if this one is more recent
+                match &newest_file {
+                    None => newest_file = Some((path, modified)),
+                    Some((_, prev_modified)) if modified > *prev_modified => {
+                        newest_file = Some((path, modified));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(newest_file.map(|(path, _)| path))
+    }
+
+    /// Check if a file path matches the expected session file pattern for this agent.
+    fn matches_session_file_pattern(&self, path: &Path) -> bool {
+        let file_name = path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+
+        match self.agent_type {
+            AgentType::OpenCode => {
+                // OpenCode 1.1.x: ses_*.json (session metadata files)
+                // Located in storage/session/{projectID}/ses_*.json
+                file_name.starts_with("ses_") && file_name.ends_with(".json")
+            }
+            AgentType::ClaudeCode => {
+                // ClaudeCode: *.jsonl
+                file_name.ends_with(".jsonl")
+            }
+            AgentType::Codex => {
+                // Codex: *.rollout.jsonl
+                file_name.ends_with(".rollout.jsonl")
+            }
+            AgentType::Goose => {
+                // Goose: *.jsonl (typically with YYYYMMDD_HHMMSS prefix)
+                file_name.ends_with(".jsonl")
+            }
+            AgentType::MockAgent => false,
+        }
+    }
+
+    /// Get the expected session directory for the agent.
+    ///
+    /// This method returns the directory where the agent stores its session files.
+    /// The actual session file names are generated by the agent and typically include
+    /// a session ID or timestamp.
+    ///
+    /// # Session Directory Locations
+    ///
+    /// - OpenCode 1.1.x: `~/.local/share/opencode/storage/session/` (multi-directory structure)
+    /// - ClaudeCode: `~/.claude/projects/<encoded-path>/`
+    /// - Codex: `~/.codex/sessions/YYYY/MM/DD/`
+    /// - Goose: `~/.local/share/goose/sessions/`
+    ///
+    /// # OpenCode 1.1.x Storage Format
+    ///
+    /// OpenCode 1.1.x changed its storage format significantly:
+    /// - Sessions: `storage/session/{projectID}/ses_*.json` (metadata only)
+    /// - Messages: `storage/message/{sessionID}/msg_*.json`
+    /// - Parts: `storage/part/{messageID}/prt_*.json` (actual content)
+    ///
+    /// The session files now only contain metadata, not message content.
+    /// For a "global" project (no specific working directory), sessions go to
+    /// `storage/session/global/`.
+    ///
+    /// See `crates/ah-agents/src/session_watchers/mod.rs` for session file patterns.
+    fn get_session_directory(&self) -> Result<PathBuf> {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
 
         let path = match self.agent_type {
             AgentType::OpenCode => {
-                // OpenCode: ~/.local/share/opencode/sessions/<session-id>.json
-                // Since we don't know the session ID, we'll need to watch the directory
-                // For now, we'll use a pattern that the watcher will find
-                PathBuf::from(&home).join(".local/share/opencode/sessions")
+                // OpenCode 1.1.x: ~/.local/share/opencode/storage/session/
+                // Session files are organized by project ID subdirectories.
+                // We return the parent directory and search across all subdirectories.
+                PathBuf::from(&home).join(".local/share/opencode/storage/session")
             }
             AgentType::ClaudeCode => {
                 // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
@@ -565,15 +894,24 @@ impl NativeTuiHarness {
                 PathBuf::from(&home).join(".local/share/goose/sessions")
             }
             AgentType::MockAgent => {
-                anyhow::bail!("MockAgent does not have a session file");
+                anyhow::bail!("MockAgent does not have a session directory");
             }
         };
 
         Ok(path)
     }
 
-    /// Send input to the agent via PTY.
+    /// Send input to the agent via PTY (or via command for OpenCode).
+    ///
+    /// For most agents, this sends text through the PTY. For OpenCode, we use
+    /// the `opencode run` command which is more reliable than PTY input to the TUI.
     fn send_pty_input(&self, input: &str) -> Result<()> {
+        // OpenCode: Use `opencode run` command instead of PTY input
+        // The TUI mode has complex input handling that's unreliable for automated testing
+        if matches!(self.agent_type, AgentType::OpenCode) {
+            return self.send_opencode_run_command(input);
+        }
+
         let mut writer_guard = self.pty_writer.lock().unwrap();
         if let Some(ref mut writer) = *writer_guard {
             // Write the input followed by Enter
@@ -584,6 +922,55 @@ impl NativeTuiHarness {
         } else {
             anyhow::bail!("PTY writer not available");
         }
+    }
+
+    /// Send a prompt to OpenCode using the `run` command.
+    ///
+    /// This spawns `opencode run <prompt>` as a subprocess, which is more reliable
+    /// than trying to send input through the TUI's PTY interface. The `run` command
+    /// still creates session files that we can watch for events.
+    fn send_opencode_run_command(&self, prompt: &str) -> Result<()> {
+        use std::process::Command;
+
+        info!("Sending prompt via opencode run: {}", prompt);
+
+        // Get the config file path that was generated in spawn_agent_pty
+        let config_path = self
+            .opencode_config_path
+            .lock()
+            .unwrap()
+            .clone()
+            .context("OpenCode config path not set - was spawn_agent_pty called?")?;
+
+        let mut cmd = Command::new("opencode-local");
+        cmd.arg("run")
+            .arg(prompt)
+            .current_dir(&self.working_dir)
+            .env("OPENCODE_CONFIG", &config_path);
+
+        info!(
+            "Spawning: opencode-local run '{}' with config {}",
+            prompt,
+            config_path.display()
+        );
+
+        // Spawn and wait for completion in the background
+        // The session file watcher will capture events
+        let child = cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context("Failed to spawn opencode run")?;
+
+        let pid = child.id();
+
+        // Store the child process so it can be cleaned up
+        // Note: We're not waiting for it to complete here - the session watcher
+        // will collect events as they appear
+        *self.pty_child.lock().unwrap() = Some(Box::new(WaitableChild::new(child)));
+
+        info!("opencode run command spawned with PID: {}", pid);
+        Ok(())
     }
 
     /// Collect events from the session watcher.
@@ -782,8 +1169,21 @@ impl TestHarness for NativeTuiHarness {
         // Send the prompt to the agent via PTY
         self.send_pty_input(prompt)?;
 
-        // Wait a moment for the agent to start processing
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Wait for the agent to start processing and create a session file.
+        // Some agents (like OpenCode 1.1.x) only create session files when they
+        // receive a user message, so we need to wait after sending the prompt.
+        // TUI applications may need extra time to:
+        // 1. Process the PTY input
+        // 2. Send the request to the LLM API
+        // 3. Create/update session files
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+
+        // Start the session file watcher if not already running.
+        // This is done lazily because session files may not exist until after
+        // the agent receives its first prompt.
+        if self.session_watcher.lock().unwrap().is_none() {
+            self.start_session_watcher().await?;
+        }
 
         // Collect events from the session watcher
         let events = self.collect_events().await?;

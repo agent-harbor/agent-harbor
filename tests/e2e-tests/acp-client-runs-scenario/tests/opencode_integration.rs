@@ -56,7 +56,9 @@ use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
 /// Initialize tracing for tests with environment filter support.
 fn init() {
     let _ = FmtSubscriber::builder()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .with_test_writer()
         .try_init();
 }
@@ -189,7 +191,11 @@ async fn e2e_opencode_acp_handshake() -> Result<()> {
 
     let proxy = match proxy_result {
         Ok(proxy) => {
-            tracing::info!("Proxy spawned on port {} (PID: {})", proxy.port(), proxy.pid());
+            tracing::info!(
+                "Proxy spawned on port {} (PID: {})",
+                proxy.port(),
+                proxy.pid()
+            );
             proxy
         }
         Err(e) => {
@@ -405,7 +411,10 @@ async fn e2e_opencode_simple_prompt_response() -> Result<()> {
                     meta: None,
                 })
                 .await?;
-            tracing::info!("Initialized: protocol_version={}", init_response.protocol_version);
+            tracing::info!(
+                "Initialized: protocol_version={}",
+                init_response.protocol_version
+            );
 
             // Create session
             let session_response = connection
@@ -432,7 +441,10 @@ async fn e2e_opencode_simple_prompt_response() -> Result<()> {
                 })
                 .await?;
 
-            tracing::info!("Prompt response: stop_reason={:?}", prompt_response.stop_reason);
+            tracing::info!(
+                "Prompt response: stop_reason={:?}",
+                prompt_response.stop_reason
+            );
 
             // Verify stop reason
             assert_eq!(
@@ -506,7 +518,11 @@ async fn e2e_opencode_tool_execution() -> Result<()> {
 
     let _proxy = match proxy_result {
         Ok(proxy) => {
-            tracing::info!("Proxy spawned on port {} (PID: {})", proxy.port(), proxy.pid());
+            tracing::info!(
+                "Proxy spawned on port {} (PID: {})",
+                proxy.port(),
+                proxy.pid()
+            );
             proxy
         }
         Err(e) => {
@@ -674,7 +690,11 @@ async fn e2e_opencode_real_agent_structural_match() -> Result<()> {
             return Err(e);
         }
     };
-    tracing::info!("Proxy started on port {} (PID: {})", proxy.port(), proxy.pid());
+    tracing::info!(
+        "Proxy started on port {} (PID: {})",
+        proxy.port(),
+        proxy.pid()
+    );
 
     // Spawn OpenCode agent
     let session_id = "opencode-structural-match-test";
@@ -830,7 +850,10 @@ async fn e2e_opencode_acp_event_capture() -> Result<()> {
                     meta: None,
                 })
                 .await?;
-            tracing::info!("Initialized: protocol_version={}", init_response.protocol_version);
+            tracing::info!(
+                "Initialized: protocol_version={}",
+                init_response.protocol_version
+            );
 
             // Create session
             let session_response = connection
@@ -857,7 +880,10 @@ async fn e2e_opencode_acp_event_capture() -> Result<()> {
                 })
                 .await?;
 
-            tracing::info!("Prompt completed: stop_reason={:?}", prompt_response.stop_reason);
+            tracing::info!(
+                "Prompt completed: stop_reason={:?}",
+                prompt_response.stop_reason
+            );
 
             // In a full implementation, we would validate that events were captured
             // during the session/prompt call by tracking them in TestAcpClient.
