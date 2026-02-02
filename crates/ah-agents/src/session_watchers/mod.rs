@@ -70,6 +70,7 @@
 pub mod claude_code;
 pub mod codex;
 pub mod goose;
+pub mod opencode;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -84,6 +85,7 @@ use tokio::sync::mpsc;
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::CodexSessionWatcher;
 pub use goose::GooseSessionWatcher;
+pub use opencode::OpenCodeSessionWatcher;
 
 /// Maximum time to wait for file events before timing out.
 pub const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_millis(100);
@@ -374,6 +376,7 @@ pub async fn create_watcher_for_path(
         AgentType::ClaudeCode => Box::new(ClaudeCodeSessionWatcher::new(path.to_path_buf())),
         AgentType::Codex => Box::new(CodexSessionWatcher::new(path.to_path_buf())),
         AgentType::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
+        AgentType::OpenCode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));
         }
