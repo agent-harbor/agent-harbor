@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Integration complete - M7/M8 optional for Native TUI mode
+  :next_steps: All milestones complete - full ACP and Native TUI support
   :last_updated: 2026-02-02
-  :current_milestone: Complete (ACP Mode)
+  :current_milestone: M11
   :END:
 
 * Introduction
@@ -30,8 +30,9 @@
 
 ** Responsibilities by Crate
 
-   - =ah-agents=: AgentExecutor (DONE), output matcher (optional), session watcher (DONE)
+   - =ah-agents=: AgentExecutor (DONE), output matcher (DONE), session watcher (DONE)
    - =ah-agents/opencode.rs=: AgentExecutor trait, credential/config helpers (DONE)
+   - =ah-agents/output_matchers/opencode.rs=: Terminal output pattern matching (DONE)
    - =ah-agents/session_watchers/opencode.rs=: Session file watcher (DONE)
    - =ah-agents/opencode_session/=: Session writer for session forking (DONE)
    - =ah-cli=: CLI integration (AgentSoftware, model flags, output format mapping) (DONE)
@@ -225,26 +226,41 @@
 
 ** M7: Output Matcher Implementation (Native TUI Mode Only)
    :PROPERTIES:
-   :status: pending
+   :status: done
    :prerequisites: M1, M5
-   :conditional: Skip if only using ACP mode - can be deferred since ACP is supported
+   :completed: 2026-02-02
    :END:
 
-   Not implemented. Since OpenCode supports ACP, this can be deferred.
+   Full output matcher implemented for Native TUI mode support.
 
 *** Deliverables
-    - [ ] Create =crates/ah-agents/src/output_matchers/opencode.rs=
-    - [ ] Implement =is_tool_start()=
-    - [ ] Implement =is_tool_end()=
-    - [ ] Implement =is_agent_message()=
-    - [ ] Implement =extract_message_content()=
-    - [ ] Implement =is_tool_output()=
-    - [ ] Register in =output_matchers/mod.rs=
+    - [X] Create =crates/ah-agents/src/output_matchers/opencode.rs=
+    - [X] Implement =is_tool_start()= - Detects Read, Shell, Write, Edit, Task, Todo operations
+    - [X] Implement =is_tool_end()= - Detects empty lines, new tools, or agent messages
+    - [X] Implement =is_agent_message()= - Identifies conversational text vs tool output
+    - [X] Implement =extract_message_content()= - Strips ANSI codes and extracts clean text
+    - [X] Implement =is_tool_output()= - Distinguishes tool output from agent messages
+    - [X] Register in =output_matchers/mod.rs= - Added to factory function
+
+*** Verification
+    - test_name: test_opencode_tool_start_read
+      description: Detects Read tool invocations in terminal output
+      status: done
+      location: crates/ah-agents/src/output_matchers/opencode.rs
+
+    - test_name: test_opencode_is_agent_message
+      description: Identifies agent messages vs tool output
+      status: done
+      location: crates/ah-agents/src/output_matchers/opencode.rs
+
+    - test_name: test_get_matcher_for_agent
+      description: Factory returns correct matcher for OpenCode
+      status: done
+      location: crates/ah-agents/src/output_matchers/mod.rs
 
 *** Notes
-    - NO output matcher exists for OpenCode
-    - Can be skipped for ACP mode integration
-    - Consider implementing later for Native TUI mode users
+    - Complements ACP mode with Native TUI fallback capability
+    - Full pipeline: scenario → terminal output → matcher → events
 
 ** M8: Session File Watcher Implementation
    :PROPERTIES:
@@ -445,6 +461,7 @@
    - Agent spec (=specs/Public/3rd-Party-Agents/OpenCode.md=)
    - Vendor submodule (=vendor/opencode/=)
    - Full AgentExecutor trait implementation (=crates/ah-agents/src/opencode.rs=)
+   - Output matcher (=crates/ah-agents/src/output_matchers/opencode.rs=)
    - Session writer (=crates/ah-agents/src/opencode_session/=)
    - Session file watcher (=crates/ah-agents/src/session_watchers/opencode.rs=)
    - Comprehensive session writer E2E tests
@@ -455,10 +472,11 @@
 
 ** Completed (Recent)
    - Session file watcher (M8) - completed 2026-02-02
+   - Output matcher (M7) - completed 2026-02-02
    - Final documentation review (M11) - completed 2026-02-02
 
-** Optional/Deferred (ACP supported, Native TUI optional)
-   - Output matcher (M7) - can be implemented later for Native TUI mode
+** All Milestones Complete
+   All OpenCode integration milestones (M0-M11) are now complete.
 
 ** Integration Verified
    - =cargo run --bin ah agent start --agent opencode --prompt "hello"= - WORKS
