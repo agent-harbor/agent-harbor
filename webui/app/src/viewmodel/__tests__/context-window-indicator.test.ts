@@ -18,7 +18,11 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { ContextWindowIndicatorVM, type ContextWindowConfig } from '../context-window-indicator-vm';
+import {
+  ContextWindowIndicatorVM,
+  type ContextWindowConfig,
+  type RequestMetrics,
+} from '../context-window-indicator-vm';
 
 /**
  * Helper to create a test configuration fixture
@@ -617,6 +621,877 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
       expect(indicator.usageLevel).toBe('medium');
       expect(indicator.breakdown.totalTokens).toBe(700000);
       expect(indicator.breakdown.remainingTokens).toBe(300000);
+    });
+  });
+
+  // =========================================================================
+  // PRD Lines 174-180: Real-time Performance Metrics Tests
+  // =========================================================================
+
+  describe('Response Time Tracking', () => {
+    it('test_response_time_initial_zero: verifies response time is 0 with no requests', () => {
+      // Arrange: Create indicator with no requests
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Assert: Response time is 0
+      expect(indicator.responseTime).toBe(0);
+      expect(indicator.requestCount).toBe(0);
+    });
+
+    it('test_response_time_single_request: verifies response time equals single request duration', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+      const metrics: RequestMetrics = {
+        responseTimeMs: 500,
+        tokensGenerated: 100,
+        success: true,
+        costUsd: 0.01,
+      };
+
+      // Act
+      indicator.recordRequest(metrics);
+
+      // Assert
+      expect(indicator.responseTime).toBe(500);
+      expect(indicator.requestCount).toBe(1);
+    });
+
+    it('test_response_time_averaging: verifies average response time across multiple requests', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Record multiple requests with different response times
+      indicator.recordRequest({
+        responseTimeMs: 200,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 0.005,
+      });
+      indicator.recordRequest({
+        responseTimeMs: 400,
+        tokensGenerated: 100,
+        success: true,
+        costUsd: 0.01,
+      });
+      indicator.recordRequest({
+        responseTimeMs: 600,
+        tokensGenerated: 150,
+        success: true,
+        costUsd: 0.015,
+      });
+
+      // Assert: Average is (200 + 400 + 600) / 3 = 400
+      expect(indicator.responseTime).toBe(400);
+      expect(indicator.requestCount).toBe(3);
+    });
+
+    it('test_response_time_includes_failed_requests: verifies failed requests are included in average', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Record mix of successful and failed requests
+      indicator.recordRequest({
+        responseTimeMs: 300,
+        tokensGenerated: 100,
+        success: true,
+        costUsd: 0.01,
+      });
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 0,
+        success: false,
+        costUsd: 0,
+      });
+
+      // Assert: Average includes failed request (300 + 100) / 2 = 200
+      expect(indicator.responseTime).toBe(200);
+      expect(indicator.requestCount).toBe(2);
+    });
+  });
+
+  describe('Tokens Per Second Calculation', () => {
+    it('test_tps_initial_zero: verifies TPS is 0 with no requests', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Assert
+      expect(indicator.tokensPerSecond).toBe(0);
+    });
+
+    it('test_tps_single_request: verifies TPS calculation for single request', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: 100 tokens in 500ms = 200 tokens/second
+      indicator.recordRequest({
+        responseTimeMs: 500,
+        tokensGenerated: 100,
+        success: true,
+        costUsd: 0.01,
+      });
+
+      // Assert: TPS = (100 / 500) * 1000 = 200
+      expect(indicator.tokensPerSecond).toBe(200);
+    });
+
+    it('test_tps_multiple_requests: verifies running average TPS across requests', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Multiple requests
+      // Request 1: 100 tokens in 250ms
+      indicator.recordRequest({
+        responseTimeMs: 250,
+        tokensGenerated: 100,
+        success: true,
+        costUsd: 0.01,
+      });
+      // Request 2: 200 tokens in 500ms
+      indicator.recordRequest({
+        responseTimeMs: 500,
+        tokensGenerated: 200,
+        success: true,
+        costUsd: 0.02,
+      });
+      // Request 3: 150 tokens in 250ms
+      indicator.recordRequest({
+        responseTimeMs: 250,
+        tokensGenerated: 150,
+        success: true,
+        costUsd: 0.015,
+      });
+
+      // Assert: Total 450 tokens in 1000ms = 450 TPS
+      expect(indicator.tokensPerSecond).toBe(450);
+    });
+
+    it('test_tps_zero_duration: verifies TPS handles zero duration gracefully', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Request with 0ms duration (edge case)
+      indicator.recordRequest({
+        responseTimeMs: 0,
+        tokensGenerated: 100,
+        success: true,
+        costUsd: 0.01,
+      });
+
+      // Assert: TPS remains 0 to avoid division by zero
+      expect(indicator.tokensPerSecond).toBe(0);
+    });
+
+    it('test_tps_failed_requests_included: verifies failed requests contribute to TPS calculation', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Mix of successful and failed
+      indicator.recordRequest({
+        responseTimeMs: 500,
+        tokensGenerated: 100,
+        success: true,
+        costUsd: 0.01,
+      });
+      indicator.recordRequest({
+        responseTimeMs: 500,
+        tokensGenerated: 0,
+        success: false,
+        costUsd: 0,
+      });
+
+      // Assert: 100 tokens in 1000ms = 100 TPS
+      expect(indicator.tokensPerSecond).toBe(100);
+    });
+  });
+
+  describe('Success Rate Computation', () => {
+    it('test_success_rate_initial: verifies 100% success rate with no requests', () => {
+      // Arrange: No requests - optimistic default
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Assert: Default to 100% (optimistic)
+      expect(indicator.successRate).toBe(100);
+    });
+
+    it('test_success_rate_all_successful: verifies 100% with all successful requests', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act
+      for (let i = 0; i < 5; i++) {
+        indicator.recordRequest({
+          responseTimeMs: 100,
+          tokensGenerated: 50,
+          success: true,
+          costUsd: 0.01,
+        });
+      }
+
+      // Assert
+      expect(indicator.successRate).toBe(100);
+      expect(indicator.failedRequestCount).toBe(0);
+    });
+
+    it('test_success_rate_all_failed: verifies 0% with all failed requests', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act
+      for (let i = 0; i < 5; i++) {
+        indicator.recordRequest({
+          responseTimeMs: 100,
+          tokensGenerated: 0,
+          success: false,
+          costUsd: 0,
+        });
+      }
+
+      // Assert
+      expect(indicator.successRate).toBe(0);
+      expect(indicator.failedRequestCount).toBe(5);
+    });
+
+    it('test_success_rate_mixed: verifies correct percentage with mixed results', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: 7 successful, 3 failed = 70%
+      for (let i = 0; i < 7; i++) {
+        indicator.recordRequest({
+          responseTimeMs: 100,
+          tokensGenerated: 50,
+          success: true,
+          costUsd: 0.01,
+        });
+      }
+      for (let i = 0; i < 3; i++) {
+        indicator.recordRequest({
+          responseTimeMs: 100,
+          tokensGenerated: 0,
+          success: false,
+          costUsd: 0,
+        });
+      }
+
+      // Assert
+      expect(indicator.successRate).toBe(70);
+      expect(indicator.requestCount).toBe(10);
+      expect(indicator.failedRequestCount).toBe(3);
+    });
+
+    it('test_success_rate_single_failure: verifies rate with single failure', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: 1 failure only
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 0,
+        success: false,
+        costUsd: 0,
+      });
+
+      // Assert
+      expect(indicator.successRate).toBe(0);
+      expect(indicator.failedRequestCount).toBe(1);
+      expect(indicator.requestCount).toBe(1);
+    });
+  });
+
+  describe('Cost Accumulation Over Multiple Requests', () => {
+    it('test_accumulated_cost_initial_zero: verifies zero accumulated cost initially', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Assert
+      expect(indicator.costAccumulated).toBe(0);
+    });
+
+    it('test_accumulated_cost_single_request: verifies cost from single request', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 0.15,
+      });
+
+      // Assert
+      expect(indicator.costAccumulated).toBe(0.15);
+    });
+
+    it('test_accumulated_cost_multiple_requests: verifies cost accumulation across requests', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 0.10,
+      });
+      indicator.recordRequest({
+        responseTimeMs: 200,
+        tokensGenerated: 100,
+        success: true,
+        costUsd: 0.25,
+      });
+      indicator.recordRequest({
+        responseTimeMs: 150,
+        tokensGenerated: 75,
+        success: true,
+        costUsd: 0.15,
+      });
+
+      // Assert: Total = 0.10 + 0.25 + 0.15 = 0.50
+      expect(indicator.costAccumulated).toBeCloseTo(0.50, 4);
+    });
+
+    it('test_accumulated_cost_failed_requests: verifies failed requests can have zero cost', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Successful and failed requests
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 0.10,
+      });
+      indicator.recordRequest({
+        responseTimeMs: 50,
+        tokensGenerated: 0,
+        success: false,
+        costUsd: 0, // Failed request, no cost
+      });
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 0.10,
+      });
+
+      // Assert: Only successful requests contributed cost
+      expect(indicator.costAccumulated).toBeCloseTo(0.20, 4);
+    });
+
+    it('test_accumulated_cost_precision: verifies cost accumulation maintains precision', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Many small costs that could cause floating point issues
+      for (let i = 0; i < 100; i++) {
+        indicator.recordRequest({
+          responseTimeMs: 10,
+          tokensGenerated: 5,
+          success: true,
+          costUsd: 0.001,
+        });
+      }
+
+      // Assert: 100 * 0.001 = 0.1
+      expect(indicator.costAccumulated).toBeCloseTo(0.1, 4);
+    });
+  });
+
+  describe('Budget Warning Thresholds', () => {
+    it('test_budget_warning_no_limit: verifies none when no budget limit set', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 100, // High cost but no limit
+      });
+
+      // Assert
+      expect(indicator.budgetLimit).toBe(null);
+      expect(indicator.budgetWarning).toBe('none');
+    });
+
+    it('test_budget_warning_none_under_80: verifies none when under 80% of budget', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+      indicator.setBudgetLimit(10.0);
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 5.0, // 50% of budget
+      });
+
+      // Assert
+      expect(indicator.budgetWarning).toBe('none');
+    });
+
+    it('test_budget_warning_approaching_at_80: verifies approaching at exactly 80%', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+      indicator.setBudgetLimit(10.0);
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 8.0, // Exactly 80% of budget
+      });
+
+      // Assert
+      expect(indicator.budgetWarning).toBe('approaching');
+    });
+
+    it('test_budget_warning_approaching_between_80_100: verifies approaching between 80-100%', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+      indicator.setBudgetLimit(10.0);
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 9.0, // 90% of budget
+      });
+
+      // Assert
+      expect(indicator.budgetWarning).toBe('approaching');
+    });
+
+    it('test_budget_warning_exceeded_at_100: verifies exceeded at exactly 100%', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+      indicator.setBudgetLimit(10.0);
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 10.0, // Exactly 100% of budget
+      });
+
+      // Assert
+      expect(indicator.budgetWarning).toBe('exceeded');
+    });
+
+    it('test_budget_warning_exceeded_over_100: verifies exceeded when over budget', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+      indicator.setBudgetLimit(10.0);
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 15.0, // 150% of budget
+      });
+
+      // Assert
+      expect(indicator.budgetWarning).toBe('exceeded');
+    });
+
+    it('test_budget_warning_transitions: verifies warning transitions as cost accumulates', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+      indicator.setBudgetLimit(10.0);
+
+      // Act & Assert: Initially none
+      expect(indicator.budgetWarning).toBe('none');
+
+      // Add cost to 50%
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 5.0,
+      });
+      expect(indicator.budgetWarning).toBe('none');
+
+      // Add cost to 85%
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 3.5,
+      });
+      expect(indicator.budgetWarning).toBe('approaching');
+
+      // Add cost to exceed 100%
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 2.0,
+      });
+      expect(indicator.budgetWarning).toBe('exceeded');
+    });
+
+    it('test_budget_limit_zero: verifies none when budget limit is zero', () => {
+      // Arrange: Zero budget limit is treated as no limit
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+      indicator.setBudgetLimit(0);
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 100,
+      });
+
+      // Assert: Zero limit treated as no limit
+      expect(indicator.budgetWarning).toBe('none');
+    });
+
+    it('test_set_budget_limit: verifies budget limit can be set and retrieved', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Assert: Initially null
+      expect(indicator.budgetLimit).toBe(null);
+
+      // Act: Set a limit
+      indicator.setBudgetLimit(25.0);
+
+      // Assert
+      expect(indicator.budgetLimit).toBe(25.0);
+
+      // Act: Remove limit
+      indicator.setBudgetLimit(null);
+
+      // Assert
+      expect(indicator.budgetLimit).toBe(null);
+    });
+  });
+
+  describe('Model Comparison Data', () => {
+    it('test_model_comparison_empty: verifies empty comparison with no models', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Assert
+      expect(indicator.getModelComparison()).toEqual([]);
+    });
+
+    it('test_model_comparison_single_model: verifies metrics for single model', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act
+      indicator.addModelMetrics('claude-opus-4', {
+        responseTimeMs: 500,
+        tokensGenerated: 100,
+        success: true,
+        costUsd: 0.05,
+      });
+
+      // Assert
+      const comparison = indicator.getModelComparison();
+      expect(comparison).toHaveLength(1);
+      expect(comparison[0].modelId).toBe('claude-opus-4');
+      expect(comparison[0].responseTimeMs).toBe(500);
+      expect(comparison[0].tokensPerSecond).toBe(200); // 100 / 0.5s = 200 TPS
+      expect(comparison[0].successRate).toBe(100);
+      expect(comparison[0].costAccumulated).toBe(0.05);
+      expect(comparison[0].requestCount).toBe(1);
+      expect(comparison[0].failedRequestCount).toBe(0);
+    });
+
+    it('test_model_comparison_multiple_models: verifies metrics for multiple models', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act
+      indicator.addModelMetrics('claude-opus-4', {
+        responseTimeMs: 500,
+        tokensGenerated: 100,
+        success: true,
+        costUsd: 0.05,
+      });
+      indicator.addModelMetrics('claude-sonnet-4', {
+        responseTimeMs: 200,
+        tokensGenerated: 80,
+        success: true,
+        costUsd: 0.02,
+      });
+
+      // Assert: Sorted by model ID
+      const comparison = indicator.getModelComparison();
+      expect(comparison).toHaveLength(2);
+      expect(comparison[0].modelId).toBe('claude-opus-4');
+      expect(comparison[1].modelId).toBe('claude-sonnet-4');
+    });
+
+    it('test_model_comparison_accumulates: verifies metrics accumulate for same model', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Add multiple requests for same model
+      indicator.addModelMetrics('claude-opus-4', {
+        responseTimeMs: 400,
+        tokensGenerated: 80,
+        success: true,
+        costUsd: 0.04,
+      });
+      indicator.addModelMetrics('claude-opus-4', {
+        responseTimeMs: 600,
+        tokensGenerated: 120,
+        success: true,
+        costUsd: 0.06,
+      });
+
+      // Assert
+      const comparison = indicator.getModelComparison();
+      expect(comparison).toHaveLength(1);
+      expect(comparison[0].modelId).toBe('claude-opus-4');
+      expect(comparison[0].responseTimeMs).toBe(500); // Average: (400 + 600) / 2
+      expect(comparison[0].costAccumulated).toBeCloseTo(0.10, 4); // Sum: 0.04 + 0.06
+      expect(comparison[0].requestCount).toBe(2);
+    });
+
+    it('test_model_comparison_with_failures: verifies model metrics include failures', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: 2 successful, 1 failed
+      indicator.addModelMetrics('claude-opus-4', {
+        responseTimeMs: 300,
+        tokensGenerated: 60,
+        success: true,
+        costUsd: 0.03,
+      });
+      indicator.addModelMetrics('claude-opus-4', {
+        responseTimeMs: 100,
+        tokensGenerated: 0,
+        success: false,
+        costUsd: 0,
+      });
+      indicator.addModelMetrics('claude-opus-4', {
+        responseTimeMs: 400,
+        tokensGenerated: 80,
+        success: true,
+        costUsd: 0.04,
+      });
+
+      // Assert
+      const comparison = indicator.getModelComparison();
+      expect(comparison[0].requestCount).toBe(3);
+      expect(comparison[0].failedRequestCount).toBe(1);
+      expect(comparison[0].successRate).toBeCloseTo(66.67, 1); // 2/3 = 66.67%
+    });
+
+    it('test_model_comparison_sorted_by_id: verifies models sorted alphabetically by ID', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Add in random order
+      indicator.addModelMetrics('gpt-4', {
+        responseTimeMs: 300,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 0.03,
+      });
+      indicator.addModelMetrics('claude-opus-4', {
+        responseTimeMs: 400,
+        tokensGenerated: 80,
+        success: true,
+        costUsd: 0.04,
+      });
+      indicator.addModelMetrics('claude-sonnet-4', {
+        responseTimeMs: 200,
+        tokensGenerated: 60,
+        success: true,
+        costUsd: 0.02,
+      });
+
+      // Assert: Sorted alphabetically
+      const comparison = indicator.getModelComparison();
+      expect(comparison.map((m) => m.modelId)).toEqual([
+        'claude-opus-4',
+        'claude-sonnet-4',
+        'gpt-4',
+      ]);
+    });
+
+    it('test_clear_model_comparison: verifies clearing model comparison data', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+      indicator.addModelMetrics('claude-opus-4', {
+        responseTimeMs: 500,
+        tokensGenerated: 100,
+        success: true,
+        costUsd: 0.05,
+      });
+      expect(indicator.getModelComparison()).toHaveLength(1);
+
+      // Act
+      indicator.clearModelComparison();
+
+      // Assert
+      expect(indicator.getModelComparison()).toEqual([]);
+    });
+  });
+
+  describe('Reset Metrics', () => {
+    it('test_reset_metrics: verifies all metrics reset to initial state', () => {
+      // Arrange: Create indicator with accumulated metrics
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+      indicator.setBudgetLimit(10.0);
+      for (let i = 0; i < 5; i++) {
+        indicator.recordRequest({
+          responseTimeMs: 200,
+          tokensGenerated: 50,
+          success: i < 4, // 4 successful, 1 failed
+          costUsd: 0.5,
+        });
+      }
+
+      // Verify metrics are accumulated
+      expect(indicator.requestCount).toBe(5);
+      expect(indicator.failedRequestCount).toBe(1);
+      expect(indicator.costAccumulated).toBeCloseTo(2.5, 4);
+      expect(indicator.responseTime).toBe(200);
+      expect(indicator.tokensPerSecond).toBe(250);
+
+      // Act: Reset metrics
+      indicator.resetMetrics();
+
+      // Assert: All metrics reset
+      expect(indicator.requestCount).toBe(0);
+      expect(indicator.failedRequestCount).toBe(0);
+      expect(indicator.costAccumulated).toBe(0);
+      expect(indicator.responseTime).toBe(0);
+      expect(indicator.tokensPerSecond).toBe(0);
+      expect(indicator.successRate).toBe(100); // Default optimistic
+
+      // Budget limit should NOT be reset
+      expect(indicator.budgetLimit).toBe(10.0);
+    });
+
+    it('test_reset_does_not_affect_token_counts: verifies token counts preserved on reset', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(
+        createTestConfig({
+          inputTokens: 50000,
+          outputTokens: 10000,
+        }),
+      );
+      indicator.recordRequest({
+        responseTimeMs: 200,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 0.5,
+      });
+
+      // Act
+      indicator.resetMetrics();
+
+      // Assert: Token counts preserved
+      expect(indicator.breakdown.inputTokens).toBe(50000);
+      expect(indicator.breakdown.outputTokens).toBe(10000);
+      expect(indicator.percentage).toBe(30);
+    });
+  });
+
+  describe('Edge Cases - Real-time Metrics', () => {
+    it('test_edge_case_no_requests: verifies all metrics handle zero requests', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Assert: All metrics have sensible defaults
+      expect(indicator.responseTime).toBe(0);
+      expect(indicator.tokensPerSecond).toBe(0);
+      expect(indicator.successRate).toBe(100);
+      expect(indicator.requestCount).toBe(0);
+      expect(indicator.failedRequestCount).toBe(0);
+      expect(indicator.costAccumulated).toBe(0);
+    });
+
+    it('test_edge_case_zero_tokens_generated: verifies TPS with zero tokens', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Request with zero tokens (e.g., failed early)
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 0,
+        success: false,
+        costUsd: 0,
+      });
+
+      // Assert
+      expect(indicator.tokensPerSecond).toBe(0);
+    });
+
+    it('test_edge_case_very_fast_response: verifies handling of very fast responses', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Very fast response (1ms)
+      indicator.recordRequest({
+        responseTimeMs: 1,
+        tokensGenerated: 10,
+        success: true,
+        costUsd: 0.001,
+      });
+
+      // Assert: TPS = (10 / 1) * 1000 = 10000
+      expect(indicator.tokensPerSecond).toBe(10000);
+    });
+
+    it('test_edge_case_very_large_cost: verifies handling of large costs', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+      indicator.setBudgetLimit(1000.0);
+
+      // Act: Large cost
+      indicator.recordRequest({
+        responseTimeMs: 1000,
+        tokensGenerated: 10000,
+        success: true,
+        costUsd: 500.0,
+      });
+      indicator.recordRequest({
+        responseTimeMs: 1000,
+        tokensGenerated: 10000,
+        success: true,
+        costUsd: 500.0,
+      });
+
+      // Assert
+      expect(indicator.costAccumulated).toBe(1000.0);
+      expect(indicator.budgetWarning).toBe('exceeded');
+    });
+
+    it('test_edge_case_model_zero_duration: verifies model metrics handle zero duration', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Request with 0ms duration
+      indicator.addModelMetrics('test-model', {
+        responseTimeMs: 0,
+        tokensGenerated: 100,
+        success: true,
+        costUsd: 0.01,
+      });
+
+      // Assert: TPS should be 0 to avoid infinity
+      const comparison = indicator.getModelComparison();
+      expect(comparison[0].tokensPerSecond).toBe(0);
+    });
+
+    it('test_edge_case_negative_budget: verifies negative budget treated as no limit', () => {
+      // Arrange
+      const indicator = new ContextWindowIndicatorVM(createTestConfig());
+
+      // Act: Set negative budget limit
+      indicator.setBudgetLimit(-10.0);
+      indicator.recordRequest({
+        responseTimeMs: 100,
+        tokensGenerated: 50,
+        success: true,
+        costUsd: 100.0,
+      });
+
+      // Assert: Treated as no limit (negative values are invalid)
+      expect(indicator.budgetWarning).toBe('none');
     });
   });
 });
