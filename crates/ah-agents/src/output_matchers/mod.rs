@@ -70,12 +70,14 @@
 pub mod claude_code;
 pub mod codex;
 pub mod goose;
+pub mod opencode;
 
 mod text_utils;
 
 pub use claude_code::ClaudeCodeOutputMatcher;
 pub use codex::CodexOutputMatcher;
 pub use goose::GooseOutputMatcher;
+pub use opencode::OpenCodeOutputMatcher;
 pub use text_utils::{MessageBuffer, strip_ansi_codes};
 
 use ah_core::observed_events::AgentType;
@@ -282,6 +284,7 @@ pub fn get_matcher_for_agent(agent_type: &AgentType) -> Option<Box<dyn AgentOutp
         AgentType::ClaudeCode => Some(Box::new(ClaudeCodeOutputMatcher::new())),
         AgentType::Codex => Some(Box::new(CodexOutputMatcher::new())),
         AgentType::Goose => Some(Box::new(GooseOutputMatcher::new())),
+        AgentType::OpenCode => Some(Box::new(OpenCodeOutputMatcher::new())),
         _ => None,
     }
 }
@@ -349,6 +352,11 @@ mod tests {
         let matcher = get_matcher_for_agent(&AgentType::Goose);
         assert!(matcher.is_some());
         assert_eq!(matcher.unwrap().agent_type(), AgentType::Goose);
+
+        // Test OpenCode matcher
+        let matcher = get_matcher_for_agent(&AgentType::OpenCode);
+        assert!(matcher.is_some());
+        assert_eq!(matcher.unwrap().agent_type(), AgentType::OpenCode);
 
         // Test unknown agent type
         let matcher = get_matcher_for_agent(&AgentType::MockAgent);
