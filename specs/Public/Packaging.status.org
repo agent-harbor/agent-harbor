@@ -1,0 +1,1404 @@
+#+TITLE: Cross-Platform Packaging Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: M0: Implement rust-embed for webui static files; create smoke test for embedded webui serving
+  :last_updated: 2026-01-28
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Create distributable packages for all supported platforms with multiple installation methods (website installer script, Docker, direct download, Homebrew/Nix)
+  :related_specs: [[file:CLI.md][CLI.md]], [[file:../../electron-app/electron-builder.yml][electron-builder.yml]], [[file:../../nix/packages.nix][nix/packages.nix]], [[file:../Research/Electron-Packaging/Agent-Harbor-Electron-Packaging.md][Electron-Packaging-Research]], [[file:VM-Recipes-for-Multi-OS-Testing.md][VM-Recipes-for-Multi-OS-Testing.md]]
+  :END:
+
+  This status file tracks the packaging and distribution infrastructure for Agent Harbor.
+  The goal is to provide multiple installation methods suitable for different user personas
+  and deployment scenarios.
+
+* Requirements
+
+  This section enumerates all requirements that the packaging milestones must address.
+  Each requirement has a unique ID (REQ-xxx) referenced by milestone deliverables.
+
+** Installation Methods
+
+   | ID       | Method                 | Platform      | Target User                              |
+   |----------+------------------------+---------------+------------------------------------------|
+   | REQ-IM1  | Website install script | Linux         | Developers discovering via website       |
+   | REQ-IM2  | apt/yum repository     | Linux         | Users wanting automatic updates          |
+   | REQ-IM3  | Direct .deb/.rpm       | Linux         | Offline installation, air-gapped systems |
+   | REQ-IM4  | AppImage               | Linux         | Users without root, portable installs    |
+   | REQ-IM5  | Docker image           | Linux/macOS   | Server deployments, CI/CD pipelines      |
+   | REQ-IM6  | macOS .dmg             | macOS         | Typical macOS users (drag-and-drop)      |
+   | REQ-IM7  | Homebrew formula       | macOS         | CLI-only users, developers               |
+   | REQ-IM8  | Windows installer      | Windows       | Windows users (future)                   |
+   | REQ-IM9  | Nix flake (existing)   | Linux/macOS   | Nix users, development                   |
+
+** Package Contents
+
+   | ID       | Requirement                        | Notes                                               |
+   |----------+------------------------------------+-----------------------------------------------------|
+   | REQ-PC1  | ~ah~ CLI binary                    | Must work standalone without GUI                    |
+   | REQ-PC2  | ~ah-fs-snapshots-daemon~           | Background service for filesystem snapshots         |
+   | REQ-PC3  | ~sandbox-tools~ bundle (macOS)     | bash, coreutils, git for DYLD_INSERT_LIBRARIES interpose mode |
+   | REQ-PC4  | Embedded webui static files        | Required for ~ah webui~ command to work standalone  |
+   | REQ-PC5  | Shell completions (bash/zsh/fish)  | Developer experience                                |
+   | REQ-PC6  | GUI application (Electron)         | Desktop users                                       |
+   | REQ-PC7  | System extensions (future)         | FSKit/EndpointSecurity for advanced sandboxing      |
+
+** macOS-Specific Requirements
+
+   Based on [[https://developer.apple.com/documentation/systemextensions/installing-system-extensions-and-drivers][Apple's System Extension documentation]]:
+
+   | ID        | Requirement                                | Notes                                                    |
+   |-----------+--------------------------------------------+----------------------------------------------------------|
+   | REQ-MAC1  | App bundle structure                       | System extensions go in Contents/Library/SystemExtensions |
+   | REQ-MAC2  | App must be in /Applications               | Required for system extension installation to work       |
+   | REQ-MAC3  | Code signing (Developer ID)                | Required for distribution outside App Store              |
+   | REQ-MAC4  | Notarization                               | Required for Gatekeeper approval                         |
+   | REQ-MAC5  | No .pkg required for system extensions     | App manages extension lifecycle at runtime               |
+   | REQ-MAC6  | CLI symlink creation                       | App creates /usr/local/bin/ah on first launch or install |
+   | REQ-MAC7  | Entitlements for ES/FSKit                  | com.apple.developer.endpoint-security.client, etc.       |
+
+   *Key insight from [[https://tailscale.com/kb/1065/macos-variants][Tailscale's macOS variants]]*: System extensions can be
+   distributed in a .app bundle without a .pkg installer. The app handles extension
+   activation via the SystemExtensions framework. A .dmg with drag-and-drop installation
+   is sufficient.
+
+** Linux Repository Requirements
+
+   Based on [[https://blog.packagecloud.io/how-to-create-debian-repository-with-reprepro/][Packagecloud's repository guide]]:
+
+   | ID        | Requirement                   | Notes                                                    |
+   |-----------+-------------------------------+----------------------------------------------------------|
+   | REQ-LNX1  | GPG-signed packages           | Security requirement for apt/yum repos                   |
+   | REQ-LNX2  | Repository metadata           | InRelease, Packages.gz (apt); repomd.xml (yum)           |
+   | REQ-LNX3  | HTTPS hosting                 | Required for secure package downloads                    |
+   | REQ-LNX4  | Install script                | curl -fsSL https://get.agent-harbor.com | sh             |
+   | REQ-LNX5  | Distribution detection        | Ubuntu/Debian vs RHEL/Fedora vs others                   |
+   | REQ-LNX6  | Automatic updates             | Users should get updates via standard package manager    |
+
+** Testing Requirements
+
+   | ID        | Requirement                          | Notes                                               |
+   |-----------+--------------------------------------+-----------------------------------------------------|
+   | REQ-TST1  | Smoke test in clean VM               | Verify package installs on fresh Ubuntu/Fedora      |
+   | REQ-TST2  | ~ah --version~ succeeds              | Basic functionality check                           |
+   | REQ-TST3  | ~ah webui~ serves embedded files     | Verify webui embedding works                        |
+   | REQ-TST4  | sandbox-tools accessible             | Verify AH_SANDBOX_TOOLS_DIR is set correctly        |
+   | REQ-TST5  | Upgrade path works                   | Old version -> new version via package manager      |
+   | REQ-TST6  | Uninstall is clean                   | No orphaned files after removal                     |
+   | REQ-TST7  | macOS app launches                   | GUI starts, CLI symlink works                       |
+   | REQ-TST8  | Docker container runs                | ~docker run agent-harbor ah --version~              |
+
+** CI/CD Requirements
+
+   | ID        | Requirement                   | Notes                                               |
+   |-----------+-------------------------------+-----------------------------------------------------|
+   | REQ-CI1   | Reproducible builds           | Same commit produces same artifacts                 |
+   | REQ-CI2   | Multi-arch support            | x86_64 and aarch64 for both Linux and macOS         |
+   | REQ-CI3   | Automated releases            | Tag triggers build + publish                        |
+   | REQ-CI4   | Artifact signing              | GPG for Linux, Apple for macOS                      |
+   | REQ-CI5   | Release notes generation      | From git history/conventional commits               |
+
+* Milestones
+
+** M0: WebUI Static Embedding
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Embed the webui static files into the ~ah~ binary so ~ah webui~ works standalone.
+   This is a prerequisite for all other packaging work.
+
+   *Addresses:* REQ-PC4, REQ-TST3
+
+*** Deliverables
+    - [ ] Add ~rust-embed~ dependency to ~ah-cli~ crate
+    - [ ] Embed ~webui/app/dist/client~ into ~ah~ binary at compile time
+    - [ ] Implement static file serving in ~ah webui~ subcommand
+    - [ ] Add ~AH_WEBUI_DIR~ environment variable for development override
+    - [ ] Smoke test: ~ah webui~ serves index.html on localhost
+
+*** Verification
+    - test_name: test_embedded_webui_index_exists
+      description: Unit test verifying embedded webui contains index.html
+      status: pending
+
+    - test_name: test_ah_webui_serves_embedded_files
+      description: Integration test that ah webui serves the embedded static files
+      status: pending
+
+    - test_name: test_webui_dir_override
+      description: Verifies AH_WEBUI_DIR override works for development
+      status: pending
+
+*** Implementation Details
+    The webui is a SolidStart application built in CSR mode.
+
+    *Release build order (CI/packaging):*
+    #+begin_src bash
+    # 1. Build webui
+    (cd webui/app && yarn build)
+
+    # 2. Build ah with embedded webui
+    WEBUI_EMBED_DIR=webui/app/dist/client cargo build --release -p ah-cli
+    #+end_src
+
+    *Development workflow:*
+    - Run ~yarn dev~ in ~webui/app~ for hot-reloading
+    - Run ~ah webui~ with ~AH_WEBUI_DIR=webui/app/dist/client~ to serve from filesystem
+    - No need to rebuild Rust binary for webui changes
+
+    *Conditional embedding (optional optimization):*
+    #+begin_src rust
+    #[cfg(debug_assertions)]
+    fn get_asset(path: &str) -> Option<Vec<u8>> {
+        // Dev: serve from filesystem via AH_WEBUI_DIR
+        let dir = std::env::var("AH_WEBUI_DIR").ok()?;
+        std::fs::read(format!("{}/{}", dir, path)).ok()
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn get_asset(path: &str) -> Option<Vec<u8>> {
+        // Release: use rust-embed
+        Asset::get(path).map(|f| f.data.to_vec())
+    }
+    #+end_src
+
+    This allows ~cargo build~ (debug) to skip embedding entirely, while
+    ~cargo build --release~ embeds the files.
+
+*** Key Source Files
+    - webui/app/scripts/build-csr.sh - CSR build script
+    - crates/ah-cli/src/lib.rs - CLI entry point
+
+** M1: Nix Bundler Integration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Integrate [[https://github.com/NixOS/bundlers][NixOS/bundlers]] to generate native Linux packages from existing
+   Nix derivations.
+
+   *Addresses:* REQ-IM3, REQ-IM4, REQ-PC1, REQ-PC2, REQ-PC3, REQ-CI1
+
+*** Deliverables
+    - [ ] Add ~NixOS/bundlers~ flake input
+    - [ ] Add [[https://github.com/ralismark/nix-appimage][nix-appimage]] flake input (faster AppImages)
+    - [ ] Create ~bundlers~ output in ~flake.nix~
+    - [ ] Justfile targets: ~just bundle-deb~, ~just bundle-rpm~, ~just bundle-appimage~
+    - [ ] Verify .deb installs on Ubuntu 22.04/24.04
+    - [ ] Verify .rpm installs on Fedora 39/40
+    - [ ] Verify AppImage runs on vanilla Ubuntu (no Nix)
+
+*** Verification
+    - test_name: verify_deb_contains_ah_binary
+      description: Verifies generated .deb contains /usr/bin/ah
+      status: pending
+
+    - test_name: verify_rpm_contains_ah_binary
+      description: Verifies generated .rpm contains /usr/bin/ah
+      status: pending
+
+    - test_name: verify_deb_installs_in_container
+      description: Install .deb in Ubuntu container, verify ah --version works
+      status: pending
+
+    - test_name: verify_rpm_installs_in_container
+      description: Install .rpm in Fedora container, verify ah --version works
+      status: pending
+
+    - test_name: verify_appimage_runs_in_container
+      description: Run AppImage in Ubuntu container (no Nix), verify functionality
+      status: pending
+
+*** Implementation Details
+    Usage:
+    #+begin_src bash
+    # Generate packages
+    nix bundle --bundler github:NixOS/bundlers#toDEB .#agent-harbor
+    nix bundle --bundler github:NixOS/bundlers#toRPM .#agent-harbor
+    nix bundle --bundler github:ralismark/nix-appimage .#agent-harbor
+    #+end_src
+
+    Bundlers include the entire Nix closure, so all dependencies work on non-Nix systems.
+    [[https://github.com/ralismark/nix-appimage][nix-appimage]] uses squashfs mounting for faster startup vs extraction.
+
+    *Container-based testing (Docker or Incus):*
+    #+begin_src bash
+    # Test .deb installation
+    docker run --rm -v ./result:/pkg ubuntu:24.04 bash -c \
+      "dpkg -i /pkg/*.deb && ah --version"
+
+    # Test .rpm installation
+    docker run --rm -v ./result:/pkg fedora:40 bash -c \
+      "rpm -i /pkg/*.rpm && ah --version"
+
+    # Test AppImage (needs --privileged for FUSE)
+    docker run --rm --privileged -v ./result:/pkg ubuntu:24.04 bash -c \
+      "apt-get update && apt-get install -y fuse && /pkg/*.AppImage --version"
+    #+end_src
+
+    VM-based testing (for more realistic environments) is deferred to a future
+    milestone once CI VM infrastructure is established.
+
+*** Key Source Files
+    - flake.nix - Bundler inputs and outputs
+    - nix/packages.nix - agent-harbor derivation (input to bundlers)
+
+** M2: Linux Package Installation Testing (Containers)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Test package installation in Docker/Incus containers. This provides fast,
+   reproducible testing without the complexity of VM provisioning in CI.
+
+   *Addresses:* REQ-TST1, REQ-TST2, REQ-TST3, REQ-TST4, REQ-TST6
+
+*** Deliverables
+    - [ ] Create test script for .deb installation in Ubuntu container
+    - [ ] Create test script for .rpm installation in Fedora container
+    - [ ] Create test script for AppImage in Ubuntu container
+    - [ ] Test ~ah --version~ and ~ah webui~ smoke test in each container
+    - [ ] Integrate container tests into CI
+    - [ ] Test uninstall leaves no orphaned files
+
+*** Verification
+    - test_name: e2e_deb_install_ubuntu_container
+      description: Install .deb in Ubuntu 24.04 container, verify ah --version works
+      status: pending
+
+    - test_name: e2e_rpm_install_fedora_container
+      description: Install .rpm in Fedora 40 container, verify ah --version works
+      status: pending
+
+    - test_name: e2e_appimage_ubuntu_container
+      description: Run AppImage in Ubuntu container (no Nix), verify functionality
+      status: pending
+
+    - test_name: e2e_deb_uninstall_clean
+      description: Verify apt remove agent-harbor leaves no orphaned files
+      status: pending
+
+    - test_name: e2e_webui_smoke_test
+      description: Verify ah webui serves index.html in container
+      status: pending
+
+*** Implementation Details
+    *Container test script example:*
+    #+begin_src bash
+    #!/bin/bash
+    # scripts/test-deb-install.sh
+    set -e
+
+    DEB_PATH="$1"
+    docker run --rm -v "$DEB_PATH:/pkg/agent-harbor.deb" ubuntu:24.04 bash -c '
+      set -e
+      dpkg -i /pkg/agent-harbor.deb || apt-get install -f -y
+      ah --version
+      # Smoke test webui (background, then curl)
+      ah webui &
+      sleep 2
+      curl -s http://localhost:3000 | grep -q "Agent Harbor"
+      # Test uninstall
+      apt-get remove -y agent-harbor
+      ! command -v ah  # Should not exist after removal
+    '
+    #+end_src
+
+    *AppImage testing note:*
+    AppImage requires FUSE. In Docker, use ~--privileged~ or ~--device /dev/fuse~.
+    Incus containers have better FUSE support out of the box.
+
+    *Future: VM-based testing*
+    Full VM testing (using ~nix/vm-recipes~) is deferred until CI VM infrastructure
+    is established. VMs provide more realistic testing (systemd, networking, etc.)
+    but require more setup.
+
+** M3: APT/YUM Repository Setup
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Set up hosted package repositories for automatic updates via standard package managers.
+   Repositories are static files hosted on Cloudflare (no third-party package services).
+
+   *Addresses:* REQ-IM2, REQ-LNX1, REQ-LNX2, REQ-LNX3, REQ-LNX6
+
+*** Deliverables
+    - [ ] Generate GPG key pair for package signing (store in GitHub Secrets)
+    - [ ] Create ~scripts/build-apt-repo.sh~ to generate APT repository structure
+    - [ ] Create ~scripts/build-yum-repo.sh~ to generate YUM repository structure
+    - [ ] Create ~scripts/upload-repo-cloudflare.sh~ for Cloudflare deployment
+    - [ ] Justfile targets: ~just build-apt-repo~, ~just build-yum-repo~, ~just upload-repos~
+    - [ ] Configure Cloudflare Pages/R2 for ~apt.agent-harbor.com~ and ~yum.agent-harbor.com~
+    - [ ] GitHub Actions workflow to update repos on tag push
+    - [ ] Test: ~apt update && apt install agent-harbor~ works
+    - [ ] Test: ~yum install agent-harbor~ works
+
+*** Verification
+    - test_name: e2e_apt_repo_install
+      description: Add repo, apt update, apt install agent-harbor in container
+      status: pending
+
+    - test_name: e2e_yum_repo_install
+      description: Add repo, yum install agent-harbor in container
+      status: pending
+
+    - test_name: e2e_apt_upgrade
+      description: Install old version, apt upgrade to new version
+      status: pending
+
+    - test_name: verify_repo_gpg_signatures
+      description: Verify all packages and metadata are properly GPG-signed
+      status: pending
+
+*** Implementation Details
+    *Hosting: Cloudflare (static files)*
+    - Use Cloudflare Pages or R2 for hosting
+    - Full control, no vendor lock-in for package management
+    - Fast global CDN distribution
+
+    *APT repository generation (~reprepro~):*
+    #+begin_src bash
+    #!/bin/bash
+    # scripts/build-apt-repo.sh
+    set -e
+
+    REPO_DIR="dist/apt-repo"
+    mkdir -p "$REPO_DIR/conf"
+
+    # reprepro configuration
+    cat > "$REPO_DIR/conf/distributions" <<EOF
+    Origin: Agent Harbor
+    Label: Agent Harbor
+    Codename: stable
+    Architectures: amd64 arm64
+    Components: main
+    Description: Agent Harbor APT Repository
+    SignWith: ${GPG_KEY_ID}
+    EOF
+
+    # Add packages to repository
+    for deb in dist/packages/*.deb; do
+      reprepro -b "$REPO_DIR" includedeb stable "$deb"
+    done
+
+    echo "APT repository built in $REPO_DIR"
+    #+end_src
+
+    *YUM repository generation (~createrepo~):*
+    #+begin_src bash
+    #!/bin/bash
+    # scripts/build-yum-repo.sh
+    set -e
+
+    REPO_DIR="dist/yum-repo"
+    mkdir -p "$REPO_DIR/packages"
+
+    # Copy RPMs
+    cp dist/packages/*.rpm "$REPO_DIR/packages/"
+
+    # Generate repository metadata
+    createrepo_c "$REPO_DIR"
+
+    # Sign repository metadata
+    gpg --detach-sign --armor "$REPO_DIR/repodata/repomd.xml"
+
+    echo "YUM repository built in $REPO_DIR"
+    #+end_src
+
+    *Cloudflare upload:*
+    #+begin_src bash
+    #!/bin/bash
+    # scripts/upload-repo-cloudflare.sh
+    set -e
+
+    # Option 1: Cloudflare Pages (via Wrangler)
+    # wrangler pages deploy dist/apt-repo --project-name=apt-agent-harbor
+
+    # Option 2: Cloudflare R2 (via rclone or AWS CLI with S3-compatible endpoint)
+    rclone sync dist/apt-repo r2:apt-agent-harbor --config=cloudflare-r2.conf
+    rclone sync dist/yum-repo r2:yum-agent-harbor --config=cloudflare-r2.conf
+
+    echo "Repositories uploaded to Cloudflare"
+    #+end_src
+
+    *GitHub Actions integration:*
+    The release workflow (triggered on ~v*~ tags) will:
+    1. Build packages (M1)
+    2. Generate APT/YUM repositories
+    3. Upload to Cloudflare using ~CLOUDFLARE_API_TOKEN~ secret
+
+    *Repository URLs:*
+    - APT: ~deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main~
+    - YUM: ~https://yum.agent-harbor.com/stable/$basearch~
+
+    *GPG key distribution:*
+    - Public key hosted at ~https://apt.agent-harbor.com/gpg-key.asc~
+    - Install script (M4) fetches and installs the key automatically
+
+** M4: Install Script (curl | sh)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Create website install script that sets up the package repository and installs Agent Harbor.
+
+   *Addresses:* REQ-IM1, REQ-LNX4, REQ-LNX5
+
+*** Deliverables
+    - [ ] Write ~install.sh~ script with distribution detection
+    - [ ] Support Ubuntu/Debian (apt), Fedora/RHEL/CentOS (yum/dnf), Alpine (apk)
+    - [ ] Add GPG key and repository configuration
+    - [ ] Install agent-harbor package
+    - [ ] Host script at ~https://get.agent-harbor.com/install.sh~
+    - [ ] Fallback to direct binary download if package manager unavailable
+    - [ ] Document manual installation steps in case users don't trust curl|sh
+
+*** Verification
+    - test_name: e2e_install_script_ubuntu
+      description: Run install.sh on fresh Ubuntu, verify installation
+      status: pending
+
+    - test_name: e2e_install_script_fedora
+      description: Run install.sh on fresh Fedora, verify installation
+      status: pending
+
+    - test_name: e2e_install_script_alpine
+      description: Run install.sh on Alpine container, verify installation
+      status: pending
+
+    - test_name: e2e_install_script_sudo_escalation
+      description: Run install.sh as non-root user with sudo, verify privilege escalation works
+      status: pending
+
+    - test_name: e2e_install_script_no_sudo_error
+      description: Run install.sh as non-root without sudo, verify clean error message
+      status: pending
+
+*** Implementation Details
+    Script structure (based on [[https://gist.github.com/btm/6700524][best practices]]):
+    #+begin_src bash
+    #!/bin/sh
+    set -eu
+
+    # Privilege escalation helper
+    SUDO=""
+    setup_sudo() {
+        if [ "$(id -u)" -ne 0 ]; then
+            if command -v sudo >/dev/null 2>&1; then
+                SUDO="sudo"
+                echo "This script requires root privileges. You may be prompted for your password."
+                # Verify sudo works before proceeding
+                if ! $SUDO -v >/dev/null 2>&1; then
+                    echo "Error: sudo authentication failed" >&2
+                    exit 1
+                fi
+            else
+                echo "Error: This script must be run as root or with sudo available" >&2
+                exit 1
+            fi
+        fi
+    }
+
+    main() {
+        setup_sudo
+        detect_os
+        detect_arch
+        install_prerequisites  # curl, gpg (uses $SUDO)
+        add_gpg_key            # writes to /etc/apt/keyrings (uses $SUDO)
+        add_repository         # writes to /etc/apt/sources.list.d (uses $SUDO)
+        install_package        # apt/yum install (uses $SUDO)
+        verify_installation    # runs as user, no sudo needed
+        print_next_steps
+    }
+
+    # Example of using $SUDO in privileged operations
+    install_package() {
+        case "$OS" in
+            debian|ubuntu)
+                $SUDO apt-get update
+                $SUDO apt-get install -y agent-harbor
+                ;;
+            fedora|rhel|centos)
+                $SUDO dnf install -y agent-harbor
+                ;;
+            alpine)
+                $SUDO apk add agent-harbor
+                ;;
+        esac
+    }
+
+    # Wrap in function to prevent partial execution
+    main "$@"
+    #+end_src
+
+    Key security considerations:
+    - Use HTTPS only
+    - GPG-sign packages (repository handles this)
+    - Wrap script in functions to prevent partial execution issues
+    - Provide manual installation alternative in docs
+    - Check for root/sudo before attempting privileged operations
+    - Verify sudo authentication works before proceeding
+
+** M5: Docker Image
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Create Docker image for server deployments and CI pipelines.
+
+   *Addresses:* REQ-IM5, REQ-TST8
+
+*** Deliverables
+    - [ ] Add ~docker-image~ output to flake.nix using ~dockerTools.buildImage~
+    - [ ] Include ah, ah-fs-snapshots-daemon in image
+    - [ ] Publish to GitHub Container Registry (ghcr.io)
+    - [ ] Support both amd64 and arm64 architectures (multi-arch manifest)
+    - [ ] Document Docker usage in README
+    - [ ] Create docker-compose example for common use cases
+    - [ ] Add ~just build-docker~ target for local testing
+
+*** Verification
+    - test_name: verify_docker_ah_version
+      description: docker run ghcr.io/blocksense-network/agent-harbor ah --version
+      status: pending
+
+    - test_name: verify_docker_ah_webui
+      description: docker run with port mapping, curl localhost verifies webui
+      status: pending
+
+    - test_name: verify_docker_multi_arch
+      description: Image works on both amd64 and arm64
+      status: pending
+
+*** Implementation Details
+
+    *WARNING: Nix binary portability*
+
+    Binaries built by Nix link against glibc in ~/nix/store/...~ and have a
+    hardcoded ELF interpreter path. Copying them to a standard Debian container
+    will fail with "No such file or directory" because the Nix-specific dynamic
+    loader is missing.
+
+    *Solution: Use Nix ~dockerTools~ to build the image*
+
+    Instead of a multi-stage Dockerfile, use Nix's ~dockerTools.buildImage~ which
+    correctly includes all required Nix store paths in the image layers.
+
+    #+begin_src nix
+    # In flake.nix packages output
+    packages.${system}.docker-image = pkgs.dockerTools.buildImage {
+      name = "agent-harbor";
+      tag = "latest";
+
+      copyToRoot = pkgs.buildEnv {
+        name = "image-root";
+        paths = [ self.packages.${system}.agent-harbor ];
+        pathsToLink = [ "/bin" ];
+      };
+
+      config = {
+        Cmd = [ "/bin/ah" ];
+        ExposedPorts = {
+          "3000/tcp" = {};  # webui port
+        };
+        Env = [
+          "PATH=/bin"
+        ];
+      };
+    };
+    #+end_src
+
+    Build and load the image:
+    #+begin_src bash
+    nix build .#docker-image
+    docker load < result
+    docker run -it agent-harbor --version
+    #+end_src
+
+    *Alternative: Static musl binary*
+
+    For minimal image size, build a fully static binary using musl:
+    #+begin_src nix
+    packages.${system}.ah-static = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
+      # ... builds with musl, no dynamic linking
+    };
+    #+end_src
+    This produces a binary that can run in ~scratch~ or ~alpine~ containers
+    without any runtime dependencies.
+
+    *Multi-arch support:*
+    - Build separate images for amd64 and arm64 using Nix cross-compilation
+    - Push as multi-arch manifest to ghcr.io
+    - Or use ~dockerTools.buildMultiArchImage~ if available
+
+    Publish via GitHub Actions on release tag.
+
+** M6: macOS App Bundle Build Pipeline
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Define and implement the complete build pipeline for creating the macOS app bundle
+   with all components: Electron GUI, CLI binaries, sandbox-tools, and system extensions
+   (EndpointSecurity, FSKit). This is a complex packaging task requiring careful
+   orchestration of builds, code signing, and electron-builder configuration.
+
+   *Addresses:* REQ-CI2, REQ-PC1, REQ-PC2, REQ-PC3, REQ-PC7, REQ-MAC1, REQ-MAC7
+
+*** Deliverables
+    - [ ] Implement ~scripts/bundle-macos-tools.sh~ using install_name_tool approach
+    - [ ] Build system extensions (.systemextension bundles)
+    - [ ] Create ~scripts/build-macos-bundle.sh~ orchestrating the full pipeline
+    - [ ] Build ~ah~ CLI for target architecture (aarch64 or x86_64)
+    - [ ] Build ~ah-fs-snapshots-daemon~ for target architecture
+    - [ ] Configure electron-builder with ~afterPack~ hook for system extensions
+    - [ ] Configure custom ~sign~ function for correct signing order
+    - [ ] Create Justfile targets: ~just build-macos-cli~, ~just build-macos-bundle~
+    - [ ] *DEV SHELL:* Enable fixed sandbox-tools in Nix dev shell on macOS
+    - [ ] Document the complete build pipeline in ~docs/macOS-Build-Pipeline.md~
+
+*** Verification
+    - test_name: verify_ah_binary_runs
+      description: Built ah binary runs on target architecture
+      status: pending
+
+    - test_name: verify_sandbox_tools_portable
+      description: sandbox-tools run on clean macOS without Nix installed
+      status: pending
+
+    - test_name: verify_sandbox_tools_no_nix_store_strings
+      description: Scan relocated binaries for /nix/store strings, fail if found
+      status: pending
+
+    - test_name: verify_sandbox_tools_functional
+      description: Run each tool after fixup (bash --version, git --version, etc.)
+      status: pending
+
+    - test_name: verify_bundle_contains_all_components
+      description: App bundle contains Electron, CLI, sandbox-tools, and system extensions
+      status: pending
+
+    - test_name: verify_sysext_in_correct_location
+      description: System extensions are in Contents/Library/SystemExtensions/
+      status: pending
+
+    - test_name: verify_devshell_uses_fixed_sandbox_tools
+      description: Nix dev shell on macOS uses relocated sandbox-tools (no /nix/store paths in runtime)
+      status: pending
+
+*** Implementation Details
+
+    *Complete Build Pipeline:*
+
+    #+begin_src bash
+    #!/bin/bash
+    # scripts/build-macos-bundle.sh
+    # Builds for the current architecture (x86_64 or aarch64)
+    # CI runs this separately for each arch, producing arch-specific .dmg files
+
+    set -e
+    ARCH=$(uname -m)  # x86_64 or arm64
+    RUST_TARGET="${ARCH}-apple-darwin"
+    if [[ "$ARCH" == "arm64" ]]; then
+      RUST_TARGET="aarch64-apple-darwin"
+    fi
+    BUNDLE_DIR="electron-app/dist/mac/Agent Harbor.app"
+
+    # Step 1: Build CLI binaries for current architecture
+    echo "Building CLI binaries for $RUST_TARGET..."
+    cargo build --release --target="$RUST_TARGET" -p ah-cli
+    cargo build --release --target="$RUST_TARGET" -p ah-fs-snapshots-daemon
+
+    # Step 2: Copy binaries to electron resources
+    mkdir -p electron-app/resources/cli
+    cp "target/$RUST_TARGET/release/ah" electron-app/resources/cli/
+    cp "target/$RUST_TARGET/release/ah-fs-snapshots-daemon" electron-app/resources/cli/
+
+    # Step 3: Bundle relocatable sandbox-tools (for interpose mode)
+    # Builds from Nix, then fixes paths with install_name_tool to make portable
+    echo "Bundling relocatable sandbox-tools..."
+    scripts/bundle-macos-tools.sh electron-app/resources/cli/sandbox-tools
+
+    # Step 4: Build webui (if not already embedded in ah binary)
+    echo "Building webui..."
+    (cd webui/app && yarn build)
+
+    # Step 5: Build Electron app with electron-builder
+    echo "Building Electron app..."
+    (cd electron-app && yarn build)
+
+    echo "Bundle complete: $BUNDLE_DIR"
+    #+end_src
+
+    *electron-builder.yml configuration:*
+
+    Per [[https://www.electron.build/mac.html][electron-builder macOS docs]] and [[https://developer.apple.com/library/archive/technotes/tn2206/_index.html][Apple TN2206]], system extensions
+    require special handling:
+
+    #+begin_src yaml
+    # electron-app/electron-builder.yml
+    mac:
+      target:
+        - target: dmg
+          arch:
+            - x64
+            - arm64
+      hardenedRuntime: true
+      gatekeeperAssess: false
+      entitlements: build/entitlements.mac.plist
+      entitlementsInherit: build/entitlements.mac.inherit.plist
+
+      # CLI binaries go to Contents/Resources/cli/
+      extraResources:
+        - from: "resources/cli"
+          to: "cli"
+          filter:
+            - "**/*"
+
+      # System extensions go to Contents/Library/SystemExtensions/
+      # Must be placed via afterPack hook (see below)
+
+    # Use custom afterPack to place system extensions
+    afterPack: "./scripts/electron-after-pack.js"
+
+    # Use custom sign function for correct signing order
+    # System extensions must be signed BEFORE main app (inside-out)
+    sign: "./scripts/electron-custom-sign.js"
+    #+end_src
+
+    *afterPack hook (place system extensions):*
+
+    #+begin_src javascript
+    // scripts/electron-after-pack.js
+    const fs = require('fs');
+    const path = require('path');
+
+    exports.default = async function(context) {
+      const appPath = context.appOutDir;
+      const contentsPath = path.join(appPath, 'Agent Harbor.app', 'Contents');
+
+      // Create SystemExtensions directory
+      const sysextDir = path.join(contentsPath, 'Library', 'SystemExtensions');
+      fs.mkdirSync(sysextDir, { recursive: true });
+
+      // Copy system extension bundles
+      const extensions = [
+        'AgentHarborES.systemextension',    // EndpointSecurity
+        'AgentHarborFS.systemextension',    // FSKit
+      ];
+
+      for (const ext of extensions) {
+        const src = path.join('build', 'systemextensions', ext);
+        const dst = path.join(sysextDir, ext);
+        if (fs.existsSync(src)) {
+          fs.cpSync(src, dst, { recursive: true });
+          console.log(`Copied ${ext} to ${sysextDir}`);
+        }
+      }
+    };
+    #+end_src
+
+    *Custom sign function (inside-out signing order):*
+
+    Per [[https://developer.apple.com/library/archive/technotes/tn2206/_index.html][Apple TN2206]]: "Sign from the inside out. If A depends on B, sign B
+    before you sign A." Do NOT use ~--deep~.
+
+    #+begin_src javascript
+    // scripts/electron-custom-sign.js
+    const { execSync } = require('child_process');
+    const path = require('path');
+    const fs = require('fs');
+
+    exports.default = async function(context) {
+      const appPath = context.path;
+      const identity = process.env.CSC_NAME || 'Developer ID Application';
+      const entitlements = context.options.entitlements;
+      const entitlementsInherit = context.options.entitlementsInherit;
+
+      function codesign(target, ent = entitlementsInherit) {
+        console.log(`Signing: ${target}`);
+        execSync(`codesign --force --options runtime --timestamp ` +
+                 `--entitlements "${ent}" --sign "${identity}" "${target}"`,
+                 { stdio: 'inherit' });
+      }
+
+      // 1. Sign system extensions FIRST (innermost)
+      const sysextDir = path.join(appPath, 'Contents', 'Library', 'SystemExtensions');
+      if (fs.existsSync(sysextDir)) {
+        for (const ext of fs.readdirSync(sysextDir)) {
+          if (ext.endsWith('.systemextension')) {
+            // System extensions need their own entitlements
+            const sysextEntitlements = `build/entitlements.${ext.replace('.systemextension', '')}.plist`;
+            codesign(path.join(sysextDir, ext), sysextEntitlements);
+          }
+        }
+      }
+
+      // 2. Sign CLI binaries
+      const cliDir = path.join(appPath, 'Contents', 'Resources', 'cli');
+      if (fs.existsSync(cliDir)) {
+        for (const bin of fs.readdirSync(cliDir)) {
+          const binPath = path.join(cliDir, bin);
+          if (fs.statSync(binPath).isFile()) {
+            codesign(binPath);
+          }
+        }
+        // Sign sandbox-tools
+        const toolsDir = path.join(cliDir, 'sandbox-tools');
+        if (fs.existsSync(toolsDir)) {
+          // Sign libs first, then bins
+          const libDir = path.join(toolsDir, 'lib');
+          if (fs.existsSync(libDir)) {
+            for (const lib of fs.readdirSync(libDir)) {
+              codesign(path.join(libDir, lib));
+            }
+          }
+          const binDir = path.join(toolsDir, 'bin');
+          if (fs.existsSync(binDir)) {
+            for (const bin of fs.readdirSync(binDir)) {
+              codesign(path.join(binDir, bin));
+            }
+          }
+        }
+      }
+
+      // 3. Sign frameworks (if any)
+      const frameworksDir = path.join(appPath, 'Contents', 'Frameworks');
+      if (fs.existsSync(frameworksDir)) {
+        for (const fw of fs.readdirSync(frameworksDir)) {
+          if (fw.endsWith('.framework')) {
+            codesign(path.join(frameworksDir, fw));
+          }
+        }
+      }
+
+      // 4. Sign main app LAST (outermost)
+      codesign(appPath, entitlements);
+
+      console.log('Custom signing complete');
+    };
+    #+end_src
+
+    *Final app bundle structure:*
+
+    #+begin_example
+    Agent Harbor.app/
+      Contents/
+        MacOS/
+          Agent Harbor              # Electron main process
+        Resources/
+          cli/
+            ah                      # CLI binary (arch-specific)
+            ah-fs-snapshots-daemon
+            sandbox-tools/          # For interpose mode
+              bin/
+              lib/
+        Library/
+          SystemExtensions/
+            AgentHarborES.systemextension  # EndpointSecurity
+            AgentHarborFS.systemextension  # FSKit (filesystem)
+        Frameworks/
+          Electron Framework.framework
+          ...
+    #+end_example
+
+    CI builds each architecture separately, producing ~Agent-Harbor-x64.dmg~ and
+    ~Agent-Harbor-arm64.dmg~. The install script detects the user's architecture
+    and downloads the appropriate package.
+
+    *sandbox-tools purpose:*
+    The sandbox-tools (bash, coreutils, git, etc.) are required **only on macOS**
+    for the AgentFS interpose mode. When using ~DYLD_INSERT_LIBRARIES~ to inject
+    the interpose shim into SIP-protected processes, the shim needs a known-good
+    set of Unix tools available. See [[file:AgentFS/AgentFS.md][AgentFS.md]] for interpose mode details.
+
+    sandbox-tools are NOT needed on:
+    - Linux (uses ~LD_PRELOAD~ which works without workarounds)
+    - Windows (uses different injection mechanism)
+
+    *sandbox-tools portability solution:*
+
+    Nix binaries have hardcoded paths to ~/nix/store/...~ and cannot simply be
+    copied to machines without Nix. The [[https://discourse.nixos.org/t/nix-bundle-on-darwin/24481][~nix bundle~ command has known issues on Darwin]],
+    especially on Apple Silicon. Our solution is to fix the Nix-derived sandbox-tools binaries using
+    [[https://medium.com/@donblas/fun-with-rpath-otool-and-install-name-tool-e3e41ae86172][~install_name_tool~]] to rewrite ~/nix/store/...~ paths to ~@loader_path~ or
+    ~@executable_path~ relative paths, then bundle the required dylibs alongside
+    the binaries.
+
+    *Implementation:*
+
+    #+begin_src bash
+    # scripts/bundle-macos-tools.sh
+    # 1. Build sandbox-tools via Nix
+    nix build .#sandbox-tools -o ./sandbox-tools-nix
+
+    # 2. Copy binaries to bundle directory
+    mkdir -p "$BUNDLE_DIR/bin" "$BUNDLE_DIR/lib"
+    cp ./sandbox-tools-nix/bin/* "$BUNDLE_DIR/bin/"
+
+    # 3. For each binary, find dylib dependencies and fix paths
+    for bin in "$BUNDLE_DIR/bin/"*; do
+      # Get list of dylibs from /nix/store
+      otool -L "$bin" | grep '/nix/store' | awk '{print $1}' | while read dylib; do
+        dylib_name=$(basename "$dylib")
+        # Copy dylib to bundle
+        cp "$dylib" "$BUNDLE_DIR/lib/$dylib_name"
+        # Rewrite path in binary
+        install_name_tool -change "$dylib" "@loader_path/../lib/$dylib_name" "$bin"
+      done
+    done
+
+    # 4. Recursively fix dylib dependencies (dylibs that depend on other dylibs)
+    # ... (similar loop for dylibs in $BUNDLE_DIR/lib/)
+
+    # 5. Verify no /nix/store paths remain in binaries
+    echo "Scanning for residual /nix/store paths..."
+    FAILED=0
+    for file in "$BUNDLE_DIR/bin/"* "$BUNDLE_DIR/lib/"*; do
+      if strings "$file" | grep -q '/nix/store'; then
+        echo "ERROR: $file contains /nix/store paths:"
+        strings "$file" | grep '/nix/store' | head -5
+        FAILED=1
+      fi
+    done
+    if [ "$FAILED" -eq 1 ]; then
+      echo "FATAL: Residual /nix/store paths found. These will cause runtime failures."
+      exit 1
+    fi
+
+    # 6. Functional verification - run each tool
+    echo "Verifying tools are functional..."
+    "$BUNDLE_DIR/bin/bash" --version || { echo "ERROR: bash failed"; exit 1; }
+    "$BUNDLE_DIR/bin/git" --version || { echo "ERROR: git failed"; exit 1; }
+    "$BUNDLE_DIR/bin/ls" --version || { echo "ERROR: coreutils failed"; exit 1; }
+    echo "All sandbox-tools verified successfully."
+    #+end_src
+
+    *Handling residual /nix/store strings:*
+
+    If the scan finds hardcoded paths (e.g., in git's compiled-in config paths),
+    options include:
+    - Use ~sed~ or binary patching to replace paths (fragile, may break signatures)
+    - Build the tools with ~--prefix~ pointing to a relative or placeholder path
+    - Use environment variables at runtime to override compiled-in paths
+    - Accept the limitation and document which tools have reduced functionality
+
+    *Dev shell integration:*
+
+    To ensure developers test the same binary configuration as end users, the
+    Nix dev shell on macOS should use the relocated sandbox-tools instead of
+    the native Nix paths. This catches path-related issues during development.
+
+    #+begin_src nix
+    # In flake.nix devShell for darwin
+    devShells.${system}.default = pkgs.mkShell {
+      # ... other inputs ...
+      shellHook = ''
+        # On macOS, use relocated sandbox-tools to match production behavior
+        if [[ "$(uname)" == "Darwin" ]]; then
+          # Build relocated sandbox-tools if not present
+          if [[ ! -d ".sandbox-tools-relocated" ]]; then
+            echo "Building relocated sandbox-tools for dev testing..."
+            scripts/bundle-macos-tools.sh .sandbox-tools-relocated
+          fi
+          export AH_SANDBOX_TOOLS_DIR="$PWD/.sandbox-tools-relocated"
+        fi
+      '';
+    };
+    #+end_src
+
+    The ~.sandbox-tools-relocated~ directory should be added to ~.gitignore~.
+    This ensures all local testing exercises the same code paths as the
+    distributed application.
+
+    *ACTION REQUIRED:* Implement ~scripts/bundle-macos-tools.sh~ and integrate
+    into the Nix dev shell before M6 implementation begins.
+
+*** Key Source Files
+    - electron-app/electron-builder.yml - Packaging configuration
+    - nix/packages.nix - sandbox-tools Nix derivation
+
+** M7: macOS DMG Assembly and Distribution
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Assemble the final .dmg installer from the built app bundle. Configure
+   electron-builder to produce a properly structured DMG with drag-to-Applications
+   instructions.
+
+   Based on [[https://tailscale.com/kb/1065/macos-variants][Tailscale's standalone variant]], we use a .dmg (not .pkg) since system
+   extensions are managed by the app at runtime via SystemExtensions framework.
+
+   *Addresses:* REQ-IM6, REQ-MAC1, REQ-MAC2, REQ-MAC5, REQ-MAC6, REQ-PC6, REQ-TST7
+
+*** Deliverables
+    - [ ] Configure DMG appearance (background image, icon positions, Applications alias)
+    - [ ] First-launch helper: create ~/usr/local/bin/ah~ symlink (with user consent)
+    - [ ] Create DMG background image with drag-to-Applications instructions
+    - [ ] Test DMG opens correctly and app installs to /Applications
+    - [ ] Verify app launches from /Applications (required for system extensions)
+
+*** Verification
+    - test_name: verify_dmg_mounts_correctly
+      description: DMG mounts and shows app with Applications alias
+      status: pending
+
+    - test_name: verify_app_bundle_structure
+      description: Installed app has correct structure (CLI in Resources/cli/)
+      status: pending
+
+    - test_name: verify_macos_app_launches
+      description: Install app, verify it launches without errors
+      status: pending
+
+    - test_name: verify_cli_symlink_works
+      description: After first launch, verify /usr/local/bin/ah works
+      status: pending
+
+*** Implementation Details
+    *Final app bundle structure* (assembled by M6, packaged by M7):
+
+    #+begin_example
+    Agent Harbor.app/
+      Contents/
+        MacOS/
+          Agent Harbor          # Electron main process
+        Resources/
+          cli/
+            ah                  # CLI binary (arch-specific)
+            ah-fs-snapshots-daemon
+            sandbox-tools/      # For interpose mode (bash, coreutils, git)
+        Library/
+          SystemExtensions/     # (Future: FSKit, ES extensions)
+    #+end_example
+
+    *electron-builder DMG configuration:*
+
+    #+begin_src yaml
+    dmg:
+      contents:
+        - x: 130
+          y: 220
+        - x: 410
+          y: 220
+          type: link
+          path: /Applications
+      background: build/dmg-background.png
+      window:
+        width: 540
+        height: 380
+    #+end_src
+
+    *CLI symlink creation (first-launch):*
+    - Electron main process checks if ~/usr/local/bin/ah~ exists
+    - If not, shows dialog asking user permission to create symlink
+    - Uses ~osascript~ with admin privileges to create symlink:
+      ~ln -sf "/Applications/Agent Harbor.app/Contents/Resources/cli/ah" /usr/local/bin/ah~
+    - Stores preference to not ask again
+
+*** Key Source Files
+    - electron-app/electron-builder.yml - DMG configuration
+    - electron-app/src/main/index.ts - First-launch CLI setup
+
+** M8: macOS Code Signing and Notarization
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement code signing and notarization for macOS distribution.
+
+   *Addresses:* REQ-MAC3, REQ-MAC4, REQ-CI4
+
+*** Deliverables
+    - [ ] Obtain Apple Developer ID Application certificate
+    - [ ] Obtain Apple Developer ID Installer certificate (for future .pkg if needed)
+    - [ ] Create entitlements.plist with required permissions
+    - [ ] Configure electron-builder for code signing
+    - [ ] Implement afterSign hook for notarization
+    - [ ] Store credentials securely in CI (GitHub Secrets)
+    - [ ] Test signed app passes Gatekeeper
+
+*** Verification
+    - test_name: verify_code_signature_valid
+      description: codesign --verify returns success for app bundle
+      status: pending
+
+    - test_name: verify_notarization_success
+      description: spctl --assess returns accepted for app bundle
+      status: pending
+
+    - test_name: verify_gatekeeper_allows_launch
+      description: App launches without Gatekeeper warning on fresh Mac
+      status: pending
+
+*** Implementation Details
+    Signing order (innermost to outermost):
+    1. Sign helper binaries (ah, sandbox-tools)
+    2. Sign frameworks and plugins
+    3. Sign system extensions (if present)
+    4. Sign main app bundle
+    5. Notarize complete app
+    6. Staple notarization ticket
+
+    CI secrets required:
+    - ~APPLE_ID~ - Apple Developer account email
+    - ~APPLE_APP_SPECIFIC_PASSWORD~ - Generated from appleid.apple.com
+    - ~APPLE_TEAM_ID~ - Team ID from developer portal
+    - ~CSC_LINK~ - Base64-encoded .p12 certificate
+    - ~CSC_KEY_PASSWORD~ - Certificate password
+
+** M9: macOS System Extensions Build
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Build the FSKit and EndpointSecurity system extensions. These are built separately
+   from the Electron app and integrated via the M6 ~afterPack~ hook. System extensions
+   require special entitlements that must be requested from Apple.
+
+   *Addresses:* REQ-PC7, REQ-MAC1, REQ-MAC7
+
+*** Deliverables
+    - [ ] Request ~com.apple.developer.endpoint-security.client~ entitlement from Apple
+    - [ ] Request ~com.apple.developer.fskit.container~ entitlement from Apple
+    - [ ] Create Xcode project for EndpointSecurity system extension
+    - [ ] Create Xcode project for FSKit system extension
+    - [ ] Build ~AgentHarborES.systemextension~ bundle
+    - [ ] Build ~AgentHarborFS.systemextension~ bundle
+    - [ ] Create entitlements files for each extension
+    - [ ] Implement SystemExtensions framework activation in Electron main process
+    - [ ] Handle user consent flow for extension installation
+    - [ ] Create Justfile targets: ~just build-sysext~
+
+*** Verification
+    - test_name: verify_sysext_bundles_built
+      description: System extension .systemextension bundles are created
+      status: pending
+
+    - test_name: verify_sysext_entitlements
+      description: Extensions have correct entitlements embedded
+      status: pending
+
+    - test_name: verify_sysext_activates
+      description: System extension activates successfully on macOS
+      status: pending
+
+    - test_name: verify_sysext_deactivates
+      description: System extension deactivates when app removed
+      status: pending
+
+*** Implementation Details
+    Per [[https://developer.apple.com/documentation/systemextensions/installing-system-extensions-and-drivers][Apple documentation]] and [[https://developer.apple.com/system-extensions/][System Extensions overview]]:
+
+    *System extension characteristics:*
+    - Live in ~Contents/Library/SystemExtensions/~ in the app bundle
+    - Are activated at runtime via ~OSSystemExtensionRequest~
+    - Require user consent on first activation (System Preferences prompt)
+    - Are automatically removed when containing app is deleted
+    - Do NOT require a .pkg installer
+    - App must be in ~/Applications~ for installation to work
+
+    *Entitlements required:*
+
+    #+begin_src xml
+    <!-- build/entitlements.AgentHarborES.plist (EndpointSecurity) -->
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "...">
+    <plist version="1.0">
+    <dict>
+      <key>com.apple.developer.endpoint-security.client</key>
+      <true/>
+      <key>com.apple.developer.team-identifier</key>
+      <string>$(DEVELOPMENT_TEAM)</string>
+      <key>com.apple.security.application-groups</key>
+      <array>
+        <string>$(TeamIdentifierPrefix)com.agentharbor</string>
+      </array>
+    </dict>
+    </plist>
+    #+end_src
+
+    *Activation flow in Electron main process:*
+
+    #+begin_src swift
+    // Called from Electron via native module
+    import SystemExtensions
+
+    class ExtensionManager: NSObject, OSSystemExtensionRequestDelegate {
+        func activateExtension(identifier: String) {
+            let request = OSSystemExtensionRequest.activationRequest(
+                forExtensionWithIdentifier: identifier,
+                queue: .main
+            )
+            request.delegate = self
+            OSSystemExtensionManager.shared.submitRequest(request)
+        }
+
+        func request(_ request: OSSystemExtensionRequest,
+                     didFinishWithResult result: OSSystemExtensionRequest.Result) {
+            // Handle success
+        }
+
+        func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
+            // User must approve in System Preferences > Security & Privacy
+        }
+    }
+    #+end_src
+
+    *Build integration:*
+    - System extensions are built via Xcode (separate from Electron build)
+    - Output placed in ~build/systemextensions/~
+    - M6 ~afterPack~ hook copies them to ~Contents/Library/SystemExtensions/~
+    - M6 custom sign function signs them before main app (inside-out order)
+
+
+** M10: Homebrew Formula
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Create Homebrew formula for CLI-only installation on macOS.
+
+   *Addresses:* REQ-IM7
+
+*** Deliverables
+    - [ ] Create Homebrew formula (downloads release binary)
+    - [ ] Submit to homebrew-core or create blocksense-network/homebrew-tap
+    - [ ] Include shell completions in formula
+    - [ ] Test installation via ~brew install agent-harbor~
+    - [ ] Document Homebrew installation in README
+
+*** Verification
+    - test_name: verify_homebrew_install
+      description: brew install agent-harbor succeeds
+      status: pending
+
+    - test_name: verify_homebrew_ah_webui
+      description: ah webui works after Homebrew installation
+      status: pending
+
+*** Implementation Details
+    Formula downloads pre-built binary from GitHub Releases.
+    #+begin_src ruby
+    class AgentHarbor < Formula
+      desc "AI coding agent orchestration platform"
+      homepage "https://agent-harbor.com"
+      url "https://github.com/blocksense-network/agent-harbor/releases/download/v#{version}/ah-macos-#{Hardware::CPU.arch}.tar.gz"
+      sha256 "..."
+
+      def install
+        bin.install "ah"
+        bin.install "ah-fs-snapshots-daemon"
+        bash_completion.install "completions/ah.bash"
+        zsh_completion.install "completions/_ah"
+      end
+    end
+    #+end_src
+
+** M11: CI/CD Release Pipeline
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Automate building and publishing all packages on release.
+
+   *Addresses:* REQ-CI1, REQ-CI2, REQ-CI3, REQ-CI4, REQ-CI5
+
+*** Deliverables
+    - [ ] GitHub Actions workflow: build all artifacts on tag push
+    - [ ] Build matrix: Linux (x86_64, aarch64), macOS (x86_64, aarch64)
+    - [ ] Generate .deb, .rpm, AppImage via Nix bundlers
+    - [ ] Build and sign macOS .dmg
+    - [ ] Build Docker image (multi-arch)
+    - [ ] Upload all artifacts to GitHub Releases
+    - [ ] Update APT/YUM repositories
+    - [ ] Update Homebrew formula
+    - [ ] Generate release notes from conventional commits
+
+*** Verification
+    - test_name: verify_release_builds_all_platforms
+      description: Tag push triggers successful builds for all platforms
+      status: pending
+
+    - test_name: verify_release_artifacts_uploaded
+      description: All expected artifacts appear in GitHub Release
+      status: pending
+
+    - test_name: verify_apt_repo_updated
+      description: New version appears in APT repository after release
+      status: pending
+
+*** Implementation Details
+    Release workflow triggers on ~v*~ tags:
+    1. Build webui (cached)
+    2. Build Rust binaries for each platform
+    3. Generate packages via Nix bundlers
+    4. Build macOS .dmg (on macOS runner)
+    5. Build Docker image
+    6. Sign and notarize macOS app
+    7. Upload to GitHub Releases
+    8. Update package repositories (APT/YUM)
+    9. Update Homebrew formula
+
+*** Key Source Files
+    - .github/workflows/ci.yml - Current CI workflow
+
+** M12: Windows Installer (Future)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Create Windows installers (NSIS .exe and MSI) that include CLI tools.
+   This milestone is tracked in detail in [[file:Windows.Release.status.md][Windows.Release.status.md]].
+
+   *Addresses:* REQ-IM8
+
+*** Deliverables
+    - [ ] W1: Windows development environment bootstrap (see Windows.Release.status.md)
+    - [ ] W2: Cross-compilation and toolchain feasibility study
+    - [ ] W3: Windows packaging (CLI, AgentFS with WinFsp, Electron)
+    - [ ] W4: End-to-end validation (automated + manual)
+
+*** Verification
+    - test_name: verify_windows_installer_includes_cli
+      description: Verifies Windows installer includes ah.exe
+      status: pending
+
+    - test_name: verify_windows_cli_in_path
+      description: Verifies ah.exe is accessible from PATH after install
+      status: pending
+
+*** Implementation Details
+    See [[file:Windows.Release.status.md][Windows.Release.status.md]] for detailed implementation plan covering:
+    - Development environment setup (PowerShell + winget/choco)
+    - Cross-compilation from Linux/macOS vs native Windows builds
+    - WinFsp integration for AgentFS
+    - Electron packaging with Windows-specific installers
+    - Code signing with Authenticode
+
+    *Key challenges:*
+    - AgentFS: Requires WinFsp (Windows File System Proxy) instead of FUSE
+    - Code signing: Requires EV certificate or cloud HSM for SmartScreen reputation
+    - No sandbox-tools needed (macOS-specific for DYLD_INSERT_LIBRARIES workaround)
+
+*** Key Source Files
+    - specs/Public/Windows.Release.status.md - Detailed Windows release plan
+
+* References
+
+  - [[https://developer.apple.com/system-extensions/][Apple System Extensions]]
+  - [[https://developer.apple.com/documentation/systemextensions/installing-system-extensions-and-drivers][Installing System Extensions and Drivers]]
+  - [[https://tailscale.com/kb/1065/macos-variants][Tailscale macOS Variants]] - Reference for .app distribution with system extensions
+  - [[https://github.com/NixOS/bundlers][NixOS/bundlers]] - Nix-native package generation
+  - [[https://github.com/ralismark/nix-appimage][nix-appimage]] - Fast AppImage generation
+  - [[https://blog.packagecloud.io/how-to-create-debian-repository-with-reprepro/][Creating Debian repositories with reprepro]]
+  - [[https://gist.github.com/btm/6700524][Why curl | sudo bash can be acceptable]] - Install script security considerations
+  - [[https://www.electron.build/][electron-builder documentation]]
