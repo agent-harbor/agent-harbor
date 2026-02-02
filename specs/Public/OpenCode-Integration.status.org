@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones complete - full ACP and Native TUI support
+  :next_steps: Implement unified E2E pipeline test infrastructure (M12-M16)
   :last_updated: 2026-02-02
-  :current_milestone: M11
+  :current_milestone: M12
   :END:
 
 * Introduction
@@ -438,6 +438,184 @@
     - [X] Run =pre-commit run= with no issues
     - [X] Code review complete
 
+** M12: NativeTuiHarness Implementation
+   :PROPERTIES:
+   :status: planned
+   :prerequisites: M7, M8
+   :END:
+
+   Implement a new TestHarness variant that captures events via session file watcher
+   instead of ACP protocol, enabling Native TUI mode testing with the existing
+   harness matrix infrastructure.
+
+*** Deliverables
+    - [ ] Create =tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs=
+    - [ ] Implement =TestHarness= trait for =NativeTuiHarness=
+    - [ ] Launch agent in Native TUI mode (not ACP mode)
+    - [ ] Integrate =SessionFileWatcher= to capture session events
+    - [ ] Integrate =AgentOutputMatcher= to capture terminal events (optional secondary source)
+    - [ ] Convert =SessionFileEvent= to =TestEvent= for parity with other harnesses
+    - [ ] Handle prompt injection via session writer or stdin
+    - [ ] Implement proper cleanup (kill agent process, stop watchers)
+
+*** Implementation Notes
+    - Use =OpenCodeSessionWatcher= (or generic watcher via =create_watcher_for_path=)
+    - Agent is spawned with PTY for terminal output capture
+    - LLM API Proxy plays back scenario as agent makes requests
+    - Session watcher monitors session file and emits events
+    - Events converted to =TestEvent= enum for harness compatibility
+
+*** Verification
+    - test_name: test_native_tui_harness_creation
+      description: NativeTuiHarness can be instantiated for OpenCode
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/native_tui_harness.rs
+
+    - test_name: test_native_tui_harness_captures_events
+      description: Harness captures events from session file during scenario playback
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/native_tui_harness.rs
+
+** M13: Event Conversion Layer
+   :PROPERTIES:
+   :status: planned
+   :prerequisites: M12
+   :END:
+
+   Implement conversion from =SessionFileEvent= to =TestEvent= to enable
+   parity checking between Native TUI mode and ACP mode event streams.
+
+*** Deliverables
+    - [ ] Create conversion function =session_event_to_test_event()=
+    - [ ] Map =SessionEntryType::UserMessage= to =TestEvent::UserMessage=
+    - [ ] Map =SessionEntryType::AssistantMessage= to =TestEvent::AgentMessage=
+    - [ ] Map =SessionEntryType::ToolUse= to =TestEvent::ToolUse=
+    - [ ] Map =SessionEntryType::ToolResult= to =TestEvent::ToolResult=
+    - [ ] Handle edge cases (thinking blocks, errors, etc.)
+    - [ ] Add unit tests for all conversion cases
+
+*** Implementation Notes
+    - =TestEvent= is the protocol-agnostic event type used by harness matrix
+    - Conversion should preserve tool names, arguments, and results
+    - Some information loss is acceptable (timestamps, internal IDs)
+
+*** Verification
+    - test_name: test_session_event_to_test_event_user_message
+      description: User messages convert correctly
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs
+
+    - test_name: test_session_event_to_test_event_tool_use
+      description: Tool use events convert with correct tool name and args
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs
+
+** M14: Harness Matrix Integration
+   :PROPERTIES:
+   :status: planned
+   :prerequisites: M12, M13
+   :END:
+
+   Add =NativeTui= variant to =HarnessType= enum and integrate with
+   =run_harness_matrix_test()= infrastructure.
+
+*** Deliverables
+    - [ ] Add =NativeTui= variant to =HarnessType= enum in =harness_matrix.rs=
+    - [ ] Implement =HarnessType::NativeTui= in =create_harness()= factory
+    - [ ] Add platform/availability checks for Native TUI mode
+    - [ ] Update =HarnessType::all()= to include =NativeTui=
+    - [ ] Update =HarnessType::name()= to return "native-tui"
+    - [ ] Ensure =run_harness_matrix_test()= works with new harness type
+
+*** Implementation Notes
+    - Native TUI harness requires agent to support non-ACP mode
+    - Some agents may only support ACP; harness should skip gracefully
+    - Availability depends on session watcher support for agent type
+
+*** Verification
+    - test_name: test_harness_type_includes_native_tui
+      description: HarnessType::all() includes NativeTui variant
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/harness_matrix.rs
+
+    - test_name: test_native_tui_harness_in_matrix
+      description: Matrix test runs with NativeTui harness for OpenCode
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+** M15: Event Source Parity Tests
+   :PROPERTIES:
+   :status: planned
+   :prerequisites: M14
+   :END:
+
+   Implement tests that verify session watcher and output matcher produce
+   functionally equivalent events. Discrepancies indicate bugs in the
+   output matcher implementation.
+
+*** Deliverables
+    - [ ] Create parity test infrastructure in =NativeTuiHarness=
+    - [ ] Collect events from both session watcher and output matcher
+    - [ ] Implement =assert_event_source_parity()= function
+    - [ ] Define tolerance for acceptable differences (ordering, timing)
+    - [ ] Add tests that verify parity for various scenarios
+    - [ ] Generate detailed parity report on mismatch
+
+*** Implementation Notes
+    - Session watcher is the "source of truth" (structured JSON)
+    - Output matcher is best-effort pattern matching
+    - Parity failures should point to specific output matcher issues
+    - Some differences are acceptable (e.g., thinking block formatting)
+
+*** Verification
+    - test_name: test_event_source_parity_simple_prompt
+      description: Session watcher and output matcher agree on simple prompt
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/native_tui_parity.rs
+
+    - test_name: test_event_source_parity_tool_execution
+      description: Both sources capture tool use events correctly
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/native_tui_parity.rs
+
+** M16: Full Pipeline E2E Tests
+   :PROPERTIES:
+   :status: planned
+   :prerequisites: M14, M15
+   :END:
+
+   Implement comprehensive E2E tests that verify the complete pipeline:
+   Scenario → LLM Proxy → Agent (Native TUI) → Session Watcher → TestEvent → Assertions
+
+*** Deliverables
+    - [ ] Add Native TUI tests to existing matrix test files
+    - [ ] Test =simple_text_short.yaml= scenario with Native TUI harness
+    - [ ] Test =multi_tool_sequential.yaml= scenario with Native TUI harness
+    - [ ] Verify harness parity between ACP and Native TUI modes
+    - [ ] Add OpenCode-specific Native TUI tests
+    - [ ] Document any agent-specific behavior differences
+
+*** Implementation Notes
+    - Tests should use existing scenario files from =scenarios/basic/=
+    - Parity tolerance ~50% event count (matching existing harness parity)
+    - Tests should gracefully skip if agent doesn't support Native TUI mode
+
+*** Verification
+    - test_name: test_native_tui_simple_scenario
+      description: Simple scenario runs successfully in Native TUI mode
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
+
+    - test_name: test_native_tui_acp_parity
+      description: Native TUI and ACP modes produce equivalent events
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+    - test_name: test_opencode_native_tui_e2e
+      description: OpenCode runs full scenario in Native TUI mode
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_native_tui.rs
+
 * Cross-Spec Dependencies
 
   - [[file:Credentials-Management.md][Credentials-Management.md]]: Credential storage architecture and CLI commands
@@ -475,8 +653,12 @@
    - Output matcher (M7) - completed 2026-02-02
    - Final documentation review (M11) - completed 2026-02-02
 
-** All Milestones Complete
-   All OpenCode integration milestones (M0-M11) are now complete.
+** Planned (Unified E2E Pipeline)
+   - M12: NativeTuiHarness Implementation - Core harness using session watcher
+   - M13: Event Conversion Layer - SessionFileEvent to TestEvent conversion
+   - M14: Harness Matrix Integration - Add NativeTui to HarnessType enum
+   - M15: Event Source Parity Tests - Verify session watcher vs output matcher parity
+   - M16: Full Pipeline E2E Tests - Complete scenario playback in Native TUI mode
 
 ** Integration Verified
    - =cargo run --bin ah agent start --agent opencode --prompt "hello"= - WORKS
