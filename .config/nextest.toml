@@ -40,7 +40,8 @@ vm-tests = { max-threads = 1 }
 # - Tests with "interpose" in the name (covers interpose end-to-end and case_1_interpose variants)
 # - Provider core behavior tests for AgentFS
 # - Snapshot tests that use auto-detection (may detect AgentFS)
-filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot)'
+# - External YAML tests for AgentFS sandbox integration (ext::agentfs_*)
+filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
 test-group = 'agentfs'
 
 [[profile.default.overrides]]
@@ -130,7 +131,7 @@ test-threads = 1
 
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
-filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot)'
+filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
 test-group = 'agentfs'
 
 [[profile.single.overrides]]
