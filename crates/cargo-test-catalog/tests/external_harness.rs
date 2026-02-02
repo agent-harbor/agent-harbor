@@ -245,7 +245,10 @@ fn discover_tests() -> Vec<Trial> {
                     }
                 }
                 Err(e) => {
-                    eprintln!("Warning: Failed to discover workspace-level YAML tests: {}", e);
+                    eprintln!(
+                        "Warning: Failed to discover workspace-level YAML tests: {}",
+                        e
+                    );
                 }
             }
         }
