@@ -706,6 +706,25 @@ for your agent.
    [[file:3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][3rd-Party-Agent-Description-Template.md]].
    Use web search, official documentation, and community resources.
 
+*** Clone the Agent's Source Repository (if open source)
+
+    Many agents are open source. *Cloning the repo is the most reliable research method*:
+
+    #+BEGIN_SRC bash
+    # Clone to a standard location for reference
+    git clone <agent-repo-url> ~/repos/<agent-name>
+    #+END_SRC
+
+    With source access, you can directly find:
+    - *Session file formats*: Search for JSON serialization code instead of reverse engineering
+    - *Credential storage*: Grep for config/auth file paths
+    - *CLI flags*: Read the argument parser (clap, argparse, etc.)
+    - *Environment variables*: Search for =env::var= / =os.environ= / =process.env=
+    - *Onboarding bypass*: Find config options that skip first-run flows
+    - *Hook systems*: Locate hook registration and execution code
+
+    Document the repo location in the agent spec for future reference.
+
 *** Research Questions (from Template)
 
     The template defines the authoritative list of questions. Key areas include:
@@ -723,6 +742,9 @@ for your agent.
     - *Output options mapping*: How do AH options map to native agent options?
     - *Known issues and quirks*: Platform limitations, stability notes
 
+    For open-source agents, answer these by studying the source code directly rather than
+    relying solely on documentation or reverse engineering.
+
 *** Integration Path Decision
 
     *If ACP is supported*: Prioritize ACP mode integration first. ACP provides structured
@@ -735,14 +757,16 @@ for your agent.
     See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for details on both execution modes.
 
 *** Deliverables
+    - [ ] Clone agent source repo (if open source) and note location in spec
     - [ ] Create =specs/Public/3rd-Party-Agents/<Agent-Name>.md= from template
-    - [ ] Answer all questions from the template using web research
+    - [ ] Answer template questions by studying source code (preferred) or web research
     - [ ] *Determine ACP support status* - this is critical for planning remaining milestones
-    - [ ] Cite sources (URLs) for each answer where applicable
-    - [ ] Note which questions require PoC experimentation (M1) to answer
+    - [ ] Cite sources (file paths in cloned repo, or URLs) for each answer
+    - [ ] Note which questions require PoC experimentation (M1) to verify
 
 *** Verification
     - Agent spec created with all template sections addressed
+    - Source code references included where applicable (e.g., "see =src/config.rs:42=")
     - Each section either has answers or is marked "requires experimentation"
 
 ** M1: PoC Experimentation with LLM API Proxy
