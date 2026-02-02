@@ -300,10 +300,12 @@ pub fn render(
         height
     };
 
-    // Simple layout for MVVM testing - just stack items without scrolling
-    let mut item_rects: Vec<(DisplayItem, Rect)> = Vec::new();
-    let mut screen_y = tasks_area.y;
+    // ---------------------------------------------------------------------
+    // Scroll-aware layout: compute item heights, then choose a viewport
+    // window that keeps the focused element visible within tasks_area.
+    // ---------------------------------------------------------------------
 
+    let mut items_with_heights: Vec<(DisplayItem, u16)> = Vec::new();
     for item in display_items {
         let item_height = match &item {
             DisplayItem::Spacer => 1,
@@ -326,19 +328,105 @@ pub fn render(
                 }
             }
         };
+        items_with_heights.push((item, item_height));
+    }
 
-        // Only add items that fit within the screen bounds
-        let screen = frame.area();
-        if screen_y + item_height <= screen.height {
-            let rect = Rect {
-                x: tasks_area.x,
-                y: screen_y,
-                width: tasks_area.width,
-                height: item_height,
-            };
-            item_rects.push((item, rect));
+    let viewport_height = tasks_area.height;
+    if viewport_height == 0 || items_with_heights.is_empty() {
+        return;
+    }
+
+    // Compute total content height and basic scrollbar hints for ViewModel.
+    let mut total_content_height: u16 = 0;
+    for (_, h) in &items_with_heights {
+        total_content_height = total_content_height.saturating_add(*h);
+    }
+    view_model.total_content_height = total_content_height;
+    view_model.visible_area_height = viewport_height;
+    view_model.needs_scrollbar = total_content_height > viewport_height;
+
+    // Find index of the item that currently has focus so we can keep it visible.
+    let mut focused_index: usize = 0;
+    for (idx, (item, _)) in items_with_heights.iter().enumerate() {
+        let is_focused = match item {
+            DisplayItem::FilterBar => matches!(
+                view_model.focus_element,
+                DashboardFocusState::FilterBarLine
+                    | DashboardFocusState::FilterBarSeparator
+                    | DashboardFocusState::Filter(_)
+            ),
+            DisplayItem::Task(id) => {
+                if let Some(card_info) = view_model.find_task_card_info(id.as_str()) {
+                    match card_info.card_type {
+                        TaskCardTypeEnum::Draft => matches!(
+                            view_model.focus_element,
+                            DashboardFocusState::DraftTask(idx) if idx == card_info.index
+                        ),
+                        TaskCardTypeEnum::Task => matches!(
+                            view_model.focus_element,
+                            DashboardFocusState::ExistingTask(idx) if idx == card_info.index
+                        ),
+                    }
+                } else {
+                    false
+                }
+            }
+            DisplayItem::Spacer => false,
+        };
+
+        if is_focused {
+            focused_index = idx;
+            break;
         }
-        screen_y = screen_y.saturating_add(item_height);
+    }
+
+    // Choose a contiguous window of items around the focused one that fits
+    // into the available viewport_height. This keeps the focused card
+    // visible and provides a scrolling experience as focus moves.
+    let len = items_with_heights.len();
+    let mut start_index = focused_index;
+    let mut current_height = items_with_heights[focused_index].1;
+
+    // Try to expand upwards as much as possible while keeping within viewport.
+    while start_index > 0 {
+        let next_height = items_with_heights[start_index - 1].1;
+        if current_height.saturating_add(next_height) > viewport_height {
+            break;
+        }
+        start_index -= 1;
+        current_height = current_height.saturating_add(next_height);
+    }
+
+    // Then expand downwards to fill remaining space.
+    let mut end_index = focused_index;
+    while end_index + 1 < len {
+        let next_height = items_with_heights[end_index + 1].1;
+        if current_height.saturating_add(next_height) > viewport_height {
+            break;
+        }
+        end_index += 1;
+        current_height = current_height.saturating_add(next_height);
+    }
+
+    // Derive a scroll offset in logical rows for diagnostics/telemetry.
+    let mut scroll_offset_rows: u16 = 0;
+    for (_, height) in items_with_heights.iter().take(start_index) {
+        scroll_offset_rows = scroll_offset_rows.saturating_add(*height);
+    }
+    view_model.scroll_offset = scroll_offset_rows;
+
+    // Materialize rects for the visible window only.
+    let mut item_rects: Vec<(DisplayItem, Rect)> = Vec::new();
+    let mut y = tasks_area.y;
+    for (item, height) in items_with_heights.iter().take(end_index + 1).skip(start_index) {
+        let rect = Rect {
+            x: tasks_area.x,
+            y,
+            width: tasks_area.width,
+            height: *height,
+        };
+        item_rects.push((item.clone(), rect));
+        y = y.saturating_add(*height);
     }
 
     // Render display items
