@@ -80,12 +80,37 @@
       # Usage: claude-with-playwright [claude-args...]
       # Example: claude-with-playwright -p "Navigate to example.com and take a snapshot"
       claude-with-playwright = pkgs.writeShellScriptBin "claude-with-playwright" ''
+        # Dynamically detect chromium revision from playwright-driver.browsers
+        CHROMIUM_DIR=$(ls -d ${pkgs.playwright-driver.browsers}/chromium-* 2>/dev/null | head -1)
+        if [ -z "$CHROMIUM_DIR" ]; then
+          echo "ERROR: Could not detect Chromium in playwright-driver.browsers" >&2
+          exit 1
+        fi
+        CHROMIUM_REV=$(basename "$CHROMIUM_DIR" | sed 's/chromium-//')
+
         # Determine platform-specific chromium executable path
         ${
           if isLinux then
             ''CHROMIUM_EXECUTABLE="${pkgs.chromium}/bin/chromium"''
           else
-            ''CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-mac/Chromium.app/Contents/MacOS/Chromium"''
+            ''
+              # Detect the platform-specific chrome directory (chrome-mac-arm64, chrome-mac, chrome-mac-x64)
+              CHROME_MAC_DIR=$(ls -d ${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-mac* 2>/dev/null | head -1)
+              if [ -z "$CHROME_MAC_DIR" ]; then
+                echo "ERROR: Could not detect chrome-mac directory in playwright-driver.browsers" >&2
+                exit 1
+              fi
+              # Modern Playwright versions use "Google Chrome for Testing.app"
+              if [ -d "$CHROME_MAC_DIR/Google Chrome for Testing.app" ]; then
+                CHROMIUM_EXECUTABLE="$CHROME_MAC_DIR/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+              # Fallback for older Playwright versions with Chromium.app
+              elif [ -d "$CHROME_MAC_DIR/Chromium.app" ]; then
+                CHROMIUM_EXECUTABLE="$CHROME_MAC_DIR/Chromium.app/Contents/MacOS/Chromium"
+              else
+                echo "ERROR: Could not find Chromium or Google Chrome for Testing in $CHROME_MAC_DIR" >&2
+                exit 1
+              fi
+            ''
         }
 
         # Default profile directory for browser automation

@@ -159,12 +159,28 @@
         ++ videoTools
         ++ guiTestTools;
 
+      # Dynamically detect Chromium revision from playwright-driver.browsers
+      # This prevents hardcoded revision numbers from going stale when nixpkgs is updated.
+      # The playwright-driver.browsers package contains symlinks like "chromium-1169/" where
+      # 1169 is the browser revision. We extract this at runtime to set the correct paths.
+      detectChromiumRevision = ''
+        # Detect chromium revision dynamically from playwright-driver.browsers directory
+        CHROMIUM_DIR=$(ls -d ${pkgs.playwright-driver.browsers}/chromium-* 2>/dev/null | head -1)
+        if [ -z "$CHROMIUM_DIR" ]; then
+          echo "WARNING: Could not detect Chromium revision in playwright-driver.browsers" >&2
+          return 1
+        fi
+        CHROMIUM_REV=$(basename "$CHROMIUM_DIR" | sed 's/chromium-//')
+        export PLAYWRIGHT_CHROMIUM_REVISION="$CHROMIUM_REV"
+      '';
+
       # Platform-specific shell hook additions
       exportLinuxEnvVars =
         if isLinux then
           ''
-            export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-1200/chrome-linux64/chrome"
-            export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1200/chrome-linux64/chrome"
+            ${detectChromiumRevision}
+            export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-linux64/chrome"
+            export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-linux64/chrome"
             export PUPPETEER_EXECUTABLE_PATH="${pkgs.chromium}/bin/chromium"
             # VAAPI driver path for hardware video encoding (used by wl-screenrec and other tools)
             export LIBVA_DRIVERS_PATH="${pkgs.intel-media-driver}/lib/dri"
@@ -178,8 +194,25 @@
             # Clean up environment variables that might point to wrong tools
             unset DEVELOPER_DIR
             unset SDKROOT
-            export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-1200/chrome-mac/Chromium.app/Contents/MacOS/Chromium"
-            export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1200/chrome-mac/Chromium.app/Contents/MacOS/Chromium"
+            ${detectChromiumRevision}
+
+            # Detect the platform-specific chrome directory (chrome-mac-arm64, chrome-mac, chrome-mac-x64)
+            CHROME_MAC_DIR=$(ls -d ${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-mac* 2>/dev/null | head -1)
+            if [ -z "$CHROME_MAC_DIR" ]; then
+              echo "WARNING: Could not detect chrome-mac directory in playwright-driver.browsers" >&2
+            else
+              # Modern Playwright versions use "Google Chrome for Testing.app"
+              if [ -d "$CHROME_MAC_DIR/Google Chrome for Testing.app" ]; then
+                export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="$CHROME_MAC_DIR/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+                export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROME_MAC_DIR/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+              # Fallback for older Playwright versions with Chromium.app
+              elif [ -d "$CHROME_MAC_DIR/Chromium.app" ]; then
+                export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="$CHROME_MAC_DIR/Chromium.app/Contents/MacOS/Chromium"
+                export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROME_MAC_DIR/Chromium.app/Contents/MacOS/Chromium"
+              else
+                echo "WARNING: Could not find Chromium or Google Chrome for Testing in $CHROME_MAC_DIR" >&2
+              fi
+            fi
             export PUPPETEER_EXECUTABLE_PATH="${pkgs.google-chrome}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
             # SIP-safe sandbox tools for DYLD_INSERT_LIBRARIES injection
@@ -236,6 +269,47 @@
 
           ${exportLinuxEnvVars}
           ${exportDarwinEnvVars}
+
+          # Playwright version validation
+          # This checks that yarn package.json files use the same Playwright version as Nix.
+          # Version mismatches cause "browser not found" errors because Playwright's JS code
+          # expects specific browser revisions that may not match the nix-provided browsers.
+          #
+          # CRITICAL: When updating nixpkgs (which may update playwright-driver), you MUST
+          # also update the @playwright/test version in all package.json files to match.
+          # The validation below will warn you if versions drift out of sync.
+          export PLAYWRIGHT_NIX_VERSION="${pkgs.playwright-driver.version}"
+
+          validate_playwright_version() {
+            local pkg_json="$1"
+            local pkg_name="$2"
+
+            if [ ! -f "$pkg_json" ]; then
+              return 0
+            fi
+
+            # Extract @playwright/test version from package.json (handles both exact and semver)
+            local yarn_version=$(grep -o '"@playwright/test":[[:space:]]*"[^^~]*[0-9.]*"' "$pkg_json" | grep -o '[0-9][0-9.]*' | head -1)
+
+            if [ -n "$yarn_version" ] && [ "$yarn_version" != "$PLAYWRIGHT_NIX_VERSION" ]; then
+              echo "⚠️  WARNING: Playwright version mismatch detected in $pkg_name!" >&2
+              echo "   Nix playwright-driver version: $PLAYWRIGHT_NIX_VERSION" >&2
+              echo "   $pkg_name @playwright/test version: $yarn_version" >&2
+              echo "   This WILL cause 'browser not found' errors!" >&2
+              echo "   Fix: Update $pkg_json to use @playwright/test version $PLAYWRIGHT_NIX_VERSION" >&2
+              echo "" >&2
+              return 1
+            fi
+          }
+
+          # Check all package.json files that use Playwright
+          playwright_validation_failed=0
+          validate_playwright_version "webui/e2e-tests/package.json" "webui/e2e-tests" || playwright_validation_failed=1
+          validate_playwright_version "electron-app/package.json" "electron-app" || playwright_validation_failed=1
+
+          if [ $playwright_validation_failed -eq 0 ]; then
+            echo "✅ Playwright version $PLAYWRIGHT_NIX_VERSION (chromium revision: $PLAYWRIGHT_CHROMIUM_REVISION)"
+          fi
 
           export PUPPETEER_PRODUCT=chrome
           # Use the Nix-provided browser path (fully reproducible)

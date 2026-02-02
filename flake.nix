@@ -1,6 +1,56 @@
 {
   description = "Agent Harbor";
 
+  # ============================================================================
+  # Playwright Version Management
+  # ============================================================================
+  #
+  # This project uses Playwright for browser automation testing. To ensure
+  # reliability and prevent "browser not found" errors, we maintain strict
+  # version alignment between:
+  #
+  # 1. Nix package: pkgs.playwright-driver (from nixpkgs)
+  # 2. Yarn packages: @playwright/test in package.json files
+  #
+  # WHY IS THIS CRITICAL?
+  # ---------------------
+  # Playwright's JavaScript code expects specific browser binary revisions.
+  # If the @playwright/test version doesn't match playwright-driver.browsers,
+  # Playwright will look for browser binaries that don't exist, causing errors.
+  #
+  # WHEN UPDATING DEPENDENCIES:
+  # ---------------------------
+  # 1. When running `nix flake update` (which may update nixpkgs):
+  #    a) Run the automated synchronization script:
+  #       $ just sync-playwright-install
+  #
+  #    Or manually:
+  #    a) Check the new playwright-driver version:
+  #       $ nix eval nixpkgs#playwright-driver.version
+  #    b) Update ALL package.json files to use the exact same version:
+  #       - webui/e2e-tests/package.json
+  #       - electron-app/package.json
+  #
+  # 2. When updating yarn packages:
+  #    - Do NOT use semver ranges (^, ~) for @playwright/test
+  #    - Always use exact versions matching nix (e.g., "1.52.0")
+  #
+  # AUTOMATED VALIDATION:
+  # ---------------------
+  # The devShell automatically validates version alignment on entry.
+  # If versions don't match, you'll see a warning with instructions.
+  #
+  # BROWSER REVISION DETECTION:
+  # ---------------------------
+  # Chromium browser revisions are detected dynamically at runtime by scanning
+  # the playwright-driver.browsers directory. This eliminates hardcoded revision
+  # numbers that become stale during nixpkgs updates.
+  #
+  # For more details, see:
+  # - specs/Research/Using-Playwright-with-Nix.md
+  # - nix/devshell.nix (validation logic)
+  # ============================================================================
+
   outputs =
     inputs@{ flake-parts, ... }:
     flake-parts.lib.mkFlake { inherit inputs; } {
