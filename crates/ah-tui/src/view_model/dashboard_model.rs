@@ -5281,6 +5281,7 @@ impl ViewModel {
                 };
                 self.close_autocomplete_if_leaving_textarea(new_focus);
                 self.focus_element = new_focus;
+                self.update_scroll_offset();
             }
             MouseAction::SelectFilterBarLine => {
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::FilterBarLine);
@@ -5707,6 +5708,7 @@ impl ViewModel {
     /// This should be used instead of directly setting focus_element
     pub fn change_focus(&mut self, new_focus: DashboardFocusState) {
         self.focus_element = new_focus;
+        self.update_scroll_offset();
         self.update_footer();
         self.needs_redraw = true;
     }
@@ -6427,6 +6429,7 @@ impl ViewModel {
             }
 
             self.focus_element = new_focus;
+            self.update_scroll_offset();
             self.update_footer();
             true
         } else {
@@ -6491,6 +6494,7 @@ impl ViewModel {
             }
 
             self.focus_element = new_focus;
+            self.update_scroll_offset();
             self.update_footer();
             true
         } else {
@@ -6523,6 +6527,7 @@ impl ViewModel {
 
         if new_focus != self.focus_element {
             self.focus_element = new_focus;
+            self.update_scroll_offset();
             self.update_footer();
             true
         } else {
@@ -6555,11 +6560,85 @@ impl ViewModel {
 
         if new_focus != self.focus_element {
             self.focus_element = new_focus;
+            self.update_scroll_offset();
             self.update_footer();
             true
         } else {
             false
         }
+    }
+
+    /// Update scroll offset to keep the focused item visible within the viewport.
+    /// This should be called whenever focus changes or the viewport size changes.
+    pub fn update_scroll_offset(&mut self) {
+        // Match the filter bar height calculation from the view
+        // DRAW_FILTER_CAPS and DRAW_CAP_PADDING are both false in dashboard_view.rs
+        let filter_bar_height = 1u16;
+
+        // DRAW_FILTER_BAR_SPACING is true in dashboard_view.rs
+        let draw_spacing = true;
+        let spacer_height = 1u16;
+
+        let mut item_positions = Vec::new();
+        let mut current_y = 0u16;
+
+        // Add draft cards (matches display_items logic in dashboard_view.rs)
+        for (idx, card) in self.draft_cards.iter().enumerate() {
+            item_positions.push((DashboardFocusState::DraftTask(idx), current_y, card.height));
+            current_y = current_y.saturating_add(card.height);
+            if draw_spacing {
+                current_y = current_y.saturating_add(spacer_height);
+            }
+        }
+
+        // Add filter bar
+        item_positions.push((
+            DashboardFocusState::FilterBarLine,
+            current_y,
+            filter_bar_height,
+        ));
+        current_y = current_y.saturating_add(filter_bar_height);
+        if draw_spacing {
+            current_y = current_y.saturating_add(spacer_height);
+        }
+
+        // Add task cards
+        let task_count = self.task_cards.len();
+        for (idx, card) in self.task_cards.iter().enumerate() {
+            if let Ok(card_guard) = card.lock() {
+                let height = card_guard.height;
+                item_positions.push((DashboardFocusState::ExistingTask(idx), current_y, height));
+                current_y = current_y.saturating_add(height);
+                // Add spacer after each task card, but it will be removed if it's the last item
+                if idx < task_count - 1 {
+                    current_y = current_y.saturating_add(spacer_height);
+                }
+            }
+        }
+
+        // Find the focused item position
+        if let Some((_, focused_y, focused_height)) =
+            item_positions.iter().find(|(state, _, _)| *state == self.focus_element)
+        {
+            let focused_top = *focused_y;
+            let focused_bottom = focused_top.saturating_add(*focused_height);
+
+            // Calculate visible range (accounting for scroll)
+            let visible_top = self.scroll_offset;
+            let visible_bottom = visible_top.saturating_add(self.visible_area_height);
+
+            // Adjust scroll if focused item is not fully visible
+            if focused_top < visible_top {
+                // Focused item is above visible area, scroll up
+                self.scroll_offset = focused_top;
+            } else if focused_bottom > visible_bottom {
+                // Focused item is below visible area, scroll down
+                self.scroll_offset = focused_bottom.saturating_sub(self.visible_area_height);
+            }
+            // If fully visible, don't change scroll_offset
+        }
+
+        self.total_content_height = current_y;
     }
 
     // UI refresh helpers

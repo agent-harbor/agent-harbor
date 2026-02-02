@@ -8221,6 +8221,7 @@ impl ViewModel {
             }
 
             self.focus_element = new_focus;
+            self.update_scroll_offset();
             self.update_footer();
             true
         } else {
@@ -8295,6 +8296,7 @@ impl ViewModel {
             }
 
             self.focus_element = new_focus;
+            self.update_scroll_offset();
             self.update_footer();
             true
         } else {
@@ -8311,6 +8313,132 @@ impl ViewModel {
     pub fn refresh_task_cards(&mut self) {
         // Since cards contain the tasks directly, we don't need to recreate them
         // Just update any UI-specific properties if needed
+    }
+
+    /// Update scroll offset to keep the focused item visible within the viewport.
+    /// This should be called whenever focus changes or the viewport size changes.
+    pub fn update_scroll_offset(&mut self) {
+        // Only task cards scroll - draft cards and filter bar are fixed at the top
+        // So we only need to track positions of task cards in the scrollable area
+
+        let spacer_height = 1u16;
+
+        let mut item_positions = Vec::new();
+        let mut current_y = 0u16;
+
+        // Only add task cards - they are the only scrollable items
+        // Draft cards and filter bar are fixed and don't participate in scrolling
+        let task_count = self.task_cards.len();
+        for (idx, card) in self.task_cards.iter().enumerate() {
+            if let Ok(card_guard) = card.lock() {
+                // Calculate height based on card_type, just like calculate_task_card_height does
+                let height = match &card_guard.card_type {
+                    crate::view_model::task_execution::TaskCardType::Active { .. } => 9,
+                    crate::view_model::task_execution::TaskCardType::Completed { .. } => {
+                        if card_guard.pr_info.is_some() {
+                            7
+                        } else {
+                            5
+                        }
+                    }
+                    crate::view_model::task_execution::TaskCardType::Merged { .. } => 5,
+                };
+                item_positions.push((DashboardFocusState::ExistingTask(idx), current_y, height));
+                current_y = current_y.saturating_add(height);
+                // Add spacer after each task card, except the last one
+                if idx < task_count - 1 {
+                    current_y = current_y.saturating_add(spacer_height);
+                }
+            }
+        }
+
+        // Helper: find the item boundary (item start position) at or before a given offset
+        let snap_to_item_boundary = |offset: u16| -> u16 {
+            // Find the item whose start position is <= offset
+            let mut best_pos = 0u16;
+            for (_, item_y, _) in &item_positions {
+                if *item_y <= offset {
+                    best_pos = *item_y;
+                } else {
+                    break;
+                }
+            }
+            best_pos
+        };
+
+        // Find the focused item position (only works for ExistingTask focus)
+        // Draft cards and filter bar don't scroll, so we don't adjust scroll for them
+        if let Some((_, focused_y, focused_height)) =
+            item_positions.iter().find(|(state, _, _)| *state == self.focus_element)
+        {
+            let focused_top = *focused_y;
+            let focused_bottom = focused_top.saturating_add(*focused_height);
+
+            // Calculate visible range (accounting for scroll)
+            let visible_top = self.scroll_offset;
+            let visible_bottom = visible_top.saturating_add(self.visible_area_height);
+
+            // Debug logging
+            tracing::debug!(
+                "Scroll calc: focus={:?}, focused_top={}, focused_bottom={}, visible_top={}, visible_bottom={}, visible_area_height={}",
+                self.focus_element,
+                focused_top,
+                focused_bottom,
+                visible_top,
+                visible_bottom,
+                self.visible_area_height
+            );
+
+            // Adjust scroll if focused item is not fully visible
+            if focused_top < visible_top {
+                // Focused item is above visible area, scroll up to show it
+                // Snap to the focused item's top
+                tracing::debug!("Scrolling UP: setting scroll_offset to {}", focused_top);
+                self.scroll_offset = focused_top;
+                self.needs_redraw = true;
+            } else if focused_bottom > visible_bottom {
+                // Focused item is below visible area, scroll down
+                // Calculate minimum offset needed to show the focused item fully
+                let min_offset = focused_bottom.saturating_sub(self.visible_area_height);
+                // Snap to an item boundary at or before this offset
+                let snapped_offset = snap_to_item_boundary(min_offset);
+                // But ensure the focused item is still fully visible
+                let new_offset =
+                    if focused_bottom > snapped_offset.saturating_add(self.visible_area_height) {
+                        // Snapping would hide the focused item, use its top instead
+                        focused_top
+                    } else {
+                        snapped_offset
+                    };
+                tracing::debug!(
+                    "Scrolling DOWN: setting scroll_offset to {} (snapped from {})",
+                    new_offset,
+                    min_offset
+                );
+                self.scroll_offset = new_offset;
+                self.needs_redraw = true;
+            }
+            // If fully visible, don't change scroll_offset
+        } else if matches!(
+            self.focus_element,
+            DashboardFocusState::DraftTask(_)
+                | DashboardFocusState::FilterBarLine
+                | DashboardFocusState::FilterBarSeparator
+        ) {
+            // When focus is on draft card or filter bar (fixed items), reset scroll to top
+            // so the first task cards are visible
+            if self.scroll_offset != 0 {
+                self.scroll_offset = 0;
+                self.needs_redraw = true;
+            }
+        } else {
+            tracing::debug!(
+                "Scroll calc: focus element {:?} NOT FOUND in item_positions",
+                self.focus_element
+            );
+        }
+
+        self.total_content_height = current_y;
     }
 }
 

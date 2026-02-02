@@ -265,37 +265,6 @@ pub fn render(
         tasks_area_unpadded
     };
 
-    // Create display items (exact same logic as main.rs)
-    let mut display_items = Vec::new();
-
-    // Add draft cards first
-    for card in &view_model.draft_cards {
-        display_items.push(DisplayItem::Task(card.id.clone()));
-        if DRAW_FILTER_BAR_SPACING {
-            display_items.push(DisplayItem::Spacer);
-        }
-    }
-
-    display_items.push(DisplayItem::FilterBar);
-
-    // Add spacer after filter bar if enabled
-    if DRAW_FILTER_BAR_SPACING {
-        display_items.push(DisplayItem::Spacer);
-    }
-
-    // Add task cards
-    for card in &view_model.task_cards {
-        if let Ok(card_guard) = card.lock() {
-            display_items.push(DisplayItem::Task(card_guard.task.id.clone()));
-            display_items.push(DisplayItem::Spacer);
-        }
-    }
-
-    // Remove trailing spacer if present
-    if matches!(display_items.last(), Some(DisplayItem::Spacer)) {
-        display_items.pop();
-    }
-
     // Calculate filter bar height based on control variables
     let filter_bar_height = {
         let mut height = 1; // Middle line always present
@@ -307,47 +276,141 @@ pub fn render(
         }
         height
     };
+    // === FIXED SECTION: Draft cards and filter bar (no scrolling) ===
+    let mut fixed_items: Vec<(DisplayItem, Rect)> = Vec::new();
+    let mut current_y = tasks_area.y;
 
-    // Simple layout for MVVM testing - just stack items without scrolling
-    let mut item_rects: Vec<(DisplayItem, Rect)> = Vec::new();
-    let mut screen_y = tasks_area.y;
-
-    for item in display_items {
-        let item_height = match &item {
-            DisplayItem::Spacer => 1,
-            DisplayItem::FilterBar => filter_bar_height,
-            DisplayItem::Task(id) => {
-                // Calculate height based on card content and presentation needs
-                if let Some(card_info) = view_model.find_task_card_info(id.as_str()) {
-                    match card_info.card_type {
-                        TaskCardTypeEnum::Draft => view_model.draft_cards[card_info.index].height,
-                        TaskCardTypeEnum::Task => {
-                            if let Ok(card_guard) = view_model.task_cards[card_info.index].lock() {
-                                calculate_task_card_height(&card_guard)
-                            } else {
-                                1
-                            }
-                        }
-                    }
-                } else {
-                    1
-                }
-            }
-        };
-
-        // Only add items that fit within the screen bounds
-        let screen = frame.area();
-        if screen_y + item_height <= screen.height {
+    // Add draft cards to fixed section
+    for card in &view_model.draft_cards {
+        let item_height = card.height;
+        if current_y.saturating_add(item_height) <= tasks_area.y.saturating_add(tasks_area.height) {
             let rect = Rect {
                 x: tasks_area.x,
-                y: screen_y,
+                y: current_y,
                 width: tasks_area.width,
                 height: item_height,
             };
-            item_rects.push((item, rect));
+            fixed_items.push((DisplayItem::Task(card.id.clone()), rect));
+            current_y = current_y.saturating_add(item_height);
+
+            // Add spacer after draft card
+            if DRAW_FILTER_BAR_SPACING {
+                let spacer_rect = Rect {
+                    x: tasks_area.x,
+                    y: current_y,
+                    width: tasks_area.width,
+                    height: 1,
+                };
+                fixed_items.push((DisplayItem::Spacer, spacer_rect));
+                current_y = current_y.saturating_add(1);
+            }
         }
-        screen_y = screen_y.saturating_add(item_height);
     }
+
+    // Add filter bar to fixed section
+    if current_y.saturating_add(filter_bar_height) <= tasks_area.y.saturating_add(tasks_area.height)
+    {
+        let filter_rect = Rect {
+            x: tasks_area.x,
+            y: current_y,
+            width: tasks_area.width,
+            height: filter_bar_height,
+        };
+        fixed_items.push((DisplayItem::FilterBar, filter_rect));
+        current_y = current_y.saturating_add(filter_bar_height);
+
+        // Add spacer after filter bar
+        if DRAW_FILTER_BAR_SPACING {
+            let spacer_rect = Rect {
+                x: tasks_area.x,
+                y: current_y,
+                width: tasks_area.width,
+                height: 1,
+            };
+            fixed_items.push((DisplayItem::Spacer, spacer_rect));
+            current_y = current_y.saturating_add(1);
+        }
+    }
+
+    // === SCROLLABLE SECTION: Task cards only ===
+    // The scrollable area starts after the fixed items
+    let scrollable_area_y = current_y;
+    let scrollable_area_height =
+        tasks_area.y.saturating_add(tasks_area.height).saturating_sub(scrollable_area_y);
+
+    // Update visible area height for scroll calculation (only the scrollable portion)
+    view_model.visible_area_height = scrollable_area_height;
+
+    // Always recalculate scroll offset to ensure focused item is visible
+    // This handles both initial render and navigation
+    view_model.update_scroll_offset();
+
+    tracing::debug!(
+        "Render: scrollable_area_y={}, scrollable_area_height={}, scroll_offset={}, focus={:?}",
+        scrollable_area_y,
+        scrollable_area_height,
+        view_model.scroll_offset,
+        view_model.focus_element
+    );
+
+    // Build scrollable task card items
+    let mut scrollable_items: Vec<(DisplayItem, Rect)> = Vec::new();
+    let mut content_y = 0u16; // Virtual Y position in scrollable content
+    let scroll_offset = view_model.scroll_offset;
+    let task_count = view_model.task_cards.len();
+
+    for (idx, card) in view_model.task_cards.iter().enumerate() {
+        if let Ok(card_guard) = card.lock() {
+            let item_height = calculate_task_card_height(&card_guard);
+
+            // Only render items that start at or after the scroll offset
+            // (skip items that are partially or fully above the visible area)
+            if content_y >= scroll_offset {
+                // Calculate screen Y position within the scrollable area
+                let relative_y = content_y.saturating_sub(scroll_offset);
+                let screen_y = scrollable_area_y.saturating_add(relative_y);
+
+                // Only add items that fit completely within the scrollable area bounds
+                let scrollable_area_bottom =
+                    scrollable_area_y.saturating_add(scrollable_area_height);
+                if screen_y.saturating_add(item_height) <= scrollable_area_bottom {
+                    let rect = Rect {
+                        x: tasks_area.x,
+                        y: screen_y,
+                        width: tasks_area.width,
+                        height: item_height,
+                    };
+                    scrollable_items.push((DisplayItem::Task(card_guard.task.id.clone()), rect));
+                }
+            }
+
+            content_y = content_y.saturating_add(item_height);
+
+            // Add spacer height (but don't render spacers that are scrolled past)
+            if idx < task_count - 1 {
+                if content_y >= scroll_offset {
+                    let relative_y = content_y.saturating_sub(scroll_offset);
+                    let screen_y = scrollable_area_y.saturating_add(relative_y);
+                    let scrollable_area_bottom =
+                        scrollable_area_y.saturating_add(scrollable_area_height);
+                    if screen_y.saturating_add(1) <= scrollable_area_bottom {
+                        let spacer_rect = Rect {
+                            x: tasks_area.x,
+                            y: screen_y,
+                            width: tasks_area.width,
+                            height: 1,
+                        };
+                        scrollable_items.push((DisplayItem::Spacer, spacer_rect));
+                    }
+                }
+                content_y = content_y.saturating_add(1);
+            }
+        }
+    }
+
+    // Combine fixed and scrollable items for rendering
+    let item_rects: Vec<(DisplayItem, Rect)> =
+        fixed_items.into_iter().chain(scrollable_items).collect();
 
     // Render display items
     for (item, rect) in item_rects {
@@ -411,18 +474,18 @@ pub fn render(
                     // For task cards, register button hit areas AFTER SelectCard so they take precedence
                     if let Some(buttons) = task_buttons {
                         if let Some(info_area) = buttons.info_button {
-                            debug!(
-                                "Registering INFO button hit area for task {} AFTER SelectCard: {:?}",
-                                card_info.index, info_area
-                            );
+                            // debug!(
+                            //     "Registering INFO button hit area for task {} AFTER SelectCard: {:?}",
+                            //     card_info.index, info_area
+                            // );
                             hit_registry
                                 .register(info_area, MouseAction::OpenTaskInfo(card_info.index));
                         }
                         if let Some(keep_area) = buttons.keep_button {
-                            debug!(
-                                "Registering KEEP button hit area for task {} AFTER SelectCard: {:?}",
-                                card_info.index, keep_area
-                            );
+                            // debug!(
+                            //     "Registering KEEP button hit area for task {} AFTER SelectCard: {:?}",
+                            //     card_info.index, keep_area
+                            // );
                             hit_registry
                                 .register(keep_area, MouseAction::KeepTask(card_info.index));
                         }
@@ -712,7 +775,7 @@ fn render_task_card(
             width: info_box_width as u16,
             height: 3,
         };
-        debug!("Created INFO button rect: {:?}", info_rect);
+        // debug!("Created INFO button rect: {:?}", info_rect);
         buttons.info_button = Some(info_rect);
 
         x += info_box_width as u16;
@@ -755,7 +818,7 @@ fn render_task_card(
             width: keep_box_width as u16,
             height: 3,
         };
-        debug!("Created KEEP button rect: {:?}", keep_rect);
+        // debug!("Created KEEP button rect: {:?}", keep_rect);
         buttons.keep_button = Some(keep_rect);
 
         x += keep_box_width as u16;
