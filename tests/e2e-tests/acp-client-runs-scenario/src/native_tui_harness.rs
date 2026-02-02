@@ -60,20 +60,22 @@ use crate::config_gen;
 use crate::proxy_handle::ProxyHandle;
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
+use ah_agents::output_matchers::{AgentOutputMatcher, get_matcher_for_agent};
 use ah_agents::session_watchers::{
-    create_watcher_for_path, SessionEntryType, SessionFileEvent, SessionFileWatcher,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, create_watcher_for_path,
 };
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use chrono::Utc;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 /// Default terminal size for the PTY
 const DEFAULT_COLS: u16 = 120;
@@ -129,6 +131,9 @@ pub struct NativeTuiHarness {
     /// PTY writer for sending input (wrapped in Mutex for Sync bound)
     pty_writer: Mutex<Option<Box<dyn Write + Send>>>,
 
+    /// PTY reader for capturing output (wrapped in Mutex for Sync bound)
+    pty_reader: Mutex<Option<Box<dyn Read + Send>>>,
+
     /// Session file watcher (wrapped in Mutex for Sync bound)
     session_watcher: Mutex<Option<Box<dyn SessionFileWatcher>>>,
 
@@ -143,10 +148,20 @@ pub struct NativeTuiHarness {
 
     /// Whether the harness has been initialized
     initialized: Arc<AtomicBool>,
+
+    /// Whether to capture terminal output for output matcher comparison
+    capture_terminal_output: bool,
+
+    /// Captured terminal output lines (for output matcher processing)
+    captured_output: Mutex<Vec<String>>,
+
+    /// Output matcher for parsing terminal output (optional)
+    output_matcher: Option<Box<dyn AgentOutputMatcher>>,
 }
 
 impl NativeTuiHarness {
     /// Create a new NativeTuiHarness.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         agent_type: AgentType,
         scenario: Scenario,
@@ -155,7 +170,15 @@ impl NativeTuiHarness {
         timeout: Duration,
         idle_timeout: Duration,
         proxy_port: u16,
+        capture_terminal_output: bool,
     ) -> Self {
+        // Get output matcher if capture is enabled
+        let output_matcher = if capture_terminal_output {
+            get_matcher_for_agent(&agent_type.to_ah_core_type())
+        } else {
+            None
+        };
+
         Self {
             agent_type,
             scenario,
@@ -168,12 +191,117 @@ impl NativeTuiHarness {
             pty_master: Mutex::new(None),
             pty_child: Mutex::new(None),
             pty_writer: Mutex::new(None),
+            pty_reader: Mutex::new(None),
             session_watcher: Mutex::new(None),
             event_rx: tokio::sync::Mutex::new(None),
             all_events: Mutex::new(Vec::new()),
             last_stop_reason: Mutex::new(None),
             initialized: Arc::new(AtomicBool::new(false)),
+            capture_terminal_output,
+            captured_output: Mutex::new(Vec::new()),
+            output_matcher,
         }
+    }
+
+    /// Check if terminal output capture is enabled.
+    pub fn is_output_capture_enabled(&self) -> bool {
+        self.capture_terminal_output
+    }
+
+    /// Get events derived from terminal output using the output matcher.
+    ///
+    /// This method processes the captured terminal output through the output
+    /// matcher and converts detected patterns to TestEvents. This provides
+    /// a secondary event source that can be compared against session watcher
+    /// events for parity testing.
+    ///
+    /// # Returns
+    ///
+    /// A vector of TestEvents derived from terminal output patterns.
+    /// Returns an empty vector if output capture is not enabled.
+    pub fn get_output_matcher_events(&self) -> Vec<TestEvent> {
+        if !self.capture_terminal_output {
+            return Vec::new();
+        }
+
+        let matcher = match &self.output_matcher {
+            Some(m) => m,
+            None => return Vec::new(),
+        };
+
+        let lines = self.captured_output.lock().unwrap();
+        let mut events = Vec::new();
+        let mut current_tool: Option<(String, String)> = None; // (tool_name, accumulated_output)
+
+        for line in lines.iter() {
+            // Check if this line starts a new tool
+            if let Some(tool_name) = matcher.is_tool_start(line) {
+                // If we had a previous tool, emit its result
+                if let Some((prev_name, output)) = current_tool.take() {
+                    events.push(TestEvent::ToolResult {
+                        name: prev_name,
+                        output,
+                        execution_id: format!("output-matcher-{}", events.len()),
+                        ts: Utc::now(),
+                    });
+                }
+
+                // Start tracking this tool
+                events.push(TestEvent::ToolUse {
+                    name: tool_name.clone(),
+                    args: serde_json::Value::Null,
+                    execution_id: format!("output-matcher-{}", events.len()),
+                    ts: Utc::now(),
+                });
+                current_tool = Some((tool_name, String::new()));
+            } else if let Some((ref tool_name, ref mut output)) = current_tool {
+                // Check if this ends the tool
+                if matcher.is_tool_end(line, tool_name) {
+                    // Emit the tool result
+                    events.push(TestEvent::ToolResult {
+                        name: tool_name.clone(),
+                        output: std::mem::take(output),
+                        execution_id: format!("output-matcher-{}", events.len()),
+                        ts: Utc::now(),
+                    });
+                    current_tool = None;
+                } else if matcher.is_tool_output(line) {
+                    // Accumulate tool output
+                    if !output.is_empty() {
+                        output.push('\n');
+                    }
+                    output.push_str(line);
+                }
+            } else if matcher.is_agent_message(line) {
+                // This is an agent message
+                if let Some(content) = matcher.extract_message_content(line) {
+                    events.push(TestEvent::Text {
+                        content,
+                        ts: Utc::now(),
+                    });
+                }
+            }
+        }
+
+        // Handle any remaining tool output
+        if let Some((tool_name, output)) = current_tool {
+            events.push(TestEvent::ToolResult {
+                name: tool_name,
+                output,
+                execution_id: format!("output-matcher-{}", events.len()),
+                ts: Utc::now(),
+            });
+        }
+
+        events
+    }
+
+    /// Get the raw captured terminal output lines.
+    ///
+    /// This is useful for debugging and detailed analysis of what was
+    /// captured from the terminal.
+    pub fn get_captured_output(&self) -> Vec<String> {
+        self.captured_output.lock().unwrap().clone()
     }
 
     /// Initialize the harness (spawn proxy and agent).
@@ -238,10 +366,7 @@ impl NativeTuiHarness {
 
     /// Spawn the agent in native TUI mode using a PTY.
     async fn spawn_agent_pty(&self) -> Result<()> {
-        info!(
-            "Spawning agent {:?} in native TUI mode",
-            self.agent_type
-        );
+        info!("Spawning agent {:?} in native TUI mode", self.agent_type);
 
         // Create PTY
         let pty_system = portable_pty::native_pty_system();
@@ -252,9 +377,7 @@ impl NativeTuiHarness {
             pixel_height: 0,
         };
 
-        let pair = pty_system
-            .openpty(pty_size)
-            .context("Failed to create PTY")?;
+        let pair = pty_system.openpty(pty_size).context("Failed to create PTY")?;
 
         // Build the command based on agent type
         let mut cmd = self.build_agent_command()?;
@@ -263,10 +386,7 @@ impl NativeTuiHarness {
         cmd.cwd(&self.working_dir);
 
         // Spawn the child process
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .context("Failed to spawn agent in PTY")?;
+        let child = pair.slave.spawn_command(cmd).context("Failed to spawn agent in PTY")?;
 
         info!(
             "Agent spawned in PTY (cols={}, rows={})",
@@ -274,10 +394,13 @@ impl NativeTuiHarness {
         );
 
         // Take the writer for sending input
-        let writer = pair
-            .master
-            .take_writer()
-            .context("Failed to get PTY writer")?;
+        let writer = pair.master.take_writer().context("Failed to get PTY writer")?;
+
+        // Optionally take the reader for capturing output
+        if self.capture_terminal_output {
+            let reader = pair.master.try_clone_reader().context("Failed to get PTY reader")?;
+            *self.pty_reader.lock().unwrap() = Some(reader);
+        }
 
         *self.pty_master.lock().unwrap() = Some(pair.master);
         *self.pty_child.lock().unwrap() = Some(child);
@@ -286,7 +409,42 @@ impl NativeTuiHarness {
         // Give the agent time to start up
         tokio::time::sleep(Duration::from_millis(500)).await;
 
+        // If capturing output, start reading from the PTY
+        if self.capture_terminal_output {
+            self.drain_pty_output();
+        }
+
         Ok(())
+    }
+
+    /// Drain available output from the PTY and store it.
+    ///
+    /// This method reads any available output from the PTY reader without
+    /// blocking and stores it for later processing by the output matcher.
+    fn drain_pty_output(&self) {
+        let mut reader_guard = self.pty_reader.lock().unwrap();
+        if let Some(ref mut reader) = *reader_guard {
+            let mut buffer = [0u8; 4096];
+            loop {
+                // Try to read without blocking
+                match reader.read(&mut buffer) {
+                    Ok(0) => break, // EOF
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buffer[..n]);
+                        let mut output = self.captured_output.lock().unwrap();
+                        for line in text.lines() {
+                            trace!("Captured PTY line: {}", line);
+                            output.push(line.to_string());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        trace!("Error reading PTY: {}", e);
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// Build the command for launching the agent in native TUI mode.
@@ -360,10 +518,7 @@ impl NativeTuiHarness {
         debug!("Created watcher for agent type: {:?}", agent_type);
 
         // Start watching (from end to only get new events)
-        let rx = watcher
-            .start(true)
-            .await
-            .context("Failed to start session watcher")?;
+        let rx = watcher.start(true).await.context("Failed to start session watcher")?;
 
         *self.session_watcher.lock().unwrap() = Some(watcher);
         *self.event_rx.lock().await = Some(rx);
@@ -393,9 +548,7 @@ impl NativeTuiHarness {
                     .replace('/', "-")
                     .trim_start_matches('-')
                     .to_string();
-                PathBuf::from(&home)
-                    .join(".claude/projects")
-                    .join(encoded_path)
+                PathBuf::from(&home).join(".claude/projects").join(encoded_path)
             }
             AgentType::Codex => {
                 // Codex: ~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl
@@ -436,9 +589,7 @@ impl NativeTuiHarness {
     /// Collect events from the session watcher.
     async fn collect_events(&self) -> Result<Vec<TestEvent>> {
         let mut rx_guard = self.event_rx.lock().await;
-        let rx = rx_guard
-            .as_mut()
-            .context("Event receiver not available")?;
+        let rx = rx_guard.as_mut().context("Event receiver not available")?;
 
         let mut events = Vec::new();
         let start = Instant::now();
@@ -490,6 +641,11 @@ impl NativeTuiHarness {
                     last_event_at = now;
                     saw_event = true;
 
+                    // Drain PTY output if capturing
+                    if self.capture_terminal_output {
+                        self.drain_pty_output();
+                    }
+
                     // Convert SessionFileEvent to TestEvent
                     if let Some(test_event) = Self::convert_session_event(&session_event) {
                         events.push(test_event.clone());
@@ -508,7 +664,10 @@ impl NativeTuiHarness {
                     break;
                 }
                 Err(_) => {
-                    // Timeout, loop to check deadlines
+                    // Timeout, drain PTY output if capturing
+                    if self.capture_terminal_output {
+                        self.drain_pty_output();
+                    }
                     continue;
                 }
             }
@@ -523,7 +682,10 @@ impl NativeTuiHarness {
         let ts = event.detected_at;
 
         match &event.entry_type {
-            SessionEntryType::AgentMessage { content, is_thinking } => {
+            SessionEntryType::AgentMessage {
+                content,
+                is_thinking,
+            } => {
                 if *is_thinking {
                     Some(TestEvent::Thinking {
                         content: content.clone(),
@@ -581,6 +743,7 @@ impl NativeTuiHarness {
         *child_guard = None;
         *self.pty_master.lock().unwrap() = None;
         *self.pty_writer.lock().unwrap() = None;
+        *self.pty_reader.lock().unwrap() = None;
         Ok(())
     }
 
@@ -688,6 +851,7 @@ pub struct NativeTuiHarnessBuilder {
     timeout: Duration,
     idle_timeout: Duration,
     proxy_port: Option<u16>,
+    capture_terminal_output: bool,
 }
 
 impl NativeTuiHarnessBuilder {
@@ -700,6 +864,7 @@ impl NativeTuiHarnessBuilder {
             timeout: DEFAULT_TIMEOUT,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             proxy_port: None,
+            capture_terminal_output: false,
         }
     }
 
@@ -733,11 +898,22 @@ impl NativeTuiHarnessBuilder {
         self
     }
 
+    /// Enable terminal output capture for output matcher comparison.
+    ///
+    /// When enabled, the harness will capture terminal output and make it
+    /// available for processing through the output matcher. This is useful
+    /// for parity testing between session watcher events and output matcher
+    /// events.
+    pub fn capture_terminal_output(mut self, capture: bool) -> Self {
+        self.capture_terminal_output = capture;
+        self
+    }
+
     /// Build the harness.
     pub async fn build(self) -> Result<NativeTuiHarness> {
         // Load scenario
-        let scenario = Scenario::from_file(&self.scenario_path)
-            .context("Failed to load scenario")?;
+        let scenario =
+            Scenario::from_file(&self.scenario_path).context("Failed to load scenario")?;
 
         // Determine working directory
         let working_dir = self
@@ -758,6 +934,7 @@ impl NativeTuiHarnessBuilder {
             self.timeout,
             self.idle_timeout,
             proxy_port,
+            self.capture_terminal_output,
         ))
     }
 }
@@ -817,7 +994,10 @@ mod tests {
 
         // Trying to initialize should fail (initialize is &self, not &mut self)
         let result = harness.initialize().await;
-        assert!(result.is_err(), "MockAgent should not support native TUI mode");
+        assert!(
+            result.is_err(),
+            "MockAgent should not support native TUI mode"
+        );
 
         Ok(())
     }
