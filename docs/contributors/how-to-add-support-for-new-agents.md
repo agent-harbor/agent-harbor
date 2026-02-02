@@ -1103,7 +1103,9 @@ for your agent.
 
 ## Using the Template
 
-1. **Copy the template** to create a new status file for your agent
+### For a New Agent
+
+1. **Copy the template** to `specs/Public/<Agent-Name>-Integration.status.org`
 2. **Update placeholders** (`<Agent-Name>`, URLs, agent-specific env vars)
 3. **Begin with research** (M0) using web search and official documentation
 4. **Validate through PoC** (M1) by running agent against LLM API Proxy
@@ -1111,6 +1113,38 @@ for your agent.
 6. **Update `:last_updated:` and `:current_milestone:`** as you progress
 7. **Add verification results** with test names and completion dates
 8. **Adjust milestones** based on agent-specific needs (some agents may not have session files)
+
+### For Improving an Existing Agent
+
+When improving support for an agent that already has partial implementation:
+
+1. **Create status file if none exists** - Copy template to `specs/Public/<Agent-Name>-Integration.status.org`
+2. **Audit current state** against the milestones:
+   - Check `crates/ah-agents/src/<agent>.rs` - is AgentExecutor implemented? (M5)
+   - Check `crates/ah-agents/src/output_matchers/<agent>.rs` - exists? (M7)
+   - Check `crates/ah-agents/src/session_watchers/<agent>.rs` - exists? (M8)
+   - Check `specs/Public/3rd-Party-Agents/<Agent-Name>.md` - exists and complete? (M0-M4)
+   - Run existing tests to verify what works
+3. **Mark completed milestones** as `done` with `:completed: YYYY-MM-DD`
+4. **Identify gaps** - which milestones are partially done or missing?
+5. **Set `:current_milestone:`** to the first incomplete milestone
+6. **Document blockers** - note any issues discovered during audit
+7. **Proceed from current state** - no need to redo completed work
+
+Example audit for an existing agent:
+
+```
+M0: done (spec exists)
+M1: done (we've run the agent before)
+M2: in_progress (onboarding bypass partially documented)
+M3: done (credentials documented)
+M4: pending (session file format not yet documented)
+M5: done (AgentExecutor implemented)
+M6: done (CLI integration complete)
+M7: pending (no output matcher yet)
+M8: pending (no session watcher yet)
+M9: pending (no E2E tests yet)
+```
 
 ## Status Values
 
