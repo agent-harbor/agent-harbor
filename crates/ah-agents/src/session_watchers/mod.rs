@@ -38,7 +38,11 @@
 //! | Claude Code | `~/.claude/projects/<encoded-path>/<session-id>.jsonl` |
 //! | Codex | `~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl` |
 //! | Goose | `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl` |
-//! | OpenCode | `~/.local/share/opencode/sessions/<session-id>.json` |
+//! | OpenCode 1.1.x | `~/.local/share/opencode/storage/session/{projectID}/ses_*.json` |
+//!
+//! Note: OpenCode 1.1.x uses a multi-file format where session files only contain
+//! metadata. Message content is stored in separate files under `storage/message/`
+//! and `storage/part/`.
 //!
 //! # Trade-offs vs PTY Parsing
 //!
@@ -346,7 +350,14 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Goose;
     }
 
-    // OpenCode: ~/.local/share/opencode/sessions/<session-id>.json
+    // OpenCode 1.1.x: ~/.local/share/opencode/storage/session/{projectID}/ses_*.json
+    // The session files are named with a "ses_" prefix.
+    if path_str.contains(".local/share/opencode/storage/session/") && path_str.ends_with(".json") {
+        return AgentType::OpenCode;
+    }
+
+    // OpenCode (legacy): ~/.local/share/opencode/sessions/<session-id>.json
+    // Keep for backwards compatibility with older OpenCode versions.
     if path_str.contains(".local/share/opencode/sessions/") && path_str.ends_with(".json") {
         return AgentType::OpenCode;
     }

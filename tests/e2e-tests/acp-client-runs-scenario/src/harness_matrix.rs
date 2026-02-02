@@ -90,7 +90,12 @@ impl HarnessType {
 
     /// Get all harness types for comprehensive testing.
     pub fn all() -> Vec<HarnessType> {
-        vec![Self::AcpClient, Self::LocalTask, Self::RestTask, Self::NativeTui]
+        vec![
+            Self::AcpClient,
+            Self::LocalTask,
+            Self::RestTask,
+            Self::NativeTui,
+        ]
     }
 
     /// Check if this harness type is currently available.
