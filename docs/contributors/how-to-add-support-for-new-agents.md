@@ -326,7 +326,16 @@ mod tests {
 
 ## 8) Implement Session File Watcher (M8)
 
-If the agent writes session files (JSONL conversation logs), implement a session file watcher. This provides structured message data that complements PTY parsing.
+If the agent writes session files (JSONL or JSON conversation logs), implement a session file watcher. This is **required** for full Agent Harbor integration, even if the agent supports ACP.
+
+The session file watcher enables:
+- **Session forking**: Reading existing sessions to fork from a specific point
+- **Time travel**: Navigating session history for replay and debugging
+- **E2E testing**: Delivering events to LocalTaskManager/RemoteTaskManager
+- **Session import/export**: Reading session files for migration between machines
+
+> **Note**: Do NOT skip this milestone just because ACP is supported. ACP provides
+> real-time events, but the session watcher enables offline session access.
 
 ### 8.1 Research session file location and format
 
@@ -992,14 +1001,15 @@ for your agent.
    :PROPERTIES:
    :status: pending
    :prerequisites: M1, M5
-   :conditional: Skip if agent supports ACP - not needed for protocol-based integration
+   :conditional: Skip if agent supports ACP - only needed for PTY parsing
    :END:
 
    Implement AgentOutputMatcher for detecting messages from PTY output.
    This enables real-time message capture in Native TUI mode.
 
-   *Note*: If the agent supports ACP (determined in M0), skip this milestone.
-   ACP provides structured protocol messages without terminal parsing.
+   *Note*: If the agent supports ACP (determined in M0), this milestone can be deferred.
+   ACP provides structured protocol messages without terminal parsing. However, consider
+   implementing this later if Native TUI mode fallback is desired.
 
    See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for the event capture pipeline
    and [[file:../../crates/ah-agents/src/output_matchers/mod.rs][output_matchers/mod.rs]] for trait definition.
@@ -1036,18 +1046,23 @@ for your agent.
       status: pending
       location: crates/ah-agents/src/output_matchers/<agent>.rs
 
-** M8: Session File Watcher Implementation (Native TUI Mode Only)
+** M8: Session File Watcher Implementation
    :PROPERTIES:
    :status: pending
    :prerequisites: M4
-   :conditional: Skip if agent supports ACP - not needed for protocol-based integration
    :END:
 
    Implement SessionFileWatcher for parsing agent session files.
-   This provides structured message data as complement to PTY parsing.
+   This is required for multiple Agent Harbor features beyond Native TUI mode.
 
-   *Note*: If the agent supports ACP (determined in M0), skip this milestone.
-   ACP provides structured event data through the protocol.
+   *Important*: Do NOT skip this milestone even if ACP is supported.
+   The session file watcher is needed for:
+   - Session forking (reading existing sessions to fork from)
+   - Time travel and session navigation
+   - LocalTaskManager/RemoteTaskManager event delivery for E2E testing
+   - Session import/export operations
+
+   The watcher complements ACP by enabling offline session access.
 
    See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for the session watcher role
    and [[file:../../crates/ah-agents/src/session_watchers/mod.rs][session_watchers/mod.rs]] for trait definition.
