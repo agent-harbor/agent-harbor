@@ -82,9 +82,11 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          push-to-cache: true
 
-      - name: Build & activate the Nix Dev Shell
-        run: nix run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#devShells.${{ matrix.system }}.default
+      - name: Build and push devshell to Cachix
+        run: |
+          nix build .#devShells.${{ matrix.system }}.default -L --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
 
   build-and-cache-ah-package:
     strategy:
@@ -112,9 +114,11 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          push-to-cache: true
 
-      - name: Build the main AH Nix Package
-        run: nix run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#packages.${{ matrix.system }}.default
+      - name: Build and push the main AH Nix package to Cachix
+        run: |
+          nix build .#packages.${{ matrix.system }}.default --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
 
   # Generate test matrix dynamically based on available runners per platform
   test-matrix:
