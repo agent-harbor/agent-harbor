@@ -708,14 +708,46 @@ for your agent.
 
 *** Clone the Agent's Source Repository (if open source)
 
-    Many agents are open source. *Cloning the repo is the most reliable research method*:
+    Many agents are open source. *Studying the source is the most reliable research method*.
+
+    **** Using Existing Vendor Submodules
+
+    Several agents are already vendored as git submodules in =vendor/=:
 
     #+BEGIN_SRC bash
-    # Clone to a standard location for reference
-    git clone <agent-repo-url> ~/repos/<agent-name>
+    # List existing vendor submodules
+    ls vendor/
+    # codex  codex-acp  goose  opencode  ...
+
+    # Submodules are auto-initialized by .envrc, or manually:
+    git submodule update --init --recursive
     #+END_SRC
 
-    With source access, you can directly find:
+    For agents already in =vendor/=, use the existing submodule. For local development
+    with modifications, use the flake override targets:
+
+    #+BEGIN_SRC bash
+    # Use local vendor/goose instead of remote
+    just flake-use-local-goose
+
+    # After modifying vendor/goose, sync flake.nix
+    just sync-goose-flake-rev
+    #+END_SRC
+
+    **** Adding a New Agent to Vendor
+
+    For new agents not yet in =vendor/=, add as a submodule:
+
+    #+BEGIN_SRC bash
+    git submodule add <agent-repo-url> vendor/<agent-name>
+    #+END_SRC
+
+    Then integrate with the nix flake following existing patterns (see =flake.nix=
+    and =scripts/flake-override.sh=).
+
+    **** What to Search For in Source
+
+    With source access, directly find:
     - *Session file formats*: Search for JSON serialization code instead of reverse engineering
     - *Credential storage*: Grep for config/auth file paths
     - *CLI flags*: Read the argument parser (clap, argparse, etc.)
@@ -723,7 +755,7 @@ for your agent.
     - *Onboarding bypass*: Find config options that skip first-run flows
     - *Hook systems*: Locate hook registration and execution code
 
-    Document the repo location in the agent spec for future reference.
+    Document source file references in the agent spec (e.g., =vendor/goose/src/config.rs:42=).
 
 *** Research Questions (from Template)
 
