@@ -1361,6 +1361,7 @@ grep "Mac-7BA5B2D9E42DDD94" ./result/bin/install-macos  # Ventura board
 **Goal**: macOS Ventura and Sonoma install fully automated via OCR (manually verified due to 40-60 min build time).
 
 **Current Status**:
+
 - ✅ Ventura (13.x): Working and tested
 - 🚧 Sonoma (14.x): Disk detection bug fixed, pending verification
 - ⏸️ Sequoia (15.x): See M17-M19
@@ -1546,6 +1547,7 @@ runCommand "macos-ventura-vm" {
 ### Sonoma Disk Detection Bug Fix (2026-01-28)
 
 **Issue**: Original disk detection in `run_offline.sh` was fragile and failed with Sonoma (14.x):
+
 - Used JSON grep for exact byte size: `diskutil list -plist | plutil -convert json | grep -B2 50000000000`
 - Failed with Sonoma's different `diskutil` output format
 - Silent failure led to empty `$diskToErase` variable
@@ -1592,6 +1594,7 @@ fi
 ```
 
 **Benefits**:
+
 - Stable `diskutil info` output format across macOS versions
 - Size tolerance (±1GB) handles minor variations
 - Multiple validation checks prevent wrong disk selection
@@ -1869,10 +1872,12 @@ nix build .#macos-sequoia-installassistant
 ### Implementation Details
 
 **BaseSystem Hash**: `sha256-l3PIhInQJeSmYIaxObgFDvZN40u2GgkPrqYaginTCvs=`
+
 - Sequoia 15.x BaseSystem from Apple CDN (as of 2026-01-28)
 - Downloaded via fetch-macOS-v2.py with `release = "sequoia"`
 
 **InstallAssistant Hash**: `sha256-6WVIGyDlk2g10IoI1M+istI9mdmLx1jYJePRT364UCE=`
+
 - Sequoia 15.x from Apple Software Update Catalog (as of 2026-01-28)
 - Downloaded via fetch-installassistant.py with `majorVersion = 15`
 
@@ -1895,16 +1900,17 @@ nix build .#macos-sequoia-installassistant
 
 ### Key Changes from Sonoma
 
-| Change | Impact |
-|--------|--------|
-| Boot wait: 45s → 30s | Sequoia boots faster due to optimizations |
-| **Apple Account confirmation popup** (NEW) | Must handle "Don't Skip" dialog with tab navigation |
-| **Siri 2-screen flow** (NEW) | Enable Siri → Select Voice → Improve Siri & Dictation |
-| **Update Mac Automatically** (NEW) | New screen before "Choose Your Look" |
+| Change                                     | Impact                                                |
+| ------------------------------------------ | ----------------------------------------------------- |
+| Boot wait: 45s → 30s                       | Sequoia boots faster due to optimizations             |
+| **Apple Account confirmation popup** (NEW) | Must handle "Don't Skip" dialog with tab navigation   |
+| **Siri 2-screen flow** (NEW)               | Enable Siri → Select Voice → Improve Siri & Dictation |
+| **Update Mac Automatically** (NEW)         | New screen before "Choose Your Look"                  |
 
 ### Sequoia-Specific YAML Stages
 
 **Apple Account Confirmation Popup**:
+
 ```yaml
 - wait:
     text: "Don't Skip"
@@ -1917,6 +1923,7 @@ nix build .#macos-sequoia-installassistant
 ```
 
 **Siri 2-Screen Flow**:
+
 ```yaml
 # Screen 1: Enable Siri
 - wait:
@@ -1939,6 +1946,7 @@ nix build .#macos-sequoia-installassistant
 ```
 
 **Update Mac Automatically**:
+
 ```yaml
 - wait:
     text: 'Update Mac Automatically'
@@ -2037,6 +2045,7 @@ nix build .#macos-sequoia-vm-test
 ### Implementation Details
 
 **fetch-installassistant.py Update**:
+
 ```python
 VERSION_NAMES = {
     11: "Big Sur",
@@ -2049,6 +2058,7 @@ VERSION_NAMES = {
 ```
 
 **Packages**:
+
 - BaseSystem: Uses `lib.fakeSha256` initially, updated after first build
 - InstallAssistant: Uses `lib.fakeSha256` initially, updated after first build
 
@@ -2088,16 +2098,17 @@ nix build .#macos-tahoe-installassistant
 
 ### Key Changes from Sequoia
 
-| Change | Impact |
-|--------|--------|
+| Change                                  | Impact                                                |
+| --------------------------------------- | ----------------------------------------------------- |
 | **Migration Assistant: Tab navigation** | 3 tabs to reach "Set up as new" (vs click navigation) |
-| **Account Creation: Avatar picker** | 6 tabs to skip avatar icons before Full Name field |
-| **FileVault encryption screen** (NEW) | After Siri, before "Choose Your Look" |
-| **Welcome: "Get Started" button** | Different from Sequoia's button text |
+| **Account Creation: Avatar picker**     | 6 tabs to skip avatar icons before Full Name field    |
+| **FileVault encryption screen** (NEW)   | After Siri, before "Choose Your Look"                 |
+| **Welcome: "Get Started" button**       | Different from Sequoia's button text                  |
 
 ### Tahoe-Specific YAML Stages
 
 **Migration Assistant Tab Navigation**:
+
 ```yaml
 - wait:
     text: 'Transfer Your Data'
@@ -2116,24 +2127,26 @@ nix build .#macos-tahoe-installassistant
 ```
 
 **Account Creation with Avatar Picker**:
+
 ```yaml
 - wait:
     text: 'Create a Mac Account'
     timeout: 120
 - delay: 3
 # Tab past 6 avatar picker icons
-- key: tab  # Icon 1
+- key: tab # Icon 1
 - delay: 1
-- key: tab  # Icon 2
+- key: tab # Icon 2
 - delay: 1
 # ... (6 tabs total)
-- key: tab  # Icon 6
+- key: tab # Icon 6
 - delay: 1
 # Now at Full Name field
 - type: 'admin'
 ```
 
 **FileVault Encryption Screen** (NEW):
+
 ```yaml
 - wait:
     text: 'FileVault'
@@ -2317,7 +2330,6 @@ ls -lh nix/store/*-windows/bin/*.exe
 
 ---
 
-
 ## M18 — Test Agent Package
 
 **Status**: ❌ Not Started
@@ -2387,6 +2399,7 @@ ssh user@192.168.1.10 '/usr/local/bin/ah-followerd --version'
   - Log files in `./logs/test-vms/<os>.log`
   - Port allocation: Linux 2224, Windows 2223, macOS 2225 (consistent with M1-M16)
 - `.env` support for manual machines (skips VM start):
+
   ```
   # Use cached VMs (default - no config needed)
 
@@ -2594,11 +2607,11 @@ just stop-test-vm --os linux
 - Port allocation validation (2224, 2223, 2225 don't conflict)
 - **Port Allocation Scheme** (formalized from M1-M16):
 
-| OS Type | SSH Port | VNC Port | QEMU Monitor Socket    | Notes                                       |
-| ------- | -------- | -------- | ---------------------- | ------------------------------------------- |
-| macOS   | 2225     | 5901     | `qemu-monitor-macos`   | M14-M16 implementation                      |
-| Windows | 2223     | 5902     | `qemu-monitor-windows` | M7-M11 implementation                       |
-| Ubuntu  | 2224     | 5900     | `qemu-monitor-ubuntu`  | M1-M6 implementation                        |
+| OS Type | SSH Port | VNC Port | QEMU Monitor Socket    | Notes                  |
+| ------- | -------- | -------- | ---------------------- | ---------------------- |
+| macOS   | 2225     | 5901     | `qemu-monitor-macos`   | M14-M16 implementation |
+| Windows | 2223     | 5902     | `qemu-monitor-windows` | M7-M11 implementation  |
+| Ubuntu  | 2224     | 5900     | `qemu-monitor-ubuntu`  | M1-M6 implementation   |
 
 ### Verification
 
@@ -2844,10 +2857,11 @@ Milestones can be worked on in parallel:
 **Track 2: Windows VM** (M7 → M8 → M9 → M10 → M11)
 **Track 3: macOS VM** (M12 → M13 → M14 → M15 → M16)
 **Track 4: Deployment & Integration** (M17 → M18 → M19 → M20 → M21 → M22) - requires all tracks
-  - M17: Windows cross-compilation (enables M20 Windows deployment)
-  - M18-M19: Infrastructure for fast deployment
-  - M20-M22: Integration tests with real deployment
-**Track 5: CI/CD** (M23 → M24 → M25) - requires Track 4
+
+- M17: Windows cross-compilation (enables M20 Windows deployment)
+- M18-M19: Infrastructure for fast deployment
+- M20-M22: Integration tests with real deployment
+  **Track 5: CI/CD** (M23 → M24 → M25) - requires Track 4
 
 **Critical Path**: Track 1 → Track 4 → Track 5 (longest dependency chain)
 
