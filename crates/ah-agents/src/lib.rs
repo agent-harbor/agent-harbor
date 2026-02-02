@@ -172,7 +172,8 @@ pub mod copilot;
 #[cfg(feature = "gemini")]
 pub mod gemini;
 
-// OpenCode credential/config helpers (always available for ACP wrapper support)
+// OpenCode agent implementation (always available for ACP wrapper support)
+// The full AgentExecutor implementation is feature-gated, but credential helpers are always available
 pub mod opencode;
 
 // Common types module
@@ -283,6 +284,11 @@ pub fn gemini() -> gemini::GeminiAgent {
     gemini::GeminiAgent::new()
 }
 
+#[cfg(feature = "opencode")]
+pub fn opencode() -> opencode::OpenCode {
+    opencode::OpenCode::new()
+}
+
 /// Get an agent executor by name
 ///
 /// This function returns a boxed trait object for the requested agent.
@@ -315,6 +321,9 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
 
         #[cfg(feature = "gemini")]
         "gemini" => Some(Box::new(gemini::GeminiAgent::new())),
+
+        #[cfg(feature = "opencode")]
+        "opencode" => Some(Box::new(opencode::OpenCode::new())),
 
         _ => None,
     }
@@ -490,5 +499,22 @@ mod tests {
     fn test_agent_by_name_unknown() {
         let agent = agent_by_name("unknown-agent");
         assert!(agent.is_none());
+    }
+
+    /// Verifies opencode() returns agent with correct name.
+    #[cfg(feature = "opencode")]
+    #[test]
+    fn test_opencode_constructor() {
+        let agent = opencode();
+        assert_eq!(agent.name(), "opencode");
+    }
+
+    /// Verifies agent_by_name("opencode") returns OpenCode agent.
+    #[cfg(feature = "opencode")]
+    #[test]
+    fn test_agent_by_name_opencode() {
+        let agent = agent_by_name("opencode");
+        assert!(agent.is_some());
+        assert_eq!(agent.unwrap().name(), "opencode");
     }
 }
