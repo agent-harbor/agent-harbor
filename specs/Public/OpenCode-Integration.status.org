@@ -30,8 +30,9 @@
 
 ** Responsibilities by Crate
 
-   - =ah-agents=: AgentExecutor implementation (DONE), output matcher (optional), session watcher
+   - =ah-agents=: AgentExecutor (DONE), output matcher (optional), session watcher (DONE)
    - =ah-agents/opencode.rs=: AgentExecutor trait, credential/config helpers (DONE)
+   - =ah-agents/session_watchers/opencode.rs=: Session file watcher (DONE)
    - =ah-agents/opencode_session/=: Session writer for session forking (DONE)
    - =ah-cli=: CLI integration (AgentSoftware, model flags, output format mapping) (DONE)
    - =ah-core=: AgentType enum variant (DONE - OpenCode variant exists)
@@ -249,26 +250,51 @@
    :PROPERTIES:
    :status: done
    :prerequisites: M4
-   :completed: 2026-01-XX
+   :completed: 2026-02-02
    :END:
 
-   Session file watcher path inference implemented.
+   Full session file watcher implemented for OpenCode's JSON format.
 
 *** Deliverables
     - [X] =infer_agent_type_from_path()= recognizes OpenCode session paths
-    - [ ] Create dedicated =crates/ah-agents/src/session_watchers/opencode.rs= - NOT DONE
-    - [ ] Implement =SessionFileWatcher= trait for OpenCode - NOT DONE (using JSON not JSONL)
+    - [X] Create dedicated =crates/ah-agents/src/session_watchers/opencode.rs=
+    - [X] Implement =SessionFileWatcher= trait for OpenCode (handles JSON rewrite pattern)
+    - [X] Track messages seen to emit only new entries on file updates
+    - [X] Support start_from_end for joining sessions in progress
+    - [X] Add to =create_watcher_for_path= factory in mod.rs
 
-*** Current State
-    - =session_watchers/mod.rs= has path inference for OpenCode:
-      =if path_str.contains(".local/share/opencode/sessions/") && path_str.ends_with(".json")=
-    - No dedicated watcher implementation (OpenCode uses JSON, not JSONL like others)
-    - Test =test_infer_agent_type_opencode= exists and passes
+*** Implementation
+    - =OpenCodeSessionWatcher= struct implements =SessionFileWatcher= trait
+    - Uses polling-based file monitoring (checks modification time)
+    - Handles OpenCode's file rewrite pattern (not append like JSONL)
+    - Parses full JSON and emits events for new messages only
+    - Converts message roles to SessionEntryType variants
+
+*** Verification
+    - test_name: test_session_file_agent_type_inference_opencode
+      status: done
+      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+
+    - test_name: test_session_file_watcher_detects_writes_opencode
+      status: done
+      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+
+    - test_name: test_session_file_watcher_start_from_end_opencode
+      status: done
+      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+
+    - test_name: test_session_file_watcher_tool_calls_opencode
+      status: done
+      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+
+    - test_name: test_session_file_watcher_batched_opencode
+      status: done
+      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
 
 *** Notes
-    - OpenCode uses single JSON file, not JSONL streaming format
-    - May need different watcher approach (poll for changes vs tail)
-    - Session writer (=opencode_session/session_writer.rs=) handles generation
+    - OpenCode uses single JSON file, rewritten on each update
+    - Watcher tracks =messages_seen= count to detect new entries
+    - File modification time used for change detection
 
 ** M9: Session Writer Implementation
    :PROPERTIES:
@@ -420,20 +446,21 @@
    - Vendor submodule (=vendor/opencode/=)
    - Full AgentExecutor trait implementation (=crates/ah-agents/src/opencode.rs=)
    - Session writer (=crates/ah-agents/src/opencode_session/=)
-   - Session path inference in watchers
+   - Session file watcher (=crates/ah-agents/src/session_watchers/opencode.rs=)
    - Comprehensive session writer E2E tests
+   - Native TUI E2E tests in session_file_monitoring.rs
    - Feature flag in Cargo.toml
    - CLI integration (=crates/ah-cli/src/agent/start.rs=)
    - E2E tests for OpenCode ACP integration (M10) - 7 tests in opencode_integration.rs
 
 ** Completed (Recent)
+   - Session file watcher (M8) - completed 2026-02-02
    - Final documentation review (M11) - completed 2026-02-02
 
-** Optional/Deferred (ACP supported, Native TUI not required)
+** Optional/Deferred (ACP supported, Native TUI optional)
    - Output matcher (M7) - can be implemented later for Native TUI mode
-   - Full session watcher implementation (M8) - path inference done, full watcher optional
 
 ** Integration Verified
    - =cargo run --bin ah agent start --agent opencode --prompt "hello"= - WORKS
-   - All E2E tests pass
-   - All unit tests pass (590 tests in ah-agents)
+   - All E2E tests pass (108 OpenCode tests)
+   - All session watcher tests pass
