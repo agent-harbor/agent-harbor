@@ -15,11 +15,12 @@
  * Pure unit tests - no browser or TestClock needed.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   MessageComposerVM,
   type MessageComposerConfig,
   type Attachment,
+  type AttachmentType,
 } from '../message-composer-vm';
 
 /**
@@ -43,16 +44,23 @@ function createTestConfig(overrides?: Partial<MessageComposerConfig>): MessageCo
 
 /**
  * Helper to create a test attachment fixture
+ *
+ * @param name - File name (default: 'test.png')
+ * @param type - Attachment type (default: 'image')
+ * @param size - File size in bytes (default: 1024)
+ * @param id - Optional specific ID (default: auto-generated)
  */
 function createTestAttachment(
   name: string = 'test.png',
   type: Attachment['type'] = 'image',
+  size: number = 1024,
+  id?: string,
 ): Attachment {
   return {
-    id: `attachment-${Date.now()}-${Math.random()}`,
+    id: id ?? `attachment-${Date.now()}-${Math.random()}`,
     name,
     type,
-    size: 1024,
+    size,
   };
 }
 
@@ -818,6 +826,601 @@ describe('M15: Message Composer ViewModel Tests', () => {
       // Assert: Wrapped to last item
       const lastIndex = composer.autocompleteState.suggestions.length - 1;
       expect(composer.autocompleteState.selectedIndex).toBe(lastIndex);
+    });
+  });
+
+  describe('Attachment Validation and Management', () => {
+    it('test_composer_attachment_size_limit: verifies attachment within size limit is accepted', () => {
+      // Arrange: Create composer with 1MB max attachment size
+      const maxSize = 1 * 1024 * 1024; // 1MB
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          maxAttachmentSizeBytes: maxSize,
+        }),
+      );
+
+      // Act: Add attachment within limit (500KB)
+      const attachment = createTestAttachment('small.png', 'image', 500 * 1024);
+      const result = composer.addAttachment(attachment);
+
+      // Assert: Attachment added successfully
+      expect(result.success).toBe(true);
+      expect(result.error).toBeUndefined();
+      expect(composer.attachments).toHaveLength(1);
+      expect(composer.attachmentValidationState).toBe('valid');
+    });
+
+    it('test_composer_attachment_size_exceeded: verifies attachment exceeding size limit is rejected', () => {
+      // Arrange: Create composer with 1MB max attachment size
+      const maxSize = 1 * 1024 * 1024; // 1MB
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          maxAttachmentSizeBytes: maxSize,
+        }),
+      );
+
+      // Act: Try to add attachment exceeding limit (2MB)
+      const attachment = createTestAttachment('large.png', 'image', 2 * 1024 * 1024);
+      const result = composer.addAttachment(attachment);
+
+      // Assert: Attachment rejected with error
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('exceeds maximum size');
+      expect(composer.attachments).toHaveLength(0);
+      expect(composer.attachmentValidationState).toBe('size_exceeded');
+      expect(composer.attachmentValidationError).toContain('exceeds maximum size');
+    });
+
+    it('test_composer_attachment_total_size_exceeded: verifies multiple attachments exceeding total limit', () => {
+      // Arrange: Create composer with 5MB total limit
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          maxAttachmentSizeBytes: 10 * 1024 * 1024, // 10MB per file
+          maxTotalAttachmentSizeBytes: 5 * 1024 * 1024, // 5MB total
+        }),
+      );
+
+      // Act: Add first attachment (3MB) - should succeed
+      const attachment1 = createTestAttachment('file1.png', 'image', 3 * 1024 * 1024);
+      const result1 = composer.addAttachment(attachment1);
+
+      // Assert: First attachment added
+      expect(result1.success).toBe(true);
+      expect(composer.attachments).toHaveLength(1);
+
+      // Act: Try to add second attachment (3MB) - should fail (would exceed 5MB total)
+      const attachment2 = createTestAttachment('file2.png', 'image', 3 * 1024 * 1024);
+      const result2 = composer.addAttachment(attachment2);
+
+      // Assert: Second attachment rejected
+      expect(result2.success).toBe(false);
+      expect(result2.error).toContain('Total attachments would exceed');
+      expect(composer.attachments).toHaveLength(1);
+      expect(composer.attachmentValidationState).toBe('size_exceeded');
+    });
+
+    it('test_composer_attachment_count_limit: verifies adding more attachments than allowed fails', () => {
+      // Arrange: Create composer with max 2 attachments
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          maxAttachmentCount: 2,
+        }),
+      );
+
+      // Act: Add two attachments (should succeed)
+      const result1 = composer.addAttachment(createTestAttachment('file1.png', 'image', 1024, 'id1'));
+      const result2 = composer.addAttachment(createTestAttachment('file2.png', 'image', 1024, 'id2'));
+
+      // Assert: Both added successfully
+      expect(result1.success).toBe(true);
+      expect(result2.success).toBe(true);
+      expect(composer.attachments).toHaveLength(2);
+
+      // Act: Try to add third attachment (should fail)
+      const result3 = composer.addAttachment(createTestAttachment('file3.png', 'image', 1024, 'id3'));
+
+      // Assert: Third attachment rejected
+      expect(result3.success).toBe(false);
+      expect(result3.error).toContain('Maximum of 2 attachments allowed');
+      expect(composer.attachments).toHaveLength(2);
+      expect(composer.attachmentValidationState).toBe('count_exceeded');
+    });
+
+    it('test_composer_attachment_invalid_type: verifies unsupported file type is rejected when types restricted', () => {
+      // Arrange: Create composer allowing only images
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          allowedAttachmentTypes: ['image'] as AttachmentType[],
+        }),
+      );
+
+      // Act: Try to add a file (not image)
+      const attachment = createTestAttachment('document.pdf', 'file', 1024);
+      const result = composer.addAttachment(attachment);
+
+      // Assert: Attachment rejected due to type
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('is not allowed');
+      expect(result.error).toContain('Allowed types: image');
+      expect(composer.attachments).toHaveLength(0);
+      expect(composer.attachmentValidationState).toBe('invalid_type');
+    });
+
+    it('test_composer_attachment_duplicate_detection: verifies duplicate file is rejected', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+      const attachment = createTestAttachment('duplicate.png', 'image', 1024, 'same-id');
+
+      // Act: Add attachment first time
+      const result1 = composer.addAttachment(attachment);
+
+      // Assert: First add succeeds
+      expect(result1.success).toBe(true);
+      expect(composer.attachments).toHaveLength(1);
+
+      // Act: Try to add same attachment again
+      const result2 = composer.addAttachment(attachment);
+
+      // Assert: Duplicate rejected
+      expect(result2.success).toBe(false);
+      expect(result2.error).toContain('already exists');
+      expect(composer.attachments).toHaveLength(1);
+    });
+
+    it('test_composer_attachment_token_estimate_image: verifies ~750 tokens per image', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+
+      // Act: Add image attachments
+      composer.addAttachment(createTestAttachment('image1.png', 'image', 1024, 'img1'));
+      composer.addAttachment(createTestAttachment('image2.jpg', 'image', 2048, 'img2'));
+
+      // Assert: Token estimate is ~750 per image (size-independent for images)
+      expect(composer.attachmentTokenEstimate).toBe(1500); // 750 * 2 images
+    });
+
+    it('test_composer_attachment_token_estimate_file: verifies ~100 tokens per KB for files', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+
+      // Act: Add file attachments (10KB each)
+      const tenKB = 10 * 1024;
+      composer.addAttachment(createTestAttachment('doc1.txt', 'file', tenKB, 'file1'));
+      composer.addAttachment(createTestAttachment('doc2.txt', 'file', tenKB, 'file2'));
+
+      // Assert: Token estimate is ~100 per KB for files
+      // 10KB * 100 tokens/KB = 1000 tokens per file, 2 files = 2000 tokens
+      expect(composer.attachmentTokenEstimate).toBe(2000);
+    });
+
+    it('test_composer_attachment_token_estimate_mixed: verifies token estimate for mixed types', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+
+      // Act: Add mixed attachments
+      composer.addAttachment(createTestAttachment('image.png', 'image', 5 * 1024, 'img'));
+      composer.addAttachment(createTestAttachment('doc.txt', 'file', 5 * 1024, 'doc'));
+
+      // Assert: Image = 750, File (5KB) = 500 (5 * 100), Total = 1250
+      expect(composer.attachmentTokenEstimate).toBe(1250);
+    });
+
+    it('test_composer_attachment_ordering: verifies attachments maintain insertion order', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+
+      // Act: Add attachments in specific order
+      composer.addAttachment(createTestAttachment('first.png', 'image', 1024, 'id-first'));
+      composer.addAttachment(createTestAttachment('second.png', 'image', 1024, 'id-second'));
+      composer.addAttachment(createTestAttachment('third.png', 'image', 1024, 'id-third'));
+
+      // Assert: Order preserved
+      expect(composer.attachments[0]?.name).toBe('first.png');
+      expect(composer.attachments[1]?.name).toBe('second.png');
+      expect(composer.attachments[2]?.name).toBe('third.png');
+    });
+
+    it('test_composer_attachment_reorder: verifies reorderAttachments method', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+      composer.addAttachment(createTestAttachment('A.png', 'image', 1024, 'id-a'));
+      composer.addAttachment(createTestAttachment('B.png', 'image', 1024, 'id-b'));
+      composer.addAttachment(createTestAttachment('C.png', 'image', 1024, 'id-c'));
+
+      // Assert initial order
+      expect(composer.attachments.map(a => a.name)).toEqual(['A.png', 'B.png', 'C.png']);
+
+      // Act: Move first item to last position
+      composer.reorderAttachments(0, 2);
+
+      // Assert: Order changed (A moved to position 2)
+      expect(composer.attachments.map(a => a.name)).toEqual(['B.png', 'C.png', 'A.png']);
+
+      // Act: Move last item to first position
+      composer.reorderAttachments(2, 0);
+
+      // Assert: A is back at first
+      expect(composer.attachments.map(a => a.name)).toEqual(['A.png', 'B.png', 'C.png']);
+    });
+
+    it('test_composer_attachment_reorder_invalid_indices: verifies reorder with invalid indices is no-op', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+      composer.addAttachment(createTestAttachment('A.png', 'image', 1024, 'id-a'));
+      composer.addAttachment(createTestAttachment('B.png', 'image', 1024, 'id-b'));
+
+      const originalOrder = composer.attachments.map(a => a.name);
+
+      // Act: Try invalid reorders
+      composer.reorderAttachments(-1, 0); // Invalid from
+      composer.reorderAttachments(0, -1); // Invalid to
+      composer.reorderAttachments(5, 0); // Out of bounds from
+      composer.reorderAttachments(0, 5); // Out of bounds to
+      composer.reorderAttachments(0, 0); // Same position
+
+      // Assert: Order unchanged
+      expect(composer.attachments.map(a => a.name)).toEqual(originalOrder);
+    });
+
+    it('test_composer_attachment_get_by_id: verifies getAttachmentById method', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+      const attachment1 = createTestAttachment('file1.png', 'image', 1024, 'unique-id-1');
+      const attachment2 = createTestAttachment('file2.png', 'image', 2048, 'unique-id-2');
+      composer.addAttachment(attachment1);
+      composer.addAttachment(attachment2);
+
+      // Act & Assert: Find existing attachment
+      const found1 = composer.getAttachmentById('unique-id-1');
+      expect(found1).toBeDefined();
+      expect(found1?.name).toBe('file1.png');
+
+      const found2 = composer.getAttachmentById('unique-id-2');
+      expect(found2).toBeDefined();
+      expect(found2?.name).toBe('file2.png');
+
+      // Act & Assert: Non-existent ID returns undefined
+      const notFound = composer.getAttachmentById('non-existent-id');
+      expect(notFound).toBeUndefined();
+    });
+
+    it('test_composer_attachment_validation_state: verifies validation state transitions', () => {
+      // Arrange: Create composer with limits
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          maxAttachmentSizeBytes: 1 * 1024 * 1024, // 1MB
+          maxAttachmentCount: 2,
+        }),
+      );
+
+      // Assert: Initial state is idle
+      expect(composer.attachmentValidationState).toBe('idle');
+      expect(composer.attachmentValidationError).toBeNull();
+
+      // Act: Add valid attachment
+      composer.addAttachment(createTestAttachment('valid.png', 'image', 100 * 1024, 'id1'));
+
+      // Assert: State transitions to valid
+      expect(composer.attachmentValidationState).toBe('valid');
+      expect(composer.attachmentValidationError).toBeNull();
+
+      // Act: Try to add oversized attachment
+      composer.addAttachment(createTestAttachment('large.png', 'image', 2 * 1024 * 1024, 'id2'));
+
+      // Assert: State transitions to size_exceeded
+      expect(composer.attachmentValidationState).toBe('size_exceeded');
+      expect(composer.attachmentValidationError).not.toBeNull();
+
+      // Act: Clear attachments
+      composer.clearAttachments();
+
+      // Assert: State resets to idle
+      expect(composer.attachmentValidationState).toBe('idle');
+      expect(composer.attachmentValidationError).toBeNull();
+    });
+
+    it('test_composer_attachment_total_size: verifies totalAttachmentSize computed property', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+
+      // Assert: Initial size is 0
+      expect(composer.totalAttachmentSize).toBe(0);
+
+      // Act: Add attachments with known sizes
+      composer.addAttachment(createTestAttachment('file1.png', 'image', 1000, 'id1'));
+      composer.addAttachment(createTestAttachment('file2.png', 'image', 2000, 'id2'));
+      composer.addAttachment(createTestAttachment('file3.txt', 'file', 3000, 'id3'));
+
+      // Assert: Total size is sum of all attachment sizes
+      expect(composer.totalAttachmentSize).toBe(6000);
+
+      // Act: Remove one attachment
+      composer.removeAttachment('id2');
+
+      // Assert: Total size updated
+      expect(composer.totalAttachmentSize).toBe(4000);
+    });
+
+    it('test_composer_attachment_validation_after_remove: verifies state resets after removing attachment', () => {
+      // Arrange
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          maxAttachmentCount: 1,
+        }),
+      );
+
+      // Act: Add one valid attachment
+      composer.addAttachment(createTestAttachment('file1.png', 'image', 1024, 'id1'));
+      expect(composer.attachmentValidationState).toBe('valid');
+
+      // Act: Try to exceed count limit
+      composer.addAttachment(createTestAttachment('file2.png', 'image', 1024, 'id2'));
+      expect(composer.attachmentValidationState).toBe('count_exceeded');
+
+      // Act: Remove attachment
+      composer.removeAttachment('id1');
+
+      // Assert: State transitions appropriately
+      expect(composer.attachmentValidationState).toBe('idle'); // No attachments left
+      expect(composer.attachmentValidationError).toBeNull();
+    });
+
+    it('test_composer_attachment_validation_state_after_send: verifies state resets after send', () => {
+      // Arrange
+      const onSend = vi.fn();
+      const composer = new MessageComposerVM(createTestConfig({ onSend }));
+      composer.addAttachment(createTestAttachment('file.png', 'image', 1024, 'id'));
+      expect(composer.attachmentValidationState).toBe('valid');
+
+      // Act: Send message
+      composer.send();
+
+      // Assert: State resets to idle
+      expect(composer.attachmentValidationState).toBe('idle');
+      expect(composer.attachmentValidationError).toBeNull();
+    });
+
+    it('test_composer_default_limits: verifies default configuration values', () => {
+      // Arrange & Act: Create composer with no custom limits
+      const composer = new MessageComposerVM(createTestConfig());
+
+      // Assert: Default values are applied
+      expect(composer.maxAttachmentSizeBytes).toBe(10 * 1024 * 1024); // 10MB
+      expect(composer.maxTotalAttachmentSizeBytes).toBe(50 * 1024 * 1024); // 50MB
+      expect(composer.maxAttachmentCount).toBe(10);
+      expect(composer.allowedAttachmentTypes).toEqual([]); // All types allowed
+    });
+
+    it('test_composer_validate_attachment_without_adding: verifies validateAttachment method', () => {
+      // Arrange
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          maxAttachmentSizeBytes: 1 * 1024 * 1024,
+        }),
+      );
+
+      // Act: Validate a valid attachment (without adding)
+      const validAttachment = createTestAttachment('small.png', 'image', 500 * 1024);
+      const validResult = composer.validateAttachment(validAttachment);
+
+      // Assert: Validation passes, but not added
+      expect(validResult.valid).toBe(true);
+      expect(validResult.error).toBeUndefined();
+      expect(composer.attachments).toHaveLength(0);
+
+      // Act: Validate an invalid attachment (without adding)
+      const invalidAttachment = createTestAttachment('large.png', 'image', 2 * 1024 * 1024);
+      const invalidResult = composer.validateAttachment(invalidAttachment);
+
+      // Assert: Validation fails, not added
+      expect(invalidResult.valid).toBe(false);
+      expect(invalidResult.error).toContain('exceeds maximum size');
+      expect(composer.attachments).toHaveLength(0);
+    });
+  });
+
+  describe('Attachment Edge Cases', () => {
+    it('test_composer_attachment_zero_size: verifies zero-size file handling', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+
+      // Act: Add zero-size attachment
+      const attachment = createTestAttachment('empty.txt', 'file', 0);
+      const result = composer.addAttachment(attachment);
+
+      // Assert: Zero-size file is accepted (valid edge case)
+      expect(result.success).toBe(true);
+      expect(composer.attachments).toHaveLength(1);
+      expect(composer.totalAttachmentSize).toBe(0);
+      // Token estimate for 0KB file should be 0
+      expect(composer.attachmentTokenEstimate).toBe(0);
+    });
+
+    it('test_composer_attachment_exactly_at_limit: verifies file exactly at size limit is accepted', () => {
+      // Arrange: Create composer with exact limit
+      const exactLimit = 1024 * 1024; // 1MB exactly
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          maxAttachmentSizeBytes: exactLimit,
+        }),
+      );
+
+      // Act: Add attachment exactly at limit
+      const attachment = createTestAttachment('exact.png', 'image', exactLimit);
+      const result = composer.addAttachment(attachment);
+
+      // Assert: File at exact limit is accepted
+      expect(result.success).toBe(true);
+      expect(composer.attachments).toHaveLength(1);
+      expect(composer.attachmentValidationState).toBe('valid');
+    });
+
+    it('test_composer_attachment_one_byte_over_limit: verifies file one byte over limit is rejected', () => {
+      // Arrange
+      const limit = 1024 * 1024; // 1MB
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          maxAttachmentSizeBytes: limit,
+        }),
+      );
+
+      // Act: Add attachment one byte over limit
+      const attachment = createTestAttachment('over.png', 'image', limit + 1);
+      const result = composer.addAttachment(attachment);
+
+      // Assert: File one byte over is rejected
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('exceeds maximum size');
+      expect(composer.attachments).toHaveLength(0);
+    });
+
+    it('test_composer_attachment_empty_name: verifies attachment with empty name is accepted', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+
+      // Act: Add attachment with empty name
+      const attachment = createTestAttachment('', 'file', 1024);
+      const result = composer.addAttachment(attachment);
+
+      // Assert: Empty name is accepted (name validation is not enforced at this level)
+      expect(result.success).toBe(true);
+      expect(composer.attachments).toHaveLength(1);
+      expect(composer.attachments[0]?.name).toBe('');
+    });
+
+    it('test_composer_attachment_very_long_name: verifies attachment with very long name is accepted', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+      const veryLongName = 'a'.repeat(1000) + '.png'; // 1000+ character filename
+
+      // Act: Add attachment with very long name
+      const attachment = createTestAttachment(veryLongName, 'image', 1024);
+      const result = composer.addAttachment(attachment);
+
+      // Assert: Long name is accepted (name length validation not enforced at this level)
+      expect(result.success).toBe(true);
+      expect(composer.attachments).toHaveLength(1);
+      expect(composer.attachments[0]?.name).toBe(veryLongName);
+    });
+
+    it('test_composer_attachment_special_characters: verifies special characters in filename are handled', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+      const specialNames = [
+        'file with spaces.png',
+        'file-with-dashes.png',
+        'file_with_underscores.png',
+        'file.multiple.dots.png',
+        'unicode_\u00e9\u00e8\u00ea.png', // accented characters
+        'file (1).png', // parentheses
+        "file'quote.png", // single quote
+      ];
+
+      // Act & Assert: Add each file with special characters
+      specialNames.forEach((name, index) => {
+        const attachment = createTestAttachment(name, 'image', 1024, `special-${index}`);
+        const result = composer.addAttachment(attachment);
+        expect(result.success).toBe(true);
+      });
+
+      expect(composer.attachments).toHaveLength(specialNames.length);
+    });
+
+    it('test_composer_attachment_total_size_exactly_at_limit: verifies total size exactly at limit', () => {
+      // Arrange: 5MB total limit
+      const totalLimit = 5 * 1024 * 1024;
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          maxTotalAttachmentSizeBytes: totalLimit,
+        }),
+      );
+
+      // Act: Add attachments that sum exactly to limit
+      composer.addAttachment(createTestAttachment('file1.png', 'image', 2 * 1024 * 1024, 'id1'));
+      const result = composer.addAttachment(
+        createTestAttachment('file2.png', 'image', 3 * 1024 * 1024, 'id2'),
+      );
+
+      // Assert: Both added (total = exactly 5MB)
+      expect(result.success).toBe(true);
+      expect(composer.attachments).toHaveLength(2);
+      expect(composer.totalAttachmentSize).toBe(totalLimit);
+    });
+
+    it('test_composer_attachment_remove_and_readd: verifies removing then re-adding same file works', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+      const attachment = createTestAttachment('file.png', 'image', 1024, 'reusable-id');
+
+      // Act: Add, remove, then add again
+      composer.addAttachment(attachment);
+      expect(composer.attachments).toHaveLength(1);
+
+      composer.removeAttachment('reusable-id');
+      expect(composer.attachments).toHaveLength(0);
+
+      const result = composer.addAttachment(attachment);
+
+      // Assert: Re-add succeeds
+      expect(result.success).toBe(true);
+      expect(composer.attachments).toHaveLength(1);
+    });
+
+    it('test_composer_attachment_allowed_types_empty_array: verifies empty allowedTypes allows all', () => {
+      // Arrange: Explicitly set empty array (all types allowed)
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          allowedAttachmentTypes: [],
+        }),
+      );
+
+      // Act: Add both image and file types
+      const result1 = composer.addAttachment(createTestAttachment('image.png', 'image', 1024, 'id1'));
+      const result2 = composer.addAttachment(createTestAttachment('doc.txt', 'file', 1024, 'id2'));
+
+      // Assert: Both types accepted
+      expect(result1.success).toBe(true);
+      expect(result2.success).toBe(true);
+      expect(composer.attachments).toHaveLength(2);
+    });
+
+    it('test_composer_attachment_type_restriction_multiple_types: verifies multiple allowed types', () => {
+      // Arrange: Allow both types explicitly
+      const composer = new MessageComposerVM(
+        createTestConfig({
+          allowedAttachmentTypes: ['image', 'file'] as AttachmentType[],
+        }),
+      );
+
+      // Act: Add both types
+      const result1 = composer.addAttachment(createTestAttachment('image.png', 'image', 1024, 'id1'));
+      const result2 = composer.addAttachment(createTestAttachment('doc.txt', 'file', 1024, 'id2'));
+
+      // Assert: Both accepted
+      expect(result1.success).toBe(true);
+      expect(result2.success).toBe(true);
+    });
+
+    it('test_composer_attachment_token_estimate_small_file: verifies token rounding for small files', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+
+      // Act: Add very small file (100 bytes = 0.0977 KB)
+      composer.addAttachment(createTestAttachment('tiny.txt', 'file', 100, 'tiny'));
+
+      // Assert: Token estimate uses ceiling (100 bytes / 1024 * 100 = ~9.77, rounded up to 10)
+      expect(composer.attachmentTokenEstimate).toBe(10);
+    });
+
+    it('test_composer_attachment_token_estimate_one_byte_file: verifies minimum token for tiny file', () => {
+      // Arrange
+      const composer = new MessageComposerVM(createTestConfig());
+
+      // Act: Add 1-byte file
+      composer.addAttachment(createTestAttachment('onebyte.txt', 'file', 1, 'one'));
+
+      // Assert: Token estimate is at least 1 (Math.ceil ensures non-zero for non-empty files)
+      expect(composer.attachmentTokenEstimate).toBe(1);
     });
   });
 });
