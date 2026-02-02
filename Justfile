@@ -1992,6 +1992,14 @@ outdated:
     cargo outdated
     yarn outdated
 
+# Synchronize Playwright package.json versions with Nix (run after 'nix flake update')
+sync-playwright:
+    ./scripts/sync-playwright-versions.sh || [ $? -eq 2 ]
+
+# Synchronize Playwright versions and run yarn install (recommended after updates)
+sync-playwright-install:
+    ./scripts/sync-playwright-versions.sh --install || [ $? -eq 2 ]
+
 # Command Tracing include patterns as a multiline string
 REPOMIX_COMMAND_TRACING_PATTERNS := replace("""
 specs/Public/R9.status.md
