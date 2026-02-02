@@ -390,8 +390,9 @@ impl AgentStartArgs {
                     agent_software.cli_arg()
                 );
             }
+            AgentSoftware::Opencode => Box::new(ah_agents::opencode()),
             // For agents not yet implemented in ah-agents, fall back to old logic
-            AgentSoftware::Opencode | AgentSoftware::Qwen | AgentSoftware::Goose => {
+            AgentSoftware::Qwen | AgentSoftware::Goose => {
                 return self.run_legacy_agent(agent_software).await;
             }
         };
@@ -918,6 +919,7 @@ impl AgentStartArgs {
             AgentSoftware::Copilot => "copilot",
             AgentSoftware::Gemini => "gemini",
             AgentSoftware::Acp => "acp",
+            AgentSoftware::Opencode => "opencode",
             _ => "unknown",
         };
 
@@ -1061,7 +1063,6 @@ impl AgentStartArgs {
     #[allow(dead_code)]
     async fn run_legacy_agent(&self, agent_software: AgentSoftware) -> anyhow::Result<()> {
         match agent_software {
-            AgentSoftware::Opencode => anyhow::bail!("OpenCode agent is not yet implemented"),
             AgentSoftware::Qwen => anyhow::bail!("Qwen agent is not yet implemented"),
             AgentSoftware::Goose => anyhow::bail!("Goose agent is not yet implemented"),
             _ => Ok(()),

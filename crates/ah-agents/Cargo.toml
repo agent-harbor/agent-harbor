@@ -11,7 +11,15 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-default = ["claude", "codex", "cursor-cli", "copilot-cli", "gemini", "acp"]
+default = [
+  "claude",
+  "codex",
+  "cursor-cli",
+  "copilot-cli",
+  "gemini",
+  "acp",
+  "opencode",
+]
 # Feature gates for each agent backend
 claude = []
 codex = []

@@ -1,0 +1,393 @@
+#+TITLE: OpenCode Integration Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement AgentExecutor trait for launch/exec functionality
+  :last_updated: 2026-02-02
+  :current_milestone: M5
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Integrate OpenCode into Agent Harbor with full ACP mode support and Native TUI mode fallback
+  :related_specs: [[file:3rd-Party-Agents/OpenCode.md][Agent Spec]], [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:Credentials-Management.md][Credentials Management]]
+  :END:
+
+  This initiative tracks the integration of OpenCode into Agent Harbor.
+
+** Agent Overview
+
+   - Website: https://opencode.dev/
+   - Documentation: https://docs.opencode.dev/
+   - GitHub: https://github.com/opencode-ai/opencode
+   - Version: 0.6.3+ (as of this writing)
+   - License: MIT
+
+** ACP Support Status
+
+   OpenCode *supports ACP mode* via =opencode acp= command, making it a priority integration
+   path. ACP provides structured protocol messages without terminal parsing complexities.
+
+** Responsibilities by Crate
+
+   - =ah-agents=: AgentExecutor implementation, output matcher (if Native TUI needed), session watcher
+   - =ah-agents/opencode.rs=: Credential/config helpers (DONE)
+   - =ah-agents/opencode_session/=: Session writer for session forking (DONE)
+   - =ah-cli=: CLI integration (AgentSoftware, model flags, output format mapping) (PARTIAL)
+   - =ah-core=: AgentType enum variant (DONE - OpenCode variant exists)
+
+* Milestones
+
+** M0: Web Research and Documentation Review
+   :PROPERTIES:
+   :status: done
+   :prerequisites: none
+   :completed: 2025-09-10
+   :END:
+
+   Research completed. Agent spec exists with comprehensive documentation.
+
+*** Deliverables
+    - [X] Clone agent source repo - submodule at =vendor/opencode/=
+    - [X] Create =specs/Public/3rd-Party-Agents/OpenCode.md= from template
+    - [X] Answer template questions (task startup, credentials, session storage, etc.)
+    - [X] Determine ACP support status - *ACP IS SUPPORTED* via =opencode acp=
+    - [X] Document source file references
+
+*** Notes
+    - OpenCode session files are stored at =~/.local/share/opencode/sessions/<session-id>.json=
+    - Uses JSON format (not JSONL) with full session structure
+    - ACP mode uses JSON-RPC 2.0 over stdin/stdout
+    - Provider configuration via =opencode.jsonc= files
+    - Credentials stored at =~/.local/share/opencode/auth.json=
+
+** M1: PoC Experimentation with LLM API Proxy
+   :PROPERTIES:
+   :status: done
+   :prerequisites: M0
+   :completed: 2025-09-10
+   :END:
+
+   Experimentation completed. Session file format documented.
+
+*** Deliverables
+    - [X] Successfully run agent against LLM API Proxy
+    - [X] Capture sample terminal output
+    - [X] Capture sample session files with example entries
+    - [X] Complete the "Session File Format" section in agent spec
+    - [X] Complete the "Output Options Mapping" table in agent spec
+
+*** Notes
+    - Session files documented in =specs/Public/3rd-Party-Agents/OpenCode.md=
+    - ACP mode configuration documented for LLM API Proxy integration
+    - Provider configuration uses =@ai-sdk/openai-compatible= or =@ai-sdk/anthropic=
+
+** M2: Onboarding Bypass and Minimal Config
+   :PROPERTIES:
+   :status: done
+   :prerequisites: M1
+   :completed: 2025-09-10
+   :END:
+
+   Onboarding bypass documented in spec.
+
+*** Deliverables
+    - [X] Identify all interactive prompts during first launch
+    - [X] Document config files/env vars to skip each prompt
+    - [X] Create minimal config template for synthetic HOME
+    - [X] Test automated launch without human intervention
+    - [X] Update agent spec with "Skip Onboarding" section
+
+*** Notes
+    - Configuration via =opencode.jsonc= in project directory
+    - =OPENCODE_CONFIG_CONTENT= env var for inline config (highest priority)
+    - No interactive onboarding when config is pre-populated
+
+** M3: Credential Discovery and Documentation
+   :PROPERTIES:
+   :status: done
+   :prerequisites: M2
+   :completed: 2025-09-10
+   :END:
+
+   Credential paths documented and helpers implemented.
+
+*** Deliverables
+    - [X] Identify all credential file paths - =~/.local/share/opencode/auth.json=
+    - [X] Document credential file format
+    - [X] Document credential refresh/expiry behavior
+    - [X] Update agent spec "Credentials" section
+
+*** Implementation
+    - =crates/ah-agents/src/opencode.rs= contains:
+      - =credential_paths()= - returns =.local/share/opencode/auth.json=
+      - =config_paths()= - returns config file locations
+      - =prepare_session_opencode_home()= - prepares session HOME directory
+    - Unit tests verify credential and config path functions
+
+** M4: Session File Format Documentation
+   :PROPERTIES:
+   :status: done
+   :prerequisites: M1
+   :completed: 2025-09-10
+   :END:
+
+   Session file format fully documented and session writer implemented.
+
+*** Deliverables
+    - [X] Identify session file path pattern - =~/.local/share/opencode/sessions/<session-id>.json=
+    - [X] Document JSON schema with field descriptions
+    - [X] Capture example session entries (messages, tools, errors)
+    - [X] Document message entry structure (role, content, timestamps)
+    - [X] Document tool use entry structure (tool_calls, tool_call_id)
+    - [X] Update agent spec "Session File Format" section
+
+*** Notes
+    - OpenCode uses single JSON file (not JSONL) per session
+    - Messages array with role: user/assistant/tool
+    - Tool calls use OpenAI-style format with =call_= prefix IDs
+
+** M5: Core AgentExecutor Implementation
+   :PROPERTIES:
+   :status: in_progress
+   :prerequisites: M2, M3
+   :END:
+
+   Partial implementation exists. Credential helpers done, but AgentExecutor trait NOT implemented.
+
+*** Deliverables
+    - [X] Create =crates/ah-agents/src/opencode.rs= - EXISTS but incomplete
+    - [ ] Implement =name()= - NOT IMPLEMENTED (file only has credential helpers)
+    - [ ] Implement =detect_version()= - NOT IMPLEMENTED
+    - [ ] Implement =config_dir()= - NOT IMPLEMENTED
+    - [ ] Implement =prepare_launch()= with env vars, flags, stdio config - NOT IMPLEMENTED
+    - [ ] Implement =credential_paths()= (trait method) - function exists but not as trait impl
+    - [ ] Implement =get_user_api_key()= - NOT IMPLEMENTED
+    - [ ] Implement =export_session()=, =import_session()= - NOT IMPLEMENTED
+    - [X] Add feature flag to =crates/ah-agents/Cargo.toml= - =opencode = []= EXISTS
+    - [ ] Wire into agent registry in =crates/ah-agents/src/lib.rs= - PARTIAL
+
+*** Current State
+    - =opencode.rs= contains credential/config path helpers only
+    - Feature flag =opencode= exists in Cargo.toml
+    - =lib.rs= has =pub mod opencode= (always available, not feature-gated)
+    - =available_agents()= includes "opencode" when feature enabled
+    - NO =agent_by_name("opencode")= implementation
+    - NO =pub fn opencode() -> OpenCode= convenience function
+    - OpenCode is in =run_legacy_agent()= fallback with "not yet implemented" error
+
+*** Verification
+    - test_name: test_opencode_parse_version
+      description: Version parsing works for various output formats
+      status: pending
+      location: crates/ah-agents/src/opencode.rs
+
+    - test_name: test_opencode_config_dir
+      description: Config directory path is correct for given HOME
+      status: pending
+      location: crates/ah-agents/src/opencode.rs
+
+    - test_name: test_opencode_credential_paths
+      description: Credential paths list includes expected files
+      status: done
+      location: crates/ah-agents/src/opencode.rs
+
+** M6: CLI Integration
+   :PROPERTIES:
+   :status: in_progress
+   :prerequisites: M5
+   :END:
+
+   Partial CLI integration exists but incomplete.
+
+*** Deliverables
+    - [X] AgentSoftware enum has =Opencode= variant (in ah-domain-types)
+    - [ ] Add =From<AgentSoftware> for AgentType= conversion - OpenCode in legacy fallback
+    - [ ] Add =--opencode-model= flag (if agent supports model selection) - NOT DONE
+    - [ ] Add output format mapping (text, json, stream-json) - documented in spec only
+    - [ ] Add to =build_home_dir()= naming - returns "unknown" for OpenCode
+    - [X] OpenCode is in =run_legacy_agent()= fallback - but errors out
+
+*** Current State (from =crates/ah-cli/src/agent/start.rs=)
+    - =AgentSoftware::Opencode= exists
+    - In =build_home_dir()=: OpenCode falls through to "unknown"
+    - In agent executor match: OpenCode falls to =run_legacy_agent()= which errors
+
+*** Verification
+    - =cargo run --bin ah agent start --agent opencode --prompt "hello"= - FAILS
+    - Agent does NOT appear properly in help (appears but errors)
+
+** M7: Output Matcher Implementation (Native TUI Mode Only)
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M1, M5
+   :conditional: Skip if only using ACP mode - can be deferred since ACP is supported
+   :END:
+
+   Not implemented. Since OpenCode supports ACP, this can be deferred.
+
+*** Deliverables
+    - [ ] Create =crates/ah-agents/src/output_matchers/opencode.rs=
+    - [ ] Implement =is_tool_start()=
+    - [ ] Implement =is_tool_end()=
+    - [ ] Implement =is_agent_message()=
+    - [ ] Implement =extract_message_content()=
+    - [ ] Implement =is_tool_output()=
+    - [ ] Register in =output_matchers/mod.rs=
+
+*** Notes
+    - NO output matcher exists for OpenCode
+    - Can be skipped for ACP mode integration
+    - Consider implementing later for Native TUI mode users
+
+** M8: Session File Watcher Implementation
+   :PROPERTIES:
+   :status: done
+   :prerequisites: M4
+   :completed: 2026-01-XX
+   :END:
+
+   Session file watcher path inference implemented.
+
+*** Deliverables
+    - [X] =infer_agent_type_from_path()= recognizes OpenCode session paths
+    - [ ] Create dedicated =crates/ah-agents/src/session_watchers/opencode.rs= - NOT DONE
+    - [ ] Implement =SessionFileWatcher= trait for OpenCode - NOT DONE (using JSON not JSONL)
+
+*** Current State
+    - =session_watchers/mod.rs= has path inference for OpenCode:
+      =if path_str.contains(".local/share/opencode/sessions/") && path_str.ends_with(".json")=
+    - No dedicated watcher implementation (OpenCode uses JSON, not JSONL like others)
+    - Test =test_infer_agent_type_opencode= exists and passes
+
+*** Notes
+    - OpenCode uses single JSON file, not JSONL streaming format
+    - May need different watcher approach (poll for changes vs tail)
+    - Session writer (=opencode_session/session_writer.rs=) handles generation
+
+** M9: Session Writer Implementation
+   :PROPERTIES:
+   :status: done
+   :prerequisites: M4
+   :completed: 2026-01-XX
+   :END:
+
+   OpenCodeSessionWriter fully implemented with comprehensive E2E tests.
+
+*** Deliverables
+    - [X] Create =crates/ah-agents/src/opencode_session/= module
+    - [X] Implement =OpenCodeSessionWriter= with AgentSessionWriter trait
+    - [X] Implement =generate_session_file()=
+    - [X] Implement =trim_session_file()=
+    - [X] Implement =inject_message()=
+    - [X] Tool name mapping (Bash->shell, Read->read_file, etc.)
+    - [X] Re-export in =crates/ah-agents/src/lib.rs=
+
+*** Implementation Files
+    - =crates/ah-agents/src/opencode_session/mod.rs= - Module documentation
+    - =crates/ah-agents/src/opencode_session/session_writer.rs= - Full implementation (~1000 lines)
+
+*** Verification
+    - test_name: e2e_opencode_session_root_structure
+      status: done
+      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
+
+    - test_name: e2e_opencode_tool_call_id_pairing
+      status: done
+      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
+
+    - test_name: e2e_opencode_tool_name_mappings
+      status: done
+      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
+
+    - test_name: e2e_opencode_trim_session_file
+      status: done
+      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
+
+    - test_name: e2e_opencode_inject_user_message
+      status: done
+      location: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
+
+*** Notes
+    - 30+ E2E tests covering all session writer functionality
+    - JSON format validation, timestamp validation, tool call pairing
+    - Round-trip and error handling tests included
+
+** M10: E2E Tests with Scenario Files
+   :PROPERTIES:
+   :status: in_progress
+   :prerequisites: M5, M6
+   :END:
+
+   Some E2E test infrastructure exists, but full agent integration tests pending.
+
+*** Deliverables
+    - [X] OpenCode session writer structural tests
+    - [ ] E2E tests with real OpenCode binary against LLM API Proxy
+    - [ ] Scenario files for OpenCode-specific behavior
+    - [ ] ACP mode E2E tests
+
+*** Current State
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs= - comprehensive
+    - Multiple test files reference OpenCode in test matrices
+    - No dedicated OpenCode live agent tests yet
+
+** M11: Documentation and Final Review
+   :PROPERTIES:
+   :status: pending
+   :prerequisites: M5, M6, M10
+   :END:
+
+   Pending completion of core implementation.
+
+*** Deliverables
+    - [ ] Update agent spec with all findings from implementation
+    - [ ] Add OpenCode to architecture documentation tables
+    - [ ] Ensure all tests pass (=just test-rust=)
+    - [ ] Ensure lints pass (=just lint-rust=)
+    - [ ] Run =pre-commit run= with no issues
+    - [ ] Code review complete
+
+* Cross-Spec Dependencies
+
+  - [[file:Credentials-Management.md][Credentials-Management.md]]: Credential storage architecture and CLI commands
+  - [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]]: Native TUI mode event capture pipeline (M7-M8)
+  - [[file:Scenario-Format.md][Scenario-Format.md]]: YAML scenario format for E2E tests
+  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][ACP Client Runs Scenario DESIGN.md]]: "Mock only the LLM" testing approach
+  - [[file:3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]]: Template for agent spec documents
+
+* Key Implementation References
+
+  - =crates/ah-agents/src/traits.rs=: AgentExecutor trait definition
+  - =crates/ah-agents/src/output_matchers/mod.rs=: AgentOutputMatcher trait
+  - =crates/ah-agents/src/session_watchers/mod.rs=: SessionFileWatcher trait
+  - =crates/ah-agents/src/claude.rs=: Reference implementation (well-documented agent)
+  - =crates/ah-agents/src/codex.rs=: Another reference implementation
+  - =vendor/opencode/=: OpenCode source code submodule
+
+* Summary of Current State
+
+** Completed
+   - Agent spec (=specs/Public/3rd-Party-Agents/OpenCode.md=)
+   - Vendor submodule (=vendor/opencode/=)
+   - Credential helpers (=crates/ah-agents/src/opencode.rs=)
+   - Session writer (=crates/ah-agents/src/opencode_session/=)
+   - Session path inference in watchers
+   - Comprehensive session writer E2E tests
+   - Feature flag in Cargo.toml
+
+** In Progress
+   - AgentExecutor trait implementation (M5) - only credential helpers exist
+   - CLI integration (M6) - enum exists but falls to "not implemented" error
+
+** Pending
+   - Output matcher (M7) - can be deferred since ACP is supported
+   - Session watcher full implementation (M8) - path inference done
+   - Live agent E2E tests (M10)
+   - Final documentation (M11)
+
+** Recommended Next Steps
+   1. Implement AgentExecutor trait in =opencode.rs= (M5)
+   2. Wire into CLI properly - add to agent match, =build_home_dir()= (M6)
+   3. Add E2E tests with real OpenCode ACP mode (M10)
+   4. Consider output matcher only if Native TUI mode needed (M7)
