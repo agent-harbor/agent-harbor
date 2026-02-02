@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement unified E2E pipeline test infrastructure (M12-M16)
+  :next_steps: All unified E2E pipeline milestones complete (M12-M16)
   :last_updated: 2026-02-02
-  :current_milestone: M12
+  :current_milestone: M16
   :END:
 
 * Introduction
@@ -440,8 +440,9 @@
 
 ** M12: NativeTuiHarness Implementation
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M7, M8
+   :completed: 2026-02-02
    :END:
 
    Implement a new TestHarness variant that captures events via session file watcher
@@ -478,8 +479,9 @@
 
 ** M13: Event Conversion Layer
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M12
+   :completed: 2026-02-02
    :END:
 
    Implement conversion from =SessionFileEvent= to =TestEvent= to enable
@@ -512,8 +514,9 @@
 
 ** M14: Harness Matrix Integration
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M12, M13
+   :completed: 2026-02-02
    :END:
 
    Add =NativeTui= variant to =HarnessType= enum and integrate with
@@ -545,8 +548,9 @@
 
 ** M15: Event Source Parity Tests
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M14
+   :completed: 2026-02-02
    :END:
 
    Implement tests that verify session watcher and output matcher produce
@@ -580,8 +584,9 @@
 
 ** M16: Full Pipeline E2E Tests
    :PROPERTIES:
-   :status: planned
+   :status: done
    :prerequisites: M14, M15
+   :completed: 2026-02-02
    :END:
 
    Implement comprehensive E2E tests that verify the complete pipeline:
@@ -653,12 +658,12 @@
    - Output matcher (M7) - completed 2026-02-02
    - Final documentation review (M11) - completed 2026-02-02
 
-** Planned (Unified E2E Pipeline)
-   - M12: NativeTuiHarness Implementation - Core harness using session watcher
-   - M13: Event Conversion Layer - SessionFileEvent to TestEvent conversion
-   - M14: Harness Matrix Integration - Add NativeTui to HarnessType enum
-   - M15: Event Source Parity Tests - Verify session watcher vs output matcher parity
-   - M16: Full Pipeline E2E Tests - Complete scenario playback in Native TUI mode
+** Completed (Unified E2E Pipeline)
+   - M12: NativeTuiHarness Implementation - completed 2026-02-02
+   - M13: Event Conversion Layer - completed 2026-02-02
+   - M14: Harness Matrix Integration - completed 2026-02-02
+   - M15: Event Source Parity Tests - completed 2026-02-02
+   - M16: Full Pipeline E2E Tests - completed 2026-02-02
 
 ** Integration Verified
    - =cargo run --bin ah agent start --agent opencode --prompt "hello"= - WORKS
