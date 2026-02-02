@@ -6,10 +6,10 @@
 # This module wraps the VM image building functionality from nixos-modules
 # and adds fleets-specific packages like VMs with ah-followerd installed.
 #
-# The core VM building infrastructure (builders, fetchers, automation) is
-# provided by nixos-modules/vm-images. This module only adds:
+# The core VM building infrastructure (builders, fetchers, automation, and
+# automation configs) is provided by nixos-modules. This module only adds:
 # - Fleets-specific VM configurations with ah-followerd
-# - Automation configs for macOS OOBE (stored locally in configs/macos/)
+# - Image hashes and version pins for reproducible builds
 #
 # See specs/Public/VM-Recipes-for-Multi-OS-Testing.md for architecture details.
 
@@ -33,6 +33,7 @@
         inherit (inputs) osx-kvm;
         # yaml-automation-runner is auto-created by vmImages if not provided
       };
+
 
       # ==========================================================================
       # Cloud Images (fetched from upstream sources)
@@ -179,7 +180,7 @@
             name = "macos-sonoma-vm";
             baseSystemImg = macos-sonoma-basesystem;
             installAssistantIso = macos-sonoma-installassistant;
-            automationConfig = ./configs/macos/unattended-sonoma.yml;
+            automationConfig = vmImages.automationConfigs.macos-sonoma;
             diskSizeBytes = 50000000000; # 50 GB
             memoryMB = 4096;
             sshPort = 2225;
@@ -225,7 +226,7 @@
             name = "macos-sequoia-vm";
             baseSystemImg = macos-sequoia-basesystem;
             installAssistantIso = macos-sequoia-installassistant;
-            automationConfig = ./configs/macos/unattended-sequoia.yml;
+            automationConfig = vmImages.automationConfigs.macos-sequoia;
             diskSizeBytes = 50000000000; # 50 GB
             memoryMB = 4096;
             sshPort = 2226;
@@ -271,7 +272,7 @@
             name = "macos-tahoe-vm";
             baseSystemImg = macos-tahoe-basesystem;
             installAssistantIso = macos-tahoe-installassistant;
-            automationConfig = ./configs/macos/unattended-tahoe.yml;
+            automationConfig = vmImages.automationConfigs.macos-tahoe;
             diskSizeBytes = 50000000000; # 50 GB
             memoryMB = 4096;
             sshPort = 2227;
