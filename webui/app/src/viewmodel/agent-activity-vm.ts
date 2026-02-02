@@ -214,6 +214,20 @@ export interface AgentActivityVMConfig {
 }
 
 // =============================================================================
+// Scroll Position Type
+// =============================================================================
+
+/**
+ * Semantic scroll position state for time-travel navigation.
+ *
+ * - 'top': Viewing the oldest event (first in timeline)
+ * - 'middle': Viewing events in the middle of the timeline
+ * - 'bottom': Viewing the newest event (default, auto-scroll active)
+ * - 'custom': Viewing a specific event with auto-scroll paused
+ */
+export type ScrollPosition = 'top' | 'middle' | 'bottom' | 'custom';
+
+// =============================================================================
 // ViewModel Class
 // =============================================================================
 
@@ -225,11 +239,44 @@ export interface AgentActivityVMConfig {
  * `AgentActivityViewProps` that the View can render without any business
  * logic.
  *
+ * Also provides time-travel and branching capabilities for navigating
+ * through the agent's execution history and potentially creating branch
+ * points for alternative execution paths.
+ *
  * This class is framework-agnostic and can be tested as a plain TypeScript
  * class without any DOM, SolidJS, or browser APIs.
  */
 export class AgentActivityVM {
   private config: AgentActivityVMConfig;
+
+  // -------------------------------------------------------------------------
+  // Time-travel and branching state
+  // -------------------------------------------------------------------------
+
+  /**
+   * Whether auto-scroll is paused.
+   *
+   * When paused, the view will not automatically scroll to show new events,
+   * allowing the user to browse historical events (time-travel mode).
+   */
+  private _isAutoScrollPaused: boolean = false;
+
+  /**
+   * Currently selected event index for potential branching.
+   *
+   * When non-null, indicates the user has selected a specific event as a
+   * potential branch point. This is separate from navigation - selection
+   * is an explicit action for branching.
+   */
+  private _selectedEventIndex: number | null = null;
+
+  /**
+   * Current navigation target event index.
+   *
+   * Tracks which event the user has navigated to for time-travel viewing.
+   * Used to compute scroll position state.
+   */
+  private _navigatedEventIndex: number | null = null;
 
   /**
    * Creates a new AgentActivityVM.
@@ -313,5 +360,179 @@ export class AgentActivityVM {
       hasOverflow: this.hasOverflow,
       overflowCount: this.overflowCount,
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Time-travel and branching getters
+  // -------------------------------------------------------------------------
+
+  /**
+   * Whether auto-scroll is currently paused.
+   *
+   * When true, the view is in time-travel mode and will not automatically
+   * scroll to show new events.
+   */
+  get isAutoScrollPaused(): boolean {
+    return this._isAutoScrollPaused;
+  }
+
+  /**
+   * Currently selected event index for potential branching.
+   *
+   * Returns null when no event is selected.
+   */
+  get selectedEventIndex(): number | null {
+    return this._selectedEventIndex;
+  }
+
+  /**
+   * Computed branch point based on current selection.
+   *
+   * Returns the selected event index when a valid selection exists,
+   * or null when no selection or the selection is invalid.
+   */
+  get branchPoint(): number | null {
+    if (this._selectedEventIndex === null) {
+      return null;
+    }
+    // Validate that the selection is within bounds
+    if (this._selectedEventIndex < 0 || this._selectedEventIndex >= this.eventCount) {
+      return null;
+    }
+    return this._selectedEventIndex;
+  }
+
+  /**
+   * Whether branching is possible from the current selection.
+   *
+   * Returns true only when:
+   * - There are events in the timeline
+   * - A valid event is selected
+   */
+  get canBranch(): boolean {
+    if (!this.hasEvents) {
+      return false;
+    }
+    return this.branchPoint !== null;
+  }
+
+  /**
+   * Semantic scroll position state for the current view.
+   *
+   * - 'bottom': Default state, auto-scroll active, showing newest events
+   * - 'top': Navigated to the first event (oldest)
+   * - 'middle': Navigated to an event in the middle of the timeline
+   * - 'custom': Auto-scroll paused at an arbitrary position
+   */
+  get scrollPosition(): ScrollPosition {
+    // Default state: not paused, viewing bottom (newest)
+    if (!this._isAutoScrollPaused) {
+      return 'bottom';
+    }
+
+    // When paused, check if we have a navigation target
+    if (this._navigatedEventIndex !== null && this.hasEvents) {
+      if (this._navigatedEventIndex === 0) {
+        return 'top';
+      }
+      if (this._navigatedEventIndex === this.eventCount - 1) {
+        return 'bottom';
+      }
+      return 'middle';
+    }
+
+    // Paused but no specific navigation target
+    return 'custom';
+  }
+
+  // -------------------------------------------------------------------------
+  // Time-travel and branching methods
+  // -------------------------------------------------------------------------
+
+  /**
+   * Pauses auto-scroll for time-travel navigation.
+   *
+   * Call this when the user starts browsing historical events.
+   * Auto-scroll will remain paused until resumeAutoScroll() is called.
+   */
+  pauseAutoScroll(): void {
+    this._isAutoScrollPaused = true;
+  }
+
+  /**
+   * Resumes auto-scroll and clears any event selection.
+   *
+   * Call this when the user wants to return to following live activity.
+   * This also clears any event selection to reset the branching state.
+   */
+  resumeAutoScroll(): void {
+    this._isAutoScrollPaused = false;
+    this._selectedEventIndex = null;
+    this._navigatedEventIndex = null;
+  }
+
+  /**
+   * Selects an event for potential branching.
+   *
+   * This also pauses auto-scroll to keep the selection visible.
+   * If the index is out of range, the operation is ignored.
+   *
+   * @param index - The event index to select (0-based)
+   */
+  selectEventForBranch(index: number): void {
+    // Ignore out-of-range indices
+    if (index < 0 || index >= this.eventCount) {
+      return;
+    }
+    this._selectedEventIndex = index;
+    this._isAutoScrollPaused = true;
+  }
+
+  /**
+   * Clears the current event selection.
+   *
+   * Does not affect auto-scroll state - the user may still be browsing
+   * but no longer has an event selected for branching.
+   */
+  clearSelection(): void {
+    this._selectedEventIndex = null;
+  }
+
+  /**
+   * Navigates to a specific event in the timeline.
+   *
+   * This is for time-travel viewing - jumping to a specific point in
+   * history. This also pauses auto-scroll to keep the target visible.
+   * If the index is out of range, the operation is ignored.
+   *
+   * @param index - The event index to navigate to (0-based)
+   */
+  navigateToEvent(index: number): void {
+    // Ignore out-of-range indices
+    if (index < 0 || index >= this.eventCount) {
+      return;
+    }
+    this._navigatedEventIndex = index;
+    this._isAutoScrollPaused = true;
+  }
+
+  /**
+   * Gets the indices of events that can serve as branch points.
+   *
+   * Currently, all non-thinking events can be branch points. Thinking
+   * events represent internal state that shouldn't be branched from.
+   *
+   * @returns Array of event indices that are valid branch points
+   */
+  getBranchableEvents(): number[] {
+    const branchable: number[] = [];
+    const events = this.config.events;
+    for (let i = 0; i < events.length; i++) {
+      // All non-thinking events can be branched from
+      if (events[i]!.type !== 'thinking') {
+        branchable.push(i);
+      }
+    }
+    return branchable;
   }
 }
