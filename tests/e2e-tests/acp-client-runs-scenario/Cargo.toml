@@ -153,6 +153,11 @@ path = "tests/rest_task_harness_tests.rs"
 harness = true
 
 [[test]]
+name = "native_tui_harness_tests"
+path = "tests/native_tui_harness_tests.rs"
+harness = true
+
+[[test]]
 name = "rest_workspace_modes"
 path = "tests/rest_workspace_modes.rs"
 harness = true
@@ -263,11 +268,19 @@ tempfile = "3.8"
 # Binary detection
 which = "7.0"
 
+# PTY support (for native TUI mode testing)
+portable-pty = "0.8"
+
+# Port picking (for finding available ports)
+portpicker = "0.1"
+
 # SSZ encoding for expected events protocol
 ssz = { package = "ethereum_ssz", version = "0.8" }
 
-[dev-dependencies]
+# Agent session watchers (for native TUI mode testing)
 ah-agents = { workspace = true }
+
+[dev-dependencies]
 mock-agent = { workspace = true }
 # Additional test dependencies if needed
 serial_test = { workspace = true }
