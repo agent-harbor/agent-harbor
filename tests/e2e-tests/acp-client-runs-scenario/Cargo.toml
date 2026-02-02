@@ -198,6 +198,11 @@ path = "tests/opencode_session_writer.rs"
 harness = true
 
 [[test]]
+name = "opencode_integration"
+path = "tests/opencode_integration.rs"
+harness = true
+
+[[test]]
 name = "agent_resume_integration"
 path = "tests/agent_resume_integration.rs"
 harness = true
