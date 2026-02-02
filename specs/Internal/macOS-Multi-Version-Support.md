@@ -22,22 +22,24 @@ This document describes the technical architecture for supporting multiple macOS
 
 ### Rationale
 
-| Criterion | Software Update Catalog | IPSW Files |
-|-----------|------------------------|------------|
-| Linux/QEMU Compatibility | ✅ Works with standard QEMU | ❌ Requires Apple Virtualization Framework (macOS only) |
-| Tooling | ✅ Simple HTTP downloads, standard tools | ❌ Proprietary format, complex extraction |
-| Determinism | ✅ Nix FOD with SHA256 verification | ⚠️ Requires custom hash computation |
-| Documentation | ✅ Community projects (OSX-KVM, NixThePlanet) | ❌ No official documentation |
-| Future-proof | ✅ All versions in catalog | ⚠️ IPSW availability varies |
+| Criterion                | Software Update Catalog                       | IPSW Files                                              |
+| ------------------------ | --------------------------------------------- | ------------------------------------------------------- |
+| Linux/QEMU Compatibility | ✅ Works with standard QEMU                   | ❌ Requires Apple Virtualization Framework (macOS only) |
+| Tooling                  | ✅ Simple HTTP downloads, standard tools      | ❌ Proprietary format, complex extraction               |
+| Determinism              | ✅ Nix FOD with SHA256 verification           | ⚠️ Requires custom hash computation                     |
+| Documentation            | ✅ Community projects (OSX-KVM, NixThePlanet) | ❌ No official documentation                            |
+| Future-proof             | ✅ All versions in catalog                    | ⚠️ IPSW availability varies                             |
 
 ### IPSW Analysis
 
 IPSW (iPhone Software) files are Apple's restore image format, primarily designed for:
+
 - Apple Silicon Macs using Apple Virtualization Framework
 - Recovery/restore operations on physical devices
 - macOS hosts running virtualization software (UTM, Parallels, etc.)
 
 **Why IPSW doesn't work for our use case**:
+
 1. **Platform Dependency**: Requires `VZMacOSRestoreImage` API from Apple's Virtualization Framework
 2. **macOS Host Required**: Virtualization Framework only available on macOS 11+
 3. **No Linux Support**: No documented way to extract/use IPSW contents on Linux
@@ -66,6 +68,7 @@ fetchMacOSBaseSystem {
 **Output**: `BaseSystem.img` (HFS+ disk image containing macOS Recovery)
 
 **Process**:
+
 1. Run `fetch-macOS-v2.py --release <version>`
 2. Download `BaseSystem.dmg` from Apple CDN
 3. Convert DMG to raw IMG format using `qemu-img convert`
@@ -85,10 +88,12 @@ fetchMacOSInstallAssistant {
 **Script**: `nix/vm-recipes/lib/fetch-installassistant.py`
 
 **Output**: ISO containing:
+
 - `Install macOS <Version>.app/` - Full installer application
 - `SharedSupport.dmg` - Installation resources
 
 **Process**:
+
 1. Download and parse Apple's software update catalog (plist format)
 2. Filter products by macOS version (e.g., `VERSION_NAMES[15] = "Sequoia"`)
 3. Extract `InstallAssistant.pkg` URL from catalog
@@ -99,6 +104,7 @@ fetchMacOSInstallAssistant {
 8. Hash verification via Nix FOD
 
 **Version Support**:
+
 ```python
 VERSION_NAMES = {
     11: "Big Sur",
@@ -117,6 +123,7 @@ Located in: `nix/vm-recipes/builders/darwin/default.nix`
 #### Two-Stage Boot Process
 
 **Stage 1: Installation**
+
 1. Boot from BaseSystem.img via OpenCore
 2. Mount InstallAssistant ISO at `/Volumes/InstallAssistant/`
 3. Mount run_offline ISO at `/Volumes/run_offline/`
@@ -124,6 +131,7 @@ Located in: `nix/vm-recipes/builders/darwin/default.nix`
 5. Reboot into installed system
 
 **Stage 2: OOBE Automation**
+
 1. Boot from installed macOS disk
 2. YAML automation engine navigates Setup Assistant
 3. Create user account (`admin/admin`)
@@ -133,17 +141,20 @@ Located in: `nix/vm-recipes/builders/darwin/default.nix`
 #### Key Components
 
 **OpenCore Bootloader**:
+
 - Source: `github:kholia/OSX-KVM`
 - Provides UEFI firmware for macOS on QEMU
 - Files: `OpenCore.qcow2`, `OVMF_VARS.fd`
 
 **run_offline.sh Script**:
+
 - Disk detection with size-based matching (±1GB tolerance)
 - Validation checks (not virtual, not read-only, not removable)
 - Partition as APFS: `diskutil eraseDisk APFS "macOS" /dev/$diskToErase`
 - Trigger installation: `open "Install macOS <Version>.app"`
 
 **YAML Automation Engine**:
+
 - Provided by: `inputs.nixos-modules.packages.yaml-automation-runner`
 - VNC client + Tesseract OCR for screen text recognition
 - Commands: `wait`, `click`, `click_at`, `type`, `key`, `hotkey`, `delay`
@@ -155,6 +166,7 @@ Located in: `nix/vm-recipes/configs/macos/`
 #### Format Comparison
 
 **Native YAML Format** (used by our configs):
+
 ```yaml
 boot_wait: 30
 boot_commands:
@@ -166,10 +178,11 @@ boot_commands:
 ```
 
 **Lume's String-Based DSL** (not used):
+
 ```yaml
 boot_commands:
   - "<wait 'Continue', timeout=300>"
-  - "<delay 5>"
+  - '<delay 5>'
   - "<click 'Continue'>"
 ```
 
@@ -177,12 +190,12 @@ We use native YAML for better validation, IDE support, and consistency with the 
 
 #### Version-Specific Configurations
 
-| Version | Config File | Boot Wait | Key Differences |
-|---------|-------------|-----------|-----------------|
-| Ventura (13) | `unattended-ventura.yml` | 45s | Standard OOBE flow |
-| Sonoma (14) | `unattended-sonoma.yml` | 45s | Similar to Ventura |
-| Sequoia (15) | `unattended-sequoia.yml` | 30s | • Apple Account confirmation popup<br>• Siri 2-screen flow<br>• Update Mac Automatically screen |
-| Tahoe (16) | `unattended-tahoe.yml` | 30s | • Migration Assistant: 3 tabs to "Set up as new"<br>• Account Creation: 6 tabs for avatar picker<br>• FileVault encryption screen<br>• Welcome: "Get Started" button |
+| Version      | Config File              | Boot Wait | Key Differences                                                                                                                                                      |
+| ------------ | ------------------------ | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ventura (13) | `unattended-ventura.yml` | 45s       | Standard OOBE flow                                                                                                                                                   |
+| Sonoma (14)  | `unattended-sonoma.yml`  | 45s       | Similar to Ventura                                                                                                                                                   |
+| Sequoia (15) | `unattended-sequoia.yml` | 30s       | • Apple Account confirmation popup<br>• Siri 2-screen flow<br>• Update Mac Automatically screen                                                                      |
+| Tahoe (16)   | `unattended-tahoe.yml`   | 30s       | • Migration Assistant: 3 tabs to "Set up as new"<br>• Account Creation: 6 tabs for avatar picker<br>• FileVault encryption screen<br>• Welcome: "Get Started" button |
 
 #### Common OOBE Stages (All Versions)
 
@@ -206,6 +219,7 @@ We use native YAML for better validation, IDE support, and consistency with the 
 #### Sequoia-Specific Stages
 
 **Apple Account Confirmation Popup**:
+
 ```yaml
 - wait:
     text: "Don't Skip"
@@ -215,6 +229,7 @@ We use native YAML for better validation, IDE support, and consistency with the 
 ```
 
 **Siri 2-Screen Flow**:
+
 ```yaml
 # Screen 1: Enable Siri
 - click: 'Continue'
@@ -228,6 +243,7 @@ We use native YAML for better validation, IDE support, and consistency with the 
 ```
 
 **Update Mac Automatically**:
+
 ```yaml
 - wait:
     text: 'Update Mac Automatically'
@@ -238,6 +254,7 @@ We use native YAML for better validation, IDE support, and consistency with the 
 #### Tahoe-Specific Stages
 
 **Migration Assistant Tab Navigation**:
+
 ```yaml
 - wait:
     text: 'Transfer Your Data'
@@ -254,22 +271,24 @@ We use native YAML for better validation, IDE support, and consistency with the 
 ```
 
 **Account Creation with Avatar Picker**:
+
 ```yaml
 - wait:
     text: 'Create a Mac Account'
     timeout: 120
 # 6 tabs to skip avatar picker icons
-- key: tab  # Icon 1
-- key: tab  # Icon 2
-- key: tab  # Icon 3
-- key: tab  # Icon 4
-- key: tab  # Icon 5
-- key: tab  # Icon 6
+- key: tab # Icon 1
+- key: tab # Icon 2
+- key: tab # Icon 3
+- key: tab # Icon 4
+- key: tab # Icon 5
+- key: tab # Icon 6
 # Now at Full Name field
 - type: 'admin'
 ```
 
 **FileVault Encryption Screen**:
+
 ```yaml
 - wait:
     text: 'FileVault'
@@ -284,12 +303,14 @@ We use native YAML for better validation, IDE support, and consistency with the 
 ### 4. Disk Detection Fix (Sonoma M14)
 
 **Problem**: Original implementation used fragile JSON grep:
+
 ```bash
 diskToErase=$(diskutil list -plist | plutil -convert json -o - - -r | \
   grep -B2 50000000000 | awk -F '"' '{print $4}' | tr -d '\n')
 ```
 
 **Issues**:
+
 - Assumed exact byte size appears in JSON
 - Failed with Sonoma's different `diskutil` output format
 - Silent failure led to cryptic error: `diskutil eraseDisk ... /dev/`
@@ -345,6 +366,7 @@ fi
 ```
 
 **Benefits**:
+
 - Stable output format across macOS versions
 - Size tolerance (±1GB) handles minor variations
 - Multiple validation checks prevent wrong disk selection
@@ -364,19 +386,20 @@ macos-<version>-vm-test          # Cached boot test (3 min)
 ### Build Configuration
 
 | Version | SSH Port | VNC Display | Disk Size | Memory | CPUs |
-|---------|----------|-------------|-----------|--------|------|
-| Sonoma | 2225 | 1 | 50GB | 4GB | 2 |
-| Sequoia | 2226 | 2 | 50GB | 4GB | 2 |
-| Tahoe | 2227 | 3 | 50GB | 4GB | 2 |
+| ------- | -------- | ----------- | --------- | ------ | ---- |
+| Sonoma  | 2225     | 1           | 50GB      | 4GB    | 2    |
+| Sequoia | 2226     | 2           | 50GB      | 4GB    | 2    |
+| Tahoe   | 2227     | 3           | 50GB      | 4GB    | 2    |
 
 ### Health Check
 
 All VMs include SSH-based health check:
+
 ```yaml
 health_check:
   type: ssh
   host: 127.0.0.1
-  port: 2226  # version-specific
+  port: 2226 # version-specific
   user: admin
   password: admin
   timeout: 30
@@ -386,10 +409,11 @@ health_check:
 ```
 
 Expected output:
+
 ```
-ProductName:		macOS
-ProductVersion:		15.x.x
-BuildVersion:		24Axxxx
+ProductName:  macOS
+ProductVersion:  15.x.x
+BuildVersion:  24Axxxx
 ```
 
 ## Testing Strategy
@@ -402,6 +426,7 @@ nix build .#macos-sequoia-installassistant
 ```
 
 **Validates**:
+
 - Download URLs work
 - Hashes match
 - Files are valid disk images/ISOs
@@ -413,12 +438,14 @@ nix build .#macos-sequoia-vm --option sandbox false --no-link
 ```
 
 **Validates**:
+
 - Full OOBE automation
 - SSH setup
 - Account creation
 - All UI screens handled correctly
 
 **VNC Monitoring**:
+
 ```bash
 vncviewer localhost:5902  # Sequoia (display 2)
 vncviewer localhost:5903  # Tahoe (display 3)
@@ -431,6 +458,7 @@ nix build .#macos-sequoia-vm-test
 ```
 
 **Validates**:
+
 - Pre-built VMs boot correctly
 - SSH works
 - No regressions from VM image changes
@@ -438,6 +466,7 @@ nix build .#macos-sequoia-vm-test
 ### Manual Verification Checklist
 
 Per version:
+
 - [ ] VM boots within expected time
 - [ ] All OOBE screens navigated correctly
 - [ ] No unexpected popups or dialogs
@@ -453,6 +482,7 @@ Per version:
 ### Adding New macOS Versions
 
 1. **Update fetch-installassistant.py**:
+
    ```python
    VERSION_NAMES = {
        # ... existing versions ...
@@ -467,6 +497,7 @@ Per version:
    - Document differences in header comments
 
 3. **Add Nix packages**:
+
    ```nix
    macos-newversion-basesystem = ...
    macos-newversion-installassistant = ...
@@ -475,6 +506,7 @@ Per version:
    ```
 
 4. **Build and iterate**:
+
    ```bash
    # Get hashes (use lib.fakeSha256 initially)
    nix build .#macos-newversion-basesystem --impure
@@ -491,6 +523,7 @@ Per version:
 When Apple releases a new macOS update (e.g., 15.1.2):
 
 1. Build will fail with hash mismatch:
+
    ```
    error: hash mismatch in fixed-output derivation
             specified: sha256-OLDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=
@@ -500,6 +533,7 @@ When Apple releases a new macOS update (e.g., 15.1.2):
 2. Copy new hash from error message
 
 3. Update `default.nix`:
+
    ```nix
    macos-sequoia-installassistant =
      isoFetchers.fetchMacOSInstallAssistant {
@@ -509,6 +543,7 @@ When Apple releases a new macOS update (e.g., 15.1.2):
    ```
 
 4. Document in git commit:
+
    ```
    feat(vm-recipes): Update Sequoia InstallAssistant to 15.1.2
 
@@ -522,11 +557,13 @@ When Apple releases a new macOS update (e.g., 15.1.2):
 If `fetch-installassistant.py` fails to find version:
 
 1. **Check catalog URL** in `fetch-installassistant.py`:
+
    ```python
    CATALOG_URL = "https://swscan.apple.com/content/catalogs/others/..."
    ```
 
 2. **Verify version in catalog**:
+
    ```bash
    ./nix/vm-recipes/lib/fetch-installassistant.py --list
    ```
@@ -536,6 +573,7 @@ If `fetch-installassistant.py` fails to find version:
 ### Debugging YAML Automation Failures
 
 1. **Connect via VNC** to watch live:
+
    ```bash
    vncviewer localhost:590X
    ```
@@ -583,15 +621,15 @@ If `fetch-installassistant.py` fails to find version:
 
 ### External Projects
 
-- **OSX-KVM**: https://github.com/kholia/OSX-KVM
+- **OSX-KVM**: <https://github.com/kholia/OSX-KVM>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>
   - OpenCore bootloader for QEMU
   - `fetch-macOS-v2.py` for BaseSystem downloads
 
-- **NixThePlanet**: https://github.com/tpwrules/nixos-apple-silicon
+- **NixThePlanet**: <https://github.com/tpwrules/nixos-apple-silicon>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>
   - Inspiration for Nix-based macOS VM builds
   - Similar YAML automation approach
 
-- **Lume**: https://github.com/cloudandheat/cua
+- **Lume**: <https://github.com/cloudandheat/cua>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>a>
   - Alternative automation framework (uses Apple Virtualization Framework)
   - Reference for UI flow changes in Sequoia/Tahoe
 

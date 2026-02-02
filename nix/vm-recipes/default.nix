@@ -101,7 +101,7 @@
       macos-sonoma-installassistant =
         if isLinux then
           vmImages.fetchMacOSInstallAssistant {
-            majorVersion = 14;  # Sonoma
+            majorVersion = 14; # Sonoma
             # Hash of InstallAssistant ISO (output) - includes extracted .app bundle + SharedSupport.dmg
             # Sonoma 14.8.3 (released 2026-01-08, fixed 2026-01-27)
             sha256 = "sha256-fRj5MIELqSvux1EjT91zVWOi8pA4tmyx81lNJvayozE=";
@@ -130,7 +130,7 @@
       macos-sequoia-installassistant =
         if isLinux then
           vmImages.fetchMacOSInstallAssistant {
-            majorVersion = 15;  # Sequoia
+            majorVersion = 15; # Sequoia
             # Hash of InstallAssistant ISO (output) - includes extracted .app bundle + SharedSupport.dmg
             # Sequoia 15.x from Apple Software Update Catalog (as of 2026-01-28)
             sha256 = "sha256-6WVIGyDlk2g10IoI1M+istI9mdmLx1jYJePRT364UCE=";
@@ -159,7 +159,7 @@
       macos-tahoe-installassistant =
         if isLinux then
           vmImages.fetchMacOSInstallAssistant {
-            majorVersion = 16;  # Tahoe
+            majorVersion = 16; # Tahoe
             # Hash of InstallAssistant ISO (output) - includes extracted .app bundle + SharedSupport.dmg
             # Will be updated after first build
             sha256 = lib.fakeSha256;

@@ -10,6 +10,7 @@
 Agent Harbor's multi-OS VM infrastructure needs to support multiple macOS versions (13-16) for fleet testing. We need a reliable, reproducible method to obtain macOS installation images that works on Linux/QEMU hosts.
 
 Two primary approaches are available:
+
 1. **IPSW Files** - Apple's restore image format
 2. **Software Update Catalog** - Apple's traditional update mechanism (InstallAssistant.pkg + BaseSystem.dmg)
 
@@ -31,12 +32,14 @@ We need to decide which approach to use for fetching and preparing macOS install
 **Description**: Use Apple's IPSW (iPhone Software) restore image format, designed for Apple Silicon Macs and iOS devices.
 
 **How it works**:
+
 - Download IPSW file from Apple's IPSW catalog or third-party aggregators
 - Extract recovery, firmware, and system partitions
 - Mount/convert images for use in virtualization
 
 **Availability**:
-- IPSW downloads: https://ipsw.me/, https://mrmacintosh.com/
+
+- IPSW downloads: <https://ipsw.me/>/><https://mrmacintosh.com/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>om/>
 - Apple's official IPSW catalog (undocumented API)
 
 ### Option 2: Software Update Catalog
@@ -44,6 +47,7 @@ We need to decide which approach to use for fetching and preparing macOS install
 **Description**: Use Apple's Software Update Catalog to download InstallAssistant.pkg and BaseSystem.dmg, the traditional macOS installation method.
 
 **How it works**:
+
 - Query Apple's software update catalog (public plist file)
 - Download InstallAssistant.pkg (~12-14 GB)
 - Extract "Install macOS.app" from PKG
@@ -51,6 +55,7 @@ We need to decide which approach to use for fetching and preparing macOS install
 - Create bootable media or VM disk images
 
 **Availability**:
+
 - Catalog URL: `https://swscan.apple.com/content/catalogs/others/index-*.sucatalog`
 - Used by: fetch-macOS-v2.py (OSX-KVM), mist-cli, NixThePlanet
 
@@ -60,16 +65,16 @@ We need to decide which approach to use for fetching and preparing macOS install
 
 ### Rationale
 
-| Criterion | IPSW Files | Software Update Catalog | Winner |
-|-----------|------------|-------------------------|--------|
-| **Linux/QEMU Compatibility** | ❌ Requires Apple Virtualization Framework (macOS-only API) | ✅ Works with standard QEMU/KVM on Linux | Catalog |
-| **Reproducibility** | ⚠️ Requires custom hash computation for extracted components | ✅ Nix fixed-output derivations with SHA256 verification | Catalog |
-| **Tooling Complexity** | ❌ Proprietary binary format, requires reverse engineering | ✅ Standard HTTP downloads, `pkgutil`, `mkisofs` | Catalog |
-| **Documentation** | ❌ No official documentation from Apple | ✅ Community projects (OSX-KVM, NixThePlanet) with proven implementations | Catalog |
-| **All Versions Available** | ⚠️ IPSW primarily for Apple Silicon (macOS 11+) | ✅ Catalog has versions back to macOS 10.9 | Catalog |
-| **Future-proof** | ⚠️ IPSW may not be published for future Intel-compatible images | ✅ Catalog likely to continue for Software Update mechanism | Catalog |
-| **Extraction Complexity** | ❌ Multiple steps: IPSW → DMG → filesystem → extract | ✅ Simple: PKG → extract → ISO | Catalog |
-| **Firmware Handling** | ⚠️ IPSW includes firmware blobs for specific hardware | ✅ Catalog provides generic installer | Catalog |
+| Criterion                    | IPSW Files                                                      | Software Update Catalog                                                   | Winner  |
+| ---------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------- | ------- |
+| **Linux/QEMU Compatibility** | ❌ Requires Apple Virtualization Framework (macOS-only API)     | ✅ Works with standard QEMU/KVM on Linux                                  | Catalog |
+| **Reproducibility**          | ⚠️ Requires custom hash computation for extracted components    | ✅ Nix fixed-output derivations with SHA256 verification                  | Catalog |
+| **Tooling Complexity**       | ❌ Proprietary binary format, requires reverse engineering      | ✅ Standard HTTP downloads, `pkgutil`, `mkisofs`                          | Catalog |
+| **Documentation**            | ❌ No official documentation from Apple                         | ✅ Community projects (OSX-KVM, NixThePlanet) with proven implementations | Catalog |
+| **All Versions Available**   | ⚠️ IPSW primarily for Apple Silicon (macOS 11+)                 | ✅ Catalog has versions back to macOS 10.9                                | Catalog |
+| **Future-proof**             | ⚠️ IPSW may not be published for future Intel-compatible images | ✅ Catalog likely to continue for Software Update mechanism               | Catalog |
+| **Extraction Complexity**    | ❌ Multiple steps: IPSW → DMG → filesystem → extract            | ✅ Simple: PKG → extract → ISO                                            | Catalog |
+| **Firmware Handling**        | ⚠️ IPSW includes firmware blobs for specific hardware           | ✅ Catalog provides generic installer                                     | Catalog |
 
 ### Technical Analysis: Why IPSW Doesn't Work on Linux/QEMU
 
@@ -93,12 +98,14 @@ let installer = VZMacOSInstaller(
 #### IPSW Structure
 
 IPSW files contain:
+
 1. **Firmware** - Low-level boot firmware for specific Apple hardware
 2. **Recovery OS** - Minimal macOS environment for restoration
 3. **System Image** - Full macOS installation files
 4. **Metadata** - BuildManifest.plist, Restore.plist describing contents
 
 **Problem**: Extracting and using these components requires:
+
 - Understanding proprietary binary formats
 - Handling firmware blobs designed for Apple Silicon
 - Custom tooling to mount/extract DMG files within IPSW
@@ -107,11 +114,13 @@ IPSW files contain:
 #### QEMU Incompatibility
 
 QEMU's macOS support relies on:
+
 - OpenCore bootloader (UEFI)
 - Standard HFS+/APFS disk images
 - Generic x86_64/ARM64 CPU emulation
 
 **Problem**: IPSW contains hardware-specific components that don't translate to QEMU's generic emulation:
+
 - Secure Enclave firmware
 - Apple-specific device drivers
 - Hardware attestation signatures
@@ -141,6 +150,7 @@ QEMU's macOS support relies on:
 **Purpose**: Download recovery image for first-stage boot
 
 **Implementation**:
+
 ```nix
 fetchMacOSBaseSystem {
   release = "sequoia";
@@ -149,6 +159,7 @@ fetchMacOSBaseSystem {
 ```
 
 **Process**:
+
 1. Run `fetch-macOS-v2.py --release sequoia` from OSX-KVM
 2. Download `BaseSystem.dmg` from Apple CDN
 3. Convert DMG to raw IMG: `qemu-img convert -O raw BaseSystem.dmg BaseSystem.img`
@@ -161,6 +172,7 @@ fetchMacOSBaseSystem {
 **Purpose**: Download full installer for macOS installation
 
 **Implementation**:
+
 ```nix
 fetchMacOSInstallAssistant {
   majorVersion = 15;  # Sequoia
@@ -171,6 +183,7 @@ fetchMacOSInstallAssistant {
 **Script**: `nix/vm-recipes/lib/fetch-installassistant.py`
 
 **Process**:
+
 1. Download Apple's software update catalog (plist)
 2. Parse catalog to find InstallAssistant.pkg for version 15
 3. Download PKG (~13 GB for Sequoia)
@@ -181,12 +194,14 @@ fetchMacOSInstallAssistant {
 8. Hash verification via Nix FOD
 
 **Output**: ISO file (~6-7 GB) containing:
+
 - `Install macOS Sequoia.app/`
 - `Contents/SharedSupport.dmg`
 
 ### Component 3: VM Builder
 
 **Boot Process**:
+
 1. **Stage 1 (OpenCore → Recovery)**:
    - QEMU boots from `BaseSystem.img`
    - OpenCore UEFI provides bootloader
@@ -206,6 +221,7 @@ fetchMacOSInstallAssistant {
    - Health check via SSH
 
 **File Locations**:
+
 - Builder: `nix/vm-recipes/builders/darwin/default.nix`
 - Configs: `nix/vm-recipes/configs/macos/*.yml`
 - OpenCore: `inputs.osx-kvm` (git submodule)
@@ -223,6 +239,7 @@ To verify this approach works on Linux/QEMU:
 ### Evidence
 
 **Successful Builds**:
+
 ```bash
 $ nix build .#macos-sonoma-basesystem
 $ nix build .#macos-sonoma-installassistant
@@ -231,18 +248,19 @@ $ nix build .#macos-sonoma-vm --option sandbox false --no-link
 ```
 
 **Community Validation**:
+
 - OSX-KVM: 18k+ GitHub stars, proven approach since macOS 10.13
 - NixThePlanet: Uses same method for Apple Silicon VMs
 - Multiple community projects (Docker-OSX, QEMU-macOS) use catalog approach
 
 ### Performance Metrics
 
-| Metric | Software Update Catalog | Expected IPSW (if it worked) |
-|--------|------------------------|------------------------------|
-| Download Size | BaseSystem: ~2 GB<br>InstallAssistant: ~13 GB | IPSW: ~15-18 GB |
-| Processing Time | BaseSystem: 2 min<br>InstallAssistant: 5 min | Unknown (no working implementation) |
-| Final Image Size | ~6-7 GB ISO | Unknown |
-| Build Success Rate | ✅ High (with correct automation) | ❌ Not applicable (doesn't work on Linux) |
+| Metric             | Software Update Catalog                       | Expected IPSW (if it worked)              |
+| ------------------ | --------------------------------------------- | ----------------------------------------- |
+| Download Size      | BaseSystem: ~2 GB<br>InstallAssistant: ~13 GB | IPSW: ~15-18 GB                           |
+| Processing Time    | BaseSystem: 2 min<br>InstallAssistant: 5 min  | Unknown (no working implementation)       |
+| Final Image Size   | ~6-7 GB ISO                                   | Unknown                                   |
+| Build Success Rate | ✅ High (with correct automation)             | ❌ Not applicable (doesn't work on Linux) |
 
 ## Alternatives Considered But Rejected
 
@@ -251,6 +269,7 @@ $ nix build .#macos-sonoma-vm --option sandbox false --no-link
 **Description**: Download pre-built macOS VM images from third parties
 
 **Rejected because**:
+
 - ❌ No cryptographic verification (untrusted sources)
 - ❌ Not reproducible (different build environments)
 - ❌ License concerns (redistributing macOS images)
@@ -261,6 +280,7 @@ $ nix build .#macos-sonoma-vm --option sandbox false --no-link
 **Description**: Use macOS host to create VMs with native Apple APIs
 
 **Rejected because**:
+
 - ❌ Requires macOS host (infrastructure constraint)
 - ❌ Can't leverage existing Linux/KVM infrastructure
 - ❌ Higher cost (macOS hardware or cloud instances)
@@ -271,6 +291,7 @@ $ nix build .#macos-sonoma-vm --option sandbox false --no-link
 **Description**: Download "Install macOS.app" directly from App Store
 
 **Rejected because**:
+
 - ❌ Requires macOS host to access App Store
 - ❌ No programmatic API for automation
 - ❌ Same content as InstallAssistant.pkg (redundant)
@@ -281,37 +302,40 @@ $ nix build .#macos-sonoma-vm --option sandbox false --no-link
 ### Impact on Architecture
 
 **Positive**:
+
 - Simple, maintainable fetcher scripts (Python + Bash)
 - Leverages Nix's fixed-output derivations for caching
 - No dependency on proprietary tools or formats
 - Works entirely on Linux CI infrastructure
 
 **Neutral**:
+
 - Requires VNC + OCR for OOBE automation (same for any approach)
 - Large downloads (~15 GB per version initially, cached after first build)
 
 **Negative**:
+
 - Dependent on Apple maintaining Software Update Catalog
 - Hash updates required when Apple releases minor updates
 
 ### Risks and Mitigation
 
-| Risk | Likelihood | Impact | Mitigation |
-|------|-----------|--------|------------|
-| Apple removes old versions from catalog | Medium | High | Cache successful downloads in Nix store or binary cache |
-| Catalog structure changes | Low | Medium | Dynamic plist parsing, monitor for changes |
-| Download performance issues | Low | Low | Parallel downloads, binary cache |
-| Version-specific installer bugs | Medium | Medium | Maintain version-specific YAML configs |
+| Risk                                    | Likelihood | Impact | Mitigation                                              |
+| --------------------------------------- | ---------- | ------ | ------------------------------------------------------- |
+| Apple removes old versions from catalog | Medium     | High   | Cache successful downloads in Nix store or binary cache |
+| Catalog structure changes               | Low        | Medium | Dynamic plist parsing, monitor for changes              |
+| Download performance issues             | Low        | Low    | Parallel downloads, binary cache                        |
+| Version-specific installer bugs         | Medium     | Medium | Maintain version-specific YAML configs                  |
 
 ## References
 
 ### Technical Resources
 
-- **Apple Software Update Catalog**: https://swscan.apple.com/content/catalogs/others/
-- **OSX-KVM Project**: https://github.com/kholia/OSX-KVM
-- **fetch-macOS-v2.py**: https://github.com/kholia/OSX-KVM/blob/master/fetch-macOS-v2.py
-- **NixThePlanet**: https://github.com/tpwrules/nixos-apple-silicon
-- **QEMU Documentation**: https://www.qemu.org/docs/master/
+- **Apple Software Update Catalog**: <https://swscan.apple.com/content/catalogs/others/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>
+- **OSX-KVM Project**: <https://github.com/kholia/OSX-KVM>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>
+- **fetch-macOS-v2.py**: <https://github.com/kholia/OSX-KVM/blob/master/fetch-macOS-v2.py>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>
+- **NixThePlanet**: <https://github.com/tpwrules/nixos-apple-silicon>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>
+- **QEMU Documentation**: <https://www.qemu.org/docs/master/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>
 
 ### Community Discussion
 
