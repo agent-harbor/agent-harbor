@@ -15,7 +15,7 @@ Applies to commands that:
 
 - `--repo <PATH|URL>` (optional)
 - Current working directory (CWD)
-- Supported VCS types: Git, Mercurial (hg), Bazaar (bzr), Fossil
+- Supported VCS types: Git, Jujutsu (jj), Mercurial (hg), Bazaar (bzr), Fossil
 
 ### Algorithm
 
@@ -38,6 +38,7 @@ Applies to commands that:
 
 - Start from CWD and walk parent directories until a VCS root is found.
 - A VCS root is identified using standard markers per VCS:
+  - Jujutsu: `.jj/` (checked first; Jujutsu repos also contain `.git/` but should be treated as Jujutsu);
   - Git: a directory containing `.git/` (worktrees are supported via Git’s worktree metadata);
   - Mercurial: `.hg/`;
   - Bazaar: `.bzr/`;
@@ -57,6 +58,7 @@ Applies to commands that:
 
 - When `--workspace` is specified in local mode, commands that require a single repository MUST reject the option with a clear message (workspaces are defined for server mode unless otherwise specified by the command’s own doc).
 - When a command explicitly supports multi‑repo, it MUST enumerate member repositories as defined by that command.
+- Multi‑repo discovery scans subdirectories for VCS markers (`.jj/`, `.git/`, `.hg/`, `.bzr/`, `_FOSSIL_`, `.fslckout`) when the current directory is not inside a repository. See [Multi-Repository-Support.md](Multi-Repository-Support.md) for details.
 
 ### Error semantics
 
@@ -82,3 +84,4 @@ Applies to commands that:
 
 - See `ah task` behavior and flow for branch protection and task‑file behaviors that depend on repository selection.
 - See `ah-repo` crate for VCS operations and root detection helpers.
+- See [Multi-Repository-Support.md](Multi-Repository-Support.md) for multi‑repo discovery and workspace enumeration.
