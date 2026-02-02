@@ -32,7 +32,8 @@ use std::time::Duration;
 
 use ah_agents::session_watchers::{
     ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher, IncrementalJsonlParser,
-    SessionEntryType, SessionFileWatcher, content_hash, infer_agent_type_from_path,
+    OpenCodeSessionWatcher, SessionEntryType, SessionFileWatcher, content_hash,
+    infer_agent_type_from_path,
 };
 use ah_core::observed_events::AgentType;
 
@@ -121,6 +122,62 @@ fn goose_assistant_message(content: &str) -> String {
     format!(
         r#"{{"role":"assistant","content":[{{"type":"text","text":"{}"}}],"created":1705320002.0}}"#,
         content
+    )
+}
+
+// ============================================================================
+// Test Helpers: OpenCode Session Generators
+// ============================================================================
+
+/// Generate a complete OpenCode session JSON.
+///
+/// OpenCode uses a single JSON object (not JSONL) that contains the entire session.
+fn opencode_session(messages: Vec<String>) -> String {
+    let messages_json: Vec<String> = messages.iter().map(|m| m.clone()).collect();
+    format!(
+        r#"{{
+  "session_id": "test-session-001",
+  "created_at": "2025-01-15T12:00:00.000Z",
+  "updated_at": "2025-01-15T12:30:00.000Z",
+  "model": "openai/gpt-4",
+  "messages": [{}],
+  "metadata": {{"cwd": "/workspace", "agent": "default", "provider": "openai"}}
+}}"#,
+        messages_json.join(",")
+    )
+}
+
+/// Generate an OpenCode user message.
+fn opencode_user_message(content: &str) -> String {
+    format!(
+        r#"{{"role":"user","content":"{}","timestamp":"2025-01-15T12:00:00.000Z"}}"#,
+        content
+    )
+}
+
+/// Generate an OpenCode assistant message.
+fn opencode_assistant_message(content: &str) -> String {
+    format!(
+        r#"{{"role":"assistant","content":"{}","timestamp":"2025-01-15T12:00:01.000Z"}}"#,
+        content
+    )
+}
+
+/// Generate an OpenCode assistant message with tool call.
+fn opencode_tool_call_message(tool_name: &str, call_id: &str) -> String {
+    format!(
+        r#"{{"role":"assistant","timestamp":"2025-01-15T12:00:02.000Z","tool_calls":[{{"id":"{}","type":"function","function":{{"name":"{}","arguments":"{{\"command\":\"ls -la\"}}"}}}}]}}"#,
+        call_id, tool_name
+    )
+}
+
+/// Generate an OpenCode tool result message.
+fn opencode_tool_result_message(call_id: &str, content: &str) -> String {
+    // Escape newlines and other special characters for JSON
+    let escaped_content = content.replace('\n', "\\n").replace('"', "\\\"");
+    format!(
+        r#"{{"role":"tool","tool_call_id":"{}","content":"{}"}}"#,
+        call_id, escaped_content
     )
 }
 
@@ -643,7 +700,11 @@ async fn test_session_file_watcher_shell_calls_codex() {
         }
     }
 
-    assert_eq!(events.len(), 5, "Should receive 5 events (shell call with output emits both ToolUse and ToolResult)");
+    assert_eq!(
+        events.len(),
+        5,
+        "Should receive 5 events (shell call with output emits both ToolUse and ToolResult)"
+    );
 
     // Verify event types
     assert!(matches!(
@@ -814,6 +875,269 @@ async fn test_session_file_watcher_conversation_goose() {
     watcher.stop().await.expect("Failed to stop");
 
     info!("test_session_file_watcher_conversation_goose: PASSED");
+}
+
+// ============================================================================
+// Integration Tests: OpenCode Session Watcher
+// ============================================================================
+
+/// Test that agent type inference correctly identifies OpenCode session files.
+#[test]
+fn test_session_file_agent_type_inference_opencode() {
+    init_test_tracing();
+
+    let test_cases = [
+        (
+            "/home/user/.local/share/opencode/sessions/session-123.json",
+            AgentType::OpenCode,
+        ),
+        (
+            "/Users/dev/.local/share/opencode/sessions/abc-def-ghi.json",
+            AgentType::OpenCode,
+        ),
+    ];
+
+    for (path, expected) in &test_cases {
+        let result = infer_agent_type_from_path(std::path::Path::new(path));
+        assert_eq!(
+            result, *expected,
+            "Agent type inference failed for path: {}",
+            path
+        );
+    }
+
+    info!("test_session_file_agent_type_inference_opencode: PASSED");
+}
+
+/// Test that OpenCodeSessionWatcher detects file writes.
+///
+/// OpenCode uses a single JSON file that is rewritten on each update,
+/// unlike JSONL-based agents that append entries.
+#[tokio::test]
+async fn test_session_file_watcher_detects_writes_opencode() {
+    init_test_tracing();
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let session_path = temp_dir.path().join("session.json");
+
+    // Create initial session with one message
+    let initial = opencode_session(vec![opencode_user_message("First message")]);
+    fs::write(&session_path, &initial).await.expect("Failed to write initial file");
+
+    let mut watcher = OpenCodeSessionWatcher::new(session_path.clone());
+    let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+
+    // Wait for initial entry to be detected
+    let event = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("Timeout waiting for first event")
+        .expect("Channel closed");
+
+    assert!(
+        matches!(event.entry_type, SessionEntryType::UserMessage { .. }),
+        "First event should be UserMessage"
+    );
+
+    // Update the file with additional message (OpenCode rewrites the file)
+    let updated = opencode_session(vec![
+        opencode_user_message("First message"),
+        opencode_assistant_message("Response to first message"),
+    ]);
+
+    // Brief delay to ensure different modification time
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fs::write(&session_path, &updated).await.expect("Failed to update file");
+
+    // Wait for second entry
+    let event = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("Timeout waiting for second event")
+        .expect("Channel closed");
+
+    assert!(
+        matches!(event.entry_type, SessionEntryType::AgentMessage { .. }),
+        "Second event should be AgentMessage"
+    );
+
+    watcher.stop().await.expect("Failed to stop watcher");
+    assert!(!watcher.is_running());
+
+    info!("test_session_file_watcher_detects_writes_opencode: PASSED");
+}
+
+/// Test OpenCodeSessionWatcher with start_from_end option.
+#[tokio::test]
+async fn test_session_file_watcher_start_from_end_opencode() {
+    init_test_tracing();
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let session_path = temp_dir.path().join("session.json");
+
+    // Create file with multiple messages
+    let initial = opencode_session(vec![
+        opencode_user_message("Old message 1"),
+        opencode_assistant_message("Old message 2"),
+    ]);
+    fs::write(&session_path, &initial).await.expect("Failed to write initial file");
+
+    let mut watcher = OpenCodeSessionWatcher::new(session_path.clone());
+
+    // Start from end - should not receive existing entries
+    let mut rx = watcher.start(true).await.expect("Failed to start watcher");
+
+    // Give watcher time to start and count existing messages
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Update file with new message (OpenCode rewrites the file)
+    let updated = opencode_session(vec![
+        opencode_user_message("Old message 1"),
+        opencode_assistant_message("Old message 2"),
+        opencode_user_message("New message"),
+    ]);
+
+    // Brief delay to ensure different modification time
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fs::write(&session_path, &updated).await.expect("Failed to update file");
+
+    // Should only receive the new entry
+    let event = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("Timeout")
+        .expect("Channel closed");
+
+    match &event.entry_type {
+        SessionEntryType::UserMessage { content } => {
+            assert_eq!(content, "New message");
+        }
+        _ => panic!("Expected UserMessage, got {:?}", event.entry_type),
+    }
+
+    watcher.stop().await.expect("Failed to stop");
+
+    info!("test_session_file_watcher_start_from_end_opencode: PASSED");
+}
+
+/// Test OpenCodeSessionWatcher with tool call sequence.
+#[tokio::test]
+async fn test_session_file_watcher_tool_calls_opencode() {
+    init_test_tracing();
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let session_path = temp_dir.path().join("session.json");
+
+    // Create session with a complete tool call sequence
+    let session = opencode_session(vec![
+        opencode_user_message("Run ls command"),
+        opencode_tool_call_message("shell", "call_123"),
+        opencode_tool_result_message("call_123", "file1.txt\nfile2.txt"),
+        opencode_assistant_message("The directory contains file1.txt and file2.txt"),
+    ]);
+    fs::write(&session_path, &session).await.expect("Failed to write");
+
+    let mut watcher = OpenCodeSessionWatcher::new(session_path.clone());
+    let mut rx = watcher.start(false).await.expect("Failed to start");
+
+    // Collect all events
+    let mut events = Vec::new();
+    while events.len() < 4 {
+        match timeout(Duration::from_secs(2), rx.recv()).await {
+            Ok(Some(e)) => events.push(e),
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+
+    assert_eq!(events.len(), 4, "Should receive 4 events");
+
+    // Verify event types
+    assert!(matches!(
+        events[0].entry_type,
+        SessionEntryType::UserMessage { .. }
+    ));
+    assert!(matches!(
+        events[1].entry_type,
+        SessionEntryType::ToolUse { .. }
+    ));
+    assert!(matches!(
+        events[2].entry_type,
+        SessionEntryType::ToolResult { .. }
+    ));
+    assert!(matches!(
+        events[3].entry_type,
+        SessionEntryType::AgentMessage { .. }
+    ));
+
+    // Verify tool call details
+    if let SessionEntryType::ToolUse {
+        tool_name,
+        tool_id,
+        args,
+    } = &events[1].entry_type
+    {
+        assert_eq!(tool_name, "shell");
+        assert_eq!(tool_id, &Some("call_123".to_string()));
+        assert!(args.get("command").is_some());
+    }
+
+    // Verify tool result details
+    if let SessionEntryType::ToolResult {
+        tool_id,
+        content,
+        is_error,
+    } = &events[2].entry_type
+    {
+        assert_eq!(tool_id, "call_123");
+        assert!(content.contains("file1.txt"));
+        assert!(!is_error);
+    }
+
+    watcher.stop().await.expect("Failed to stop");
+
+    info!("test_session_file_watcher_tool_calls_opencode: PASSED");
+}
+
+/// Test OpenCodeSessionWatcher with batched writes.
+#[tokio::test]
+async fn test_session_file_watcher_batched_opencode() {
+    init_test_tracing();
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let session_path = temp_dir.path().join("session.json");
+
+    // Start with empty session
+    let empty = opencode_session(vec![]);
+    fs::write(&session_path, &empty).await.expect("Failed to create file");
+
+    let mut watcher = OpenCodeSessionWatcher::new(session_path.clone());
+    let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+
+    // Give watcher time to start
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Write multiple messages at once (OpenCode rewrites the file)
+    let updated = opencode_session(vec![
+        opencode_user_message("Message 1"),
+        opencode_assistant_message("Response 1"),
+        opencode_user_message("Message 2"),
+        opencode_assistant_message("Response 2"),
+        opencode_user_message("Message 3"),
+    ]);
+    fs::write(&session_path, &updated).await.expect("Failed to write");
+
+    // Should receive all entries
+    let mut received = 0;
+    while received < 5 {
+        match timeout(Duration::from_secs(2), rx.recv()).await {
+            Ok(Some(_)) => received += 1,
+            Ok(None) => panic!("Channel closed after {} events", received),
+            Err(_) => panic!("Timeout after {} events", received),
+        }
+    }
+
+    assert_eq!(received, 5);
+    watcher.stop().await.expect("Failed to stop");
+
+    info!("test_session_file_watcher_batched_opencode: PASSED");
 }
 
 // ============================================================================
