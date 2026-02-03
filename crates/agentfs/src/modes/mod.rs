@@ -8,15 +8,18 @@
 //!
 //! - `InterposeMode`: DYLD_INSERT_LIBRARIES injection on macOS
 //! - `FuseMode`: FUSE filesystem mount
+//! - `FSKitMode`: Apple FSKit filesystem (macOS 15.4+)
 //!
 //! # Platform Support
 //!
-//! - **macOS**: Both interpose and FUSE modes are supported
+//! - **macOS**: Interpose, FUSE, and FSKit modes are supported
 //! - **Linux**: Only FUSE mode is supported
 
+mod fskit;
 mod fuse;
 mod interpose;
 
+pub use fskit::FSKitMode;
 pub use fuse::FuseMode;
 pub use interpose::InterposeMode;
 

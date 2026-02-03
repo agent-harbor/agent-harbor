@@ -28,6 +28,13 @@ pub enum Transport {
     /// This mode uses FUSE (Filesystem in Userspace) to provide the AgentFS
     /// filesystem as a regular mount point. On macOS, requires macFUSE or FUSE-T.
     Fuse,
+
+    /// FSKit mode - Apple's native user-space filesystem framework.
+    ///
+    /// Available on macOS 15.4+ (Sequoia). Uses the FSKit framework to mount
+    /// a user-space filesystem without requiring kernel extensions or FUSE.
+    /// The AgentFS FSKit extension must be installed and activated.
+    FSKit,
 }
 
 impl Transport {
@@ -36,6 +43,7 @@ impl Transport {
         match self {
             Transport::Interpose => "interpose",
             Transport::Fuse => "fuse",
+            Transport::FSKit => "fskit",
         }
     }
 }
@@ -43,8 +51,8 @@ impl Transport {
 /// Returns the requested transport from the environment, falling back to platform default.
 ///
 /// Reads the `AGENTFS_TRANSPORT` environment variable and parses it as a transport type.
-/// Valid values are "interpose" or "fuse" (case-insensitive). If the variable is not set
-/// or contains an invalid value, falls back to the platform default:
+/// Valid values are "interpose", "fuse", or "fskit" (case-insensitive). If the variable
+/// is not set or contains an invalid value, falls back to the platform default:
 ///
 /// - Linux: FUSE (interpose not supported)
 /// - macOS: Interpose (native syscall interception)
@@ -56,6 +64,7 @@ pub fn requested_transport() -> Transport {
     match value.as_str() {
         "fuse" => Transport::Fuse,
         "interpose" => Transport::Interpose,
+        "fskit" => Transport::FSKit,
         other => {
             info!(
                 requested = other,
@@ -90,6 +99,7 @@ mod tests {
     fn test_transport_names() {
         assert_eq!(Transport::Interpose.name(), "interpose");
         assert_eq!(Transport::Fuse.name(), "fuse");
+        assert_eq!(Transport::FSKit.name(), "fskit");
     }
 
     /// Verifies that Transport variants implement PartialEq correctly.
@@ -97,6 +107,9 @@ mod tests {
     fn test_transport_equality() {
         assert_eq!(Transport::Interpose, Transport::Interpose);
         assert_eq!(Transport::Fuse, Transport::Fuse);
+        assert_eq!(Transport::FSKit, Transport::FSKit);
         assert_ne!(Transport::Interpose, Transport::Fuse);
+        assert_ne!(Transport::Interpose, Transport::FSKit);
+        assert_ne!(Transport::Fuse, Transport::FSKit);
     }
 }

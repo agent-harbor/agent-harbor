@@ -26,16 +26,19 @@ use crate::output::{CommandOutput, SetupResult};
 /// - `InterposeMode`: Uses DYLD_INSERT_LIBRARIES injection on macOS to intercept
 ///   filesystem syscalls and redirect them to the AgentFS daemon.
 /// - `FuseMode`: Mounts a FUSE filesystem that the application accesses normally.
+/// - `FSKitMode`: Uses Apple's FSKit framework (macOS 15.4+) for native user-space
+///   filesystem mounting without kernel extensions.
 ///
 /// # Example
 ///
 /// ```ignore
 /// use agentfs::{AgentFsMode, ModeConfig, Transport};
-/// use agentfs::modes::{InterposeMode, FuseMode};
+/// use agentfs::modes::{InterposeMode, FuseMode, FSKitMode};
 ///
 /// let mode: Box<dyn AgentFsMode> = match transport {
 ///     Transport::Interpose => Box::new(InterposeMode::new()),
 ///     Transport::Fuse => Box::new(FuseMode::new()),
+///     Transport::FSKit => Box::new(FSKitMode::new()),
 /// };
 ///
 /// let config = ModeConfig::default();

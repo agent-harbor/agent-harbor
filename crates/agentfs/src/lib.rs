@@ -8,6 +8,7 @@
 //!
 //! - **Interpose mode**: DYLD_INSERT_LIBRARIES injection on macOS
 //! - **FUSE mode**: User-space filesystem on Linux and macOS (macFUSE/FUSE-T)
+//! - **FSKit mode**: Apple's native user-space filesystem framework (macOS 15.4+)
 //!
 //! # Overview
 //!
@@ -23,7 +24,7 @@
 //!
 //! ```ignore
 //! use agentfs::{AgentFsMode, ModeConfig, Transport, requested_transport};
-//! use agentfs::modes::{InterposeMode, FuseMode};
+//! use agentfs::modes::{InterposeMode, FuseMode, FSKitMode};
 //!
 //! // Select transport based on environment variable or platform default
 //! let transport = requested_transport();
@@ -31,6 +32,7 @@
 //! let mode: Box<dyn AgentFsMode> = match transport {
 //!     Transport::Interpose => Box::new(InterposeMode::new()),
 //!     Transport::Fuse => Box::new(FuseMode::new()),
+//!     Transport::FSKit => Box::new(FSKitMode::new()),
 //! };
 //!
 //! let config = ModeConfig::default();
@@ -56,11 +58,11 @@
 //!
 //! # Platform Support
 //!
-//! | Platform | Interpose | FUSE |
-//! |----------|-----------|------|
-//! | macOS    | Yes       | Yes (macFUSE or FUSE-T) |
-//! | Linux    | No        | Yes (libfuse) |
-//! | Windows  | No        | Planned (WinFSP) |
+//! | Platform | Interpose | FUSE | FSKit |
+//! |----------|-----------|------|-------|
+//! | macOS    | Yes       | Yes (macFUSE or FUSE-T) | Yes (macOS 15.4+) |
+//! | Linux    | No        | Yes (libfuse) | No |
+//! | Windows  | No        | Planned (WinFSP) | No |
 
 pub mod capability;
 pub mod config;
@@ -75,6 +77,6 @@ pub use capability::Capability;
 pub use config::{BackstoreSpec, ModeConfig};
 pub use error::AgentFsError;
 pub use mode::AgentFsMode;
-pub use modes::{FuseMode, InterposeMode};
+pub use modes::{FSKitMode, FuseMode, InterposeMode};
 pub use output::{CommandOutput, SetupResult};
 pub use transport::{ENV_TRANSPORT, Transport, requested_transport};
