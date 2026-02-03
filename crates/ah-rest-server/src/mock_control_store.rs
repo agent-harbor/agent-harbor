@@ -8,19 +8,38 @@
 use crate::mock_control::{MockControlState, TenantKey};
 use crate::models::{InternalSession, SessionStore};
 use ah_rest_api_contract::LogEntry;
-use ah_rest_api_contract::{FilterQuery, LogQuery, Session, SessionEvent};
+use ah_rest_api_contract::{FilterQuery, LogQuery, Session, SessionEvent, SessionStatus};
 use async_trait::async_trait;
-use tokio::sync::broadcast;
+use std::collections::HashMap;
+use tokio::sync::{RwLock, broadcast};
 
-/// SessionStore backed by MockControlState with tenant isolation
+/// SessionStore backed by MockControlState with tenant isolation.
+///
+/// Maintains per-session broadcast channels so that ACP gateway connections
+/// can receive live session event notifications (e.g. status transitions).
 #[derive(Clone)]
 pub struct MockControlSessionStore {
     mock_state: MockControlState,
+    /// Per-session event broadcasters for live subscription.
+    broadcasters: std::sync::Arc<RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
 }
 
 impl MockControlSessionStore {
     pub fn new(mock_state: MockControlState) -> Self {
-        Self { mock_state }
+        Self {
+            mock_state,
+            broadcasters: std::sync::Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Push an event through the broadcast channel for a given session.
+    async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        let broadcasters = self.broadcasters.read().await;
+        if let Some(tx) = broadcasters.get(session_id) {
+            // It's fine if there are no active receivers
+            let _ = tx.send(event);
+        }
+        Ok(())
     }
 
     /// Extract tenant key from session or filter query
@@ -89,6 +108,13 @@ impl SessionStore for MockControlSessionStore {
                 let tenant = store.get_or_create_tenant(tenant_key.clone());
                 tenant.add_sessions(vec![session]);
 
+                // Create a broadcast channel for this session so subscribers
+                // (e.g. ACP gateway connections) can receive live events.
+                let (tx, _) = broadcast::channel(128);
+                let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+                tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
+                self.broadcasters.write().await.insert(session_id.clone(), tx);
+
                 session_ids.push(session_id);
             }
         }
@@ -124,13 +150,30 @@ impl SessionStore for MockControlSessionStore {
     ) -> anyhow::Result<()> {
         let mut store = self.mock_state.store.write().await;
 
-        // Search across all tenants and update
+        // Search across all tenants and update, tracking status transitions
+        let mut previous_status = None;
         for tenant_key in store.list_tenants().iter() {
             if let Some(tenant) = store.get_tenant_mut(tenant_key) {
                 if let Some(existing) = tenant.sessions.iter_mut().find(|s| s.id == session_id) {
+                    previous_status = Some(existing.status.clone());
                     *existing = session.session.clone();
-                    return Ok(());
+                    break;
                 }
+            }
+        }
+        drop(store);
+
+        // Broadcast status change event so ACP gateway connections get notified
+        if let Some(prev_status) = previous_status {
+            if prev_status != session.session.status {
+                self.push_event(
+                    session_id,
+                    SessionEvent::status(
+                        session.session.status.clone(),
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await?;
             }
         }
 
@@ -146,6 +189,10 @@ impl SessionStore for MockControlSessionStore {
                 tenant.sessions.retain(|s| s.id != session_id);
             }
         }
+        drop(store);
+
+        // Remove the broadcaster for this session
+        self.broadcasters.write().await.remove(session_id);
 
         Ok(())
     }
@@ -162,13 +209,8 @@ impl SessionStore for MockControlSessionStore {
         }
     }
 
-    async fn add_session_event(
-        &self,
-        _session_id: &str,
-        _event: SessionEvent,
-    ) -> anyhow::Result<()> {
-        // For now, just accept events (could store in tenant state later)
-        Ok(())
+    async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        self.push_event(session_id, event).await
     }
 
     async fn add_session_log(&self, _session_id: &str, _log: LogEntry) -> anyhow::Result<()> {
@@ -192,11 +234,11 @@ impl SessionStore for MockControlSessionStore {
 
     fn subscribe_session_events(
         &self,
-        _session_id: &str,
+        session_id: &str,
     ) -> Option<broadcast::Receiver<SessionEvent>> {
-        // Create a dummy channel for now
-        let (tx, rx) = broadcast::channel(16);
-        drop(tx); // Close immediately
-        Some(rx)
+        // subscribe_session_events is a sync method (no async), so we must
+        // use try_read to avoid blocking the runtime.
+        let broadcasters = self.broadcasters.try_read().ok()?;
+        broadcasters.get(session_id).map(|tx| tx.subscribe())
     }
 }
