@@ -449,6 +449,7 @@ fn render_tasks_grid(
             // index 0 selects the primary draft card; tasks are offset by +1.
             hit_registry.register(rect, MouseAction::SelectCard(0));
             hit_registry.register(layout.textarea, MouseAction::FocusDraftTextarea(draft_idx));
+            hit_registry.register(layout.arena_mode_button, MouseAction::ToggleArenaMode);
             hit_registry.register(
                 layout.repository_button,
                 MouseAction::ActivateRepositoryModal,

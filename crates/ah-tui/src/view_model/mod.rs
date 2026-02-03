@@ -57,6 +57,7 @@
 
 pub mod agent_session_model;
 pub mod agents_selector_model;
+pub mod arena;
 pub mod autocomplete;
 pub mod branch_creation_model;
 pub mod branch_selector_model;

@@ -33,6 +33,15 @@ pub struct AgentExecutor {
     config: std::sync::Mutex<AgentExecutionConfig>,
 }
 
+#[derive(Debug)]
+pub struct AgentCommandContext<'a> {
+    pub session_id: &'a str,
+    pub cwd: Option<&'a Path>,
+    pub snapshot_id: Option<String>,
+    pub task_manager_socket_path: Option<&'a str>,
+    pub session_socket_path: Option<&'a Path>,
+}
+
 /// Get the full path to the `ah` CLI binary.
 ///
 /// # Resolution Order
@@ -328,13 +337,16 @@ impl AgentExecutor {
         &self,
         params: &crate::task_manager::TaskLaunchParams,
         model: &ah_domain_types::AgentChoice,
-        session_id: &str,
-        cwd: Option<&Path>,
-        snapshot_id: Option<String>,
-        task_manager_socket_path: Option<&str>,
-        session_socket_path: Option<&Path>,
+        context: AgentCommandContext<'_>,
     ) -> Result<Vec<String>, String> {
         // Use the specific model passed as parameter instead of hardcoded first model
+        let AgentCommandContext {
+            session_id,
+            cwd,
+            snapshot_id,
+            task_manager_socket_path,
+            session_socket_path,
+        } = context;
         let acp_stdio_command = model.acp_stdio_launch_command.as_ref();
         let output_config = params.output_config();
 

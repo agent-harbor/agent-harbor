@@ -1251,6 +1251,9 @@ impl SessionViewerViewModel {
             repository: String::new(),
             branch: String::new(),
             selected_agents: vec![],
+            arena_mode_enabled: false,
+            arena_mode_available: false,
+            arena_opponent: None,
             created_at: Utc::now().to_rfc3339(),
             height,
             controls: TaskEntryControlsViewModel {
