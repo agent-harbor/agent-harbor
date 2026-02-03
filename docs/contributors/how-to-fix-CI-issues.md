@@ -48,13 +48,13 @@ gh api repos/OWNER/REPO/actions/jobs/JOB_ID/logs 2>&1 | \
 **Solution**:
 
 ```bash
-# Run pre-commit locally to see and fix issues
-pre-commit run --all-files
+# Run prek locally to see and fix issues
+prek run --all-files
 
 # Or run a specific hook
-pre-commit run cspell        # Spell checking
-pre-commit run shfmt         # Shell formatting
-pre-commit run rustfmt       # Rust formatting
+prek run cspell        # Spell checking
+prek run shfmt         # Shell formatting
+prek run rustfmt       # Rust formatting
 
 # Stage the auto-fixed files and commit
 git add -A
@@ -193,7 +193,7 @@ When CI fails, follow this cycle:
 
 ## Tips for Efficient CI Debugging
 
-1. **Run checks locally first**: Before pushing, run `pre-commit run --all-files` and relevant tests locally.
+1. **Run checks locally first**: Before pushing, run `prek run --all-files` and relevant tests locally.
 
 2. **Read error messages carefully**: CI logs contain the exact error. Search for keywords like "error", "failed", "✖".
 
@@ -228,7 +228,7 @@ gh auth login
 
 | Issue                | Local Command                | What to Check                     |
 | -------------------- | ---------------------------- | --------------------------------- |
-| Lint failure         | `pre-commit run --all-files` | Formatting, spelling              |
+| Lint failure         | `prek run --all-files`       | Formatting, spelling              |
 | Commitlint failure   | Review commit messages       | `type(scope): description` format |
 | Test failure         | `just test-rust-single NAME` | Test assertions, timeouts         |
 | Build failure        | `cargo build`                | Compilation errors                |

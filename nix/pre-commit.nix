@@ -32,6 +32,10 @@
       pre-commit = {
         pkgs = preCommitPkgs;
         settings = {
+          # Use Rust-based alternative to pre-commit:
+          # https://github.com/j178/prek
+          package = pkgs.prek;
+
           hooks = {
             nixfmt.enable = true;
 
@@ -99,8 +103,8 @@
               # This hook calls markdownlint-cli2 directly with pass_filenames=true,
               # so it only processes modified .md files (incremental linting for fast pre-commits).
               # The --no-globs flag disables the .markdownlint-cli2.yaml config's "specs/**/*.md" glob,
-              # ensuring only the specific files passed by pre-commit are linted.
-              # The justfile's lint-specs target calls pre-commit with --all-files for comprehensive checks.
+              # ensuring only the specific files passed by prek are linted.
+              # The justfile's lint-specs target calls prek with --all-files for comprehensive checks.
               entry = "${pkgs.nodePackages.markdownlint-cli2}/bin/markdownlint-cli2 --no-globs";
               language = "system";
               pass_filenames = true;
@@ -182,7 +186,7 @@
               entry = ''
                 bash -lc '
                 set -euo pipefail
-                # Run addlicense in-place on the files given by pre-commit
+                # Run addlicense in-place on the files given by prek
                 "${pkgs.addlicense}/bin/addlicense" -l AGPL-3.0-only -s=only -c "Schelling Point Labs Inc" "$@"
 
                 # If anything changed, fail the hook (so the commit stops).

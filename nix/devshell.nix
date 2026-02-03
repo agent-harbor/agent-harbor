@@ -90,8 +90,9 @@
           # ASCII art tools for logo conversion
           pkgs.chafa
 
-          # Pre-commit tool for manual hook execution
-          pkgs.pre-commit
+          # Prek: Rust-based pre-commit alternative for fast hook execution
+          # https://github.com/j178/prek
+          pkgs.prek
 
           # Filesystem testing
           self'.packages.pjdfstest # POSIX filesystem test suite for FUSE testing

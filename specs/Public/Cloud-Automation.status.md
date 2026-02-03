@@ -1576,7 +1576,7 @@ just test-cloud-automation-playwright-mock
 
 # Lint and format
 just lint-rust
-pre-commit run --all-files
+prek run --all-files
 ```
 
 ---

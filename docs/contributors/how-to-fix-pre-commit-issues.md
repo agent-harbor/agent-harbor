@@ -20,7 +20,7 @@ CSpell: Files checked: 190, Issues found: 148 in 26 files.
 1. **Check for spelling errors in your staged changes**:
 
    ```bash
-   pre-commit run cspell
+   prek run cspell
    ```
 
    This runs cspell only on files that are staged for commit (the files you've added with `git add`).
@@ -38,7 +38,7 @@ CSpell: Files checked: 190, Issues found: 148 in 26 files.
 4. **Verify the fix**:
 
    ```bash
-   pre-commit run cspell
+   prek run cspell
    ```
 
    Should show: `Issues found: 0 in 0 files`

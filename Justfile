@@ -101,7 +101,7 @@ ci-all:
 # Match the lint job in .github/workflows/ci.yml
 ci-lint:
     yarn install
-    pre-commit run --all-files
+    prek run --all-files
     # Note: Test catalog linting requires nightly Rust for rustdoc JSON generation.
     # Run `just ci-lint-test-catalog` separately if you have nightly toolchain available.
     # This is intentionally not integrated into the main ci-lint to avoid CI failures
@@ -180,7 +180,7 @@ clean:
 
 reinstall-pre-commit-hooks:
     git config --unset-all core.hooksPath
-    pre-commit install -f --hook-type pre-commit
+    prek install -f --hook-type pre-commit
 
 # Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
 # This enables automatic merging of dictionary files by unioning words from both branches
@@ -496,7 +496,7 @@ lint-rust:
 # Format Rust code
 fmt-rust:
     # The - prefix below means that errors from this command are ignored
-    - pre-commit run rustfmt --all-files
+    - prek run rustfmt --all-files
 
 # Check Rust code formatting (used by CI)
 fmt-rust-check:

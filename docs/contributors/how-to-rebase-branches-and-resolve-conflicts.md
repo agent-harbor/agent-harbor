@@ -52,7 +52,7 @@ This guide distills our house rules (see `AGENTS.md`) plus battle‑tested techn
 
 - Use the project runners: `just test-rust`, `just lint-rust`; when debugging failures, narrow scope with `just test-rust-single <name>`.
 - Ensure each test creates a unique log file and keeps success output minimal; on failure, surface log paths, not giant inline dumps.
-- After tests and lints pass, run `pre-commit run`.
+- After tests and lints pass, run `prek run`.
 
 ## Finalize
 
