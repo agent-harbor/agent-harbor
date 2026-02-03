@@ -76,6 +76,7 @@ fn configure_agentfs_env(command: &mut StdCommand, _driver_path: &Path) -> tempf
 
 /// Tests AgentFS provider core behavior via subprocess harness on macOS.
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[serial_test::file_serial(agentfs)]
 #[test]
 fn provider_core_behavior_agentfs() {
     use fs_snapshots_test_harness::run_subprocess_with_timeout;

@@ -470,6 +470,7 @@ fn btrfs_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
 
 /// Tests AgentFS interpose provider against the full provider-matrix suite on macOS.
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[serial_test::file_serial(agentfs)]
 #[test]
 fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     use fs_snapshots_test_harness::run_subprocess_with_timeout;
