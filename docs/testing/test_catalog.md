@@ -506,6 +506,67 @@ External tests defined in YAML files are run through a test harness that names t
 
 This naming convention allows easy filtering of external tests versus rustdoc-discovered tests.
 
+### Concurrency Control for External Tests
+
+External tests defined in YAML can declare concurrency constraints to prevent interference
+when tests share resources (daemons, mount points, databases, etc.). The test harness uses
+file-based locks (`flock`) to coordinate execution across threads and processes.
+
+#### Serial Groups
+
+Tests in the same `serial_group` run one at a time. Use this when tests share a stateful
+resource and cannot safely run in parallel:
+
+```yaml
+tests:
+  - id: db_migration_up
+    command: ./test-db.sh
+    args: ['--test', 'migration_up']
+    serial_group: database
+
+  - id: db_migration_down
+    command: ./test-db.sh
+    args: ['--test', 'migration_down']
+    serial_group: database # Waits for db_migration_up to finish
+```
+
+Tests in _different_ serial groups can still run in parallel with each other.
+
+#### Exclusive Tests
+
+An `exclusive: true` test runs completely alone -- no other tests (including other exclusive
+or serial-grouped tests) can execute at the same time:
+
+```yaml
+tests:
+  - id: global_setup
+    command: ./setup.sh
+    exclusive: true # Blocks all other tests while running
+```
+
+#### Max Parallel
+
+`max_parallel` limits the number of concurrent instances of a resource-heavy test:
+
+```yaml
+tests:
+  - id: gpu_benchmark
+    command: ./bench.sh
+    max_parallel: 2 # At most 2 instances run simultaneously
+```
+
+#### Lock Storage
+
+Lock files are stored in `$CARGO_TARGET_DIR/test-catalog-locks/` (or
+`/tmp/cargo-test-catalog/locks/` when `CARGO_TARGET_DIR` is not set). They are
+automatically released when the test finishes or the process exits.
+
+#### Example: AgentFS Sandbox Tests
+
+All AgentFS sandbox tests use `serial_group: agentfs-sandbox` because they share the same
+FUSE daemon and mount infrastructure. See `tests/catalog/agentfs-sandbox.yml` for a
+real-world example.
+
 ### Typical Workflow
 
 1. **List available tests and tags**:
