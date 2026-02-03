@@ -10,11 +10,11 @@
 use ah_domain_types::DraftTask;
 use ah_rest_api_contract::*;
 use axum::{
+    Router,
     extract::{Query, State},
     http::StatusCode,
     response::Json,
     routing::{delete, get, post},
-    Router,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -29,11 +29,17 @@ pub struct MockControlState {
     pub store: Arc<RwLock<MockStore>>,
 }
 
-impl MockControlState {
-    pub fn new() -> Self {
+impl Default for MockControlState {
+    fn default() -> Self {
         Self {
             store: Arc::new(RwLock::new(MockStore::new())),
         }
+    }
+}
+
+impl MockControlState {
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -52,9 +58,7 @@ impl MockStore {
     }
 
     pub fn get_or_create_tenant(&mut self, key: TenantKey) -> &mut TenantMockState {
-        self.tenants
-            .entry(key)
-            .or_insert_with(TenantMockState::new)
+        self.tenants.entry(key).or_default()
     }
 
     pub fn get_tenant(&self, key: &TenantKey) -> Option<&TenantMockState> {
@@ -92,6 +96,7 @@ impl TenantKey {
 }
 
 /// Per-tenant mock state
+#[derive(Default)]
 pub struct TenantMockState {
     pub sessions: Vec<Session>,
     pub drafts: Vec<DraftTask>,
@@ -101,12 +106,7 @@ pub struct TenantMockState {
 
 impl TenantMockState {
     pub fn new() -> Self {
-        Self {
-            sessions: Vec::new(),
-            drafts: Vec::new(),
-            captured_requests: Vec::new(),
-            expectations: Vec::new(),
-        }
+        Self::default()
     }
 
     pub fn add_sessions(&mut self, sessions: Vec<Session>) {

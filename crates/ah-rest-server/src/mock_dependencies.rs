@@ -1,6 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::mock_control::MockControlState;
+use crate::mock_control_store::MockControlSessionStore;
 use crate::{
     AcpAgentSpawnConfig, AcpBridge, auto_snapshot,
     config::ServerConfig,
@@ -8,8 +10,6 @@ use crate::{
     models::{InternalSession, SessionStore},
     state::AppState,
 };
-use crate::mock_control::MockControlState;
-use crate::mock_control_store::MockControlSessionStore;
 use ah_local_db::Database;
 use ah_rest_api_contract::*;
 use ah_scenario_format::{
@@ -121,7 +121,10 @@ impl MockServerDependencies {
             mock_control_state: Some(mock_control_state.clone()),
         };
 
-        Ok(Self { state, mock_control_state })
+        Ok(Self {
+            state,
+            mock_control_state,
+        })
     }
 
     pub fn into_state(self) -> AppState {
@@ -917,7 +920,8 @@ impl AcpBridgeSessionStore {
         // Create a mock control state for this store
         let mock_control_state = MockControlState::new();
         // Create the store in an Arc so we can share it with the bridge
-        let store: Arc<dyn SessionStore> = Arc::new(MockControlSessionStore::new(mock_control_state));
+        let store: Arc<dyn SessionStore> =
+            Arc::new(MockControlSessionStore::new(mock_control_state));
         // The bridge needs a reference to the session store to emit events
         let bridge = AcpBridge::new(Arc::clone(&store));
 
