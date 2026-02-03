@@ -370,14 +370,16 @@ impl GhostState {
 
 impl InlineAutocomplete {
     pub fn with_dependencies(dependencies: Arc<AutocompleteDependencies>) -> Self {
+        let workspace_suggestions_enabled = dependencies.settings.workspace_suggestions();
         let show_border = dependencies.settings.autocomplete_show_border();
-        let terms_menu_enabled = dependencies.settings.workspace_terms_menu();
+        let terms_menu_enabled =
+            workspace_suggestions_enabled && dependencies.settings.workspace_terms_menu();
         Self {
             vm: InlineMenuViewModel::default(),
             dependencies,
             show_border,
             terms_menu_enabled,
-            suspended: false,
+            suspended: !workspace_suggestions_enabled,
             cache_state: Arc::new(std::sync::Mutex::new(CacheState {
                 files_index: None,
                 path_commands: None,
@@ -673,6 +675,9 @@ impl InlineAutocomplete {
     }
 
     pub fn notify_text_input(&mut self) {
+        if !self.dependencies.settings.workspace_suggestions() {
+            return;
+        }
         self.suspended = false;
         self.ghost_suppressed = false;
     }

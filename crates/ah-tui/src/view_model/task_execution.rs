@@ -184,41 +184,48 @@ impl TaskExecutionViewModel {
 
         // Handle status changes that affect the entire task
         if let SessionEvent::Status { status, .. } = &event {
-            // Update the task's state based on the status
-            use ah_domain_types::task::TaskState;
+            let incoming_state = *status;
+            let current_state = self.task.state;
 
-            // Map TaskState to determine card type
-            let new_task_state = match status {
-                TaskState::Queued
-                | TaskState::Provisioning
-                | TaskState::Running
-                | TaskState::Pausing
-                | TaskState::Paused
-                | TaskState::Resuming
-                | TaskState::Stopping
-                | TaskState::Stopped => TaskState::Running, // Keep as running/active state for UI
-                TaskState::Completed | TaskState::Failed | TaskState::Cancelled => {
+            let is_final_state = |s: TaskState| {
+                matches!(
+                    s,
                     TaskState::Completed
-                }
-                TaskState::Draft | TaskState::Merged => *status, // Keep as-is for these states
+                        | TaskState::Failed
+                        | TaskState::Cancelled
+                        | TaskState::Merged
+                )
             };
 
-            // Update the domain task state
-            self.task.state = new_task_state;
+            // Be defensive against out-of-order status events:
+            // once we reach a final state, don't allow later non-final updates to "resurrect" the task.
+            let desired_state = if is_final_state(current_state) {
+                match (current_state, incoming_state) {
+                    (TaskState::Merged, _) => TaskState::Merged,
+                    (
+                        TaskState::Completed | TaskState::Failed | TaskState::Cancelled,
+                        TaskState::Merged,
+                    ) => TaskState::Merged,
+                    _ => current_state,
+                }
+            } else {
+                incoming_state
+            };
 
-            // Mark that we need a redraw due to state change
-            self.needs_redraw = true;
+            if self.task.state != desired_state {
+                self.task.state = desired_state;
+                self.needs_redraw = true;
+            }
+            if self.metadata.state != desired_state {
+                self.metadata.state = desired_state;
+                self.needs_redraw = true;
+            }
 
-            // If task is in a final state, change card type and clear activity entries
-            let is_final_state = matches!(
-                new_task_state,
-                TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged
-            );
-            if is_final_state {
-                self.card_type = match new_task_state {
+            if is_final_state(desired_state) {
+                let new_card_type = match desired_state {
                     TaskState::Completed | TaskState::Failed | TaskState::Cancelled => {
                         TaskCardType::Completed {
-                            delivery_indicators: match new_task_state {
+                            delivery_indicators: match desired_state {
                                 TaskState::Failed => "Failed".to_string(),
                                 TaskState::Cancelled => "Cancelled".to_string(),
                                 _ => String::new(),
@@ -228,14 +235,22 @@ impl TaskExecutionViewModel {
                     TaskState::Merged => TaskCardType::Merged {
                         delivery_indicators: String::new(),
                     },
-                    _ => unreachable!("Should not transition to running states here"),
+                    _ => unreachable!("Final state must map to Completed or Merged card type"),
                 };
-                // Update metadata to reflect final state
-                self.metadata.state = new_task_state;
+                if self.card_type != new_card_type {
+                    self.card_type = new_card_type;
+                    self.needs_redraw = true;
+                }
                 return; // Don't process as activity entry since card is no longer active
-            } else {
-                // Update metadata state for active tasks
-                self.metadata.state = new_task_state;
+            }
+
+            // Ensure non-final tasks stay in the active card type.
+            if !matches!(self.card_type, TaskCardType::Active { .. }) {
+                self.card_type = TaskCardType::Active {
+                    activity_entries: Vec::new(),
+                    pause_delete_buttons: "Pause | Delete".to_string(),
+                };
+                self.needs_redraw = true;
             }
         }
 

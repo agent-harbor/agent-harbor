@@ -6,6 +6,7 @@
 mod common;
 
 use ah_tui::settings::KeyboardOperation;
+use ah_tui::settings::Settings;
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, ModalState};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -69,7 +70,11 @@ async fn dismiss_overlay_behaviour_follows_priority_and_exit_rules() {
     let (mut log, log_path) = common::create_test_log("dismiss_overlay");
     let log_hint = log_path.display().to_string();
 
-    let mut vm = common::build_view_model_with_repos();
+    let settings = Settings {
+        workspace_suggestions: Some(true),
+        ..Default::default()
+    };
+    let mut vm = common::build_view_model_with_terms_and_settings(vec![], settings);
     vm.focus_element = DashboardFocusState::DraftTask(0);
     vm.open_modal(ModalState::Settings);
 

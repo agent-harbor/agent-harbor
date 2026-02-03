@@ -1370,6 +1370,7 @@ mod autocomplete_ghost {
     #[test]
     fn plaintext_terms_ghost_must_not_accept_with_right_arrow() {
         let settings = Settings {
+            workspace_suggestions: Some(true),
             workspace_terms_menu: Some(false),
             ..Default::default()
         };
@@ -1415,6 +1416,7 @@ mod autocomplete_ghost {
     #[test]
     fn tab_steps_through_shared_and_shortest_completion() {
         let settings = Settings {
+            workspace_suggestions: Some(true),
             workspace_terms_menu: Some(false),
             ..Default::default()
         };
@@ -1925,9 +1927,15 @@ mod mouse {
         }
 
         vm.focus_element = DashboardFocusState::DraftTask(0);
+        vm.last_textarea_area = Some(Rect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        });
 
         let initial = vm.draft_cards[0].description.viewport_origin().0;
-        vm.update(Msg::MouseScrollDown).unwrap();
+        vm.update(Msg::MouseScrollDown { column: 1, row: 1 }).unwrap();
         let after_down = vm.draft_cards[0].description.viewport_origin().0;
         assert!(
             after_down >= initial,
@@ -1935,7 +1943,7 @@ mod mouse {
         );
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
 
-        vm.update(Msg::MouseScrollUp).unwrap();
+        vm.update(Msg::MouseScrollUp { column: 1, row: 1 }).unwrap();
         let after_up = vm.draft_cards[0].description.viewport_origin().0;
         assert!(
             after_up <= after_down,
@@ -1954,16 +1962,16 @@ mod mouse {
             card.focus_element = CardFocusElement::RepositorySelector;
         }
 
-        vm.update(Msg::MouseScrollUp).unwrap();
+        vm.update(Msg::MouseScrollUp { column: 0, row: 0 }).unwrap();
         assert_eq!(vm.focus_element, DashboardFocusState::FilterBarLine);
 
-        vm.update(Msg::MouseScrollDown).unwrap();
+        vm.update(Msg::MouseScrollDown { column: 0, row: 0 }).unwrap();
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
     /// Verifies that clicking an existing task card focuses it and updates the selected card index.
     #[test]
-    fn clicking_task_card_focuses_existing_task() {
+    fn clicking_task_card_opens_task_window_without_changing_focus() {
         let mut vm = new_view_model();
         let task = TaskExecution {
             id: "task-1".to_string(),
@@ -2010,10 +2018,23 @@ mod mouse {
             },
         )));
 
-        click(&mut vm, MouseAction::SelectCard(1), sample_bounds(), 1, 1);
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+        vm.selected_card = 0;
 
-        assert_eq!(vm.focus_element, DashboardFocusState::ExistingTask(0));
-        assert_eq!(vm.selected_card, 1);
+        click(
+            &mut vm,
+            MouseAction::OpenTaskWindow(0),
+            sample_bounds(),
+            1,
+            1,
+        );
+
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
+        assert_eq!(vm.selected_card, 0);
+        assert!(
+            vm.status_bar.status_message.is_some() || vm.status_bar.error_message.is_some(),
+            "task click should attempt to open the task window"
+        );
     }
 
     /// Verifies that clicking in the textarea positions the caret correctly,
@@ -2257,21 +2278,21 @@ mod mouse {
         };
 
         // Scroll down should move to the next option row (by ordinal)
-        vm.update(Msg::MouseScrollDown).unwrap();
+        vm.update(Msg::MouseScrollDown { column: 0, row: 0 }).unwrap();
         assert_eq!(
             vm.active_modal.as_ref().unwrap().selected_index,
             option_indices[1],
         );
 
         // Scroll up should move back to the first option
-        vm.update(Msg::MouseScrollUp).unwrap();
+        vm.update(Msg::MouseScrollUp { column: 0, row: 0 }).unwrap();
         assert_eq!(
             vm.active_modal.as_ref().unwrap().selected_index,
             first_option_index,
         );
 
         // Scroll up from the first option should keep the selection there
-        vm.update(Msg::MouseScrollUp).unwrap();
+        vm.update(Msg::MouseScrollUp { column: 0, row: 0 }).unwrap();
         assert_eq!(
             vm.active_modal.as_ref().unwrap().selected_index,
             first_option_index,
@@ -2385,7 +2406,7 @@ mod mouse {
     /// Verifies that the autocomplete popup is hidden when the draft card loses focus
     /// (e.g., by clicking on another task card).
     #[test]
-    fn draft_card_focus_loss_hides_autocomplete() {
+    fn draft_card_task_click_hides_autocomplete_without_changing_focus() {
         let mut vm = new_view_model();
 
         // Trigger autocomplete by typing "/"
@@ -2422,7 +2443,7 @@ mod mouse {
         // Verify autocomplete is open
         assert!(vm.autocomplete.is_open());
 
-        // Simulate losing focus by clicking on a task card (which changes focus_element)
+        // Simulate leaving the textarea by clicking on a task card.
         let task = TaskExecution {
             id: "task-1".to_string(),
             repository: "repo".to_string(),
@@ -2468,11 +2489,17 @@ mod mouse {
             },
         )));
 
-        // Click on the task card to change focus
-        click(&mut vm, MouseAction::SelectCard(1), sample_bounds(), 1, 1);
+        // Click on the task card (should not change dashboard focus).
+        click(
+            &mut vm,
+            MouseAction::OpenTaskWindow(0),
+            sample_bounds(),
+            1,
+            1,
+        );
 
-        // Verify focus changed and autocomplete is hidden
-        assert_eq!(vm.focus_element, DashboardFocusState::ExistingTask(0));
+        // Verify focus unchanged and autocomplete is hidden
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
         assert!(!vm.autocomplete.is_open());
     }
 

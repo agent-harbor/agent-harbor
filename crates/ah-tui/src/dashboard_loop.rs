@@ -198,13 +198,19 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 handled = true;
                             }
                             MouseEventKind::ScrollUp => {
-                                if let Err(error) = view_model.update(ViewModelMsg::MouseScrollUp) {
+                                if let Err(error) = view_model.update(ViewModelMsg::MouseScrollUp {
+                                    column: mouse_event.column,
+                                    row: mouse_event.row,
+                                }) {
                                     error!("Error handling mouse scroll up: {}", error);
                                 }
                                 handled = true;
                             }
                             MouseEventKind::ScrollDown => {
-                                if let Err(error) = view_model.update(ViewModelMsg::MouseScrollDown) {
+                                if let Err(error) = view_model.update(ViewModelMsg::MouseScrollDown {
+                                    column: mouse_event.column,
+                                    row: mouse_event.row,
+                                }) {
                                     error!("Error handling mouse scroll down: {}", error);
                                 }
                                 handled = true;

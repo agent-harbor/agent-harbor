@@ -1835,6 +1835,7 @@ impl ViewModel {
                                     let excess = task_card.recent_output.len() - max_rows;
                                     task_card.recent_output.drain(0..excess);
                                 }
+                                task_card.needs_redraw = true;
                             }
                         }
                     }
@@ -1959,6 +1960,83 @@ impl ViewModel {
             return true;
         }
 
+        let tmux_stdout = |args: &[&str]| -> Result<String, String> {
+            let output = Command::new("tmux")
+                .args(args)
+                .output()
+                .map_err(|err| format!("Failed to execute tmux {}: {}", args.join(" "), err))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(format!(
+                    "tmux {} failed: {}",
+                    args.join(" "),
+                    if stderr.is_empty() {
+                        "unknown error"
+                    } else {
+                        &stderr
+                    }
+                ));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        };
+
+        let tmux_ok = |args: &[&str]| -> Result<(), String> {
+            let output = Command::new("tmux")
+                .args(args)
+                .output()
+                .map_err(|err| format!("Failed to execute tmux {}: {}", args.join(" "), err))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(format!(
+                    "tmux {} failed: {}",
+                    args.join(" "),
+                    if stderr.is_empty() {
+                        "unknown error"
+                    } else {
+                        &stderr
+                    }
+                ));
+            }
+            Ok(())
+        };
+
+        let window_zoomed_flag = || -> Result<bool, String> {
+            match tmux_stdout(&["display-message", "-p", "#{window_zoomed_flag}"])?.as_str() {
+                "1" => Ok(true),
+                "0" => Ok(false),
+                other => Err(format!(
+                    "Unexpected tmux window_zoomed_flag value: {}",
+                    other
+                )),
+            }
+        };
+
+        let pane_count_for_active_window = || -> Result<usize, String> {
+            let panes = tmux_stdout(&["list-panes", "-F", "#{pane_id}"])?;
+            Ok(panes.lines().filter(|line| !line.trim().is_empty()).count())
+        };
+
+        let ensure_unzoomed = || -> Result<(), String> {
+            if window_zoomed_flag()? {
+                // `resize-pane -Z` toggles zoom. When the window is zoomed, toggling ensures
+                // we can reliably select a different pane before re-zooming it.
+                tmux_ok(&["resize-pane", "-Z"])?;
+            }
+            Ok(())
+        };
+
+        let ensure_zoomed_single_pane_view = || -> Result<(), String> {
+            // Only zoom when there are multiple panes; single-pane windows are already effectively
+            // "single agent" views.
+            if pane_count_for_active_window()? <= 1 {
+                return Ok(());
+            }
+            if !window_zoomed_flag()? {
+                tmux_ok(&["resize-pane", "-Z"])?;
+            }
+            Ok(())
+        };
+
         // Prefer focusing the dedicated task window when tasks are launched in "new tab" mode.
         // When tasks are launched in split-view mode, there may be no task-specific window name,
         // so we fall back to locating the pane by matching the (recorded) session IDs in the
@@ -2015,6 +2093,10 @@ impl ViewModel {
                 Ok(output) if output.status.success() => {
                     self.status_bar.error_message = None;
                     self.status_bar.status_message = Some("Focused task window".to_string());
+                    if let Err(error) = ensure_zoomed_single_pane_view() {
+                        self.status_bar.error_message =
+                            Some(format!("Failed to zoom focused task window: {}", error));
+                    }
                     self.needs_redraw = true;
                     return true;
                 }
@@ -2123,6 +2205,16 @@ impl ViewModel {
 
         match switch_output {
             Ok(output) if output.status.success() => {
+                if let Err(error) = ensure_unzoomed() {
+                    self.status_bar.status_message = None;
+                    self.status_bar.error_message = Some(format!(
+                        "Failed to prepare task window for focusing: {}",
+                        error
+                    ));
+                    self.needs_redraw = true;
+                    return true;
+                }
+
                 let select_output =
                     Command::new("tmux").args(["select-pane", "-t", &pane_id]).output();
 
@@ -2130,6 +2222,10 @@ impl ViewModel {
                     Ok(output) if output.status.success() => {
                         self.status_bar.error_message = None;
                         self.status_bar.status_message = Some("Focused task pane".to_string());
+                        if let Err(error) = ensure_zoomed_single_pane_view() {
+                            self.status_bar.error_message =
+                                Some(format!("Failed to zoom focused task pane: {}", error));
+                        }
                         self.needs_redraw = true;
                         true
                     }
@@ -2196,7 +2292,14 @@ impl ViewModel {
 
         let should_remove = matches!(
             task_state,
-            TaskState::Running
+            TaskState::Queued
+                | TaskState::Provisioning
+                | TaskState::Running
+                | TaskState::Pausing
+                | TaskState::Paused
+                | TaskState::Resuming
+                | TaskState::Stopping
+                | TaskState::Stopped
                 | TaskState::Completed
                 | TaskState::Failed
                 | TaskState::Cancelled
@@ -2475,6 +2578,7 @@ impl ViewModel {
 pub enum MouseAction {
     FocusDraftTextarea(usize),
     SelectCard(usize),
+    OpenTaskWindow(usize),
     SelectFilterBarLine,
     ActivateGoButton,
     ActivateAdvancedOptionsModal,
@@ -2570,10 +2674,10 @@ pub enum Msg {
     },
     /// Mouse button released
     MouseUp { column: u16, row: u16 },
-    /// Mouse scroll upwards (equivalent to navigating up)
-    MouseScrollUp,
-    /// Mouse scroll downwards (equivalent to navigating down)
-    MouseScrollDown,
+    /// Mouse scroll upwards.
+    MouseScrollUp { column: u16, row: u16 },
+    /// Mouse scroll downwards.
+    MouseScrollDown { column: u16, row: u16 },
     /// Auto-save completion for draft tasks
     DraftSaveCompleted {
         draft_id: String,
@@ -2820,6 +2924,12 @@ pub struct ViewModel {
 
     // Layout hints
     pub scroll_offset: u16,
+    /// When true, keep the focused task visible by adjusting `scroll_offset` during rendering.
+    pub task_list_follow_focus: bool,
+    /// Maximum permitted row offset for the task grid, updated by the view layer each frame.
+    pub task_list_max_row_offset: u16,
+    /// Number of columns in the rendered task grid, updated by the view layer each frame.
+    pub task_grid_columns: u16,
     pub needs_scrollbar: bool,
     pub total_content_height: u16,
     pub visible_area_height: u16,
@@ -3163,7 +3273,10 @@ impl ViewModel {
             settings_dialog: None,
             footer: footer.clone(),
             status_bar: status_bar.clone(),
-            scroll_offset: 0, // Calculated by View layer based on selection
+            scroll_offset: 0, // Row offset into the task grid; clamped/derived by the view layer.
+            task_list_follow_focus: true,
+            task_list_max_row_offset: 0,
+            task_grid_columns: 1,
             needs_scrollbar: total_content_height > 20, // Rough estimate, View layer refines
             total_content_height,
             visible_area_height: 20, // Will be set by View layer
@@ -3276,13 +3389,13 @@ impl ViewModel {
                     self.needs_redraw = true;
                 }
             }
-            Msg::MouseScrollUp => {
-                if self.handle_mouse_scroll(NavigationDirection::Previous) {
+            Msg::MouseScrollUp { column, row } => {
+                if self.handle_mouse_scroll(NavigationDirection::Previous, column, row) {
                     self.needs_redraw = true;
                 }
             }
-            Msg::MouseScrollDown => {
-                if self.handle_mouse_scroll(NavigationDirection::Next) {
+            Msg::MouseScrollDown { column, row } => {
+                if self.handle_mouse_scroll(NavigationDirection::Next, column, row) {
                     self.needs_redraw = true;
                 }
             }
@@ -4949,6 +5062,18 @@ impl ViewModel {
                         // Right arrow in draft card: same as Tab
                         return self.focus_next_control();
                     }
+                    DashboardFocusState::ExistingTask(idx) => {
+                        let total_tasks = self.task_cards.len();
+                        if total_tasks == 0 {
+                            return false;
+                        }
+                        let idx = idx.min(total_tasks.saturating_sub(1));
+                        if idx + 1 < total_tasks {
+                            self.change_focus(DashboardFocusState::ExistingTask(idx + 1));
+                            return true;
+                        }
+                        return false;
+                    }
                     _ => {}
                 }
 
@@ -4978,6 +5103,18 @@ impl ViewModel {
                     DashboardFocusState::DraftTask(_) => {
                         // Left arrow in draft card: same as Shift+Tab
                         return self.focus_previous_control();
+                    }
+                    DashboardFocusState::ExistingTask(idx) => {
+                        let total_tasks = self.task_cards.len();
+                        if total_tasks == 0 {
+                            return false;
+                        }
+                        let idx = idx.min(total_tasks.saturating_sub(1));
+                        if idx > 0 {
+                            self.change_focus(DashboardFocusState::ExistingTask(idx - 1));
+                            return true;
+                        }
+                        return false;
                     }
                     _ => {}
                 }
@@ -5026,13 +5163,54 @@ impl ViewModel {
                         return true;
                     }
                 }
+                if let DashboardFocusState::ExistingTask(idx) = self.focus_element {
+                    let total_tasks = self.task_cards.len();
+                    if total_tasks == 0 {
+                        return false;
+                    }
+                    let columns = self.task_grid_columns.max(1) as usize;
+                    let idx = idx.min(total_tasks.saturating_sub(1));
+                    if idx < columns {
+                        self.change_focus(DashboardFocusState::FilterBarLine);
+                        return true;
+                    }
+                    self.change_focus(DashboardFocusState::ExistingTask(idx - columns));
+                    return true;
+                }
                 // Task entry handling is done by early delegation
                 // If we reach here, navigate up hierarchy
                 self.navigate_up_hierarchy()
             }
             KeyboardOperation::MoveToNextLine => {
-                // Task entry handling is done by early delegation
-                // If we reach here, navigate down hierarchy
+                if let DashboardFocusState::ExistingTask(idx) = self.focus_element {
+                    let total_tasks = self.task_cards.len();
+                    if total_tasks == 0 {
+                        return false;
+                    }
+                    let columns = self.task_grid_columns.max(1) as usize;
+                    let idx = idx.min(total_tasks.saturating_sub(1));
+
+                    let row = idx / columns;
+                    let col = idx % columns;
+                    let next_row_start = (row + 1).saturating_mul(columns);
+                    if next_row_start >= total_tasks {
+                        if idx == total_tasks.saturating_sub(1) {
+                            return self.navigate_down_hierarchy();
+                        }
+                        return false;
+                    }
+
+                    let candidate = next_row_start.saturating_add(col);
+                    let new_idx = candidate.min(total_tasks.saturating_sub(1));
+                    if new_idx != idx {
+                        self.change_focus(DashboardFocusState::ExistingTask(new_idx));
+                        return true;
+                    }
+                    return false;
+                }
+
+                // Task entry handling is done by early delegation.
+                // If we reach here, navigate down hierarchy.
                 self.navigate_down_hierarchy()
             }
             KeyboardOperation::DeleteCharacterBackward => {
@@ -6178,8 +6356,13 @@ impl ViewModel {
         }
     }
 
-    /// Handle mouse scroll actions over lists (modals, autocomplete, drafts).
-    fn handle_mouse_scroll(&mut self, direction: NavigationDirection) -> bool {
+    /// Handle mouse scroll actions by mapping them to the UI region under the cursor.
+    fn handle_mouse_scroll(
+        &mut self,
+        direction: NavigationDirection,
+        column: u16,
+        row: u16,
+    ) -> bool {
         self.clear_exit_confirmation();
 
         // Handle modal list scrolling first
@@ -6289,26 +6472,47 @@ impl ViewModel {
                 return true;
             }
         }
-        if let DashboardFocusState::DraftTask(idx) = self.focus_element {
-            if let Some(card) = self.draft_cards.get_mut(idx) {
-                if card.focus_element == CardFocusElement::TaskDescription {
-                    use tui_textarea::Scrolling;
-                    let before = card.description.viewport_origin();
-                    match direction {
-                        NavigationDirection::Next => {
-                            card.description.scroll(Scrolling::Delta { rows: 1, cols: 0 })
-                        }
-                        NavigationDirection::Previous => {
-                            card.description.scroll(Scrolling::Delta { rows: -1, cols: 0 })
-                        }
+        let cursor_in_textarea = self.last_textarea_area.is_some_and(|rect| {
+            column >= rect.x
+                && column < rect.x.saturating_add(rect.width)
+                && row >= rect.y
+                && row < rect.y.saturating_add(rect.height)
+        });
+
+        if cursor_in_textarea {
+            if let Some(card) = self.draft_cards.first_mut() {
+                use tui_textarea::Scrolling;
+                let before = card.description.viewport_origin();
+                match direction {
+                    NavigationDirection::Next => {
+                        card.description.scroll(Scrolling::Delta { rows: 1, cols: 0 })
                     }
-                    let after = card.description.viewport_origin();
-                    if after != before {
-                        self.needs_redraw = true;
-                        return true;
+                    NavigationDirection::Previous => {
+                        card.description.scroll(Scrolling::Delta { rows: -1, cols: 0 })
                     }
                 }
+                let after = card.description.viewport_origin();
+                if after != before {
+                    self.needs_redraw = true;
+                    return true;
+                }
             }
+            return false;
+        }
+        if !self.task_cards.is_empty() {
+            let before = self.scroll_offset;
+            let max = self.task_list_max_row_offset;
+            let after = match direction {
+                NavigationDirection::Next => before.saturating_add(1).min(max),
+                NavigationDirection::Previous => before.saturating_sub(1),
+            };
+            if after != before {
+                self.scroll_offset = after;
+                self.task_list_follow_focus = false;
+                self.needs_redraw = true;
+                return true;
+            }
+            return false;
         }
         match direction {
             NavigationDirection::Next => self.navigate_down_hierarchy(),
@@ -6860,6 +7064,9 @@ impl ViewModel {
         match action {
             MouseAction::SelectCard(idx) => {
                 self.selected_card = idx;
+                // Mouse selection should not automatically scroll the task grid; users complained
+                // about the dashboard "jumping" when clicking task cards.
+                self.task_list_follow_focus = false;
                 let new_focus = if idx == 0 {
                     // Draft card - focus on description
                     DashboardFocusState::DraftTask(0)
@@ -6869,6 +7076,19 @@ impl ViewModel {
                 };
                 self.close_autocomplete_if_leaving_textarea(new_focus);
                 self.focus_element = new_focus;
+            }
+            MouseAction::OpenTaskWindow(task_index) => {
+                self.close_autocomplete_if_leaving_textarea(DashboardFocusState::ExistingTask(
+                    task_index,
+                ));
+                let task_id = self
+                    .task_cards
+                    .get(task_index)
+                    .and_then(|card_arc| card_arc.lock().ok().map(|card| card.id.clone()));
+
+                if let Some(task_id) = task_id {
+                    let _ = self.focus_task_window(&task_id);
+                }
             }
             MouseAction::StopTask(task_index) => {
                 self.request_stop_task(task_index);
@@ -7248,6 +7468,12 @@ impl ViewModel {
     /// Change the current focus state and update dependent UI elements
     /// This should be used instead of directly setting focus_element
     pub fn change_focus(&mut self, new_focus: DashboardFocusState) {
+        if matches!(
+            new_focus,
+            DashboardFocusState::ExistingTask(_) | DashboardFocusState::TaskCard(_)
+        ) {
+            self.task_list_follow_focus = true;
+        }
         self.focus_element = new_focus;
         self.update_footer();
         self.needs_redraw = true;
@@ -8013,6 +8239,7 @@ impl ViewModel {
         };
 
         if new_focus != self.focus_element {
+            self.task_list_follow_focus = true;
             // Reset internal focus of draft cards when they lose global focus
             if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                 if !matches!(new_focus, DashboardFocusState::DraftTask(_)) {
@@ -8087,6 +8314,7 @@ impl ViewModel {
         };
 
         if new_focus != self.focus_element {
+            self.task_list_follow_focus = true;
             // Reset internal focus of draft cards when they lose global focus
             if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                 if !matches!(new_focus, DashboardFocusState::DraftTask(_)) {

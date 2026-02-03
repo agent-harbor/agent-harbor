@@ -3,7 +3,12 @@
 
 //! Unit tests for mouse interaction functionality
 
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
 use ah_tui::view_model::agents_selector_model::{MouseAction, Msg, ViewModel};
+use ah_tui::view_model::{
+    DashboardFocusState, TaskCardType, TaskExecutionFocusState, TaskExecutionViewModel,
+    TaskMetadataViewModel,
+};
 use ratatui::layout::Rect;
 
 mod common;
@@ -15,6 +20,8 @@ fn new_view_model() -> ViewModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
 
     /// Verifies mouse click positions cursor correctly accounting for padding.
     #[test]
@@ -219,15 +226,15 @@ mod tests {
         assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 0);
 
         // Scroll down
-        vm.update(Msg::MouseScrollDown).unwrap();
+        vm.update(Msg::MouseScrollDown { column: 0, row: 0 }).unwrap();
         assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 1);
 
         // Scroll up
-        vm.update(Msg::MouseScrollUp).unwrap();
+        vm.update(Msg::MouseScrollUp { column: 0, row: 0 }).unwrap();
         assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 0);
 
         // Scroll up from 0 stays at 0
-        vm.update(Msg::MouseScrollUp).unwrap();
+        vm.update(Msg::MouseScrollUp { column: 0, row: 0 }).unwrap();
         assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 0);
     }
 
@@ -277,5 +284,80 @@ mod tests {
         // Test default
         let default_settings = ah_tui::settings::Settings::default();
         assert!(default_settings.mouse_enabled());
+    }
+
+    #[test]
+    fn clicking_task_card_selects_without_auto_scroll_follow() {
+        let (mut log, log_path) =
+            crate::common::create_test_log("clicking_task_card_selects_without_auto_scroll_follow");
+        let mut vm = new_view_model();
+
+        let agent_choice = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("GPT-5".to_string()),
+            acp_stdio_launch_command: None,
+        };
+
+        let task = TaskExecution {
+            id: "task-001".to_string(),
+            repository: "agent-harbor".to_string(),
+            branch: "main".to_string(),
+            agents: vec![agent_choice.clone()],
+            state: TaskState::Running,
+            timestamp: "2026-01-07T12:00:00Z".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+        };
+
+        let metadata = TaskMetadataViewModel {
+            repository: task.repository.clone(),
+            branch: task.branch.clone(),
+            models: vec![agent_choice],
+            state: task.state,
+            timestamp: "12:00".to_string(),
+            delivery_indicators: String::new(),
+        };
+
+        let task_vm = TaskExecutionViewModel {
+            id: task.id.clone(),
+            task,
+            title: "Task".to_string(),
+            metadata,
+            height: 5,
+            card_type: TaskCardType::Active {
+                activity_entries: vec![],
+                pause_delete_buttons: String::new(),
+            },
+            recent_output: vec![],
+            launch_command: None,
+            focus_element: TaskExecutionFocusState::None,
+            needs_redraw: false,
+        };
+
+        vm.task_cards = vec![Arc::new(Mutex::new(task_vm))];
+        vm.change_focus(DashboardFocusState::FilterBarLine);
+        vm.task_list_follow_focus = true;
+
+        vm.perform_mouse_action(MouseAction::SelectCard(1));
+
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::ExistingTask(0),
+            "expected task focus after click; log={}",
+            crate::common::format_log_hint(&log_path, &mut log)
+        );
+        assert!(
+            !vm.task_list_follow_focus,
+            "expected mouse selection to disable follow-focus scrolling; log={}",
+            crate::common::format_log_hint(&log_path, &mut log)
+        );
+
+        writeln!(log, "focus_element: {:?}", vm.focus_element).expect("write log");
     }
 }
