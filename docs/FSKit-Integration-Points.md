@@ -6,6 +6,27 @@ This document identifies all locations in the codebase where FSKit needs to be i
 
 **Key Architectural Decision**: FSKit mounts are created by unprivileged users directly, bypassing daemon IPC. This makes FSKit similar to FUSE standalone mode - simpler, faster, and self-contained. The FSKitMode implementation handles the full mount lifecycle in-process.
 
+## Transport Selection Architecture
+
+AgentFS transport selection happens at multiple layers:
+
+1. **CLI Layer** (`crates/ah-cli/`):
+   - User-facing flag: `--fs-snapshots=agentfs-fskit`
+   - Enum: `FsSnapshotsType::AgentfsFskit` (kebab-case serde)
+   - Provider arg: `FsProviderArg::AgentfsFskit`
+   - Example: `ah agent sandbox --fs-snapshots=agentfs-fskit -- bash`
+
+2. **Provider Layer** (`crates/ah-fs-snapshots/`):
+   - Enum: `AgentFsMode::FSKit`
+   - Creates: `AgentFsProvider::with_mode(AgentFsMode::FSKit)`
+
+3. **Core Layer** (`crates/agentfs/`):
+   - Enum: `Transport::FSKit`
+   - Environment variable: `AGENTFS_TRANSPORT=fskit` (for tests/internal use)
+   - Implementation: `FSKitMode` struct implementing `AgentFsMode` trait
+
+The `--fs-snapshots` flag is the primary user-facing interface. The `AGENTFS_TRANSPORT` environment variable is used internally by tests and the agentfs crate.
+
 ## Core Transport Layer
 
 ### 1. Transport Enum (`crates/agentfs/src/transport.rs`)
@@ -254,39 +275,47 @@ Tests that run against both Interpose and FUSE transports
 
 ## CLI Layer
 
-### 10. CLI Transport Selection (Environment Variable)
+### 10. CLI Transport Selection (`--fs-snapshots` Flag)
 
 **Current State:**
-Transport selection via `AGENTFS_TRANSPORT` environment variable
+Transport selection via `--fs-snapshots` flag with values:
+
+- `agentfs` - Auto-select best AgentFS mode for platform
+- `agentfs-fuse` - Explicitly use FUSE transport
+- `agentfs-interpose` - Explicitly use Interpose transport (macOS only)
 
 **Required Changes:**
 
-- Update `requested_transport()` in `crates/agentfs/src/transport.rs` to recognize "fskit"
-- Document `AGENTFS_TRANSPORT=fskit` usage in help text and documentation
-- No CLI flag changes needed (uses existing `--fs-snapshots agentfs` flag)
+- Add `AgentfsFskit` variant to `FsSnapshotsType` enum in `crates/ah-cli/src/tui.rs`
+- Add `AgentfsFskit` variant to `FsProviderArg` enum in `crates/ah-cli/src/sandbox.rs`
+- Implement handler in `sandbox.rs` matching the `AgentfsFuse`/`AgentfsInterpose` pattern
+- Update `agentfs` (auto) mode to prefer FSKit on macOS 15.4+
+- Kebab-case serde will serialize `AgentfsFskit` → `"agentfs-fskit"`
 
 ### 11. Sandbox Command (`crates/ah-cli/src/sandbox.rs`)
 
-**Integration Points (line ~1387, ~1446):**
+**Integration Points (line ~1375, ~1435):**
+
+Add handler for `FsProviderArg::AgentfsFskit` following the existing pattern:
 
 ```rust
-let provider = match transport {
-    Transport::Fuse => {
-        ah_fs_snapshots::AgentFsProvider::with_mode(
-            ah_fs_snapshots::AgentFsMode::Fuse
-        )
-    }
-    Transport::Interpose => {
-        ah_fs_snapshots::AgentFsProvider::with_mode(
-            ah_fs_snapshots::AgentFsMode::Interpose
-        )
-    }
-    Transport::FSKit => {
-        ah_fs_snapshots::AgentFsProvider::with_mode(
+FsProviderArg::AgentfsFskit => {
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    {
+        let provider = ah_fs_snapshots::AgentFsProvider::with_mode(
             ah_fs_snapshots::AgentFsMode::FSKit
-        )
+        );
+        // Check capabilities, prepare workspace, etc.
+        // Similar to AgentfsFuse and AgentfsInterpose handlers
     }
-};
+    #[cfg(all(feature = "agentfs", not(target_os = "macos")))]
+    {
+        return Err(anyhow::anyhow!(
+            "AgentFS FSKit mode is only supported on macOS 15.4+. \
+             Use --fs-snapshots=agentfs-fuse on Linux."
+        ));
+    }
+}
 ```
 
 ## Documentation
@@ -300,12 +329,15 @@ let provider = match transport {
 - `tests/fs-snapshots-test-harness/README.md` - Add FSKit usage
 - `crates/ah-fs-snapshots-daemon/README.md` - Document FSKit (no daemon integration)
 - `apps/docs.agent-harbor.com/app/agentfs/page.mdx` - Add FSKit section
-- Documentation for `AGENTFS_TRANSPORT=fskit` environment variable
+- `apps/docs.agent-harbor.com/app/cli/global-flags/page.mdx` - Document `--fs-snapshots=agentfs-fskit`
+- `apps/docs.agent-harbor.com/app/cli/commands/agent-start/page.mdx` - Document FSKit option
+- `apps/docs.agent-harbor.com/app/cli/commands/agent-sandbox/page.mdx` - Document FSKit option
 
 ### 13. Specification Files
 
 **Files to Update:**
 
+- `specs/Public/CLI.md` - Add `agentfs-fskit` to `--fs-snapshots` values
 - `specs/Public/AgentFS/AgentFS.md` - Add FSKit overview
 - `specs/Public/Repository-Layout.md` - Document FSKit components
 - `specs/Public/AgentFS/AgentFS.status.md` - Update with FSKit progress
@@ -324,6 +356,7 @@ let provider = match transport {
 
 ```just
 # Run shared FS tests with FSKit transport (macOS only)
+# Note: Tests use AGENTFS_TRANSPORT env var for low-level transport selection
 test-agentfs-fskit:
     AGENTFS_TRANSPORT=fskit cargo nextest run -p agentfs --test shared_fs_tests
 
@@ -332,6 +365,9 @@ test-agentfs-all-transports:
     just test-agentfs-interpose
     just test-agentfs-fuse
     just test-agentfs-fskit
+
+# User-facing CLI uses --fs-snapshots flag instead:
+# ah agent sandbox --fs-snapshots=agentfs-fskit -- bash
 ```
 
 ### 15. Test Filesystem Scripts (COMPLETED)
@@ -358,11 +394,12 @@ test-agentfs-all-transports:
 2. `crates/agentfs/src/modes/mod.rs` - Export FSKitMode
 3. `crates/agentfs/src/lib.rs` - Re-export FSKitMode
 4. `crates/ah-fs-snapshots/src/agentfs.rs` - Add FSKit mode with in-process mounting
-5. `crates/ah-cli/src/sandbox.rs` - FSKit transport support (bypass daemon)
-6. `crates/ah-cli/src/transport.rs` - Add FSKit control transport (if different from FUSE ioctl)
-7. Test files across `tests/`, `crates/agentfs/tests/`, etc.
-8. Documentation files (READMEs, specs, docs.agent-harbor.com)
-9. `Justfile` - FSKit test targets
+5. `crates/ah-cli/src/tui.rs` - Add `AgentfsFskit` to `FsSnapshotsType` enum
+6. `crates/ah-cli/src/sandbox.rs` - Add `AgentfsFskit` to `FsProviderArg` and implement handler
+7. `crates/ah-cli/src/transport.rs` - Add FSKit control transport (if different from FUSE ioctl)
+8. Test files across `tests/`, `crates/agentfs/tests/`, etc.
+9. Documentation files (READMEs, specs, docs.agent-harbor.com)
+10. `Justfile` - FSKit test targets
 
 **Removed from scope:**
 
