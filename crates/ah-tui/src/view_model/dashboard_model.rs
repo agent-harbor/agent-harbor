@@ -1891,10 +1891,10 @@ pub enum Msg {
     },
     /// Mouse button released
     MouseUp { column: u16, row: u16 },
-    /// Mouse scroll upwards (equivalent to navigating up)
-    MouseScrollUp,
-    /// Mouse scroll downwards (equivalent to navigating down)
-    MouseScrollDown,
+    /// Mouse scroll upwards.
+    MouseScrollUp { column: u16, row: u16 },
+    /// Mouse scroll downwards.
+    MouseScrollDown { column: u16, row: u16 },
     /// Auto-save completion for draft tasks
     DraftSaveCompleted {
         draft_id: String,
@@ -2024,6 +2024,10 @@ pub struct ViewModel {
 
     // Layout hints
     pub scroll_offset: u16,
+    /// When true, keep the focused task visible by adjusting `scroll_offset` during rendering.
+    pub task_list_follow_focus: bool,
+    /// Maximum permitted row offset for the task grid, updated by the view layer each frame.
+    pub task_list_max_row_offset: u16,
     pub needs_scrollbar: bool,
     pub total_content_height: u16,
     pub visible_area_height: u16,
@@ -2433,7 +2437,9 @@ impl ViewModel {
             settings_dialog: None,
             footer: footer.clone(),
             status_bar: status_bar.clone(),
-            scroll_offset: 0, // Calculated by View layer based on selection
+            scroll_offset: 0, // Row offset into the task grid; clamped/derived by the view layer.
+            task_list_follow_focus: true,
+            task_list_max_row_offset: 0,
             needs_scrollbar: total_content_height > 20, // Rough estimate, View layer refines
             total_content_height,
             visible_area_height: 20, // Will be set by View layer
@@ -2545,13 +2551,13 @@ impl ViewModel {
                     self.needs_redraw = true;
                 }
             }
-            Msg::MouseScrollUp => {
-                if self.handle_mouse_scroll(NavigationDirection::Previous) {
+            Msg::MouseScrollUp { column, row } => {
+                if self.handle_mouse_scroll(NavigationDirection::Previous, column, row) {
                     self.needs_redraw = true;
                 }
             }
-            Msg::MouseScrollDown => {
-                if self.handle_mouse_scroll(NavigationDirection::Next) {
+            Msg::MouseScrollDown { column, row } => {
+                if self.handle_mouse_scroll(NavigationDirection::Next, column, row) {
                     self.needs_redraw = true;
                 }
             }
@@ -4518,7 +4524,14 @@ impl ViewModel {
                             };
 
                             match task_state {
-                                TaskState::Running => {
+                                TaskState::Queued
+                                | TaskState::Provisioning
+                                | TaskState::Running
+                                | TaskState::Pausing
+                                | TaskState::Paused
+                                | TaskState::Resuming
+                                | TaskState::Stopping
+                                | TaskState::Stopped => {
                                     // For active tasks, abort any running agents
                                     // TODO: Implement agent abortion logic when available
                                     // For now, just remove the card
@@ -4534,7 +4547,10 @@ impl ViewModel {
                                     self.needs_redraw = true;
                                     return true;
                                 }
-                                TaskState::Completed | TaskState::Merged => {
+                                TaskState::Completed
+                                | TaskState::Failed
+                                | TaskState::Cancelled
+                                | TaskState::Merged => {
                                     // For completed/merged tasks, archive them (hide from listings)
                                     // TODO: Implement archiving logic when available
                                     // For now, just remove from display
@@ -4698,8 +4714,13 @@ impl ViewModel {
         }
     }
 
-    /// Handle mouse scroll actions by mapping them to hierarchical navigation.
-    fn handle_mouse_scroll(&mut self, direction: NavigationDirection) -> bool {
+    /// Handle mouse scroll actions by mapping them to the UI region under the cursor.
+    fn handle_mouse_scroll(
+        &mut self,
+        direction: NavigationDirection,
+        column: u16,
+        row: u16,
+    ) -> bool {
         self.clear_exit_confirmation();
 
         // Handle modal list scrolling first
@@ -4736,26 +4757,47 @@ impl ViewModel {
                 return true;
             }
         }
-        if let DashboardFocusState::DraftTask(idx) = self.focus_element {
-            if let Some(card) = self.draft_cards.get_mut(idx) {
-                if card.focus_element == CardFocusElement::TaskDescription {
-                    use tui_textarea::Scrolling;
-                    let before = card.description.viewport_origin();
-                    match direction {
-                        NavigationDirection::Next => {
-                            card.description.scroll(Scrolling::Delta { rows: 1, cols: 0 })
-                        }
-                        NavigationDirection::Previous => {
-                            card.description.scroll(Scrolling::Delta { rows: -1, cols: 0 })
-                        }
+        let cursor_in_textarea = self.last_textarea_area.is_some_and(|rect| {
+            column >= rect.x
+                && column < rect.x.saturating_add(rect.width)
+                && row >= rect.y
+                && row < rect.y.saturating_add(rect.height)
+        });
+
+        if cursor_in_textarea {
+            if let Some(card) = self.draft_cards.first_mut() {
+                use tui_textarea::Scrolling;
+                let before = card.description.viewport_origin();
+                match direction {
+                    NavigationDirection::Next => {
+                        card.description.scroll(Scrolling::Delta { rows: 1, cols: 0 })
                     }
-                    let after = card.description.viewport_origin();
-                    if after != before {
-                        self.needs_redraw = true;
-                        return true;
+                    NavigationDirection::Previous => {
+                        card.description.scroll(Scrolling::Delta { rows: -1, cols: 0 })
                     }
                 }
+                let after = card.description.viewport_origin();
+                if after != before {
+                    self.needs_redraw = true;
+                    return true;
+                }
             }
+            return false;
+        }
+        if !self.task_cards.is_empty() {
+            let before = self.scroll_offset;
+            let max = self.task_list_max_row_offset;
+            let after = match direction {
+                NavigationDirection::Next => before.saturating_add(1).min(max),
+                NavigationDirection::Previous => before.saturating_sub(1),
+            };
+            if after != before {
+                self.scroll_offset = after;
+                self.task_list_follow_focus = false;
+                self.needs_redraw = true;
+                return true;
+            }
+            return false;
         }
         match direction {
             NavigationDirection::Next => self.navigate_down_hierarchy(),
@@ -5321,6 +5363,7 @@ impl ViewModel {
         match action {
             MouseAction::SelectCard(idx) => {
                 self.selected_card = idx;
+                self.task_list_follow_focus = true;
                 let new_focus = if idx == 0 {
                     // Draft card - focus on description
                     DashboardFocusState::DraftTask(0)
@@ -5508,6 +5551,12 @@ impl ViewModel {
     /// Change the current focus state and update dependent UI elements
     /// This should be used instead of directly setting focus_element
     pub fn change_focus(&mut self, new_focus: DashboardFocusState) {
+        if matches!(
+            new_focus,
+            DashboardFocusState::ExistingTask(_) | DashboardFocusState::TaskCard(_)
+        ) {
+            self.task_list_follow_focus = true;
+        }
         self.focus_element = new_focus;
         self.update_footer();
         self.needs_redraw = true;
@@ -6208,6 +6257,7 @@ impl ViewModel {
         };
 
         if new_focus != self.focus_element {
+            self.task_list_follow_focus = true;
             // Reset internal focus of draft cards when they lose global focus
             if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                 if !matches!(new_focus, DashboardFocusState::DraftTask(_)) {
@@ -6272,6 +6322,7 @@ impl ViewModel {
         };
 
         if new_focus != self.focus_element {
+            self.task_list_follow_focus = true;
             // Reset internal focus of draft cards when they lose global focus
             if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                 if !matches!(new_focus, DashboardFocusState::DraftTask(_)) {

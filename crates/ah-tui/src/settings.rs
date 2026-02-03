@@ -1787,6 +1787,13 @@ pub struct Settings {
     /// Whether to show borders on autocomplete menus (default: true)
     pub autocomplete_show_border: Option<bool>,
 
+    /// Whether workspace-driven autocomplete is enabled in the task description textarea.
+    ///
+    /// This controls suggestions sourced from the current repository (workspace terms, workflow
+    /// names, and file paths). When disabled, the "create new task" textarea behaves like a plain
+    /// editor with no workspace suggestions.
+    pub workspace_suggestions: Option<bool>,
+
     /// Whether inline workspace term completions should also open the suggestions menu (default: true)
     pub workspace_terms_menu: Option<bool>,
 
@@ -1852,6 +1859,7 @@ impl Default for Settings {
             font_style: Some(FontStyle::Unicode),
             selection_dialog_style: Some(SelectionDialogStyle::Default),
             autocomplete_show_border: Some(true),
+            workspace_suggestions: Some(false),
             workspace_terms_menu: Some(true),
             keymap: Some(KeymapConfig::default()),
             default_agents: None,
@@ -2007,6 +2015,11 @@ impl Settings {
     /// Get whether to show borders on autocomplete menus, with default fallback
     pub fn autocomplete_show_border(&self) -> bool {
         self.autocomplete_show_border.unwrap_or(true)
+    }
+
+    /// Whether workspace-driven suggestions are enabled (default false).
+    pub fn workspace_suggestions(&self) -> bool {
+        self.workspace_suggestions.unwrap_or(false)
     }
 
     /// Whether inline workspace terms show a popup menu (default true)

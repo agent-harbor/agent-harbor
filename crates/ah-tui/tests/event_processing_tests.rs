@@ -834,4 +834,88 @@ mod event_processing_tests {
             common::format_log_hint(&log_path, &mut log)
         );
     }
+
+    #[test]
+    fn stopped_status_is_not_collapsed_to_running() {
+        let (mut log, log_path) =
+            common::create_test_log("stopped_status_is_not_collapsed_to_running");
+        let mut vm = create_test_view_model_with_active_task();
+
+        writeln!(log, "Sending stopped status event").expect("write log");
+        let status_event = TaskEvent::Status {
+            status: TaskState::Stopped,
+            ts: Utc::now(),
+        };
+        vm.process_task_event("test_task_1", status_event);
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Stopped,
+            "expected task state to be stopped; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Stopped,
+            "expected metadata state to be stopped; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type for stopped state; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    #[test]
+    fn completed_status_is_sticky_against_later_non_final_statuses() {
+        let (mut log, log_path) =
+            common::create_test_log("completed_status_is_sticky_against_later_non_final_statuses");
+        let mut vm = create_test_view_model_with_active_task();
+
+        writeln!(log, "Sending completed status event").expect("write log");
+        let completed_event = TaskEvent::Status {
+            status: TaskState::Completed,
+            ts: Utc::now(),
+        };
+        vm.process_task_event("test_task_1", completed_event);
+
+        writeln!(log, "Sending stopped status event after completion").expect("write log");
+        let stopped_event = TaskEvent::Status {
+            status: TaskState::Stopped,
+            ts: Utc::now(),
+        };
+        vm.process_task_event("test_task_1", stopped_event);
+
+        writeln!(log, "Sending running status event after completion").expect("write log");
+        let running_event = TaskEvent::Status {
+            status: TaskState::Running,
+            ts: Utc::now(),
+        };
+        vm.process_task_event("test_task_1", running_event);
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Completed,
+            "expected completed state to remain sticky; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Completed,
+            "expected metadata state to remain completed; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
+            "expected completed card type; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
 }
