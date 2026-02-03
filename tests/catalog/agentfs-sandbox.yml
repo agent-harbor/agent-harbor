@@ -12,6 +12,9 @@
 # To run all tests: just test-agentfs-sandbox
 # To run via test catalog: cargo test-catalog run --filter 'ext/agentfs_*'
 #
+# CI: All tests are skipped in CI via `skip_in_ci` because they require a
+# running AgentFS FUSE daemon that is not available in CI runners.
+#
 # Concurrency: All tests in this file use `serial_group: agentfs-sandbox` to
 # ensure they run one at a time. This is required because they share the same
 # AgentFS FUSE daemon, mount points, and branch state. Parallel execution
@@ -37,6 +40,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_sandbox_tools_resolution
@@ -51,6 +55,7 @@ tests:
     timeout: 1m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_interpose_handshake
@@ -66,6 +71,7 @@ tests:
     timeout: 1m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   # ===========================================================================
@@ -83,6 +89,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   # ===========================================================================
@@ -101,6 +108,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_read_through_bind
@@ -115,6 +123,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_modify_isolation_via_bind
@@ -129,6 +138,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_isolation_from_outside
@@ -143,6 +153,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_orphan_cleanup_on_restart
@@ -158,6 +169,7 @@ tests:
     timeout: 3m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
     env:
       AGENTFS_ALLOW_RESTART_TESTS: '1'
@@ -178,6 +190,7 @@ tests:
     timeout: 2m
     requires:
       - git
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_isolation_zfs_provider
@@ -192,6 +205,7 @@ tests:
     timeout: 2m
     requires:
       - zfs
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
     env:
       ENABLE_ZFS_PROVIDER_TESTS: '1'
@@ -212,6 +226,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_branch_binding
@@ -225,6 +240,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   # ===========================================================================
@@ -245,6 +261,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_network_isolation
@@ -261,6 +278,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_network_egress_enabled
@@ -278,6 +296,7 @@ tests:
     requires:
       - agentfs-daemon
       - slirp4netns
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   # ===========================================================================
@@ -296,6 +315,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_writable_carveouts
@@ -310,6 +330,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_readonly_baseline
@@ -324,6 +345,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   # ===========================================================================
@@ -341,6 +363,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_crash_cleanup
@@ -355,6 +378,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_interrupt_cleanup
@@ -369,6 +393,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   # ===========================================================================
@@ -387,6 +412,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_child_process_pipeline
@@ -401,6 +427,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_child_process_subshell
@@ -415,6 +442,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   # ===========================================================================
@@ -432,6 +460,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox
 
   - id: agentfs_single_test_flag
@@ -445,4 +474,5 @@ tests:
     timeout: 3m
     requires:
       - agentfs-daemon
+    skip_in_ci: AgentFS FUSE daemon not available in CI
     serial_group: agentfs-sandbox

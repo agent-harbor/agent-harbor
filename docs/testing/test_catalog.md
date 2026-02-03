@@ -506,6 +506,24 @@ External tests defined in YAML files are run through a test harness that names t
 
 This naming convention allows easy filtering of external tests versus rustdoc-discovered tests.
 
+### Skipping External Tests in CI
+
+External tests can declare `skip_in_ci` with a reason string. When the `CI` environment
+variable is set, the test is skipped and the reason is recorded via the `ci-skip-tracker`
+crate, so it appears in the PR skipped-tests report alongside regular Rust tests that use
+the `skip_in_ci!` macro.
+
+```yaml
+tests:
+  - id: fuse_integration
+    command: ./test-fuse.sh
+    skip_in_ci: FUSE daemon not available in CI runners
+```
+
+This is the YAML equivalent of the `skip_in_ci!("reason")` macro used in Rust tests. See
+[how-to-skip-tests-in-CI.md](../contributors/how-to-skip-tests-in-CI.md) for the full
+skip reporting mechanism.
+
 ### Concurrency Control for External Tests
 
 External tests defined in YAML can declare concurrency constraints to prevent interference

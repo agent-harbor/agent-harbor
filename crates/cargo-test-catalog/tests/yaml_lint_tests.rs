@@ -651,6 +651,7 @@ fn test_lint_yaml_tests_all_rules_pass() {
         ticket: Some("TEST-123".to_string()),
         platform: None,
         requires: vec![],
+        skip_in_ci: None,
         serial_group: None,
         exclusive: false,
         max_parallel: None,
