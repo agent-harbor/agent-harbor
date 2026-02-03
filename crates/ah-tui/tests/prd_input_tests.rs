@@ -1547,7 +1547,11 @@ mod mouse {
             2,
             1,
         );
-        assert_eq!(vm.focus_element, DashboardFocusState::RepositoryButton);
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
+        assert_eq!(
+            vm.draft_cards[0].focus_element,
+            CardFocusElement::RepositorySelector
+        );
         assert_eq!(
             vm.modal_state,
             ah_tui::view_model::ModalState::RepositorySearch

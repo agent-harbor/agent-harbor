@@ -161,6 +161,7 @@ pub enum CardFocusElement {
     RepositorySelector,
     BranchSelector,
     ModelSelector,
+    ArenaOpponentModelSelector,
     GoButton,
     AdvancedOptionsButton,
 }
@@ -402,6 +403,10 @@ impl TaskEntryViewModel {
                     return KeyboardOperationResult::NotHandled;
                 }
                 CardFocusElement::ModelSelector => {
+                    // This should be handled at the dashboard level by opening the model modal
+                    return KeyboardOperationResult::NotHandled;
+                }
+                CardFocusElement::ArenaOpponentModelSelector => {
                     // This should be handled at the dashboard level by opening the model modal
                     return KeyboardOperationResult::NotHandled;
                 }

@@ -429,6 +429,13 @@ impl ViewModel {
                             card.focus_element = CardFocusElement::GoButton;
                         }
                         CardFocusElement::GoButton => {
+                            if card.arena_mode_enabled {
+                                card.focus_element = CardFocusElement::ArenaOpponentModelSelector;
+                            } else {
+                                card.focus_element = CardFocusElement::ModelSelector;
+                            }
+                        }
+                        CardFocusElement::ArenaOpponentModelSelector => {
                             card.focus_element = CardFocusElement::ModelSelector;
                         }
                         CardFocusElement::ModelSelector => {
@@ -1176,6 +1183,13 @@ impl ViewModel {
                             card.focus_element = CardFocusElement::BranchSelector;
                         }
                         CardFocusElement::ModelSelector => {
+                            if card.arena_mode_enabled {
+                                card.focus_element = CardFocusElement::ArenaOpponentModelSelector;
+                            } else {
+                                card.focus_element = CardFocusElement::GoButton;
+                            }
+                        }
+                        CardFocusElement::ArenaOpponentModelSelector => {
                             card.focus_element = CardFocusElement::GoButton;
                         }
                         CardFocusElement::GoButton => {
@@ -1733,6 +1747,10 @@ impl ViewModel {
                         return true;
                     }
                     CardFocusElement::ModelSelector => {
+                        self.open_modal(ModalState::ModelSearch);
+                        return true;
+                    }
+                    CardFocusElement::ArenaOpponentModelSelector => {
                         self.open_modal(ModalState::ModelSearch);
                         return true;
                     }
@@ -2885,7 +2903,30 @@ impl ViewModel {
                                         .acp_stdio_launch_command
                                         .clone(),
                                 };
-                                card.selected_agents = vec![selected_agent];
+                                if card.arena_mode_enabled
+                                    && card.focus_element
+                                        == CardFocusElement::ArenaOpponentModelSelector
+                                {
+                                    if let Some(primary) = card.selected_agents.first().cloned() {
+                                        if selected_agent.agent.software == primary.agent.software {
+                                            self.status_bar.error_message = Some(
+                                                "Arena opponent must be a different provider"
+                                                    .to_string(),
+                                            );
+                                        } else {
+                                            self.status_bar.error_message = None;
+                                            let mut primary = primary;
+                                            primary.count = 1;
+                                            card.selected_agents = vec![primary, selected_agent];
+                                        }
+                                    } else {
+                                        self.status_bar.error_message = None;
+                                        card.selected_agents = vec![selected_agent];
+                                    }
+                                } else {
+                                    self.status_bar.error_message = None;
+                                    card.selected_agents = vec![selected_agent];
+                                }
                                 crate::view_model::arena::refresh_arena_state(
                                     card,
                                     &self.available_models,
@@ -2903,7 +2944,7 @@ impl ViewModel {
                     if let Some(card) = self.draft_cards.get_mut(idx) {
                         // Convert AgentSelectionViewModel to AgentChoice, filtering out models with count 0
                         // Use original_index for reliable lookup instead of display name string comparison
-                        card.selected_agents = options
+                        let selected_agents: Vec<AgentChoice> = options
                             .into_iter()
                             .filter(|opt| opt.count > 0)
                             .filter_map(|opt| {
@@ -2922,6 +2963,59 @@ impl ViewModel {
                                 })
                             })
                             .collect();
+
+                        if card.arena_mode_enabled {
+                            match card.focus_element {
+                                CardFocusElement::ModelSelector => {
+                                    if let Some(mut primary) = selected_agents.first().cloned() {
+                                        self.status_bar.error_message = None;
+                                        primary.count = 1;
+                                        let mut next = vec![primary.clone()];
+
+                                        if let Some(mut opponent) =
+                                            card.selected_agents.get(1).cloned()
+                                        {
+                                            opponent.count = 1;
+                                            if opponent.agent.software != primary.agent.software {
+                                                next.push(opponent);
+                                            }
+                                        }
+
+                                        card.selected_agents = next;
+                                    }
+                                }
+                                CardFocusElement::ArenaOpponentModelSelector => {
+                                    if let Some(mut opponent) = selected_agents.first().cloned() {
+                                        opponent.count = 1;
+                                        if let Some(mut primary) =
+                                            card.selected_agents.first().cloned()
+                                        {
+                                            primary.count = 1;
+                                            if opponent.agent.software == primary.agent.software {
+                                                self.status_bar.error_message = Some(
+                                                    "Arena opponent must be a different provider"
+                                                        .to_string(),
+                                                );
+                                            } else {
+                                                self.status_bar.error_message = None;
+                                                card.selected_agents = vec![primary, opponent];
+                                            }
+                                        } else {
+                                            self.status_bar.error_message = None;
+                                            card.selected_agents = vec![opponent];
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    self.status_bar.error_message = None;
+                                    card.selected_agents = selected_agents;
+                                }
+                            }
+                        } else {
+                            self.status_bar.error_message = None;
+                            card.selected_agents = selected_agents;
+                        }
+
                         crate::view_model::arena::refresh_arena_state(card, &self.available_models);
                         card.focus_element = CardFocusElement::TaskDescription;
                     }
@@ -3063,6 +3157,7 @@ pub enum MouseAction {
     ActivateRepositoryModal,
     ActivateBranchModal,
     ActivateModelModal,
+    ActivateOpponentModelModal,
     LaunchTask,
     StopTask(usize),
     /// Open the read-only task info modal for a specific existing task card
@@ -4023,6 +4118,7 @@ impl ViewModel {
                     | CardFocusElement::RepositorySelector
                     | CardFocusElement::BranchSelector
                     | CardFocusElement::ModelSelector
+                    | CardFocusElement::ArenaOpponentModelSelector
                     | CardFocusElement::GoButton => Some(idx),
                     _ => None,
                 })
@@ -4083,6 +4179,10 @@ impl ViewModel {
                                 KeyboardOperationResult::Handled
                             }
                             CardFocusElement::ModelSelector => {
+                                self.open_modal(ModalState::ModelSearch);
+                                KeyboardOperationResult::Handled
+                            }
+                            CardFocusElement::ArenaOpponentModelSelector => {
                                 self.open_modal(ModalState::ModelSearch);
                                 KeyboardOperationResult::Handled
                             }
@@ -6038,6 +6138,10 @@ impl ViewModel {
                                 return true;
                             }
                             CardFocusElement::ModelSelector => {
+                                self.open_modal(ModalState::ModelSearch);
+                                return true;
+                            }
+                            CardFocusElement::ArenaOpponentModelSelector => {
                                 self.open_modal(ModalState::ModelSearch);
                                 return true;
                             }
@@ -8365,13 +8469,27 @@ impl ViewModel {
                 self.open_modal(ModalState::RepositorySearch);
             }
             MouseAction::ActivateBranchModal => {
-                self.close_autocomplete_if_leaving_textarea(DashboardFocusState::BranchButton);
-                self.change_focus(DashboardFocusState::BranchButton);
+                self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
+                self.change_focus(DashboardFocusState::DraftTask(0));
+                if let Some(card) = self.draft_cards.first_mut() {
+                    card.focus_element = CardFocusElement::BranchSelector;
+                }
                 self.open_modal(ModalState::BranchSearch);
             }
             MouseAction::ActivateModelModal => {
-                self.close_autocomplete_if_leaving_textarea(DashboardFocusState::ModelButton);
-                self.change_focus(DashboardFocusState::ModelButton);
+                self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
+                self.change_focus(DashboardFocusState::DraftTask(0));
+                if let Some(card) = self.draft_cards.first_mut() {
+                    card.focus_element = CardFocusElement::ModelSelector;
+                }
+                self.open_modal(ModalState::ModelSearch);
+            }
+            MouseAction::ActivateOpponentModelModal => {
+                self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
+                self.change_focus(DashboardFocusState::DraftTask(0));
+                if let Some(card) = self.draft_cards.first_mut() {
+                    card.focus_element = CardFocusElement::ArenaOpponentModelSelector;
+                }
                 self.open_modal(ModalState::ModelSearch);
             }
             MouseAction::LaunchTask => {
@@ -8802,6 +8920,7 @@ impl ViewModel {
             }
         }
 
+<<<<<<< HEAD
         // Initialize repository selector if opening RepositorySearch modal
         if matches!(modal_state, ModalState::RepositorySearch) {
             // Get current repository ID from the focused draft card (if any)
@@ -8933,21 +9052,45 @@ impl ViewModel {
         let branch_names: Vec<String> =
             self.available_branches.iter().map(|b| b.name.clone()).collect();
 
+
+        let current_draft = self.get_focused_draft_card().map(|card| {
+            let selected_agents =
+                if matches!(modal_state, ModalState::ModelSearch) && card.arena_mode_enabled {
+                    match card.focus_element {
+                        CardFocusElement::ModelSelector => {
+                            card.selected_agents.first().cloned().into_iter().collect()
+                        }
+                        CardFocusElement::ArenaOpponentModelSelector => card
+                            .selected_agents
+                            .get(1)
+                            .cloned()
+                            .or(card.arena_opponent.clone())
+                            .into_iter()
+                            .collect(),
+                        _ => card.selected_agents.clone(),
+                    }
+                } else {
+                    card.selected_agents.clone()
+                };
+
+            DraftTask {
+                id: card.id.clone(),
+                description: card.description.lines().join("\n"),
+                repository: card.repository.clone(),
+                branch: card.branch.clone(),
+                selected_agents,
+                created_at: card.created_at.clone(),
+                repository_id: card.repository_id.clone(),
+            }
+        });
+
         self.active_modal = create_modal_view_model(
             modal_state,
             &self.available_repositories,
             &branch_names,
             &self.available_models,
             &self.settings.default_agents,
-            &self.get_focused_draft_card().map(|card| DraftTask {
-                id: card.id.clone(),
-                description: card.description.lines().join("\n"),
-                repository: card.repository.clone(),
-                branch: card.branch.clone(),
-                selected_agents: card.selected_agents.clone(),
-                created_at: card.created_at.clone(),
-                repository_id: card.repository_id.clone(),
-            }),
+            &current_draft,
             self.settings.activity_rows(),
             self.word_wrap_enabled,
             self.show_autocomplete_border,
