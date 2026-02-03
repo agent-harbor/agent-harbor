@@ -11,10 +11,14 @@
  * It navigates to a chat with a research document and extracts it.
  *
  * Usage:
- *   npx ts-node scripts/test-deep-research.ts <chat-url>
+ *   npx ts-node scripts/test-deep-research.ts [--profile <name>] <chat-url>
  *
- * Example:
+ * Options:
+ *   --profile <name>   Use specific browser profile (default: from AGENT_BROWSER_PROFILE or "default")
+ *
+ * Examples:
  *   npx ts-node scripts/test-deep-research.ts https://chatgpt.com/c/6980d6f1-6254-832a-a076-820b442389a4
+ *   npx ts-node scripts/test-deep-research.ts --profile zahary https://chatgpt.com/c/abc123
  */
 
 import { chromium } from 'playwright';
@@ -22,12 +26,19 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { ChatGPTAdapter } from './extractors/chatgpt-adapter.js';
 import { ResearchExtractor } from './research-extractor.js';
-import { getProfilePath, getDefaultProfileName } from './agent-browser-profiles.js';
+import {
+  getProfilePath,
+  parseProfileFromArgs,
+  removeProfileFromArgs,
+} from './agent-browser-profiles.js';
 
 const DEFAULT_CHAT_URL = 'https://chatgpt.com/c/6980d6f1-6254-832a-a076-820b442389a4';
 
 async function main() {
-  const chatUrl = process.argv[2] || DEFAULT_CHAT_URL;
+  // Parse profile from args
+  const profileName = parseProfileFromArgs();
+  const remainingArgs = removeProfileFromArgs(process.argv.slice(2));
+  const chatUrl = remainingArgs[0] || DEFAULT_CHAT_URL;
 
   console.log('='.repeat(80));
   console.log('Deep Research Document Extraction Test');
@@ -53,7 +64,6 @@ async function main() {
   }
 
   // Use Agent Browser Profiles convention (shares auth with Playwright MCP and other scripts)
-  const profileName = getDefaultProfileName();
   const profilePath = getProfilePath(profileName);
 
   console.log(`Using profile: ${profileName}`);

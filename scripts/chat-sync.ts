@@ -8,18 +8,23 @@
  * Chat Sync - Maildir-based chat export and synchronization
  *
  * Commands:
- *   discover <service> [--incremental]  List all chats and add to new/
- *   download <service> [--workers N]    Download chats from new/ to cur/
- *   sync <service> [--incremental] [--workers N]  Discover + download in one go
+ *   discover <service> [--profile <name>] [--incremental]  List all chats and add to new/
+ *   download <service> [--profile <name>] [--workers N]    Download chats from new/ to cur/
+ *   sync <service> [--profile <name>] [--incremental] [--workers N]  Discover + download in one go
  *   resume <service>                    Move interrupted downloads (tmp/) back to new/
  *   stats <service>                     Show Maildir statistics
  *   migrate <service> [options]         Migrate legacy exports to Maildir format
  *
+ * Options:
+ *   --profile <name>    Use specific browser profile (default: from AGENT_BROWSER_PROFILE or "default")
+ *   --incremental       Only discover new/updated chats
+ *   --workers N         Number of parallel download workers
+ *
  * Examples:
  *   npx ts-node scripts/chat-sync.ts discover chatgpt
  *   npx ts-node scripts/chat-sync.ts discover chatgpt --incremental
- *   npx ts-node scripts/chat-sync.ts download chatgpt --workers 3
- *   npx ts-node scripts/chat-sync.ts sync gemini
+ *   npx ts-node scripts/chat-sync.ts download chatgpt --profile zahary --workers 3
+ *   npx ts-node scripts/chat-sync.ts sync gemini --profile metacraft
  *   npx ts-node scripts/chat-sync.ts sync gemini --incremental --workers 2
  *   npx ts-node scripts/chat-sync.ts sync deepseek
  *   npx ts-node scripts/chat-sync.ts resume grok
@@ -55,7 +60,7 @@ import { FileDownloader } from './file-downloader.js';
 import { ResearchExtractor } from './research-extractor.js';
 import {
   getProfilesBaseDir,
-  getDefaultProfileName,
+  parseProfileFromArgs,
   getProfilePath,
 } from './agent-browser-profiles.js';
 
@@ -441,7 +446,8 @@ class ChatMaildir {
 // =============================================================================
 
 const PROFILES_BASE = getProfilesBaseDir();
-const DEFAULT_PROFILE = getDefaultProfileName();
+// Parse profile from command line args (--profile <name>)
+const DEFAULT_PROFILE = parseProfileFromArgs();
 const EXPORTS_BASE = './chat-exports';
 
 // Adapter registry - maps service names to their adapters
@@ -1144,14 +1150,25 @@ async function main() {
 
   if (args.length < 1) {
     console.log('Usage:');
-    console.log('  chat-sync discover <service> [--incremental]');
-    console.log('  chat-sync download <service> [--workers N]');
-    console.log('  chat-sync sync <service> [--incremental] [--workers N]');
+    console.log('  chat-sync discover <service> [--profile <name>] [--incremental]');
+    console.log('  chat-sync download <service> [--profile <name>] [--workers N]');
+    console.log('  chat-sync sync <service> [--profile <name>] [--incremental] [--workers N]');
     console.log('  chat-sync resume <service>');
     console.log('  chat-sync stats <service>');
     console.log('  chat-sync migrate <service> [--dry-run] [--remove-legacy] [--all]');
     console.log('');
+    console.log('Options:');
+    console.log(
+      '  --profile <name>   Use specific browser profile (default: "' + DEFAULT_PROFILE + '")',
+    );
+    console.log('  --incremental      Only discover new/updated chats');
+    console.log('  --workers N        Number of parallel download workers');
+    console.log('');
     console.log('Available services: ' + Object.keys(adapters).join(', '));
+    console.log('');
+    console.log('Profile examples:');
+    console.log('  chat-sync discover chatgpt --profile zahary');
+    console.log('  chat-sync sync gemini --profile metacraft --workers 2');
     console.log('');
     console.log('Incremental sync examples:');
     console.log('  chat-sync discover chatgpt --incremental       # Detect new/updated chats');

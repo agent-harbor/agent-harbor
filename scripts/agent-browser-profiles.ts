@@ -206,3 +206,41 @@ export function findProfilesForOrigin(origin: string, username?: string): string
 export function isValidProfileName(name: string): boolean {
   return /^[a-z0-9][a-z0-9-_]{0,62}$/.test(name);
 }
+
+/**
+ * Parse profile name from command line arguments
+ *
+ * Looks for --profile <name> in argv and returns the name.
+ * Falls back to getDefaultProfileName() if not provided.
+ *
+ * @param argv - Command line arguments (default: process.argv)
+ * @returns Profile name to use
+ */
+export function parseProfileFromArgs(argv: string[] = process.argv): string {
+  const profileIndex = argv.indexOf('--profile');
+  if (profileIndex !== -1 && profileIndex + 1 < argv.length) {
+    const profileName = argv[profileIndex + 1];
+    if (!profileName.startsWith('-')) {
+      return profileName;
+    }
+  }
+  return getDefaultProfileName();
+}
+
+/**
+ * Remove --profile argument from argv
+ *
+ * Returns a new array with --profile and its value removed.
+ * Useful for passing remaining args to other tools.
+ *
+ * @param argv - Command line arguments
+ * @returns Filtered argv without --profile
+ */
+export function removeProfileFromArgs(argv: string[]): string[] {
+  const result = [...argv];
+  const profileIndex = result.indexOf('--profile');
+  if (profileIndex !== -1 && profileIndex + 1 < result.length) {
+    result.splice(profileIndex, 2);
+  }
+  return result;
+}
