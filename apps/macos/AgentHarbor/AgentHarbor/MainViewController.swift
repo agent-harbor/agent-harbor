@@ -14,6 +14,7 @@ class MainViewController: NSViewController {
 
     private let statusLabel = NSTextField(labelWithString: "Agent Harbor")
     private let extensionStatusLabel = NSTextField(labelWithString: "Extension Status: Checking...")
+    private let infoScrollView = NSScrollView()
     private let infoTextView = NSTextView()
     private let approveButton = NSButton(title: "Open Settings to Approve", target: nil, action: nil)
     private let retryButton = NSButton(title: "Retry Activation", target: nil, action: nil)
@@ -39,7 +40,12 @@ class MainViewController: NSViewController {
         extensionStatusLabel.alignment = .center
         extensionStatusLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        // Setup text view with proper scroll view for selection to work
         infoTextView.isEditable = false
+        infoTextView.isSelectable = true
+        infoTextView.isRichText = false
+        infoTextView.font = NSFont.systemFont(ofSize: 13)
+        infoTextView.textColor = .labelColor
         infoTextView.backgroundColor = .clear
         infoTextView.string = """
         Agent Harbor macOS Application
@@ -47,11 +53,18 @@ class MainViewController: NSViewController {
         This application hosts system extensions for the Agent Harbor platform,
         including filesystem extensions for AgentFS.
         """
-        infoTextView.translatesAutoresizingMaskIntoConstraints = false
+
+        infoScrollView.documentView = infoTextView
+        infoScrollView.hasVerticalScroller = true
+        infoScrollView.hasHorizontalScroller = false
+        infoScrollView.autohidesScrollers = true
+        infoScrollView.borderType = .noBorder
+        infoScrollView.backgroundColor = .clear
+        infoScrollView.translatesAutoresizingMaskIntoConstraints = false
 
         view.addSubview(statusLabel)
         view.addSubview(extensionStatusLabel)
-        view.addSubview(infoTextView)
+        view.addSubview(infoScrollView)
         view.addSubview(approveButton)
         view.addSubview(retryButton)
 
@@ -62,10 +75,10 @@ class MainViewController: NSViewController {
             extensionStatusLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 20),
             extensionStatusLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
 
-            infoTextView.topAnchor.constraint(equalTo: extensionStatusLabel.bottomAnchor, constant: 40),
-            infoTextView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 50),
-            infoTextView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -50),
-            infoTextView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -50)
+            infoScrollView.topAnchor.constraint(equalTo: extensionStatusLabel.bottomAnchor, constant: 40),
+            infoScrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 50),
+            infoScrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -50),
+            infoScrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -50)
         ])
 
         approveButton.target = self
@@ -96,21 +109,56 @@ class MainViewController: NSViewController {
     }
 
     private func updateExtensionStatus() {
-        // Check if the extension bundle exists in the app
-        if let extensionURL = Bundle.main.builtInPlugInsURL?.appendingPathComponent("AgentFSKitExtension.appex"),
-           FileManager.default.fileExists(atPath: extensionURL.path) {
+        // FSKit extensions should be in Contents/Extensions/ (macOS 15+)
+        // Legacy system extensions are in Contents/PlugIns/
+        let extensionName = "AgentFSKitExtension.appex"
 
+        // Try Extensions/ first (correct location for FSKit)
+        var extensionURL: URL?
+        var foundLocation = ""
+
+        let bundleURL = Bundle.main.bundleURL
+        let extensionsURL = bundleURL.appendingPathComponent("Contents/Extensions").appendingPathComponent(extensionName)
+        if FileManager.default.fileExists(atPath: extensionsURL.path) {
+            extensionURL = extensionsURL
+            foundLocation = "Contents/Extensions/"
+        } else if let plugInsURL = Bundle.main.builtInPlugInsURL?.appendingPathComponent(extensionName),
+                  FileManager.default.fileExists(atPath: plugInsURL.path) {
+            extensionURL = plugInsURL
+            foundLocation = "Contents/PlugIns/"
+        }
+
+        if extensionURL != nil {
             // Extension bundle exists - it will be automatically registered by the system
             DispatchQueue.main.async {
                 self.extensionStatusLabel.stringValue = "Extension Status: Available"
-                self.updateInfoText(withError: "Extension bundle found. If disabled, click to approve and enable.")
+                self.updateInfoText(withSuccess: """
+                Extension bundle found at:
+                \(foundLocation)\(extensionName)
+
+                If the extension is disabled in System Settings, click the button below to approve and enable it.
+                """)
                 self.approveButton.isHidden = false
                 self.retryButton.isHidden = false
             }
         } else {
+            // Extension not found - provide detailed error for debugging
+            let searchPaths = """
+            Searched locations:
+            - \(bundleURL.path)/Contents/Extensions/\(extensionName)
+            - \(bundleURL.path)/Contents/PlugIns/\(extensionName)
+            """
+
             DispatchQueue.main.async {
                 self.extensionStatusLabel.stringValue = "Extension Status: Not Found"
-                self.updateInfoText(withError: "Extension bundle not found in app")
+                self.updateInfoText(withError: """
+                ❌ Extension bundle not found in app bundle
+
+                \(searchPaths)
+
+                This indicates a build issue. Please rebuild the app using:
+                  just build-agent-harbor
+                """)
                 self.approveButton.isHidden = true
                 self.retryButton.isHidden = true
             }
@@ -125,8 +173,19 @@ class MainViewController: NSViewController {
         This application hosts system extensions for the Agent Harbor platform,
         including filesystem extensions for AgentFS.
 
-        Status
-        - \(error)
+        Status:
+        \(error)
+        """
+    }
+
+    private func updateInfoText(withSuccess message: String) {
+        infoTextView.string = """
+        Agent Harbor macOS Application
+
+        This application hosts system extensions for the Agent Harbor platform,
+        including filesystem extensions for AgentFS.
+
+        \(message)
         """
     }
 
