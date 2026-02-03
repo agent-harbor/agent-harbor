@@ -46,9 +46,9 @@ let package = Package(
             ],
             linkerSettings: [
                 .unsafeFlags(["-L", "libs"]),
-                .linkedLibrary("agentfs_fskit_bridge"),
-                .linkedLibrary("agentfs_fskit_sys"),
-                .linkedLibrary("agentfs_ffi"),
+                // Link single unified library to avoid duplicate symbols
+                // See: https://mozilla.github.io/application-services/book/design/swift-package-manager.html
+                .linkedLibrary("agentfs_fskit_unified"),
             ]
         )
     ]
