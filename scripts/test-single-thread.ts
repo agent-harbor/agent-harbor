@@ -154,6 +154,21 @@ async function main() {
         if (research.wordCount) {
           console.log(`    Word count: ${research.wordCount}`);
         }
+        if (research.plan) {
+          const planPreview = research.plan.substring(0, 100).replace(/\n/g, ' ');
+          console.log(
+            `    Research plan: ${planPreview}${research.plan.length > 100 ? '...' : ''}`,
+          );
+        }
+        if (research.queries && research.queries.length > 0) {
+          console.log(`    Search queries (${research.queries.length}):`);
+          for (const query of research.queries.slice(0, 3)) {
+            console.log(`      - ${query}`);
+          }
+          if (research.queries.length > 3) {
+            console.log(`      ... and ${research.queries.length - 3} more`);
+          }
+        }
       }
       console.log();
     }
