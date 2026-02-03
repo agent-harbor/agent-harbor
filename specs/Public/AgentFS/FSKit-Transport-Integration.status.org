@@ -28,6 +28,19 @@
   **Milestone Design Philosophy**: Each milestone builds from the core outward, is fully
   verified by passing automated tests, and ensures no regressions to existing test suites.
 
+  **Development Prerequisites**: All milestones from M1 onward require:
+  1. Extension installed to =/Applications= (via =just install-agent-harbor=)
+  2. Extension activated via System Settings UI (one-time manual step)
+  3. Developer mode enabled: =sudo systemextensionsctl developer on= (one-time)
+
+  Developer mode is critical: it allows the system to automatically pick up new builds
+  without requiring version number changes or manual re-activation. See
+  [[file:../../docs/FSKit-Mounting-Guide.md][FSKit-Mounting-Guide.md]] for the development workflow.
+
+  **No sudo required for mount operations**: FSKit mounts can be created by unprivileged
+  users when mounting to user-writable locations (=/tmp=). The only sudo operation is the
+  one-time =systemextensionsctl developer on= setup.
+
 * Test Suite Overview
 
   The AgentFS codebase has multiple test layers (innermost to outermost):

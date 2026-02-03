@@ -87,10 +87,67 @@ This is a **temporary workaround** until Apple provides proper support for mount
    - Enable "AgentHarborFS"
 
 3. **Verify Activation**:
+
    ```bash
    pluginkit -m -p com.apple.fskit.fsmodule
    # Should show: com.agentharbor.AgentHarbor.AgentHarborFS
    ```
+
+4. **Enable Developer Mode** (One-time, for development):
+
+   ```bash
+   sudo systemextensionsctl developer on
+   ```
+
+   Developer mode allows the system to automatically pick up new builds without:
+   - Requiring version number changes
+   - Needing manual re-activation in System Settings
+   - Requiring extension process restart (in most cases)
+
+   **This is critical for the development workflow!** Without developer mode, you'd need to increment the version string and re-activate manually after every rebuild.
+
+### Development Workflow: Rebuilding and Testing
+
+When you make code changes to the FSKit extension:
+
+1. **Rebuild and reinstall**:
+
+   ```bash
+   just install-agent-harbor
+   ```
+
+   This script automatically:
+   - Builds the extension
+   - Kills any running AgentHarbor app process
+   - Copies to /Applications
+   - Launches the app
+
+2. **Extension reload** (automatic with developer mode):
+   - With `systemextensionsctl developer on` enabled, the system automatically picks up the new extension binary
+   - The next mount operation will use the updated extension code
+   - **No manual re-activation needed!**
+
+3. **If extension seems cached** (rare):
+
+   ```bash
+   # Kill any running extension process
+   pkill -9 -f AgentFSKitExtension
+
+   # Or force full extension reload
+   sudo systemextensionsctl reset  # Removes ALL extensions, use carefully
+   just install-agent-harbor        # Reinstall
+   ```
+
+4. **Verify new build is active**:
+
+   ```bash
+   # Check extension status
+   systemextensionsctl list | grep AgentHarbor
+
+   # Should show "activated enabled"
+   ```
+
+**Note**: Developer mode skips the version check, so you can deploy multiple builds with the same version string during development. This is documented in `specs/Research/AgentFS/Testing-an-FSKit-System-Extension-in-CI.md`.
 
 ### Manual Mounting
 
