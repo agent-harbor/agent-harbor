@@ -6783,8 +6783,34 @@ fn create_task_card_view_models(
 }
 
 fn format_title_from_execution(task: &TaskExecution) -> String {
-    // For executed tasks, we might want to generate a title from the repository/branch
-    // or use some other logic. For now, use a generic title.
+    let total_sessions = task.agents.iter().map(|agent| agent.count).sum::<usize>();
+
+    if total_sessions == 2
+        && task.agents.len() == 2
+        && task.agents.iter().all(|agent| agent.count == 1)
+    {
+        let left = task.agents[0].display_name();
+        let right = task.agents[1].display_name();
+        return format!("Arena: {} vs {}", left, right);
+    }
+
+    if total_sessions > 1 {
+        let label = task
+            .agents
+            .iter()
+            .map(|agent| {
+                let name = agent.display_name();
+                if agent.count == 1 {
+                    name
+                } else {
+                    format!("{}×{}", name, agent.count)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("Multi-agent: {}", label);
+    }
+
     format!("Task {}", task.id)
 }
 
