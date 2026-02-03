@@ -155,6 +155,12 @@ fn run_provider_matrix(provider: String) -> Result<()> {
                     return Ok(());
                 }
             }
+            Transport::FSKit => {
+                // FSKit transport is not yet implemented (M1 pending).
+                // When selected, log and return early.
+                info!("AgentFS FSKit transport not yet implemented");
+                return Ok(());
+            }
         }
     }
 
