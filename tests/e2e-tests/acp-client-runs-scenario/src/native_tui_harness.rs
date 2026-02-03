@@ -639,8 +639,14 @@ impl NativeTuiHarness {
 
         debug!("Created watcher for agent type: {:?}", agent_type);
 
-        // Start watching (from end to only get new events)
-        let rx = watcher.start(true).await.context("Failed to start session watcher")?;
+        // Start watching from the beginning of the session file, not from the end.
+        // This is safe because we only watch session files created after agent_spawned_at
+        // (filtered in find_newest_session_file), so we won't pick up stale events from
+        // previous runs. Reading from the beginning is necessary because agents like
+        // OpenCode using `opencode run` may complete the entire interaction before the
+        // watcher starts (within the 3s settle delay in send_prompt), so their events
+        // are already written to the session file by the time we begin watching.
+        let rx = watcher.start(false).await.context("Failed to start session watcher")?;
 
         *self.session_watcher.lock().unwrap() = Some(watcher);
         *self.event_rx.lock().await = Some(rx);
