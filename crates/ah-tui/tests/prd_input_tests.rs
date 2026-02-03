@@ -439,21 +439,21 @@ mod keyboard {
         vm.handle_key_event(tab_event);
         assert_eq!(
             vm.draft_cards[0].focus_element,
-            CardFocusElement::RepositorySelector
+            CardFocusElement::ArenaModeButton
         );
 
         let tab_event2 = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
         vm.handle_key_event(tab_event2);
         assert_eq!(
             vm.draft_cards[0].focus_element,
-            CardFocusElement::BranchSelector
+            CardFocusElement::RepositorySelector
         );
 
         let back_tab_event = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
         vm.handle_key_event(back_tab_event);
         assert_eq!(
             vm.draft_cards[0].focus_element,
-            CardFocusElement::RepositorySelector
+            CardFocusElement::ArenaModeButton
         );
     }
 
@@ -471,7 +471,16 @@ mod keyboard {
         // Initial state: TaskDescription (textarea)
         let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
 
-        // Tab 1: RepositorySelector
+        // Tab 1: ArenaModeButton
+        expect_screen_redraw(&mut vm, "pressing Tab to focus ArenaModeButton", |vm| {
+            assert!(vm.handle_key_event(tab));
+        });
+        assert_eq!(
+            vm.draft_cards[0].focus_element,
+            CardFocusElement::ArenaModeButton
+        );
+
+        // Tab 2: RepositorySelector
         expect_screen_redraw(&mut vm, "pressing Tab to focus RepositorySelector", |vm| {
             assert!(vm.handle_key_event(tab));
         });
@@ -480,7 +489,7 @@ mod keyboard {
             CardFocusElement::RepositorySelector
         );
 
-        // Tab 2: BranchSelector
+        // Tab 3: BranchSelector
         expect_screen_redraw(&mut vm, "pressing Tab to focus BranchSelector", |vm| {
             assert!(vm.handle_key_event(tab));
         });
@@ -489,7 +498,7 @@ mod keyboard {
             CardFocusElement::BranchSelector
         );
 
-        // Tab 3: ModelSelector
+        // Tab 4: ModelSelector
         expect_screen_redraw(&mut vm, "pressing Tab to focus ModelSelector", |vm| {
             assert!(vm.handle_key_event(tab));
         });
@@ -498,13 +507,13 @@ mod keyboard {
             CardFocusElement::ModelSelector
         );
 
-        // Tab 4: GoButton
+        // Tab 5: GoButton
         expect_screen_redraw(&mut vm, "pressing Tab to focus GoButton", |vm| {
             assert!(vm.handle_key_event(tab));
         });
         assert_eq!(vm.draft_cards[0].focus_element, CardFocusElement::GoButton);
 
-        // Tab 5: AdvancedOptionsButton
+        // Tab 6: AdvancedOptionsButton
         expect_screen_redraw(
             &mut vm,
             "pressing Tab to focus AdvancedOptionsButton",
@@ -517,7 +526,7 @@ mod keyboard {
             CardFocusElement::AdvancedOptionsButton
         );
 
-        // Tab 6: Wrap around to TaskDescription
+        // Tab 7: Wrap around to TaskDescription
         expect_screen_redraw(
             &mut vm,
             "pressing Tab to wrap around to TaskDescription",
@@ -587,6 +596,19 @@ mod keyboard {
             CardFocusElement::RepositorySelector
         );
 
+        // Shift+Tab: ArenaModeButton
+        expect_screen_redraw(
+            &mut vm,
+            "pressing Shift+Tab to focus ArenaModeButton",
+            |vm| {
+                assert!(vm.handle_key_event(shift_tab));
+            },
+        );
+        assert_eq!(
+            vm.draft_cards[0].focus_element,
+            CardFocusElement::ArenaModeButton
+        );
+
         // Shift+Tab: Wrap around to TaskDescription
         expect_screen_redraw(
             &mut vm,
@@ -603,10 +625,23 @@ mod keyboard {
         // Test RIGHT arrow navigation (same as TAB)
         let right_arrow = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
 
-        // Currently at TaskDescription, Right arrow should go to RepositorySelector
+        // Currently at TaskDescription, Right arrow should go to ArenaModeButton
         expect_screen_redraw(
             &mut vm,
-            "pressing Tab arrow to focus RepositorySelector",
+            "pressing Tab arrow to focus ArenaModeButton",
+            |vm| {
+                assert!(vm.handle_key_event(right_arrow));
+            },
+        );
+        assert_eq!(
+            vm.draft_cards[0].focus_element,
+            CardFocusElement::ArenaModeButton
+        );
+
+        // Right arrow: RepositorySelector
+        expect_screen_redraw(
+            &mut vm,
+            "pressing Right arrow to focus RepositorySelector",
             |vm| {
                 assert!(vm.handle_key_event(right_arrow));
             },
@@ -690,10 +725,23 @@ mod keyboard {
             CardFocusElement::RepositorySelector
         );
 
-        // Left arrow: Wrap around to GoButton
+        // Left arrow: ArenaModeButton
         expect_screen_redraw(
             &mut vm,
-            "pressing Left arrow to go back to TaskDescription",
+            "pressing Left arrow to focus ArenaModeButton",
+            |vm| {
+                assert!(vm.handle_key_event(left_arrow));
+            },
+        );
+        assert_eq!(
+            vm.draft_cards[0].focus_element,
+            CardFocusElement::ArenaModeButton
+        );
+
+        // Left arrow: Wrap around to TaskDescription
+        expect_screen_redraw(
+            &mut vm,
+            "pressing Left arrow to wrap around to TaskDescription",
             |vm| {
                 assert!(vm.handle_key_event(left_arrow));
             },
@@ -1586,6 +1634,12 @@ mod mouse {
         // Initial state: focused on TaskDescription
         if let Some(card) = vm.draft_cards.first() {
             assert_eq!(card.focus_element, CardFocusElement::TaskDescription);
+        }
+
+        // TAB to ArenaModeButton
+        send_key(&mut vm, KeyCode::Tab, KeyModifiers::empty());
+        if let Some(card) = vm.draft_cards.first() {
+            assert_eq!(card.focus_element, CardFocusElement::ArenaModeButton);
         }
 
         // TAB to RepositorySelector

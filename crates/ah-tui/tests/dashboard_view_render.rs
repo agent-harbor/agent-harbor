@@ -53,6 +53,9 @@ fn create_test_draft_card() -> TaskEntryViewModel {
             display_name: Some("Claude Sonnet".to_string()),
             acp_stdio_launch_command: None,
         }],
+        arena_mode_enabled: false,
+        arena_mode_available: false,
+        arena_opponent: None,
         created_at: "2025-01-15T14:00:00Z".to_string(),
         height: 10,
         controls: TaskEntryControlsViewModel {

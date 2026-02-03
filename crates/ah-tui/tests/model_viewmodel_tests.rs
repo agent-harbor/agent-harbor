@@ -133,7 +133,13 @@ mod viewmodel_tests {
         assert!(vm.focus_next_control());
         // Global focus should remain on the draft task
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
-        // But internal focus should move to RepositorySelector
+        // But internal focus should move to ArenaModeButton
+        if let Some(card) = vm.draft_cards.first() {
+            assert_eq!(card.focus_element, CardFocusElement::ArenaModeButton);
+        }
+
+        assert!(vm.focus_next_control());
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
         if let Some(card) = vm.draft_cards.first() {
             assert_eq!(card.focus_element, CardFocusElement::RepositorySelector);
         }
@@ -213,6 +219,12 @@ mod viewmodel_tests {
         }
 
         // Next shift+tab should cycle back to TaskDescription
+        assert!(vm.focus_previous_control());
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
+        if let Some(card) = vm.draft_cards.first() {
+            assert_eq!(card.focus_element, CardFocusElement::ArenaModeButton);
+        }
+
         assert!(vm.focus_previous_control());
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
         if let Some(card) = vm.draft_cards.first() {

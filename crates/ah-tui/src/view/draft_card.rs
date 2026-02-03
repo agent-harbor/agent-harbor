@@ -48,6 +48,7 @@ fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: ratatui::st
 #[derive(Debug, Clone, Copy)]
 pub struct DraftCardLayout {
     pub textarea: Rect,
+    pub arena_mode_button: Rect,
     pub repository_button: Rect,
     pub branch_button: Rect,
     pub model_button: Rect,
@@ -144,6 +145,17 @@ fn build_control_box(segments: &[ControlSegment], border_style: Style) -> Contro
 fn build_models_label(card: &TaskEntryViewModel) -> String {
     if card.selected_agents.is_empty() {
         "🤖 AGENTS".to_string()
+    } else if card.arena_mode_enabled {
+        let primary = card.selected_agents.first().expect("non-empty checked above");
+        if let Some(opponent) = card.arena_opponent.as_ref() {
+            format!(
+                "🤖 {} vs {}",
+                primary.display_name(),
+                opponent.display_name()
+            )
+        } else {
+            format!("🤖 {}", primary.display_name())
+        }
     } else {
         let parts: Vec<String> = card
             .selected_agents
@@ -164,13 +176,41 @@ fn build_left_segments(
     card: &TaskEntryViewModel,
     theme: &Theme,
     is_selected: bool,
-) -> (Vec<ControlSegment>, Option<usize>, Option<usize>, usize) {
+) -> (
+    Vec<ControlSegment>,
+    usize,
+    Option<usize>,
+    Option<usize>,
+    usize,
+) {
     let has_enumerators =
         card.repositories_enumerator.is_some() && card.branches_enumerator.is_some();
 
     let mut segments = Vec::new();
+    let arena_idx = segments.len();
     let mut repo_idx = None;
     let mut branch_idx = None;
+
+    let arena_style = {
+        let base_color = if !card.arena_mode_available {
+            theme.dim_text
+        } else if card.arena_mode_enabled {
+            theme.accent
+        } else {
+            theme.primary
+        };
+
+        if is_selected && matches!(card.focus_element, CardFocusElement::ArenaModeButton) {
+            Style::default().fg(brighten_color(base_color)).add_modifier(Modifier::BOLD)
+        } else {
+            let mut style = Style::default().fg(base_color);
+            if BOLD_UNSELECTED_BUTTONS {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            style
+        }
+    };
+    segments.push(ControlSegment::new(" ⚔ ARENA ", arena_style));
 
     if has_enumerators {
         let repo_label = if card.repository.is_empty() {
@@ -240,7 +280,7 @@ fn build_left_segments(
         model_style,
     ));
 
-    (segments, repo_idx, branch_idx, model_idx)
+    (segments, arena_idx, repo_idx, branch_idx, model_idx)
 }
 
 fn build_right_segments(
@@ -293,6 +333,7 @@ pub fn render_draft_card(
     if area.height < min_height {
         return DraftCardLayout {
             textarea: area,
+            arena_mode_button: Rect::default(),
             repository_button: Rect::default(),
             branch_button: Rect::default(),
             model_button: Rect::default(),
@@ -389,7 +430,7 @@ pub fn render_draft_card(
     frame.render_widget(&card.description, content_area);
 
     // Floating control boxes
-    let (left_segments, repo_idx, branch_idx, model_idx) =
+    let (left_segments, arena_idx, repo_idx, branch_idx, model_idx) =
         build_left_segments(card, theme, is_selected);
     let left_box = build_control_box(&left_segments, border_style);
 
@@ -452,6 +493,13 @@ pub fn render_draft_card(
     let buttons_y = bottom_area.y + 1;
     let left_box_start_x = area.x + pad_left as u16 + 2; // after "╰─"
 
+    let arena_mode_button = Rect {
+        x: left_box_start_x + left_box.segment_offsets[arena_idx] as u16,
+        y: buttons_y,
+        width: left_box.segment_widths[arena_idx] as u16,
+        height: 1,
+    };
+
     let repository_button = repo_idx
         .map(|idx| Rect {
             x: left_box_start_x + left_box.segment_offsets[idx] as u16,
@@ -499,6 +547,7 @@ pub fn render_draft_card(
 
     DraftCardLayout {
         textarea: content_area,
+        arena_mode_button,
         repository_button,
         branch_button,
         model_button,

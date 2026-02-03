@@ -57,6 +57,7 @@
 
 pub mod agent_session_model;
 pub mod agents_selector_model;
+pub mod arena;
 pub mod autocomplete;
 pub mod dashboard_model;
 pub mod input;

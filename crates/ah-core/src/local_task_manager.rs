@@ -922,11 +922,13 @@ where
                 let agent_cmd_args = match self.agent_executor.get_agent_command_with_options(
                     &params,
                     model,
-                    &session_id,
-                    Some(&current_dir),
-                    snapshot_id.clone(),
-                    task_manager_socket_path.as_deref(),
-                    None,
+                    crate::agent_executor::AgentCommandContext {
+                        session_id: &session_id,
+                        cwd: Some(&current_dir),
+                        snapshot_id: snapshot_id.clone(),
+                        task_manager_socket_path: task_manager_socket_path.as_deref(),
+                        session_socket_path: None,
+                    },
                 ) {
                     Ok(cmd) => cmd,
                     Err(e) => {
@@ -1391,11 +1393,13 @@ where
                 let agent_cmd_args = match self.agent_executor.get_agent_command_with_options(
                     params,
                     model,
-                    &session_id,
-                    Some(&current_dir),
-                    snapshot_id.clone(),
-                    task_manager_socket_path.as_deref(),
-                    None,
+                    crate::agent_executor::AgentCommandContext {
+                        session_id: &session_id,
+                        cwd: Some(&current_dir),
+                        snapshot_id: snapshot_id.clone(),
+                        task_manager_socket_path: task_manager_socket_path.as_deref(),
+                        session_socket_path: None,
+                    },
                 ) {
                     Ok(cmd) => cmd,
                     Err(err) => {
@@ -1724,6 +1728,11 @@ pub type LocalTaskManager = GenericLocalTaskManager<Box<dyn Multiplexer + Send +
 mod tests {
     use super::{PtyLineExtractor, expand_user_shell_template, resolve_user_shell};
     use crate::agent_executor::AgentExecutor;
+    use crate::task_manager::TaskManager;
+    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use ah_mux_core::{
+        CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
+    };
     use std::io::Write;
     use std::path::PathBuf;
     use std::time::SystemTime;
@@ -1877,6 +1886,153 @@ mod tests {
         assert!(
             complex.contains("'\\''"),
             "escaped string should include a quote-escape sequence"
+        );
+    }
+
+    #[test]
+    fn launch_commands_render_per_model_agent_and_model() {
+        let mut log = TestLog::new("launch_commands_render_per_model_agent_and_model");
+
+        #[derive(Clone)]
+        struct DummyMultiplexer;
+
+        impl Multiplexer for DummyMultiplexer {
+            fn id(&self) -> &'static str {
+                "dummy"
+            }
+
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            fn version(&self) -> Option<String> {
+                Some("dummy".to_string())
+            }
+
+            fn open_window(&self, _opts: &WindowOptions) -> Result<WindowId, MuxError> {
+                Err(MuxError::NotAvailable("dummy"))
+            }
+
+            fn split_pane(
+                &self,
+                _window: Option<&WindowId>,
+                _target: Option<&PaneId>,
+                _dir: SplitDirection,
+                _percent: Option<u8>,
+                _opts: &CommandOptions,
+                _initial_cmd: Option<&str>,
+            ) -> Result<PaneId, MuxError> {
+                Err(MuxError::NotAvailable("dummy"))
+            }
+
+            fn run_command(
+                &self,
+                _pane: &PaneId,
+                _cmd: &str,
+                _opts: &CommandOptions,
+            ) -> Result<(), MuxError> {
+                Err(MuxError::NotAvailable("dummy"))
+            }
+
+            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
+                Err(MuxError::NotAvailable("dummy"))
+            }
+
+            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
+                Err(MuxError::NotAvailable("dummy"))
+            }
+
+            fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
+                Ok(Vec::new())
+            }
+
+            fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                recording_disabled: false,
+            },
+            DummyMultiplexer,
+            None,
+        )
+        .expect("create local task manager");
+
+        let cwd = std::env::current_dir().expect("current_dir");
+        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
+            repository: cwd.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+        };
+
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(starting_point)
+            .working_copy_mode(crate::WorkingCopyMode::InPlace)
+            .description("arena test".to_string())
+            .agents(vec![
+                AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-5".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                },
+                AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Claude,
+                        version: "latest".to_string(),
+                    },
+                    model: "sonnet".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                },
+            ])
+            .agent_type(AgentSoftware::Codex)
+            .split_mode(ah_mux_core::SplitMode::None)
+            .focus(false)
+            .record(false)
+            .task_id("arena-test".to_string())
+            .build()
+            .expect("build params");
+
+        let commands = manager.launch_commands(&params);
+        let _ = writeln!(log.file, "commands: {commands:#?}");
+
+        assert_eq!(
+            commands.len(),
+            2,
+            "expected 2 commands, got {}",
+            commands.len()
+        );
+
+        assert!(
+            commands[0].command.contains("--agent codex"),
+            "command[0] should use codex agent: {}",
+            commands[0].command
+        );
+        assert!(
+            commands[0].command.contains("--model gpt-5"),
+            "command[0] should use gpt-5 model: {}",
+            commands[0].command
+        );
+
+        assert!(
+            commands[1].command.contains("--agent claude"),
+            "command[1] should use claude agent: {}",
+            commands[1].command
+        );
+        assert!(
+            commands[1].command.contains("--model sonnet"),
+            "command[1] should use sonnet model: {}",
+            commands[1].command
         );
     }
 }

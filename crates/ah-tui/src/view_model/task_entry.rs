@@ -111,6 +111,7 @@ pub static DRAFT_TEXT_EDITING_MODE: crate::view_model::input::InputMinorMode =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardFocusElement {
     TaskDescription,
+    ArenaModeButton,
     RepositorySelector,
     BranchSelector,
     ModelSelector,
@@ -150,7 +151,14 @@ pub struct TaskEntryViewModel {
     pub repository: String,                // Repository name
     pub branch: String,                    // Branch name
     pub selected_agents: Vec<AgentChoice>, // Selected agents
-    pub created_at: String,                // Creation timestamp
+    /// When enabled, launching this draft runs in "arena mode" (two agents side-by-side).
+    pub arena_mode_enabled: bool,
+    /// Whether arena mode is currently available for this draft.
+    /// This is computed by the ViewModel based on connected/available agents.
+    pub arena_mode_available: bool,
+    /// Auto-selected opponent agent for arena mode (different subscription/provider).
+    pub arena_opponent: Option<AgentChoice>,
+    pub created_at: String, // Creation timestamp
     pub height: u16,
     pub controls: TaskEntryControlsViewModel,
     pub save_state: DraftSaveState,
@@ -236,6 +244,10 @@ impl TaskEntryViewModel {
                 }
                 CardFocusElement::ModelSelector => {
                     // This should be handled at the dashboard level by opening the model modal
+                    return KeyboardOperationResult::NotHandled;
+                }
+                CardFocusElement::ArenaModeButton => {
+                    // This should be handled at the dashboard level (requires access to available agents).
                     return KeyboardOperationResult::NotHandled;
                 }
                 CardFocusElement::GoButton => {
