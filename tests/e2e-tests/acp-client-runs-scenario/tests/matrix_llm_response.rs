@@ -23,6 +23,7 @@ use acp_client_runs_scenario::test_event_matcher::TestEventMatcher;
 use acp_client_runs_scenario::test_harness::TestHarness;
 use ah_scenario_format::Scenario;
 use anyhow::Result;
+use ci_skip_tracker::skip_if_path_missing;
 use serial_test::serial;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -66,10 +67,7 @@ async fn test_llm_response_text_via_local_harness() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("event-types").join("llm-response-text.yaml");
 
-    if !scenario_path.exists() {
-        info!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file");
 
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
         .working_dir(temp_dir.path().to_path_buf())
@@ -146,10 +144,7 @@ async fn test_llm_response_thinking_via_local_harness() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("event-types").join("llm-response-thinking.yaml");
 
-    if !scenario_path.exists() {
-        info!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file");
 
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
         .working_dir(temp_dir.path().to_path_buf())
@@ -240,10 +235,7 @@ async fn test_llm_response_combined_events() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("event-types").join("llm-response-thinking.yaml");
 
-    if !scenario_path.exists() {
-        info!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file");
 
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
         .working_dir(temp_dir.path().to_path_buf())

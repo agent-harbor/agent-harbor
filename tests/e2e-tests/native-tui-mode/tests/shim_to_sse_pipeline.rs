@@ -27,6 +27,7 @@ use native_tui_mode::orchestrator::{OrchestratorConfig, TestEvent, TestOrchestra
 use native_tui_mode::{init_test_tracing, platform, setup_test_path};
 
 use anyhow::Result;
+use ci_skip_tracker::skip;
 use std::time::Duration;
 use tempfile::TempDir;
 use tracing::info;
@@ -35,8 +36,7 @@ use tracing::info;
 macro_rules! skip_if_unsupported {
     () => {
         if !platform::supports_shim_injection() {
-            eprintln!("SKIP: Shim injection not supported on this platform");
-            return Ok(());
+            skip!("Shim injection not supported on this platform");
         }
     };
 }

@@ -12,6 +12,7 @@
 
 use acp_client_runs_scenario::rest_task_harness::RestTaskHarnessBuilder;
 use acp_client_runs_scenario::test_harness::TestHarness;
+use ci_skip_tracker::skip_void;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -37,8 +38,7 @@ async fn test_rest_task_harness_simple_text() {
 
     // Skip if scenario doesn't exist
     if !scenario_path.exists() {
-        tracing::info!("SKIP: Scenario file not found");
-        return;
+        skip_void!("Scenario file not found");
     }
 
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
@@ -82,8 +82,7 @@ async fn test_rest_task_harness_tool_call() {
 
     // Skip if scenario doesn't exist
     if !scenario_path.exists() {
-        tracing::info!("SKIP: Scenario file not found");
-        return;
+        skip_void!("Scenario file not found");
     }
 
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
@@ -127,8 +126,7 @@ async fn test_rest_server_spawning() {
 
     // Skip if scenario doesn't exist
     if !scenario_path.exists() {
-        tracing::info!("SKIP: Scenario file not found");
-        return;
+        skip_void!("Scenario file not found");
     }
 
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)

@@ -34,6 +34,7 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use anyhow::Result;
+use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_path_missing};
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -61,16 +62,6 @@ fn scenarios_dir() -> PathBuf {
         .unwrap()
         .join("tests")
         .join("scenarios")
-}
-
-/// Check if the OpenCode binary is available
-fn is_opencode_available() -> bool {
-    which::which("opencode-local").is_ok()
-}
-
-/// Check if the LLM API proxy binary is available
-fn is_proxy_available() -> bool {
-    which::which("llm-api-proxy").is_ok()
 }
 
 // =============================================================================
@@ -114,27 +105,16 @@ async fn test_opencode_native_tui_e2e() -> Result<()> {
 
     // Skip on non-Unix (no PTY support)
     if !cfg!(unix) {
-        info!("SKIP: PTY support requires Unix-like platform");
-        return Ok(());
+        skip!("PTY support requires Unix-like platform");
     }
 
-    // Skip if binaries not available
-    if !is_proxy_available() {
-        info!("SKIP: llm-api-proxy binary not available");
-        return Ok(());
-    }
-
-    if !is_opencode_available() {
-        info!("SKIP: opencode-local binary not available");
-        return Ok(());
-    }
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
 
     // Check scenario
     let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    if !scenario_path.exists() {
-        info!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
 
     info!("Using scenario: {}", scenario_path.display());
 
@@ -154,11 +134,10 @@ async fn test_opencode_native_tui_e2e() -> Result<()> {
     let mut harness = match harness_result {
         Ok(h) => h,
         Err(e) => {
-            info!(
-                "SKIP: NativeTuiHarness creation failed (expected in some environments): {}",
+            skip!(&format!(
+                "NativeTuiHarness creation failed (expected in some environments): {}",
                 e
-            );
-            return Ok(());
+            ));
         }
     };
 
@@ -174,12 +153,11 @@ async fn test_opencode_native_tui_e2e() -> Result<()> {
                 || err_msg.contains("session file")
                 || err_msg.contains("SessionWatcher")
             {
-                info!(
-                    "SKIP: NativeTuiHarness session watcher setup failed (expected): {}",
-                    e
-                );
                 harness.cleanup().await.ok();
-                return Ok(());
+                skip!(&format!(
+                    "Session watcher setup failed (expected in some environments): {}",
+                    e
+                ));
             }
             harness.cleanup().await.ok();
             return Err(e);
@@ -258,14 +236,12 @@ async fn test_opencode_native_tui_session_file() -> Result<()> {
 
     // Skip on non-Unix (no PTY support)
     if !cfg!(unix) {
-        info!("SKIP: PTY support requires Unix-like platform");
-        return Ok(());
+        skip!("PTY support requires Unix-like platform");
     }
 
-    if !is_proxy_available() || !is_opencode_available() {
-        info!("SKIP: Required binaries not available");
-        return Ok(());
-    }
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
 
     // OpenCode session directory
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
@@ -355,15 +331,11 @@ async fn test_opencode_native_tui_output_capture() -> Result<()> {
 
     // Skip on non-Unix
     if !cfg!(unix) {
-        info!("SKIP: PTY support requires Unix-like platform");
-        return Ok(());
+        skip!("PTY support requires Unix-like platform");
     }
 
     let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    if !scenario_path.exists() {
-        info!("SKIP: Scenario file not found");
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
 
     let temp_dir = TempDir::new()?;
 
@@ -420,20 +392,15 @@ async fn test_opencode_native_tui_tool_execution() -> Result<()> {
 
     // Skip on non-Unix
     if !cfg!(unix) {
-        info!("SKIP: PTY support requires Unix-like platform");
-        return Ok(());
+        skip!("PTY support requires Unix-like platform");
     }
 
-    if !is_proxy_available() || !is_opencode_available() {
-        info!("SKIP: Required binaries not available");
-        return Ok(());
-    }
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
 
     let scenario_path = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");
-    if !scenario_path.exists() {
-        info!("SKIP: Scenario file not found");
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Multi-tool scenario file not found");
 
     let temp_dir = TempDir::new()?;
 
@@ -452,11 +419,10 @@ async fn test_opencode_native_tui_tool_execution() -> Result<()> {
     let mut harness = match harness_result {
         Ok(h) => h,
         Err(e) => {
-            info!(
-                "SKIP: NativeTuiHarness creation failed (expected in some environments): {}",
+            skip!(&format!(
+                "NativeTuiHarness creation failed (expected in some environments): {}",
                 e
-            );
-            return Ok(());
+            ));
         }
     };
 
@@ -473,12 +439,11 @@ async fn test_opencode_native_tui_tool_execution() -> Result<()> {
                     || err_msg.contains("session file")
                     || err_msg.contains("SessionWatcher")
                 {
-                    info!(
-                        "SKIP: NativeTuiHarness session watcher setup failed (expected): {}",
-                        e
-                    );
                     harness.cleanup().await.ok();
-                    return Ok(());
+                    skip!(&format!(
+                        "Session watcher setup failed (expected in some environments): {}",
+                        e
+                    ));
                 }
                 harness.cleanup().await.ok();
                 return Err(e);

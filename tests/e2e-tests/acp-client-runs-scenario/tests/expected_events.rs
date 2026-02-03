@@ -41,6 +41,7 @@ use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_core::expected_events::{ApiFormat, ExpectedEvent, ExpectedEventTimeline};
 use ah_core::expected_events_client::{ExpectedEventsClient, ExpectedEventsClientError};
 use anyhow::{Context, Result};
+use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_path_missing};
 use llm_api_proxy::ExpectedEventData;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -73,16 +74,6 @@ fn scenarios_dir() -> PathBuf {
         .unwrap()
         .join("tests")
         .join("scenarios")
-}
-
-/// Check if llm-api-proxy binary is available
-async fn check_proxy_available() -> Result<()> {
-    let check = Command::new("llm-api-proxy").arg("--version").output().await;
-
-    if check.is_err() {
-        anyhow::bail!("llm-api-proxy binary not available");
-    }
-    Ok(())
 }
 
 /// Spawn a proxy in test-server mode (backend mock).
@@ -411,20 +402,11 @@ async fn e2e_proxy_chain_expected_events_simple() -> Result<()> {
     info!("Test: e2e_proxy_chain_expected_events_simple");
 
     // Check binary availability
-    if let Err(e) = check_proxy_available().await {
-        info!("Skipping test - proxy binary not available: {}", e);
-        return Ok(());
-    }
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     // Get scenario file for simple tool use
     let scenario_file = scenarios_dir().join("e2e").join("expected_events_simple.yaml");
-    if !scenario_file.exists() {
-        info!(
-            "Skipping test - scenario file not found: {}",
-            scenario_file.display()
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_file, "Scenario file not found");
 
     // Create temp directory for notification socket
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -560,20 +542,11 @@ async fn e2e_proxy_chain_expected_events_multi_tool() -> Result<()> {
     info!("Test: e2e_proxy_chain_expected_events_multi_tool");
 
     // Check binary availability
-    if let Err(e) = check_proxy_available().await {
-        info!("Skipping test - proxy binary not available: {}", e);
-        return Ok(());
-    }
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     // Get scenario file for multi-tool use
     let scenario_file = scenarios_dir().join("e2e").join("expected_events_multi_tool.yaml");
-    if !scenario_file.exists() {
-        info!(
-            "Skipping test - scenario file not found: {}",
-            scenario_file.display()
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_file, "Scenario file not found");
 
     // Create temp directory for notification socket
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -695,20 +668,11 @@ async fn e2e_proxy_chain_expected_events_cross_style() -> Result<()> {
     info!("Test: e2e_proxy_chain_expected_events_cross_style");
 
     // Check binary availability
-    if let Err(e) = check_proxy_available().await {
-        info!("Skipping test - proxy binary not available: {}", e);
-        return Ok(());
-    }
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     // Get scenario file
     let scenario_file = scenarios_dir().join("e2e").join("expected_events_cross_style.yaml");
-    if !scenario_file.exists() {
-        info!(
-            "Skipping test - scenario file not found: {}",
-            scenario_file.display()
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_file, "Scenario file not found");
 
     // Create temp directory for notification socket
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -853,20 +817,11 @@ async fn e2e_expected_events_taskmanager_integration() -> Result<()> {
     info!("Test: e2e_expected_events_taskmanager_integration");
 
     // Check binary availability
-    if let Err(e) = check_proxy_available().await {
-        info!("Skipping test - proxy binary not available: {}", e);
-        return Ok(());
-    }
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     // Get scenario file
     let scenario_file = scenarios_dir().join("e2e").join("expected_events_integration.yaml");
-    if !scenario_file.exists() {
-        info!(
-            "Skipping test - scenario file not found: {}",
-            scenario_file.display()
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_file, "Scenario file not found");
 
     // Create temp directory for notification socket
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;

@@ -31,6 +31,7 @@
 use acp_client_runs_scenario::rest_task_harness::RestTaskHarnessBuilder;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use anyhow::{Context, Result};
+use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_path_missing};
 use serial_test::serial;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -61,24 +62,6 @@ fn scenarios_dir() -> PathBuf {
         .join("scenarios")
 }
 
-/// Check if mock-agent binary is available
-async fn check_mock_agent_available() -> Result<()> {
-    let check = tokio::process::Command::new("mock-agent").arg("--help").output().await;
-
-    match check {
-        Ok(output) if output.status.success() => Ok(()),
-        Ok(output) => {
-            anyhow::bail!(
-                "mock-agent exited with error: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-        }
-        Err(e) => {
-            anyhow::bail!("mock-agent binary not available: {}", e)
-        }
-    }
-}
-
 /// M4 Test 1: File Read Execution Verification
 ///
 /// This test verifies that the RestTaskHarness correctly executes file read operations:
@@ -103,23 +86,11 @@ async fn test_rest_harness_file_read_execution() -> Result<()> {
     info!("Test: test_rest_harness_file_read_execution (M4)");
 
     // Check if mock-agent is available
-    if let Err(e) = check_mock_agent_available().await {
-        info!(
-            "Skipping test - mock-agent not available: {}. This is expected in some test environments.",
-            e
-        );
-        return Ok(());
-    }
+    skip_if_binary_unavailable!("mock-agent", "M4 tests require mock-agent");
 
     // Get scenario file
     let scenario_path = scenarios_dir().join("e2e").join("tool_execution_file_read.yaml");
-    if !scenario_path.exists() {
-        info!(
-            "Skipping test - scenario file not found: {}",
-            scenario_path.display()
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file");
     info!("Using scenario: {}", scenario_path.display());
 
     // Create temporary working directory
@@ -255,23 +226,11 @@ async fn test_rest_harness_file_write_execution() -> Result<()> {
     info!("Test: test_rest_harness_file_write_execution (M4)");
 
     // Check if mock-agent is available
-    if let Err(e) = check_mock_agent_available().await {
-        info!(
-            "Skipping test - mock-agent not available: {}. This is expected in some test environments.",
-            e
-        );
-        return Ok(());
-    }
+    skip_if_binary_unavailable!("mock-agent", "M4 tests require mock-agent");
 
     // Get scenario file
     let scenario_path = scenarios_dir().join("e2e").join("tool_execution_file_write.yaml");
-    if !scenario_path.exists() {
-        info!(
-            "Skipping test - scenario file not found: {}",
-            scenario_path.display()
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file");
     info!("Using scenario: {}", scenario_path.display());
 
     // Create temporary working directory
@@ -406,23 +365,11 @@ async fn test_rest_harness_terminal_execution() -> Result<()> {
     info!("Test: test_rest_harness_terminal_execution (M4)");
 
     // Check if mock-agent is available
-    if let Err(e) = check_mock_agent_available().await {
-        info!(
-            "Skipping test - mock-agent not available: {}. This is expected in some test environments.",
-            e
-        );
-        return Ok(());
-    }
+    skip_if_binary_unavailable!("mock-agent", "M4 tests require mock-agent");
 
     // Get scenario file
     let scenario_path = scenarios_dir().join("e2e").join("tool_execution_terminal.yaml");
-    if !scenario_path.exists() {
-        info!(
-            "Skipping test - scenario file not found: {}",
-            scenario_path.display()
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file");
     info!("Using scenario: {}", scenario_path.display());
 
     // Create temporary working directory
@@ -555,23 +502,11 @@ async fn test_rest_harness_event_content() -> Result<()> {
     info!("Test: test_rest_harness_event_content (M4)");
 
     // Check if mock-agent is available
-    if let Err(e) = check_mock_agent_available().await {
-        info!(
-            "Skipping test - mock-agent not available: {}. This is expected in some test environments.",
-            e
-        );
-        return Ok(());
-    }
+    skip_if_binary_unavailable!("mock-agent", "M4 tests require mock-agent");
 
     // Get scenario file - use simple_text as it should always work
     let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
-    if !scenario_path.exists() {
-        info!(
-            "Skipping test - scenario file not found: {}",
-            scenario_path.display()
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file");
     info!("Using scenario: {}", scenario_path.display());
 
     // Create temporary working directory

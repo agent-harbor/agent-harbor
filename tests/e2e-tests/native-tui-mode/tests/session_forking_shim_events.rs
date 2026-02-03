@@ -37,6 +37,7 @@ use ah_core::observed_events::{AgentType, ObservedEventKind, SessionMetadata};
 use ah_core::shim_event_adapter::ShimEventAdapter;
 
 use anyhow::Result;
+use ci_skip_tracker::skip;
 use std::path::PathBuf;
 use tempfile::TempDir;
 use tracing::info;
@@ -45,8 +46,7 @@ use tracing::info;
 macro_rules! skip_if_unsupported {
     () => {
         if !platform::supports_shim_injection() {
-            eprintln!("SKIP: Shim injection not supported on this platform");
-            return Ok(());
+            skip!("Shim injection not supported on this platform");
         }
     };
 }
