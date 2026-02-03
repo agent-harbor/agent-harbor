@@ -163,7 +163,9 @@ fn generate_inode(branch_id: BranchId, path: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = DefaultHasher::new();
-    path.as_os_str().as_bytes().hash(&mut hasher);
+    // On Unix (including macOS), OsStr is just bytes, so we can use to_string_lossy
+    // or hash the Path itself which implements Hash
+    path.hash(&mut hasher);
     let path_hash = hasher.finish();
 
     branch_id.0.rotate_left(32) ^ path_hash

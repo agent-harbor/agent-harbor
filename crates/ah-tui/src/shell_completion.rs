@@ -7,9 +7,10 @@
 //! detect the user's active shell and ask that shell for completion
 //! candidates in a controlled, time-limited manner.
 
+use std::path::Path;
+
 #[cfg(target_os = "linux")]
 use std::fs;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
