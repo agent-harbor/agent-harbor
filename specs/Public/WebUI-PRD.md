@@ -190,17 +190,20 @@ Accessed via an Options button, the Advanced Options Modal provides:
 The task description supports context-aware autocomplete following the TUI specification:
 
 **Triggers:**
+
 - **Files (`@`)**: Fuzzy search of repository files
 - **Workflows (`/`)**: Available workflows from `.agents/workflows/`
 - **Workspace terms**: Automatic suggestions from repository tokens
 
 **Visual Presentation:**
+
 - **Popup menu**: Vertical list of ranked suggestions below cursor
 - **Ghost text**: Inline suggestions displayed ahead of cursor (dimmed)
 - **Immediate opening**: Opens on trigger character with cached results
 - **Live updates**: Refreshes when background indexing completes
 
 **Interaction:**
+
 - **Tab**: Accept shared continuation or shortest completion
 - **Arrow Down/Up**: Navigate suggestions
 - **Enter**: Accept selected suggestion
@@ -208,14 +211,14 @@ The task description supports context-aware autocomplete following the TUI speci
 
 ##### Task Launch Keyboard Shortcuts
 
-| Action | Shortcut |
-|--------|----------|
-| Launch task | Enter (in text area) |
-| New line | Shift+Enter |
-| Open options | Ctrl+Shift+O / Cmd+Shift+O |
-| Next field | Tab |
-| Previous field | Shift+Tab |
-| Dismiss | Escape |
+| Action         | Shortcut                   |
+| -------------- | -------------------------- |
+| Launch task    | Enter (in text area)       |
+| New line       | Shift+Enter                |
+| Open options   | Ctrl+Shift+O / Cmd+Shift+O |
+| Next field     | Tab                        |
+| Previous field | Shift+Tab                  |
+| Dismiss        | Escape                     |
 
 #### Task Details Page
 
@@ -422,12 +425,12 @@ When an agent requests feedback, a notification badge appears and a feedback pan
 
 **Feedback Types:**
 
-| Type | UI Element | Response |
-|------|-----------|----------|
-| `question` | Text input | Free-form text |
-| `options` | Radio/checkbox buttons | Selected option ID(s) |
-| `confirmation` | Yes/No buttons | Boolean |
-| `information` | Acknowledge button | Acknowledgment |
+| Type           | UI Element             | Response              |
+| -------------- | ---------------------- | --------------------- |
+| `question`     | Text input             | Free-form text        |
+| `options`      | Radio/checkbox buttons | Selected option ID(s) |
+| `confirmation` | Yes/No buttons         | Boolean               |
+| `information`  | Acknowledge button     | Acknowledgment        |
 
 **Feedback Panel Layout:**
 
@@ -464,6 +467,7 @@ When an agent requests feedback, a notification badge appears and a feedback pan
 **Rich Content View:**
 
 Clicking "View Detailed Comparison" opens the agent's prepared HTML content in:
+
 - **Embedded iframe**: Within the WebUI for simple content
 - **New tab/window**: For complex content with live previews
 
@@ -486,10 +490,12 @@ When multiple feedback requests are pending:
 ##### Feedback Indicators
 
 **Task Feed Badge:**
+
 - **Badge**: Orange bell icon with count
 - **Tooltip**: "N feedback requests pending"
 
 **Global Notification:**
+
 - **Badge**: Bell icon in top navigation
 - **Dropdown**: Quick access to all pending requests
 
@@ -722,23 +728,23 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 
 #### New Endpoints Required
 
-| Endpoint | Method | Purpose |
-|----------|--------|---------|
-| `/api/v1/tasks/{id}/sessions` | GET | List sessions for a task |
-| `/api/v1/tasks/{id}/feedback` | GET | List pending feedback |
-| `/api/v1/tasks/{id}/feedback` | POST | Create feedback request |
-| `/api/v1/tasks/{id}/feedback/{fid}` | GET | Get feedback details |
-| `/api/v1/tasks/{id}/feedback/{fid}/respond` | POST | Submit response |
-| `/api/v1/tasks/{id}/feedback/{fid}/` | GET | Serve feedback HTML content |
-| `/api/v1/repos/{id}/branches` | GET | Branch autocomplete |
+| Endpoint                                    | Method | Purpose                     |
+| ------------------------------------------- | ------ | --------------------------- |
+| `/api/v1/tasks/{id}/sessions`               | GET    | List sessions for a task    |
+| `/api/v1/tasks/{id}/feedback`               | GET    | List pending feedback       |
+| `/api/v1/tasks/{id}/feedback`               | POST   | Create feedback request     |
+| `/api/v1/tasks/{id}/feedback/{fid}`         | GET    | Get feedback details        |
+| `/api/v1/tasks/{id}/feedback/{fid}/respond` | POST   | Submit response             |
+| `/api/v1/tasks/{id}/feedback/{fid}/`        | GET    | Serve feedback HTML content |
+| `/api/v1/repos/{id}/branches`               | GET    | Branch autocomplete         |
 
 #### SSE Events
 
-| Event | Payload | Trigger |
-|-------|---------|---------|
-| `session_created` | Session details | New session spawned |
-| `session_completed` | Final status | Session finished |
-| `feedback_requested` | Feedback details | Agent requests input |
+| Event                | Payload          | Trigger               |
+| -------------------- | ---------------- | --------------------- |
+| `session_created`    | Session details  | New session spawned   |
+| `session_completed`  | Final status     | Session finished      |
+| `feedback_requested` | Feedback details | Agent requests input  |
 | `feedback_responded` | Response summary | User submits response |
 
 ### Tech Notes (non-binding)

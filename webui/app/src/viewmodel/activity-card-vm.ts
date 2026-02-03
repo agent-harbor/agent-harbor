@@ -402,9 +402,7 @@ export function extractCopyableText(cardType: ActivityCardType, content: CardCon
       if (editedContent.files.length === 0) {
         return 'No files edited';
       }
-      return editedContent.files
-        .map((f) => `${f.path} (+${f.additions} -${f.deletions})`)
-        .join('\n');
+      return editedContent.files.map(f => `${f.path} (+${f.additions} -${f.deletions})`).join('\n');
     }
 
     case 'read': {
@@ -413,7 +411,7 @@ export function extractCopyableText(cardType: ActivityCardType, content: CardCon
         return 'No files read';
       }
       return readContent.files
-        .map((f) => {
+        .map(f => {
           if (f.lineRange) {
             return `${f.path}:${f.lineRange.start}-${f.lineRange.end}`;
           }
@@ -427,7 +425,7 @@ export function extractCopyableText(cardType: ActivityCardType, content: CardCon
       if (deletedContent.files.length === 0) {
         return 'No files deleted';
       }
-      return deletedContent.files.map((f) => f.path).join('\n');
+      return deletedContent.files.map(f => f.path).join('\n');
     }
 
     case 'completed': {

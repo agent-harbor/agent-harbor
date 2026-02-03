@@ -52,10 +52,35 @@ function createFileEntry(overrides?: Partial<ModifiedFileEntry>): ModifiedFileEn
 function createTestConfig(overrides?: Partial<ModifiedFilesConfig>): ModifiedFilesConfig {
   return {
     files: [
-      createFileEntry({ id: 'f1', path: 'src/main.ts', status: 'modified', linesAdded: 10, linesRemoved: 5 }),
-      createFileEntry({ id: 'f2', path: 'src/utils.ts', status: 'added', linesAdded: 50, linesRemoved: 0 }),
-      createFileEntry({ id: 'f3', path: 'src/helpers.ts', status: 'deleted', linesAdded: 0, linesRemoved: 25 }),
-      createFileEntry({ id: 'f4', path: 'tests/test.ts', status: 'renamed', linesAdded: 3, linesRemoved: 3, oldPath: 'tests/old-test.ts' }),
+      createFileEntry({
+        id: 'f1',
+        path: 'src/main.ts',
+        status: 'modified',
+        linesAdded: 10,
+        linesRemoved: 5,
+      }),
+      createFileEntry({
+        id: 'f2',
+        path: 'src/utils.ts',
+        status: 'added',
+        linesAdded: 50,
+        linesRemoved: 0,
+      }),
+      createFileEntry({
+        id: 'f3',
+        path: 'src/helpers.ts',
+        status: 'deleted',
+        linesAdded: 0,
+        linesRemoved: 25,
+      }),
+      createFileEntry({
+        id: 'f4',
+        path: 'tests/test.ts',
+        status: 'renamed',
+        linesAdded: 3,
+        linesRemoved: 3,
+        oldPath: 'tests/old-test.ts',
+      }),
     ],
     ...overrides,
   };
@@ -67,12 +92,48 @@ function createTestConfig(overrides?: Partial<ModifiedFilesConfig>): ModifiedFil
 function createLargeTestConfig(): ModifiedFilesConfig {
   return {
     files: [
-      createFileEntry({ id: 'f1', path: 'a-file.ts', status: 'added', linesAdded: 100, linesRemoved: 0 }),
-      createFileEntry({ id: 'f2', path: 'b-file.ts', status: 'modified', linesAdded: 50, linesRemoved: 20 }),
-      createFileEntry({ id: 'f3', path: 'c-file.ts', status: 'deleted', linesAdded: 0, linesRemoved: 30 }),
-      createFileEntry({ id: 'f4', path: 'd-file.ts', status: 'renamed', linesAdded: 5, linesRemoved: 5 }),
-      createFileEntry({ id: 'f5', path: 'e-file.ts', status: 'added', linesAdded: 200, linesRemoved: 0 }),
-      createFileEntry({ id: 'f6', path: 'f-file.ts', status: 'modified', linesAdded: 10, linesRemoved: 5 }),
+      createFileEntry({
+        id: 'f1',
+        path: 'a-file.ts',
+        status: 'added',
+        linesAdded: 100,
+        linesRemoved: 0,
+      }),
+      createFileEntry({
+        id: 'f2',
+        path: 'b-file.ts',
+        status: 'modified',
+        linesAdded: 50,
+        linesRemoved: 20,
+      }),
+      createFileEntry({
+        id: 'f3',
+        path: 'c-file.ts',
+        status: 'deleted',
+        linesAdded: 0,
+        linesRemoved: 30,
+      }),
+      createFileEntry({
+        id: 'f4',
+        path: 'd-file.ts',
+        status: 'renamed',
+        linesAdded: 5,
+        linesRemoved: 5,
+      }),
+      createFileEntry({
+        id: 'f5',
+        path: 'e-file.ts',
+        status: 'added',
+        linesAdded: 200,
+        linesRemoved: 0,
+      }),
+      createFileEntry({
+        id: 'f6',
+        path: 'f-file.ts',
+        status: 'modified',
+        linesAdded: 10,
+        linesRemoved: 5,
+      }),
     ],
   };
 }
@@ -325,7 +386,14 @@ describe('Modified Files ViewModel Tests', () => {
 
       // Assert
       const paths = vm.filteredFiles.map(f => f.path);
-      expect(paths).toEqual(['a-file.ts', 'b-file.ts', 'c-file.ts', 'd-file.ts', 'e-file.ts', 'f-file.ts']);
+      expect(paths).toEqual([
+        'a-file.ts',
+        'b-file.ts',
+        'c-file.ts',
+        'd-file.ts',
+        'e-file.ts',
+        'f-file.ts',
+      ]);
     });
 
     it('test_modified_files_sort_status: sort by status (added, modified, deleted, renamed)', () => {
@@ -943,9 +1011,7 @@ describe('Modified Files ViewModel Tests', () => {
     it('test_modified_files_zero_line_changes: handles files with zero lines changed', () => {
       // Arrange
       const vm = new ModifiedFilesVM({
-        files: [
-          createFileEntry({ id: 'f1', path: 'empty.ts', linesAdded: 0, linesRemoved: 0 }),
-        ],
+        files: [createFileEntry({ id: 'f1', path: 'empty.ts', linesAdded: 0, linesRemoved: 0 })],
       });
 
       // Assert

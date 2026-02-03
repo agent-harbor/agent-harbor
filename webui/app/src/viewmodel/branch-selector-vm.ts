@@ -150,9 +150,7 @@ export function sortBranchesWithDefaultFirst(
   const sorted = [...branches].sort((a, b) => a.localeCompare(b));
 
   if (defaultBranch) {
-    const defaultIndex = sorted.findIndex(
-      b => b.toLowerCase() === defaultBranch.toLowerCase(),
-    );
+    const defaultIndex = sorted.findIndex(b => b.toLowerCase() === defaultBranch.toLowerCase());
     if (defaultIndex > 0) {
       // Move default branch to the front
       const [removed] = sorted.splice(defaultIndex, 1);

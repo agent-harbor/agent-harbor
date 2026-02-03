@@ -292,7 +292,7 @@ describe('Autocomplete ViewModel Tests', () => {
       const result = filterAndRankSuggestions(suggestions, 'src/auth', 10);
 
       expect(result.length).toBe(2);
-      expect(result.every((s) => s.label.startsWith('src/auth'))).toBe(true);
+      expect(result.every(s => s.label.startsWith('src/auth'))).toBe(true);
     });
 
     it('test_fuzzy_filter: filters by fuzzy match', () => {
@@ -747,7 +747,7 @@ describe('Autocomplete ViewModel Tests', () => {
       vm.setQuery('auth');
 
       expect(vm.suggestions.length).toBe(2);
-      expect(vm.suggestions.every((s) => s.label.includes('auth'))).toBe(true);
+      expect(vm.suggestions.every(s => s.label.includes('auth'))).toBe(true);
     });
   });
 
@@ -1760,7 +1760,11 @@ describe('Autocomplete ViewModel Tests', () => {
 
     it('test_shorter_matches_preferred: shorter matches preferred for same query', () => {
       const suggestions = [
-        createTestSuggestion({ id: '1', label: 'test-very-long-file-name.ts', insertText: 'test-very-long-file-name.ts' }),
+        createTestSuggestion({
+          id: '1',
+          label: 'test-very-long-file-name.ts',
+          insertText: 'test-very-long-file-name.ts',
+        }),
         createTestSuggestion({ id: '2', label: 'test.ts', insertText: 'test.ts' }),
         createTestSuggestion({ id: '3', label: 'test-file.ts', insertText: 'test-file.ts' }),
       ];
@@ -1776,8 +1780,16 @@ describe('Autocomplete ViewModel Tests', () => {
 
     it('test_path_components_matched: path components affect ranking', () => {
       const suggestions = [
-        createTestSuggestion({ id: '1', label: 'src/components/auth/login.ts', insertText: 'src/components/auth/login.ts' }),
-        createTestSuggestion({ id: '2', label: 'src/auth/login.ts', insertText: 'src/auth/login.ts' }),
+        createTestSuggestion({
+          id: '1',
+          label: 'src/components/auth/login.ts',
+          insertText: 'src/components/auth/login.ts',
+        }),
+        createTestSuggestion({
+          id: '2',
+          label: 'src/auth/login.ts',
+          insertText: 'src/auth/login.ts',
+        }),
       ];
 
       const vm = new AutocompleteVM(createTestConfig());

@@ -10,16 +10,16 @@ This document tracks the implementation of missing ViewModels and test coverage 
 
 ### Existing ViewModels (8 total, all with comprehensive tests)
 
-| ViewModel | File | Test File | Status |
-|-----------|------|-----------|--------|
-| DraftCardVM | `draft-card-vm.ts` | `draft-card-vm.test.ts` (23KB) | ✅ Complete |
-| SessionCardVM | `session-card-vm.ts` | `session-card-vm.test.ts` (20KB) | ✅ Complete |
+| ViewModel                | File                             | Test File                                 | Status      |
+| ------------------------ | -------------------------------- | ----------------------------------------- | ----------- |
+| DraftCardVM              | `draft-card-vm.ts`               | `draft-card-vm.test.ts` (23KB)            | ✅ Complete |
+| SessionCardVM            | `session-card-vm.ts`             | `session-card-vm.test.ts` (20KB)          | ✅ Complete |
 | ContextWindowIndicatorVM | `context-window-indicator-vm.ts` | `context-window-indicator.test.ts` (22KB) | ✅ Complete |
-| MessageComposerVM | `message-composer-vm.ts` | `message-composer.test.ts` (30KB) | ✅ Complete |
-| FileContextSelectorVM | `file-context-selector-vm.ts` | `file-context-selector.test.ts` (24KB) | ✅ Complete |
-| ToolConfigurationVM | `tool-configuration-vm.ts` | `tool-configuration.test.ts` (24KB) | ✅ Complete |
-| AgentActivityVM | `agent-activity-vm.ts` | `agent-activity-vm.test.ts` (22KB) | ✅ Complete |
-| ResponseStreamingVM | `response-streaming-vm.ts` | `response-streaming.test.ts` (19KB) | ✅ Complete |
+| MessageComposerVM        | `message-composer-vm.ts`         | `message-composer.test.ts` (30KB)         | ✅ Complete |
+| FileContextSelectorVM    | `file-context-selector-vm.ts`    | `file-context-selector.test.ts` (24KB)    | ✅ Complete |
+| ToolConfigurationVM      | `tool-configuration-vm.ts`       | `tool-configuration.test.ts` (24KB)       | ✅ Complete |
+| AgentActivityVM          | `agent-activity-vm.ts`           | `agent-activity-vm.test.ts` (22KB)        | ✅ Complete |
+| ResponseStreamingVM      | `response-streaming-vm.ts`       | `response-streaming.test.ts` (19KB)       | ✅ Complete |
 
 ### Gap Categories
 
@@ -40,6 +40,7 @@ This document tracks the implementation of missing ViewModels and test coverage 
 **Rationale**: The PRD describes comprehensive repository selection with enterprise vs local mode, fuzzy search, and validation. Currently uses TOM Select directly without ViewModel abstraction.
 
 **Deliverables**:
+
 - Create `repository-selector-vm.ts` with:
   - `repositories: Repository[]` - filtered list based on mode
   - `filterQuery: string` - current search query
@@ -58,9 +59,11 @@ This document tracks the implementation of missing ViewModels and test coverage 
   - Edge cases (empty list, invalid URLs)
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Repository Selector"
 ```
+
 - [ ] All ViewModel unit tests pass
 - [ ] No regressions in existing tests (`just webui-test-unit`)
 - [ ] TypeScript compiles without errors (`yarn type-check`)
@@ -77,6 +80,7 @@ just webui-test-unit -- --grep "Repository Selector"
 **Rationale**: Branch selection requires live autocomplete from git repository, validation, and caching. Currently lacks dedicated ViewModel.
 
 **Deliverables**:
+
 - Create `branch-selector-vm.ts` with:
   - `branches: string[]` - available branches for selected repo
   - `filterQuery: string` - current search query
@@ -96,9 +100,11 @@ just webui-test-unit -- --grep "Repository Selector"
   - Edge cases (no branches, network failure)
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Branch Selector"
 ```
+
 - [ ] All ViewModel unit tests pass
 - [ ] No regressions in existing tests
 - [ ] TypeScript compiles without errors
@@ -115,6 +121,7 @@ just webui-test-unit -- --grep "Branch Selector"
 **Rationale**: Model selection with instance counters is currently embedded in ModelMultiSelect component. Needs dedicated ViewModel for testability and separation of concerns.
 
 **Deliverables**:
+
 - Create `model-selector-vm.ts` with:
   - `availableModels: Model[]` - all available models
   - `selectedModels: Map<string, number>` - model ID → instance count
@@ -132,9 +139,11 @@ just webui-test-unit -- --grep "Branch Selector"
   - Edge cases (max instances, no models available)
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Model Selector"
 ```
+
 - [ ] All ViewModel unit tests pass
 - [ ] No regressions in existing tests
 - [ ] TypeScript compiles without errors
@@ -151,6 +160,7 @@ just webui-test-unit -- --grep "Model Selector"
 **Rationale**: Footer shortcuts are currently managed in `live-store.ts`. Should be extracted into a dedicated ViewModel for better testability and MVVM compliance.
 
 **Deliverables**:
+
 - Create `footer-shortcuts-vm.ts` with:
   - `shortcuts: Shortcut[]` - current context shortcuts
   - `context: 'task-feed' | 'draft-textarea' | 'session-card' | 'modal' | 'default'`
@@ -167,9 +177,11 @@ just webui-test-unit -- --grep "Model Selector"
   - Singular/plural "Agent(s)" based on count
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Footer Shortcuts"
 ```
+
 - [ ] All ViewModel unit tests pass
 - [ ] No regressions in existing tests (including `footer-shortcuts.test.ts`)
 - [ ] TypeScript compiles without errors
@@ -186,6 +198,7 @@ just webui-test-unit -- --grep "Footer Shortcuts"
 **Rationale**: The ContextWindowIndicatorVM exists but lacks tests for PRD-specified real-time metrics features.
 
 **Deliverables**:
+
 - Extend `context-window-indicator-vm.ts` with:
   - `responseTime: number` - average response time for current model
   - `tokensPerSecond: number` - running average TPS
@@ -202,9 +215,11 @@ just webui-test-unit -- --grep "Footer Shortcuts"
   - Model comparison data structure
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Context Window Indicator"
 ```
+
 - [ ] All new metric tests pass
 - [ ] Existing tests still pass
 - [ ] No regressions in full test suite
@@ -221,6 +236,7 @@ just webui-test-unit -- --grep "Context Window Indicator"
 **Rationale**: MessageComposerVM exists with autocomplete tests but lacks coverage for attachment handling and advanced features.
 
 **Deliverables**:
+
 - Extend `message-composer-vm.ts` tests for:
   - Drag-and-drop attachment handling state
   - Image paste support state
@@ -237,9 +253,11 @@ just webui-test-unit -- --grep "Context Window Indicator"
   - Edge cases (duplicate files, oversized attachments)
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Message Composer"
 ```
+
 - [ ] All new attachment tests pass
 - [ ] Existing autocomplete tests still pass
 - [ ] No regressions in full test suite
@@ -256,6 +274,7 @@ just webui-test-unit -- --grep "Message Composer"
 **Rationale**: AgentActivityVM handles event display but lacks tests for time-travel and branching features described in PRD.
 
 **Deliverables**:
+
 - Extend `agent-activity-vm.ts` with:
   - `isAutoScrollPaused: boolean` - time-travel pause state
   - `selectedEventIndex: number | null` - for click-to-branch
@@ -269,9 +288,11 @@ just webui-test-unit -- --grep "Message Composer"
   - Edge cases (empty timeline, single event)
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Agent Activity"
 ```
+
 - [ ] All time-travel tests pass
 - [ ] Existing event display tests still pass
 - [ ] No regressions in full test suite
@@ -288,6 +309,7 @@ just webui-test-unit -- --grep "Agent Activity"
 **Rationale**: Activity row logic exists in `activity-rows.ts` but lacks tests for visual constraints.
 
 **Deliverables**:
+
 - Add tests to `activity-rows.test.ts` for:
   - Fixed three-row constraint validation
   - Row height consistency (state-level, not DOM)
@@ -297,9 +319,11 @@ just webui-test-unit -- --grep "Agent Activity"
   - Event type formatting consistency
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Activity Rows"
 ```
+
 - [ ] All constraint tests pass
 - [ ] Existing row management tests still pass
 - [ ] No regressions in full test suite
@@ -315,6 +339,7 @@ just webui-test-unit -- --grep "Activity Rows"
 **Rationale**: Diff viewer component exists but lacks ViewModel for complex state management.
 
 **Deliverables**:
+
 - Create `diff-viewer-vm.ts` with:
   - `files: DiffFile[]` - all modified files
   - `expandedFiles: Set<string>` - files with full content shown
@@ -332,9 +357,11 @@ just webui-test-unit -- --grep "Activity Rows"
   - Edge cases (empty diff, single file, large files)
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Diff Viewer"
 ```
+
 - [ ] All ViewModel unit tests pass
 - [ ] No regressions in existing tests
 - [ ] TypeScript compiles without errors
@@ -351,6 +378,7 @@ just webui-test-unit -- --grep "Diff Viewer"
 **Rationale**: Modified files panel exists but lacks ViewModel for state management.
 
 **Deliverables**:
+
 - Create `modified-files-vm.ts` with:
   - `files: ModifiedFile[]` - all modified files
   - `filterQuery: string` - search filter
@@ -367,9 +395,11 @@ just webui-test-unit -- --grep "Diff Viewer"
   - Edge cases (empty list, all same status)
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Modified Files"
 ```
+
 - [ ] All ViewModel unit tests pass
 - [ ] No regressions in existing tests
 - [ ] TypeScript compiles without errors
@@ -380,46 +410,44 @@ just webui-test-unit -- --grep "Modified Files"
 ## Implementation Order
 
 **Phase 1 - High Priority (enables core functionality)**
+
 1. M-MVVM-1: Repository Selector ViewModel
 2. M-MVVM-2: Branch Selector ViewModel
 
-**Phase 2 - Medium Priority (enhances existing features)**
-3. M-MVVM-3: Model Selector ViewModel
-4. M-MVVM-4: Footer Shortcuts ViewModel
-5. M-MVVM-5: Context Window Indicator Tests
-6. M-MVVM-6: Message Composer Tests
-7. M-MVVM-7: Agent Activity Tests
+**Phase 2 - Medium Priority (enhances existing features)** 3. M-MVVM-3: Model Selector ViewModel 4. M-MVVM-4: Footer Shortcuts ViewModel 5. M-MVVM-5: Context Window Indicator Tests 6. M-MVVM-6: Message Composer Tests 7. M-MVVM-7: Agent Activity Tests
 
-**Phase 3 - Low Priority (polish and completeness)**
-8. M-MVVM-8: Activity Rows Tests
-9. M-MVVM-9: Diff Viewer ViewModel
-10. M-MVVM-10: Modified Files Panel ViewModel
+**Phase 3 - Low Priority (polish and completeness)** 8. M-MVVM-8: Activity Rows Tests 9. M-MVVM-9: Diff Viewer ViewModel 10. M-MVVM-10: Modified Files Panel ViewModel
 
 ---
 
 ## Verification Commands
 
 **Run all ViewModel tests**:
+
 ```bash
 just webui-test-unit
 ```
 
 **Run specific ViewModel tests**:
+
 ```bash
 just webui-test-unit -- --grep "ViewModel_Name"
 ```
 
 **Type check**:
+
 ```bash
 cd webui/app && yarn type-check
 ```
 
 **Lint**:
+
 ```bash
 cd webui/app && yarn lint
 ```
 
 **Full verification before commit**:
+
 ```bash
 just webui-test-unit && cd webui/app && yarn type-check && yarn lint
 ```
@@ -429,6 +457,7 @@ just webui-test-unit && cd webui/app && yarn type-check && yarn lint
 ## Completion Criteria
 
 A milestone is considered complete when:
+
 1. All specified ViewModel properties and methods are implemented
 2. All specified tests are written and passing
 3. No regressions in the full test suite (`just webui-test-unit` - all 768+ tests pass)

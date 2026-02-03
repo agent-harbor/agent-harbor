@@ -266,9 +266,7 @@ describe('Model Selector ViewModel Tests', () => {
         ['claude-3-opus', 2],
         ['gpt-4-turbo', 1],
       ]);
-      const vm = new ModelSelectorVM(
-        createTestConfig({ initialSelections }),
-      );
+      const vm = new ModelSelectorVM(createTestConfig({ initialSelections }));
 
       expect(vm.selectedModels.size).toBe(2);
       expect(vm.getInstanceCount('claude-3-opus')).toBe(2);

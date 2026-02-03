@@ -233,7 +233,7 @@ export function getNextSessionIndex(sessions: readonly SessionTab[]): number {
   if (sessions.length === 0) {
     return 1;
   }
-  const maxIndex = Math.max(...sessions.map((s) => s.index));
+  const maxIndex = Math.max(...sessions.map(s => s.index));
   return maxIndex + 1;
 }
 
@@ -271,7 +271,7 @@ export function findFirstSessionWithStatus(
   sessions: readonly SessionTab[],
   status: SessionTabStatus,
 ): SessionTab | undefined {
-  return sessions.find((s) => s.status === status);
+  return sessions.find(s => s.status === status);
 }
 
 /**
@@ -292,7 +292,7 @@ export function findActiveSession(sessions: readonly SessionTab[]): SessionTab |
  * @returns True if the session exists
  */
 export function sessionExists(sessions: readonly SessionTab[], sessionId: string): boolean {
-  return sessions.some((s) => s.id === sessionId);
+  return sessions.some(s => s.id === sessionId);
 }
 
 /**
@@ -306,7 +306,7 @@ export function findSessionById(
   sessions: readonly SessionTab[],
   sessionId: string,
 ): SessionTab | undefined {
-  return sessions.find((s) => s.id === sessionId);
+  return sessions.find(s => s.id === sessionId);
 }
 
 /**
@@ -320,7 +320,7 @@ export function findSessionByIndex(
   sessions: readonly SessionTab[],
   index: number,
 ): SessionTab | undefined {
-  return sessions.find((s) => s.index === index);
+  return sessions.find(s => s.index === index);
 }
 
 /**
@@ -335,7 +335,7 @@ export function getPreviousSession(
   currentId: string,
 ): SessionTab | undefined {
   const sorted = [...sessions].sort(compareSessionsByIndex);
-  const currentIndex = sorted.findIndex((s) => s.id === currentId);
+  const currentIndex = sorted.findIndex(s => s.id === currentId);
 
   if (currentIndex <= 0) {
     return undefined;
@@ -356,7 +356,7 @@ export function getNextSession(
   currentId: string,
 ): SessionTab | undefined {
   const sorted = [...sessions].sort(compareSessionsByIndex);
-  const currentIndex = sorted.findIndex((s) => s.id === currentId);
+  const currentIndex = sorted.findIndex(s => s.id === currentId);
 
   if (currentIndex < 0 || currentIndex >= sorted.length - 1) {
     return undefined;
@@ -388,7 +388,9 @@ export class SessionTabsVM {
   private _selectedSessionId: string | null;
 
   private _onSessionSelect: ((sessionId: string) => void) | undefined;
-  private _onSessionStateChange: ((sessionId: string, newState: SessionTabStatus) => void) | undefined;
+  private _onSessionStateChange:
+    | ((sessionId: string, newState: SessionTabStatus) => void)
+    | undefined;
   private _onSessionAdded: ((session: SessionTab) => void) | undefined;
   private _onSessionRemoved: ((sessionId: string) => void) | undefined;
 
@@ -418,7 +420,10 @@ export class SessionTabsVM {
     }
 
     // Validate selected session exists
-    if (this._selectedSessionId !== null && !sessionExists(this._sessions, this._selectedSessionId)) {
+    if (
+      this._selectedSessionId !== null &&
+      !sessionExists(this._sessions, this._selectedSessionId)
+    ) {
       const firstSession = this._sessions[0];
       this._selectedSessionId = this._sessions.length > 0 && firstSession ? firstSession.id : null;
     }
@@ -520,7 +525,7 @@ export class SessionTabsVM {
    * @returns The session's status, or undefined if not found
    */
   getSessionState(sessionId: string): SessionTabStatus | undefined {
-    const session = this._sessions.find((s) => s.id === sessionId);
+    const session = this._sessions.find(s => s.id === sessionId);
     return session?.status;
   }
 
@@ -542,7 +547,7 @@ export class SessionTabsVM {
     if (this._selectedSessionId === null) {
       return undefined;
     }
-    const session = this._sessions.find((s) => s.id === this._selectedSessionId);
+    const session = this._sessions.find(s => s.id === this._selectedSessionId);
     return session ? cloneSessionTab(session) : undefined;
   }
 
@@ -553,7 +558,7 @@ export class SessionTabsVM {
     if (this._selectedSessionId === null) {
       return null;
     }
-    const session = this._sessions.find((s) => s.id === this._selectedSessionId);
+    const session = this._sessions.find(s => s.id === this._selectedSessionId);
     return session?.index ?? null;
   }
 
@@ -611,35 +616,35 @@ export class SessionTabsVM {
    * Gets the count of completed sessions.
    */
   get completedCount(): number {
-    return this._sessions.filter((s) => s.status === 'completed').length;
+    return this._sessions.filter(s => s.status === 'completed').length;
   }
 
   /**
    * Gets the count of active sessions.
    */
   get activeCount(): number {
-    return this._sessions.filter((s) => s.status === 'active').length;
+    return this._sessions.filter(s => s.status === 'active').length;
   }
 
   /**
    * Gets the count of failed sessions.
    */
   get failedCount(): number {
-    return this._sessions.filter((s) => s.status === 'failed').length;
+    return this._sessions.filter(s => s.status === 'failed').length;
   }
 
   /**
    * Gets the count of queued sessions.
    */
   get queuedCount(): number {
-    return this._sessions.filter((s) => s.status === 'queued').length;
+    return this._sessions.filter(s => s.status === 'queued').length;
   }
 
   /**
    * Gets whether there is an active session.
    */
   get hasActiveSession(): boolean {
-    return this._sessions.some((s) => s.status === 'active');
+    return this._sessions.some(s => s.status === 'active');
   }
 
   /**
@@ -654,21 +659,23 @@ export class SessionTabsVM {
    * Gets whether there are any failed sessions.
    */
   get hasFailedSession(): boolean {
-    return this._sessions.some((s) => s.status === 'failed');
+    return this._sessions.some(s => s.status === 'failed');
   }
 
   /**
    * Gets whether all sessions are completed.
    */
   get allCompleted(): boolean {
-    return this._sessions.length > 0 && this._sessions.every((s) => s.status === 'completed');
+    return this._sessions.length > 0 && this._sessions.every(s => s.status === 'completed');
   }
 
   /**
    * Gets whether all sessions are in a terminal state (completed or failed).
    */
   get allTerminal(): boolean {
-    return this._sessions.length > 0 && this._sessions.every((s) => isTerminalSessionStatus(s.status));
+    return (
+      this._sessions.length > 0 && this._sessions.every(s => isTerminalSessionStatus(s.status))
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -849,7 +856,7 @@ export class SessionTabsVM {
    * @returns True if session was removed
    */
   removeSession(sessionId: string): boolean {
-    const index = this._sessions.findIndex((s) => s.id === sessionId);
+    const index = this._sessions.findIndex(s => s.id === sessionId);
     if (index < 0) {
       return false;
     }
@@ -887,7 +894,7 @@ export class SessionTabsVM {
    * @returns True if state was updated
    */
   updateSessionState(sessionId: string, newState: SessionTabStatus): boolean {
-    const session = this._sessions.find((s) => s.id === sessionId);
+    const session = this._sessions.find(s => s.id === sessionId);
     if (!session) {
       return false;
     }
@@ -915,7 +922,7 @@ export class SessionTabsVM {
    * @returns True if label was updated
    */
   updateSessionLabel(sessionId: string, newLabel: string): boolean {
-    const session = this._sessions.find((s) => s.id === sessionId);
+    const session = this._sessions.find(s => s.id === sessionId);
     if (!session) {
       return false;
     }
@@ -931,7 +938,7 @@ export class SessionTabsVM {
    */
   reorderSessions(newOrder: Array<{ id: string; index: number }>): void {
     for (const { id, index } of newOrder) {
-      const session = this._sessions.find((s) => s.id === id);
+      const session = this._sessions.find(s => s.id === id);
       if (session) {
         session.index = index;
       }
@@ -960,7 +967,11 @@ export class SessionTabsVM {
     this._sessions.sort(compareSessionsByIndex);
 
     // Handle selection
-    if (preserveSelection && previousSelection !== null && sessionExists(this._sessions, previousSelection)) {
+    if (
+      preserveSelection &&
+      previousSelection !== null &&
+      sessionExists(this._sessions, previousSelection)
+    ) {
       this._selectedSessionId = previousSelection;
     } else if (this._sessions.length > 0) {
       // Select active session or first session
@@ -983,7 +994,7 @@ export class SessionTabsVM {
    * @returns The session, or undefined if not found
    */
   getSession(sessionId: string): SessionTab | undefined {
-    const session = this._sessions.find((s) => s.id === sessionId);
+    const session = this._sessions.find(s => s.id === sessionId);
     return session ? cloneSessionTab(session) : undefined;
   }
 
@@ -1015,7 +1026,7 @@ export class SessionTabsVM {
    * @returns The session's index, or undefined if not found
    */
   getIndexOf(sessionId: string): number | undefined {
-    const session = this._sessions.find((s) => s.id === sessionId);
+    const session = this._sessions.find(s => s.id === sessionId);
     return session?.index;
   }
 
@@ -1037,7 +1048,9 @@ export class SessionTabsVM {
    *
    * @param callback - New callback
    */
-  setOnSessionStateChange(callback: ((sessionId: string, newState: SessionTabStatus) => void) | undefined): void {
+  setOnSessionStateChange(
+    callback: ((sessionId: string, newState: SessionTabStatus) => void) | undefined,
+  ): void {
     this._onSessionStateChange = callback;
   }
 
@@ -1072,7 +1085,7 @@ export class SessionTabsVM {
     parts.push(`${this._sessions.length} session(s)`);
 
     if (this._selectedSessionId) {
-      const selected = this._sessions.find((s) => s.id === this._selectedSessionId);
+      const selected = this._sessions.find(s => s.id === this._selectedSessionId);
       if (selected) {
         parts.push(`selected: ${selected.label} (${selected.status})`);
       }
@@ -1080,7 +1093,8 @@ export class SessionTabsVM {
 
     const counts = this.statusCounts;
     const statusParts: string[] = [];
-    if ((counts.get('completed') ?? 0) > 0) statusParts.push(`${counts.get('completed')} completed`);
+    if ((counts.get('completed') ?? 0) > 0)
+      statusParts.push(`${counts.get('completed')} completed`);
     if ((counts.get('active') ?? 0) > 0) statusParts.push(`${counts.get('active')} active`);
     if ((counts.get('failed') ?? 0) > 0) statusParts.push(`${counts.get('failed')} failed`);
     if ((counts.get('queued') ?? 0) > 0) statusParts.push(`${counts.get('queued')} queued`);

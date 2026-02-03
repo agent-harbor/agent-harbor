@@ -30,10 +30,7 @@ import { Effect } from 'effect';
 import { createTestRuntime } from '~/test/TestRuntime';
 import { advanceTimeAndFlush, resetTestTime } from '~/services/clock';
 import { LiveStore } from '~/state/live-store';
-import {
-  createDraftCardVMFromState,
-  type DraftCardVMFactoryOptions,
-} from '../draft-card-vm';
+import { createDraftCardVMFromState, type DraftCardVMFactoryOptions } from '../draft-card-vm';
 import type { DraftTask } from '~/lib/api';
 
 // =============================================================================

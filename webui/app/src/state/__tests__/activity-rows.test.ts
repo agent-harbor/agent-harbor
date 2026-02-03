@@ -5,11 +5,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { SessionEvent } from '~/lib/api';
-import {
-  applyEventSequence,
-  reduceActivityRows,
-  type ActivityRow,
-} from '~/state/activity-rows';
+import { applyEventSequence, reduceActivityRows, type ActivityRow } from '~/state/activity-rows';
 
 // Helper to generate a timestamp for test events
 const now = () => new Date().toISOString();
@@ -55,7 +51,7 @@ function createToolOutputEvent(toolName: string, output: string): SessionEvent {
 function createFileEditEvent(
   filePath: string,
   linesAdded?: number,
-  linesRemoved?: number
+  linesRemoved?: number,
 ): SessionEvent {
   return {
     type: 'file_edit',
@@ -305,7 +301,12 @@ describe('Activity rows - Fixed Three-Row Constraint Validation', () => {
     expect(rows.length).toBe(3);
     // The last 3 events should be preserved (Middle thought, file edit, Newest thought)
     expect(rows[0]).toEqual({ kind: 'thinking', text: 'Middle' });
-    expect(rows[1]).toEqual({ kind: 'file-edit', filePath: '/path/to/file.ts', added: 10, removed: 5 });
+    expect(rows[1]).toEqual({
+      kind: 'file-edit',
+      filePath: '/path/to/file.ts',
+      added: 10,
+      removed: 5,
+    });
     expect(rows[2]).toEqual({ kind: 'thinking', text: 'Newest' });
   });
 
@@ -413,7 +414,11 @@ describe('Activity rows - Tool Last Line In-Place Update', () => {
 
     // Multiple last_line updates
     rows = reduceActivityRows(rows, createLastLineEvent('npm', 'Installing dependencies...'));
-    expect(rows[1]).toEqual({ kind: 'last-line', toolName: 'npm', text: 'Installing dependencies...' });
+    expect(rows[1]).toEqual({
+      kind: 'last-line',
+      toolName: 'npm',
+      text: 'Installing dependencies...',
+    });
 
     rows = reduceActivityRows(rows, createLastLineEvent('npm', 'Building...'));
     expect(rows[1]).toEqual({ kind: 'last-line', toolName: 'npm', text: 'Building...' });
@@ -426,10 +431,7 @@ describe('Activity rows - Tool Last Line In-Place Update', () => {
   });
 
   it('test_rows_last_line_different_tool: last_line for different tool creates new row', () => {
-    const events: SessionEvent[] = [
-      createThinkingEvent('Starting'),
-      createToolStartEvent('grep'),
-    ];
+    const events: SessionEvent[] = [createThinkingEvent('Starting'), createToolStartEvent('grep')];
     let rows = applyEventSequence(events);
     expect(rows.length).toBe(2);
 
@@ -463,10 +465,7 @@ describe('Activity rows - Tool Last Line In-Place Update', () => {
 describe('Activity rows - Tool Completion Replaces Last Line', () => {
   it('test_rows_tool_output_replaces_last_line: tool_output/tool_status replaces last-line row', () => {
     // Start with thinking + tool start
-    const events: SessionEvent[] = [
-      createThinkingEvent('Working'),
-      createToolStartEvent('grep'),
-    ];
+    const events: SessionEvent[] = [createThinkingEvent('Working'), createToolStartEvent('grep')];
     let rows = applyEventSequence(events);
     expect(rows.length).toBe(2);
 
@@ -483,10 +482,7 @@ describe('Activity rows - Tool Completion Replaces Last Line', () => {
 
   it('test_rows_tool_output_same_position: Completed tool stays in same row position', () => {
     // Create a scenario where tool row is in the middle
-    const events: SessionEvent[] = [
-      createThinkingEvent('First'),
-      createToolStartEvent('read'),
-    ];
+    const events: SessionEvent[] = [createThinkingEvent('First'), createToolStartEvent('read')];
     let rows = applyEventSequence(events);
 
     // Update to last-line
@@ -699,9 +695,7 @@ describe('Activity rows - Edge Cases', () => {
   });
 
   it('test_rows_unknown_event_type: Unknown event type does not modify rows', () => {
-    const events: SessionEvent[] = [
-      createThinkingEvent('Initial thought'),
-    ];
+    const events: SessionEvent[] = [createThinkingEvent('Initial thought')];
     let rows = applyEventSequence(events);
     expect(rows.length).toBe(1);
 

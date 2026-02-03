@@ -66,9 +66,7 @@ const noopCallbacks = {
 /**
  * Creates a test config with sensible defaults.
  */
-function createTestConfig(
-  overrides?: Partial<InstructionsCardConfig>,
-): InstructionsCardConfig {
+function createTestConfig(overrides?: Partial<InstructionsCardConfig>): InstructionsCardConfig {
   return {
     ...noopCallbacks,
     ...overrides,
@@ -78,7 +76,10 @@ function createTestConfig(
 /**
  * Creates a VM with text already set.
  */
-function createVMWithText(text: string, config?: Partial<InstructionsCardConfig>): InstructionsCardVM {
+function createVMWithText(
+  text: string,
+  config?: Partial<InstructionsCardConfig>,
+): InstructionsCardVM {
   const vm = new InstructionsCardVM(createTestConfig(config));
   vm.setText(text);
   return vm;
@@ -552,7 +553,7 @@ describe('Instructions Card ViewModel Tests', () => {
       expect(vm.selectedAgents.get('model-1')).toBe(2);
     });
 
-    it('test_decrement_agent_count_floor: won\'t go below zero', () => {
+    it("test_decrement_agent_count_floor: won't go below zero", () => {
       const vm = new InstructionsCardVM(createTestConfig());
       vm.setAgentCount('model-1', 1);
       vm.decrementAgentCount('model-1', 5);
@@ -1056,7 +1057,7 @@ describe('Instructions Card ViewModel Tests', () => {
 
   describe('Reset Functionality', () => {
     it('test_reset_clears_all_state: reset clears all state', () => {
-      const defaultAgents = createTestAgentSelection({ 'default': 1 });
+      const defaultAgents = createTestAgentSelection({ default: 1 });
       const vm = new InstructionsCardVM(createTestConfig({ defaultAgents }));
 
       vm.setText('Some text');

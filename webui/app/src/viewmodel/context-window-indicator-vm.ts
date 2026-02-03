@@ -436,8 +436,7 @@ export class ContextWindowIndicatorVM {
       const totalResponseTime =
         existing.responseTimeMs * existing.requestCount + metrics.responseTimeMs;
       const totalTokens =
-        existing.tokensPerSecond *
-          (existing.responseTimeMs * existing.requestCount / 1000) +
+        existing.tokensPerSecond * ((existing.responseTimeMs * existing.requestCount) / 1000) +
         metrics.tokensGenerated;
       const totalDuration =
         existing.responseTimeMs * existing.requestCount + metrics.responseTimeMs;

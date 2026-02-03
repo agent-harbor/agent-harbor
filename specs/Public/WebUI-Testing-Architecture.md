@@ -76,11 +76,11 @@ The `LiveStore` class is a custom state management class (NOT a third-party libr
 
 Three SolidJS context providers delegate to LiveStore:
 
-| Context | Responsibility |
-|---------|---------------|
-| `SessionContext` | Session list, refresh, stop, cancel |
-| `DraftContext` | Draft CRUD, auto-save, task creation |
-| `FocusContext` | Keyboard focus state, footer shortcuts |
+| Context          | Responsibility                         |
+| ---------------- | -------------------------------------- |
+| `SessionContext` | Session list, refresh, stop, cancel    |
+| `DraftContext`   | Draft CRUD, auto-save, task creation   |
+| `FocusContext`   | Keyboard focus state, footer shortcuts |
 
 ### Testing LiveStore
 
@@ -91,7 +91,7 @@ import { createTestRuntime } from '~/test/TestRuntime';
 import { LiveStore } from '~/state/live-store';
 
 const services = await createTestRuntime({
-  mockApiClient: { updateDraft: vi.fn().mockResolvedValue({ id: 'draft-1' }) }
+  mockApiClient: { updateDraft: vi.fn().mockResolvedValue({ id: 'draft-1' }) },
 });
 const store = new LiveStore(services);
 ```
@@ -137,19 +137,20 @@ The WebUI follows the same pattern:
 
 **A ViewModel stores state, not presentation**:
 
-ViewModels represent the *logical state* of the UI, not how that state is visually rendered.
+ViewModels represent the _logical state_ of the UI, not how that state is visually rendered.
 This separation enables:
+
 - **i18n support**: Display text lives in the View layer where it can be translated
 - **Theme flexibility**: Colors and CSS classes can change without touching business logic
 - **Testability**: ViewModel tests verify state transitions, not visual output strings
 
-| ViewModel stores (state)              | View handles (presentation)                        |
-| ------------------------------------- | -------------------------------------------------- |
-| `saveStatus: 'saved' \| 'saving'`     | Text: "Saved", "Saving..." (i18n)                  |
-| `usageLevel: 'low' \| 'medium'`       | Colors: `text-green-600`, `text-yellow-600`        |
-| `isExpanded: boolean`                 | CSS classes, icon rotation                         |
-| `errorCode: string \| null`           | Error message text (i18n), error styling           |
-| `activityType: 'thinking' \| 'tool'`  | Icons, row styling                                 |
+| ViewModel stores (state)             | View handles (presentation)                 |
+| ------------------------------------ | ------------------------------------------- |
+| `saveStatus: 'saved' \| 'saving'`    | Text: "Saved", "Saving..." (i18n)           |
+| `usageLevel: 'low' \| 'medium'`      | Colors: `text-green-600`, `text-yellow-600` |
+| `isExpanded: boolean`                | CSS classes, icon rotation                  |
+| `errorCode: string \| null`          | Error message text (i18n), error styling    |
+| `activityType: 'thinking' \| 'tool'` | Icons, row styling                          |
 
 **A ViewModel can**:
 
@@ -214,22 +215,42 @@ import type { SaveStatusType } from '~/viewmodel/types';
 import { t } from '~/i18n'; // hypothetical i18n function
 
 export interface SaveStatusDisplay {
-  text: string;      // Localized text
-  icon: string;      // Icon character or component
+  text: string; // Localized text
+  icon: string; // Icon character or component
   colorClass: string; // Tailwind CSS class
-  bgClass: string;    // Tailwind CSS class
+  bgClass: string; // Tailwind CSS class
 }
 
 export const getSaveStatusDisplay = (status: SaveStatusType): SaveStatusDisplay => {
   switch (status) {
     case 'saved':
-      return { text: t('status.saved'), icon: '✓', colorClass: 'text-green-600', bgClass: 'bg-green-50' };
+      return {
+        text: t('status.saved'),
+        icon: '✓',
+        colorClass: 'text-green-600',
+        bgClass: 'bg-green-50',
+      };
     case 'saving':
-      return { text: t('status.saving'), icon: '⟳', colorClass: 'text-orange-600', bgClass: 'bg-orange-50' };
+      return {
+        text: t('status.saving'),
+        icon: '⟳',
+        colorClass: 'text-orange-600',
+        bgClass: 'bg-orange-50',
+      };
     case 'unsaved':
-      return { text: t('status.unsaved'), icon: '○', colorClass: 'text-gray-500', bgClass: 'bg-gray-50' };
+      return {
+        text: t('status.unsaved'),
+        icon: '○',
+        colorClass: 'text-gray-500',
+        bgClass: 'bg-gray-50',
+      };
     case 'error':
-      return { text: t('status.saveFailed'), icon: '✗', colorClass: 'text-red-600', bgClass: 'bg-red-50' };
+      return {
+        text: t('status.saveFailed'),
+        icon: '✗',
+        colorClass: 'text-red-600',
+        bgClass: 'bg-red-50',
+      };
   }
 };
 ```
@@ -253,16 +274,17 @@ Each has unit tests in `viewmodel/__tests__/` that verify state transitions with
 
 Several components currently mix ViewModel logic with View rendering. These should be
 refactored to extract the state management and business logic into a ViewModel that:
+
 - Manages reactive state via SolidJS stores
 - Can be instantiated with mocked services for testing
 - Allows async operations to be tested with fake time
 
-| Component       | Current Pattern                  | Needed ViewModel                                                 |
-| --------------- | -------------------------------- | ---------------------------------------------------------------- |
-| `SessionCard`   | Props + 3 context providers      | `SessionCardVM` — activity row computation, status display logic |
-| `AgentActivity` | Inline computed values           | `AgentActivityVM` — row formatting, overflow handling            |
-| `TaskFeed`      | Context-heavy orchestration      | `TaskFeedVM` — section visibility, card ordering, keyboard focus |
-| `DiffViewer`    | Inline file diff logic           | `DiffViewerVM` — hunk parsing, line classification               |
+| Component       | Current Pattern             | Needed ViewModel                                                 |
+| --------------- | --------------------------- | ---------------------------------------------------------------- |
+| `SessionCard`   | Props + 3 context providers | `SessionCardVM` — activity row computation, status display logic |
+| `AgentActivity` | Inline computed values      | `AgentActivityVM` — row formatting, overflow handling            |
+| `TaskFeed`      | Context-heavy orchestration | `TaskFeedVM` — section visibility, card ordering, keyboard focus |
+| `DiffViewer`    | Inline file diff logic      | `DiffViewerVM` — hunk parsing, line classification               |
 
 ## Storybook Testing Layer
 
@@ -441,7 +463,7 @@ test('usage level is "low" when below 60%', () => {
   });
 
   expect(vm.percentage).toBe(30);
-  expect(vm.usageLevel).toBe('low');  // Enum, not 'green'
+  expect(vm.usageLevel).toBe('low'); // Enum, not 'green'
 });
 
 test('usage level transitions to "medium" at 60%', () => {
@@ -454,7 +476,7 @@ test('usage level transitions to "medium" at 60%', () => {
   });
 
   expect(vm.percentage).toBe(60);
-  expect(vm.usageLevel).toBe('medium');  // Enum, not 'yellow'
+  expect(vm.usageLevel).toBe('medium'); // Enum, not 'yellow'
 });
 
 test('toggleExpanded flips state', () => {
@@ -770,17 +792,17 @@ test('displays specific session', async ({ page }) => {
 
 When adding or modifying a feature, use this guide to determine which test layer to use:
 
-| Scenario                           | Test Layer               | Example                                                            |
-| ---------------------------------- | ------------------------ | ------------------------------------------------------------------ |
-| State transition logic             | **ViewModel unit test**  | `expect(vm.saveStatus).toBe('saved')` — enum, not text             |
-| Async operations with services     | **ViewModel unit test**  | "API call failure sets `errorState` to `'network'`"                |
-| State → color/text mapping         | **Storybook story**      | "SaveStatus with `status='error'` renders red text"                |
-| All visual variants of a component | **Storybook stories**    | "SessionCard in each of 8 status states"                           |
-| CSS layout, pixel heights          | **E2E (Playwright)**     | "Task cards have fixed 180px height"                               |
-| Browser storage, navigation        | **E2E (Playwright)**     | "LocalStorage persists draft between reloads"                      |
-| Accessibility (real screen reader) | **E2E (Playwright)**     | "ARIA roles and keyboard focus order"                              |
-| Full-page visual regression        | **E2E (Playwright)**     | "Main page layout matches baseline screenshot"                     |
-| SSE-driven state transitions       | **Scenario test (YAML)** | "Session status changes from queued→running via SSE event"         |
+| Scenario                           | Test Layer               | Example                                                    |
+| ---------------------------------- | ------------------------ | ---------------------------------------------------------- |
+| State transition logic             | **ViewModel unit test**  | `expect(vm.saveStatus).toBe('saved')` — enum, not text     |
+| Async operations with services     | **ViewModel unit test**  | "API call failure sets `errorState` to `'network'`"        |
+| State → color/text mapping         | **Storybook story**      | "SaveStatus with `status='error'` renders red text"        |
+| All visual variants of a component | **Storybook stories**    | "SessionCard in each of 8 status states"                   |
+| CSS layout, pixel heights          | **E2E (Playwright)**     | "Task cards have fixed 180px height"                       |
+| Browser storage, navigation        | **E2E (Playwright)**     | "LocalStorage persists draft between reloads"              |
+| Accessibility (real screen reader) | **E2E (Playwright)**     | "ARIA roles and keyboard focus order"                      |
+| Full-page visual regression        | **E2E (Playwright)**     | "Main page layout matches baseline screenshot"             |
+| SSE-driven state transitions       | **Scenario test (YAML)** | "Session status changes from queued→running via SSE event" |
 
 **What ViewModel tests should NOT verify**:
 
@@ -789,7 +811,7 @@ When adding or modifying a feature, use this guide to determine which test layer
 - Icon characters — belongs in View
 
 **Rule of thumb**: If the test doesn't need a browser, it shouldn't use Playwright.
-ViewModel tests verify *state enum values*. View/Storybook tests verify *visual rendering*.
+ViewModel tests verify _state enum values_. View/Storybook tests verify _visual rendering_.
 
 ## References
 
