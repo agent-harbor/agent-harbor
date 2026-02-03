@@ -99,6 +99,12 @@ cat >"$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Info.plist" <<EOF
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>FSName</key>
+	<string>AgentHarborFS</string>
+	<key>FSShortName</key>
+	<string>AgentHarborFS</string>
+	<key>FSSupportsBlockResources</key>
+	<true/>
 	<key>EXAppExtensionAttributes</key>
 	<dict>
 		<key>EXExtensionPointIdentifier</key>
