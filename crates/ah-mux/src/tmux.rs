@@ -12,6 +12,35 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use tracing::{debug, error, info, instrument, warn};
 
+fn redact_tmux_args(args: &[&str]) -> Vec<String> {
+    let mut redacted: Vec<String> = Vec::with_capacity(args.len());
+    let mut redact_next_env = false;
+
+    for arg in args {
+        if redact_next_env {
+            redact_next_env = false;
+            let mut parts = arg.splitn(2, '=');
+            let key = parts.next().unwrap_or("");
+            if key.is_empty() {
+                redacted.push("<redacted>".to_string());
+            } else {
+                redacted.push(format!("{key}=<redacted>"));
+            }
+            continue;
+        }
+
+        if *arg == "-e" {
+            redact_next_env = true;
+            redacted.push(arg.to_string());
+            continue;
+        }
+
+        redacted.push(arg.to_string());
+    }
+
+    redacted
+}
+
 /// tmux multiplexer implementation
 #[derive(Debug)]
 pub struct TmuxMultiplexer {
@@ -172,9 +201,10 @@ impl TmuxMultiplexer {
     }
 
     /// Run a tmux command and return its output
-    #[instrument(skip(self), fields(component = "ah_mux", operation = "run_tmux_command", session = %self.session_name, args = ?args))]
+    #[instrument(skip(self), fields(component = "ah_mux", operation = "run_tmux_command", session = %self.session_name))]
     fn run_tmux_command(&self, args: &[&str]) -> Result<String, MuxError> {
-        debug!("Executing tmux command");
+        let args_redacted = redact_tmux_args(args);
+        debug!(args = ?args_redacted, "Executing tmux command");
 
         let mut cmd = Command::new("tmux");
 
@@ -202,7 +232,7 @@ impl TmuxMultiplexer {
             error!(stderr = %stderr, "tmux command failed");
             Err(MuxError::CommandFailed(format!(
                 "tmux {} failed: {}",
-                args.join(" "),
+                args_redacted.join(" "),
                 stderr
             )))
         }
@@ -329,7 +359,7 @@ impl Multiplexer for TmuxMultiplexer {
         let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
         // Run the command and capture output
-        debug!(args = ?args_str, "Running tmux new-window command");
+        debug!(args = ?redact_tmux_args(&args_str), "Running tmux new-window command");
         let output = self.run_tmux_command(&args_str)?;
 
         // new-window -P returns session:window.pane, but we need session:window as WindowId
@@ -417,7 +447,7 @@ impl Multiplexer for TmuxMultiplexer {
         let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
         // Run the command and capture the new pane ID
-        debug!(args = ?args_str, "Running tmux split-window command");
+        debug!(args = ?redact_tmux_args(&args_str), "Running tmux split-window command");
         let output = self.run_tmux_command(&args_str)?;
         let pane_id = output.trim().to_string();
 
@@ -631,6 +661,73 @@ impl TestMultiplexer for TmuxMultiplexer {
 mod tests {
     use super::*;
     use ci_skip_tracker::skip_in_ci;
+    use std::io::Write;
+
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let mut dir = std::env::temp_dir();
+            dir.push("ah_mux_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("valid time");
+            let file_name = format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                timestamp.as_nanos()
+            );
+            dir.push(file_name);
+            let file = std::fs::File::create(&dir).expect("create log file");
+
+            Self { file, path: dir }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn redact_tmux_args_redacts_env_values() {
+        let mut log = TestLog::new("redact_tmux_args_redacts_env_values");
+        let args = [
+            "new-window",
+            "-P",
+            "-e",
+            "OPENAI_API_KEY=sk-test-123",
+            "-e",
+            "PATH=/tmp/bin:/usr/bin",
+            "-t",
+            "ah:",
+        ];
+
+        let redacted = redact_tmux_args(&args);
+        let _ = writeln!(log.file, "args: {args:?}");
+        let _ = writeln!(log.file, "redacted: {redacted:?}");
+        assert!(redacted.contains(&"-e".to_string()));
+        assert!(redacted.contains(&"OPENAI_API_KEY=<redacted>".to_string()));
+        assert!(redacted.contains(&"PATH=<redacted>".to_string()));
+        assert!(!redacted.iter().any(|arg| arg.contains("sk-test-123")));
+        assert!(!redacted.iter().any(|arg| arg.contains("/tmp/bin")));
+    }
 
     /// Verifies that version() returns a valid version string when tmux is available.
     #[test]
