@@ -18,9 +18,11 @@
 //! 1. Acquire any necessary concurrency locks
 //! 2. Build a `Command` from the test definition
 //! 3. Spawn the process with piped stdout/stderr
-//! 4. Wait for completion with timeout
-//! 5. Capture output and determine success/failure
-//! 6. Release locks (automatically on drop)
+//! 4. Spawn reader threads to drain stdout/stderr concurrently (avoids pipe deadlock)
+//! 5. Wait for completion with timeout
+//! 6. Join reader threads and collect captured output
+//! 7. Determine success/failure based on exit code
+//! 8. Release locks (automatically on drop)
 //!
 //! ```text
 //! ExecutionConfig
@@ -38,9 +40,10 @@
 //!         ├─► Acquire locks (if needed)
 //!         ├─► Build Command
 //!         ├─► Spawn with piped I/O
+//!         ├─► Spawn threads to drain stdout/stderr (avoids pipe deadlock)
 //!         ├─► Wait with timeout
-//!         │   ├─► Success: capture output
-//!         │   └─► Timeout: kill process
+//!         │   ├─► Success: join reader threads
+//!         │   └─► Timeout: kill process, join reader threads
 //!         ├─► Return ExecutionResult
 //!         └─► Release locks (RAII)
 //! ```
@@ -467,6 +470,37 @@ pub fn execute_test(config: &ExecutionConfig) -> Result<ExecutionResult, Executi
         }
     })?;
 
+    // Take stdout/stderr handles BEFORE waiting for the child process.
+    //
+    // IMPORTANT: We must read stdout/stderr concurrently with waiting for the
+    // child to exit. If we wait first (as the naive approach would suggest),
+    // we create a classic subprocess pipe deadlock:
+    //
+    //   1. Parent calls wait_timeout() — blocks until child exits
+    //   2. Child writes to stdout — fills the OS pipe buffer (64KB on Linux)
+    //   3. Child blocks on write() because the pipe buffer is full
+    //   4. Neither side makes progress → deadlock → timeout
+    //
+    // The fix: spawn threads to drain stdout/stderr while the main thread
+    // waits for the child process to exit. This ensures the pipe buffers
+    // never fill up, so the child can always make progress.
+    //
+    // See: https://doc.rust-lang.org/std/process/struct.Stdio.html#method.piped
+    let stdout_handle = child.stdout.take();
+    let stderr_handle = child.stderr.take();
+
+    // Spawn reader threads to drain stdout and stderr concurrently
+    let stdout_thread = stdout_handle.map(|mut h| {
+        std::thread::spawn(move || -> Result<String, ExecutionError> {
+            read_to_string_lossy(&mut h)
+        })
+    });
+    let stderr_thread = stderr_handle.map(|mut h| {
+        std::thread::spawn(move || -> Result<String, ExecutionError> {
+            read_to_string_lossy(&mut h)
+        })
+    });
+
     // Wait for completion with timeout
     // The wait_timeout crate provides a cross-platform way to wait with timeout
     let wait_result = child
@@ -497,18 +531,27 @@ pub fn execute_test(config: &ExecutionConfig) -> Result<ExecutionResult, Executi
     // Extract exit code
     let exit_code = exit_status.and_then(|s| s.code());
 
-    // Capture stdout and stderr
-    // We need to read these even if the process timed out (partial output)
-    let stdout = if let Some(mut stdout_handle) = child.stdout.take() {
-        read_to_string_lossy(&mut stdout_handle)?
-    } else {
-        String::new()
+    // Join the reader threads and collect output
+    // After the child has exited (or been killed), the pipe handles will reach
+    // EOF and the reader threads will complete.
+    let stdout = match stdout_thread {
+        Some(thread) => thread.join().map_err(|_| {
+            ExecutionError::io_error(
+                "stdout reader thread panicked",
+                io::Error::other("thread panicked"),
+            )
+        })??,
+        None => String::new(),
     };
 
-    let stderr = if let Some(mut stderr_handle) = child.stderr.take() {
-        read_to_string_lossy(&mut stderr_handle)?
-    } else {
-        String::new()
+    let stderr = match stderr_thread {
+        Some(thread) => thread.join().map_err(|_| {
+            ExecutionError::io_error(
+                "stderr reader thread panicked",
+                io::Error::other("thread panicked"),
+            )
+        })??,
+        None => String::new(),
     };
 
     // Determine success
