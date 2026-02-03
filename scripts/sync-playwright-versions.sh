@@ -72,8 +72,10 @@ echo ""
 
 # List of package.json files to update
 PACKAGE_JSON_FILES=(
+  "package.json" # Root monorepo - used by scripts in scripts/ directory
   "webui/e2e-tests/package.json"
   "electron-app/package.json"
+  "webui/app/package.json" # Has @storybook/test-runner which pulls in playwright
 )
 
 # Track if any files were modified
@@ -152,8 +154,8 @@ update_package_json() {
     new_pw_version=$(grep -o '"playwright":[[:space:]]*"[0-9.]*"' "$pkg_json" | grep -o '[0-9][0-9.]*' | head -1)
   fi
 
-  if ( [ -n "$current_test_version" ] && [ "$new_test_version" != "$NIX_VERSION" ] ) || \
-     ( [ -n "$current_pw_version" ] && [ "$new_pw_version" != "$NIX_VERSION" ] ); then
+  if ([ -n "$current_test_version" ] && [ "$new_test_version" != "$NIX_VERSION" ]) ||
+    ([ -n "$current_pw_version" ] && [ "$new_pw_version" != "$NIX_VERSION" ]); then
     echo "   ❌ ERROR: Update verification failed for $pkg_json" >&2
     # Restore backup
     mv "$pkg_json.bak" "$pkg_json"

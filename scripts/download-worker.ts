@@ -41,6 +41,7 @@ import { ClaudeAdapter } from './extractors/claude-adapter.js';
 import { GeminiAdapter } from './extractors/gemini-adapter.js';
 import { GrokAdapter } from './extractors/grok-adapter.js';
 import { FileDownloader } from './file-downloader.js';
+import { ResearchExtractor } from './research-extractor.js';
 import * as os from 'os';
 
 // =============================================================================
@@ -265,6 +266,7 @@ async function launchBrowserContext(config: WorkerConfig): Promise<BrowserContex
  * @param adapter - Service adapter
  * @param metadata - Chat metadata
  * @param attachmentsDir - Directory to store attachments (if any)
+ * @param exportsBase - Base directory for exports (for research documents)
  * @returns Array of messages with attachment metadata
  */
 async function downloadChat(
@@ -272,6 +274,7 @@ async function downloadChat(
   adapter: IChatServiceAdapter,
   metadata: ChatMetadata,
   attachmentsDir?: string,
+  exportsBase?: string,
 ): Promise<ChatMessage[]> {
   // Navigate to chat - use domcontentloaded for Gemini, networkidle for others
   const waitUntil = adapter.config.name === 'Gemini' ? 'domcontentloaded' : 'networkidle';
@@ -326,6 +329,62 @@ async function downloadChat(
       } catch (error) {
         // Log error but continue with other messages
         console.error(`Failed to extract attachments for message ${i}: ${error}`);
+      }
+    }
+  }
+
+  // Extract and save research documents if adapter supports it
+  if (adapter.extractResearchDocument && exportsBase) {
+    // Re-locate message elements to extract research
+    const messageElements = await page.locator('[data-message-author-role="assistant"]').all();
+
+    for (let i = 0; i < Math.min(messages.length, messageElements.length); i++) {
+      const message = messages[i];
+      const messageElement = messageElements[i];
+
+      // Only check assistant messages for research documents
+      if (message.role !== 'assistant') {
+        continue;
+      }
+
+      try {
+        // Extract research document metadata from message element
+        const research = await adapter.extractResearchDocument(
+          page,
+          messageElement,
+          metadata.chatId,
+        );
+
+        if (research) {
+          console.log(`    Found research document: "${research.title}"`);
+
+          // Get next available index
+          const index = await ResearchExtractor.getNextIndex(
+            metadata.chatId,
+            adapter.config.name.toLowerCase(),
+            exportsBase,
+          );
+
+          // Save research document
+          await ResearchExtractor.saveResearchDocument(
+            research,
+            metadata.chatId,
+            adapter.config.name.toLowerCase(),
+            exportsBase,
+            index,
+          );
+
+          // Create reference and add to message
+          message.research = ResearchExtractor.toReference(
+            research,
+            metadata.chatId,
+            adapter.config.name.toLowerCase(),
+            index,
+          );
+        }
+      } catch (error) {
+        // Log error but continue with other messages
+        console.error(`Failed to extract research document for message ${i}: ${error}`);
       }
     }
   }
@@ -400,8 +459,14 @@ async function workerMain(config: WorkerConfig): Promise<void> {
           fs.mkdirSync(tmpAttachmentsDir, { recursive: true });
         }
 
-        // Download chat messages with attachments
-        const messages = await downloadChat(page, adapter, metadata, tmpAttachmentsDir);
+        // Download chat messages with attachments and research documents
+        const messages = await downloadChat(
+          page,
+          adapter,
+          metadata,
+          tmpAttachmentsDir,
+          exportsBase,
+        );
 
         // Create chat export
         const chatExport: ChatExport = {

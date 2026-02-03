@@ -49,7 +49,7 @@ chromium-rev = (builtins.head (builtins.filter (x: x.name == "chromium") browser
 in
 {
 
-# https://devenv.sh/basics/
+# <https://devenv.sh/basics/>
 
 env = {
 PLAYWRIGHT_BROWSERS_PATH = "${pkgs-playwright.playwright.browsers}";
@@ -58,21 +58,21 @@ PLAYWRIGHT_BROWSERS_PATH = "${pkgs-playwright.playwright.browsers}";
 PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH = "${pkgs-playwright.playwright.browsers}/chromium-${chromium-rev}/chrome-linux/chrome";
 };
 
-# https://devenv.sh/packages/
+# <https://devenv.sh/packages/>
 
 packages = with pkgs; [
 just
 nodejs
 ];
 
-# https://devenv.sh/languages/
+# <https://devenv.sh/languages/>
 
 languages.javascript.enable = true;
 
 dotenv.disableHint = true;
 cachix.enable = false;
 
-# https://devenv.sh/scripts/
+# <https://devenv.sh/scripts/>
 
 scripts.intro.exec = ''
 playwrightNpmVersion="$(npm view ./. devDependencies'[@playwright/test]')"
@@ -94,7 +94,7 @@ enterShell = ''
 intro
 '';
 
-# See full reference at https://devenv.sh/reference/options/
+# See full reference at <https://devenv.sh/reference/options/>
 
 }
 </syntaxhighlight>
@@ -141,7 +141,7 @@ inputs:
 </syntaxHighlight>
 
 == Playwright via Docker ==
-https://playwright.dev/docs/docker#remote-connection can be a good option to make use of a container (instead of wrestling with NixOS) to run browsers.<syntaxhighlight lang="nix"># devenv.nix example that simplifies the configuration
+<https://playwright.dev/docs/docker#remote-connection> can be a good option to make use of a container (instead of wrestling with NixOS) to run browsers.<syntaxhighlight lang="nix"># devenv.nix example that simplifies the configuration
 
 # but it's easy to setup the env var and run the command manually without devenv too
 
@@ -157,9 +157,9 @@ processes.pw-remote.exec = "docker run -p 3000:3000 --rm --init --workdir /home/
 import { test, expect } from '@playwright/test';
 
 test('has title', async ({ page }) => {
-// await page.goto('http://localhost:3333/'); // can't do due to the browsers running within a container but your server is running on the host
-await page.goto('http://host.docker.internal:3333/'); // so do this instead
-// also make sure your server code runs for playwright, too - https://playwright.dev/docs/test-webserver#configuring-a-web-server
+// await page.goto('<http://localhost:3333/>'); // can't do due to the browsers running within a container but your server is running on the host
+await page.goto('<http://host.docker.internal:3333/>'); // so do this instead
+// also make sure your server code runs for playwright, too - <https://playwright.dev/docs/test-webserver#configuring-a-web-server>
 
 await expect(page).toHaveTitle(/your website/);
 });

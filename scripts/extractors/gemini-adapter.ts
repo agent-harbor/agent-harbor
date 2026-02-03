@@ -17,6 +17,7 @@ import type {
   ChatMessage,
   AttachmentMetadata,
   CanvasMetadata,
+  ResearchDocumentMetadata,
   MessageMetadata,
 } from '../chat-export-interfaces';
 import {
@@ -473,6 +474,203 @@ export class GeminiAdapter implements IChatServiceAdapter {
    * @param messageElement - Message DOM element
    * @returns Message metadata or undefined
    */
+  async extractResearchDocument(
+    page: Page,
+    messageElement: Locator,
+    chatId: string,
+  ): Promise<ResearchDocumentMetadata | undefined> {
+    try {
+      // Get message text length to check if this could be a research document
+      const textContent = (await messageElement.textContent()) || '';
+      const textLength = textContent.length;
+
+      // Deep research documents are typically very long (5000+ chars)
+      if (textLength < 5000) {
+        return undefined;
+      }
+
+      // Check for h1 title (research documents have a main title)
+      const h1Elements = await messageElement.locator('h1').all();
+      if (h1Elements.length === 0) {
+        return undefined;
+      }
+
+      // Check for multiple h2 sections (research documents are structured)
+      const h2Elements = await messageElement.locator('h2').all();
+      if (h2Elements.length < 2) {
+        return undefined;
+      }
+
+      console.log(
+        `  *** Detected deep research document (${textLength} chars, ${h2Elements.length} sections) ***`,
+      );
+
+      // Check for export buttons (PDF, DOCX, Download)
+      // Gemini may offer export options for research documents
+      const exportFormats: Array<'pdf' | 'docx'> = [];
+
+      // Check for PDF export button
+      const pdfButtons = await messageElement
+        .locator('button:has-text("PDF"), button:has-text("Export PDF"), a:has-text("PDF")')
+        .all();
+      if (pdfButtons.length > 0) {
+        exportFormats.push('pdf');
+      }
+
+      // Check for DOCX export button
+      const docxButtons = await messageElement
+        .locator(
+          'button:has-text("DOCX"), button:has-text("Export DOCX"), a:has-text("DOCX"), button:has-text("Word")',
+        )
+        .all();
+      if (docxButtons.length > 0) {
+        exportFormats.push('docx');
+      }
+
+      if (exportFormats.length > 0) {
+        console.log(`  Found export formats: ${exportFormats.join(', ').toUpperCase()}`);
+      }
+
+      // Extract title
+      const title = (await h1Elements[0].textContent())?.trim() || 'Research Document';
+
+      // Extract sections
+      const sections: Array<{ heading: string; content: string; level: number }> = [];
+
+      // Extract all headings and their content
+      const allHeadings = await messageElement.locator('h1, h2, h3, h4, h5, h6').all();
+
+      for (let i = 0; i < allHeadings.length; i++) {
+        const heading = allHeadings[i];
+        const headingText = (await heading.textContent())?.trim() || '';
+        const tagName = await heading.evaluate(el => el.tagName);
+        const level = parseInt(tagName.substring(1)); // h1 → 1, h2 → 2, etc.
+
+        // Extract content between this heading and the next
+        let content = '';
+
+        try {
+          const nextHeading = i < allHeadings.length - 1 ? allHeadings[i + 1] : null;
+
+          if (nextHeading) {
+            // Get content between current and next heading
+            content = await heading.evaluate(
+              (el, nextEl) => {
+                let text = '';
+                let current = el.nextElementSibling;
+
+                while (current && current !== nextEl) {
+                  // Skip if this is a heading
+                  if (/^H[1-6]$/.test(current.tagName)) {
+                    break;
+                  }
+                  text += current.textContent + '\n\n';
+                  current = current.nextElementSibling;
+                }
+
+                return text.trim();
+              },
+              await nextHeading.elementHandle(),
+            );
+          } else {
+            // Last section - get all remaining content
+            content = await heading.evaluate(el => {
+              let text = '';
+              let current = el.nextElementSibling;
+
+              while (current) {
+                text += current.textContent + '\n\n';
+                current = current.nextElementSibling;
+              }
+
+              return text.trim();
+            });
+          }
+        } catch (error) {
+          console.error('Failed to extract section content:', error);
+        }
+
+        sections.push({
+          heading: headingText,
+          content,
+          level,
+        });
+      }
+
+      // Extract sources
+      const sources = await extractSources(page, messageElement);
+
+      // Also look for links in a "Sources:" section
+      const sourcesHeading = allHeadings.find(async h =>
+        (await h.textContent())?.toLowerCase().includes('source'),
+      );
+
+      if (sourcesHeading && sources.length === 0) {
+        // Extract all links after the sources heading
+        const links = await messageElement.locator('a[href^="http"]').all();
+
+        for (const link of links) {
+          try {
+            const url = (await link.getAttribute('href')) || '';
+            const linkText = (await link.textContent())?.trim() || '';
+
+            sources.push({
+              url,
+              title: linkText,
+            });
+          } catch (error) {
+            console.error('Failed to extract source link:', error);
+          }
+        }
+      }
+
+      // Generate markdown content
+      let markdownContent = `# ${title}\n\n`;
+
+      // Add sections (skip h1 which is the title)
+      for (const section of sections) {
+        if (section.level === 1) continue; // Skip main title
+
+        const headingPrefix = '#'.repeat(section.level);
+        markdownContent += `${headingPrefix} ${section.heading}\n\n`;
+
+        if (section.content) {
+          markdownContent += `${section.content}\n\n`;
+        }
+      }
+
+      // Add sources section if not already present
+      if (sources.length > 0 && !markdownContent.toLowerCase().includes('sources:')) {
+        markdownContent += '## Sources\n\n';
+        for (const source of sources) {
+          markdownContent += `- [${source.title || source.url}](${source.url})\n`;
+        }
+      }
+
+      // Calculate word count
+      const wordCount = markdownContent.split(/\s+/).length;
+
+      // Extract search queries if available
+      const queries = await extractSearchQueries(page, messageElement);
+
+      return {
+        id: `research-${chatId}-${Date.now()}`,
+        title,
+        content: markdownContent,
+        sections,
+        sources,
+        generatedAt: new Date().toISOString(),
+        format: 'markdown',
+        wordCount,
+        queries,
+        exportFormats: exportFormats.length > 0 ? exportFormats : undefined,
+      };
+    } catch (error) {
+      console.error('Error extracting deep research document from Gemini message:', error);
+      return undefined;
+    }
+  }
+
   async extractMetadata(page: Page, messageElement: Locator): Promise<MessageMetadata | undefined> {
     try {
       // Extract all metadata components
