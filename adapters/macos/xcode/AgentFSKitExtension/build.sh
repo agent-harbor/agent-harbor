@@ -28,14 +28,16 @@ echo "Project root: $PROJECT_ROOT"
 # Build the Rust crates first
 echo "Building Rust crates..."
 cd "$PROJECT_ROOT"
-cargo build --release -p agentfs-fskit-sys -p agentfs-fskit-bridge -p agentfs-core -p agentfs-proto -p agentfs-ffi
 
-# Copy the built libraries to the Swift project
-echo "Copying Rust libraries to Swift project..."
+# Build unified library to avoid duplicate symbol issues with Swift linking
+# See: https://mozilla.github.io/application-services/book/design/swift-package-manager.html
+echo "Building unified AgentFS FSKit library (agentfs-fskit-unified)..."
+cargo build --release -p agentfs-fskit-unified
+
+# Copy the built library to the Swift project
+echo "Copying Rust library to Swift project..."
 mkdir -p "$SCRIPT_DIR/libs"
-cp "$PROJECT_ROOT/target/release/libagentfs_fskit_sys.a" "$SCRIPT_DIR/libs/"
-cp "$PROJECT_ROOT/target/release/libagentfs_fskit_bridge.a" "$SCRIPT_DIR/libs/"
-cp "$PROJECT_ROOT/target/release/libagentfs_ffi.a" "$SCRIPT_DIR/libs/"
+cp "$PROJECT_ROOT/target/release/libagentfs_fskit_unified.a" "$SCRIPT_DIR/libs/"
 
 # Copy system dependencies (if any)
 # Note: On macOS, we might need to link against system libraries
@@ -86,7 +88,7 @@ cat >"$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Info.plist" <<EOF
 	<key>CFBundleExecutable</key>
 	<string>AgentFSKitExtension</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.AgentHarbor.AgentFSKitExtension</string>
+	<string>com.agentharbor.AgentHarbor.AgentHarborFS</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -97,11 +99,11 @@ cat >"$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Info.plist" <<EOF
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
-	<key>NSExtension</key>
+	<key>EXAppExtensionAttributes</key>
 	<dict>
-		<key>NSExtensionPointIdentifier</key>
-		<string>com.apple.filesystems</string>
-		<key>NSExtensionPrincipalClass</key>
+		<key>EXExtensionPointIdentifier</key>
+		<string>com.apple.fskit.fsmodule</string>
+		<key>EXExtensionPrincipalClass</key>
 		<string>AgentFSKitExtension.AgentFSKitExtension</string>
 	</dict>
 </dict>
