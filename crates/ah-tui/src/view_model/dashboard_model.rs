@@ -297,6 +297,13 @@ impl ViewModel {
                             card.focus_element = CardFocusElement::GoButton;
                         }
                         CardFocusElement::GoButton => {
+                            if card.arena_mode_enabled {
+                                card.focus_element = CardFocusElement::ArenaOpponentModelSelector;
+                            } else {
+                                card.focus_element = CardFocusElement::ModelSelector;
+                            }
+                        }
+                        CardFocusElement::ArenaOpponentModelSelector => {
                             card.focus_element = CardFocusElement::ModelSelector;
                         }
                         CardFocusElement::ModelSelector => {
@@ -707,6 +714,13 @@ impl ViewModel {
                             card.focus_element = CardFocusElement::BranchSelector;
                         }
                         CardFocusElement::ModelSelector => {
+                            if card.arena_mode_enabled {
+                                card.focus_element = CardFocusElement::ArenaOpponentModelSelector;
+                            } else {
+                                card.focus_element = CardFocusElement::GoButton;
+                            }
+                        }
+                        CardFocusElement::ArenaOpponentModelSelector => {
                             card.focus_element = CardFocusElement::GoButton;
                         }
                         CardFocusElement::GoButton => {
@@ -1140,6 +1154,10 @@ impl ViewModel {
                         return true;
                     }
                     CardFocusElement::ModelSelector => {
+                        self.open_modal(ModalState::ModelSearch);
+                        return true;
+                    }
+                    CardFocusElement::ArenaOpponentModelSelector => {
                         self.open_modal(ModalState::ModelSearch);
                         return true;
                     }
@@ -2636,6 +2654,7 @@ impl ViewModel {
                     | CardFocusElement::RepositorySelector
                     | CardFocusElement::BranchSelector
                     | CardFocusElement::ModelSelector
+                    | CardFocusElement::ArenaOpponentModelSelector
                     | CardFocusElement::GoButton => Some(idx),
                     _ => None,
                 })
@@ -2681,6 +2700,10 @@ impl ViewModel {
                                 KeyboardOperationResult::Handled
                             }
                             CardFocusElement::ModelSelector => {
+                                self.open_modal(ModalState::ModelSearch);
+                                KeyboardOperationResult::Handled
+                            }
+                            CardFocusElement::ArenaOpponentModelSelector => {
                                 self.open_modal(ModalState::ModelSearch);
                                 KeyboardOperationResult::Handled
                             }

@@ -52,6 +52,7 @@ pub struct DraftCardLayout {
     pub repository_button: Rect,
     pub branch_button: Rect,
     pub model_button: Rect,
+    pub opponent_model_button: Rect,
     pub go_button: Rect,
     pub advanced_options_button: Rect,
 }
@@ -145,19 +146,6 @@ fn build_control_box(segments: &[ControlSegment], border_style: Style) -> Contro
 fn build_models_label(card: &TaskEntryViewModel) -> String {
     if card.selected_agents.is_empty() {
         "🤖 AGENTS".to_string()
-    } else if card.arena_mode_enabled {
-        let primary = card.selected_agents.first().expect("non-empty checked above");
-        let opponent = card.selected_agents.get(1).or(card.arena_opponent.as_ref());
-        opponent.map_or_else(
-            || format!("🤖 {}", primary.display_name()),
-            |opponent| {
-                format!(
-                    "🤖 {} vs {}",
-                    primary.display_name(),
-                    opponent.display_name()
-                )
-            },
-        )
     } else {
         let parts: Vec<String> = card
             .selected_agents
@@ -184,6 +172,7 @@ fn build_left_segments(
     Option<usize>,
     Option<usize>,
     usize,
+    Option<usize>,
 ) {
     let has_enumerators =
         card.repositories_enumerator.is_some() && card.branches_enumerator.is_some();
@@ -192,6 +181,7 @@ fn build_left_segments(
     let arena_idx = segments.len();
     let mut repo_idx = None;
     let mut branch_idx = None;
+    let mut opponent_model_idx = None;
 
     let arena_style = {
         let base_color = if !card.arena_mode_available {
@@ -263,26 +253,76 @@ fn build_left_segments(
         ));
     }
 
-    let model_label = build_models_label(card);
-    let model_style =
-        if is_selected && matches!(card.focus_element, CardFocusElement::ModelSelector) {
-            // Use brightened version of primary color when selected
+    let model_idx = segments.len();
+    if card.arena_mode_enabled {
+        let primary_label = card.selected_agents.first().map_or_else(
+            || "🤖 PRIMARY".to_string(),
+            |agent| format!("🤖 {}", agent.display_name()),
+        );
+        let primary_style =
+            if is_selected && matches!(card.focus_element, CardFocusElement::ModelSelector) {
+                Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
+            } else {
+                let mut style = Style::default().fg(theme.primary);
+                if BOLD_UNSELECTED_BUTTONS {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                style
+            };
+        segments.push(ControlSegment::new(
+            format!(" {} ", primary_label),
+            primary_style,
+        ));
+
+        let opponent_label =
+            card.selected_agents.get(1).or(card.arena_opponent.as_ref()).map_or_else(
+                || "🆚 OPPONENT".to_string(),
+                |agent| format!("🆚 {}", agent.display_name()),
+            );
+        let opponent_style = if is_selected
+            && matches!(
+                card.focus_element,
+                CardFocusElement::ArenaOpponentModelSelector
+            ) {
             Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
         } else {
-            // Non-selected state: optionally bold based on constant
             let mut style = Style::default().fg(theme.primary);
             if BOLD_UNSELECTED_BUTTONS {
                 style = style.add_modifier(Modifier::BOLD);
             }
             style
         };
-    let model_idx = segments.len();
-    segments.push(ControlSegment::new(
-        format!(" {} ", model_label),
-        model_style,
-    ));
+        opponent_model_idx = Some(segments.len());
+        segments.push(ControlSegment::new(
+            format!(" {} ", opponent_label),
+            opponent_style,
+        ));
+    } else {
+        let model_label = build_models_label(card);
+        let model_style =
+            if is_selected && matches!(card.focus_element, CardFocusElement::ModelSelector) {
+                Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
+            } else {
+                let mut style = Style::default().fg(theme.primary);
+                if BOLD_UNSELECTED_BUTTONS {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                style
+            };
+        segments.push(ControlSegment::new(
+            format!(" {} ", model_label),
+            model_style,
+        ));
+    }
 
-    (segments, arena_idx, repo_idx, branch_idx, model_idx)
+    (
+        segments,
+        arena_idx,
+        repo_idx,
+        branch_idx,
+        model_idx,
+        opponent_model_idx,
+    )
 }
 
 fn build_right_segments(
@@ -339,6 +379,7 @@ pub fn render_draft_card(
             repository_button: Rect::default(),
             branch_button: Rect::default(),
             model_button: Rect::default(),
+            opponent_model_button: Rect::default(),
             go_button: Rect::default(),
             advanced_options_button: Rect::default(),
         };
@@ -432,7 +473,7 @@ pub fn render_draft_card(
     frame.render_widget(&card.description, content_area);
 
     // Floating control boxes
-    let (left_segments, arena_idx, repo_idx, branch_idx, model_idx) =
+    let (left_segments, arena_idx, repo_idx, branch_idx, model_idx, opponent_model_idx) =
         build_left_segments(card, theme, is_selected);
     let left_box = build_control_box(&left_segments, border_style);
 
@@ -527,6 +568,15 @@ pub fn render_draft_card(
         height: 1,
     };
 
+    let opponent_model_button = opponent_model_idx
+        .map(|idx| Rect {
+            x: left_box_start_x + left_box.segment_offsets[idx] as u16,
+            y: buttons_y,
+            width: left_box.segment_widths[idx] as u16,
+            height: 1,
+        })
+        .unwrap_or_default();
+
     let right_box_start_x = left_box_start_x + left_box.width as u16 + spacer_len as u16;
 
     let go_button = Rect {
@@ -553,6 +603,7 @@ pub fn render_draft_card(
         repository_button,
         branch_button,
         model_button,
+        opponent_model_button,
         go_button,
         advanced_options_button,
     }

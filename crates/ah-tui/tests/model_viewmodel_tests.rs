@@ -352,6 +352,104 @@ mod viewmodel_tests {
 
     /// Verifies Enter behavior depends on card internal focus element.
     #[test]
+    fn arena_opponent_selector_sets_second_agent() {
+        let (mut log, log_path) =
+            create_viewmodel_test_log("arena_opponent_selector_sets_second_agent");
+        let log_hint = log_path.display().to_string();
+
+        let mut vm = create_test_view_model();
+
+        let codex = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("GPT-5".to_string()),
+            acp_stdio_launch_command: None,
+        };
+
+        let claude = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "opus".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("Claude Opus".to_string()),
+            acp_stdio_launch_command: None,
+        };
+
+        vm.available_models = vec![codex.clone(), claude.clone()];
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+        vm.draft_cards[0].selected_agents = vec![codex];
+
+        // Enable arena mode (should be available because we have a second provider).
+        vm.draft_cards[0].focus_element = CardFocusElement::ArenaModeButton;
+        assert!(
+            vm.handle_enter(false),
+            "Enter should toggle arena mode (log: {log_hint})"
+        );
+        assert!(
+            vm.draft_cards[0].arena_mode_enabled,
+            "Arena mode should be enabled (log: {log_hint})"
+        );
+        assert_eq!(
+            vm.draft_cards[0].selected_agents.len(),
+            1,
+            "Toggling arena should not auto-insert an explicit opponent (log: {log_hint})"
+        );
+
+        // Open opponent selector and accept the (auto) opponent.
+        vm.draft_cards[0].focus_element = CardFocusElement::ArenaOpponentModelSelector;
+        assert!(
+            vm.handle_enter(false),
+            "Enter should open model search for opponent selector (log: {log_hint})"
+        );
+        assert_eq!(
+            vm.modal_state,
+            ModalState::ModelSearch,
+            "Model search modal should be open (log: {log_hint})"
+        );
+
+        // Apply selection.
+        assert!(
+            vm.handle_key_event(key_event(KeyCode::Enter, KeyModifiers::empty())),
+            "Enter should apply selection in modal (log: {log_hint})"
+        );
+        assert_eq!(
+            vm.modal_state,
+            ModalState::None,
+            "Modal should be closed after selection (log: {log_hint})"
+        );
+
+        writeln!(
+            log,
+            "selected_agents={:?}",
+            vm.draft_cards[0]
+                .selected_agents
+                .iter()
+                .map(|a| (a.display_name(), a.agent.software.clone()))
+                .collect::<Vec<_>>()
+        )
+        .expect("write log");
+
+        assert_eq!(
+            vm.draft_cards[0].selected_agents.len(),
+            2,
+            "Expected an explicit opponent after selection (log: {log_hint})"
+        );
+        assert_eq!(
+            vm.draft_cards[0].selected_agents[1].agent.software,
+            AgentSoftware::Claude,
+            "Expected Claude as opponent (log: {log_hint})"
+        );
+    }
+
+    #[test]
     fn viewmodel_enter_on_draft_card_activates_based_on_internal_focus() {
         // Test PRD requirement: Enter key on draft card activates based on internal focus
         let mut vm = create_test_view_model();
