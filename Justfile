@@ -1676,6 +1676,28 @@ launch-agent-harbor-release:
     @echo "🚀 Launching AgentHarbor (release build)..."
     open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
 
+# Install AgentHarbor to /Applications (required for FSKit extensions)
+install-agent-harbor: build-agent-harbor
+    @echo "📦 Installing AgentHarbor to /Applications..."
+    @echo "⚠️  Killing any running instances..."
+    -pkill -9 AgentHarbor 2>/dev/null || true
+    @echo "📋 Copying app bundle to /Applications..."
+    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app" /Applications/
+    @echo "✅ AgentHarbor installed to /Applications"
+    @echo "🚀 Launching from /Applications..."
+    open /Applications/AgentHarbor.app
+
+# Install AgentHarbor release build to /Applications
+install-agent-harbor-release: build-agent-harbor-release
+    @echo "📦 Installing AgentHarbor (release) to /Applications..."
+    @echo "⚠️  Killing any running instances..."
+    -pkill -9 AgentHarbor 2>/dev/null || true
+    @echo "📋 Copying app bundle to /Applications..."
+    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app" /Applications/
+    @echo "✅ AgentHarbor (release) installed to /Applications"
+    @echo "🚀 Launching from /Applications..."
+    open /Applications/AgentHarbor.app
+
 # TUI include patterns as a multiline string
 REPOMIX_TUI_PATTERNS := replace("""
 specs/Public/AGENTS.md
