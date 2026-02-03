@@ -45,6 +45,7 @@ use ah_agents::opencode_session::OpenCodeSessionWriter;
 use ah_core::AgentSessionWriter;
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
+use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_path_missing};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,16 +74,6 @@ fn scenarios_dir() -> PathBuf {
         .join("scenarios")
 }
 
-/// Check if the opencode-local binary is available in PATH.
-fn is_opencode_available() -> bool {
-    which::which("opencode-local").is_ok()
-}
-
-/// Check if the llm-api-proxy binary is available in PATH.
-fn is_proxy_available() -> bool {
-    which::which("llm-api-proxy").is_ok()
-}
-
 // ============================================================================
 // Test 1: e2e_opencode_acp_initialization
 // ============================================================================
@@ -105,15 +96,11 @@ async fn e2e_opencode_acp_initialization() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_acp_initialization");
 
-    let temp_dir = TempDir::new()?;
-    let launcher = AgentLauncher::new(temp_dir.path());
+    // Check if OpenCode is available (with tracked skip if missing)
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
 
-    // Check if OpenCode is available
-    if !launcher.is_agent_available(AgentType::OpenCode) {
-        tracing::warn!("Skipping test: opencode-local binary not available");
-        tracing::info!("Test would pass if the binary were available");
-        return Ok(());
-    }
+    let temp_dir = TempDir::new()?;
+    let _launcher = AgentLauncher::new(temp_dir.path());
 
     // Verify agent type configuration
     assert_eq!(
@@ -158,23 +145,15 @@ async fn e2e_opencode_acp_handshake() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_acp_handshake");
 
-    if !is_opencode_available() || !is_proxy_available() {
-        tracing::warn!("Skipping test: required binaries not available");
-        tracing::info!("Test would pass if opencode-local and llm-api-proxy were available");
-        return Ok(());
-    }
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     let temp_dir = TempDir::new()?;
 
     // Get a simple scenario for testing
     let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    if !scenario_file.exists() {
-        tracing::warn!(
-            "Skipping test: scenario file not found at {:?}",
-            scenario_file
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_file, "Test scenario file not found");
 
     // Allocate port dynamically
     let port = allocate_port().await?;
@@ -187,50 +166,16 @@ async fn e2e_opencode_acp_handshake() -> Result<()> {
         .with_health_check_timeout(Duration::from_secs(10));
 
     // Spawn proxy
-    let proxy_result = orchestrator.spawn_proxy(&scenario_file, port).await;
-
-    let proxy = match proxy_result {
-        Ok(proxy) => {
-            tracing::info!(
-                "Proxy spawned on port {} (PID: {})",
-                proxy.port(),
-                proxy.pid()
-            );
-            proxy
-        }
-        Err(e) => {
-            // Check if binary not found
-            let full_error = format!("{:?}", e);
-            if full_error.contains("not found") || full_error.contains("No such file") {
-                tracing::warn!("llm-api-proxy not available - skipping test");
-                return Ok(());
-            }
-            return Err(e);
-        }
-    };
+    let proxy = orchestrator.spawn_proxy(&scenario_file, port).await?;
+    tracing::info!(
+        "Proxy spawned on port {} (PID: {})",
+        proxy.port(),
+        proxy.pid()
+    );
 
     // Spawn OpenCode agent
-    let agent_result = orchestrator.spawn_agent(port).await;
-
-    let agent = match agent_result {
-        Ok(agent) => {
-            tracing::info!("OpenCode agent spawned (PID: {})", agent.pid());
-            agent
-        }
-        Err(e) => {
-            let _ = proxy.kill().await;
-            let _ = orchestrator.cleanup().await;
-
-            let full_error = format!("{:?}", e);
-            if full_error.contains("opencode-local")
-                && (full_error.contains("not found") || full_error.contains("No such file"))
-            {
-                tracing::warn!("opencode-local not available - skipping test");
-                return Ok(());
-            }
-            return Err(e);
-        }
-    };
+    let agent = orchestrator.spawn_agent(port).await?;
+    tracing::info!("OpenCode agent spawned (PID: {})", agent.pid());
 
     // Get stdin/stdout for ACP communication
     let stdin = agent.stdin().context("Failed to get agent stdin")?;
@@ -324,18 +269,14 @@ async fn e2e_opencode_simple_prompt_response() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_simple_prompt_response");
 
-    if !is_opencode_available() || !is_proxy_available() {
-        tracing::warn!("Skipping test: required binaries not available");
-        return Ok(());
-    }
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     let temp_dir = TempDir::new()?;
 
     let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    if !scenario_file.exists() {
-        tracing::warn!("Skipping test: scenario file not found");
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_file, "Test scenario file not found");
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port: {}", port);
@@ -346,33 +287,11 @@ async fn e2e_opencode_simple_prompt_response() -> Result<()> {
         .with_health_check_timeout(Duration::from_secs(10));
 
     // Spawn proxy
-    let proxy = match orchestrator.spawn_proxy(&scenario_file, port).await {
-        Ok(proxy) => proxy,
-        Err(e) => {
-            let full_error = format!("{:?}", e);
-            if full_error.contains("not found") || full_error.contains("No such file") {
-                tracing::warn!("Proxy binary not available - skipping test");
-                return Ok(());
-            }
-            return Err(e);
-        }
-    };
+    let proxy = orchestrator.spawn_proxy(&scenario_file, port).await?;
     tracing::info!("Proxy spawned on port {}", proxy.port());
 
     // Spawn agent
-    let agent = match orchestrator.spawn_agent(port).await {
-        Ok(agent) => agent,
-        Err(e) => {
-            let _ = proxy.kill().await;
-            let _ = orchestrator.cleanup().await;
-            let full_error = format!("{:?}", e);
-            if full_error.contains("not found") || full_error.contains("No such file") {
-                tracing::warn!("Agent binary not available - skipping test");
-                return Ok(());
-            }
-            return Err(e);
-        }
-    };
+    let agent = orchestrator.spawn_agent(port).await?;
     tracing::info!("Agent spawned (PID: {})", agent.pid());
 
     let stdin = agent.stdin().context("Failed to get agent stdin")?;
@@ -486,22 +405,15 @@ async fn e2e_opencode_tool_execution() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_tool_execution");
 
-    if !is_opencode_available() || !is_proxy_available() {
-        tracing::warn!("Skipping test: required binaries not available");
-        return Ok(());
-    }
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     let temp_dir = TempDir::new()?;
 
     // Use a scenario with tool calls
     let scenario_file = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");
-    if !scenario_file.exists() {
-        tracing::warn!(
-            "Skipping test: scenario file not found at {:?}",
-            scenario_file
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_file, "Multi-tool scenario file not found");
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port: {}", port);
@@ -512,57 +424,28 @@ async fn e2e_opencode_tool_execution() -> Result<()> {
         .with_health_check_timeout(Duration::from_secs(10));
 
     // Spawn proxy for OpenCode agent type
-    let proxy_result = orchestrator
+    let _proxy = orchestrator
         .spawn_proxy_for_agent(&scenario_file, port, AgentType::OpenCode, None)
-        .await;
-
-    let _proxy = match proxy_result {
-        Ok(proxy) => {
-            tracing::info!(
-                "Proxy spawned on port {} (PID: {})",
-                proxy.port(),
-                proxy.pid()
-            );
-            proxy
-        }
-        Err(e) => {
-            let full_error = format!("{:?}", e);
-            if full_error.contains("not found") || full_error.contains("No such file") {
-                tracing::warn!("Proxy binary not available - skipping test");
-                return Ok(());
-            }
-            return Err(e);
-        }
-    };
+        .await?;
+    tracing::info!(
+        "Proxy spawned on port {} (PID: {})",
+        _proxy.port(),
+        _proxy.pid()
+    );
 
     // Spawn OpenCode agent
     let launcher = AgentLauncher::new(temp_dir.path());
-    let agent_result = launcher.spawn_agent(AgentType::OpenCode, port, "tool-test-session").await;
+    let _agent = launcher
+        .spawn_agent(AgentType::OpenCode, port, "tool-test-session")
+        .await?;
+    tracing::info!("OpenCode agent spawned (PID: {})", _agent.pid());
 
-    let _agent = match agent_result {
-        Ok(agent) => {
-            tracing::info!("OpenCode agent spawned (PID: {})", agent.pid());
+    // Give agent time to initialize and process
+    tokio::time::sleep(Duration::from_secs(3)).await;
 
-            // Give agent time to initialize and process
-            tokio::time::sleep(Duration::from_secs(3)).await;
-
-            if agent.is_running().await {
-                tracing::info!("OpenCode agent is running");
-            }
-            agent
-        }
-        Err(e) => {
-            let _ = orchestrator.cleanup().await;
-            let full_error = format!("{:?}", e);
-            if full_error.contains("opencode-local")
-                && (full_error.contains("not found") || full_error.contains("No such file"))
-            {
-                tracing::warn!("opencode-local not available - skipping test");
-                return Ok(());
-            }
-            return Err(e);
-        }
-    };
+    if _agent.is_running().await {
+        tracing::info!("OpenCode agent is running");
+    }
 
     // Cleanup
     orchestrator.cleanup().await?;
@@ -647,24 +530,15 @@ async fn e2e_opencode_real_agent_structural_match() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_real_agent_structural_match");
 
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+
     let temp_dir = TempDir::new()?;
     let launcher = AgentLauncher::new(temp_dir.path());
 
-    // Check if OpenCode is available
-    if !launcher.is_agent_available(AgentType::OpenCode) {
-        tracing::warn!("Skipping test: opencode-local binary not available");
-        tracing::info!("Test would pass if the binary were available");
-        return Ok(());
-    }
-
     let scenario_path = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");
-    if !scenario_path.exists() {
-        tracing::warn!(
-            "Skipping test: scenario file not found at {:?}",
-            scenario_path
-        );
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Multi-tool scenario file not found");
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port {} for proxy", port);
@@ -675,21 +549,9 @@ async fn e2e_opencode_real_agent_structural_match() -> Result<()> {
         .with_health_check_timeout(Duration::from_secs(10));
 
     // Start proxy with scenario for OpenCode
-    let proxy_result = orchestrator
+    let proxy = orchestrator
         .spawn_proxy_for_agent(&scenario_path, port, AgentType::OpenCode, None)
-        .await;
-
-    let proxy = match proxy_result {
-        Ok(p) => p,
-        Err(e) => {
-            let full_error = format!("{:?}", e);
-            if full_error.contains("not found") || full_error.contains("No such file") {
-                tracing::warn!("Proxy binary not available - skipping test");
-                return Ok(());
-            }
-            return Err(e);
-        }
-    };
+        .await?;
     tracing::info!(
         "Proxy started on port {} (PID: {})",
         proxy.port(),
@@ -760,18 +622,14 @@ async fn e2e_opencode_acp_event_capture() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_acp_event_capture");
 
-    if !is_opencode_available() || !is_proxy_available() {
-        tracing::warn!("Skipping test: required binaries not available");
-        return Ok(());
-    }
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     let temp_dir = TempDir::new()?;
 
     let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    if !scenario_file.exists() {
-        tracing::warn!("Skipping test: scenario file not found");
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_file, "Test scenario file not found");
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port: {}", port);
@@ -782,36 +640,13 @@ async fn e2e_opencode_acp_event_capture() -> Result<()> {
         .with_health_check_timeout(Duration::from_secs(10));
 
     // Spawn proxy for OpenCode
-    let proxy = match orchestrator
+    let proxy = orchestrator
         .spawn_proxy_for_agent(&scenario_file, port, AgentType::OpenCode, None)
-        .await
-    {
-        Ok(proxy) => proxy,
-        Err(e) => {
-            let full_error = format!("{:?}", e);
-            if full_error.contains("not found") || full_error.contains("No such file") {
-                tracing::warn!("Proxy binary not available - skipping test");
-                return Ok(());
-            }
-            return Err(e);
-        }
-    };
+        .await?;
     tracing::info!("Proxy spawned on port {}", proxy.port());
 
     // Spawn agent
-    let agent = match orchestrator.spawn_agent(port).await {
-        Ok(agent) => agent,
-        Err(e) => {
-            let _ = proxy.kill().await;
-            let _ = orchestrator.cleanup().await;
-            let full_error = format!("{:?}", e);
-            if full_error.contains("not found") || full_error.contains("No such file") {
-                tracing::warn!("Agent binary not available - skipping test");
-                return Ok(());
-            }
-            return Err(e);
-        }
-    };
+    let agent = orchestrator.spawn_agent(port).await?;
     tracing::info!("Agent spawned (PID: {})", agent.pid());
 
     let stdin = agent.stdin().context("Failed to get agent stdin")?;

@@ -32,6 +32,7 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use anyhow::Result;
+use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_path_missing};
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -69,11 +70,6 @@ fn is_agent_available(agent_type: AgentType) -> bool {
     which::which(agent_type.binary_name()).is_ok()
 }
 
-/// Check if the LLM API proxy binary is available
-fn is_proxy_available() -> bool {
-    which::which("llm-api-proxy").is_ok()
-}
-
 // =============================================================================
 // Test: Native TUI Simple Scenario
 // =============================================================================
@@ -100,26 +96,16 @@ async fn test_native_tui_simple_scenario() -> Result<()> {
 
     // Check prerequisites
     if !cfg!(unix) {
-        info!("SKIP: PTY support requires Unix-like platform");
-        return Ok(());
+        skip!("PTY support requires Unix-like platform");
     }
 
-    if !is_proxy_available() {
-        info!("SKIP: llm-api-proxy binary not available");
-        return Ok(());
-    }
-
-    if !is_agent_available(AgentType::OpenCode) {
-        info!("SKIP: opencode-local binary not available");
-        return Ok(());
-    }
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
 
     // Check scenario file
     let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    if !scenario_path.exists() {
-        info!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
 
     info!("Using scenario: {}", scenario_path.display());
 
@@ -140,11 +126,10 @@ async fn test_native_tui_simple_scenario() -> Result<()> {
         Ok(h) => h,
         Err(e) => {
             // Harness creation may fail for various reasons - handle gracefully
-            info!(
-                "SKIP: NativeTuiHarness creation failed (expected in some environments): {}",
+            skip!(&format!(
+                "NativeTuiHarness creation failed (expected in some environments): {}",
                 e
-            );
-            return Ok(());
+            ));
         }
     };
 
@@ -163,13 +148,12 @@ async fn test_native_tui_simple_scenario() -> Result<()> {
                 || err_msg.contains("session file")
                 || err_msg.contains("SessionWatcher")
             {
-                info!(
-                    "SKIP: NativeTuiHarness session watcher setup failed (expected): {}",
-                    e
-                );
                 // Try to cleanup
                 harness.cleanup().await.ok();
-                return Ok(());
+                skip!(&format!(
+                    "Session watcher setup failed (expected in some environments): {}",
+                    e
+                ));
             }
             harness.cleanup().await.ok();
             return Err(e);
@@ -220,26 +204,16 @@ async fn test_native_tui_tool_scenario() -> Result<()> {
 
     // Check prerequisites
     if !cfg!(unix) {
-        info!("SKIP: PTY support requires Unix-like platform");
-        return Ok(());
+        skip!("PTY support requires Unix-like platform");
     }
 
-    if !is_proxy_available() {
-        info!("SKIP: llm-api-proxy binary not available");
-        return Ok(());
-    }
-
-    if !is_agent_available(AgentType::OpenCode) {
-        info!("SKIP: opencode-local binary not available");
-        return Ok(());
-    }
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
 
     // Check scenario file
     let scenario_path = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");
-    if !scenario_path.exists() {
-        info!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Multi-tool scenario file not found");
 
     info!("Using scenario: {}", scenario_path.display());
 
@@ -262,11 +236,10 @@ async fn test_native_tui_tool_scenario() -> Result<()> {
     let mut harness = match harness_result {
         Ok(h) => h,
         Err(e) => {
-            info!(
-                "SKIP: NativeTuiHarness creation failed (expected in some environments): {}",
+            skip!(&format!(
+                "NativeTuiHarness creation failed (expected in some environments): {}",
                 e
-            );
-            return Ok(());
+            ));
         }
     };
 
@@ -283,12 +256,11 @@ async fn test_native_tui_tool_scenario() -> Result<()> {
                     || err_msg.contains("session file")
                     || err_msg.contains("SessionWatcher")
                 {
-                    info!(
-                        "SKIP: NativeTuiHarness session watcher setup failed (expected): {}",
-                        e
-                    );
                     harness.cleanup().await.ok();
-                    return Ok(());
+                    skip!(&format!(
+                        "Session watcher setup failed (expected in some environments): {}",
+                        e
+                    ));
                 }
                 harness.cleanup().await.ok();
                 return Err(e);
@@ -343,21 +315,15 @@ async fn test_native_tui_multi_agent() -> Result<()> {
 
     // Check prerequisites
     if !cfg!(unix) {
-        info!("SKIP: PTY support requires Unix-like platform");
-        return Ok(());
+        skip!("PTY support requires Unix-like platform");
     }
 
-    if !is_proxy_available() {
-        info!("SKIP: llm-api-proxy binary not available");
-        return Ok(());
-    }
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     // Check scenario file
     let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    if !scenario_path.exists() {
-        info!("SKIP: Scenario file not found");
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
 
     // Test each available agent type (excluding MockAgent which doesn't support native TUI)
     let agent_types = [

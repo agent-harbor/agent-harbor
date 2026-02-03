@@ -49,6 +49,7 @@ use acp_client_runs_scenario::{
     test_harness::{TestEvent, TestHarness},
 };
 use anyhow::Result;
+use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_path_missing};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -726,11 +727,7 @@ async fn matrix_harness_parity_with_tool_execution() -> Result<()> {
 
     // Get scenario file
     let scenario_file = scenarios_dir().join("e2e").join("tool_execution_file_write.yaml");
-    if !scenario_file.exists() {
-        info!("SKIP: Scenario file not found: {}", scenario_file.display());
-        // This is acceptable - the scenario might not exist yet
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_file, "Tool execution file write scenario not found");
     info!("Scenario file: {}", scenario_file.display());
 
     // Create separate temp directories for each harness
@@ -747,9 +744,10 @@ async fn matrix_harness_parity_with_tool_execution() -> Result<()> {
         Ok(result) => result,
         Err(e) => {
             // LocalTaskHarness might fail if mock-agent or infrastructure is unavailable
-            info!("LocalTaskHarness failed (may be expected): {}", e);
-            info!("SKIP: Cannot run parity test without LocalTaskHarness");
-            return Ok(());
+            skip!(&format!(
+                "LocalTaskHarness failed (may be expected): {}",
+                e
+            ));
         }
     };
 
@@ -759,9 +757,7 @@ async fn matrix_harness_parity_with_tool_execution() -> Result<()> {
         Ok(result) => result,
         Err(e) => {
             // RestTaskHarness might fail if server infrastructure is unavailable
-            info!("RestTaskHarness failed (may be expected): {}", e);
-            info!("SKIP: Cannot run parity test without RestTaskHarness");
-            return Ok(());
+            skip!(&format!("RestTaskHarness failed (may be expected): {}", e));
         }
     };
 
@@ -835,10 +831,7 @@ async fn matrix_harness_parity_terminal_execution() -> Result<()> {
 
     // Get scenario file
     let scenario_file = scenarios_dir().join("e2e").join("tool_execution_terminal.yaml");
-    if !scenario_file.exists() {
-        info!("SKIP: Scenario file not found: {}", scenario_file.display());
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_file, "Tool execution terminal scenario not found");
     info!("Scenario file: {}", scenario_file.display());
 
     // Create separate temp directories for each harness
@@ -853,9 +846,10 @@ async fn matrix_harness_parity_terminal_execution() -> Result<()> {
     let local_result = match run_with_local_harness(&scenario_file, local_temp_dir).await {
         Ok(result) => result,
         Err(e) => {
-            info!("LocalTaskHarness failed (may be expected): {}", e);
-            info!("SKIP: Cannot run terminal parity test without LocalTaskHarness");
-            return Ok(());
+            skip!(&format!(
+                "LocalTaskHarness failed (may be expected): {}",
+                e
+            ));
         }
     };
 
@@ -864,9 +858,7 @@ async fn matrix_harness_parity_terminal_execution() -> Result<()> {
     let rest_result = match run_with_rest_harness(&scenario_file, rest_temp_dir).await {
         Ok(result) => result,
         Err(e) => {
-            info!("RestTaskHarness failed (may be expected): {}", e);
-            info!("SKIP: Cannot run terminal parity test without RestTaskHarness");
-            return Ok(());
+            skip!(&format!("RestTaskHarness failed (may be expected): {}", e));
         }
     };
 
@@ -892,16 +884,6 @@ async fn matrix_harness_parity_terminal_execution() -> Result<()> {
 // =============================================================================
 // M16: Native TUI and ACP Harness Parity Tests
 // =============================================================================
-
-/// Check if an agent binary is available in PATH
-fn is_agent_available(agent_type: AgentType) -> bool {
-    which::which(agent_type.binary_name()).is_ok()
-}
-
-/// Check if the LLM API proxy binary is available
-fn is_proxy_available() -> bool {
-    which::which("llm-api-proxy").is_ok()
-}
 
 /// M16: Harness parity test between Native TUI and ACP modes
 ///
@@ -946,26 +928,16 @@ async fn test_native_tui_acp_parity() -> Result<()> {
 
     // Skip on non-Unix (no PTY support)
     if !cfg!(unix) {
-        info!("SKIP: PTY support requires Unix-like platform");
-        return Ok(());
+        skip!("PTY support requires Unix-like platform");
     }
 
-    if !is_proxy_available() {
-        info!("SKIP: llm-api-proxy binary not available");
-        return Ok(());
-    }
-
-    if !is_agent_available(AgentType::OpenCode) {
-        info!("SKIP: opencode-local binary not available");
-        return Ok(());
-    }
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
 
     // Get scenario file
     let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    if !scenario_file.exists() {
-        info!("SKIP: Scenario file not found: {}", scenario_file.display());
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_file, "Test scenario file not found");
     info!("Scenario file: {}", scenario_file.display());
 
     // Run through both harness types with OpenCode
@@ -982,11 +954,10 @@ async fn test_native_tui_acp_parity() -> Result<()> {
                     || err_msg.contains("Unsupported agent type")
                     || err_msg.contains("blocking")
                 {
-                    info!(
-                        "SKIP: Harness matrix test failed (expected in some environments): {}",
+                    skip!(&format!(
+                        "Harness matrix test failed (expected in some environments): {}",
                         e
-                    );
-                    return Ok(());
+                    ));
                 }
                 return Err(e);
             }
@@ -1057,26 +1028,16 @@ async fn test_opencode_harness_parity() -> Result<()> {
 
     // Skip on non-Unix
     if !cfg!(unix) {
-        info!("SKIP: PTY support requires Unix-like platform");
-        return Ok(());
+        skip!("PTY support requires Unix-like platform");
     }
 
-    if !is_proxy_available() {
-        info!("SKIP: llm-api-proxy binary not available");
-        return Ok(());
-    }
-
-    if !is_agent_available(AgentType::OpenCode) {
-        info!("SKIP: opencode-local binary not available");
-        return Ok(());
-    }
+    // Check required binaries (with tracked skip if missing)
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
 
     // Use a tool scenario for richer event comparison
     let scenario_file = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");
-    if !scenario_file.exists() {
-        info!("SKIP: Scenario file not found");
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_file, "Multi-tool scenario file not found");
 
     info!(
         "Testing OpenCode harness parity with scenario: {}",
@@ -1096,11 +1057,10 @@ async fn test_opencode_harness_parity() -> Result<()> {
                     || err_msg.contains("Unsupported agent type")
                     || err_msg.contains("blocking")
                 {
-                    info!(
-                        "SKIP: Harness matrix test failed (expected in some environments): {}",
+                    skip!(&format!(
+                        "Harness matrix test failed (expected in some environments): {}",
                         e
-                    );
-                    return Ok(());
+                    ));
                 }
                 return Err(e);
             }

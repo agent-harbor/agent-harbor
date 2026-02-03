@@ -39,6 +39,7 @@
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::*;
+use ci_skip_tracker::{current_test_name, record_skipped_test};
 use ah_agents::claude_code::ClaudeCodeSessionWriter;
 use ah_agents::codex_session::CodexSessionWriter;
 use ah_agents::goose::GooseSessionWriter;
@@ -649,11 +650,13 @@ async fn run_resume_integration_test(config: &AgentTestConfig) -> Result<()> {
 
     // Check if agent binary is available (soft check - skip if not available)
     if !launcher.is_agent_available(config.test_type) {
-        tracing::warn!(
-            "Skipping {} test: {} binary not available in PATH",
+        let reason = format!(
+            "{} resume test: {} binary not available in PATH",
             config.display_name,
             config.test_type.binary_name()
         );
+        tracing::warn!("Skipping {}", reason);
+        record_skipped_test(&current_test_name(), &reason);
         return Ok(());
     }
 
@@ -732,11 +735,13 @@ async fn run_full_resume_integration_test(config: &AgentTestConfig) -> Result<()
 
     // Check if agent binary is available
     if !launcher.is_agent_available(config.test_type) {
-        tracing::warn!(
-            "Skipping {} full integration test: {} binary not available",
+        let reason = format!(
+            "{} full integration test: {} binary not available",
             config.display_name,
             config.test_type.binary_name()
         );
+        tracing::warn!("Skipping {}", reason);
+        record_skipped_test(&current_test_name(), &reason);
         return Ok(());
     }
 

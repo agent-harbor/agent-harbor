@@ -24,6 +24,7 @@ use acp_client_runs_scenario::test_event_matcher::TestEventMatcher;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use ah_scenario_format::Scenario;
 use anyhow::Result;
+use ci_skip_tracker::skip_if_path_missing;
 use serial_test::serial;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -69,10 +70,7 @@ async fn test_user_inputs_via_local_harness() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("event-types").join("user-inputs.yaml");
 
-    if !scenario_path.exists() {
-        info!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file");
 
     // Use 30-second timeout to account for process startup variability
     // (mock-agent → ah agent record → ah agent start → ACP connection)
@@ -169,10 +167,7 @@ async fn test_user_cancel_via_local_harness() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("event-types").join("user-cancel.yaml");
 
-    if !scenario_path.exists() {
-        info!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
-    }
+    skip_if_path_missing!(&scenario_path, "Scenario file");
 
     // Use 30-second timeout to account for process startup variability
     // (mock-agent → ah agent record → ah agent start → ACP connection)
