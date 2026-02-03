@@ -215,31 +215,36 @@
    :END:
 
 *** Deliverables
-    - [ ] Update =ah-cli/src/sandbox.rs= to support FSKit mode selection
-    - [ ] Document =AGENTFS_TRANSPORT=fskit= environment variable usage
+    - [ ] Add =AgentfsFskit= variant to =FsSnapshotsType= enum (crates/ah-cli/src/tui.rs)
+    - [ ] Add =AgentfsFskit= variant to =FsProviderArg= enum (crates/ah-cli/src/sandbox.rs)
+    - [ ] Implement =FsProviderArg::AgentfsFskit= handler in sandbox.rs
+    - [ ] Update =FsProviderArg::Agentfs= (auto mode) to prefer FSKit on macOS 15.4+
     - [ ] Update AgentFS documentation to describe FSKit transport
-    - [ ] Add FSKit examples to README files (using env var)
+    - [ ] Add FSKit examples to README files
     - [ ] Update =docs.agent-harbor.com= with FSKit documentation
-    - [ ] Add FSKit to =requested_transport()= documentation
 
 *** Verification
-    - test_name: test_cli_fskit_env_var
-      description: Verifies AGENTFS_TRANSPORT=fskit selects FSKit transport
+    - test_name: test_cli_fskit_flag
+      description: Verifies --fs-snapshots=agentfs-fskit parses correctly
       status: pending
 
     - test_name: e2e_cli_fskit_sandbox
-      description: End-to-end test of ah sandbox with FSKit via AGENTFS_TRANSPORT
+      description: End-to-end test of ah sandbox with --fs-snapshots=agentfs-fskit
       status: pending
 
 *** Implementation Details
-    Transport selection happens at two levels:
-    1. CLI level: =--fs-snapshots agentfs= selects AgentFS as snapshot provider
-    2. AgentFS level: =AGENTFS_TRANSPORT= env var selects transport (interpose/fuse/fskit)
+    Transport selection via =--fs-snapshots= flag with kebab-case serde:
+    - =AgentfsFskit= enum variant → ="agentfs-fskit"= CLI value
+    - =AgentfsFuse= enum variant → ="agentfs-fuse"= CLI value
+    - =AgentfsInterpose= enum variant → ="agentfs-interpose"= CLI value
+    - =Agentfs= enum variant → ="agentfs"= CLI value (auto-select)
 
-    No CLI flag changes needed. The =ah agent sandbox= and =ah agent start= commands
-    already support =--fs-snapshots agentfs=. Users select FSKit via:
+    The =ah agent sandbox= and =ah agent start= commands use:
 
-    =AGENTFS_TRANSPORT=fskit ah agent sandbox --fs-snapshots agentfs -- bash=
+    =ah agent sandbox --fs-snapshots=agentfs-fskit -- bash=
+
+    On Linux, =agentfs= (auto) maps to =agentfs-fuse=.
+    On macOS 15.4+, =agentfs= (auto) should prefer =agentfs-fskit=.
 
 *** Key Source Files
 
