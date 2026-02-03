@@ -2226,6 +2226,16 @@ impl ViewModel {
             return true;
         }
 
+        // Multi-session tasks (arena, multi-agent counts, etc.) should remain unzoomed so all
+        // relevant panes stay visible when focusing from the dashboard.
+        let expected_session_count = self.task_cards.iter().find_map(|card_arc| {
+            let card = card_arc.lock().ok()?;
+            (card.id == task_id).then(|| card.metadata.models.iter().map(|m| m.count).sum())
+        });
+        let expected_session_count = expected_session_count
+            .or_else(|| self.task_session_ids.get(task_id).map(|session_ids| session_ids.len()));
+        let should_zoom = expected_session_count.unwrap_or(1) <= 1;
+
         let tmux_stdout = |args: &[&str]| -> Result<String, String> {
             let output = Command::new("tmux")
                 .args(args)
@@ -2359,9 +2369,14 @@ impl ViewModel {
                 Ok(output) if output.status.success() => {
                     self.status_bar.error_message = None;
                     self.status_bar.status_message = Some("Focused task window".to_string());
-                    if let Err(error) = ensure_zoomed_single_pane_view() {
+                    if should_zoom {
+                        if let Err(error) = ensure_zoomed_single_pane_view() {
+                            self.status_bar.error_message =
+                                Some(format!("Failed to zoom focused task window: {}", error));
+                        }
+                    } else if let Err(error) = ensure_unzoomed() {
                         self.status_bar.error_message =
-                            Some(format!("Failed to zoom focused task window: {}", error));
+                            Some(format!("Failed to unzoom focused task window: {}", error));
                     }
                     self.needs_redraw = true;
                     return true;
@@ -2488,9 +2503,14 @@ impl ViewModel {
                     Ok(output) if output.status.success() => {
                         self.status_bar.error_message = None;
                         self.status_bar.status_message = Some("Focused task pane".to_string());
-                        if let Err(error) = ensure_zoomed_single_pane_view() {
+                        if should_zoom {
+                            if let Err(error) = ensure_zoomed_single_pane_view() {
+                                self.status_bar.error_message =
+                                    Some(format!("Failed to zoom focused task pane: {}", error));
+                            }
+                        } else if let Err(error) = ensure_unzoomed() {
                             self.status_bar.error_message =
-                                Some(format!("Failed to zoom focused task pane: {}", error));
+                                Some(format!("Failed to unzoom focused task pane: {}", error));
                         }
                         self.needs_redraw = true;
                         true
@@ -10279,8 +10299,34 @@ fn create_task_card_view_models(
 }
 
 fn format_title_from_execution(task: &TaskExecution) -> String {
-    // For executed tasks, we might want to generate a title from the repository/branch
-    // or use some other logic. For now, use a generic title.
+    let total_sessions = task.agents.iter().map(|agent| agent.count).sum::<usize>();
+
+    if total_sessions == 2
+        && task.agents.len() == 2
+        && task.agents.iter().all(|agent| agent.count == 1)
+    {
+        let left = task.agents[0].display_name();
+        let right = task.agents[1].display_name();
+        return format!("Arena: {} vs {}", left, right);
+    }
+
+    if total_sessions > 1 {
+        let label = task
+            .agents
+            .iter()
+            .map(|agent| {
+                let name = agent.display_name();
+                if agent.count == 1 {
+                    name
+                } else {
+                    format!("{}×{}", name, agent.count)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("Multi-agent: {}", label);
+    }
+
     format!("Task {}", task.id)
 }
 
