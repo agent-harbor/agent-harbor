@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Add Transport::FSKit enum variant; implement FSKitMode struct with AgentFsMode trait
+  :next_steps: Add Transport::FSKit enum variant; implement FSKitMode struct with AgentFsMode trait; handle mounts in-process without daemon
   :last_updated: 2026-02-03
   :current_milestone: M0
   :END:
@@ -19,8 +19,11 @@
 
   FSKit provides a modern alternative to FUSE on macOS with better system integration,
   no kernel extension requirements (unlike macFUSE), and native support from Apple.
-  The AgentFS FSKit extension has been implemented and can successfully mount filesystems,
-  making integration into the existing transport infrastructure the remaining work.
+  The AgentFS FSKit extension has been implemented and can successfully mount filesystems.
+
+  Key architectural decision: FSKit mounts are created by unprivileged users directly,
+  so we bypass daemon IPC (unlike some FUSE operations). FSKitMode handles mounting
+  in-process, similar to FUSE standalone mode, making it simpler and more performant.
 
 * Milestones
 
@@ -98,40 +101,37 @@
       status: pending
 
 *** Implementation Details
+    FSKit mounting is handled entirely in-process without daemon IPC.
+    This is simpler than FUSE daemon mode and more similar to FUSE standalone mode.
+    FSKitMode directly executes hdiutil and mount commands, managing the full lifecycle.
 
 *** Key Source Files
 
 *** Outstanding Tasks
 
-** M2: Daemon Integration (FSKit Manager)
+** M2: AgentFS Provider Integration
    :PROPERTIES:
    :status: planned
    :END:
 
 *** Deliverables
-    - [ ] Create =crates/ah-fs-snapshots-daemon/src/fskit_manager.rs=
-    - [ ] Add FSKit mount/unmount request types to =types.rs=:
-      - =MountAgentfsFskit(AgentfsFskitMountRequest)=
-      - =UnmountAgentfsFskit(Vec<u8>)=
-      - =StatusAgentfsFskit(Vec<u8>)=
-      - =AgentfsFskitMountRequest= struct
-      - =AgentfsFskitStatusData= struct
-    - [ ] Implement =FSKitManager= struct with mount/unmount/status methods
-    - [ ] Add FSKit manager to daemon server's request handler
-    - [ ] Add FSKit manager to =ah-fs-snapshots-daemon/src/operations.rs=
     - [ ] Update =AgentFsProvider::effective_mode()= to include FSKit case
+    - [ ] Add FSKit handling in =AgentFsProvider= mount logic (ah-fs-snapshots/src/agentfs.rs)
+    - [ ] Implement FSKit mount/unmount without daemon IPC
+    - [ ] Handle FSKit mount point creation and cleanup
+    - [ ] Integrate with snapshot/branch operations
 
 *** Verification
-    - test_name: test_fskit_manager_mount_unmount
-      description: Verifies FSKitManager can mount and unmount FSKit filesystems
-      status: pending
-
-    - test_name: test_fskit_daemon_request_handling
-      description: Verifies daemon handles FSKit mount/unmount requests via SSZ
-      status: pending
-
     - test_name: test_agentfs_provider_fskit_mode
       description: Verifies AgentFsProvider with FSKit mode creates snapshots
+      status: pending
+
+    - test_name: test_fskit_provider_no_daemon
+      description: Verifies FSKit provider works without daemon running
+      status: pending
+
+    - test_name: test_fskit_snapshot_branch_workflow
+      description: Verifies snapshot and branch creation with FSKit transport
       status: pending
 
 *** Implementation Details
@@ -181,7 +181,35 @@
 
 *** Outstanding Tasks
 
-** M4: CLI and Documentation
+** M4: In-Process Mount Alternative Path
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Identify IPC mount creation request sites in codebase
+    - [ ] Add FSKit check before daemon IPC: if FSKit mode, mount directly
+    - [ ] Create helper function for in-process FSKit mounting
+    - [ ] Update error handling for FSKit mount failures
+    - [ ] Ensure proper cleanup on mount failure
+    - [ ] Document the alternative path decision
+
+*** Verification
+    - test_name: test_fskit_bypasses_daemon
+      description: Verifies FSKit mounting does not use daemon IPC
+      status: pending
+
+    - test_name: test_fskit_mount_failure_cleanup
+      description: Verifies proper cleanup when FSKit mount fails
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M5: CLI and Documentation
    :PROPERTIES:
    :status: planned
    :END:
@@ -209,7 +237,7 @@
 
 *** Outstanding Tasks
 
-** M5: Platform Detection and Fallbacks
+** M6: Platform Detection and Fallbacks
    :PROPERTIES:
    :status: planned
    :END:

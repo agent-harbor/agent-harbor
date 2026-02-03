@@ -4,6 +4,8 @@
 
 This document identifies all locations in the codebase where FSKit needs to be integrated as a third transport option alongside Interpose and FUSE.
 
+**Key Architectural Decision**: FSKit mounts are created by unprivileged users directly, bypassing daemon IPC. This makes FSKit similar to FUSE standalone mode - simpler, faster, and self-contained. The FSKitMode implementation handles the full mount lifecycle in-process.
+
 ## Core Transport Layer
 
 ### 1. Transport Enum (`crates/agentfs/src/transport.rs`)
@@ -109,111 +111,88 @@ match self.effective_mode() {
 }
 ```
 
-## Daemon Layer
+## AgentFS Provider Layer (No Daemon IPC)
 
-### 4. Daemon Request Types (`crates/ah-fs-snapshots-daemon/src/types.rs`)
+### 4. AgentFS Provider Mount Logic (`crates/ah-fs-snapshots/src/agentfs.rs`)
 
 **Current State:**
-
-```rust
-pub enum Request {
-    MountAgentfsFuse(AgentfsFuseMountRequest),
-    UnmountAgentfsFuse(Vec<u8>),
-    StatusAgentfsFuse(Vec<u8>),
-    MountAgentfsInterpose(AgentfsInterposeMountRequest),
-    UnmountAgentfsInterpose(Vec<u8>),
-    StatusAgentfsInterpose(Vec<u8>),
-    // ...
-}
-
-pub enum Response {
-    AgentfsFuseStatus(AgentfsFuseStatusData),
-    AgentfsInterposeStatus(AgentfsInterposeStatusData),
-    // ...
-}
-```
+Uses daemon IPC for FUSE and Interpose mounts
 
 **Required Changes:**
 
-- Add FSKit mount/unmount/status requests
-- Add FSKit status response type
-- Define `AgentfsFskitMountRequest` struct
-- Define `AgentfsFskitStatusData` struct
+- Add FSKit case that bypasses daemon IPC
+- FSKit mounting happens in-process within AgentFsProvider
+- Similar to how FUSE standalone mode works
 
-**New Types:**
+**Integration Point (around lines 449-469):**
 
 ```rust
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-pub struct AgentfsFskitMountRequest {
-    pub mount_point: Vec<u8>,  // Desired mount path
-    pub image_size_mb: u32,     // Backing disk image size
-    pub volume_name: Vec<u8>,   // Volume name (optional)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-pub struct AgentfsFskitStatusData {
-    pub mounted: bool,
-    pub mount_point: Vec<u8>,
-    pub disk_device: Vec<u8>,   // e.g., "/dev/disk4"
-    pub image_path: Vec<u8>,
+match self.effective_mode() {
+    AgentFsMode::Fuse => {
+        // FUSE: may use daemon or standalone
+        // ...
+    }
+    AgentFsMode::Auto | AgentFsMode::Interpose => {
+        // Interpose: uses daemon IPC
+        // ...
+    }
+    AgentFsMode::FSKit => {
+        // NEW: FSKit - direct in-process mounting, NO daemon IPC
+        // 1. Create backing disk image
+        // 2. Attach via hdiutil
+        // 3. Mount via mount -F -t AgentHarborFS
+        // 4. Return mount point
+    }
 }
 ```
 
-### 5. FSKit Manager (`crates/ah-fs-snapshots-daemon/src/fskit_manager.rs`)
+**Why No Daemon?**
 
-**Current State:** Does not exist
+- FSKit mounts can be created by unprivileged users
+- No need for root/sudo operations
+- Simpler lifecycle management
+- Faster (no IPC overhead)
+- More similar to FUSE standalone mode
 
-**Required Changes:**
+### 5. Mount Alternative Path
 
-- Create new file following pattern of `fuse_manager.rs` and `interpose_manager.rs`
-- Implement mount/unmount/status operations
-- Handle disk image lifecycle
-- Integrate with daemon server
+**Locations Where IPC Mount Requests Are Sent:**
 
-**Structure:**
+Need to add FSKit checks before daemon IPC calls:
 
 ```rust
-pub struct FSKitManager {
-    mounts: Arc<Mutex<HashMap<String, FSKitMount>>>,
+// Before (current):
+if mode == Transport::Fuse || mode == Transport::Interpose {
+    // Send IPC request to daemon
+    daemon_client.mount(request).await?;
 }
 
-struct FSKitMount {
-    mount_point: PathBuf,
-    disk_device: String,      // e.g., "/dev/disk4"
-    image_path: PathBuf,
-    pid: Option<u32>,         // Extension process PID (if trackable)
-}
-
-impl FSKitManager {
-    pub async fn mount(&self, req: AgentfsFskitMountRequest) -> Result<String>;
-    pub async fn unmount(&self, mount_point: &str) -> Result<()>;
-    pub async fn status(&self, mount_point: &str) -> Result<AgentfsFskitStatusData>;
+// After (with FSKit):
+match mode {
+    Transport::Interpose => {
+        // Uses daemon IPC
+        daemon_client.mount_interpose(request).await?;
+    }
+    Transport::Fuse => {
+        // May use daemon or standalone
+        if standalone {
+            fuse_mode.mount_directly()?;
+        } else {
+            daemon_client.mount_fuse(request).await?;
+        }
+    }
+    Transport::FSKit => {
+        // NEW: Always in-process, never daemon
+        fskit_mode.mount_directly()?;
+    }
 }
 ```
 
-### 6. Daemon Server Integration (`crates/ah-fs-snapshots-daemon/src/server.rs`)
+**Files to Check:**
 
-**Integration Point:** Request handler (around line 100-200)
-
-**Required Changes:**
-
-```rust
-match request {
-    Request::MountAgentfsFuse(req) => {
-        // existing FUSE handling
-    }
-    Request::MountAgentfsInterpose(req) => {
-        // existing Interpose handling
-    }
-    Request::MountAgentfsFskit(req) => {
-        // NEW: FSKit handling
-        let manager = self.fskit_manager.lock().await;
-        let mount_point = manager.mount(req).await?;
-        Response::SuccessWithMountpoint(mount_point.into_bytes())
-    }
-    // ... unmount and status cases
-}
-```
+- `crates/ah-cli/src/sandbox.rs` - CLI sandbox command
+- `crates/ah-fs-snapshots/src/agentfs.rs` - Provider mount logic
+- Any code that calls daemon mount operations
 
 ## Test Infrastructure
 
@@ -369,32 +348,38 @@ test-agentfs-all-transports:
 ### New Files to Create
 
 1. `crates/agentfs/src/modes/fskit.rs` - FSKitMode implementation
-2. `crates/ah-fs-snapshots-daemon/src/fskit_manager.rs` - FSKit manager
-3. Test files for FSKit-specific scenarios
+2. Test files for FSKit-specific scenarios
+
+**Note:** No daemon manager needed - FSKit handles mounting in-process
 
 ### Files to Modify
 
 1. `crates/agentfs/src/transport.rs` - Add FSKit variant
 2. `crates/agentfs/src/modes/mod.rs` - Export FSKitMode
 3. `crates/agentfs/src/lib.rs` - Re-export FSKitMode
-4. `crates/ah-fs-snapshots/src/agentfs.rs` - Add FSKit mode
-5. `crates/ah-fs-snapshots-daemon/src/types.rs` - Add FSKit requests
-6. `crates/ah-fs-snapshots-daemon/src/server.rs` - Handle FSKit requests
-7. `crates/ah-fs-snapshots-daemon/src/operations.rs` - FSKit operations
-8. `crates/ah-cli/src/sandbox.rs` - FSKit transport support
-9. `crates/ah-cli/src/transport.rs` - FSKit flag handling
-10. Test files across `tests/`, `crates/agentfs/tests/`, etc.
-11. Documentation files (READMEs, specs, docs.agent-harbor.com)
-12. `Justfile` - FSKit test targets
+4. `crates/ah-fs-snapshots/src/agentfs.rs` - Add FSKit mode with in-process mounting
+5. `crates/ah-cli/src/sandbox.rs` - FSKit transport support (bypass daemon)
+6. `crates/ah-cli/src/transport.rs` - FSKit flag handling
+7. Test files across `tests/`, `crates/agentfs/tests/`, etc.
+8. Documentation files (READMEs, specs, docs.agent-harbor.com)
+9. `Justfile` - FSKit test targets
+
+**Removed from scope:**
+
+- ❌ Daemon types (no FSKit IPC requests needed)
+- ❌ FSKit manager in daemon
+- ❌ Daemon server FSKit handling
+- ❌ Daemon operations for FSKit
 
 ### Key Design Decisions
 
-1. **FSKit only on macOS 15.4+**: Requires platform version check
-2. **Extension activation check**: Must verify AgentFSKitExtension is activated before mounting
-3. **Disk image lifecycle**: FSKitMode owns the backing disk image creation and cleanup
-4. **No special env vars**: Unlike Interpose, FSKit doesn't need DYLD_INSERT_LIBRARIES
-5. **Similar to FUSE**: FSKit behaves more like FUSE (mounted FS) than Interpose (injection)
-6. **Capability support**: FSKit supports most capabilities except potentially some edge cases
+1. **No Daemon IPC**: FSKit mounts are created in-process by unprivileged users, bypassing daemon communication entirely
+2. **FSKit only on macOS 15.4+**: Requires platform version check
+3. **Extension activation check**: Must verify AgentFSKitExtension is activated before mounting
+4. **Disk image lifecycle**: FSKitMode owns the backing disk image creation and cleanup
+5. **No special env vars**: Unlike Interpose, FSKit doesn't need DYLD_INSERT_LIBRARIES
+6. **Similar to FUSE standalone**: FSKit behaves like FUSE standalone mode (in-process mounting) rather than FUSE daemon mode
+7. **Capability support**: FSKit supports most capabilities similar to FUSE
 
 ### Testing Strategy
 
