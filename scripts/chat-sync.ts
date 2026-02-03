@@ -33,16 +33,15 @@
  *   npx ts-node scripts/chat-sync.ts migrate claude --remove-legacy
  */
 
-import { chromium, type BrowserContext, type Page } from 'playwright';
+import type { BrowserContext, Page } from 'playwright';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { execSync } from 'child_process';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 
 // Import interfaces and adapters
-import type { IChatServiceAdapter, AttachmentMetadata } from './chat-export-interfaces.js';
+import type { IChatServiceAdapter } from './chat-export-interfaces.js';
 import { ChatGPTAdapter } from './extractors/chatgpt-adapter.js';
 import { ClaudeAdapter } from './extractors/claude-adapter.js';
 import { GeminiAdapter } from './extractors/gemini-adapter.js';
@@ -56,14 +55,10 @@ import {
   printMigrationSummary,
   type MigrationOptions,
 } from './migrate-legacy-exports.js';
-import { FileDownloader } from './file-downloader.js';
-import { ResearchExtractor } from './research-extractor.js';
-import {
-  getProfilesBaseDir,
-  parseProfileFromArgs,
-  getProfilePath,
-} from './agent-browser-profiles.js';
+import { getProfilesBaseDir, parseProfileFromArgs } from './agent-browser-profiles.js';
 import { ChatMaildir } from './chat-maildir.js';
+import { extractThread } from './thread-extractor.js';
+import { BrowserLauncher } from './browser-launcher.js';
 
 // =============================================================================
 // Types
@@ -117,49 +112,15 @@ const adapters: Record<string, IChatServiceAdapter> = {
 // Browser Automation Helpers
 // =============================================================================
 
-function configurePersistentCompositor(): void {
-  // Auto-detect compositor (same as download-chats.ts)
-  if (process.env.WAYLAND_DISPLAY && !process.env.QT_QPA_PLATFORM) {
-    const output = execSync('ls -t /run/user/*/wayland-* 2>/dev/null || true', {
-      encoding: 'utf-8',
-    }).trim();
-    const sockets = output.split('\n').filter(s => s.includes('wayland-'));
-
-    if (sockets.length > 0) {
-      const match = sockets[0].match(/wayland-(\d+)/);
-      if (match) {
-        console.log(`[chat-sync] Auto-detected persistent compositor: wayland-${match[1]}`);
-      }
-    }
-  }
-}
-
+/**
+ * Launch browser using the centralized BrowserLauncher
+ * This replaces the old launchBrowser and configurePersistentCompositor functions
+ */
 async function launchBrowser(service: string): Promise<BrowserContext> {
-  configurePersistentCompositor();
-
-  const profilePath = getProfilePath();
-
-  if (!fs.existsSync(profilePath)) {
-    throw new Error(`Profile directory not found: ${profilePath}`);
-  }
-
-  const chromiumPath =
-    process.env.CHROMIUM_PATH || execSync('which chromium', { encoding: 'utf-8' }).trim();
-
   console.log(`Launching browser for ${service}...`);
-
-  return chromium.launchPersistentContext(profilePath, {
+  return BrowserLauncher.launch({
+    profileName: DEFAULT_PROFILE,
     headless: true,
-    executablePath: chromiumPath,
-    timeout: 60000,
-    args: [
-      '--disable-blink-features=AutomationControlled',
-      '--disable-features=AutomationControlled',
-      '--no-first-run',
-      '--disable-infobars',
-    ],
-    ignoreDefaultArgs: ['--enable-automation'],
-    viewport: { width: 1280, height: 720 },
   });
 }
 
@@ -291,131 +252,56 @@ async function discoverChats(service: string, incremental: boolean = false): Pro
 // Download - Process chats from new/ to cur/
 // =============================================================================
 
+/**
+ * Download a single chat using the unified thread extractor
+ *
+ * This function now uses the thread-extractor module which handles:
+ * - Message extraction
+ * - Canvas document extraction (NEWLY INTEGRATED!)
+ * - Research document extraction
+ * - Attachment extraction
+ *
+ * @param page - Playwright page (reused for efficiency)
+ * @param adapter - Service adapter (used to determine service name)
+ * @param metadata - Chat metadata
+ * @param attachmentsDir - Directory for attachments (currently unused, kept for compatibility)
+ * @returns Array of chat messages with all content embedded
+ */
 async function downloadChat(
   page: Page,
   adapter: IChatServiceAdapter,
   metadata: ChatMetadata,
-  attachmentsDir?: string,
+  _attachmentsDir?: string,
 ): Promise<ChatMessage[]> {
   console.log(`  Downloading messages for ${metadata.chatId}...`);
 
-  // Navigate to chat - use domcontentloaded for Gemini, networkidle for others
-  const waitUntil = adapter.config.name === 'Gemini' ? 'domcontentloaded' : 'networkidle';
-  await page.goto(metadata.url, { waitUntil, timeout: 60000 });
+  // Get the browser context from the page
+  const context = page.context();
 
-  // Use adapter to load and extract all messages with scrolling support
-  // This ensures all messages are loaded before extraction (handles lazy loading)
-  const messages = await adapter.loadAndExtractMessages(page, metadata);
+  // Use extractThread() with the existing page and context
+  // This ensures all content types are extracted: messages, canvas, research, attachments
+  const result = await extractThread(adapter.config.name.toLowerCase(), metadata.url, {
+    page, // Reuse existing page
+    browserContext: context, // Reuse existing context
+    outputDir: EXPORTS_BASE, // Save to maildir base
+    extractCanvas: true, // CRITICAL: Canvas extraction now enabled!
+    extractResearch: true,
+    extractAttachments: true,
+  });
 
-  // Extract and download attachments if adapter supports it
-  if (adapter.extractAttachments && attachmentsDir) {
-    const downloader = new FileDownloader(page);
-
-    // Re-locate message elements to extract attachments
-    // The exact selector varies by service, so we use the adapter's config
-    const messageElements = await page.locator('[data-message-author-role]').all();
-
-    for (let i = 0; i < Math.min(messages.length, messageElements.length); i++) {
-      const message = messages[i];
-      const messageElement = messageElements[i];
-
-      try {
-        // Extract attachment metadata from message element
-        const attachmentInfos = await adapter.extractAttachments(
-          page,
-          messageElement,
-          metadata.chatId,
-        );
-
-        if (attachmentInfos.length > 0) {
-          // Download attachments
-          const downloadedAttachments: AttachmentMetadata[] = [];
-
-          for (const attachmentInfo of attachmentInfos) {
-            try {
-              const attachmentMetadata = await downloader.downloadAttachment(
-                attachmentInfo.url,
-                attachmentsDir,
-                attachmentInfo.filename,
-              );
-              downloadedAttachments.push(attachmentMetadata);
-            } catch (error) {
-              // Log error but continue with other attachments
-              console.error(
-                `    Failed to download attachment ${attachmentInfo.filename}: ${error}`,
-              );
-              // Store metadata even if download failed
-              downloadedAttachments.push(attachmentInfo);
-            }
-          }
-
-          // Add attachments to message
-          message.attachments = downloadedAttachments;
-        }
-      } catch (error) {
-        // Log error but continue with other messages
-        console.error(`    Failed to extract attachments for message ${i}: ${error}`);
-      }
-    }
+  // Log extracted content summary
+  if (result.canvasDocuments.length > 0) {
+    console.log(`    Found ${result.canvasDocuments.length} canvas document(s)`);
+  }
+  if (result.researchDocuments.length > 0) {
+    console.log(`    Found ${result.researchDocuments.length} research document(s)`);
+  }
+  if (result.attachments.length > 0) {
+    console.log(`    Found ${result.attachments.length} attachment(s)`);
   }
 
-  // Extract and save research documents if adapter supports it
-  if (adapter.extractResearchDocument) {
-    // Re-locate message elements to extract research
-    const messageElements = await page.locator('[data-message-author-role="assistant"]').all();
-
-    for (let i = 0; i < Math.min(messages.length, messageElements.length); i++) {
-      const message = messages[i];
-      const messageElement = messageElements[i];
-
-      // Only check assistant messages for research documents
-      if (message.role !== 'assistant') {
-        continue;
-      }
-
-      try {
-        // Extract research document metadata from message element
-        const research = await adapter.extractResearchDocument(
-          page,
-          messageElement,
-          metadata.chatId,
-        );
-
-        if (research) {
-          console.log(`    Found research document: "${research.title}"`);
-
-          // Get next available index
-          const index = await ResearchExtractor.getNextIndex(
-            metadata.chatId,
-            adapter.config.name.toLowerCase(),
-            EXPORTS_BASE,
-          );
-
-          // Save research document
-          await ResearchExtractor.saveResearchDocument(
-            research,
-            metadata.chatId,
-            adapter.config.name.toLowerCase(),
-            EXPORTS_BASE,
-            index,
-          );
-
-          // Create reference and add to message
-          message.research = ResearchExtractor.toReference(
-            research,
-            metadata.chatId,
-            adapter.config.name.toLowerCase(),
-            index,
-          );
-        }
-      } catch (error) {
-        // Log error but continue with other messages
-        console.error(`    Failed to extract research document for message ${i}: ${error}`);
-      }
-    }
-  }
-
-  return messages;
+  // Return messages (with canvas, research, and attachments embedded)
+  return result.messages;
 }
 
 /**
