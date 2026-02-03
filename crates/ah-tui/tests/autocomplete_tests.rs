@@ -712,10 +712,14 @@ async fn mouse_selection_commits_autocomplete_entry() {
 /// Verifies workspace terms menu tracks selection with ghost text.
 #[test]
 fn workspace_terms_menu_tracks_selected_item() {
-    let mut vm = common::build_view_model_with_terms(vec![
-        "helloWorld".to_string(),
-        "helloWarehouse".to_string(),
-    ]);
+    let settings = Settings {
+        workspace_suggestions: Some(true),
+        ..Default::default()
+    };
+    let mut vm = common::build_view_model_with_terms_and_settings(
+        vec!["helloWorld".to_string(), "helloWarehouse".to_string()],
+        settings,
+    );
     vm.focus_element = DashboardFocusState::DraftTask(0);
     vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
 
@@ -779,6 +783,7 @@ fn workspace_terms_selection_resets_to_first_item_on_typing() {
 #[test]
 fn workspace_terms_menu_can_be_disabled() {
     let settings = Settings {
+        workspace_suggestions: Some(true),
         workspace_terms_menu: Some(false),
         ..Default::default()
     };
