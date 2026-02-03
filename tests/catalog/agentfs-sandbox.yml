@@ -11,6 +11,12 @@
 #
 # To run all tests: just test-agentfs-sandbox
 # To run via test catalog: cargo test-catalog run --filter 'ext/agentfs_*'
+#
+# Concurrency: All tests in this file use `serial_group: agentfs-sandbox` to
+# ensure they run one at a time. This is required because they share the same
+# AgentFS FUSE daemon, mount points, and branch state. Parallel execution
+# causes mount conflicts, stale state, and signal interference (e.g., SIGKILL/
+# SIGINT cleanup tests interfering with other tests' sandbox processes).
 
 schema_version: 1
 tests:
@@ -31,6 +37,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_sandbox_tools_resolution
     description: Verify sandbox tools directory is correctly resolved (macOS)
@@ -44,6 +51,7 @@ tests:
     timeout: 1m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_interpose_handshake
     description: Verify interpose handshake completes successfully (macOS)
@@ -58,6 +66,7 @@ tests:
     timeout: 1m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   # ===========================================================================
   # Basic execution tests (cross-platform)
@@ -74,6 +83,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   # ===========================================================================
   # Filesystem isolation tests
@@ -91,6 +101,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_read_through_bind
     description: Verify files in AgentFS mount are visible through bind-mount
@@ -104,6 +115,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_modify_isolation_via_bind
     description: Verify modifications through bind-mount are isolated from host
@@ -117,6 +129,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_isolation_from_outside
     description: Verify external workspace is bind-mounted to AgentFS overlay
@@ -130,6 +143,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_orphan_cleanup_on_restart
     description: Verify orphan branches are cleaned up on daemon restart
@@ -144,6 +158,7 @@ tests:
     timeout: 3m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
     env:
       AGENTFS_ALLOW_RESTART_TESTS: '1'
 
@@ -163,6 +178,7 @@ tests:
     timeout: 2m
     requires:
       - git
+    serial_group: agentfs-sandbox
 
   - id: agentfs_isolation_zfs_provider
     description: Verify filesystem isolation with ZFS snapshot provider
@@ -176,6 +192,7 @@ tests:
     timeout: 2m
     requires:
       - zfs
+    serial_group: agentfs-sandbox
     env:
       ENABLE_ZFS_PROVIDER_TESTS: '1'
 
@@ -195,6 +212,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_branch_binding
     description: Verify branch binding is correctly established
@@ -207,6 +225,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   # ===========================================================================
   # Linux namespace isolation tests
@@ -226,6 +245,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_network_isolation
     description: Verify network namespace blocks external network access
@@ -241,6 +261,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_network_egress_enabled
     description: Verify --allow-network enables external network access via slirp4netns
@@ -257,6 +278,7 @@ tests:
     requires:
       - agentfs-daemon
       - slirp4netns
+    serial_group: agentfs-sandbox
 
   # ===========================================================================
   # Security tests
@@ -274,6 +296,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_writable_carveouts
     description: Verify --mount-rw creates writable carveouts in sandbox
@@ -287,6 +310,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_readonly_baseline
     description: Verify system paths like /usr/bin are read-only in sandbox
@@ -300,6 +324,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   # ===========================================================================
   # Cleanup tests
@@ -316,6 +341,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_crash_cleanup
     description: Verify mounts are cleaned up after sandbox crash (SIGKILL)
@@ -329,6 +355,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_interrupt_cleanup
     description: Verify mounts are cleaned up after sandbox interrupt (SIGINT)
@@ -342,6 +369,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   # ===========================================================================
   # Child process tests
@@ -359,6 +387,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_child_process_pipeline
     description: Verify shell pipelines work correctly in sandbox
@@ -372,6 +401,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_child_process_subshell
     description: Verify subshell execution works correctly in sandbox
@@ -385,6 +415,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   # ===========================================================================
   # Telemetry and harness tests
@@ -401,6 +432,7 @@ tests:
     timeout: 2m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
 
   - id: agentfs_single_test_flag
     description: Verify harness --test flag runs only specified test
@@ -413,3 +445,4 @@ tests:
     timeout: 3m
     requires:
       - agentfs-daemon
+    serial_group: agentfs-sandbox
