@@ -110,7 +110,10 @@ async fn test_opencode_native_tui_e2e() -> Result<()> {
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // Check scenario
     let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
@@ -241,7 +244,10 @@ async fn test_opencode_native_tui_session_file() -> Result<()> {
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // OpenCode session directory
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
@@ -397,7 +403,10 @@ async fn test_opencode_native_tui_tool_execution() -> Result<()> {
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     let scenario_path = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");
     skip_if_path_missing!(&scenario_path, "Multi-tool scenario file not found");

@@ -433,7 +433,10 @@ async fn e2e_m8_opencode_real_agent_structural_match() -> Result<()> {
     tracing::info!("Test: e2e_m8_opencode_real_agent_structural_match");
 
     // Check if OpenCode is available
-    skip_if_binary_unavailable!("opencode-local", "M8 OpenCode test requires opencode binary");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "M8 OpenCode test requires opencode binary"
+    );
 
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());

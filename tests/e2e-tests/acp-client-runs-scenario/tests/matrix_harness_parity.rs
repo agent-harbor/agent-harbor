@@ -727,7 +727,10 @@ async fn matrix_harness_parity_with_tool_execution() -> Result<()> {
 
     // Get scenario file
     let scenario_file = scenarios_dir().join("e2e").join("tool_execution_file_write.yaml");
-    skip_if_path_missing!(&scenario_file, "Tool execution file write scenario not found");
+    skip_if_path_missing!(
+        &scenario_file,
+        "Tool execution file write scenario not found"
+    );
     info!("Scenario file: {}", scenario_file.display());
 
     // Create separate temp directories for each harness
@@ -744,10 +747,7 @@ async fn matrix_harness_parity_with_tool_execution() -> Result<()> {
         Ok(result) => result,
         Err(e) => {
             // LocalTaskHarness might fail if mock-agent or infrastructure is unavailable
-            skip!(&format!(
-                "LocalTaskHarness failed (may be expected): {}",
-                e
-            ));
+            skip!(&format!("LocalTaskHarness failed (may be expected): {}", e));
         }
     };
 
@@ -846,10 +846,7 @@ async fn matrix_harness_parity_terminal_execution() -> Result<()> {
     let local_result = match run_with_local_harness(&scenario_file, local_temp_dir).await {
         Ok(result) => result,
         Err(e) => {
-            skip!(&format!(
-                "LocalTaskHarness failed (may be expected): {}",
-                e
-            ));
+            skip!(&format!("LocalTaskHarness failed (may be expected): {}", e));
         }
     };
 
@@ -933,7 +930,10 @@ async fn test_native_tui_acp_parity() -> Result<()> {
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // Get scenario file
     let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
@@ -1033,7 +1033,10 @@ async fn test_opencode_harness_parity() -> Result<()> {
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // Use a tool scenario for richer event comparison
     let scenario_file = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");

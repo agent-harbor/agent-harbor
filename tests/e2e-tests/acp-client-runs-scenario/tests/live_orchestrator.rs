@@ -52,7 +52,10 @@ fn scenarios_dir() -> PathBuf {
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_orchestrator_spawn_proxy() -> anyhow::Result<()> {
     init_logging();
-    skip_if_binary_unavailable!("llm-api-proxy", "Live orchestrator tests require llm-api-proxy");
+    skip_if_binary_unavailable!(
+        "llm-api-proxy",
+        "Live orchestrator tests require llm-api-proxy"
+    );
     info!("Testing proxy spawning");
 
     // Create orchestrator with working directory
@@ -114,7 +117,10 @@ async fn e2e_orchestrator_spawn_proxy() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_orchestrator_spawn_agent() -> anyhow::Result<()> {
     init_logging();
-    skip_if_binary_unavailable!("opencode-local", "Live orchestrator tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "Live orchestrator tests require opencode-local"
+    );
     info!("Testing agent spawning");
 
     // Create orchestrator with working directory
@@ -171,7 +177,10 @@ async fn e2e_orchestrator_spawn_agent() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_orchestrator_connect_acp() -> anyhow::Result<()> {
     init_logging();
-    skip_if_binary_unavailable!("opencode-local", "Live orchestrator tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "Live orchestrator tests require opencode-local"
+    );
     info!("Testing ACP connection establishment");
 
     // Create orchestrator with working directory
