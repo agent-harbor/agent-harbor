@@ -1564,10 +1564,20 @@ build-agentfs-extension-release:
 
 # Build the AgentHarbor Xcode project (includes embedded AgentFSKitExtension)
 build-agent-harbor-xcode:
-    @echo "🔨 Building AgentHarbor macOS app..."
-    just build-agentfs-extension
+    @echo "🔨 Building AgentHarbor macOS app with proper code signing..."
+    just build-agentfs-extension-debug
     cd apps/macos/AgentHarbor && (test -d AgentHarbor.xcodeproj || (echo "❌ Xcode project not found at apps/macos/AgentHarbor/AgentHarbor.xcodeproj" && echo "💡 Run 'just setup-agent-harbor-xcode' to create it" && exit 1))
-    cd apps/macos/AgentHarbor && xcodebuild build -project AgentHarbor.xcodeproj -scheme AgentHarbor -configuration Debug -arch x86_64 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
+    @echo "🔐 Building with Manual signing and provisioning profile..."
+    cd apps/macos/AgentHarbor && xcodebuild build \
+        -project AgentHarbor.xcodeproj \
+        -scheme AgentHarbor \
+        -configuration Debug \
+        -arch arm64 \
+        CODE_SIGN_STYLE=Manual \
+        DEVELOPMENT_TEAM=22N368X833 \
+        CODE_SIGN_IDENTITY="Apple Development" \
+        PROVISIONING_PROFILE_SPECIFIER="Agent Harbor Development"
+    @echo "✅ AgentHarbor (Xcode build) completed successfully!"
 
 # Set up the Xcode project for AgentHarbor (run once after cloning)
 setup-agent-harbor-xcode:
@@ -1584,22 +1594,72 @@ build-agent-harbor:
     just build-agentfs-extension-debug
     @echo "🔨 Building AgentHarbor macOS app with Swift Package Manager (debug)..."
     cd apps/macos/AgentHarbor && swift build --configuration debug
-    @echo "📦 Ensuring extension is properly embedded in app bundle..."
-    # Swift PM creates the app bundle, we just need to ensure the extension is copied
-    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/PlugIns"
-    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/PlugIns/"
-    @echo "✅ AgentHarbor (debug) built successfully!"
+    @echo "📦 Creating proper app bundle structure..."
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/MacOS"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Resources"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions"
+    @echo "📝 Copying executable to app bundle..."
+    cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/MacOS/"
+    @echo "📦 Copying extension to app bundle..."
+    # FSKit extensions should be in Extensions/, not PlugIns/
+    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/"
+    @echo "📝 Processing and copying Info.plist..."
+    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
+        -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
+        -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
+        "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Info.plist"
+    @echo "🔐 Signing extension bundle with provisioning profile..."
+    codesign --force --sign 1B2A590DFCE1E7698D61A98BC1BCCD001C7A0DB9 \
+        --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+        --timestamp \
+        --options runtime \
+        --deep \
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
+    @echo "🔐 Signing app bundle with provisioning profile..."
+    codesign --force --sign 1B2A590DFCE1E7698D61A98BC1BCCD001C7A0DB9 \
+        --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
+        --timestamp \
+        --options runtime \
+        --deep \
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
+    @echo "✅ AgentHarbor (debug) built and signed successfully!"
+    @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
 
 # Build the complete AgentHarbor macOS app (release build)
 build-agent-harbor-release:
     just build-agentfs-extension-release
     @echo "🔨 Building AgentHarbor macOS app with Swift Package Manager (release)..."
     cd apps/macos/AgentHarbor && swift build --configuration release
-    @echo "📦 Ensuring extension is properly embedded in app bundle..."
-    # Swift PM creates the app bundle, we just need to ensure the extension is copied
-    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/PlugIns"
-    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/PlugIns/"
-    @echo "✅ AgentHarbor (release) built successfully!"
+    @echo "📦 Creating proper app bundle structure..."
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/MacOS"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Resources"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions"
+    @echo "📝 Copying executable to app bundle..."
+    cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/MacOS/"
+    @echo "📦 Copying extension to app bundle..."
+    # FSKit extensions should be in Extensions/, not PlugIns/
+    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/"
+    @echo "📝 Processing and copying Info.plist..."
+    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
+        -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
+        -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
+        "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Info.plist"
+    @echo "🔐 Signing extension bundle with provisioning profile..."
+    codesign --force --sign 1B2A590DFCE1E7698D61A98BC1BCCD001C7A0DB9 \
+        --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+        --timestamp \
+        --options runtime \
+        --deep \
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
+    @echo "🔐 Signing app bundle with provisioning profile..."
+    codesign --force --sign 1B2A590DFCE1E7698D61A98BC1BCCD001C7A0DB9 \
+        --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
+        --timestamp \
+        --options runtime \
+        --deep \
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
+    @echo "✅ AgentHarbor (release) built and signed successfully!"
+    @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
 
 # Test the AgentHarbor macOS app (builds and validates extension)
 test-agent-harbor:
