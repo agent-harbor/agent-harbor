@@ -199,6 +199,10 @@ impl Server {
                 "/repositories/:id/files",
                 get(handlers::repositories::get_repository_files),
             )
+            .route(
+                "/repositories/:id/autocomplete",
+                get(handlers::repositories::autocomplete),
+            )
             // Workspaces
             .route("/workspaces", get(handlers::workspaces::list_workspaces))
             .route("/workspaces/:id", get(handlers::workspaces::get_workspace))
@@ -215,9 +219,7 @@ impl Server {
             .route("/docs/", get(handlers::openapi::swagger_ui));
 
         // Combine all routes
-        let mut router = Router::new()
-            .nest("/api/v1", api_routes)
-            .nest("/", openapi_routes);
+        let mut router = Router::new().nest("/api/v1", api_routes).nest("/", openapi_routes);
 
         // Add mock control routes if available (E2E testing)
         if let Some(mock_state) = &state.mock_control_state {

@@ -7,9 +7,10 @@ use crate::error::{ServerError, ServerResult};
 use crate::services::RepositoryService;
 use crate::state::AppState;
 use ah_rest_api_contract::{
-    BranchInfo, RepositoryBranchesResponse, RepositoryFile, RepositoryFilesResponse,
+    AutocompleteQuery, AutocompleteResponse, BranchInfo, RepositoryBranchesResponse,
+    RepositoryFile, RepositoryFilesResponse,
 };
-use axum::{Json, extract::Path, extract::State};
+use axum::{Json, extract::Path, extract::Query, extract::State};
 
 /// Get branches for a repository
 #[utoipa::path(
@@ -93,6 +94,61 @@ pub async fn get_repository_files(
             })
             .collect(),
     };
+
+    Ok(Json(response))
+}
+
+/// Unified autocomplete for files and workflows in a repository
+///
+/// Returns matching files and/or workflows based on the `types` parameter.
+/// Use this single endpoint instead of making multiple requests per keystroke.
+#[utoipa::path(
+    get,
+    path = "/api/v1/repositories/{id}/autocomplete",
+    responses(
+        (status = 200, description = "Autocomplete results", body = AutocompleteResponse),
+        (status = 404, description = "Repository not found"),
+        (status = 500, description = "Internal server error")
+    ),
+    params(
+        ("id" = String, Path, description = "Repository ID"),
+        ("q" = Option<String>, Query, description = "Search query (partial path or name)"),
+        ("types" = Option<String>, Query, description = "Comma-separated types: files, workflows (default: files,workflows)"),
+        ("limit" = Option<u32>, Query, description = "Maximum results per type (default: 10, max: 50)")
+    )
+)]
+pub async fn autocomplete(
+    State(state): State<AppState>,
+    Path(repository_id): Path<String>,
+    Query(query): Query<AutocompleteQuery>,
+) -> ServerResult<Json<AutocompleteResponse>> {
+    let repository_service = RepositoryService::new(state.db.clone());
+
+    let limit = query.limit.unwrap_or(10).min(50);
+    let query_str = query.q.as_deref();
+
+    // Parse types parameter - default to both files and workflows
+    let types_str = query.types.as_deref().unwrap_or("files,workflows");
+    let include_files = types_str.contains("files");
+    let include_workflows = types_str.contains("workflows");
+
+    let response = repository_service
+        .autocomplete(
+            &repository_id,
+            query_str,
+            include_files,
+            include_workflows,
+            limit,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(
+                "Failed to get autocomplete for repository {}: {}",
+                repository_id,
+                e
+            );
+            ServerError::Internal("Failed to get autocomplete results".to_string())
+        })?;
 
     Ok(Json(response))
 }

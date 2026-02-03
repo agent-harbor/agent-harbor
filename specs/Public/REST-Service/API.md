@@ -1601,6 +1601,63 @@ Accepted event types (minimum set):
 
   The server retrieves file information by running VCS commands (e.g., `git ls-files`) on the local repository associated with the given repository ID. Files are streamed incrementally to avoid large response payloads.
 
+#### Repository Autocomplete
+
+- `GET /api/v1/repositories/{id}/autocomplete?q={query}&types={types}&limit={limit}` → Unified autocomplete for files and workflows.
+
+  This endpoint provides fuzzy matching for both file paths and workflow names in a single request. Designed for real-time autocomplete in the WebUI task creation dialog.
+
+  Query parameters:
+  - `q`: Search query string (partial file path or workflow name)
+  - `types`: Comma-separated list of result types to include: `files`, `workflows`, or `files,workflows` (default: `files,workflows`)
+  - `limit`: Maximum number of results per type (default: 10, max: 50)
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "repositoryId": "repo_001",
+    "query": "auth",
+    "files": [
+      {
+        "path": "src/auth/login.ts",
+        "relevanceScore": 0.95
+      },
+      {
+        "path": "src/auth/logout.ts",
+        "relevanceScore": 0.93
+      }
+    ],
+    "workflows": [
+      {
+        "name": "auth-setup",
+        "path": ".agents/workflows/auth-setup.yaml",
+        "description": "Configure authentication for the project",
+        "relevanceScore": 0.9
+      }
+    ]
+  }
+  ```
+
+  Response fields:
+  - `files`: Array of matching files (omitted when `types` excludes `files`)
+    - `path`: File path relative to repository root
+    - `relevanceScore`: Match relevance from 0.0 to 1.0
+  - `workflows`: Array of matching workflows (omitted when `types` excludes `workflows`)
+    - `name`: Workflow name derived from filename (without extension)
+    - `path`: Full path to the workflow file
+    - `description`: Description extracted from YAML metadata (if present)
+    - `relevanceScore`: Match relevance from 0.0 to 1.0
+
+  The server performs fuzzy matching, ranking results by:
+  1. Exact matches (highest score)
+  2. Prefix matches
+  3. Substring matches in name/filename
+  4. Substring matches in path
+  5. Fuzzy character sequence matches (lowest score)
+
+  Results within each category are sorted by `relevanceScore` in descending order. This endpoint is optimized for low latency to support real-time autocomplete.
+
 #### Draft Task Management
 
 Drafts allow users to save incomplete task configurations for later completion and persistence across browser sessions.
@@ -1674,6 +1731,7 @@ Drafts allow users to save incomplete task configurations for later completion a
   - `GET /api/v1/repos?tenantId=<id>&projectId=<id>` → Returns repositories the service has indexed (from historical tasks or explicit imports). Each item includes `id`, `displayName`, `scmProvider`, `remoteUrl`, `defaultBranch`, and `lastUsedAt`, mirroring common REST patterns for repository catalogs.
   - `GET /api/v1/repositories/{id}/branches` → List branches for a specific repository. Returns branch information including names, default branch status, and last commit info.
   - `GET /api/v1/repositories/{id}/files` → List files tracked by VCS for a specific repository. Returns file paths and metadata.
+  - `GET /api/v1/repositories/{id}/autocomplete?q=<query>&types=<types>&limit=<n>` → Unified autocomplete for files and workflows. Returns both file paths and workflow names in a single request.
   - `GET /api/v1/workspaces?status=active` → Lists provisioned workspaces with metadata.
   - `GET /api/v1/workspaces/{id}` → Detailed view including workspace repository URLs, storage usage, task history, etc.
 

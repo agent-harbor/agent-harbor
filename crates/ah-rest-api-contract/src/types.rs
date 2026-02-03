@@ -965,6 +965,72 @@ pub struct RepositoryFilesResponse {
     pub files: Vec<RepositoryFile>,
 }
 
+// =============================================================================
+// Repository Autocomplete API Types
+// =============================================================================
+// These types support file/workflow autocomplete in the WebUI task creation dialog.
+// See: specs/Public/REST-Service/API.md - Repository Autocomplete
+
+/// Query parameters for repository autocomplete
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AutocompleteQuery {
+    /// Search query string (partial file path or workflow name)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+    /// Comma-separated list of completion types: "files", "workflows", or "files,workflows"
+    /// Defaults to "files,workflows" if not specified
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub types: Option<String>,
+    /// Maximum number of results per type (default: 10, max: 50)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// File match result for autocomplete
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AutocompleteFile {
+    /// File path relative to repository root
+    pub path: String,
+    /// Relevance score from 0.0 to 1.0 (higher is better match)
+    #[serde(rename = "relevanceScore")]
+    pub relevance_score: f64,
+}
+
+/// Workflow match result for autocomplete
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AutocompleteWorkflow {
+    /// Workflow name (derived from filename without extension)
+    pub name: String,
+    /// Full path to the workflow file
+    pub path: String,
+    /// Description extracted from workflow YAML metadata (if present)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Relevance score from 0.0 to 1.0 (higher is better match)
+    #[serde(rename = "relevanceScore")]
+    pub relevance_score: f64,
+}
+
+/// Unified response for repository autocomplete
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AutocompleteResponse {
+    /// Repository ID
+    #[serde(rename = "repositoryId")]
+    pub repository_id: String,
+    /// The search query that was used
+    pub query: String,
+    /// Matching files (present when "files" type requested)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<AutocompleteFile>>,
+    /// Matching workflows (present when "workflows" type requested)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflows: Option<Vec<AutocompleteWorkflow>>,
+}
+
 /// Workspace summary
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

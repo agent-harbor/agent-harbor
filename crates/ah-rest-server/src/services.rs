@@ -9,7 +9,11 @@ use ah_core::{
     local_branches_enumerator::LocalBranchesEnumerator,
 };
 use ah_local_db::Database;
-use ah_rest_api_contract::*;
+use ah_rest_api_contract::{
+    AutocompleteFile, AutocompleteResponse, AutocompleteWorkflow, BranchInfo, CreateTaskRequest,
+    CreateTaskResponse, FilterQuery, LogEntry, LogQuery, Session, SessionEvent,
+    SessionListResponse, SessionLogsResponse, SessionStatus, TaskLinks,
+};
 use futures::StreamExt;
 use std::sync::Arc;
 
@@ -204,5 +208,246 @@ impl RepositoryService {
         }
 
         Ok(files)
+    }
+
+    /// Unified autocomplete for files and workflows.
+    ///
+    /// Performs fuzzy matching on file paths and workflow names, returning results
+    /// for the requested types in a single response.
+    ///
+    /// # Arguments
+    /// * `repository_id` - Repository to search in
+    /// * `query` - Optional search query for fuzzy matching
+    /// * `include_files` - Whether to include file results
+    /// * `include_workflows` - Whether to include workflow results
+    /// * `limit` - Maximum results per type (capped at 50)
+    pub async fn autocomplete(
+        &self,
+        repository_id: &str,
+        query: Option<&str>,
+        include_files: bool,
+        include_workflows: bool,
+        limit: u32,
+    ) -> anyhow::Result<AutocompleteResponse> {
+        let query_str = query.unwrap_or("");
+        let limit = limit.min(50) as usize;
+
+        let files = if include_files {
+            Some(self.search_files_internal(repository_id, query, limit).await?)
+        } else {
+            None
+        };
+
+        let workflows = if include_workflows {
+            Some(self.search_workflows_internal(repository_id, query, limit).await?)
+        } else {
+            None
+        };
+
+        Ok(AutocompleteResponse {
+            repository_id: repository_id.to_string(),
+            query: query_str.to_string(),
+            files,
+            workflows,
+        })
+    }
+
+    /// Internal file search implementation.
+    async fn search_files_internal(
+        &self,
+        repository_id: &str,
+        query: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<AutocompleteFile>> {
+        let all_files = self.get_repository_files(repository_id).await?;
+        let query_lower = query.map(|q| q.to_lowercase());
+
+        let mut scored_files: Vec<(AutocompleteFile, f64)> = all_files
+            .into_iter()
+            .filter_map(|file| {
+                let score = match &query_lower {
+                    Some(q) if !q.is_empty() => Self::calculate_file_relevance(&file.path, q),
+                    _ => 1.0,
+                };
+
+                if score > 0.0 {
+                    Some((
+                        AutocompleteFile {
+                            path: file.path,
+                            relevance_score: score,
+                        },
+                        score,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        scored_files.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(scored_files.into_iter().take(limit).map(|(f, _)| f).collect())
+    }
+
+    /// Internal workflow search implementation.
+    async fn search_workflows_internal(
+        &self,
+        repository_id: &str,
+        query: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<AutocompleteWorkflow>> {
+        use ah_core::DatabaseManager;
+        let db_manager = DatabaseManager::with_database((*self.database).clone());
+
+        let repo_record = db_manager
+            .get_repository_by_id(repository_id.parse::<i64>()?)
+            .map_err(|e| anyhow::anyhow!("Database error: {}", e))?
+            .ok_or_else(|| anyhow::anyhow!("Repository not found: {}", repository_id))?;
+
+        let root_path = repo_record
+            .root_path
+            .ok_or_else(|| anyhow::anyhow!("Repository has no root path: {}", repository_id))?;
+
+        let workflows_dir = std::path::Path::new(&root_path).join(".agents/workflows");
+        let mut workflows = Vec::new();
+
+        if workflows_dir.exists() && workflows_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&workflows_dir) {
+                for entry in entries.filter_map(|e| e.ok()) {
+                    let path = entry.path();
+                    if path.is_file() {
+                        if let Some(ext) = path.extension() {
+                            if ext == "yaml" || ext == "yml" {
+                                let name = path
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("unknown")
+                                    .to_string();
+
+                                let description = Self::extract_workflow_description(&path);
+                                let rel_path = path
+                                    .strip_prefix(&root_path)
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_else(|_| path.to_string_lossy().to_string());
+
+                                workflows.push(AutocompleteWorkflow {
+                                    name,
+                                    path: rel_path,
+                                    description,
+                                    relevance_score: 1.0,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let query_lower = query.map(|q| q.to_lowercase());
+        if let Some(q) = &query_lower {
+            if !q.is_empty() {
+                for workflow in &mut workflows {
+                    workflow.relevance_score = Self::calculate_workflow_relevance(workflow, q);
+                }
+                workflows.retain(|w| w.relevance_score > 0.0);
+            }
+        }
+
+        workflows.sort_by(|a, b| {
+            b.relevance_score
+                .partial_cmp(&a.relevance_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        workflows.truncate(limit);
+        Ok(workflows)
+    }
+
+    /// Calculate relevance score for a file path against a query.
+    fn calculate_file_relevance(path: &str, query: &str) -> f64 {
+        let path_lower = path.to_lowercase();
+        let filename = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+
+        if path_lower == query {
+            return 1.0;
+        }
+        if path_lower.starts_with(query) {
+            return 0.95;
+        }
+        if filename.starts_with(query) {
+            return 0.90;
+        }
+        if filename.contains(query) {
+            return 0.80;
+        }
+        if path_lower.contains(query) {
+            return 0.70;
+        }
+        if Self::fuzzy_match(&path_lower, query) {
+            let compactness = query.len() as f64 / path_lower.len() as f64;
+            return 0.30 + (compactness * 0.30).min(0.30);
+        }
+        0.0
+    }
+
+    /// Check if all characters in the query appear in order in the target.
+    fn fuzzy_match(target: &str, query: &str) -> bool {
+        let mut target_chars = target.chars().peekable();
+        for query_char in query.chars() {
+            loop {
+                match target_chars.next() {
+                    Some(t) if t == query_char => break,
+                    Some(_) => continue,
+                    None => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// Calculate relevance score for a workflow against a query.
+    fn calculate_workflow_relevance(workflow: &AutocompleteWorkflow, query: &str) -> f64 {
+        let name_lower = workflow.name.to_lowercase();
+
+        if name_lower == query {
+            return 1.0;
+        }
+        if name_lower.starts_with(query) {
+            return 0.95;
+        }
+        if name_lower.contains(query) {
+            return 0.85;
+        }
+        if let Some(desc) = &workflow.description {
+            if desc.to_lowercase().contains(query) {
+                return 0.70;
+            }
+        }
+        if Self::fuzzy_match(&name_lower, query) {
+            return 0.50;
+        }
+        0.0
+    }
+
+    /// Extract description from a workflow YAML file.
+    fn extract_workflow_description(path: &std::path::Path) -> Option<String> {
+        let content = std::fs::read_to_string(path).ok()?;
+        let content = if content.len() > 4096 {
+            &content[..4096]
+        } else {
+            &content
+        };
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("description:") {
+                let value = trimmed.strip_prefix("description:").unwrap().trim();
+                if !value.is_empty() && value != "|" && value != ">" {
+                    let value = value.trim_matches('"').trim_matches('\'');
+                    return Some(value.to_string());
+                }
+            }
+        }
+        None
     }
 }
