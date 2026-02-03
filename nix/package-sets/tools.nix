@@ -77,38 +77,14 @@
 
       # Claude Code with Playwright MCP pre-configured for browser automation
       # This wrapper sets up the Playwright MCP with nix-provided chromium browser
-      # Usage: claude-with-playwright [--profile <name>] [claude-args...]
-      # Example: claude-with-playwright --profile zahary -p "Navigate to example.com and take a snapshot"
+      # Usage: AGENT_BROWSER_PROFILE=<name> claude-with-playwright [claude-args...]
+      # Examples:
+      #   claude-with-playwright -p "Navigate to example.com and take a snapshot"
+      #   AGENT_BROWSER_PROFILE=zahary claude-with-playwright
+      #   AGENT_BROWSER_PROFILE=metacraft claude-with-playwright -p "Take a snapshot"
       claude-with-playwright = pkgs.writeShellScriptBin "claude-with-playwright" ''
-        # Parse profile parameter
-        PROFILE_NAME="default"
-        CLAUDE_ARGS=()
-
-        while [[ $# -gt 0 ]]; do
-          case "$1" in
-            --profile)
-              if [ -z "$2" ] || [[ "$2" =~ ^- ]]; then
-                echo "ERROR: --profile requires a profile name" >&2
-                echo "Usage: claude-with-playwright [--profile <name>] [claude-args...]" >&2
-                echo "Examples:" >&2
-                echo "  claude-with-playwright --profile zahary" >&2
-                echo "  claude-with-playwright --profile metacraft -p 'Navigate to example.com'" >&2
-                exit 1
-              fi
-              PROFILE_NAME="$2"
-              shift 2
-              ;;
-            *)
-              CLAUDE_ARGS+=("$1")
-              shift
-              ;;
-          esac
-        done
-
-        # Allow environment variable override (AGENT_BROWSER_PROFILE or PLAYWRIGHT_USER_DATA_DIR)
-        if [ -n "$AGENT_BROWSER_PROFILE" ]; then
-          PROFILE_NAME="$AGENT_BROWSER_PROFILE"
-        fi
+        # Use AGENT_BROWSER_PROFILE environment variable or default to "default"
+        PROFILE_NAME="''${AGENT_BROWSER_PROFILE:-default}"
 
         # Dynamically detect chromium revision from playwright-driver.browsers
         CHROMIUM_DIR=$(ls -d ${pkgs.playwright-driver.browsers}/chromium-* 2>/dev/null | head -1)
@@ -168,6 +144,7 @@
 
         echo "Using browser profile: $PROFILE_NAME"
         echo "Profile directory: $PROFILE_DIR"
+        echo ""
 
         # Set Playwright browsers path for the MCP server
         export PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}"
@@ -199,7 +176,7 @@
         trap "rm -f $CONFIG_FILE" EXIT
 
         # Run Claude Code with the MCP configuration
-        exec ${pkgs.claude-code}/bin/claude --mcp-config "$CONFIG_FILE" "''${CLAUDE_ARGS[@]}"
+        exec ${pkgs.claude-code}/bin/claude --mcp-config "$CONFIG_FILE" "$@"
       '';
 
       # Patched wf-recorder for headless Wayland recording
