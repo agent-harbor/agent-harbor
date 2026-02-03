@@ -87,6 +87,10 @@ const EXTERNAL_TEST_PREFIX: &str = "ext::";
 /// This function converts a YAML test definition into a Trial that can be run by
 /// libtest-mimic. The test name follows the `ext::<id>` convention for easy filtering.
 ///
+/// If the test has a `skip_in_ci` reason and the `CI` environment variable is set,
+/// the test is skipped and recorded via `ci-skip-tracker` so it appears in the
+/// PR skipped-tests report.
+///
 /// # Arguments
 ///
 /// * `test` - The external test definition from a YAML file.
@@ -101,8 +105,22 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
 
     // Clone the test for use in the closure
     let test_clone = test;
+    let test_name_for_closure = test_name.clone();
 
     Trial::test(test_name, move || {
+        // Check if this test should be skipped in CI.
+        //
+        // When `skip_in_ci` is set and the CI environment variable is present,
+        // we record the skip (so it appears in the PR skipped-tests report)
+        // and return Ok(()) to mark it as passed. This matches the behavior
+        // of the `skip_in_ci!` macro used by regular Rust tests.
+        if let Some(ref reason) = test_clone.skip_in_ci {
+            if ci_skip_tracker::is_ci() {
+                ci_skip_tracker::record_skipped_test(&test_name_for_closure, reason);
+                return Ok(());
+            }
+        }
+
         // Execute the test command using the execution module (M22 implementation)
         //
         // This:

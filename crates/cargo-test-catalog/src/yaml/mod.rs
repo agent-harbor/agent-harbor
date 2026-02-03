@@ -318,6 +318,20 @@ pub struct ExternalTestDefinition {
     #[serde(default)]
     pub requires: Vec<String>,
 
+    // === CI Skip Control ===
+    /// Reason to skip this test in CI environments.
+    ///
+    /// When set and the `CI` environment variable is present, the test is
+    /// skipped instead of executed. The reason string is recorded via the
+    /// `ci-skip-tracker` crate so it appears in the PR skipped-tests report.
+    ///
+    /// Use this for tests that require infrastructure not available in CI
+    /// (e.g., FUSE daemons, privileged namespaces, external services).
+    ///
+    /// Example: `"AgentFS FUSE daemon not available in CI"`
+    #[serde(default)]
+    pub skip_in_ci: Option<String>,
+
     // === Concurrency Control Fields ===
     /// Serial group name for tests that cannot run in parallel.
     ///

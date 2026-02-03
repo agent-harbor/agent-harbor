@@ -648,6 +648,7 @@ fn test_yaml_serde_roundtrip() {
             ticket: Some("JIRA-1".to_string()),
             platform: Some("linux".to_string()),
             requires: vec!["docker".to_string()],
+            skip_in_ci: None,
             serial_group: Some("db".to_string()),
             exclusive: false,
             max_parallel: Some(2),

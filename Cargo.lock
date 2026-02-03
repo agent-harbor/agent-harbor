@@ -2856,6 +2856,7 @@ dependencies = [
  "assert_cmd",
  "cargo_metadata",
  "chrono",
+ "ci-skip-tracker",
  "clap",
  "fs2",
  "glob",
@@ -8736,6 +8737,7 @@ name = "sandbox-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ci-skip-tracker",
  "nix 0.27.1",
  "sandbox-cgroups",
  "sandbox-devices",

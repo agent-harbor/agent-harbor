@@ -33,6 +33,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ci_skip_tracker::skip_in_ci;
 use sandbox_core::NamespaceConfig;
 use sandbox_core::process::{ProcessConfig, ProcessManager};
 use std::path::Path;
@@ -1160,6 +1161,7 @@ fn test_full_sandbox_workflow() {
 /// Verifies that multiple sandboxes can run concurrently without interference.
 #[test]
 fn test_concurrent_sandboxes() {
+    skip_in_ci!("user namespaces not available in CI runners");
     use std::thread;
 
     let handles: Vec<_> = (0..3)
