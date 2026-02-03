@@ -1698,6 +1698,13 @@ install-agent-harbor-release: build-agent-harbor-release
     @echo "🚀 Launching from /Applications..."
     open /Applications/AgentHarbor.app
 
+# Run basic FSKit extension integration test
+# Tests complete mount/unmount lifecycle with filesystem operations
+# Requires: AgentHarbor installed to /Applications and extension activated
+test-fskit-basic-mount:
+    @echo "🧪 Running FSKit basic mount integration test..."
+    ./tests/fskit/test_basic_mount.sh
+
 # TUI include patterns as a multiline string
 REPOMIX_TUI_PATTERNS := replace("""
 specs/Public/AGENTS.md
