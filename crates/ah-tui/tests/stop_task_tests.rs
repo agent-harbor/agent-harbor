@@ -17,7 +17,8 @@ use ah_tui::settings::Settings;
 use ah_tui::tui_config::TuiConfig;
 use ah_tui::view_model::agents_selector_model::MouseAction;
 use ah_tui::view_model::task_execution::{
-    TaskCardType, TaskExecutionFocusState, TaskExecutionViewModel, TaskMetadataViewModel,
+    ArenaOutcome, ArenaTaskViewModel, TaskCardType, TaskExecutionFocusState,
+    TaskExecutionViewModel, TaskMetadataViewModel,
 };
 use ah_tui::view_model::{Msg, ViewModel};
 use ah_workflows::WorkspaceWorkflowsEnumerator;
@@ -188,6 +189,66 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
     }
 }
 
+fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
+    let left = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "opus".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("Claude Opus".to_string()),
+        acp_stdio_launch_command: None,
+    };
+    let right = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5.1".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("GPT-5.1".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let task = TaskExecution {
+        id: task_id.to_string(),
+        repository: "repo".to_string(),
+        branch: "main".to_string(),
+        agents: vec![left, right],
+        state,
+        timestamp: "2025-01-01T00:00:00Z".to_string(),
+        activity: Vec::new(),
+        delivery_status: Vec::new(),
+    };
+
+    TaskExecutionViewModel {
+        id: task_id.to_string(),
+        task: task.clone(),
+        title: task_id.to_string(),
+        metadata: TaskMetadataViewModel {
+            repository: task.repository.clone(),
+            branch: task.branch.clone(),
+            models: task.agents.clone(),
+            state: task.state,
+            timestamp: task.timestamp.clone(),
+            delivery_indicators: String::new(),
+        },
+        height: 1,
+        card_type: TaskCardType::Active {
+            activity_entries: Vec::new(),
+            pause_delete_buttons: "Pause | Delete".to_string(),
+        },
+        recent_output: Vec::new(),
+        arena: ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state),
+        launch_command: None,
+        focus_element: TaskExecutionFocusState::None,
+        needs_redraw: false,
+    }
+}
+
 #[tokio::test]
 async fn stop_button_invokes_task_manager_stop() {
     let (mut log, log_path) = common::create_test_log("stop_button_invokes_task_manager_stop");
@@ -215,6 +276,52 @@ async fn stop_button_invokes_task_manager_stop() {
         stopped, task_id,
         "stop should target the selected task (log: {log_hint})"
     );
+}
+
+#[tokio::test]
+async fn arena_keep_stops_losing_session_only() {
+    let (mut log, log_path) = common::create_test_log("arena_keep_stops_losing_session_only");
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> = Arc::new(StopTrackingTaskManager::new(stop_tx));
+
+    let mut vm = build_view_model_with_task_manager(task_manager);
+    let task_id = "task-arena-keep-1";
+    vm.task_cards.push(Arc::new(Mutex::new(make_arena_task_card(
+        task_id,
+        TaskState::Running,
+    ))));
+
+    vm.update(Msg::TaskSessionsUpdated {
+        task_id: task_id.to_string(),
+        session_ids: vec!["session-left".to_string(), "session-right".to_string()],
+    })
+    .expect("session mapping update ok");
+
+    vm.perform_mouse_action(MouseAction::ArenaKeepLeft(0));
+
+    let stopped = timeout(Duration::from_secs(1), stop_rx.recv())
+        .await
+        .expect("stop request timed out")
+        .expect("stop channel closed");
+
+    writeln!(log, "stop requested for session_id={}", stopped).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        stopped, "session-right",
+        "keep should stop the losing session only (log: {log_hint})"
+    );
+
+    // Ensure we didn't request a second stop in this flow.
+    assert!(
+        timeout(Duration::from_millis(200), stop_rx.recv()).await.is_err(),
+        "expected only one stop request (log: {log_hint})"
+    );
+
+    let card = vm.task_cards[0].lock().expect("task card lock");
+    let arena = card.arena.as_ref().expect("arena state");
+    assert_eq!(arena.left.outcome, ArenaOutcome::Winner);
+    assert_eq!(arena.right.outcome, ArenaOutcome::Loser);
 }
 
 #[tokio::test]
