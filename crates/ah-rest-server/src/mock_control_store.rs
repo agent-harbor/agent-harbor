@@ -35,7 +35,10 @@ impl MockControlSessionStore {
 
 #[async_trait]
 impl SessionStore for MockControlSessionStore {
-    async fn create_session(&self, request: &ah_rest_api_contract::CreateTaskRequest) -> anyhow::Result<Vec<String>> {
+    async fn create_session(
+        &self,
+        request: &ah_rest_api_contract::CreateTaskRequest,
+    ) -> anyhow::Result<Vec<String>> {
         // Extract tenant key from request
         let tenant_key = TenantKey::new(
             request.tenant_id.clone().unwrap_or_else(|| "default".to_string()),
@@ -159,7 +162,11 @@ impl SessionStore for MockControlSessionStore {
         }
     }
 
-    async fn add_session_event(&self, _session_id: &str, _event: SessionEvent) -> anyhow::Result<()> {
+    async fn add_session_event(
+        &self,
+        _session_id: &str,
+        _event: SessionEvent,
+    ) -> anyhow::Result<()> {
         // For now, just accept events (could store in tenant state later)
         Ok(())
     }
