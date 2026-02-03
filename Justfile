@@ -2000,6 +2000,12 @@ sync-playwright:
 sync-playwright-install:
     ./scripts/sync-playwright-versions.sh --install || [ $? -eq 2 ]
 
+# Launch browser with agent profile for manual login setup
+# Usage: just launch-browser-profile zahary
+#        just launch-browser-profile metacraft https://chatgpt.com
+launch-browser-profile profile *args:
+    npx tsx scripts/launch-profile-browser.ts --profile {{profile}} {{args}}
+
 # Command Tracing include patterns as a multiline string
 REPOMIX_COMMAND_TRACING_PATTERNS := replace("""
 specs/Public/R9.status.md
