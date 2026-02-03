@@ -1,4 +1,4 @@
-1764
+1798
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -35,6 +35,7 @@ Architecting
 Arize
 Authenticode
 Automations
+Axxxx
 Ayron
 BACKSTORE
 Backgrounded
@@ -176,6 +177,7 @@ Getattr
 Ghostty
 Groq
 HKCU
+HPET
 HSTS
 HWCT
 Harfang
@@ -189,6 +191,7 @@ INSTALLASSISTANT
 INVAL
 IPBT
 IPPROTO
+IPSW
 Ilib
 Imagen
 Implementability
@@ -218,6 +221,8 @@ Landlock
 Levenshtein
 Lline
 Logfile
+Lume
+Lume's
 MAGICLINKS
 MILLIS
 MSDOS
@@ -273,6 +278,7 @@ Nord
 Notifyd
 OPENCORE
 OPENROUTER
+OSVM
 OVMF
 Ollama
 OpenHands
@@ -373,6 +379,7 @@ Sexp
 Shellwords
 Shouty
 Sidechain
+Siri
 Sixel
 Solarized
 Sonoma
@@ -428,6 +435,7 @@ Upperize
 Upstreaming
 Userspace
 VAAPI
+VFIO
 VFORK
 VKMS
 Valgrind
@@ -443,6 +451,7 @@ WCTP
 WDAG
 WFVM
 WRONLY
+WSIM
 WWDC
 Wayland
 Weaveworks
@@ -536,6 +545,8 @@ bmap
 bookmarkable
 bool
 bootable
+bootia
+bootx
 borderless
 boto
 branchable
@@ -626,11 +637,13 @@ cooldown
 copyfile
 copyup
 coreutils
+cpio
 cpuid
 cpus
 creat
 creds
 critcmp
+crosshairs
 crossterm
 crosvm
 csharp
@@ -937,6 +950,7 @@ iovlen
 isatty
 isearch
 isinstance
+isoformat
 isort
 isysroot
 iterm
@@ -964,6 +978,7 @@ keypresses
 keyrings
 keyup
 keyutils
+kholia
 killall
 killpg
 kimi
@@ -1026,6 +1041,7 @@ lowerdir
 lremovexattr
 lseek
 lsetxattr
+lume
 lynchpin
 lzap
 macfuse
@@ -1045,6 +1061,7 @@ memcpy
 memdev
 memfd
 merkle
+metacraft
 mgmt
 mgyj
 microbenchmark
@@ -1115,6 +1132,7 @@ netdev
 netem
 netfilter
 netinet
+netkvm
 netlink
 netns
 netrc
@@ -1128,6 +1146,7 @@ newlink
 newpath
 newtype
 newuidmap
+newversion
 newwin
 newword
 nexe
@@ -1144,6 +1163,7 @@ nocancel
 nocapture
 nodev
 noexec
+nographic
 nohup
 nomount
 nonblocking
@@ -1199,7 +1219,9 @@ outputlines
 overlayfs
 pacman
 parallelizable
+paramiko
 paravirtual
+paravirtualized
 parseability
 parseable
 passthru
@@ -1208,6 +1230,8 @@ pasteable
 patchelf
 patchset
 pathlib
+pbzx
+pdpe
 peft
 permalinked
 petclinic
@@ -1234,6 +1258,7 @@ pkgs
 pkill
 plists
 pluginkit
+plutil
 pname
 pointd
 pointsize
@@ -1255,6 +1280,7 @@ preconcurrency
 preconfigured
 preexec
 prefs
+prek
 prerm
 prespecified
 println
@@ -1295,6 +1321,7 @@ pymupdf
 pypi
 pyproject
 pyte
+pytesseract
 pytest
 pyyaml
 qgroup
@@ -1560,6 +1587,7 @@ termopen
 termwiz
 tesseract
 testcase
+testpass
 testuser
 testvale
 testword
@@ -1669,9 +1697,12 @@ viewports
 vimhelp
 vimrc
 vinxi
+vioserial
 viostor
+virsh
 virt
 virtio
+virtiofs
 virtme
 virtualenv
 virtualisation
@@ -1680,6 +1711,7 @@ vmlinux
 vmmap
 vmtemplate
 vncdo
+vncdotool
 vncviewer
 vnode
 volname
@@ -1741,6 +1773,7 @@ xdpyinfo
 xfail
 xhci
 xmglsl
+xoffset
 xorg
 xorgserver
 xorriso
@@ -1750,6 +1783,7 @@ xsaveopt
 yaml
 ydotool
 ydotoold
+yoffset
 yourapp
 yourco
 youruser

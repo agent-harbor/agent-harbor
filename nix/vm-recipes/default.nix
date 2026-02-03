@@ -34,7 +34,6 @@
         # yaml-automation-runner is auto-created by vmImages if not provided
       };
 
-
       # ==========================================================================
       # Cloud Images (fetched from upstream sources)
       # ==========================================================================

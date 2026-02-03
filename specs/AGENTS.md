@@ -82,7 +82,7 @@ Good luck. Take your time to do this properly.
 
 - Before committing any change to the `specs/` folder, run `just lint-specs` from the project root. This performs Markdown linting, link checking, spell checking, prose/style linting, and Mermaid diagram validation.
 
-If the pre-commit hook blocks your commit, run `just lint-specs`, address the reported issues, and commit again.
+If the prek hook blocks your commit, run `just lint-specs`, address the reported issues, and commit again.
 
 ## API Design Guidelines During Spec Development
 

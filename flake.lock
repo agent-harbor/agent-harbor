@@ -1193,11 +1193,11 @@
         "vscode-server": "vscode-server"
       },
       "locked": {
-        "lastModified": 1770039322,
-        "narHash": "sha256-Xh3LyC8xkNNtWnL0/2O0NE0ifKxukYR3OjEe32XOpdY=",
+        "lastModified": 1770118324,
+        "narHash": "sha256-UCVHg8G9FSN7XwL//3TkpmBE8vT3GBO45RVgb1TsgSY=",
         "owner": "metacraft-labs",
         "repo": "nixos-modules",
-        "rev": "86e888f323779793653166090d8f71f32e91198b",
+        "rev": "646cc4a6126511b3ef8f5f7cd07f2d26cf5abc24",
         "type": "github"
       },
       "original": {
