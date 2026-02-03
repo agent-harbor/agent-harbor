@@ -18,10 +18,9 @@ let package = Package(
             name: "AgentHarbor",
             dependencies: [],
             path: "AgentHarbor",
-            exclude: ["Info.plist"],
-            resources: [
-                .copy("../../../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex")
-            ]
+            exclude: ["Info.plist"]
+            // Note: Extension is copied manually by the build script after Swift build completes
+            // to ensure proper placement in Contents/Extensions/ (required for FSKit on macOS 15+)
         )
     ]
 )
