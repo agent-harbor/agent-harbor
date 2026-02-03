@@ -33,7 +33,6 @@ import {
   TimelineSearchVM,
   type TimelineSearchConfig,
   type SearchMatch,
-  type SearchOptions,
   escapeRegex,
   createSearchPattern,
   findMatchesInContent,
@@ -52,9 +51,7 @@ import {
 /**
  * Creates a test config with sensible defaults.
  */
-function createTestConfig(
-  overrides?: Partial<TimelineSearchConfig>,
-): TimelineSearchConfig {
+function createTestConfig(overrides?: Partial<TimelineSearchConfig>): TimelineSearchConfig {
   return {
     onActivate: () => {},
     onDeactivate: () => {},
@@ -82,9 +79,7 @@ function createTestMatch(overrides?: Partial<SearchMatch>): SearchMatch {
 /**
  * Creates a mock getCardContent function with predefined content.
  */
-function createMockGetCardContent(
-  contentMap: Record<string, string>,
-): (cardId: string) => string {
+function createMockGetCardContent(contentMap: Record<string, string>): (cardId: string) => string {
   return (cardId: string) => contentMap[cardId] ?? '';
 }
 
@@ -922,9 +917,7 @@ describe('Timeline Search ViewModel Tests', () => {
       vm.setQuery('test');
 
       expect(onMatchesChange).toHaveBeenCalledWith(
-        expect.arrayContaining([
-          expect.objectContaining({ cardId: 'card-1' }),
-        ]),
+        expect.arrayContaining([expect.objectContaining({ cardId: 'card-1' })]),
       );
     });
   });
@@ -1043,9 +1036,7 @@ describe('Timeline Search ViewModel Tests', () => {
       onMatchChange.mockClear();
       vm2.nextMatch();
 
-      expect(onMatchChange).toHaveBeenCalledWith(
-        expect.objectContaining({ cardId: 'card-2' }),
-      );
+      expect(onMatchChange).toHaveBeenCalledWith(expect.objectContaining({ cardId: 'card-2' }));
     });
 
     it('test_navigation_no_matches: returns false when no matches', () => {
@@ -1145,7 +1136,7 @@ describe('Timeline Search ViewModel Tests', () => {
       const matches = vm.getMatchesInCard('card-1');
 
       expect(matches.length).toBe(2);
-      expect(matches.every((m) => m.cardId === 'card-1')).toBe(true);
+      expect(matches.every(m => m.cardId === 'card-1')).toBe(true);
     });
 
     it('test_matching_card_count: returns count of cards with matches', () => {
@@ -1767,7 +1758,9 @@ describe('Timeline Search ViewModel Tests', () => {
     });
 
     it('test_regex_search_workflow: regex search workflow', () => {
-      const contentMap = { 'card-1': 'error: file not found\nerror: permission denied\nwarning: deprecated' };
+      const contentMap = {
+        'card-1': 'error: file not found\nerror: permission denied\nwarning: deprecated',
+      };
       const vm = new TimelineSearchVM(
         createTestConfig({
           getCardContent: createMockGetCardContent(contentMap),

@@ -95,7 +95,9 @@ function createOptionsOpenData(overrides?: Partial<FeedbackPanelOpenData>): Feed
 /**
  * Creates a basic open data for confirmation type feedback.
  */
-function createConfirmationOpenData(overrides?: Partial<FeedbackPanelOpenData>): FeedbackPanelOpenData {
+function createConfirmationOpenData(
+  overrides?: Partial<FeedbackPanelOpenData>,
+): FeedbackPanelOpenData {
   return {
     feedbackId: 'fb-789',
     feedbackType: 'confirmation',
@@ -107,7 +109,9 @@ function createConfirmationOpenData(overrides?: Partial<FeedbackPanelOpenData>):
 /**
  * Creates a basic open data for information type feedback.
  */
-function createInformationOpenData(overrides?: Partial<FeedbackPanelOpenData>): FeedbackPanelOpenData {
+function createInformationOpenData(
+  overrides?: Partial<FeedbackPanelOpenData>,
+): FeedbackPanelOpenData {
   return {
     feedbackId: 'fb-info',
     feedbackType: 'information',
@@ -187,7 +191,9 @@ describe('Feedback Panel ViewModel Tests', () => {
     });
 
     it('test_above_max_length: above max length fails', () => {
-      expect(validateTextResponse('A'.repeat(101), 1, 100)).toBe('Response must be at most 100 characters');
+      expect(validateTextResponse('A'.repeat(101), 1, 100)).toBe(
+        'Response must be at most 100 characters',
+      );
     });
 
     it('test_exact_max_length: exact max length passes', () => {
@@ -206,7 +212,9 @@ describe('Feedback Panel ViewModel Tests', () => {
 
     it('test_max_length_with_content: max length checked on trimmed text', () => {
       // Text with content that exceeds max after trimming
-      expect(validateTextResponse('A'.repeat(101), 1, 100)).toBe('Response must be at most 100 characters');
+      expect(validateTextResponse('A'.repeat(101), 1, 100)).toBe(
+        'Response must be at most 100 characters',
+      );
     });
   });
 
@@ -223,17 +231,23 @@ describe('Feedback Panel ViewModel Tests', () => {
 
     it('test_empty_selection: empty selection fails', () => {
       const selected = new Set<string>();
-      expect(validateOptionSelection(selected, SAMPLE_OPTIONS)).toBe('Please select at least one option');
+      expect(validateOptionSelection(selected, SAMPLE_OPTIONS)).toBe(
+        'Please select at least one option',
+      );
     });
 
     it('test_invalid_option: invalid option ID fails', () => {
       const selected = new Set(['invalid']);
-      expect(validateOptionSelection(selected, SAMPLE_OPTIONS)).toBe('Invalid option selected: invalid');
+      expect(validateOptionSelection(selected, SAMPLE_OPTIONS)).toBe(
+        'Invalid option selected: invalid',
+      );
     });
 
     it('test_mixed_valid_invalid: mixed valid/invalid fails', () => {
       const selected = new Set(['opt1', 'invalid']);
-      expect(validateOptionSelection(selected, SAMPLE_OPTIONS)).toBe('Invalid option selected: invalid');
+      expect(validateOptionSelection(selected, SAMPLE_OPTIONS)).toBe(
+        'Invalid option selected: invalid',
+      );
     });
 
     it('test_all_options: all options selected passes', () => {
@@ -266,7 +280,9 @@ describe('Feedback Panel ViewModel Tests', () => {
     });
 
     it('test_long_comment: too long comment fails', () => {
-      expect(validateComment('A'.repeat(1001), 1000)).toBe('Comment must be at most 1000 characters');
+      expect(validateComment('A'.repeat(1001), 1000)).toBe(
+        'Comment must be at most 1000 characters',
+      );
     });
 
     it('test_exact_max_comment: exact max length passes', () => {
@@ -312,11 +328,15 @@ describe('Feedback Panel ViewModel Tests', () => {
     });
 
     it('test_submitting_cannot_submit: cannot submit while submitting', () => {
-      expect(canSubmitFeedback('question', 'Answer', new Set(), null, 'submitting', null)).toBe(false);
+      expect(canSubmitFeedback('question', 'Answer', new Set(), null, 'submitting', null)).toBe(
+        false,
+      );
     });
 
     it('test_submitted_cannot_submit: cannot submit after submitted', () => {
-      expect(canSubmitFeedback('question', 'Answer', new Set(), null, 'submitted', null)).toBe(false);
+      expect(canSubmitFeedback('question', 'Answer', new Set(), null, 'submitted', null)).toBe(
+        false,
+      );
     });
 
     it('test_error_can_retry: can submit after error', () => {
@@ -324,7 +344,9 @@ describe('Feedback Panel ViewModel Tests', () => {
     });
 
     it('test_validation_error_cannot_submit: cannot submit with validation error', () => {
-      expect(canSubmitFeedback('question', 'Answer', new Set(), null, 'idle', 'Some error')).toBe(false);
+      expect(canSubmitFeedback('question', 'Answer', new Set(), null, 'idle', 'Some error')).toBe(
+        false,
+      );
     });
   });
 
@@ -560,10 +582,12 @@ describe('Feedback Panel ViewModel Tests', () => {
 
     it('test_open_with_rich_content: opens with rich content data', () => {
       const vm = new FeedbackPanelVM();
-      vm.open(createOptionsOpenData({
-        hasRichContent: true,
-        contentUrl: '/api/v1/tasks/task-1/feedback/fb-456/',
-      }));
+      vm.open(
+        createOptionsOpenData({
+          hasRichContent: true,
+          contentUrl: '/api/v1/tasks/task-1/feedback/fb-456/',
+        }),
+      );
 
       expect(vm.hasRichContent).toBe(true);
       expect(vm.contentUrl).toBe('/api/v1/tasks/task-1/feedback/fb-456/');
@@ -582,10 +606,12 @@ describe('Feedback Panel ViewModel Tests', () => {
 
     it('test_open_with_task_info: opens with task info', () => {
       const vm = new FeedbackPanelVM();
-      vm.open(createQuestionOpenData({
-        taskId: 'task-123',
-        taskName: 'Implement authentication',
-      }));
+      vm.open(
+        createQuestionOpenData({
+          taskId: 'task-123',
+          taskName: 'Implement authentication',
+        }),
+      );
 
       expect(vm.taskId).toBe('task-123');
       expect(vm.taskName).toBe('Implement authentication');
@@ -1334,12 +1360,14 @@ describe('Feedback Panel ViewModel Tests', () => {
 
       vm.submit();
 
-      expect(config.onSubmit).toHaveBeenCalledWith(expect.objectContaining({
-        feedbackId: 'fb-123',
-        feedbackType: 'question',
-        textResponse: 'My answer',
-        comment: 'Additional info',
-      }));
+      expect(config.onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          feedbackId: 'fb-123',
+          feedbackType: 'question',
+          textResponse: 'My answer',
+          comment: 'Additional info',
+        }),
+      );
     });
 
     it('test_submit_options: submits options type', () => {
@@ -1351,11 +1379,13 @@ describe('Feedback Panel ViewModel Tests', () => {
 
       vm.submit();
 
-      expect(config.onSubmit).toHaveBeenCalledWith(expect.objectContaining({
-        feedbackId: 'fb-456',
-        feedbackType: 'options',
-        selectedOptionIds: expect.arrayContaining(['jwt', 'oauth']),
-      }));
+      expect(config.onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          feedbackId: 'fb-456',
+          feedbackType: 'options',
+          selectedOptionIds: expect.arrayContaining(['jwt', 'oauth']),
+        }),
+      );
     });
 
     it('test_submit_confirmation_yes: submits confirmation with yes', () => {
@@ -1366,11 +1396,13 @@ describe('Feedback Panel ViewModel Tests', () => {
 
       vm.submit();
 
-      expect(config.onSubmit).toHaveBeenCalledWith(expect.objectContaining({
-        feedbackId: 'fb-789',
-        feedbackType: 'confirmation',
-        confirmed: true,
-      }));
+      expect(config.onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          feedbackId: 'fb-789',
+          feedbackType: 'confirmation',
+          confirmed: true,
+        }),
+      );
     });
 
     it('test_submit_confirmation_no: submits confirmation with no', () => {
@@ -1381,11 +1413,13 @@ describe('Feedback Panel ViewModel Tests', () => {
 
       vm.submit();
 
-      expect(config.onSubmit).toHaveBeenCalledWith(expect.objectContaining({
-        feedbackId: 'fb-789',
-        feedbackType: 'confirmation',
-        confirmed: false,
-      }));
+      expect(config.onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          feedbackId: 'fb-789',
+          feedbackType: 'confirmation',
+          confirmed: false,
+        }),
+      );
     });
 
     it('test_submit_information: submits information type', () => {
@@ -1395,10 +1429,12 @@ describe('Feedback Panel ViewModel Tests', () => {
 
       vm.submit();
 
-      expect(config.onSubmit).toHaveBeenCalledWith(expect.objectContaining({
-        feedbackId: 'fb-info',
-        feedbackType: 'information',
-      }));
+      expect(config.onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          feedbackId: 'fb-info',
+          feedbackType: 'information',
+        }),
+      );
     });
   });
 
@@ -1418,10 +1454,12 @@ describe('Feedback Panel ViewModel Tests', () => {
 
     it('test_with_rich_content: tracks rich content', () => {
       const vm = new FeedbackPanelVM();
-      vm.open(createOptionsOpenData({
-        hasRichContent: true,
-        contentUrl: '/api/v1/tasks/task-1/feedback/fb-456/',
-      }));
+      vm.open(
+        createOptionsOpenData({
+          hasRichContent: true,
+          contentUrl: '/api/v1/tasks/task-1/feedback/fb-456/',
+        }),
+      );
 
       expect(vm.hasRichContent).toBe(true);
       expect(vm.contentUrl).toBe('/api/v1/tasks/task-1/feedback/fb-456/');
@@ -1431,10 +1469,12 @@ describe('Feedback Panel ViewModel Tests', () => {
     it('test_view_rich_content: triggers callback', () => {
       const config = createConfig();
       const vm = new FeedbackPanelVM(config);
-      vm.open(createOptionsOpenData({
-        hasRichContent: true,
-        contentUrl: '/api/feedback/',
-      }));
+      vm.open(
+        createOptionsOpenData({
+          hasRichContent: true,
+          contentUrl: '/api/feedback/',
+        }),
+      );
 
       vm.viewRichContent();
 
@@ -1453,10 +1493,12 @@ describe('Feedback Panel ViewModel Tests', () => {
 
     it('test_has_content_no_url: cannot view without URL', () => {
       const vm = new FeedbackPanelVM();
-      vm.open(createOptionsOpenData({
-        hasRichContent: true,
-        contentUrl: null,
-      }));
+      vm.open(
+        createOptionsOpenData({
+          hasRichContent: true,
+          contentUrl: null,
+        }),
+      );
 
       expect(vm.canViewRichContent).toBe(false);
     });
@@ -1624,10 +1666,12 @@ describe('Feedback Panel ViewModel Tests', () => {
 
     it('test_full_reset: resets all state', () => {
       const vm = new FeedbackPanelVM();
-      vm.open(createOptionsOpenData({
-        hasRichContent: true,
-        contentUrl: '/api/content/',
-      }));
+      vm.open(
+        createOptionsOpenData({
+          hasRichContent: true,
+          contentUrl: '/api/content/',
+        }),
+      );
       vm.selectOption('jwt');
 
       vm.reset();
@@ -1814,13 +1858,15 @@ describe('Feedback Panel ViewModel Tests', () => {
 
     it('test_option_with_special_chars: handles special characters in option IDs', () => {
       const vm = new FeedbackPanelVM();
-      vm.open(createOptionsOpenData({
-        options: [
-          { id: 'opt-with-dash', label: 'Dashed' },
-          { id: 'opt_with_underscore', label: 'Underscored' },
-          { id: 'opt.with.dots', label: 'Dotted' },
-        ],
-      }));
+      vm.open(
+        createOptionsOpenData({
+          options: [
+            { id: 'opt-with-dash', label: 'Dashed' },
+            { id: 'opt_with_underscore', label: 'Underscored' },
+            { id: 'opt.with.dots', label: 'Dotted' },
+          ],
+        }),
+      );
 
       vm.selectOption('opt-with-dash');
       vm.selectOption('opt_with_underscore');
@@ -1874,12 +1920,14 @@ describe('Feedback Panel ViewModel Tests', () => {
 
     it('test_confirmation_single_select: confirmation uses single selection', () => {
       const vm = new FeedbackPanelVM();
-      vm.open(createConfirmationOpenData({
-        options: [
-          { id: 'yes', label: 'Yes' },
-          { id: 'no', label: 'No' },
-        ],
-      }));
+      vm.open(
+        createConfirmationOpenData({
+          options: [
+            { id: 'yes', label: 'Yes' },
+            { id: 'no', label: 'No' },
+          ],
+        }),
+      );
 
       vm.selectOption('yes');
       vm.selectOption('no');
@@ -1899,11 +1947,13 @@ describe('Feedback Panel ViewModel Tests', () => {
       const vm = new FeedbackPanelVM(config);
 
       // Open panel
-      vm.open(createQuestionOpenData({
-        hasRichContent: true,
-        contentUrl: '/api/content/',
-        expiresAt: new Date(Date.now() + 86400000),
-      }));
+      vm.open(
+        createQuestionOpenData({
+          hasRichContent: true,
+          contentUrl: '/api/content/',
+          expiresAt: new Date(Date.now() + 86400000),
+        }),
+      );
 
       expect(vm.isOpen).toBe(true);
       expect(vm.canSubmit).toBe(false);

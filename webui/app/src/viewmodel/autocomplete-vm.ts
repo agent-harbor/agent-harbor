@@ -238,7 +238,12 @@ export function calculateFuzzyScore(query: string, label: string): number {
       }
 
       // Match at word boundary (after / or _) gets bonus
-      if (i === 0 || labelLower[i - 1] === '/' || labelLower[i - 1] === '_' || labelLower[i - 1] === '-') {
+      if (
+        i === 0 ||
+        labelLower[i - 1] === '/' ||
+        labelLower[i - 1] === '_' ||
+        labelLower[i - 1] === '-'
+      ) {
         score += 25;
       }
 
@@ -273,7 +278,7 @@ export function filterAndRankSuggestions(
 ): Suggestion[] {
   // Score all suggestions
   const scored = suggestions
-    .map((suggestion) => ({
+    .map(suggestion => ({
       suggestion,
       score: calculateFuzzyScore(query, suggestion.label),
     }))
@@ -310,7 +315,7 @@ export function calculateSharedContinuation(suggestions: Suggestion[], query: st
   }
 
   // Get remaining text after query for each suggestion
-  const remainingTexts = suggestions.map((s) => {
+  const remainingTexts = suggestions.map(s => {
     const insertLower = s.insertText.toLowerCase();
     const queryLower = query.toLowerCase();
 
@@ -330,7 +335,11 @@ export function calculateSharedContinuation(suggestions: Suggestion[], query: st
   for (let i = 1; i < remainingTexts.length; i++) {
     const text = remainingTexts[i]!;
     let j = 0;
-    while (j < commonPrefix.length && j < text.length && commonPrefix[j]!.toLowerCase() === text[j]!.toLowerCase()) {
+    while (
+      j < commonPrefix.length &&
+      j < text.length &&
+      commonPrefix[j]!.toLowerCase() === text[j]!.toLowerCase()
+    ) {
       j++;
     }
     commonPrefix = commonPrefix.slice(0, j);
@@ -699,7 +708,9 @@ export class AutocompleteVM {
       return;
     }
 
-    this._selectedIndex = (this._selectedIndex - 1 + this._filteredSuggestions.length) % this._filteredSuggestions.length;
+    this._selectedIndex =
+      (this._selectedIndex - 1 + this._filteredSuggestions.length) %
+      this._filteredSuggestions.length;
     this._tabAcceptanceState = 'none';
   }
 

@@ -44,12 +44,7 @@
  * - modal: A modal/dialog is open
  * - default: No specific context (fallback)
  */
-export type FooterContext =
-  | 'task-feed'
-  | 'draft-textarea'
-  | 'session-card'
-  | 'modal'
-  | 'default';
+export type FooterContext = 'task-feed' | 'draft-textarea' | 'session-card' | 'modal' | 'default';
 
 /**
  * Platform modifier key type.
@@ -105,9 +100,7 @@ export interface FooterShortcutsConfig {
  * @param navigatorPlatform - The navigator.platform string (optional for SSR)
  * @returns 'mac' | 'windows' | 'linux'
  */
-export function detectPlatform(
-  navigatorPlatform?: string,
-): 'mac' | 'windows' | 'linux' {
+export function detectPlatform(navigatorPlatform?: string): 'mac' | 'windows' | 'linux' {
   if (!navigatorPlatform) {
     // Default to 'linux' for SSR or when navigator is unavailable
     return 'linux';
@@ -132,9 +125,7 @@ export function detectPlatform(
  * @param platform - The detected platform
  * @returns 'Cmd' for Mac, 'Ctrl' for Windows/Linux
  */
-export function getPlatformModifier(
-  platform: 'mac' | 'windows' | 'linux',
-): PlatformModifier {
+export function getPlatformModifier(platform: 'mac' | 'windows' | 'linux'): PlatformModifier {
   return platform === 'mac' ? 'Cmd' : 'Ctrl';
 }
 
@@ -194,8 +185,7 @@ export class FooterShortcutsVM {
       this._platform = config.platformOverride;
     } else {
       // Use typeof check for SSR compatibility
-      const navigatorPlatform =
-        typeof navigator !== 'undefined' ? navigator.platform : undefined;
+      const navigatorPlatform = typeof navigator !== 'undefined' ? navigator.platform : undefined;
       this._platform = detectPlatform(navigatorPlatform);
     }
 

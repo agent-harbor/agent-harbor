@@ -136,10 +136,7 @@ export function escapeRegex(str: string): string {
  * @param options - Search options
  * @returns RegExp or null if query is invalid
  */
-export function createSearchPattern(
-  query: string,
-  options: SearchOptions,
-): RegExp | null {
+export function createSearchPattern(query: string, options: SearchOptions): RegExp | null {
   if (!query) {
     return null;
   }
@@ -244,10 +241,7 @@ export function extractPreview(
  * @param totalMatches - Total number of matches
  * @returns Next index (wraps to 0 at end)
  */
-export function calculateNextMatchIndex(
-  currentIndex: number,
-  totalMatches: number,
-): number {
+export function calculateNextMatchIndex(currentIndex: number, totalMatches: number): number {
   if (totalMatches === 0) {
     return -1;
   }
@@ -261,10 +255,7 @@ export function calculateNextMatchIndex(
  * @param totalMatches - Total number of matches
  * @returns Previous index (wraps to last at beginning)
  */
-export function calculatePreviousMatchIndex(
-  currentIndex: number,
-  totalMatches: number,
-): number {
+export function calculatePreviousMatchIndex(currentIndex: number, totalMatches: number): number {
   if (totalMatches === 0) {
     return -1;
   }
@@ -606,9 +597,9 @@ export class TimelineSearchVM {
       this._cardIds.splice(index, 1);
 
       // Remove matches for this card
-      const hadMatches = this._matches.some((m) => m.cardId === cardId);
+      const hadMatches = this._matches.some(m => m.cardId === cardId);
       if (hadMatches) {
-        this._matches = this._matches.filter((m) => m.cardId !== cardId);
+        this._matches = this._matches.filter(m => m.cardId !== cardId);
         this.adjustCurrentMatchIndex();
 
         if (this.config.onMatchesChange) {
@@ -711,7 +702,7 @@ export class TimelineSearchVM {
    * @returns True if the card has matches
    */
   hasMatchesInCard(cardId: string): boolean {
-    return this._matches.some((m) => m.cardId === cardId);
+    return this._matches.some(m => m.cardId === cardId);
   }
 
   /**
@@ -721,7 +712,7 @@ export class TimelineSearchVM {
    * @returns Array of matches in that card
    */
   getMatchesInCard(cardId: string): SearchMatch[] {
-    return this._matches.filter((m) => m.cardId === cardId);
+    return this._matches.filter(m => m.cardId === cardId);
   }
 
   /**
@@ -731,7 +722,7 @@ export class TimelineSearchVM {
    * @returns Number of matches in that card
    */
   getMatchCountInCard(cardId: string): number {
-    return this._matches.filter((m) => m.cardId === cardId).length;
+    return this._matches.filter(m => m.cardId === cardId).length;
   }
 
   // ---------------------------------------------------------------------------
@@ -813,7 +804,7 @@ export class TimelineSearchVM {
    * @returns True if navigation occurred
    */
   goToCard(cardId: string): boolean {
-    const index = this._matches.findIndex((m) => m.cardId === cardId);
+    const index = this._matches.findIndex(m => m.cardId === cardId);
     if (index === -1) {
       return false;
     }
@@ -946,9 +937,7 @@ export class TimelineSearchVM {
       // Search each card
       for (const cardId of this._cardIds) {
         // Get content for the card
-        const content = this.config.getCardContent
-          ? this.config.getCardContent(cardId)
-          : '';
+        const content = this.config.getCardContent ? this.config.getCardContent(cardId) : '';
 
         if (!content) {
           continue;

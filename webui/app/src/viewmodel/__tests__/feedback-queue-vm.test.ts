@@ -448,11 +448,19 @@ describe('Feedback Queue ViewModel Tests', () => {
 
     it('test_invalid_type: invalid type is rejected', () => {
       const data = createAddData({ type: 'invalid' as FeedbackType });
-      expect(validateFeedbackQueueAddData(data).some((e) => e.includes('Invalid feedback type'))).toBe(true);
+      expect(
+        validateFeedbackQueueAddData(data).some(e => e.includes('Invalid feedback type')),
+      ).toBe(true);
     });
 
     it('test_multiple_errors: multiple errors are collected', () => {
-      const data = { id: '', taskId: '', taskName: '', question: '', type: 'options' as FeedbackType };
+      const data = {
+        id: '',
+        taskId: '',
+        taskName: '',
+        question: '',
+        type: 'options' as FeedbackType,
+      };
       const errors = validateFeedbackQueueAddData(data);
       expect(errors.length).toBeGreaterThan(1);
     });
@@ -468,10 +476,7 @@ describe('Feedback Queue ViewModel Tests', () => {
     });
 
     it('test_single_type: counts single type', () => {
-      const items = [
-        createItem({ type: 'options' }),
-        createItem({ type: 'options' }),
-      ];
+      const items = [createItem({ type: 'options' }), createItem({ type: 'options' })];
       const counts = countByType(items);
       expect(counts.get('options')).toBe(2);
       expect(counts.get('question')).toBe(0);
@@ -524,10 +529,7 @@ describe('Feedback Queue ViewModel Tests', () => {
     });
 
     it('test_single_task: counts single task', () => {
-      const items = [
-        createItem({ taskId: 'task-1' }),
-        createItem({ taskId: 'task-1' }),
-      ];
+      const items = [createItem({ taskId: 'task-1' }), createItem({ taskId: 'task-1' })];
       const counts = countByTask(items);
       expect(counts.get('task-1')).toBe(2);
     });
@@ -594,10 +596,7 @@ describe('Feedback Queue ViewModel Tests', () => {
 
   describe('findItemById', () => {
     it('test_find_existing: finds existing item', () => {
-      const items = [
-        createItem({ id: 'fb-1' }),
-        createItem({ id: 'fb-2' }),
-      ];
+      const items = [createItem({ id: 'fb-1' }), createItem({ id: 'fb-2' })];
       const found = findItemById(items, 'fb-2');
       expect(found?.id).toBe('fb-2');
     });
@@ -968,10 +967,7 @@ describe('Feedback Queue ViewModel Tests', () => {
     it('test_set_requests: replaces all requests', () => {
       vm.addRequest(createAddData({ id: 'fb-1' }));
 
-      vm.setRequests([
-        createAddData({ id: 'fb-new-1' }),
-        createAddData({ id: 'fb-new-2' }),
-      ]);
+      vm.setRequests([createAddData({ id: 'fb-new-1' }), createAddData({ id: 'fb-new-2' })]);
 
       expect(vm.totalCount).toBe(2);
       expect(vm.hasRequest('fb-1')).toBe(false);
@@ -1051,9 +1047,7 @@ describe('Feedback Queue ViewModel Tests', () => {
     it('test_update_time_remaining: updates countdown', () => {
       const now = Date.now();
       const vm = new FeedbackQueueVM({
-        requests: [
-          createAddData({ id: 'fb-1', expiresAt: new Date(now + 60000) }),
-        ],
+        requests: [createAddData({ id: 'fb-1', expiresAt: new Date(now + 60000) })],
       });
 
       const initialTime = vm.requests[0].timeRemaining;
@@ -1088,9 +1082,7 @@ describe('Feedback Queue ViewModel Tests', () => {
       const config = createConfig();
       const vm = new FeedbackQueueVM({
         ...config,
-        requests: [
-          createAddData({ id: 'fb-1', expiresAt: new Date(now + 60000) }),
-        ],
+        requests: [createAddData({ id: 'fb-1', expiresAt: new Date(now + 60000) })],
       });
 
       vm.updateTimeRemaining(now + 10000);
@@ -1295,9 +1287,7 @@ describe('Feedback Queue ViewModel Tests', () => {
     it('test_get_urgency: gets urgency for specific request', () => {
       const now = Date.now();
       const vm = new FeedbackQueueVM({
-        requests: [
-          createAddData({ id: 'fb-1', expiresAt: new Date(now + 30 * 60 * 1000) }),
-        ],
+        requests: [createAddData({ id: 'fb-1', expiresAt: new Date(now + 30 * 60 * 1000) })],
       });
 
       expect(vm.getUrgency('fb-1')).toBe('critical');
@@ -1316,18 +1306,14 @@ describe('Feedback Queue ViewModel Tests', () => {
   describe('Expired Items', () => {
     it('test_has_expired_true: returns true when has expired', () => {
       const vm = new FeedbackQueueVM({
-        requests: [
-          createAddData({ expiresAt: new Date(Date.now() - 1000) }),
-        ],
+        requests: [createAddData({ expiresAt: new Date(Date.now() - 1000) })],
       });
       expect(vm.hasExpired).toBe(true);
     });
 
     it('test_has_expired_false: returns false when none expired', () => {
       const vm = new FeedbackQueueVM({
-        requests: [
-          createAddData({ expiresAt: new Date(Date.now() + 60000) }),
-        ],
+        requests: [createAddData({ expiresAt: new Date(Date.now() + 60000) })],
       });
       expect(vm.hasExpired).toBe(false);
     });
@@ -1381,7 +1367,10 @@ describe('Feedback Queue ViewModel Tests', () => {
       const vm = new FeedbackQueueVM({
         maxQuestionLength: 20,
         requests: [
-          createAddData({ id: 'fb-1', question: 'This is a very long question that should be truncated' }),
+          createAddData({
+            id: 'fb-1',
+            question: 'This is a very long question that should be truncated',
+          }),
         ],
       });
 
@@ -1393,9 +1382,7 @@ describe('Feedback Queue ViewModel Tests', () => {
     it('test_truncated_question_short: does not truncate short question', () => {
       const vm = new FeedbackQueueVM({
         maxQuestionLength: 100,
-        requests: [
-          createAddData({ id: 'fb-1', question: 'Short question' }),
-        ],
+        requests: [createAddData({ id: 'fb-1', question: 'Short question' })],
       });
 
       const truncated = vm.getTruncatedQuestion('fb-1');
@@ -1422,9 +1409,7 @@ describe('Feedback Queue ViewModel Tests', () => {
 
     it('test_formatted_time_remaining: formats time remaining', () => {
       const vm = new FeedbackQueueVM({
-        requests: [
-          createAddData({ id: 'fb-1', expiresAt: new Date(Date.now() + 3600000) }),
-        ],
+        requests: [createAddData({ id: 'fb-1', expiresAt: new Date(Date.now() + 3600000) })],
       });
 
       const formatted = vm.getFormattedTimeRemaining('fb-1');
@@ -1575,9 +1560,7 @@ describe('Feedback Queue ViewModel Tests', () => {
 
     it('test_summary_expired: shows expired count', () => {
       const vm = new FeedbackQueueVM({
-        requests: [
-          createAddData({ expiresAt: new Date(Date.now() - 1000) }),
-        ],
+        requests: [createAddData({ expiresAt: new Date(Date.now() - 1000) })],
       });
 
       expect(vm.summary).toContain('1 expired');
@@ -1628,9 +1611,7 @@ describe('Feedback Queue ViewModel Tests', () => {
 
     it('test_special_characters_in_ids: handles special characters in IDs', () => {
       const vm = new FeedbackQueueVM({
-        requests: [
-          createAddData({ id: 'fb-special-!@#$%^&*()' }),
-        ],
+        requests: [createAddData({ id: 'fb-special-!@#$%^&*()' })],
       });
 
       expect(vm.hasRequest('fb-special-!@#$%^&*()')).toBe(true);
@@ -1722,14 +1703,18 @@ describe('Feedback Queue ViewModel Tests', () => {
       expect(vm.isEmpty).toBe(true);
 
       // Add some requests
-      vm.addRequest(createAddData({
-        id: 'fb-1',
-        expiresAt: new Date(Date.now() + 60000),
-      }));
-      vm.addRequest(createAddData({
-        id: 'fb-2',
-        expiresAt: new Date(Date.now() + 30000),
-      }));
+      vm.addRequest(
+        createAddData({
+          id: 'fb-1',
+          expiresAt: new Date(Date.now() + 60000),
+        }),
+      );
+      vm.addRequest(
+        createAddData({
+          id: 'fb-2',
+          expiresAt: new Date(Date.now() + 30000),
+        }),
+      );
 
       expect(vm.totalCount).toBe(2);
       expect(config.onRequestAdded).toHaveBeenCalledTimes(2);
@@ -1798,7 +1783,7 @@ describe('Feedback Queue ViewModel Tests', () => {
       // Filter by task
       const task1Requests = vm.getRequestsForTask('task-1');
       expect(task1Requests).toHaveLength(2);
-      expect(task1Requests.every((r) => r.taskId === 'task-1')).toBe(true);
+      expect(task1Requests.every(r => r.taskId === 'task-1')).toBe(true);
 
       // Remove all for task-1
       for (const request of task1Requests) {
@@ -1887,10 +1872,7 @@ describe('Feedback Queue ViewModel Tests', () => {
 
     it('test_badge_decrements_on_remove: badge decrements when removing', () => {
       const vm = new FeedbackQueueVM({
-        requests: [
-          createAddData({ id: 'fb-1' }),
-          createAddData({ id: 'fb-2' }),
-        ],
+        requests: [createAddData({ id: 'fb-1' }), createAddData({ id: 'fb-2' })],
       });
 
       expect(vm.totalCount).toBe(2);

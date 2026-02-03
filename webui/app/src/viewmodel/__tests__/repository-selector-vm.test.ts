@@ -97,9 +97,7 @@ const noopCallbacks = {
 /**
  * Creates a test config with sensible defaults.
  */
-function createTestConfig(
-  overrides?: Partial<RepositorySelectorConfig>,
-): RepositorySelectorConfig {
+function createTestConfig(overrides?: Partial<RepositorySelectorConfig>): RepositorySelectorConfig {
   return {
     repositories: createTestRepositoryList(),
     mode: 'enterprise',
@@ -342,9 +340,7 @@ describe('Repository Selector ViewModel Tests', () => {
       );
       expect(vm.repositories).toHaveLength(0);
       expect(vm.isRepositoryListEmpty).toBe(true);
-      expect(vm.emptyStateMessage).toBe(
-        'No repositories configured. Contact your administrator.',
-      );
+      expect(vm.emptyStateMessage).toBe('No repositories configured. Contact your administrator.');
     });
 
     it('test_enterprise_set_repositories: updates repository list', () => {
@@ -537,9 +533,7 @@ describe('Repository Selector ViewModel Tests', () => {
 
     it('test_selection_callback: calls onSelectionChange callback', () => {
       const onSelectionChange = vi.fn();
-      const vm = new RepositorySelectorVM(
-        createTestConfig({ onSelectionChange }),
-      );
+      const vm = new RepositorySelectorVM(createTestConfig({ onSelectionChange }));
       const repo = createTestRepository();
 
       vm.selectRepository(repo);
@@ -551,9 +545,7 @@ describe('Repository Selector ViewModel Tests', () => {
 
     it('test_selection_triggers_validation: calls onValidationRequest', () => {
       const onValidationRequest = vi.fn();
-      const vm = new RepositorySelectorVM(
-        createTestConfig({ onValidationRequest }),
-      );
+      const vm = new RepositorySelectorVM(createTestConfig({ onValidationRequest }));
       const repo = createTestRepository();
 
       vm.selectRepository(repo);
@@ -694,9 +686,7 @@ describe('Repository Selector ViewModel Tests', () => {
   describe('Recent Repositories', () => {
     it('test_initial_recent_repos: initializes from config', () => {
       const recentRepos = [createTestRepository({ id: 'r1' }), createTestRepository({ id: 'r2' })];
-      const vm = new RepositorySelectorVM(
-        createTestConfig({ recentRepositories: recentRepos }),
-      );
+      const vm = new RepositorySelectorVM(createTestConfig({ recentRepositories: recentRepos }));
       expect(vm.recentRepositories).toHaveLength(2);
     });
 
@@ -785,9 +775,7 @@ describe('Repository Selector ViewModel Tests', () => {
     });
 
     it('test_has_repositories_false: returns false when empty', () => {
-      const vm = new RepositorySelectorVM(
-        createTestConfig({ repositories: [] }),
-      );
+      const vm = new RepositorySelectorVM(createTestConfig({ repositories: [] }));
       expect(vm.hasRepositories).toBe(false);
     });
 
@@ -901,9 +889,7 @@ describe('Repository Selector ViewModel Tests', () => {
 
     it('test_rapid_selection_changes: handles rapid selection changes', () => {
       const onSelectionChange = vi.fn();
-      const vm = new RepositorySelectorVM(
-        createTestConfig({ onSelectionChange }),
-      );
+      const vm = new RepositorySelectorVM(createTestConfig({ onSelectionChange }));
 
       const repos = createTestRepositoryList();
       repos.forEach(repo => vm.selectRepository(repo));

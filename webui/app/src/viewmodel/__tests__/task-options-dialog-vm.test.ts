@@ -77,9 +77,7 @@ const noopCallbacks = {
 /**
  * Creates a test config with sensible defaults.
  */
-function createTestConfig(
-  overrides?: Partial<TaskOptionsDialogConfig>,
-): TaskOptionsDialogConfig {
+function createTestConfig(overrides?: Partial<TaskOptionsDialogConfig>): TaskOptionsDialogConfig {
   return {
     ...noopCallbacks,
     ...overrides,

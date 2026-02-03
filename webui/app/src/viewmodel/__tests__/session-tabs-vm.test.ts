@@ -218,7 +218,7 @@ describe('Session Tabs ViewModel Tests', () => {
     it('test_invalid_status: invalid status is rejected', () => {
       const session = createSession({ status: 'invalid' as SessionTabStatus });
       const errors = validateSessionTab(session);
-      expect(errors.some((e) => e.includes('Invalid session status'))).toBe(true);
+      expect(errors.some(e => e.includes('Invalid session status'))).toBe(true);
     });
 
     it('test_multiple_errors: multiple errors are collected', () => {
@@ -1430,7 +1430,7 @@ describe('Session Tabs ViewModel Tests', () => {
       const vm = new SessionTabsVM(createConfig());
 
       // Get session IDs before removal
-      const idsToRemove = vm.sessions.filter((s) => s.status === 'completed').map((s) => s.id);
+      const idsToRemove = vm.sessions.filter(s => s.status === 'completed').map(s => s.id);
 
       // Remove completed sessions
       for (const id of idsToRemove) {

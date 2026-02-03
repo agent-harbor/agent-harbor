@@ -152,10 +152,7 @@ export function calculateDimmedCardIds(
  * @param query - Search query string
  * @returns Array of matching card IDs
  */
-export function findMatchingCards(
-  cards: readonly ActivityCard[],
-  query: string,
-): string[] {
+export function findMatchingCards(cards: readonly ActivityCard[], query: string): string[] {
   if (!query.trim()) {
     return [];
   }
@@ -181,11 +178,8 @@ export function findMatchingCards(
  * @param cardId - ID to find
  * @returns Index of the card, or -1 if not found
  */
-export function findCardIndex(
-  cards: readonly ActivityCard[],
-  cardId: string,
-): number {
-  return cards.findIndex((card) => card.id === cardId);
+export function findCardIndex(cards: readonly ActivityCard[], cardId: string): number {
+  return cards.findIndex(card => card.id === cardId);
 }
 
 /**
@@ -282,7 +276,7 @@ export class ActivityTimelineVM {
    * @returns The card, or undefined if not found
    */
   getCard(cardId: string): ActivityCard | undefined {
-    return this._cards.find((card) => card.id === cardId);
+    return this._cards.find(card => card.id === cardId);
   }
 
   /**
@@ -716,11 +710,7 @@ export class ActivityTimelineVM {
     this._scrollPosition = position;
     this._maxScrollPosition = maxPosition;
 
-    const atBottom = isScrollAtBottom(
-      position,
-      maxPosition,
-      this._scrollBottomThreshold,
-    );
+    const atBottom = isScrollAtBottom(position, maxPosition, this._scrollBottomThreshold);
 
     if (atBottom && !this._isAutoFollowing) {
       // Scrolled back to bottom, re-enable auto-follow
@@ -1206,7 +1196,7 @@ export class ActivityTimelineVM {
    * @returns Cards matching the type
    */
   getCardsByType(type: ActivityCardType): ActivityCard[] {
-    return this._cards.filter((card) => card.type === type);
+    return this._cards.filter(card => card.type === type);
   }
 
   /**
@@ -1216,7 +1206,7 @@ export class ActivityTimelineVM {
    * @returns Count of cards of that type
    */
   getCardCountByType(type: ActivityCardType): number {
-    return this._cards.filter((card) => card.type === type).length;
+    return this._cards.filter(card => card.type === type).length;
   }
 
   /**

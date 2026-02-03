@@ -347,11 +347,7 @@ export class InstructionsCardVM {
    */
   setText(text: string): void {
     this._text = text;
-    this._textError = validateInstructionText(
-      text,
-      this._minTextLength,
-      this._maxTextLength,
-    );
+    this._textError = validateInstructionText(text, this._minTextLength, this._maxTextLength);
 
     if (this.config.onTextChange) {
       this.config.onTextChange(text);
@@ -755,10 +751,7 @@ export class InstructionsCardVM {
    * @param error - Error message describing the failure
    */
   failSubmission(error?: string): void {
-    if (
-      this._submissionState !== 'submitting' &&
-      this._submissionState !== 'unconfirmed'
-    ) {
+    if (this._submissionState !== 'submitting' && this._submissionState !== 'unconfirmed') {
       return;
     }
 

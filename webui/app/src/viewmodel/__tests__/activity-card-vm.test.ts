@@ -785,9 +785,7 @@ describe('Activity Card ViewModel Tests', () => {
     it('test_custom_output_size: uses provided output size', () => {
       const customSize: OutputSize = { bytes: 1000, tokens: 250, lines: 50 };
       const content = createRanContent();
-      const vm = new ActivityCardVM(
-        createCardConfig('ran', content, { outputSize: customSize }),
-      );
+      const vm = new ActivityCardVM(createCardConfig('ran', content, { outputSize: customSize }));
 
       expect(vm.outputSize).toEqual(customSize);
     });
@@ -1393,7 +1391,7 @@ describe('Activity Card ViewModel Tests', () => {
       ];
 
       // All start not dimmed
-      expect(cards.every((c) => !c.isDimmed)).toBe(true);
+      expect(cards.every(c => !c.isDimmed)).toBe(true);
 
       // Fork at card-1: cards after fork point get dimmed
       cards[1]!.setDimmed(true);
@@ -1404,8 +1402,8 @@ describe('Activity Card ViewModel Tests', () => {
       expect(cards[2]!.isDimmed).toBe(true);
 
       // Clear fork: all cards undimmed
-      cards.forEach((c) => c.setDimmed(false));
-      expect(cards.every((c) => !c.isDimmed)).toBe(true);
+      cards.forEach(c => c.setDimmed(false));
+      expect(cards.every(c => !c.isDimmed)).toBe(true);
     });
 
     it('test_card_type_specific_behavior: each type has appropriate properties', () => {
@@ -1503,7 +1501,9 @@ describe('Activity Card ViewModel Tests', () => {
 
     it('test_future_timestamp: handles future timestamps', () => {
       const futureDate = new Date('2099-12-31T23:59:59Z');
-      const vm = new ActivityCardVM(createCardConfig('thought', undefined, { timestamp: futureDate }));
+      const vm = new ActivityCardVM(
+        createCardConfig('thought', undefined, { timestamp: futureDate }),
+      );
       expect(vm.timestamp).toEqual(futureDate);
     });
   });
@@ -1516,9 +1516,7 @@ describe('Activity Card ViewModel Tests', () => {
     it('test_content_type_mismatch_safety: type guards prevent wrong content access', () => {
       // Even if we somehow create a card with mismatched type and content,
       // the type guards should prevent accessing wrong properties
-      const vm = new ActivityCardVM(
-        createCardConfig('thought', createThoughtContent('test')),
-      );
+      const vm = new ActivityCardVM(createCardConfig('thought', createThoughtContent('test')));
 
       // These should all be null due to type guards
       expect(vm.ranContent).toBeNull();

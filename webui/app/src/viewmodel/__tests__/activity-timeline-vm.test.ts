@@ -69,9 +69,7 @@ function createTestCards(count: number, typePattern?: ActivityCardType[]): Activ
 /**
  * Creates a test config with sensible defaults.
  */
-function createTestConfig(
-  overrides?: Partial<ActivityTimelineConfig>,
-): ActivityTimelineConfig {
+function createTestConfig(overrides?: Partial<ActivityTimelineConfig>): ActivityTimelineConfig {
   return {
     onCardSelect: () => {},
     onScrollRequest: () => {},
@@ -81,7 +79,6 @@ function createTestConfig(
     ...overrides,
   };
 }
-
 
 // =============================================================================
 // Pure Helper Function Tests
@@ -934,7 +931,7 @@ describe('Activity Timeline ViewModel Tests', () => {
       const active = vm.activeCards;
 
       expect(active.length).toBe(3);
-      expect(active.map((c) => c.id)).toEqual(['card-0', 'card-1', 'card-2']);
+      expect(active.map(c => c.id)).toEqual(['card-0', 'card-1', 'card-2']);
     });
 
     it('test_discarded_cards: returns cards after fork', () => {
@@ -945,7 +942,7 @@ describe('Activity Timeline ViewModel Tests', () => {
       const discarded = vm.discardedCards;
 
       expect(discarded.length).toBe(2);
-      expect(discarded.map((c) => c.id)).toEqual(['card-3', 'card-4']);
+      expect(discarded.map(c => c.id)).toEqual(['card-3', 'card-4']);
     });
 
     it('test_active_cards_no_fork: all cards are active without fork', () => {
@@ -1006,11 +1003,13 @@ describe('Activity Timeline ViewModel Tests', () => {
 
       vm.startSearch('Hello');
 
-      expect(onSearchChange).toHaveBeenCalledWith(expect.objectContaining({
-        query: 'Hello',
-        matches: ['a'],
-        currentMatchIndex: 0,
-      }));
+      expect(onSearchChange).toHaveBeenCalledWith(
+        expect.objectContaining({
+          query: 'Hello',
+          matches: ['a'],
+          currentMatchIndex: 0,
+        }),
+      );
     });
 
     it('test_update_search: updates search query', () => {
@@ -1332,7 +1331,15 @@ describe('Activity Timeline ViewModel Tests', () => {
     });
 
     it('test_all_card_types: handles all card types', () => {
-      const types: ActivityCardType[] = ['thought', 'ran', 'edited', 'read', 'deleted', 'completed', 'user'];
+      const types: ActivityCardType[] = [
+        'thought',
+        'ran',
+        'edited',
+        'read',
+        'deleted',
+        'completed',
+        'user',
+      ];
       const vm = new ActivityTimelineVM(createTestConfig());
 
       for (const type of types) {
@@ -1473,7 +1480,9 @@ describe('Activity Timeline ViewModel Tests', () => {
       const vm = new ActivityTimelineVM(createTestConfig());
 
       // Agent starts working - cards added automatically
-      vm.addCard(createTestCard({ id: 't1', type: 'thought', content: { text: 'Analyzing code' } }));
+      vm.addCard(
+        createTestCard({ id: 't1', type: 'thought', content: { text: 'Analyzing code' } }),
+      );
       vm.addCard(createTestCard({ id: 'r1', type: 'ran', content: { command: 'npm test' } }));
       vm.addCard(createTestCard({ id: 'e1', type: 'edited', content: { file: 'index.ts' } }));
 

@@ -16,11 +16,11 @@ This document tracks the implementation of ViewModels for the WebUI enhancements
 
 The following ViewModels from WebUI-MVVM-Gaps.status.md are prerequisites and have been completed:
 
-| ViewModel | File | Status |
-|-----------|------|--------|
+| ViewModel            | File                        | Status    |
+| -------------------- | --------------------------- | --------- |
 | RepositorySelectorVM | `repository-selector-vm.ts` | Completed |
-| BranchSelectorVM | `branch-selector-vm.ts` | Completed |
-| ModelSelectorVM | `model-selector-vm.ts` | Completed |
+| BranchSelectorVM     | `branch-selector-vm.ts`     | Completed |
+| ModelSelectorVM      | `model-selector-vm.ts`      | Completed |
 
 ---
 
@@ -35,6 +35,7 @@ The following ViewModels from WebUI-MVVM-Gaps.status.md are prerequisites and ha
 **Rationale**: Coordinates the task launch dialog, managing form state, validation, and submission across multiple selector components.
 
 **Deliverables**:
+
 - Create `task-options-dialog-vm.ts` with:
   - `isOpen: boolean` - dialog visibility state
   - `description: string` - task description text
@@ -56,6 +57,7 @@ The following ViewModels from WebUI-MVVM-Gaps.status.md are prerequisites and ha
   - Error handling and recovery
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Task Options Dialog"
 ```
@@ -71,6 +73,7 @@ just webui-test-unit -- --grep "Task Options Dialog"
 **Rationale**: Manages the advanced options modal for task launch configuration including execution strategy, review settings, and delivery options.
 
 **Deliverables**:
+
 - Create `advanced-options-vm.ts` with:
   - `isOpen: boolean` - modal visibility
   - `executionStrategy: 'auto' | 'one-off' | 'planning' | 'research' | 'custom'`
@@ -91,6 +94,7 @@ just webui-test-unit -- --grep "Task Options Dialog"
   - Validation of numeric fields
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Advanced Options"
 ```
@@ -106,6 +110,7 @@ just webui-test-unit -- --grep "Advanced Options"
 **Rationale**: Manages file/workflow autocomplete state for the task description text area.
 
 **Deliverables**:
+
 - Create `autocomplete-vm.ts` with:
   - `isActive: boolean` - popup visibility
   - `triggerType: 'file' | 'workflow' | 'workspace' | null`
@@ -126,6 +131,7 @@ just webui-test-unit -- --grep "Advanced Options"
   - Deactivation on certain keys
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Autocomplete"
 ```
@@ -143,6 +149,7 @@ just webui-test-unit -- --grep "Autocomplete"
 **Rationale**: Container ViewModel for the activity timeline, managing scroll behavior, auto-follow, and card list state.
 
 **Deliverables**:
+
 - Create `activity-timeline-vm.ts` with:
   - `cards: ActivityCard[]` - all activity cards
   - `selectedCardId: string | null` - focused card
@@ -162,6 +169,7 @@ just webui-test-unit -- --grep "Autocomplete"
   - Search state transitions
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Activity Timeline"
 ```
@@ -177,6 +185,7 @@ just webui-test-unit -- --grep "Activity Timeline"
 **Rationale**: Individual activity card state management including type-specific content and control box state.
 
 **Deliverables**:
+
 - Create `activity-card-vm.ts` with:
   - `id: string` - unique card identifier
   - `cardType: 'thought' | 'ran' | 'edited' | 'read' | 'deleted' | 'completed' | 'user'`
@@ -198,6 +207,7 @@ just webui-test-unit -- --grep "Activity Timeline"
   - Content copying (text extraction)
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Activity Card"
 ```
@@ -213,6 +223,7 @@ just webui-test-unit -- --grep "Activity Card"
 **Rationale**: Specialized ViewModel for the currently active action with docking behavior and elapsed time tracking.
 
 **Deliverables**:
+
 - Create `hero-card-vm.ts` with:
   - `cardId: string | null` - ID of current hero card
   - `cardType: ActivityCardType` - type of current action
@@ -230,6 +241,7 @@ just webui-test-unit -- --grep "Activity Card"
   - Transition from hero to regular card on completion
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Hero Card"
 ```
@@ -245,6 +257,7 @@ just webui-test-unit -- --grep "Hero Card"
 **Rationale**: Manages user input card state including text, forking position, and submission.
 
 **Deliverables**:
+
 - Create `instructions-card-vm.ts` with:
   - `text: string` - user input text
   - `position: 'bottom' | 'forked'` - normal or fork position
@@ -263,6 +276,7 @@ just webui-test-unit -- --grep "Hero Card"
   - Error handling on submission failure
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Instructions Card"
 ```
@@ -278,6 +292,7 @@ just webui-test-unit -- --grep "Instructions Card"
 **Rationale**: Manages incremental search state within the activity timeline.
 
 **Deliverables**:
+
 - Create `timeline-search-vm.ts` with:
   - `isActive: boolean` - search mode active
   - `query: string` - search text
@@ -294,6 +309,7 @@ just webui-test-unit -- --grep "Instructions Card"
   - Empty query handling
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Timeline Search"
 ```
@@ -311,6 +327,7 @@ just webui-test-unit -- --grep "Timeline Search"
 **Rationale**: Task-level status display with session summary and feedback indicator.
 
 **Deliverables**:
+
 - Create `task-header-vm.ts` with:
   - `taskId: string` - task identifier
   - `taskName: string` - task title/prompt (truncated)
@@ -331,6 +348,7 @@ just webui-test-unit -- --grep "Timeline Search"
   - Action methods trigger appropriate callbacks
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Task Header"
 ```
@@ -346,6 +364,7 @@ just webui-test-unit -- --grep "Task Header"
 **Rationale**: Manages session list navigation for multi-session tasks.
 
 **Deliverables**:
+
 - Create `session-tabs-vm.ts` with:
   - `sessions: SessionTab[]` - all sessions for task
   - `selectedSessionId: string` - active tab
@@ -364,6 +383,7 @@ just webui-test-unit -- --grep "Task Header"
   - Adding new sessions
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Session Tabs"
 ```
@@ -379,6 +399,7 @@ just webui-test-unit -- --grep "Session Tabs"
 **Rationale**: Handles active feedback request display and response submission.
 
 **Deliverables**:
+
 - Create `feedback-panel-vm.ts` with:
   - `isOpen: boolean` - panel visibility
   - `feedbackId: string | null` - current request ID
@@ -404,6 +425,7 @@ just webui-test-unit -- --grep "Session Tabs"
   - Rich content URL generation
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Feedback Panel"
 ```
@@ -419,6 +441,7 @@ just webui-test-unit -- --grep "Feedback Panel"
 **Rationale**: Manages list of pending feedback requests across tasks.
 
 **Deliverables**:
+
 - Create `feedback-queue-vm.ts` with:
   - `requests: FeedbackQueueItem[]` - pending requests
   - `totalCount: number` - badge count
@@ -441,6 +464,7 @@ just webui-test-unit -- --grep "Feedback Panel"
   - Opening specific request
 
 **Verification**:
+
 ```bash
 just webui-test-unit -- --grep "Feedback Queue"
 ```
@@ -450,48 +474,45 @@ just webui-test-unit -- --grep "Feedback Queue"
 ## Implementation Order
 
 **Phase 1 - Task Launch (enables sophisticated task creation)**
+
 1. M-ENH-1: Task Options Dialog ViewModel
 2. M-ENH-2: Advanced Options ViewModel
 3. M-ENH-3: Autocomplete ViewModel
 
-**Phase 2 - Activity Timeline (enables rich task monitoring)**
-4. M-ENH-4: Activity Timeline ViewModel
-5. M-ENH-5: Activity Card ViewModel
-6. M-ENH-6: Hero Card ViewModel
-7. M-ENH-7: Instructions Card ViewModel
-8. M-ENH-8: Timeline Search ViewModel
+**Phase 2 - Activity Timeline (enables rich task monitoring)** 4. M-ENH-4: Activity Timeline ViewModel 5. M-ENH-5: Activity Card ViewModel 6. M-ENH-6: Hero Card ViewModel 7. M-ENH-7: Instructions Card ViewModel 8. M-ENH-8: Timeline Search ViewModel
 
-**Phase 3 - Task/Session & Feedback (enables long-horizon support)**
-9. M-ENH-9: Task Header ViewModel
-10. M-ENH-10: Session Tabs ViewModel
-11. M-ENH-11: Feedback Panel ViewModel
-12. M-ENH-12: Feedback Queue ViewModel
+**Phase 3 - Task/Session & Feedback (enables long-horizon support)** 9. M-ENH-9: Task Header ViewModel 10. M-ENH-10: Session Tabs ViewModel 11. M-ENH-11: Feedback Panel ViewModel 12. M-ENH-12: Feedback Queue ViewModel
 
 ---
 
 ## Verification Commands
 
 **Run all enhancement ViewModel tests**:
+
 ```bash
 just webui-test-unit -- --grep "ENH"
 ```
 
 **Run specific ViewModel tests**:
+
 ```bash
 just webui-test-unit -- --grep "ViewModel_Name"
 ```
 
 **Type check**:
+
 ```bash
 cd webui/app && yarn type-check
 ```
 
 **Lint**:
+
 ```bash
 cd webui/app && yarn lint
 ```
 
 **Full verification before commit**:
+
 ```bash
 just webui-test-unit && cd webui/app && yarn type-check && yarn lint
 ```
@@ -501,6 +522,7 @@ just webui-test-unit && cd webui/app && yarn type-check && yarn lint
 ## Completion Criteria
 
 A milestone is considered complete when:
+
 1. All specified ViewModel properties and methods are implemented
 2. All specified tests are written and passing
 3. No regressions in the full test suite (`just webui-test-unit`)

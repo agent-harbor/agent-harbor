@@ -452,7 +452,7 @@ export function countByTask(items: FeedbackQueueItem[]): Map<string, number> {
  * @returns Filtered items
  */
 export function filterByTask(items: FeedbackQueueItem[], taskId: string): FeedbackQueueItem[] {
-  return items.filter((item) => item.taskId === taskId);
+  return items.filter(item => item.taskId === taskId);
 }
 
 /**
@@ -463,7 +463,7 @@ export function filterByTask(items: FeedbackQueueItem[], taskId: string): Feedba
  * @returns Filtered items
  */
 export function filterByType(items: FeedbackQueueItem[], type: FeedbackType): FeedbackQueueItem[] {
-  return items.filter((item) => item.type === type);
+  return items.filter(item => item.type === type);
 }
 
 /**
@@ -477,7 +477,7 @@ export function filterByUrgency(
   items: FeedbackQueueItem[],
   urgency: FeedbackUrgency,
 ): FeedbackQueueItem[] {
-  return items.filter((item) => getUrgencyLevel(item.timeRemaining) === urgency);
+  return items.filter(item => getUrgencyLevel(item.timeRemaining) === urgency);
 }
 
 /**
@@ -491,7 +491,7 @@ export function findItemById(
   items: FeedbackQueueItem[],
   id: string,
 ): FeedbackQueueItem | undefined {
-  return items.find((item) => item.id === id);
+  return items.find(item => item.id === id);
 }
 
 /**
@@ -502,7 +502,7 @@ export function findItemById(
  * @returns True if exists
  */
 export function itemExists(items: FeedbackQueueItem[], id: string): boolean {
-  return items.some((item) => item.id === id);
+  return items.some(item => item.id === id);
 }
 
 /**
@@ -528,7 +528,7 @@ export function getMostUrgent(items: FeedbackQueueItem[]): FeedbackQueueItem | u
  * @returns First expired item or undefined
  */
 export function getFirstExpired(items: FeedbackQueueItem[]): FeedbackQueueItem | undefined {
-  return items.find((item) => item.timeRemaining === 0);
+  return items.find(item => item.timeRemaining === 0);
 }
 
 /**
@@ -538,7 +538,7 @@ export function getFirstExpired(items: FeedbackQueueItem[]): FeedbackQueueItem |
  * @returns Expired items
  */
 export function getExpiredItems(items: FeedbackQueueItem[]): FeedbackQueueItem[] {
-  return items.filter((item) => item.timeRemaining === 0);
+  return items.filter(item => item.timeRemaining === 0);
 }
 
 /**
@@ -548,7 +548,7 @@ export function getExpiredItems(items: FeedbackQueueItem[]): FeedbackQueueItem[]
  * @returns Set of unique task IDs
  */
 export function getUniqueTaskIds(items: FeedbackQueueItem[]): Set<string> {
-  return new Set(items.map((item) => item.taskId));
+  return new Set(items.map(item => item.taskId));
 }
 
 // =============================================================================
@@ -773,7 +773,7 @@ export class FeedbackQueueVM {
    * @returns True if removed, false if not found
    */
   removeRequest(id: string): boolean {
-    const index = this._requests.findIndex((item) => item.id === id);
+    const index = this._requests.findIndex(item => item.id === id);
     if (index === -1) {
       return false;
     }
@@ -812,7 +812,7 @@ export class FeedbackQueueVM {
    * Clears all requests from the queue.
    */
   clearAll(): void {
-    const ids = this._requests.map((item) => item.id);
+    const ids = this._requests.map(item => item.id);
     this._requests = [];
 
     // Trigger callbacks for each removed item
@@ -1082,14 +1082,14 @@ export class FeedbackQueueVM {
    * Gets whether there are any expired requests.
    */
   get hasExpired(): boolean {
-    return this._requests.some((item) => item.timeRemaining === 0);
+    return this._requests.some(item => item.timeRemaining === 0);
   }
 
   /**
    * Gets the count of expired requests.
    */
   get expiredCount(): number {
-    return this._requests.filter((item) => item.timeRemaining === 0).length;
+    return this._requests.filter(item => item.timeRemaining === 0).length;
   }
 
   /**
@@ -1105,7 +1105,7 @@ export class FeedbackQueueVM {
    * @returns Number of removed requests
    */
   removeExpired(): number {
-    const expiredIds = this._requests.filter((item) => item.timeRemaining === 0).map((item) => item.id);
+    const expiredIds = this._requests.filter(item => item.timeRemaining === 0).map(item => item.id);
 
     for (const id of expiredIds) {
       this.removeRequest(id);

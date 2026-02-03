@@ -57,12 +57,7 @@ function createTestBranchList(): string[] {
  * Creates a test branch list without main/master (edge case).
  */
 function createTestBranchListNoDefault(): string[] {
-  return [
-    'feature/auth',
-    'feature/user-profile',
-    'bugfix/login-error',
-    'release/v1.0.0',
-  ];
+  return ['feature/auth', 'feature/user-profile', 'bugfix/login-error', 'release/v1.0.0'];
 }
 
 /** No-op callbacks for config construction. */
@@ -75,9 +70,7 @@ const noopCallbacks = {
 /**
  * Creates a test config with sensible defaults.
  */
-function createTestConfig(
-  overrides?: Partial<BranchSelectorConfig>,
-): BranchSelectorConfig {
+function createTestConfig(overrides?: Partial<BranchSelectorConfig>): BranchSelectorConfig {
   return {
     repositoryUrl: 'https://github.com/org/test-repo.git',
     ...noopCallbacks,
@@ -630,10 +623,7 @@ describe('Branch Selector ViewModel Tests', () => {
       vm.setBranches(createTestBranchList());
 
       vm.selectBranch('main');
-      expect(onValidationRequest).toHaveBeenCalledWith(
-        'main',
-        'https://github.com/org/repo.git',
-      );
+      expect(onValidationRequest).toHaveBeenCalledWith('main', 'https://github.com/org/repo.git');
     });
 
     it('test_selection_resets_validation: resets validation state', () => {
@@ -837,10 +827,7 @@ describe('Branch Selector ViewModel Tests', () => {
 
       // Modifying returned array should not affect cache
       cached?.push('new-branch');
-      expect(vm.getCachedBranches('https://github.com/org/repo.git')).toEqual([
-        'main',
-        'develop',
-      ]);
+      expect(vm.getCachedBranches('https://github.com/org/repo.git')).toEqual(['main', 'develop']);
     });
 
     it('test_get_cached_branches_not_found: returns undefined for uncached repo', () => {

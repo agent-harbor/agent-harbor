@@ -219,9 +219,7 @@ export class ModelSelectorVM {
     this._maxTotalInstances = config.maxTotalInstances ?? 10;
 
     // Initialize selections from config or empty
-    this._selectedModels = config.initialSelections
-      ? new Map(config.initialSelections)
-      : new Map();
+    this._selectedModels = config.initialSelections ? new Map(config.initialSelections) : new Map();
 
     // Initialize all models as available by default
     this._modelAvailability = new Map();

@@ -251,7 +251,7 @@ export function validateOptionSelection(
   }
 
   // Validate that all selected IDs are valid
-  const availableIds = new Set(availableOptions.map((o) => o.id));
+  const availableIds = new Set(availableOptions.map(o => o.id));
   for (const id of selectedIds) {
     if (!availableIds.has(id)) {
       return `Invalid option selected: ${id}`;
@@ -687,7 +687,7 @@ export class FeedbackPanelVM {
    * @returns The option, or undefined if not found
    */
   getOption(optionId: string): FeedbackOption | undefined {
-    const option = this._options.find((o) => o.id === optionId);
+    const option = this._options.find(o => o.id === optionId);
     return option ? cloneFeedbackOption(option) : undefined;
   }
 
@@ -698,7 +698,7 @@ export class FeedbackPanelVM {
    * @returns True if the option exists
    */
   hasOption(optionId: string): boolean {
-    return this._options.some((o) => o.id === optionId);
+    return this._options.some(o => o.id === optionId);
   }
 
   // ---------------------------------------------------------------------------
@@ -802,9 +802,7 @@ export class FeedbackPanelVM {
    * Gets the selected options as FeedbackOption objects.
    */
   get selectedOptions(): FeedbackOption[] {
-    return this._options
-      .filter((o) => this._selectedOptionIds.has(o.id))
-      .map(cloneFeedbackOption);
+    return this._options.filter(o => this._selectedOptionIds.has(o.id)).map(cloneFeedbackOption);
   }
 
   /**
@@ -1260,10 +1258,7 @@ export class FeedbackPanelVM {
         );
         break;
       case 'options':
-        this._validationError = validateOptionSelection(
-          this._selectedOptionIds,
-          this._options,
-        );
+        this._validationError = validateOptionSelection(this._selectedOptionIds, this._options);
         break;
       case 'confirmation':
         this._validationError = validateConfirmation(this._confirmed);

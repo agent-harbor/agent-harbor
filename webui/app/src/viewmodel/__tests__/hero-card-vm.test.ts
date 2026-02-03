@@ -1092,7 +1092,15 @@ describe('Hero Card ViewModel Tests', () => {
     it('test_rapid_set_cards: rapid card changes work correctly', () => {
       const vm = new HeroCardVM();
 
-      const types: ActivityCardType[] = ['ran', 'thought', 'edited', 'read', 'deleted', 'completed', 'user'];
+      const types: ActivityCardType[] = [
+        'ran',
+        'thought',
+        'edited',
+        'read',
+        'deleted',
+        'completed',
+        'user',
+      ];
 
       for (const type of types) {
         vm.setCard(`card-${type}`, type);

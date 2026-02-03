@@ -908,8 +908,12 @@ describe('M15: Message Composer ViewModel Tests', () => {
       );
 
       // Act: Add two attachments (should succeed)
-      const result1 = composer.addAttachment(createTestAttachment('file1.png', 'image', 1024, 'id1'));
-      const result2 = composer.addAttachment(createTestAttachment('file2.png', 'image', 1024, 'id2'));
+      const result1 = composer.addAttachment(
+        createTestAttachment('file1.png', 'image', 1024, 'id1'),
+      );
+      const result2 = composer.addAttachment(
+        createTestAttachment('file2.png', 'image', 1024, 'id2'),
+      );
 
       // Assert: Both added successfully
       expect(result1.success).toBe(true);
@@ -917,7 +921,9 @@ describe('M15: Message Composer ViewModel Tests', () => {
       expect(composer.attachments).toHaveLength(2);
 
       // Act: Try to add third attachment (should fail)
-      const result3 = composer.addAttachment(createTestAttachment('file3.png', 'image', 1024, 'id3'));
+      const result3 = composer.addAttachment(
+        createTestAttachment('file3.png', 'image', 1024, 'id3'),
+      );
 
       // Assert: Third attachment rejected
       expect(result3.success).toBe(false);
@@ -1375,7 +1381,9 @@ describe('M15: Message Composer ViewModel Tests', () => {
       );
 
       // Act: Add both image and file types
-      const result1 = composer.addAttachment(createTestAttachment('image.png', 'image', 1024, 'id1'));
+      const result1 = composer.addAttachment(
+        createTestAttachment('image.png', 'image', 1024, 'id1'),
+      );
       const result2 = composer.addAttachment(createTestAttachment('doc.txt', 'file', 1024, 'id2'));
 
       // Assert: Both types accepted
@@ -1393,7 +1401,9 @@ describe('M15: Message Composer ViewModel Tests', () => {
       );
 
       // Act: Add both types
-      const result1 = composer.addAttachment(createTestAttachment('image.png', 'image', 1024, 'id1'));
+      const result1 = composer.addAttachment(
+        createTestAttachment('image.png', 'image', 1024, 'id1'),
+      );
       const result2 = composer.addAttachment(createTestAttachment('doc.txt', 'file', 1024, 'id2'));
 
       // Assert: Both accepted

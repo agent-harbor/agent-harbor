@@ -932,7 +932,7 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
         responseTimeMs: 100,
         tokensGenerated: 50,
         success: true,
-        costUsd: 0.10,
+        costUsd: 0.1,
       });
       indicator.recordRequest({
         responseTimeMs: 200,
@@ -948,7 +948,7 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
       });
 
       // Assert: Total = 0.10 + 0.25 + 0.15 = 0.50
-      expect(indicator.costAccumulated).toBeCloseTo(0.50, 4);
+      expect(indicator.costAccumulated).toBeCloseTo(0.5, 4);
     });
 
     it('test_accumulated_cost_failed_requests: verifies failed requests can have zero cost', () => {
@@ -960,7 +960,7 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
         responseTimeMs: 100,
         tokensGenerated: 50,
         success: true,
-        costUsd: 0.10,
+        costUsd: 0.1,
       });
       indicator.recordRequest({
         responseTimeMs: 50,
@@ -972,11 +972,11 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
         responseTimeMs: 100,
         tokensGenerated: 50,
         success: true,
-        costUsd: 0.10,
+        costUsd: 0.1,
       });
 
       // Assert: Only successful requests contributed cost
-      expect(indicator.costAccumulated).toBeCloseTo(0.20, 4);
+      expect(indicator.costAccumulated).toBeCloseTo(0.2, 4);
     });
 
     it('test_accumulated_cost_precision: verifies cost accumulation maintains precision', () => {
@@ -1242,7 +1242,7 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
       expect(comparison).toHaveLength(1);
       expect(comparison[0].modelId).toBe('claude-opus-4');
       expect(comparison[0].responseTimeMs).toBe(500); // Average: (400 + 600) / 2
-      expect(comparison[0].costAccumulated).toBeCloseTo(0.10, 4); // Sum: 0.04 + 0.06
+      expect(comparison[0].costAccumulated).toBeCloseTo(0.1, 4); // Sum: 0.04 + 0.06
       expect(comparison[0].requestCount).toBe(2);
     });
 
@@ -1303,11 +1303,7 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
 
       // Assert: Sorted alphabetically
       const comparison = indicator.getModelComparison();
-      expect(comparison.map((m) => m.modelId)).toEqual([
-        'claude-opus-4',
-        'claude-sonnet-4',
-        'gpt-4',
-      ]);
+      expect(comparison.map(m => m.modelId)).toEqual(['claude-opus-4', 'claude-sonnet-4', 'gpt-4']);
     });
 
     it('test_clear_model_comparison: verifies clearing model comparison data', () => {
