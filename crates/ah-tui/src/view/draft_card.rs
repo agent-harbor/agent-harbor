@@ -147,15 +147,17 @@ fn build_models_label(card: &TaskEntryViewModel) -> String {
         "🤖 AGENTS".to_string()
     } else if card.arena_mode_enabled {
         let primary = card.selected_agents.first().expect("non-empty checked above");
-        if let Some(opponent) = card.arena_opponent.as_ref() {
-            format!(
-                "🤖 {} vs {}",
-                primary.display_name(),
-                opponent.display_name()
-            )
-        } else {
-            format!("🤖 {}", primary.display_name())
-        }
+        let opponent = card.selected_agents.get(1).or(card.arena_opponent.as_ref());
+        opponent.map_or_else(
+            || format!("🤖 {}", primary.display_name()),
+            |opponent| {
+                format!(
+                    "🤖 {} vs {}",
+                    primary.display_name(),
+                    opponent.display_name()
+                )
+            },
+        )
     } else {
         let parts: Vec<String> = card
             .selected_agents
