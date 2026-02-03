@@ -7,7 +7,7 @@
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
-	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<string>com.agentharbor.AgentHarbor.AgentHarborFS</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -19,16 +19,16 @@
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>FSName</key>
-	<string>AgentFS</string>
+	<string>AgentHarborFS</string>
 	<key>FSShortName</key>
-	<string>AgentFS</string>
+	<string>AgentHarborFS</string>
 	<key>FSSupportsBlockResources</key>
 	<true/>
-	<key>NSExtension</key>
+	<key>EXAppExtensionAttributes</key>
 	<dict>
-		<key>NSExtensionPointIdentifier</key>
-		<string>com.apple.filesystems</string>
-		<key>NSExtensionPrincipalClass</key>
+		<key>EXExtensionPointIdentifier</key>
+		<string>com.apple.fskit.fsmodule</string>
+		<key>EXExtensionPrincipalClass</key>
 		<string>$(PRODUCT_MODULE_NAME).AgentFSKitExtension</string>
 	</dict>
 </dict>
