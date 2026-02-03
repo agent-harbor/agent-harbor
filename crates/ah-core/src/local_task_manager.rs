@@ -1228,13 +1228,23 @@ where
             Some(env_refs.as_slice())
         };
 
-        // For tmux: all task launches should NOT split the dashboard window. Instead, put all
-        // tasks into a single shared "ah-tasks" window (with panes per task/agent).
-        let use_shared_tasks_window = is_tmux;
+        // For tmux: do NOT split the dashboard window. Instead:
+        // - Single-session tasks go into a shared "ah-tasks" window (panes per task).
+        // - Multi-session tasks (e.g., arena mode) get a dedicated task window so the
+        //   related panes stay adjacent and easy to focus as a unit.
+        let total_sessions = params.models().iter().map(|model| model.count).sum::<usize>();
+        let use_shared_tasks_window = is_tmux && total_sessions == 1;
 
         for (session_id, agent_cmd_inner) in session_plans {
             if window_id.is_none() {
                 let mut layout_split_mode = *params.split_mode();
+
+                if is_tmux && !use_shared_tasks_window {
+                    // For multi-session launches in tmux, always use a dedicated window to avoid
+                    // splitting the dashboard pane. Additional sessions will still be split within
+                    // the dedicated task window below.
+                    layout_split_mode = SplitMode::None;
+                }
 
                 if use_shared_tasks_window {
                     let shared_snapshot = self.shared_tasks_window.lock().unwrap().clone();
@@ -2320,6 +2330,172 @@ mod tests {
             commands[1].command.contains("--model sonnet"),
             "command[1] should use sonnet model: {}",
             commands[1].command
+        );
+    }
+
+    #[tokio::test]
+    async fn tmux_multi_session_launch_uses_dedicated_task_window() {
+        let mut log = TestLog::new("tmux_multi_session_launch_uses_dedicated_task_window");
+
+        #[derive(Clone, Default, Debug)]
+        struct Calls {
+            open_window_titles: Vec<Option<String>>,
+            split_dirs: Vec<SplitDirection>,
+        }
+
+        #[derive(Clone, Default)]
+        struct RecordingMux {
+            calls: std::sync::Arc<std::sync::Mutex<Calls>>,
+        }
+
+        impl RecordingMux {
+            fn calls(&self) -> Calls {
+                self.calls.lock().expect("calls lock").clone()
+            }
+        }
+
+        impl Multiplexer for RecordingMux {
+            fn id(&self) -> &'static str {
+                "tmux"
+            }
+
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            fn version(&self) -> Option<String> {
+                Some("tmux-test".to_string())
+            }
+
+            fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
+                let title = opts.title.map(|t| t.to_string());
+                self.calls.lock().expect("calls lock").open_window_titles.push(title);
+                Ok("window-1".to_string())
+            }
+
+            fn split_pane(
+                &self,
+                _window: Option<&WindowId>,
+                _target: Option<&PaneId>,
+                dir: SplitDirection,
+                _percent: Option<u8>,
+                _opts: &CommandOptions,
+                _initial_cmd: Option<&str>,
+            ) -> Result<PaneId, MuxError> {
+                self.calls.lock().expect("calls lock").split_dirs.push(dir);
+                Ok("pane-2".to_string())
+            }
+
+            fn run_command(
+                &self,
+                _pane: &PaneId,
+                _cmd: &str,
+                _opts: &CommandOptions,
+            ) -> Result<(), MuxError> {
+                Ok(())
+            }
+
+            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
+                Ok(())
+            }
+
+            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
+                Ok(())
+            }
+
+            fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
+                Ok(Vec::new())
+            }
+
+            fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let mux = RecordingMux::default();
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                recording_disabled: false,
+            },
+            mux.clone(),
+            None,
+        )
+        .expect("create local task manager");
+
+        let cwd = std::env::current_dir().expect("current_dir");
+        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
+            repository: cwd.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+        };
+
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(starting_point)
+            .working_copy_mode(crate::WorkingCopyMode::InPlace)
+            .description("arena test".to_string())
+            .agents(vec![
+                AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Claude,
+                        version: "latest".to_string(),
+                    },
+                    model: "opus".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                },
+                AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-5.1".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                },
+            ])
+            .agent_type(AgentSoftware::Claude)
+            .split_mode(ah_mux_core::SplitMode::Vertical)
+            .focus(false)
+            .record(false)
+            .task_id("arena-test".to_string())
+            .build()
+            .expect("build params");
+
+        let result = manager.launch_task(params).await;
+        let calls = mux.calls();
+        let _ = writeln!(log.file, "calls: {calls:#?}");
+        let _ = writeln!(log.file, "result: {result:?}");
+
+        match result {
+            crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+                assert_eq!(session_ids.len(), 2);
+            }
+            crate::task_manager::TaskLaunchResult::Failure { error } => {
+                panic!("expected success, got failure: {error}");
+            }
+        }
+
+        assert_eq!(
+            calls.open_window_titles.iter().filter_map(|t| t.as_deref()).collect::<Vec<_>>(),
+            vec!["ah-task-arena-test"],
+            "multi-session tmux launch should use a dedicated task window"
+        );
+        assert!(
+            !calls
+                .open_window_titles
+                .iter()
+                .flatten()
+                .any(|t| t == super::TMUX_TASKS_WINDOW_TITLE),
+            "multi-session tmux launch should not use the shared tasks window"
+        );
+        assert_eq!(
+            calls.split_dirs,
+            vec![SplitDirection::Vertical],
+            "second session should split using the requested direction"
         );
     }
 }
