@@ -85,6 +85,7 @@ async function main() {
   const context = await chromium.launchPersistentContext(profilePath, {
     headless: false, // Visible so user can interact
     executablePath: chromiumPath,
+    timeout: 0, // No timeout - allow unlimited time for user to set up logins
     args: [
       '--disable-blink-features=AutomationControlled',
       '--disable-features=AutomationControlled',
@@ -94,9 +95,13 @@ async function main() {
 
   const page = context.pages()[0] || (await context.newPage());
 
+  // Set a generous default timeout for all page operations (2 minutes)
+  // This prevents timeouts while user is manually interacting with the browser
+  page.setDefaultTimeout(120000);
+
   // Navigate to starting URL
   if (startUrl !== 'about:blank') {
-    await page.goto(startUrl);
+    await page.goto(startUrl, { timeout: 60000 });
   }
 
   console.log('Browser launched successfully!');
