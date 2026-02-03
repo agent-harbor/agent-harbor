@@ -438,6 +438,9 @@ impl ViewModel {
                             card.focus_element = CardFocusElement::RepositorySelector;
                         }
                         CardFocusElement::RepositorySelector => {
+                            card.focus_element = CardFocusElement::ArenaModeButton;
+                        }
+                        CardFocusElement::ArenaModeButton => {
                             card.focus_element = CardFocusElement::TaskDescription;
                         }
                     }
@@ -1161,6 +1164,9 @@ impl ViewModel {
                 if let Some(card) = self.draft_cards.get_mut(idx) {
                     match card.focus_element {
                         CardFocusElement::TaskDescription => {
+                            card.focus_element = CardFocusElement::ArenaModeButton;
+                        }
+                        CardFocusElement::ArenaModeButton => {
                             card.focus_element = CardFocusElement::RepositorySelector;
                         }
                         CardFocusElement::BranchSelector => {
@@ -1706,6 +1712,17 @@ impl ViewModel {
                             );
                         }
                     }
+                    CardFocusElement::ArenaModeButton => {
+                        // Enter on the Arena button toggles arena mode.
+                        use crate::settings::KeyboardOperation;
+                        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+                        let key_event = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+                        return self.handle_keyboard_operation(
+                            KeyboardOperation::ActivateCurrentItem,
+                            &key_event,
+                        );
+                    }
                     CardFocusElement::RepositorySelector => {
                         self.refresh_repositories();
                         self.open_modal(ModalState::RepositorySearch);
@@ -1797,7 +1814,44 @@ impl ViewModel {
             // Extract card data before removing it
             let card_repository = card.repository.clone();
             let card_branch = card.branch.clone();
-            let card_agents = card.selected_agents.clone();
+            let card_agents_for_draft = card.selected_agents.clone();
+            let card_arena_mode_enabled = card.arena_mode_enabled;
+
+            let arena_opponent = if card_arena_mode_enabled {
+                crate::view_model::arena::pick_arena_opponent(
+                    &self.available_models,
+                    selected_agent,
+                )
+            } else {
+                None
+            };
+
+            let launch_agents = if card_arena_mode_enabled {
+                let Some(arena_opponent) = arena_opponent else {
+                    self.status_bar.error_message = Some(
+                        "Arena mode is not available (need another connected subscription)"
+                            .to_string(),
+                    );
+                    return false;
+                };
+
+                let mut primary = selected_agent.clone();
+                primary.count = 1;
+
+                let mut opponent = arena_opponent;
+                opponent.count = 1;
+
+                vec![primary, opponent]
+            } else {
+                card_agents_for_draft.clone()
+            };
+
+            let effective_split_mode =
+                if card_arena_mode_enabled && matches!(split_mode, ah_core::SplitMode::None) {
+                    ah_core::SplitMode::Vertical
+                } else {
+                    split_mode
+                };
 
             // Launch the task via task_manager
             let _task_manager = self.task_manager.clone(); // unused: launch uses builder directly
@@ -1824,9 +1878,9 @@ impl ViewModel {
                 .starting_point(starting_point)
                 .working_copy_mode(working_copy_mode)
                 .description(description.clone())
-                .agents(card_agents.clone())
+                .agents(launch_agents.clone())
                 .agent_type(agent_type)
-                .split_mode(split_mode)
+                .split_mode(effective_split_mode)
                 .focus(focus)
                 .record(true); // Enable recording by default
 
@@ -1888,7 +1942,7 @@ impl ViewModel {
                 id: task_id.clone(), // Use the draft card's stable ID to avoid collisions
                 repository: card_repository.clone(),
                 branch: card_branch.clone(),
-                agents: card_agents.clone(),
+                agents: launch_agents.clone(),
                 state: TaskState::Queued,
                 timestamp: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                 activity: vec![],
@@ -2052,11 +2106,19 @@ impl ViewModel {
 
             // Clear any previous error and show success
             self.status_bar.error_message = None;
-            let message = match (split_mode, focus) {
-                (ah_core::SplitMode::None, false) => "Task launched successfully",
-                (_, false) => "Task launched in split view successfully",
-                (ah_core::SplitMode::None, true) => "Task launched and focused successfully",
-                (_, true) => "Task launched in split view and focused successfully",
+            let message = if card_arena_mode_enabled {
+                if focus {
+                    "Arena launched and focused successfully"
+                } else {
+                    "Arena launched successfully"
+                }
+            } else {
+                match (effective_split_mode, focus) {
+                    (ah_core::SplitMode::None, false) => "Task launched successfully",
+                    (_, false) => "Task launched in split view successfully",
+                    (ah_core::SplitMode::None, true) => "Task launched and focused successfully",
+                    (_, true) => "Task launched in split view and focused successfully",
+                }
             };
             self.status_bar.status_message = Some(message.to_string());
 
@@ -2073,7 +2135,7 @@ impl ViewModel {
                     description: String::new(),
                     repository: card_repository, // Keep the same repo/branch for convenience
                     branch: card_branch,
-                    selected_agents: card_agents, // Keep the same models
+                    selected_agents: card_agents_for_draft, // Keep the same user-selected models
                     created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                     repository_id: None, // Will be set when a repository is selected from catalog
                 };
@@ -2088,6 +2150,11 @@ impl ViewModel {
                 );
                 // Preserve the advanced options from the previous draft card
                 new_card.advanced_options = card_advanced_options;
+                new_card.arena_mode_enabled = card_arena_mode_enabled;
+                crate::view_model::arena::refresh_arena_state(
+                    &mut new_card,
+                    &self.available_models,
+                );
                 self.draft_cards.push(new_card);
             }
 
@@ -2690,6 +2757,10 @@ impl ViewModel {
                                         .clone(),
                                 };
                                 card.selected_agents = vec![selected_agent];
+                                crate::view_model::arena::refresh_arena_state(
+                                    card,
+                                    &self.available_models,
+                                );
                                 card.focus_element = CardFocusElement::TaskDescription;
                             }
                         }
@@ -2722,6 +2793,7 @@ impl ViewModel {
                                 })
                             })
                             .collect();
+                        crate::view_model::arena::refresh_arena_state(card, &self.available_models);
                         card.focus_element = CardFocusElement::TaskDescription;
                     }
                 }
@@ -2757,12 +2829,17 @@ impl ViewModel {
         if !self.draft_cards.is_empty() {
             // Create a new draft task based on the first (current) draft
             if let Some(current_card) = self.draft_cards.first() {
-                let new_card = self.create_draft_task(
+                let mut new_card = self.create_draft_task(
                     String::new(), // empty description
                     current_card.repository.clone(),
                     current_card.branch.clone(),
                     current_card.selected_agents.clone(),
                     CardFocusElement::TaskDescription,
+                );
+                new_card.arena_mode_enabled = current_card.arena_mode_enabled;
+                crate::view_model::arena::refresh_arena_state(
+                    &mut new_card,
+                    &self.available_models,
                 );
                 // Note: create_draft_task uses the ViewModel's workspace_files/workspace_workflows
                 self.draft_cards.push(new_card);
@@ -2853,6 +2930,7 @@ pub enum MouseAction {
     SelectFilterBarLine,
     ActivateGoButton,
     ActivateAdvancedOptionsModal,
+    ToggleArenaMode,
     ActivateRepositoryModal,
     ActivateBranchModal,
     ActivateModelModal,
@@ -3678,6 +3756,10 @@ impl ViewModel {
             _bubbled_operation_consumed: false,
         };
 
+        for card in &mut viewmodel.draft_cards {
+            crate::view_model::arena::refresh_arena_state(card, &viewmodel.available_models);
+        }
+
         // Sync cursor style for initial focus on textarea
         viewmodel.sync_cursor_style_for_focused_textarea();
 
@@ -3797,7 +3879,8 @@ impl ViewModel {
         match self.focus_element {
             DashboardFocusState::DraftTask(idx) => {
                 self.draft_cards.get(idx).and_then(|card| match card.focus_element {
-                    CardFocusElement::RepositorySelector
+                    CardFocusElement::ArenaModeButton
+                    | CardFocusElement::RepositorySelector
                     | CardFocusElement::BranchSelector
                     | CardFocusElement::ModelSelector
                     | CardFocusElement::GoButton => Some(idx),
@@ -3827,6 +3910,29 @@ impl ViewModel {
                     // Handle button activation that wasn't handled by the card
                     if matches!(operation, KeyboardOperation::ActivateCurrentItem) {
                         match card.focus_element {
+                            CardFocusElement::ArenaModeButton => {
+                                crate::view_model::arena::refresh_arena_state(
+                                    card,
+                                    &self.available_models,
+                                );
+                                if !card.arena_mode_available {
+                                    self.status_bar.error_message = Some(
+                                        "Arena mode is not available (need another connected subscription)"
+                                            .to_string(),
+                                    );
+                                } else {
+                                    card.arena_mode_enabled = !card.arena_mode_enabled;
+                                    self.status_bar.error_message = None;
+                                    self.status_bar.status_message =
+                                        Some(if card.arena_mode_enabled {
+                                            "Arena mode enabled".to_string()
+                                        } else {
+                                            "Arena mode disabled".to_string()
+                                        });
+                                }
+                                self.needs_redraw = true;
+                                KeyboardOperationResult::Handled
+                            }
                             CardFocusElement::RepositorySelector => {
                                 self.refresh_repositories();
                                 self.open_modal(ModalState::RepositorySearch);
@@ -5777,6 +5883,11 @@ impl ViewModel {
                 if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                     if let Some(card) = self.draft_cards.get(idx) {
                         match card.focus_element {
+                            CardFocusElement::ArenaModeButton => {
+                                // Delegate to task-entry handler so it can validate arena availability.
+                                let result = self.handle_task_entry_operation(idx, operation, key);
+                                return !matches!(result, KeyboardOperationResult::NotHandled);
+                            }
                             CardFocusElement::RepositorySelector => {
                                 self.refresh_repositories();
                                 self.open_modal(ModalState::RepositorySearch);
@@ -7666,6 +7777,9 @@ impl ViewModel {
                     "Populated agent picker with {} models",
                     self.available_models.len()
                 );
+                for card in &mut self.draft_cards {
+                    crate::view_model::arena::refresh_arena_state(card, &self.available_models);
+                }
 
                 // Resolve the software-level `agents` config into concrete
                 // `default_agents` now that we know which models are actually
@@ -7693,7 +7807,6 @@ impl ViewModel {
                 if self.modal_state == ModalState::ModelSearch {
                     self.open_modal(ModalState::ModelSearch);
                 }
-
                 self.loading_models = false;
                 self.agents_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
@@ -8129,6 +8242,29 @@ impl ViewModel {
                     self.open_launch_options_modal(draft_id);
                 } else {
                     trace!("perform_mouse_action: no draft card found at index 0");
+                }
+            }
+            MouseAction::ToggleArenaMode => {
+                self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
+                self.change_focus(DashboardFocusState::DraftTask(0));
+                if let Some(card) = self.draft_cards.first_mut() {
+                    card.focus_element = CardFocusElement::ArenaModeButton;
+                    crate::view_model::arena::refresh_arena_state(card, &self.available_models);
+                    if !card.arena_mode_available {
+                        self.status_bar.error_message = Some(
+                            "Arena mode is not available (need another connected subscription)"
+                                .to_string(),
+                        );
+                    } else {
+                        card.arena_mode_enabled = !card.arena_mode_enabled;
+                        self.status_bar.error_message = None;
+                        self.status_bar.status_message = Some(if card.arena_mode_enabled {
+                            "Arena mode enabled".to_string()
+                        } else {
+                            "Arena mode disabled".to_string()
+                        });
+                    }
+                    self.needs_redraw = true;
                 }
             }
             MouseAction::OpenSettings => {
@@ -9818,6 +9954,9 @@ pub fn create_draft_card_from_task(
         repository: task.repository,
         branch: task.branch,
         selected_agents: task.selected_agents,
+        arena_mode_enabled: false,
+        arena_mode_available: false,
+        arena_opponent: None,
         created_at: task.created_at,
         height,
         controls,
@@ -10027,6 +10166,9 @@ fn create_draft_card_view_models(
                 repository: draft.repository.clone(),
                 branch: draft.branch.clone(),
                 selected_agents: draft.selected_agents.clone(),
+                arena_mode_enabled: false,
+                arena_mode_available: false,
+                arena_opponent: None,
                 created_at: draft.created_at.clone(),
                 height,
                 controls,
