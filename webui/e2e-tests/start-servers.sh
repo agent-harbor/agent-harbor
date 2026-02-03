@@ -106,11 +106,21 @@ if [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ] && [ -n "${PLAYWRIGHT_LAUNCH_OPT
   echo "ℹ️  Set PLAYWRIGHT_CHROMIUM_EXECUTABLE from PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH"
 fi
 
-# Fix chromium path if pointing to old version or wrong directory structure
-# Playwright 1.54+ uses chromium-1200 with chrome-linux64 directory (not chrome-linux)
-if [[ "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" == *"chromium-1181"* ]] || [[ "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" == *"chrome-linux/chrome" ]]; then
-  export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${PLAYWRIGHT_BROWSERS_PATH}/chromium-1200/chrome-linux64/chrome"
-  echo "⚠️  Updated PLAYWRIGHT_CHROMIUM_EXECUTABLE to chromium-1200/chrome-linux64"
+# Dynamically detect the chromium executable if not already set correctly
+# The Nix devshell should set PLAYWRIGHT_CHROMIUM_EXECUTABLE, but if it points to
+# a stale revision or wrong directory structure, auto-detect from PLAYWRIGHT_BROWSERS_PATH
+if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && { [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ] || [ ! -x "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ]; }; then
+  CHROMIUM_DIR=$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1)
+  if [ -n "$CHROMIUM_DIR" ]; then
+    # Linux: chrome-linux64/chrome, macOS: chrome-mac*/Google Chrome for Testing
+    if [ -x "$CHROMIUM_DIR/chrome-linux64/chrome" ]; then
+      export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROMIUM_DIR/chrome-linux64/chrome"
+      echo "ℹ️  Auto-detected PLAYWRIGHT_CHROMIUM_EXECUTABLE: $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
+    elif [ -x "$CHROMIUM_DIR/chrome-linux/chrome" ]; then
+      export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROMIUM_DIR/chrome-linux/chrome"
+      echo "ℹ️  Auto-detected PLAYWRIGHT_CHROMIUM_EXECUTABLE: $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
+    fi
+  fi
 fi
 
 echo "🧪 Running tests... (server logs captured to $TEST_RUN_DIR)"
