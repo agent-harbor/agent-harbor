@@ -75,4 +75,5 @@ ah-logging = { workspace = true, features = ["test-utils"] }
 assert_cmd = "2.0"
 ci-skip-tracker = { workspace = true }
 regex = "1.0"
+serial_test = { workspace = true, features = ["file_locks"] }
 tokio = { workspace = true, features = ["rt", "macros", "process"] }

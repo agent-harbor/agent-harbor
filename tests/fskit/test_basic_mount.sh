@@ -214,13 +214,17 @@ echo "" | tee -a "$TEST_LOG"
 echo "✅ All filesystem operations completed successfully" | tee -a "$TEST_LOG"
 echo "" | tee -a "$TEST_LOG"
 
-# Step 8: Check filesystem statistics
-echo "=== Step 8: Check Filesystem Statistics ===" | tee -a "$TEST_LOG"
-if df -h "$MOUNT_POINT" 2>&1 | tee -a "$TEST_LOG"; then
-  echo "✅ Filesystem statistics retrieved" | tee -a "$TEST_LOG"
+# Step 8: Check filesystem mount status
+echo "=== Step 8: Check Filesystem Mount Status ===" | tee -a "$TEST_LOG"
+# Use 'mount' to verify the mount is registered (df may show root filesystem for FSKit mounts)
+if mount | grep "$MOUNT_POINT" 2>&1 | tee -a "$TEST_LOG"; then
+  echo "✅ Mount point registered in mount table" | tee -a "$TEST_LOG"
 else
-  echo "⚠️  Warning: Failed to get filesystem statistics" | tee -a "$TEST_LOG"
+  echo "⚠️  Warning: Mount point not found in mount table (may be a known FSKit limitation)" | tee -a "$TEST_LOG"
 fi
+# Also show df output for informational purposes
+echo "df output (informational):" | tee -a "$TEST_LOG"
+df -h "$MOUNT_POINT" 2>&1 | tee -a "$TEST_LOG" || true
 echo "" | tee -a "$TEST_LOG"
 
 # Step 9: Unmount
