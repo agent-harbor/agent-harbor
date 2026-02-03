@@ -10,6 +10,123 @@ use ah_domain_types::task::ToolStatus;
 use ah_domain_types::{AgentChoice, TaskExecution, TaskState};
 use tracing::{debug, trace};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArenaSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArenaOutcome {
+    Running,
+    Winner,
+    Loser,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArenaSideViewModel {
+    pub agent: AgentChoice,
+    pub session_id: Option<String>,
+    pub state: TaskState,
+    pub outcome: ArenaOutcome,
+    /// Recent, per-agent output snippets shown in the dashboard arena card.
+    pub recent_output: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArenaTaskViewModel {
+    pub left: ArenaSideViewModel,
+    pub right: ArenaSideViewModel,
+}
+
+impl ArenaTaskViewModel {
+    pub fn maybe_from_agents(agents: &[AgentChoice], initial_state: TaskState) -> Option<Self> {
+        if agents.len() != 2 || agents.iter().any(|agent| agent.count != 1) {
+            return None;
+        }
+
+        // Arena mode pits two different connected subscriptions/providers.
+        // We treat "different AgentSoftware" as an arena candidate.
+        if agents[0].agent.software == agents[1].agent.software {
+            return None;
+        }
+
+        Some(Self {
+            left: ArenaSideViewModel {
+                agent: agents[0].clone(),
+                session_id: None,
+                state: initial_state,
+                outcome: ArenaOutcome::Running,
+                recent_output: Vec::new(),
+            },
+            right: ArenaSideViewModel {
+                agent: agents[1].clone(),
+                session_id: None,
+                state: initial_state,
+                outcome: ArenaOutcome::Running,
+                recent_output: Vec::new(),
+            },
+        })
+    }
+
+    pub fn set_session_ids(&mut self, session_ids: &[String]) {
+        if let Some(first) = session_ids.first() {
+            self.left.session_id = Some(first.clone());
+        }
+        if let Some(second) = session_ids.get(1) {
+            self.right.session_id = Some(second.clone());
+        }
+    }
+
+    pub fn mark_winner(&mut self, side: ArenaSide) {
+        match side {
+            ArenaSide::Left => {
+                self.left.outcome = ArenaOutcome::Winner;
+                self.right.outcome = ArenaOutcome::Loser;
+            }
+            ArenaSide::Right => {
+                self.left.outcome = ArenaOutcome::Loser;
+                self.right.outcome = ArenaOutcome::Winner;
+            }
+        }
+    }
+
+    pub fn is_finalized(&self) -> bool {
+        matches!(self.left.outcome, ArenaOutcome::Winner)
+            || matches!(self.right.outcome, ArenaOutcome::Winner)
+    }
+
+    pub fn side_for_session_id(&self, session_id: &str) -> Option<ArenaSide> {
+        if self.left.session_id.as_deref() == Some(session_id) {
+            return Some(ArenaSide::Left);
+        }
+        if self.right.session_id.as_deref() == Some(session_id) {
+            return Some(ArenaSide::Right);
+        }
+        None
+    }
+
+    pub fn assign_unbound_session(&mut self, session_id: &str) -> Option<ArenaSide> {
+        if self.left.session_id.as_deref() == Some(session_id) {
+            return Some(ArenaSide::Left);
+        }
+        if self.right.session_id.as_deref() == Some(session_id) {
+            return Some(ArenaSide::Right);
+        }
+
+        if self.left.session_id.is_none() {
+            self.left.session_id = Some(session_id.to_string());
+            return Some(ArenaSide::Left);
+        }
+        if self.right.session_id.is_none() {
+            self.right.session_id = Some(session_id.to_string());
+            return Some(ArenaSide::Right);
+        }
+
+        None
+    }
+}
+
 /// Focus states specific to task execution cards
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TaskExecutionFocusState {
@@ -465,14 +582,48 @@ pub struct TaskExecutionViewModel {
     /// Rich execution metadata used by the task info modal.
     pub info: TaskExecutionInfoViewModel,
     pub height: u16,
-    pub card_type: TaskCardType,        // Active, Completed, or Merged
-    pub recent_output: Vec<String>,     // Last N output lines for completed cards
+    pub card_type: TaskCardType,    // Active, Completed, or Merged
+    pub recent_output: Vec<String>, // Last N output lines for completed cards
+    pub arena: Option<ArenaTaskViewModel>,
     pub launch_command: Option<String>, // Debug launch command for this task
     pub focus_element: TaskExecutionFocusState, // Current focus within this card
     pub needs_redraw: bool,             // Flag indicating if the task card needs to be redrawn
 }
 
 impl TaskExecutionViewModel {
+    pub fn is_arena_task(&self) -> bool {
+        self.arena.is_some()
+    }
+
+    pub fn set_arena_session_ids(&mut self, session_ids: &[String]) {
+        let Some(arena) = self.arena.as_mut() else {
+            return;
+        };
+        arena.set_session_ids(session_ids);
+        self.needs_redraw = true;
+    }
+
+    pub fn mark_arena_winner(&mut self, side: ArenaSide) {
+        let Some(arena) = self.arena.as_mut() else {
+            return;
+        };
+        arena.mark_winner(side);
+        self.needs_redraw = true;
+    }
+
+    pub fn process_task_event_for_session(
+        &mut self,
+        session_id: &str,
+        event: SessionEvent,
+        settings: &Settings,
+    ) {
+        if self.arena.is_some() {
+            self.process_task_event_arena(session_id, event, settings);
+        } else {
+            self.process_task_event(event, settings);
+        }
+    }
+
     /// Process a SessionEvent directly on this task card
     /// This is the core event processing logic that can be called directly
     pub fn process_task_event(&mut self, event: SessionEvent, settings: &Settings) {
@@ -571,6 +722,158 @@ impl TaskExecutionViewModel {
             if process_activity_event(activity_entries, &event, settings.activity_rows()) {
                 self.needs_redraw = true;
             }
+        }
+    }
+
+    fn process_task_event_arena(
+        &mut self,
+        session_id: &str,
+        event: SessionEvent,
+        settings: &Settings,
+    ) {
+        debug!(
+            "Processing arena task event on {} for session {}: {:?}",
+            self.id, session_id, event
+        );
+
+        if let Some(line) = summarize_event_for_dashboard(&event) {
+            let max_rows = settings.activity_rows();
+            if let Some(arena) = self.arena.as_mut() {
+                let side = arena
+                    .side_for_session_id(session_id)
+                    .or_else(|| arena.assign_unbound_session(session_id));
+                if let Some(side) = side {
+                    let target = match side {
+                        ArenaSide::Left => &mut arena.left.recent_output,
+                        ArenaSide::Right => &mut arena.right.recent_output,
+                    };
+                    push_trimmed(target, line, max_rows);
+                    self.needs_redraw = true;
+                }
+            }
+        }
+
+        // Keep the global recent_output updated too (used by completed cards and tests).
+        if let SessionEvent::Log { message, .. } = &event {
+            push_trimmed(
+                &mut self.recent_output,
+                message.clone(),
+                settings.activity_rows(),
+            );
+        }
+
+        // Handle status events as per-session updates, then derive an overall task state.
+        if let SessionEvent::Status { status, .. } = &event {
+            if let Some(arena) = self.arena.as_mut() {
+                let side = arena
+                    .side_for_session_id(session_id)
+                    .or_else(|| arena.assign_unbound_session(session_id));
+                if let Some(side) = side {
+                    let side_vm = match side {
+                        ArenaSide::Left => &mut arena.left,
+                        ArenaSide::Right => &mut arena.right,
+                    };
+                    side_vm.state = clamp_status_update(side_vm.state, *status);
+                }
+
+                let combined = combined_arena_state(arena.left.state, arena.right.state);
+                self.apply_status_update(combined);
+            }
+            return;
+        }
+
+        // For non-status events, update aggregated activity entries (best-effort) if still active.
+        if matches!(
+            self.task.state,
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged
+        ) {
+            return;
+        }
+
+        if !matches!(self.card_type, TaskCardType::Active { .. }) {
+            self.card_type = TaskCardType::Active {
+                activity_entries: Vec::new(),
+                pause_delete_buttons: "Pause | Delete".to_string(),
+            };
+            self.needs_redraw = true;
+        }
+
+        if let TaskCardType::Active {
+            ref mut activity_entries,
+            ..
+        } = self.card_type
+        {
+            if process_activity_event(activity_entries, &event, settings.activity_rows()) {
+                self.needs_redraw = true;
+            }
+        }
+    }
+
+    fn apply_status_update(&mut self, desired_state: TaskState) {
+        let is_final_state = |s: TaskState| {
+            matches!(
+                s,
+                TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged
+            )
+        };
+
+        let current_state = self.task.state;
+        let incoming_state = desired_state;
+
+        // Be defensive against out-of-order status events:
+        // once we reach a final state, don't allow later non-final updates to "resurrect" the task.
+        let desired_state = if is_final_state(current_state) {
+            match (current_state, incoming_state) {
+                (TaskState::Merged, _) => TaskState::Merged,
+                (
+                    TaskState::Completed | TaskState::Failed | TaskState::Cancelled,
+                    TaskState::Merged,
+                ) => TaskState::Merged,
+                _ => current_state,
+            }
+        } else {
+            incoming_state
+        };
+
+        if self.task.state != desired_state {
+            self.task.state = desired_state;
+            self.needs_redraw = true;
+        }
+        if self.metadata.state != desired_state {
+            self.metadata.state = desired_state;
+            self.needs_redraw = true;
+        }
+
+        if is_final_state(desired_state) {
+            let new_card_type = match desired_state {
+                TaskState::Completed | TaskState::Failed | TaskState::Cancelled => {
+                    TaskCardType::Completed {
+                        delivery_indicators: match desired_state {
+                            TaskState::Failed => "Failed".to_string(),
+                            TaskState::Cancelled => "Cancelled".to_string(),
+                            _ => String::new(),
+                        },
+                    }
+                }
+                TaskState::Merged => TaskCardType::Merged {
+                    delivery_indicators: String::new(),
+                },
+                _ => unreachable!("Final state must map to Completed or Merged card type"),
+            };
+            if self.card_type != new_card_type {
+                self.card_type = new_card_type;
+                self.needs_redraw = true;
+            }
+            return;
+        }
+
+        // Ensure non-final tasks stay in the active card type.
+        if !matches!(self.card_type, TaskCardType::Active { .. }) {
+            self.card_type = TaskCardType::Active {
+                activity_entries: Vec::new(),
+                pause_delete_buttons: "Pause | Delete".to_string(),
+            };
+            self.needs_redraw = true;
         }
     }
 
@@ -1042,4 +1345,110 @@ pub fn process_activity_event(
     }
 
     modified
+}
+
+fn push_trimmed(lines: &mut Vec<String>, line: String, max_rows: usize) {
+    lines.push(line);
+    if lines.len() > max_rows {
+        let excess = lines.len() - max_rows;
+        lines.drain(0..excess);
+    }
+}
+
+fn clamp_status_update(current: TaskState, incoming: TaskState) -> TaskState {
+    let is_final_state = |s: TaskState| {
+        matches!(
+            s,
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged
+        )
+    };
+
+    if is_final_state(current) {
+        match (current, incoming) {
+            (TaskState::Merged, _) => TaskState::Merged,
+            (
+                TaskState::Completed | TaskState::Failed | TaskState::Cancelled,
+                TaskState::Merged,
+            ) => TaskState::Merged,
+            _ => current,
+        }
+    } else {
+        incoming
+    }
+}
+
+fn combined_arena_state(left: TaskState, right: TaskState) -> TaskState {
+    let is_finalish = |s: TaskState| {
+        matches!(
+            s,
+            TaskState::Completed
+                | TaskState::Failed
+                | TaskState::Cancelled
+                | TaskState::Merged
+                | TaskState::Stopped
+        )
+    };
+
+    // If both sessions are done (including a user-initiated stop), surface the strongest final state.
+    if is_finalish(left) && is_finalish(right) {
+        if left == TaskState::Merged || right == TaskState::Merged {
+            return TaskState::Merged;
+        }
+        if left == TaskState::Failed || right == TaskState::Failed {
+            return TaskState::Failed;
+        }
+        if left == TaskState::Cancelled || right == TaskState::Cancelled {
+            return TaskState::Cancelled;
+        }
+        if left == TaskState::Stopped && right == TaskState::Stopped {
+            return TaskState::Stopped;
+        }
+        return TaskState::Completed;
+    }
+
+    // Prefer transitional states that indicate an in-progress stop.
+    if left == TaskState::Stopping || right == TaskState::Stopping {
+        return TaskState::Stopping;
+    }
+
+    // Any running-ish state means the arena is still active.
+    let is_runningish = |s: TaskState| {
+        matches!(
+            s,
+            TaskState::Running | TaskState::Pausing | TaskState::Paused | TaskState::Resuming
+        )
+    };
+    if is_runningish(left) || is_runningish(right) {
+        return TaskState::Running;
+    }
+
+    // Otherwise, keep it queued/provisioning until something runs.
+    if left == TaskState::Provisioning || right == TaskState::Provisioning {
+        return TaskState::Provisioning;
+    }
+    TaskState::Queued
+}
+
+fn summarize_event_for_dashboard(event: &SessionEvent) -> Option<String> {
+    match event {
+        SessionEvent::Log { message, .. } => Some(message.clone()),
+        SessionEvent::Thought { thought, .. } => Some(format!("💭 {}", thought)),
+        SessionEvent::ToolUse { tool_name, .. } => Some(format!("🔧 {}", tool_name)),
+        SessionEvent::ToolResult { tool_name, .. } => Some(format!("✅ {}", tool_name)),
+        SessionEvent::FileEdit { file_path, .. } => Some(format!("📝 {}", file_path)),
+        SessionEvent::FileRead { file_path, .. } => Some(format!("📖 {}", file_path)),
+        SessionEvent::UserInput {
+            author, content, ..
+        } => Some(format!("👤 {}: {}", author, content)),
+        SessionEvent::SandboxCommandStarted { command, .. } => Some(format!("▶ {}", command)),
+        SessionEvent::SandboxCommandCompleted {
+            exit_code, signal, ..
+        } => Some(match (exit_code, signal) {
+            (Some(code), _) => format!("■ exit {}", code),
+            (None, Some(sig)) => format!("■ signal {}", sig),
+            (None, None) => "■ done".to_string(),
+        }),
+        SessionEvent::Status { .. } | SessionEvent::RawAcpMessage { .. } => None,
+        _ => None,
+    }
 }

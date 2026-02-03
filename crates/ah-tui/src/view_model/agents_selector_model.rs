@@ -2006,6 +2006,9 @@ impl ViewModel {
                     match task_manager_for_events.launch_task(params).await {
                         ah_core::task_manager::TaskLaunchResult::Success { session_ids } => {
                             debug!("Task launched successfully: {:?}", session_ids);
+                            if let Ok(mut task_card) = task_card_for_events.lock() {
+                                task_card.set_arena_session_ids(&session_ids);
+                            }
                             let _ = ui_tx.send(Msg::TaskSessionsUpdated {
                                 task_id: task_id_for_sessions.clone(),
                                 session_ids: session_ids.clone(),
@@ -2038,7 +2041,8 @@ impl ViewModel {
                                                 if let Ok(mut task_card) =
                                                     task_card_for_session.lock()
                                                 {
-                                                    task_card.process_task_event(
+                                                    task_card.process_task_event_for_session(
+                                                        &session_id,
                                                         event,
                                                         &settings_for_session,
                                                     );
@@ -2211,6 +2215,105 @@ impl ViewModel {
                             error,
                         });
                     }
+                }
+            }
+        });
+    }
+
+    fn keep_arena_side(
+        &mut self,
+        task_index: usize,
+        side: crate::view_model::task_execution::ArenaSide,
+    ) {
+        let Some(task_card) = self.task_cards.get(task_index) else {
+            tracing::warn!(task_index, "Arena keep requested for missing task card");
+            return;
+        };
+
+        let (task_id, loser_session_id, message) = if let Ok(mut card) = task_card.lock() {
+            let task_id = card.id.clone();
+
+            let Some(arena) = card.arena.as_ref() else {
+                self.status_bar.status_message = None;
+                self.status_bar.error_message =
+                    Some("Arena mode is not available for this task".to_string());
+                self.needs_redraw = true;
+                return;
+            };
+
+            if arena.is_finalized() {
+                self.status_bar.status_message = Some("Arena already decided".to_string());
+                self.status_bar.error_message = None;
+                self.needs_redraw = true;
+                return;
+            }
+
+            let mapped_sessions = self.task_session_ids.get(&card.id).cloned().unwrap_or_default();
+
+            let left_session =
+                arena.left.session_id.clone().or_else(|| mapped_sessions.first().cloned());
+            let right_session =
+                arena.right.session_id.clone().or_else(|| mapped_sessions.get(1).cloned());
+
+            let (Some(left_session), Some(right_session)) = (left_session, right_session) else {
+                self.status_bar.status_message = None;
+                self.status_bar.error_message =
+                    Some("Arena sessions not ready yet; try again in a moment".to_string());
+                self.needs_redraw = true;
+                return;
+            };
+
+            let (winner_label, loser_label, loser_session_id) = match side {
+                crate::view_model::task_execution::ArenaSide::Left => (
+                    arena.left.agent.display_name(),
+                    arena.right.agent.display_name(),
+                    right_session,
+                ),
+                crate::view_model::task_execution::ArenaSide::Right => (
+                    arena.right.agent.display_name(),
+                    arena.left.agent.display_name(),
+                    left_session,
+                ),
+            };
+
+            let message = Some(format!("Kept {}; stopping {}", winner_label, loser_label));
+
+            card.mark_arena_winner(side);
+
+            (task_id, loser_session_id, message)
+        } else {
+            tracing::warn!(task_index, "Arena keep requested for locked task card");
+            return;
+        };
+
+        self.change_focus(DashboardFocusState::ExistingTask(task_index));
+        self.status_bar.status_message = message;
+        self.status_bar.error_message = None;
+        self.needs_redraw = true;
+
+        let task_manager = Arc::clone(&self.task_manager);
+        let ui_tx = self.ui_tx.clone();
+        tokio::spawn(async move {
+            match task_manager.stop_task(&loser_session_id).await {
+                TaskStopResult::Success => {
+                    tracing::info!(
+                        task_id = %task_id,
+                        session_id = %loser_session_id,
+                        "Arena keep: stop requested for losing session"
+                    );
+                }
+                TaskStopResult::Failure { error } => {
+                    tracing::warn!(
+                        task_id = %task_id,
+                        session_id = %loser_session_id,
+                        error = %error,
+                        "Arena keep: stop request failed"
+                    );
+                    let _ = ui_tx.send(Msg::TaskStopFailed {
+                        task_id,
+                        session_id: loser_session_id,
+                        error,
+                    });
                 }
             }
         });
@@ -2951,6 +3054,8 @@ pub enum MouseAction {
     /// the draft card).
     OpenTaskInfo(usize),
     DeleteTask(usize),
+    ArenaKeepLeft(usize),
+    ArenaKeepRight(usize),
     OpenSettings,
     EditFilter(FilterControl),
     Footer(FooterAction),
@@ -3831,7 +3936,16 @@ impl ViewModel {
                 session_ids,
             } => {
                 if !session_ids.is_empty() {
-                    self.task_session_ids.insert(task_id, session_ids);
+                    self.task_session_ids.insert(task_id.clone(), session_ids.clone());
+                    for task_card in &self.task_cards {
+                        let Ok(mut card) = task_card.lock() else {
+                            continue;
+                        };
+                        if card.id == task_id {
+                            card.set_arena_session_ids(&session_ids);
+                            break;
+                        }
+                    }
                 }
             }
             Msg::TaskStopFailed {
@@ -8180,6 +8294,18 @@ impl ViewModel {
             MouseAction::DeleteTask(task_index) => {
                 let _ = self.delete_task_card(task_index);
             }
+            MouseAction::ArenaKeepLeft(task_index) => {
+                self.keep_arena_side(
+                    task_index,
+                    crate::view_model::task_execution::ArenaSide::Left,
+                );
+            }
+            MouseAction::ArenaKeepRight(task_index) => {
+                self.keep_arena_side(
+                    task_index,
+                    crate::view_model::task_execution::ArenaSide::Right,
+                );
+            }
             MouseAction::SelectFilterBarLine => {
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::FilterBarLine);
                 self.change_focus(DashboardFocusState::FilterBarLine);
@@ -9969,6 +10095,10 @@ fn create_task_card_from_execution(
     settings: &Settings,
 ) -> TaskExecutionViewModel {
     let title = format_title_from_execution(&task);
+    let arena = crate::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
+        &task.agents,
+        task.state,
+    );
     let recent_output = task
         .activity
         .iter()
@@ -10083,6 +10213,7 @@ fn create_task_card_from_execution(
         height: 1, // Will be calculated in the view layer
         card_type,
         recent_output,
+        arena,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
         needs_redraw: false,
@@ -10266,6 +10397,11 @@ fn create_task_card_view_models(
                         model: model_name,
                         ..Default::default()
                     };
+                    let arena =
+                        crate::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
+                            &task_execution.agents,
+                            task_execution.state,
+                        );
 
                     TaskExecutionViewModel {
                         id: task_execution.id.clone(),
@@ -10283,6 +10419,7 @@ fn create_task_card_view_models(
                             .rev()
                             .cloned()
                             .collect(),
+                        arena,
                         launch_command: None,
                         focus_element: TaskExecutionFocusState::None,
                         needs_redraw: false,

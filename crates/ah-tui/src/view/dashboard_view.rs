@@ -44,6 +44,7 @@ use crate::view::draft_card;
 use crate::view::header::render_agent_harbor_ascii_logo;
 use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::AgentActivityRow;
+use crate::view_model::task_execution::ArenaOutcome;
 use crate::view_model::{DashboardFocusState, TaskCardType};
 use crate::view_model::{
     DraftSaveState, TaskEntryViewModel, TaskExecutionFocusState, TaskExecutionViewModel,
@@ -566,14 +567,14 @@ fn render_tasks_grid(
             DashboardFocusState::ExistingTask(idx) if idx == task_idx
         );
 
-        let (stop_rect, task_state) =
+        let (hit_zones, task_state) =
             render_compact_task_card(frame, rect, &card_guard, theme, is_selected);
 
         // Keep mouse selection semantics consistent with ViewModel::perform_mouse_action:
         // index 0 selects the primary draft card; tasks are offset by +1.
         hit_registry.register(rect, MouseAction::SelectCard(task_idx.saturating_add(1)));
 
-        if let Some(stop_rect) = stop_rect {
+        if let Some(stop_rect) = hit_zones.stop_rect {
             let action = match task_state {
                 TaskState::Stopped
                 | TaskState::Completed
@@ -583,6 +584,13 @@ fn render_tasks_grid(
                 _ => MouseAction::StopTask(task_idx),
             };
             hit_registry.register(stop_rect, action);
+        }
+
+        if let Some(keep_left) = hit_zones.arena_keep_left {
+            hit_registry.register(keep_left, MouseAction::ArenaKeepLeft(task_idx));
+        }
+        if let Some(keep_right) = hit_zones.arena_keep_right {
+            hit_registry.register(keep_right, MouseAction::ArenaKeepRight(task_idx));
         }
     }
 }
@@ -605,14 +613,23 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
     out
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct TaskCardHitZones {
+    stop_rect: Option<Rect>,
+    arena_keep_left: Option<Rect>,
+    arena_keep_right: Option<Rect>,
+}
+
 fn render_compact_task_card(
     frame: &mut Frame<'_>,
     area: Rect,
     card: &TaskExecutionViewModel,
     theme: &Theme,
     is_selected: bool,
-) -> (Option<Rect>, TaskState) {
+) -> (TaskCardHitZones, TaskState) {
     frame.render_widget(Clear, area);
+
+    let mut hit_zones = TaskCardHitZones::default();
 
     let border_color = if is_selected {
         theme.primary
@@ -642,7 +659,14 @@ fn render_compact_task_card(
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
-        return (None, state);
+        return (hit_zones, state);
+    }
+
+    if let Some(arena) = &card.arena {
+        let (keep_left, keep_right) = render_arena_task_contents(frame, inner, arena, theme);
+        hit_zones.arena_keep_left = keep_left;
+        hit_zones.arena_keep_right = keep_right;
+        return (hit_zones, state);
     }
 
     let repo_name = std::path::Path::new(&card.metadata.repository)
@@ -815,7 +839,180 @@ fn render_compact_task_card(
         }
     }
 
-    (stop_rect, state)
+    hit_zones.stop_rect = stop_rect;
+    (hit_zones, state)
+}
+
+fn render_arena_task_contents(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    arena: &crate::view_model::task_execution::ArenaTaskViewModel,
+    theme: &Theme,
+) -> (Option<Rect>, Option<Rect>) {
+    if area.width == 0 || area.height == 0 {
+        return (None, None);
+    }
+
+    // Split into two side-by-side panes with a 1-column gap when possible.
+    let gap = if area.width >= 7 { 1 } else { 0 };
+    let chunks = if gap == 1 {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(50),
+                Constraint::Length(1),
+                Constraint::Percentage(50),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(area)
+    };
+
+    let (left_area, right_area) = if gap == 1 {
+        (chunks[0], chunks[2])
+    } else {
+        (chunks[0], chunks[1])
+    };
+
+    let keep_left = render_arena_side(frame, left_area, &arena.left, arena, theme);
+    let keep_right = render_arena_side(frame, right_area, &arena.right, arena, theme);
+
+    (keep_left, keep_right)
+}
+
+fn render_arena_side(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    side: &crate::view_model::task_execution::ArenaSideViewModel,
+    arena: &crate::view_model::task_execution::ArenaTaskViewModel,
+    theme: &Theme,
+) -> Option<Rect> {
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+
+    let (border_color, label, label_style, is_keep_action) = match side.outcome {
+        ArenaOutcome::Winner => (
+            theme.success,
+            "Winner",
+            Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+            false,
+        ),
+        ArenaOutcome::Loser => (
+            theme.error,
+            "Loser",
+            Style::default().fg(theme.error).add_modifier(Modifier::BOLD),
+            false,
+        ),
+        ArenaOutcome::Running => {
+            if arena.is_finalized() {
+                (
+                    theme.dim_border,
+                    "",
+                    Style::default().fg(theme.muted),
+                    false,
+                )
+            } else {
+                (
+                    theme.border,
+                    "Keep",
+                    Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+                    true,
+                )
+            }
+        }
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme.bg));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+
+    // Header row: agent name (left) + Keep/Winner/Loser label (right).
+    let header = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: 1,
+    };
+    let agent_label = side.agent.display_name();
+    let action_width = label.chars().count() as u16;
+    let mut keep_rect = None;
+
+    if !label.is_empty() && header.width > action_width.saturating_add(1) {
+        let left_width = header.width - action_width - 1;
+        let left_area = Rect {
+            x: header.x,
+            y: header.y,
+            width: left_width,
+            height: 1,
+        };
+        let right_area = Rect {
+            x: header.x + header.width - action_width,
+            y: header.y,
+            width: action_width,
+            height: 1,
+        };
+
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(&agent_label, left_width as usize))
+                .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+            left_area,
+        );
+        frame.render_widget(Paragraph::new(label).style(label_style), right_area);
+
+        if is_keep_action {
+            keep_rect = Some(right_area);
+        }
+    } else {
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(&agent_label, header.width as usize))
+                .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+            header,
+        );
+    }
+
+    // Output rows.
+    let available_lines = inner.height.saturating_sub(1) as usize;
+    if available_lines == 0 {
+        return keep_rect;
+    }
+
+    let mut lines = side
+        .recent_output
+        .iter()
+        .rev()
+        .take(available_lines)
+        .cloned()
+        .collect::<Vec<_>>();
+    lines.reverse();
+    if lines.is_empty() {
+        lines.push("…".to_string());
+    }
+
+    for (i, line) in lines.into_iter().take(available_lines).enumerate() {
+        let row = Rect {
+            x: inner.x,
+            y: inner.y.saturating_add(1).saturating_add(i as u16),
+            width: inner.width,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(&line, row.width as usize))
+                .style(Style::default().fg(theme.muted)),
+            row,
+        );
+    }
+
+    keep_rect
 }
 
 // Helper function to find the textarea area for a given card (needed for cursor positioning).
