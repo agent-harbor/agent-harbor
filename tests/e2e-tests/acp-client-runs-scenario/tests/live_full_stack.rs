@@ -17,10 +17,10 @@
 //! 4. `e2e_full_stack_error_propagation` - Errors propagate correctly through stack
 
 use acp_client_runs_scenario::full_stack_orchestrator::FullStackOrchestrator;
+use acp_client_runs_scenario::short_tmpdir;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, info};
 
@@ -112,7 +112,7 @@ async fn e2e_full_stack_simple_response() -> Result<()> {
     info!("Test: e2e_full_stack_simple_response");
 
     // Create temporary directory
-    let tmpdir = TempDir::new()?;
+    let tmpdir = short_tmpdir()?;
     let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
 
     // Verify scenario exists
@@ -293,7 +293,7 @@ async fn e2e_full_stack_tool_calls() -> Result<()> {
     info!("Test: e2e_full_stack_tool_calls");
 
     // Create temporary directory
-    let tmpdir = TempDir::new()?;
+    let tmpdir = short_tmpdir()?;
     let scenario_path = scenarios_dir().join("basic/multi_tool_sequential.yaml");
 
     // Verify scenario exists
@@ -460,7 +460,7 @@ async fn e2e_full_stack_cross_style() -> Result<()> {
     info!("Test: e2e_full_stack_cross_style");
 
     // Create temporary directory
-    let tmpdir = TempDir::new()?;
+    let tmpdir = short_tmpdir()?;
     let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
 
     // Verify scenario exists
@@ -607,7 +607,7 @@ async fn e2e_full_stack_error_propagation() -> Result<()> {
     info!("Test: e2e_full_stack_error_propagation");
 
     // Create temporary directory
-    let tmpdir = TempDir::new()?;
+    let tmpdir = short_tmpdir()?;
 
     // Use a scenario that might trigger errors, or we'll test with invalid session ID
     let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");

@@ -25,9 +25,14 @@ fn initialize_shim() {
     enable_auto_propagation();
 
     if let ShimState::Ready { .. } = &state {
-        info!("[ah-command-trace-shim] Shim initialized with hooks (connection will be lazy)");
         // Enable hooks for command tracing when a socket is configured
         stackable_hooks::enable_hooks();
+        // Eagerly connect and self-report this process, matching the Linux
+        // behaviour. Without this, short-lived commands like `echo` would exit
+        // before the lazy connection fires, and the trace server would never
+        // receive a CommandStart for the initial process.
+        let _ = crate::posix::initialize_client();
+        info!("[ah-command-trace-shim] Shim initialized with hooks (self-reported)");
     } else {
         // No socket configured - skip hooks but auto-propagation is still active
         info!("[ah-command-trace-shim] Shim in propagation-only mode (no socket configured)");

@@ -209,6 +209,7 @@ impl XpcControlService {
             Request::FSEventsTranslatePaths(_) => {
                 todo!("FSEventsTranslatePaths not implemented for XPC control")
             }
+            Request::BranchList(_) => self.handle_branch_list().await,
         }
     }
 
@@ -286,6 +287,22 @@ impl XpcControlService {
                 Ok(response.as_ssz_bytes())
             }
         }
+    }
+
+    #[allow(dead_code)]
+    async fn handle_branch_list(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let branches = self.adapter.core().branch_list();
+        let branch_infos: Vec<BranchInfo> = branches
+            .into_iter()
+            .map(|b| BranchInfo {
+                id: b.id.to_string().into_bytes(),
+                name: b.name.clone().map(|s| s.into_bytes()),
+                parent: b.parent.map(|p| p.to_string()).unwrap_or_default().into_bytes(),
+            })
+            .collect();
+
+        let response = Response::branch_list(branch_infos);
+        Ok(response.as_ssz_bytes())
     }
 
     // M5: handle_branch_bind removed - BranchBind is not supported in FSKit adapter.

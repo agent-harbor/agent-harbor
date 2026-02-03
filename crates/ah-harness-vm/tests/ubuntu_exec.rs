@@ -25,18 +25,26 @@
 //! - Status file: specs/Public/VM-Recipes-for-Multi-OS-Testing.status.md
 //! - M5 acceptance criteria: exec() method with timeout handling and error reporting
 
+#[cfg(target_os = "linux")]
 use ah_harness_vm::{VMConfig, VMError, VMInstance};
+#[cfg(target_os = "linux")]
 use std::fs::{self, OpenOptions};
+#[cfg(target_os = "linux")]
 use std::io::{Write, stderr};
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
+#[cfg(target_os = "linux")]
 use tracing::info;
+#[cfg(target_os = "linux")]
 use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 /// Create a unique log file for this test run.
 ///
 /// The log file is stored in the tests/logs directory with a timestamp to
 /// ensure uniqueness across multiple test runs.
+#[cfg(target_os = "linux")]
 fn create_test_log(test_name: &str) -> PathBuf {
     // Ensure the logs directory exists.
     let logs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/logs");
@@ -56,6 +64,7 @@ fn create_test_log(test_name: &str) -> PathBuf {
 ///
 /// - File: DEBUG level with all details (for post-mortem analysis)
 /// - Console: INFO level with progress updates (for timeout debugging)
+#[cfg(target_os = "linux")]
 fn init_logging(log_file: &PathBuf) {
     // Create a file appender for the log.
     let file = OpenOptions::new()
@@ -85,6 +94,7 @@ fn init_logging(log_file: &PathBuf) {
 /// This binds to port 0 to let the OS select a free port, then releases it
 /// immediately. While there's a small race window, it avoids hard-coded ports
 /// that can collide when tests run in parallel.
+#[cfg(target_os = "linux")]
 fn pick_available_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
@@ -96,11 +106,13 @@ fn pick_available_port() -> u16 {
 ///
 /// This guard prints the log file path and size when the test panics, keeping
 /// failure output minimal while still pointing to the detailed logs.
+#[cfg(target_os = "linux")]
 struct TestLogGuard {
     log_file: PathBuf,
     test_name: String,
 }
 
+#[cfg(target_os = "linux")]
 impl TestLogGuard {
     fn new(test_name: &str, log_file: PathBuf) -> Self {
         Self {
@@ -110,6 +122,7 @@ impl TestLogGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for TestLogGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
@@ -127,6 +140,7 @@ impl Drop for TestLogGuard {
 }
 
 #[tokio::test]
+#[cfg(target_os = "linux")] // VM tests require KVM which is only available on Linux
 #[allow(clippy::disallowed_methods)] // Allow eprintln! for test progress visibility (see Logging-Guidelines.md)
 async fn test_ubuntu_exec() {
     // Create unique log file for this test run.

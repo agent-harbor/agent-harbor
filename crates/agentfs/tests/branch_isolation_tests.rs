@@ -6,9 +6,13 @@
 //! These tests verify that the sandbox infrastructure properly isolates branches
 //! and prevents escape to other branches or the host filesystem.
 
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use tempfile::TempDir;
-use tracing::{info, warn};
+#[cfg(target_os = "linux")]
+use tracing::info;
+use tracing::warn;
 
 // Initialize tracing for tests
 fn init_tracing() {
@@ -19,6 +23,7 @@ fn init_tracing() {
 }
 
 /// Helper to create a test AgentFS structure with branches
+#[cfg(target_os = "linux")]
 fn create_test_agentfs_structure() -> std::io::Result<TempDir> {
     let temp_dir = TempDir::new()?;
     let mount_point = temp_dir.path();

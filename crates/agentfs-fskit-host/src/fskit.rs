@@ -5,9 +5,11 @@
 
 use super::{FsKitAdapter, FsKitConfig};
 use agentfs_core::error::FsResult;
-use agentfs_core::{Attributes, BranchId, OpenOptions};
+use agentfs_core::{Attributes, BranchId, FileMode, FileTimes, OpenOptions};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // Note: FSKit implementation requires macOS-specific frameworks
 // These imports would be used in a real FSKit extension
@@ -155,6 +157,7 @@ fn resolve_fskit_path(path: &Path) -> ResolvedPath {
 /// Note: We use a hash of the path instead of node_id because the Attributes
 /// struct doesn't contain node_id information. This still provides stable
 /// and unique inodes across branches.
+#[allow(dead_code)]
 fn generate_inode(branch_id: BranchId, path: &Path) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -291,7 +294,7 @@ impl FsVolume {
                 Ok(branches.into_iter().map(|b| (format!("{}", b.id), true)).collect())
             }
             ResolvedPath::BranchRoot(branch_id) | ResolvedPath::BranchPath(branch_id, _) => {
-                // Branch directory: use opendir_in_branch + readdir_in_branch
+                // Branch directory: use opendir_in_branch + readdir loop
                 let branch_path = match &resolved {
                     ResolvedPath::BranchRoot(_) => Path::new("/"),
                     ResolvedPath::BranchPath(_, p) => p.as_path(),
@@ -302,23 +305,10 @@ impl FsVolume {
                 let dir_handle =
                     self.adapter.core().opendir_in_branch(branch_id, &pid, branch_path)?;
 
-                // Read all directory entries
+                // Read all directory entries one at a time via readdir
                 let mut entries = Vec::new();
-                let mut offset = 0;
-                loop {
-                    let batch = self.adapter.core().readdir_in_branch(
-                        branch_id, &pid, dir_handle, offset, 100, // batch size
-                    )?;
-
-                    if batch.is_empty() {
-                        break;
-                    }
-
-                    offset += batch.len() as i64;
-                    for entry in batch {
-                        // entry is (name, is_dir)
-                        entries.push(entry);
-                    }
+                while let Some(entry) = self.adapter.core().readdir(&pid, dir_handle)? {
+                    entries.push((entry.name, entry.is_dir));
                 }
 
                 self.adapter.core().closedir(&pid, dir_handle)?;
@@ -338,37 +328,87 @@ impl FsVolume {
 
     /// M5: Helper to create attributes for virtual directories
     fn make_virtual_dir_attr(&self) -> FsResult<Attributes> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let secs = now.as_secs() as i64;
+        let nsecs = now.subsec_nanos();
+
         Ok(Attributes {
-            size: 0,
-            mode: 0o755 | libc::S_IFDIR as u32,
-            nlink: 2,
+            len: 0,
+            times: FileTimes {
+                atime: secs,
+                atime_nsec: nsecs,
+                mtime: secs,
+                mtime_nsec: nsecs,
+                ctime: secs,
+                ctime_nsec: nsecs,
+                birthtime: secs,
+                birthtime_nsec: nsecs,
+            },
             uid: unsafe { libc::geteuid() },
             gid: unsafe { libc::getegid() },
-            rdev: 0,
-            blksize: 4096,
-            blocks: 0,
-            atime: std::time::SystemTime::now(),
-            mtime: std::time::SystemTime::now(),
-            ctime: std::time::SystemTime::now(),
-            kind: agentfs_core::FileType::Directory,
+            is_dir: true,
+            is_symlink: false,
+            special_kind: None,
+            nlink: 2,
+            mode_user: FileMode {
+                read: true,
+                write: true,
+                exec: true,
+            },
+            mode_group: FileMode {
+                read: true,
+                write: false,
+                exec: true,
+            },
+            mode_other: FileMode {
+                read: true,
+                write: false,
+                exec: true,
+            },
+            mode_bits: 0o755,
         })
     }
 
     /// M5: Helper to create attributes for control file
     fn make_control_file_attr(&self) -> FsResult<Attributes> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let secs = now.as_secs() as i64;
+        let nsecs = now.subsec_nanos();
+
         Ok(Attributes {
-            size: 0,
-            mode: 0o644 | libc::S_IFREG as u32,
-            nlink: 1,
+            len: 0,
+            times: FileTimes {
+                atime: secs,
+                atime_nsec: nsecs,
+                mtime: secs,
+                mtime_nsec: nsecs,
+                ctime: secs,
+                ctime_nsec: nsecs,
+                birthtime: secs,
+                birthtime_nsec: nsecs,
+            },
             uid: unsafe { libc::geteuid() },
             gid: unsafe { libc::getegid() },
-            rdev: 0,
-            blksize: 4096,
-            blocks: 0,
-            atime: std::time::SystemTime::now(),
-            mtime: std::time::SystemTime::now(),
-            ctime: std::time::SystemTime::now(),
-            kind: agentfs_core::FileType::RegularFile,
+            is_dir: false,
+            is_symlink: false,
+            special_kind: None,
+            nlink: 1,
+            mode_user: FileMode {
+                read: true,
+                write: true,
+                exec: false,
+            },
+            mode_group: FileMode {
+                read: true,
+                write: false,
+                exec: false,
+            },
+            mode_other: FileMode {
+                read: true,
+                write: false,
+                exec: false,
+            },
+            mode_bits: 0o644,
         })
     }
 

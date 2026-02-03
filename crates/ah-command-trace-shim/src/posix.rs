@@ -465,11 +465,38 @@ stackable_hooks::hook! {
     }
 }
 
+/// Helper: send a CommandStart event for an exec-family call.
+///
+/// Called BEFORE the real exec replaces the process image. On macOS,
+/// shells and the C library use fork()+exec() rather than posix_spawn(),
+/// so we must capture CommandStart here to match the behaviour on Linux
+/// where glibc routes simple subprocess launches through posix_spawn().
+///
+/// # Safety
+///
+/// `exec_path`, `exec_argv` and `exec_envp` must satisfy the same
+/// validity invariants as the libc exec functions they originate from.
+unsafe fn emit_exec_command_start(
+    exec_path: *const libc::c_char,
+    exec_argv: *const *mut libc::c_char,
+    exec_envp: *const *mut libc::c_char,
+) {
+    let (executable, args, env, cwd) =
+        unsafe { extract_command_info(exec_path, exec_argv, exec_envp) };
+    // In exec context the *current* process is the child (post-fork),
+    // so its PID is the "child PID" that the trace server expects.
+    let child_pid = std::process::id();
+    let parent_pid = unsafe { libc::getppid() } as u32;
+    send_command_start(child_pid, parent_pid, &executable, args, env, cwd);
+}
+
 stackable_hooks::hook! {
     unsafe fn execve(path: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_execve {
         // Check passthrough mode (command recording)
         if let Some(cfg) = PassthroughConfig::from_env() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
+                // Send CommandStart before exec replaces the process image
+                unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return stackable_hooks::call_next!(
                     cfg.ah_path.as_ptr(),
                     buffers.argv_ptr(),
@@ -477,6 +504,8 @@ stackable_hooks::hook! {
                 );
             }
         }
+        // Send CommandStart before exec replaces the process image
+        unsafe { emit_exec_command_start(path, argv, envp) };
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         stackable_hooks::call_next!(path, argv, envp)
     }
@@ -484,10 +513,11 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn execvp(file: *const libc::c_char, argv: *const *mut libc::c_char) -> libc::c_int => my_execvp {
+        let envp_ptr = environ as *const *mut libc::c_char;
         // Check passthrough mode (command recording)
         if let Some(cfg) = PassthroughConfig::from_env() {
-            let envp_ptr = environ as *const *mut libc::c_char;
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp_ptr) } {
+                unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return libc::execve(
                     cfg.ah_path.as_ptr(),
                     buffers.argv_ptr() as *const *const libc::c_char,
@@ -495,6 +525,8 @@ stackable_hooks::hook! {
                 );
             }
         }
+        // Send CommandStart before exec replaces the process image
+        unsafe { emit_exec_command_start(file, argv, envp_ptr) };
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         stackable_hooks::call_next!(file, argv)
     }
@@ -502,10 +534,11 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn execv(file: *const libc::c_char, argv: *const *mut libc::c_char) -> libc::c_int => my_execv {
+        let envp_ptr = environ as *const *mut libc::c_char;
         // Check passthrough mode (command recording)
         if let Some(cfg) = PassthroughConfig::from_env() {
-            let envp_ptr = environ as *const *mut libc::c_char;
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp_ptr) } {
+                unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return libc::execve(
                     cfg.ah_path.as_ptr(),
                     buffers.argv_ptr() as *const *const libc::c_char,
@@ -513,6 +546,8 @@ stackable_hooks::hook! {
                 );
             }
         }
+        // Send CommandStart before exec replaces the process image
+        unsafe { emit_exec_command_start(file, argv, envp_ptr) };
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         stackable_hooks::call_next!(file, argv)
     }
@@ -523,6 +558,7 @@ stackable_hooks::hook! {
     unsafe fn execveat(dirfd: libc::c_int, pathname: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char, flags: libc::c_int) -> libc::c_int => my_execveat {
         if let Some(cfg) = PassthroughConfig::from_env() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
+                unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return stackable_hooks::call_next!(
                     dirfd,
                     cfg.ah_path.as_ptr(),
@@ -532,6 +568,7 @@ stackable_hooks::hook! {
                 );
             }
         }
+        unsafe { emit_exec_command_start(pathname, argv, envp) };
         stackable_hooks::call_next!(dirfd, pathname, argv, envp, flags)
     }
 }
@@ -541,6 +578,7 @@ stackable_hooks::hook! {
     unsafe fn execvpe(file: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_execvpe {
         if let Some(cfg) = PassthroughConfig::from_env() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
+                unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return stackable_hooks::call_next!(
                     cfg.ah_path.as_ptr(),
                     buffers.argv_ptr(),
@@ -548,6 +586,7 @@ stackable_hooks::hook! {
                 );
             }
         }
+        unsafe { emit_exec_command_start(file, argv, envp) };
         stackable_hooks::call_next!(file, argv, envp)
     }
 }

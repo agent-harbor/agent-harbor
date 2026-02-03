@@ -7,6 +7,7 @@
 //! detect the user's active shell and ask that shell for completion
 //! candidates in a controlled, time-limited manner.
 
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -264,6 +265,7 @@ fn read_process_command(pid: u32) -> Option<(String, Option<std::path::PathBuf>)
     Some((name, exe_path))
 }
 
+#[cfg(target_os = "linux")]
 fn is_known_shell(raw_name: &str) -> bool {
     const KNOWN_SHELLS: &[&str] = &[
         "bash",
