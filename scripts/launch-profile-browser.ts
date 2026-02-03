@@ -33,7 +33,7 @@
  *   2. Log into all the services you need
  *   3. Close the browser when done
  *   4. Sessions are saved to the profile directory
- *   5. Use claude-with-playwright --profile <name> to use those sessions
+ *   5. Use AGENT_BROWSER_PROFILE=<name> claude-with-playwright to use those sessions
  */
 
 import { chromium } from 'playwright';
@@ -110,9 +110,8 @@ async function main() {
   console.log('  - Log into ChatGPT, Claude, Gemini, Grok, etc.');
   console.log('  - All sessions will be saved to the profile directory');
   console.log('  - Close the browser when done');
-  console.log(
-    '  - Launch claude-with-playwright --profile ' + profileName + ' to use these sessions',
-  );
+  console.log('  - Use: AGENT_BROWSER_PROFILE=' + profileName + ' claude-with-playwright');
+  console.log('  - Or: export AGENT_BROWSER_PROFILE=' + profileName);
   console.log();
 
   // Wait for context to close (when user closes browser)
