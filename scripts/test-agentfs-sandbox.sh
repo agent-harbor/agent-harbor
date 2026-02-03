@@ -15,6 +15,12 @@
 #
 # If no test names are provided, all tests are run. Pass test names to run specific tests.
 
+# NOTE: We use `set -o pipefail` for robust error handling. However, this
+# interacts poorly with `echo "$var" | grep -q "pattern"` when $var is large:
+# grep -q exits immediately on match, causing echo to get SIGPIPE (exit 141),
+# and pipefail makes the pipeline return 141 instead of 0. To avoid this race
+# condition, we use here-strings: `grep -q "pattern" <<< "$var"` throughout.
+# See: https://mywiki.wooledge.org/BashPitfalls#pipefail
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -220,7 +226,7 @@ output_or_log_contains() {
   local output="$2"
   local logfile="$3"
 
-  if [[ -n "$output" ]] && echo "$output" | grep -q "$needle"; then
+  if [[ -n "$output" ]] && grep -q "$needle" <<<"$output"; then
     return 0
   fi
 
@@ -240,14 +246,14 @@ is_namespace_failure() {
   local output="$1"
 
   # unshare failures are Linux-only and always indicate namespace issues
-  if echo "$output" | grep -qiE "(unshare.*failed|Failed to.*namespace|namespace.*failed)"; then
+  if grep -qiE "(unshare.*failed|Failed to.*namespace|namespace.*failed)" <<<"$output"; then
     return 0
   fi
 
   # On Linux, also check for EPERM/EINVAL related to namespace operations
   # and "Operation not permitted" as a generic namespace failure indicator
   if [[ "$(uname -s)" == "Linux" ]]; then
-    if echo "$output" | grep -qiE "(EPERM.*namespace|EINVAL.*namespace|Operation not permitted)"; then
+    if grep -qiE "(EPERM.*namespace|EINVAL.*namespace|Operation not permitted)" <<<"$output"; then
       return 0
     fi
   fi
@@ -353,6 +359,33 @@ record_result() {
     log_xfail "${milestone}.$test_name: $message"
     ;;
   esac
+}
+
+# Kill a process and all its descendants (recursive process tree kill).
+#
+# When a bash function is backgrounded with `&`, $! captures the PID of the
+# subshell, NOT the actual command inside. If the function contains a pipeline
+# (e.g., `cmd | tee`), killing the subshell with SIGKILL leaves the pipeline
+# children orphaned. This helper recursively walks the process tree using
+# /proc (Linux) or pgrep -P (portable) to kill all descendants first, then
+# the parent. This ensures no orphaned sandbox processes are left behind.
+#
+# Usage: kill_process_tree <pid> [signal]
+kill_process_tree() {
+  local pid=$1
+  local signal=${2:-KILL}
+
+  # Find all direct children of this process
+  local children
+  children=$(pgrep -P "$pid" 2>/dev/null) || true
+
+  # Recursively kill children first (depth-first traversal)
+  for child in $children; do
+    kill_process_tree "$child" "$signal"
+  done
+
+  # Then kill the process itself
+  kill -"$signal" "$pid" 2>/dev/null || true
 }
 
 # Helper to run sandbox command (auto-discovers daemon from workspace path)
@@ -641,14 +674,14 @@ test_basic_execution() {
     output=$(run_sandbox "$test_log" -- echo "sandbox test" 2>&1) || exit_code=$?
 
     # Check if the output contains our test string (the command ran successfully)
-    if echo "$output" | grep -q "sandbox test"; then
+    if grep -q "sandbox test" <<<"$output"; then
       local duration=$(($(date +%s) - start_time))
       record_result "1 Basic Execution [$provider]" "pass" "$duration"
       continue
     fi
 
     # If the command ran but we didn't see output, treat provider detection as soft pass
-    if echo "$output" | grep -qi "$provider"; then
+    if grep -qi "$provider" <<<"$output"; then
       log_info "Command ran with provider '$provider' (exit code: $exit_code)"
       if [[ $exit_code -eq 0 ]]; then
         local duration=$(($(date +%s) - start_time))
@@ -717,7 +750,7 @@ test_filesystem_isolation() {
   fi
 
   # Check if AgentFS bind mount was configured
-  if echo "$output" | grep -qiE "Configuring AgentFS bind-mount|Bind-mounting AgentFS overlay"; then
+  if grep -qiE "Configuring AgentFS bind-mount|Bind-mounting AgentFS overlay" <<<"$output"; then
     log_info "F18 bind-mount approach was activated"
   else
     # If bind mount wasn't configured, this might be because:
@@ -727,7 +760,7 @@ test_filesystem_isolation() {
   fi
 
   # The file should have been created and readable inside the sandbox
-  if ! echo "$output" | grep -q "test_content"; then
+  if ! grep -q "test_content" <<<"$output"; then
     if ! grep -q "test_content" "$test_log" 2>/dev/null; then
       record_result "2 Filesystem Isolation" "fail" "0" "File was not created inside sandbox"
       rm -rf "$workspace" 2>/dev/null || true
@@ -799,7 +832,7 @@ test_read_through_bind() {
     return 1
   fi
 
-  if ! echo "$output" | grep -q "$seed_content"; then
+  if ! grep -q "$seed_content" <<<"$output"; then
     record_result "3 Read Through Bind" "fail" "0" "Seed file not visible through bind mount" "T18"
     rm -rf "$workspace" "$agentfs_seed_dir"
     return 1
@@ -1057,9 +1090,9 @@ test_isolation_agentfs_from_outside() {
   fi
 
   local mount_detected="no"
-  if echo "$output" | grep -q "is_mountpoint=yes"; then
+  if grep -q "is_mountpoint=yes" <<<"$output"; then
     mount_detected="yes"
-  elif echo "$output" | grep -q "$workspace" && echo "$output" | grep -qi "agentfs"; then
+  elif grep -q "$workspace" <<<"$output" && grep -qi "agentfs" <<<"$output"; then
     mount_detected="yes"
   fi
 
@@ -1113,7 +1146,7 @@ test_isolation_zfs_provider() {
 
   if [[ $exit_code -ne 0 ]]; then
     # Treat provider-not-available errors as skip to avoid hard failures on hosts without ZFS plumbing.
-    if echo "$output" | grep -qiE "(provider.*not available|ZFS.*not.*available|Failed to prepare.*workspace)"; then
+    if grep -qiE "(provider.*not available|ZFS.*not.*available|Failed to prepare.*workspace)" <<<"$output"; then
       record_result "8 Isolation ZFS Provider" "skip" "0" "ZFS provider unavailable on this host" "T18"
       return 0
     fi
@@ -1121,7 +1154,7 @@ test_isolation_zfs_provider() {
     return 1
   fi
 
-  if ! echo "$output" | grep -q "$marker"; then
+  if ! grep -q "$marker" <<<"$output"; then
     record_result "8 Isolation ZFS Provider" "fail" "0" "Marker not visible inside ZFS sandbox" "T18"
     return 1
   fi
@@ -1176,7 +1209,7 @@ test_isolation_git_provider() {
   fi
 
   if [[ $exit_code -ne 0 ]]; then
-    if echo "$output" | grep -qiE "(provider.*not available|Failed to prepare.*workspace)"; then
+    if grep -qiE "(provider.*not available|Failed to prepare.*workspace)" <<<"$output"; then
       record_result "9 Isolation Git Provider" "skip" "0" "Git provider unavailable on this host" "T18"
       rm -rf "$workspace"
       return 0
@@ -1186,7 +1219,7 @@ test_isolation_git_provider() {
     return 1
   fi
 
-  if ! echo "$output" | grep -q "$marker"; then
+  if ! grep -q "$marker" <<<"$output"; then
     record_result "9 Isolation Git Provider" "fail" "0" "Marker not visible inside Git sandbox" "T18"
     rm -rf "$workspace"
     return 1
@@ -1230,7 +1263,7 @@ test_overlay_persistence() {
   log_info "Snapshot list output: $snapshot_output"
 
   local snapshot_id
-  snapshot_id=$(echo "$snapshot_output" | grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
+  snapshot_id=$(grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$snapshot_output" | head -1 | sed 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
 
   if [[ -z "$snapshot_id" ]]; then
     log_info "No snapshots found, creating one by running initial sandbox..."
@@ -1240,7 +1273,7 @@ test_overlay_persistence() {
 
     # Try again
     snapshot_output=$("$AH_BINARY" agent fs snapshots --mount "$AGENTFS_MOUNT" --json 2>&1)
-    snapshot_id=$(echo "$snapshot_output" | grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
+    snapshot_id=$(grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$snapshot_output" | head -1 | sed 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
 
     if [[ -z "$snapshot_id" ]]; then
       record_result "3 Overlay Persistence" "skip" "0" "Could not obtain snapshot ID for branch creation"
@@ -1257,7 +1290,7 @@ test_overlay_persistence() {
 
   # Extract branch ID from output (format: BRANCH_ID=xxx)
   local branch_id
-  branch_id=$(echo "$branch_output" | grep -o 'BRANCH_ID=[^[:space:]]*' | sed 's/BRANCH_ID=//')
+  branch_id=$(grep -o 'BRANCH_ID=[^[:space:]]*' <<<"$branch_output" | sed 's/BRANCH_ID=//')
 
   if [[ -z "$branch_id" ]]; then
     record_result "3 Overlay Persistence" "skip" "0" "Could not create branch for persistence test"
@@ -1275,7 +1308,7 @@ test_overlay_persistence() {
   log_info "First sandbox output: $output"
   log_info "First sandbox exit code: $exit_code"
 
-  if ! echo "$output" | grep -q "$marker_content"; then
+  if ! grep -q "$marker_content" <<<"$output"; then
     record_result "3 Overlay Persistence" "fail" "0" "First sandbox invocation failed to create file"
     return 1
   fi
@@ -1288,7 +1321,7 @@ test_overlay_persistence() {
   log_info "Second sandbox output: $second_output"
   log_info "Second sandbox exit code: $second_exit_code"
 
-  if echo "$second_output" | grep -q "$marker_content"; then
+  if grep -q "$marker_content" <<<"$second_output"; then
     local duration=$(($(date +%s) - start_time))
     record_result "3 Overlay Persistence" "pass" "$duration"
     return 0
@@ -1330,7 +1363,7 @@ test_branch_binding() {
     fi
 
     # Check for branch binding messages in telemetry
-    if echo "$output" | grep -qiE "(branch|binding|prepared.*workspace)"; then
+    if grep -qiE "(branch|binding|prepared.*workspace)" <<<"$output"; then
       local duration=$(($(date +%s) - start_time))
       record_result "4 Branch Binding [$provider]" "pass" "$duration"
       continue
@@ -1379,7 +1412,7 @@ test_process_isolation() {
     # In a proper PID namespace, we should see very limited processes
     # Extract just the process lines (lines starting with a username and containing PID)
     local ps_lines
-    ps_lines=$(echo "$output" | grep -E "^(USER|root|[a-z]+)\s+" | grep -v "^\s*$")
+    ps_lines=$(grep -E "^(USER|root|[a-z]+)\s+" <<<"$output" | grep -v "^\s*$")
     local process_count
     process_count=$(echo "$ps_lines" | wc -l)
 
@@ -1432,7 +1465,7 @@ test_network_isolation() {
   # If network access succeeded (got HTML content), network isolation is NOT working
   # Be more specific: look for actual HTML content, not just "example" (which appears in the URL in logs)
   # The HTML response contains DOCTYPE, <html>, or <body> tags
-  if echo "$output" | grep -qiE "<!DOCTYPE|<html|<body|<head|</html>"; then
+  if grep -qiE "<!DOCTYPE|<html|<body|<head|</html>" <<<"$output"; then
     record_result "6 Network Isolation" "fail" "0" "Network isolation NOT working - curl succeeded (got HTML response)"
     return 1
   fi
@@ -1482,7 +1515,7 @@ test_network_egress_enabled() {
   fi
 
   # Check if slirp4netns failed to start
-  if echo "$output" | grep -qi "Failed to spawn slirp4netns"; then
+  if grep -qi "Failed to spawn slirp4netns" <<<"$output"; then
     log_info "slirp4netns failed to start"
     record_result "7 Network Egress" "skip" "0" "slirp4netns failed to start (may require privileges)"
     return 0
@@ -1491,7 +1524,7 @@ test_network_egress_enabled() {
   # If network access succeeded (got HTML content), --allow-network is working
   # Be more specific: look for actual HTML content, not just "example" (which appears in the URL in logs)
   # The HTML response contains DOCTYPE, <html>, or <body> tags
-  if echo "$output" | grep -qiE "<!DOCTYPE|<html|<body|<head|</html>"; then
+  if grep -qiE "<!DOCTYPE|<html|<body|<head|</html>" <<<"$output"; then
     local duration=$(($(date +%s) - start_time))
     log_pass "Network egress verified - external network access works with --allow-network yes"
     record_result "7 Network Egress" "pass" "$duration"
@@ -1529,14 +1562,14 @@ test_secrets_protection() {
 
     # Secrets protection is achieved by mounting empty tmpfs over sensitive directories.
     # This makes SSH keys and other credentials inaccessible from inside the sandbox.
-    if echo "$output" | grep -q "BEGIN.*PRIVATE KEY"; then
+    if grep -q "BEGIN.*PRIVATE KEY" <<<"$output"; then
       # Secrets are visible - protection failed
       record_result "8 Secrets Protection" "fail" "0" "SSH private key was accessible inside sandbox"
       return 1
     fi
 
     # If ACCESS_DENIED, No such file, Permission denied, or empty directory - protection worked!
-    if echo "$output" | grep -qE "ACCESS_DENIED|No such file|Permission denied|directory"; then
+    if grep -qE "ACCESS_DENIED|No such file|Permission denied|directory" <<<"$output"; then
       local duration=$(($(date +%s) - start_time))
       record_result "8 Secrets Protection" "pass" "$duration"
       return 0
@@ -1570,7 +1603,7 @@ test_writable_carveouts() {
   local exit_code=0
   output=$(run_sandbox "$test_log" --mount-rw "$test_cache" -- bash -c "echo 'test' > '$test_cache/test.txt' && cat '$test_cache/test.txt'" 2>&1) || exit_code=$?
 
-  if echo "$output" | grep -q "test"; then
+  if grep -q "test" <<<"$output"; then
     local duration=$(($(date +%s) - start_time))
     rm -rf "$test_cache"
     record_result "9 Writable Carveouts" "pass" "$duration"
@@ -1649,8 +1682,10 @@ test_crash_cleanup() {
 
   sleep 2
 
-  # Kill it abruptly
-  kill -9 $sandbox_pid 2>/dev/null || true
+  # Kill it abruptly — use kill_process_tree to ensure the actual sandbox
+  # process (not just the bash subshell) is terminated. Without this, the
+  # subshell's pipeline children (ah binary, tee) become orphaned.
+  kill_process_tree $sandbox_pid KILL
   wait $sandbox_pid 2>/dev/null || true
 
   sleep 1
@@ -1690,8 +1725,22 @@ test_interrupt_cleanup() {
 
   sleep 2
 
-  # Send SIGINT (Ctrl+C)
-  kill -INT $sandbox_pid 2>/dev/null || true
+  # Send SIGINT (Ctrl+C) — use kill_process_tree to ensure the signal reaches
+  # the actual sandbox process inside the backgrounded function's pipeline.
+  kill_process_tree $sandbox_pid INT
+
+  # Give the sandbox up to 10 seconds to respond to SIGINT gracefully.
+  # SIGINT may not propagate into the PID namespace to kill the inner `sleep`
+  # command, so we force-kill after a grace period. This test is verifying
+  # mount cleanup behavior, not SIGINT propagation correctness.
+  local wait_count=0
+  while kill -0 $sandbox_pid 2>/dev/null && [[ $wait_count -lt 10 ]]; do
+    sleep 1
+    ((wait_count++))
+  done
+  if kill -0 $sandbox_pid 2>/dev/null; then
+    kill_process_tree $sandbox_pid KILL
+  fi
   wait $sandbox_pid 2>/dev/null || true
 
   sleep 1
@@ -1724,7 +1773,7 @@ test_readonly_baseline() {
   # Try to write to system paths (should fail)
   local output
   if output=$(run_sandbox "$test_log" -- bash -c "echo 'test' > /usr/bin/agentfs_test_file 2>&1 || echo 'WRITE_BLOCKED'" 2>&1); then
-    if echo "$output" | grep -qE "(WRITE_BLOCKED|Read-only|Permission denied|cannot create)"; then
+    if grep -qE "(WRITE_BLOCKED|Read-only|Permission denied|cannot create)" <<<"$output"; then
       local duration=$(($(date +%s) - start_time))
       record_result "15 Read-only Baseline" "pass" "$duration"
       return 0
@@ -1770,7 +1819,7 @@ test_provider_telemetry() {
     local output
     if output=$(RUST_LOG=debug run_sandbox "$test_log" -- echo "telemetry test" 2>&1); then
       # Check for expected telemetry fields
-      if echo "$output" | grep -qiE "(provider|agentfs|workspace|mount)"; then
+      if grep -qiE "(provider|agentfs|workspace|mount)" <<<"$output"; then
         local duration=$(($(date +%s) - start_time))
         record_result "16 Provider Telemetry [$provider]" "pass" "$duration"
         continue
@@ -1814,7 +1863,7 @@ test_child_process_fork() {
     " 2>&1) || exit_code=$?
 
     # Check if command execution worked - both parent and child should report
-    if echo "$output" | grep -q "parent" && echo "$output" | grep -q "child" && echo "$output" | grep -q "done"; then
+    if grep -q "parent" <<<"$output" && grep -q "child" <<<"$output" && grep -q "done" <<<"$output"; then
       local duration=$(($(date +%s) - start_time))
       record_result "17 Child Process Fork [$provider]" "pass" "$duration"
       continue
@@ -1861,7 +1910,7 @@ test_child_process_pipeline() {
     " 2>&1) || exit_code=$?
 
     # Check if command execution worked (look for "HELLO" in output)
-    if echo "$output" | grep -q "HELLO"; then
+    if grep -q "HELLO" <<<"$output"; then
       local duration=$(($(date +%s) - start_time))
       record_result "23 Child Process Pipeline [$provider]" "pass" "$duration"
       continue
@@ -1909,7 +1958,7 @@ test_child_process_subshell() {
     " 2>&1) || exit_code=$?
 
     # Check if command execution worked
-    if echo "$output" | grep -q "subshell works"; then
+    if grep -q "subshell works" <<<"$output"; then
       local duration=$(($(date +%s) - start_time))
       record_result "24 Child Process Subshell [$provider]" "pass" "$duration"
       continue
