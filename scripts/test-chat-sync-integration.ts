@@ -35,8 +35,6 @@
 
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
 import { execSync } from 'child_process';
 
 // Import adapters
@@ -45,13 +43,11 @@ import { ChatGPTAdapter } from './extractors/chatgpt-adapter.js';
 import { ClaudeAdapter } from './extractors/claude-adapter.js';
 import { GeminiAdapter } from './extractors/gemini-adapter.js';
 import { GrokAdapter } from './extractors/grok-adapter.js';
+import { getProfilePath } from './agent-browser-profiles.js';
 
 // =============================================================================
 // Configuration
 // =============================================================================
-
-const PROFILES_BASE = path.join(os.homedir(), '.local/share/agent-browser-profiles');
-const DEFAULT_PROFILE = 'default';
 
 // Test chat URLs (can be overridden via environment variables)
 const TEST_URLS = {
@@ -103,7 +99,7 @@ function shouldSkipLiveTests(): boolean {
 // =============================================================================
 
 async function launchBrowser(): Promise<BrowserContext> {
-  const profilePath = path.join(PROFILES_BASE, DEFAULT_PROFILE, 'browsers/chromium');
+  const profilePath = getProfilePath();
 
   if (!fs.existsSync(profilePath)) {
     throw new Error(`Profile directory not found: ${profilePath}`);
