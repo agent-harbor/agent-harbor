@@ -15,7 +15,7 @@ echo ""
 # Check if cache directory exists
 if [ -d "$CACHE_DIR" ]; then
   echo "✅ Cache directory exists"
-  ls -la "$CACHE_DIR" | grep -E "(zfs_backing|btrfs_backing|apfs_backing|\.img$|\.sparseimage$)" || echo "   No backing files found"
+  ls -la "$CACHE_DIR" | grep -E "(zfs_backing|btrfs_backing|apfs_backing|fskit_backing|\.img$|\.sparseimage$|\.dmg$)" || echo "   No backing files found"
 else
   echo "❌ Cache directory does not exist"
   echo "   Run 'just create-test-filesystems' to set up test filesystems"
@@ -143,10 +143,68 @@ fi
 
 echo ""
 
+# Check FSKit/AgentFS status (macOS only)
+echo "FSKit/AgentFS Status:"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  echo "  ✅ Running on macOS"
+
+  # Check if extension is activated
+  if pluginkit -m -p com.apple.fskit.fsmodule 2>/dev/null | grep -q "com.agentharbor.AgentHarbor.AgentHarborFS"; then
+    echo "  ✅ AgentFS FSKit extension is activated"
+  else
+    echo "  ❌ AgentFS FSKit extension is not activated"
+    echo "     Activate in System Settings → General → Login Items & Extensions"
+  fi
+
+  if [ -f "$FSKIT_FILE" ]; then
+    echo "  ✅ FSKit backing file exists ($(du -h "$FSKIT_FILE" | cut -f1))"
+  else
+    echo "  ❌ FSKit backing file missing"
+  fi
+
+  # Check if disk device is attached
+  if [ -f "$FSKIT_DEVICE_FILE" ]; then
+    DISK_DEVICE=$(cat "$FSKIT_DEVICE_FILE" 2>/dev/null || echo "")
+    if [ -n "$DISK_DEVICE" ] && diskutil info "$DISK_DEVICE" >/dev/null 2>&1; then
+      echo "  ✅ Disk device $DISK_DEVICE is attached"
+    else
+      echo "  ❌ Disk device not attached (device file exists but device missing)"
+    fi
+  else
+    echo "  ❌ Disk device file missing"
+  fi
+
+  # Check if mounted
+  if mount | grep -q "$FSKIT_MOUNT_POINT"; then
+    echo "  ✅ FSKit filesystem mounted at $FSKIT_MOUNT_POINT"
+
+    # Check if writable
+    if [ -w "$FSKIT_MOUNT_POINT" ]; then
+      echo "  ✅ Mount point is writable"
+    else
+      echo "  ❌ Mount point is not writable"
+    fi
+
+    # Check filesystem type
+    if mount | grep "$FSKIT_MOUNT_POINT" | grep -q "$FSKIT_FS_TYPE"; then
+      echo "  ✅ Filesystem type: $FSKIT_FS_TYPE"
+    else
+      echo "  ⚠️  Unexpected filesystem type"
+    fi
+  else
+    echo "  ❌ FSKit filesystem not mounted"
+  fi
+else
+  echo "  ℹ️  FSKit check skipped (not on macOS)"
+fi
+
+echo ""
+
 # Summary
 ZFS_READY=false
 BTRFS_READY=false
 APFS_READY=false
+FSKIT_READY=false
 
 if command -v zfs >/dev/null 2>&1 && zpool list "$ZFS_POOL" >/dev/null 2>&1 && zfs list "$ZFS_POOL/test_dataset" >/dev/null 2>&1; then
   ZFS_READY=true
@@ -158,6 +216,10 @@ fi
 
 if [[ "$(uname -s)" == "Darwin" ]] && [ -f "$APFS_FILE" ] && hdiutil info | grep -q "$APFS_VOLNAME" && [ -d "/Volumes/$APFS_VOLNAME" ] && [ -w "/Volumes/$APFS_VOLNAME" ]; then
   APFS_READY=true
+fi
+
+if [[ "$(uname -s)" == "Darwin" ]] && [ -f "$FSKIT_FILE" ] && [ -f "$FSKIT_DEVICE_FILE" ] && mount | grep -q "$FSKIT_MOUNT_POINT" && [ -w "$FSKIT_MOUNT_POINT" ]; then
+  FSKIT_READY=true
 fi
 
 echo "Summary:"
@@ -179,11 +241,17 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   else
     echo "  ❌ APFS test filesystem not ready"
   fi
+
+  if $FSKIT_READY; then
+    echo "  ✅ FSKit/AgentFS test filesystem ready"
+  else
+    echo "  ❌ FSKit/AgentFS test filesystem not ready"
+  fi
 fi
 
-if $ZFS_READY || $BTRFS_READY || $APFS_READY; then
+if $ZFS_READY || $BTRFS_READY || $APFS_READY || $FSKIT_READY; then
   echo ""
-  echo "Test filesystems are ready! You can run ZFS/Btrfs/APFS provider tests."
+  echo "Test filesystems are ready! You can run ZFS/Btrfs/APFS/FSKit provider tests."
   exit 0
 else
   echo ""
