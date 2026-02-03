@@ -1161,11 +1161,26 @@ where
         // agent binaries (codex, claude, etc.) to PATH - tmux panes don't inherit
         // these by default.
         //
+        // Also propagate a curated set of environment variables that agents commonly rely on
+        // (API keys, SSH agent socket, etc.). tmux servers may outlive the shell that set these
+        // variables, so new panes might miss them unless we inject them explicitly.
+        //
         // Also propagate COLORTERM (or provide a best-effort fallback) to preserve truecolor
         // detection in agent CLIs.
         let mut env_vars: Vec<(String, String)> = Vec::new();
+        let mut env_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut push_env = |key: &str, value: String| {
+            let value = value.trim().to_string();
+            if value.is_empty() {
+                return;
+            }
+            if env_seen.insert(key.to_string()) {
+                env_vars.push((key.to_string(), value));
+            }
+        };
+
         if let Ok(path) = std::env::var("PATH") {
-            env_vars.push(("PATH".to_string(), path));
+            push_env("PATH", path);
         }
         let tmux_client_termname = || -> Option<String> {
             std::env::var_os("TMUX")?;
@@ -1210,7 +1225,50 @@ where
             likely_truecolor.then_some("truecolor".to_string())
         });
         if let Some(colorterm) = colorterm_to_inject {
-            env_vars.push(("COLORTERM".to_string(), colorterm));
+            push_env("COLORTERM", colorterm);
+        }
+
+        // Agent Harbor & agent credentials / runtime environment.
+        //
+        // These are intentionally explicit to avoid passing the entire environment through to tmux,
+        // but still cover common agent CLIs and auth flows.
+        for key in [
+            // SSH auth forwarding for git operations.
+            "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID",
+            "SSH_ASKPASS",
+            "GIT_ASKPASS",
+            "GIT_SSH_COMMAND",
+            // Common GitHub auth variables.
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            // OpenAI/Codex auth variables (common names).
+            "OPENAI_API_KEY",
+            "OPENAI_API_BASE",
+            "OPENAI_BASE_URL",
+            "OPENAI_ORG_ID",
+            "OPENAI_PROJECT",
+            // Azure OpenAI.
+            "AZURE_OPENAI_API_KEY",
+            "AZURE_OPENAI_ENDPOINT",
+            // Anthropic/Claude auth variables.
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            // Proxy settings (some environments require these for network egress).
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                push_env(key, value);
+            }
+        }
+
+        // Propagate all AH_* variables (Agent Harbor configuration), including ACP helper vars.
+        for (key, value) in std::env::vars() {
+            if key.starts_with("AH_") {
+                push_env(&key, value);
+            }
         }
         let env_vars = if env_vars.is_empty() {
             None
@@ -1540,9 +1598,31 @@ where
         }
 
         // Return result based on what was launched
+        let expected_total_sessions = total_sessions;
+        let is_arena_like_launch = expected_total_sessions == 2
+            && params.models().len() == 2
+            && params.models().iter().all(|model| model.count == 1)
+            && params.models()[0].agent.software != params.models()[1].agent.software;
+
         if launched_task_ids.is_empty() {
             TaskLaunchResult::Failure {
                 error: format!("All task launches failed: {}", errors.join("; ")),
+            }
+        } else if is_arena_like_launch && launched_task_ids.len() != expected_total_sessions {
+            let launched = launched_task_ids.join(", ");
+            let error_details = if errors.is_empty() {
+                String::new()
+            } else {
+                format!("; errors: {}", errors.join("; "))
+            };
+            TaskLaunchResult::Failure {
+                error: format!(
+                    "Arena launch incomplete: started {}/{} session(s) ({}){}",
+                    launched_task_ids.len(),
+                    expected_total_sessions,
+                    launched,
+                    error_details
+                ),
             }
         } else {
             if !errors.is_empty() {
@@ -2496,6 +2576,318 @@ mod tests {
             calls.split_dirs,
             vec![SplitDirection::Vertical],
             "second session should split using the requested direction"
+        );
+    }
+
+    #[tokio::test]
+    async fn arena_like_launch_fails_when_second_session_does_not_start() {
+        let mut log = TestLog::new("arena_like_launch_fails_when_second_session_does_not_start");
+
+        #[derive(Clone, Default)]
+        struct FailingSplitMux;
+
+        impl Multiplexer for FailingSplitMux {
+            fn id(&self) -> &'static str {
+                "tmux"
+            }
+
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            fn version(&self) -> Option<String> {
+                Some("tmux-test".to_string())
+            }
+
+            fn open_window(&self, _opts: &WindowOptions) -> Result<WindowId, MuxError> {
+                Ok("window-1".to_string())
+            }
+
+            fn split_pane(
+                &self,
+                _window: Option<&WindowId>,
+                _target: Option<&PaneId>,
+                _dir: SplitDirection,
+                _percent: Option<u8>,
+                _opts: &CommandOptions,
+                _initial_cmd: Option<&str>,
+            ) -> Result<PaneId, MuxError> {
+                Err(MuxError::CommandFailed("split failed".to_string()))
+            }
+
+            fn run_command(
+                &self,
+                _pane: &PaneId,
+                _cmd: &str,
+                _opts: &CommandOptions,
+            ) -> Result<(), MuxError> {
+                Ok(())
+            }
+
+            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
+                Ok(())
+            }
+
+            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
+                Ok(())
+            }
+
+            fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
+                Ok(Vec::new())
+            }
+
+            fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                recording_disabled: false,
+            },
+            FailingSplitMux,
+            None,
+        )
+        .expect("create local task manager");
+
+        let cwd = std::env::current_dir().expect("current_dir");
+        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
+            repository: cwd.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+        };
+
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(starting_point)
+            .working_copy_mode(crate::WorkingCopyMode::InPlace)
+            .description("arena test".to_string())
+            .agents(vec![
+                AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Claude,
+                        version: "latest".to_string(),
+                    },
+                    model: "opus".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                },
+                AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-5.1".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                },
+            ])
+            .agent_type(AgentSoftware::Claude)
+            .split_mode(ah_mux_core::SplitMode::Vertical)
+            .focus(false)
+            .record(false)
+            .task_id("arena-test".to_string())
+            .build()
+            .expect("build params");
+
+        let result = manager.launch_task(params).await;
+        let _ = writeln!(log.file, "result: {result:?}");
+
+        match result {
+            crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+                panic!("expected failure, got success: {session_ids:?}");
+            }
+            crate::task_manager::TaskLaunchResult::Failure { error } => {
+                let _ = writeln!(log.file, "error: {error}");
+                assert!(
+                    error.contains("Arena launch incomplete"),
+                    "unexpected failure message: {error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tmux_launch_injects_selected_env_vars_into_panes() {
+        let mut log = TestLog::new("tmux_launch_injects_selected_env_vars_into_panes");
+
+        let _openai_key = EnvVarGuard::new("OPENAI_API_KEY", Some("sk-test"));
+        let _ssh_sock = EnvVarGuard::new("SSH_AUTH_SOCK", Some("/tmp/ssh-agent.sock"));
+        let _ah_var = EnvVarGuard::new("AH_TEST_ENV", Some("ah-test-value"));
+
+        type CapturedEnvCell = std::sync::Arc<std::sync::Mutex<Option<Vec<(String, String)>>>>;
+
+        #[derive(Clone, Default)]
+        struct CapturedEnv {
+            window_env: CapturedEnvCell,
+            split_env: CapturedEnvCell,
+        }
+
+        #[derive(Clone, Default)]
+        struct EnvCaptureMux {
+            captured: CapturedEnv,
+        }
+
+        impl EnvCaptureMux {
+            fn captured(&self) -> CapturedEnv {
+                self.captured.clone()
+            }
+        }
+
+        impl Multiplexer for EnvCaptureMux {
+            fn id(&self) -> &'static str {
+                "tmux"
+            }
+
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            fn version(&self) -> Option<String> {
+                Some("tmux-test".to_string())
+            }
+
+            fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
+                let snapshot = opts.env.map(|env| {
+                    env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+                });
+                *self.captured.window_env.lock().expect("window_env lock") = snapshot;
+                Ok("window-1".to_string())
+            }
+
+            fn split_pane(
+                &self,
+                _window: Option<&WindowId>,
+                _target: Option<&PaneId>,
+                _dir: SplitDirection,
+                _percent: Option<u8>,
+                opts: &CommandOptions,
+                _initial_cmd: Option<&str>,
+            ) -> Result<PaneId, MuxError> {
+                let snapshot = opts.env.map(|env| {
+                    env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+                });
+                *self.captured.split_env.lock().expect("split_env lock") = snapshot;
+                Ok("pane-2".to_string())
+            }
+
+            fn run_command(
+                &self,
+                _pane: &PaneId,
+                _cmd: &str,
+                _opts: &CommandOptions,
+            ) -> Result<(), MuxError> {
+                Ok(())
+            }
+
+            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
+                Ok(())
+            }
+
+            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
+                Ok(())
+            }
+
+            fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
+                Ok(Vec::new())
+            }
+
+            fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let mux = EnvCaptureMux::default();
+        let captured = mux.captured();
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                recording_disabled: false,
+            },
+            mux,
+            None,
+        )
+        .expect("create local task manager");
+
+        let cwd = std::env::current_dir().expect("current_dir");
+        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
+            repository: cwd.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+        };
+
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(starting_point)
+            .working_copy_mode(crate::WorkingCopyMode::InPlace)
+            .description("env inject test".to_string())
+            .agents(vec![
+                AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Claude,
+                        version: "latest".to_string(),
+                    },
+                    model: "opus".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                },
+                AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-5.1".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                },
+            ])
+            .agent_type(AgentSoftware::Claude)
+            .split_mode(ah_mux_core::SplitMode::Vertical)
+            .focus(false)
+            .record(false)
+            .task_id("env-inject-test".to_string())
+            .build()
+            .expect("build params");
+
+        let result = manager.launch_task(params).await;
+        let window_env = captured.window_env.lock().expect("window_env lock").clone();
+        let split_env = captured.split_env.lock().expect("split_env lock").clone();
+        let _ = writeln!(log.file, "result: {result:?}");
+        let _ = writeln!(log.file, "window_env: {window_env:?}");
+        let _ = writeln!(log.file, "split_env: {split_env:?}");
+
+        let contains = |env: &[(String, String)], key: &str| env.iter().any(|(k, _)| k == key);
+
+        let window_env = window_env.expect("window env should be set");
+        let split_env = split_env.expect("split env should be set");
+        assert!(
+            contains(&window_env, "OPENAI_API_KEY"),
+            "window env missing OPENAI_API_KEY"
+        );
+        assert!(
+            contains(&split_env, "OPENAI_API_KEY"),
+            "split env missing OPENAI_API_KEY"
+        );
+        assert!(
+            contains(&window_env, "SSH_AUTH_SOCK"),
+            "window env missing SSH_AUTH_SOCK"
+        );
+        assert!(
+            contains(&split_env, "SSH_AUTH_SOCK"),
+            "split env missing SSH_AUTH_SOCK"
+        );
+        assert!(
+            contains(&window_env, "AH_TEST_ENV"),
+            "window env missing AH_TEST_ENV"
+        );
+        assert!(
+            contains(&split_env, "AH_TEST_ENV"),
+            "split env missing AH_TEST_ENV"
         );
     }
 }
