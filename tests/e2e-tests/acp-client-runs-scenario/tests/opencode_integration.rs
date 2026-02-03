@@ -97,7 +97,10 @@ async fn e2e_opencode_acp_initialization() -> Result<()> {
     tracing::info!("Test: e2e_opencode_acp_initialization");
 
     // Check if OpenCode is available (with tracked skip if missing)
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     let temp_dir = TempDir::new()?;
     let _launcher = AgentLauncher::new(temp_dir.path());
@@ -146,7 +149,10 @@ async fn e2e_opencode_acp_handshake() -> Result<()> {
     tracing::info!("Test: e2e_opencode_acp_handshake");
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     let temp_dir = TempDir::new()?;
@@ -270,7 +276,10 @@ async fn e2e_opencode_simple_prompt_response() -> Result<()> {
     tracing::info!("Test: e2e_opencode_simple_prompt_response");
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     let temp_dir = TempDir::new()?;
@@ -406,7 +415,10 @@ async fn e2e_opencode_tool_execution() -> Result<()> {
     tracing::info!("Test: e2e_opencode_tool_execution");
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     let temp_dir = TempDir::new()?;
@@ -435,9 +447,7 @@ async fn e2e_opencode_tool_execution() -> Result<()> {
 
     // Spawn OpenCode agent
     let launcher = AgentLauncher::new(temp_dir.path());
-    let _agent = launcher
-        .spawn_agent(AgentType::OpenCode, port, "tool-test-session")
-        .await?;
+    let _agent = launcher.spawn_agent(AgentType::OpenCode, port, "tool-test-session").await?;
     tracing::info!("OpenCode agent spawned (PID: {})", _agent.pid());
 
     // Give agent time to initialize and process
@@ -531,7 +541,10 @@ async fn e2e_opencode_real_agent_structural_match() -> Result<()> {
     tracing::info!("Test: e2e_opencode_real_agent_structural_match");
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     let temp_dir = TempDir::new()?;
@@ -623,7 +636,10 @@ async fn e2e_opencode_acp_event_capture() -> Result<()> {
     tracing::info!("Test: e2e_opencode_acp_event_capture");
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
     let temp_dir = TempDir::new()?;

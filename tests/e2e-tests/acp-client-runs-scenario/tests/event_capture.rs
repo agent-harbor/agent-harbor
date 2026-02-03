@@ -1242,7 +1242,10 @@ mod e2e_tests {
             scenario_path = scenarios_dir().join("e2e").join("tool_terminal.yaml");
         }
 
-        skip_if_path_missing!(&scenario_path, "Scenario file (multi_tool_sequential or tool_terminal)");
+        skip_if_path_missing!(
+            &scenario_path,
+            "Scenario file (multi_tool_sequential or tool_terminal)"
+        );
 
         tracing::info!("Using scenario: {}", scenario_path.display());
 

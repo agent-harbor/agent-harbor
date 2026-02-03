@@ -101,7 +101,10 @@ async fn test_native_tui_simple_scenario() -> Result<()> {
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // Check scenario file
     let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
@@ -209,7 +212,10 @@ async fn test_native_tui_tool_scenario() -> Result<()> {
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // Check scenario file
     let scenario_path = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");

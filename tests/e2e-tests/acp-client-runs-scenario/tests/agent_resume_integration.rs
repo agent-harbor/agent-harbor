@@ -39,7 +39,6 @@
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::*;
-use ci_skip_tracker::{current_test_name, record_skipped_test};
 use ah_agents::claude_code::ClaudeCodeSessionWriter;
 use ah_agents::codex_session::CodexSessionWriter;
 use ah_agents::goose::GooseSessionWriter;
@@ -52,6 +51,7 @@ use ah_scenario_format::{
     ContentBlock, ResponseElement, RichContentBlock, Scenario, TimelineEvent, ToolUseData,
 };
 use anyhow::Result;
+use ci_skip_tracker::{current_test_name, record_skipped_test};
 use std::path::PathBuf;
 use std::time::Duration;
 
