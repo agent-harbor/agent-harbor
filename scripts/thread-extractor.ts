@@ -55,6 +55,7 @@ import type {
 import { BrowserLauncher } from './browser-launcher.js';
 import { CanvasExtractor } from './canvas-extractor.js';
 import { ResearchExtractor } from './research-extractor.js';
+import { FileDownloader } from './file-downloader.js';
 
 // Import service adapters
 import { ChatGPTAdapter } from './extractors/chatgpt-adapter.js';
@@ -337,24 +338,44 @@ export async function extractThread(
         }
       }
 
-      // Extract attachments (if adapter supports it and enabled)
+      // Extract and download attachments (if adapter supports it and enabled)
       if (extractAttachments && adapter.extractAttachments) {
         try {
-          const attachments = await adapter.extractAttachments(
+          const attachmentInfos = await adapter.extractAttachments(
             page,
             messageElement,
             metadata.chatId,
           );
-          if (attachments.length > 0) {
-            console.log(`  Message ${i + 1}: Found ${attachments.length} attachment(s)`);
-            allAttachments.push(...attachments);
+          if (attachmentInfos.length > 0) {
+            console.log(`  Message ${i + 1}: Found ${attachmentInfos.length} attachment(s)`);
 
-            // Add attachments to message
-            message.attachments = attachments;
+            // Create downloader instance
+            const downloader = new FileDownloader(page);
 
-            // TODO: Download attachments to disk
-            // This would require FileDownloader utility
-            console.log(`    Attachment download not yet implemented`);
+            // Download directory
+            const attachmentsDir = `${outputDir}/${service.toLowerCase()}/cur/attachments/${metadata.chatId}`;
+
+            // Download each attachment
+            const downloadedAttachments: AttachmentMetadata[] = [];
+            for (const attachmentInfo of attachmentInfos) {
+              try {
+                const downloadedMetadata = await downloader.downloadAttachment(
+                  attachmentInfo.url,
+                  attachmentsDir,
+                  attachmentInfo.filename,
+                );
+                downloadedAttachments.push(downloadedMetadata);
+                console.log(`    Downloaded: ${downloadedMetadata.filename}`);
+              } catch (error) {
+                console.error(`    Failed to download ${attachmentInfo.filename}: ${error}`);
+                // Store metadata even if download failed
+                downloadedAttachments.push(attachmentInfo);
+              }
+            }
+
+            // Add attachments to message and collection
+            message.attachments = downloadedAttachments;
+            allAttachments.push(...downloadedAttachments);
           }
         } catch (error) {
           console.error(`  Message ${i + 1}: Failed to extract attachments:`, error);
