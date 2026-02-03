@@ -429,6 +429,287 @@ export class ChatGPTAdapter implements IChatServiceAdapter {
   }
 
   /**
+   * Extract thinking trace from ChatGPT Deep Research sidebar
+   *
+   * ChatGPT Deep Research shows a "Research completed in X seconds" link
+   * that opens a sidebar containing:
+   * - Research plan/outline
+   * - Search queries performed with timestamps
+   * - Sources found for each query
+   * - Reasoning/synthesis steps
+   *
+   * This method:
+   * 1. Looks for the "Research completed in..." button/link
+   * 2. Clicks it to open the sidebar
+   * 3. Extracts the thinking trace content
+   * 4. Closes the sidebar
+   * 5. Returns the plan and queries
+   *
+   * @param page - Playwright page
+   * @param messageElement - Message DOM element containing the research
+   * @returns Object with plan and queries, or undefined if not found
+   */
+  async extractResearchThinkingTrace(
+    page: Page,
+    messageElement: Locator,
+  ): Promise<{ plan?: string; queries?: string[] } | undefined> {
+    try {
+      // Look for "Research completed in..." link/button
+      // Common patterns:
+      // - "Research completed in X seconds"
+      // - "View research process"
+      // - "Show research steps"
+      const researchLinkPatterns = [
+        'button:has-text("Research completed")',
+        'button:has-text("research")',
+        'a:has-text("Research completed")',
+        '[data-testid*="research"]',
+      ];
+
+      let researchLink: Locator | undefined;
+      for (const pattern of researchLinkPatterns) {
+        const links = await messageElement.locator(pattern).all();
+        if (links.length > 0) {
+          researchLink = links[0];
+          console.log(`  Found research link using pattern: ${pattern}`);
+          break;
+        }
+      }
+
+      if (!researchLink) {
+        // Try searching in the entire page for the research button near this message
+        const pageButtons = await page.locator('button:has-text("Research completed")').all();
+        if (pageButtons.length > 0) {
+          researchLink = pageButtons[0]; // Take the first one (most recent)
+          console.log('  Found research button on page');
+        }
+      }
+
+      if (!researchLink) {
+        console.log('  No research thinking trace link found');
+        return undefined;
+      }
+
+      console.log('  Clicking research link to open sidebar...');
+
+      // Click the link to open sidebar
+      await researchLink.click();
+
+      // Wait for a new dialog/sidebar to appear
+      try {
+        await page.waitForSelector('[role="dialog"]', { timeout: 3000 });
+      } catch {
+        console.log('  No new dialog appeared, checking other patterns...');
+      }
+
+      await page.waitForTimeout(1000);
+
+      // Look for sidebar element
+      // ChatGPT Deep Research uses various patterns for the sidebar/modal
+      // Prioritize dialogs and modals that appeared after clicking
+      const sidebarPatterns = [
+        '[role="dialog"]', // Highest priority - modals
+        '[role="complementary"]',
+        '[data-testid*="research"]',
+        '[data-testid*="thinking"]',
+        '[data-testid*="sidebar"]',
+        '[data-testid*="panel"]',
+        '[class*="modal"]',
+        '[class*="drawer"]',
+        '[class*="panel"]',
+        'aside',
+        '.sidebar',
+        '[class*="sidebar"]',
+      ];
+
+      let sidebar: Locator | undefined;
+      for (const pattern of sidebarPatterns) {
+        try {
+          const sidebars = await page.locator(pattern).all();
+          for (const potentialSidebar of sidebars) {
+            // Check if this sidebar is visible and contains research content
+            const isVisible = await potentialSidebar.isVisible();
+            if (!isVisible) continue;
+
+            const sidebarText = await potentialSidebar.textContent();
+            if (!sidebarText || sidebarText.length < 100) continue;
+
+            // Filter out navigation sidebars
+            // Navigation sidebars typically contain: "Chat history", "New chat", "Search chats", etc.
+            const isNavigationSidebar =
+              sidebarText.includes('Chat history') ||
+              sidebarText.includes('New chat') ||
+              sidebarText.includes('Search chats') ||
+              sidebarText.includes('Explore GPTs') ||
+              sidebarText.includes('Your chats');
+
+            if (isNavigationSidebar) {
+              console.log('  Skipping navigation sidebar');
+              continue;
+            }
+
+            // Check if this sidebar contains SPECIFIC research thinking trace patterns
+            // The research sidebar should have very specific content about the research process
+            const hasResearchTraceContent =
+              (sidebarText.toLowerCase().includes('research') &&
+                (sidebarText.toLowerCase().includes('complete') ||
+                  sidebarText.toLowerCase().includes('process') ||
+                  sidebarText.toLowerCase().includes('step'))) ||
+              sidebarText.toLowerCase().includes('web search') ||
+              sidebarText.toLowerCase().includes('searching the web') ||
+              sidebarText.toLowerCase().includes('analyzed') ||
+              sidebarText.toLowerCase().includes('synthesiz') ||
+              (sidebarText.toLowerCase().includes('found') &&
+                sidebarText.toLowerCase().includes('source'));
+
+            if (hasResearchTraceContent) {
+              sidebar = potentialSidebar;
+              console.log(`  Found research thinking trace sidebar using pattern: ${pattern}`);
+              break;
+            }
+          }
+          if (sidebar) break;
+        } catch {
+          // Continue to next pattern
+          continue;
+        }
+      }
+
+      if (!sidebar) {
+        // Fallback: try to find any new element that appeared after clicking
+        // Look for elements with a lot of text that appeared recently
+        console.log('  Trying fallback: looking for any large text container...');
+        const allDivs = await page.locator('div').all();
+        for (const div of allDivs) {
+          try {
+            const isVisible = await div.isVisible();
+            if (!isVisible) continue;
+
+            const text = await div.textContent();
+            if (text && text.length > 500 && text.toLowerCase().includes('research')) {
+              sidebar = div;
+              console.log('  Found sidebar using fallback method');
+              break;
+            }
+          } catch {
+            continue;
+          }
+        }
+      }
+
+      if (!sidebar) {
+        console.log('  Sidebar not found after clicking research link');
+        return undefined;
+      }
+
+      // Extract all text content from sidebar
+      const sidebarContent = (await sidebar.textContent()) || '';
+      console.log(`  Sidebar content length: ${sidebarContent.length} chars`);
+
+      // Debug: print first 200 chars of sidebar content
+      if (sidebarContent.length > 0) {
+        const preview = sidebarContent.substring(0, 200).replace(/\s+/g, ' ');
+        console.log(`  Sidebar preview: ${preview}...`);
+      }
+
+      // Extract research plan
+      // ChatGPT's sidebar format: "ActivityXX SourcesTitle...ChatGPT[thinking text]"
+      // The thinking/plan text comes after "ChatGPT"
+      let plan: string | undefined;
+
+      // Strategy 1: Look for text after "ChatGPT" in the sidebar
+      const chatgptMatch = sidebarContent.match(
+        /ChatGPT\s*(.+?)(?=\n\n|Activity|\d+\s+Sources|$)/s,
+      );
+      if (chatgptMatch && chatgptMatch[1].trim().length > 50) {
+        plan = chatgptMatch[1].trim();
+        console.log('  Extracted research plan from ChatGPT thinking section');
+      } else {
+        // Strategy 2: Look for explicit plan sections
+        const planMatch = sidebarContent.match(
+          /(?:Research Plan|Outline|Approach)[:\n\s]+(.+?)(?=\n\n|\n[A-Z]|$)/s,
+        );
+        if (planMatch) {
+          plan = planMatch[1].trim();
+          console.log('  Extracted research plan from explicit section');
+        } else {
+          // Fallback: take first substantial content after filtering out headers
+          const cleanedContent = sidebarContent.replace(/^Activity\s*\d+\s+Sources.*?\n/i, '');
+          const lines = cleanedContent.split('\n').filter(l => l.trim().length > 50);
+          if (lines.length > 0) {
+            plan = lines[0].trim();
+            console.log('  Extracted research plan (fallback)');
+          }
+        }
+      }
+
+      // Extract search queries
+      // ChatGPT's research sidebar contains "Searched for X" entries
+      const queries: string[] = [];
+
+      // Primary strategy: Extract "Searched for" entries
+      // Pattern: "Searched for [query]ChatGPT" or "Searched for [query]\n"
+      const searchedForPattern = /Searched for\s+([^C\n]+?)(?=ChatGPT|Read|Searched|$)/gi;
+      let match;
+      while ((match = searchedForPattern.exec(sidebarContent)) !== null) {
+        const query = match[1].trim();
+        if (query && query.length > 5 && query.length < 200 && !queries.includes(query)) {
+          queries.push(query);
+        }
+      }
+
+      // Secondary strategy: Look for other explicit search patterns
+      if (queries.length < 5) {
+        const otherPatterns = [
+          /Searching[:\s]+([^C\n]+?)(?=ChatGPT|Read|Searched|$)/gi,
+          /Search query[:\s]+([^C\n]+?)(?=ChatGPT|Read|$)/gi,
+        ];
+
+        for (const pattern of otherPatterns) {
+          let m;
+          while ((m = pattern.exec(sidebarContent)) !== null) {
+            const query = m[1].trim();
+            if (query && query.length > 5 && query.length < 200 && !queries.includes(query)) {
+              queries.push(query);
+            }
+          }
+        }
+      }
+
+      if (queries.length > 0) {
+        console.log(`  Extracted ${queries.length} search queries from sidebar`);
+      } else {
+        console.log('  No search queries found in sidebar');
+      }
+
+      // Close sidebar by clicking close button or pressing Escape
+      try {
+        const closeButton = await sidebar
+          .locator('button[aria-label*="close"], button[aria-label*="Close"]')
+          .first();
+        if ((await closeButton.count()) > 0) {
+          await closeButton.click();
+        } else {
+          // Try pressing Escape key
+          await page.keyboard.press('Escape');
+        }
+        await page.waitForTimeout(500);
+      } catch {
+        // Ignore errors when closing sidebar
+        console.log('  Could not close sidebar, continuing...');
+      }
+
+      return {
+        plan: plan || undefined,
+        queries: queries.length > 0 ? queries : undefined,
+      };
+    } catch (error) {
+      console.error('Error extracting research thinking trace:', error);
+      return undefined;
+    }
+  }
+
+  /**
    * Extract Deep Research document from a message element
    *
    * ChatGPT Deep Research Detection Strategy:
@@ -606,22 +887,43 @@ export class ChatGPTAdapter implements IChatServiceAdapter {
       // Calculate word count
       const wordCount = markdownContent.split(/\s+/).length;
 
-      // Extract search queries if available
-      const queries = await extractSearchQueries(page, messageElement);
+      // Extract thinking trace from sidebar (plan + queries)
+      console.log('  Attempting to extract thinking trace from research sidebar...');
+      const thinkingTrace = await this.extractResearchThinkingTrace(page, messageElement);
 
-      // Extract research plan if available
-      // ChatGPT Deep Research often shows a "Research Plan" section
+      // Extract search queries
+      // Priority: sidebar -> inline text
+      let queries: string[] | undefined;
+      if (thinkingTrace?.queries && thinkingTrace.queries.length > 0) {
+        queries = thinkingTrace.queries;
+        console.log(`  Using ${queries.length} queries from thinking trace`);
+      } else {
+        // Fallback: try inline extraction
+        queries = await extractSearchQueries(page, messageElement);
+        if (queries.length > 0) {
+          console.log(`  Found ${queries.length} queries from inline text`);
+        }
+      }
+
+      // Extract research plan
+      // Priority: sidebar -> document sections
       let plan: string | undefined;
-      const planSection = sections.find(
-        s =>
-          s.heading.toLowerCase().includes('plan') ||
-          s.heading.toLowerCase().includes('outline') ||
-          s.heading.toLowerCase().includes('approach'),
-      );
+      if (thinkingTrace?.plan) {
+        plan = thinkingTrace.plan;
+        console.log('  Using research plan from thinking trace');
+      } else {
+        // Fallback: look for plan section in document
+        const planSection = sections.find(
+          s =>
+            s.heading.toLowerCase().includes('plan') ||
+            s.heading.toLowerCase().includes('outline') ||
+            s.heading.toLowerCase().includes('approach'),
+        );
 
-      if (planSection) {
-        plan = planSection.content;
-        console.log('  Found research plan/outline');
+        if (planSection) {
+          plan = planSection.content;
+          console.log('  Found research plan/outline in document');
+        }
       }
 
       return {
