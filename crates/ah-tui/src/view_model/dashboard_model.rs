@@ -1214,29 +1214,35 @@ impl ViewModel {
             let card_agents_for_draft = card.selected_agents.clone();
             let card_arena_mode_enabled = card.arena_mode_enabled;
 
-            let arena_opponent = if card_arena_mode_enabled {
-                crate::view_model::arena::pick_arena_opponent(
-                    &self.available_models,
-                    selected_agent,
-                )
-            } else {
-                None
-            };
-
             let launch_agents = if card_arena_mode_enabled {
-                let Some(arena_opponent) = arena_opponent else {
+                let mut primary = selected_agent.clone();
+                primary.count = 1;
+
+                // If the user explicitly selected a second agent, use it. Otherwise, auto-pick an
+                // opponent from a different connected subscription/provider.
+                let opponent = card_agents_for_draft.get(1).cloned().or_else(|| {
+                    crate::view_model::arena::pick_arena_opponent(
+                        &self.available_models,
+                        selected_agent,
+                    )
+                });
+
+                let Some(mut opponent) = opponent else {
                     self.status_bar.error_message = Some(
                         "Arena mode is not available (need another connected subscription)"
                             .to_string(),
                     );
                     return false;
                 };
-
-                let mut primary = selected_agent.clone();
-                primary.count = 1;
-
-                let mut opponent = arena_opponent;
                 opponent.count = 1;
+
+                if opponent.agent.software == primary.agent.software {
+                    self.status_bar.error_message = Some(
+                        "Arena mode requires two different providers; pick a different second model (or leave only one selected to auto-pick)"
+                            .to_string(),
+                    );
+                    return false;
+                }
 
                 vec![primary, opponent]
             } else {
