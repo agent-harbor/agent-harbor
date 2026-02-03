@@ -116,7 +116,8 @@ async function main() {
   console.log();
 
   // Wait for context to close (when user closes browser)
-  await context.waitForEvent('close');
+  // Set timeout to 0 (infinite) to allow unlimited time for setup
+  await context.waitForEvent('close', { timeout: 0 });
 
   console.log();
   console.log('='.repeat(80));
