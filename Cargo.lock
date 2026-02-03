@@ -21,6 +21,7 @@ dependencies = [
  "async-openai",
  "async-trait",
  "chrono",
+ "ci-skip-tracker",
  "ethereum_ssz",
  "llm-api-proxy",
  "mock-agent",
@@ -3010,6 +3011,7 @@ version = "0.1.0"
 dependencies = [
  "once_cell",
  "tracing",
+ "which 7.0.3",
 ]
 
 [[package]]

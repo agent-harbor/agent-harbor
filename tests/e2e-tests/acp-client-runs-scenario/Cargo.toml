@@ -222,6 +222,9 @@ harness = true
 agent-client-protocol = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
 
+# CI skip tracking (for tracked test skips)
+ci-skip-tracker = { workspace = true }
+
 # Scenario format support
 ah-domain-types = { workspace = true }
 ah-scenario-format = { workspace = true }
