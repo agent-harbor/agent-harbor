@@ -254,16 +254,16 @@ Tests that run against both Interpose and FUSE transports
 
 ## CLI Layer
 
-### 10. CLI Transport Selection (`crates/ah-cli/src/transport.rs`)
+### 10. CLI Transport Selection (Environment Variable)
 
 **Current State:**
-Limited transport selection for CLI commands
+Transport selection via `AGENTFS_TRANSPORT` environment variable
 
 **Required Changes:**
 
-- Add `--transport fskit` flag support
-- Update transport resolution logic
-- Add FSKit to help text
+- Update `requested_transport()` in `crates/agentfs/src/transport.rs` to recognize "fskit"
+- Document `AGENTFS_TRANSPORT=fskit` usage in help text and documentation
+- No CLI flag changes needed (uses existing `--fs-snapshots agentfs` flag)
 
 ### 11. Sandbox Command (`crates/ah-cli/src/sandbox.rs`)
 
@@ -298,9 +298,9 @@ let provider = match transport {
 - `crates/agentfs/README.md` - Add FSKit to transport options
 - `crates/agentfs-e2e-tests/README.md` - Add FSKit test examples
 - `tests/fs-snapshots-test-harness/README.md` - Add FSKit usage
-- `crates/ah-fs-snapshots-daemon/README.md` - Add FSKit manager docs
+- `crates/ah-fs-snapshots-daemon/README.md` - Document FSKit (no daemon integration)
 - `apps/docs.agent-harbor.com/app/agentfs/page.mdx` - Add FSKit section
-- `apps/docs.agent-harbor.com/app/cli/global-flags/page.mdx` - Add --transport fskit
+- Documentation for `AGENTFS_TRANSPORT=fskit` environment variable
 
 ### 13. Specification Files
 
@@ -354,12 +354,12 @@ test-agentfs-all-transports:
 
 ### Files to Modify
 
-1. `crates/agentfs/src/transport.rs` - Add FSKit variant
+1. `crates/agentfs/src/transport.rs` - Add FSKit variant and update `requested_transport()`
 2. `crates/agentfs/src/modes/mod.rs` - Export FSKitMode
 3. `crates/agentfs/src/lib.rs` - Re-export FSKitMode
 4. `crates/ah-fs-snapshots/src/agentfs.rs` - Add FSKit mode with in-process mounting
 5. `crates/ah-cli/src/sandbox.rs` - FSKit transport support (bypass daemon)
-6. `crates/ah-cli/src/transport.rs` - FSKit flag handling
+6. `crates/ah-cli/src/transport.rs` - Add FSKit control transport (if different from FUSE ioctl)
 7. Test files across `tests/`, `crates/agentfs/tests/`, etc.
 8. Documentation files (READMEs, specs, docs.agent-harbor.com)
 9. `Justfile` - FSKit test targets

@@ -216,22 +216,30 @@
 
 *** Deliverables
     - [ ] Update =ah-cli/src/sandbox.rs= to support FSKit mode selection
-    - [ ] Update =ah-cli/src/transport.rs= to handle FSKit transport
-    - [ ] Add =--transport fskit= flag documentation
+    - [ ] Document =AGENTFS_TRANSPORT=fskit= environment variable usage
     - [ ] Update AgentFS documentation to describe FSKit transport
-    - [ ] Add FSKit examples to README files
+    - [ ] Add FSKit examples to README files (using env var)
     - [ ] Update =docs.agent-harbor.com= with FSKit documentation
+    - [ ] Add FSKit to =requested_transport()= documentation
 
 *** Verification
-    - test_name: test_cli_fskit_transport_flag
-      description: Verifies ah-cli accepts and uses --transport fskit flag
+    - test_name: test_cli_fskit_env_var
+      description: Verifies AGENTFS_TRANSPORT=fskit selects FSKit transport
       status: pending
 
     - test_name: e2e_cli_fskit_sandbox
-      description: End-to-end test of ah sandbox with FSKit transport
+      description: End-to-end test of ah sandbox with FSKit via AGENTFS_TRANSPORT
       status: pending
 
 *** Implementation Details
+    Transport selection happens at two levels:
+    1. CLI level: =--fs-snapshots agentfs= selects AgentFS as snapshot provider
+    2. AgentFS level: =AGENTFS_TRANSPORT= env var selects transport (interpose/fuse/fskit)
+
+    No CLI flag changes needed. The =ah agent sandbox= and =ah agent start= commands
+    already support =--fs-snapshots agentfs=. Users select FSKit via:
+
+    =AGENTFS_TRANSPORT=fskit ah agent sandbox --fs-snapshots agentfs -- bash=
 
 *** Key Source Files
 
