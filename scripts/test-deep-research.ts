@@ -20,9 +20,9 @@
 import { chromium } from 'playwright';
 import * as path from 'path';
 import * as fs from 'fs';
-import * as os from 'os';
 import { ChatGPTAdapter } from './extractors/chatgpt-adapter.js';
 import { ResearchExtractor } from './research-extractor.js';
+import { getProfilePath, getDefaultProfileName } from './agent-browser-profiles.js';
 
 const DEFAULT_CHAT_URL = 'https://chatgpt.com/c/6980d6f1-6254-832a-a076-820b442389a4';
 
@@ -52,15 +52,22 @@ async function main() {
     process.exit(1);
   }
 
-  // Create temporary profile for this test
-  const tempProfile = path.join(os.tmpdir(), 'test-deep-research-profile');
-  if (fs.existsSync(tempProfile)) {
-    fs.rmSync(tempProfile, { recursive: true, force: true });
+  // Use Agent Browser Profiles convention (shares auth with Playwright MCP and other scripts)
+  const profileName = getDefaultProfileName();
+  const profilePath = getProfilePath(profileName);
+
+  console.log(`Using profile: ${profileName}`);
+  console.log(`Profile path: ${profilePath}\n`);
+
+  if (!fs.existsSync(profilePath)) {
+    console.warn(`⚠️  Profile directory does not exist yet: ${profilePath}`);
+    console.warn(`   Creating directory...`);
+    fs.mkdirSync(profilePath, { recursive: true });
   }
 
   // Launch browser
   console.log('Launching browser...');
-  const context = await chromium.launchPersistentContext(tempProfile, {
+  const context = await chromium.launchPersistentContext(profilePath, {
     headless: false, // Visible for debugging
     executablePath: chromiumPath,
     args: ['--disable-blink-features=AutomationControlled'],
@@ -151,10 +158,7 @@ async function main() {
     throw error;
   } finally {
     await context.close();
-    // Clean up temp profile
-    if (fs.existsSync(tempProfile)) {
-      fs.rmSync(tempProfile, { recursive: true, force: true });
-    }
+    console.log('\nBrowser closed.');
   }
 }
 
