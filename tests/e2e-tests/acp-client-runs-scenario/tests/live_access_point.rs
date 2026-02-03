@@ -24,10 +24,10 @@
 //! - Message backlog: Late-joining clients receive complete session history
 
 use acp_client_runs_scenario::access_point_handle::AccessPointHandle;
+use acp_client_runs_scenario::{short_socket_id, short_tmpdir};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, info};
 
@@ -151,8 +151,8 @@ async fn e2e_access_point_basic_roundtrip() -> Result<()> {
     info!("Test: e2e_access_point_basic_roundtrip");
 
     // Create temporary directory for test artifacts
-    let tmpdir = TempDir::new()?;
-    let socket_path = tmpdir.path().join(format!("ap-test-{}.sock", uuid::Uuid::new_v4()));
+    let tmpdir = short_tmpdir()?;
+    let socket_path = tmpdir.path().join(format!("ap-{}.sock", short_socket_id()));
     let scenario_path = scenarios_dir().join("ap_basic_roundtrip.yaml");
     let workdir = tmpdir.path().join("workdir");
     std::fs::create_dir_all(&workdir)?;
@@ -273,8 +273,8 @@ async fn e2e_access_point_session_pooling() -> Result<()> {
     // The access-point pools agent processes by prefix/binary, so both sessions
     // should route to the same mock-agent instance.
 
-    let tmpdir = TempDir::new()?;
-    let socket_path = tmpdir.path().join(format!("ap-pool-{}.sock", uuid::Uuid::new_v4()));
+    let tmpdir = short_tmpdir()?;
+    let socket_path = tmpdir.path().join(format!("pl-{}.sock", short_socket_id()));
     let scenario_path = scenarios_dir().join("ap_session_pooling.yaml");
     let workdir = tmpdir.path().join("workdir");
     std::fs::create_dir_all(&workdir)?;
@@ -436,8 +436,8 @@ async fn e2e_access_point_multi_client_join() -> Result<()> {
     // This test verifies that multiple clients can join the same session using session/load.
     // Client B should receive the backlog and then live updates from Client A.
 
-    let tmpdir = TempDir::new()?;
-    let socket_path = tmpdir.path().join(format!("ap-join-{}.sock", uuid::Uuid::new_v4()));
+    let tmpdir = short_tmpdir()?;
+    let socket_path = tmpdir.path().join(format!("jn-{}.sock", short_socket_id()));
     let scenario_path = scenarios_dir().join("ap_multi_client.yaml");
     let workdir = tmpdir.path().join("workdir");
     std::fs::create_dir_all(&workdir)?;
@@ -664,8 +664,8 @@ async fn e2e_access_point_id_translation() -> Result<()> {
     // This test verifies that request/response IDs are correctly translated by the access-point
     // to prevent collisions when multiple clients use the same request IDs.
 
-    let tmpdir = TempDir::new()?;
-    let socket_path = tmpdir.path().join(format!("ap-id-{}.sock", uuid::Uuid::new_v4()));
+    let tmpdir = short_tmpdir()?;
+    let socket_path = tmpdir.path().join(format!("id-{}.sock", short_socket_id()));
     let scenario_path = scenarios_dir().join("ap_basic_roundtrip.yaml");
     let workdir = tmpdir.path().join("workdir");
     std::fs::create_dir_all(&workdir)?;
@@ -794,8 +794,8 @@ async fn e2e_access_point_message_backlog() -> Result<()> {
     // This test verifies that the access-point maintains a message backlog per session
     // and sends it to late-joining clients via session/load.
 
-    let tmpdir = TempDir::new()?;
-    let socket_path = tmpdir.path().join(format!("ap-backlog-{}.sock", uuid::Uuid::new_v4()));
+    let tmpdir = short_tmpdir()?;
+    let socket_path = tmpdir.path().join(format!("bl-{}.sock", short_socket_id()));
     let scenario_path = scenarios_dir().join("ap_multi_client.yaml");
     let workdir = tmpdir.path().join("workdir");
     std::fs::create_dir_all(&workdir)?;

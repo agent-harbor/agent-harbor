@@ -725,7 +725,7 @@ impl AgentFsCommands {
 
                 // Build Seatbelt profile for macOS sandboxing
                 // Allow read/write access to the branch directory
-                let profile = SbplBuilder::new()
+                let _profile = SbplBuilder::new()
                     .allow_read_subpath(branch_path.to_string_lossy().to_string())
                     .allow_write_subpath(branch_path.to_string_lossy().to_string())
                     .allow_exec_subpath("/bin")

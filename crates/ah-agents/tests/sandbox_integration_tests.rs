@@ -31,6 +31,7 @@ use std::time::Duration;
 use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
 use ah_config_types::sandbox::SandboxConfig;
 use tempfile::TempDir;
+#[cfg(target_os = "linux")]
 use tracing::info;
 
 /// Test that TerminalCommandExecutor correctly reports sandbox state.

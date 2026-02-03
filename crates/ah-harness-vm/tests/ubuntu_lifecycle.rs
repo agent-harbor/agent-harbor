@@ -27,12 +27,21 @@
 //! - VM-Recipes-for-Multi-OS-Testing.status.md: M4 milestone specification
 //! - CLAUDE.md: Test writing guidelines and log management
 
-use ah_harness_vm::{VMConfig, VMInstance};
+use ah_harness_vm::VMConfig;
+#[cfg(target_os = "linux")]
+use ah_harness_vm::VMInstance;
+#[cfg(target_os = "linux")]
 use std::fs::{self, OpenOptions};
+#[cfg(target_os = "linux")]
 use std::io::{Write, stderr};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
+#[cfg(target_os = "linux")]
 use tracing::{Level, info};
+#[cfg(target_os = "linux")]
 use tracing_subscriber::FmtSubscriber;
 
 /// Create a unique log file for this test run.
@@ -44,6 +53,7 @@ use tracing_subscriber::FmtSubscriber;
 /// # Returns
 ///
 /// The path to the created log file.
+#[cfg(target_os = "linux")]
 fn create_test_log(test_name: &str) -> PathBuf {
     // Ensure the logs directory exists.
     let logs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/logs");
@@ -63,6 +73,7 @@ fn create_test_log(test_name: &str) -> PathBuf {
 ///
 /// This sets up a subscriber that writes structured logs to the specified file
 /// while also printing to stderr for real-time monitoring during test execution.
+#[cfg(target_os = "linux")]
 fn init_logging(log_file: &PathBuf) {
     // Create a file appender for the log.
     let file = OpenOptions::new()
@@ -86,6 +97,7 @@ fn init_logging(log_file: &PathBuf) {
 /// This binds to port 0 to let the OS select a free port, then releases it
 /// immediately. While there's a small race window, it avoids hard-coded ports
 /// that can collide when tests run in parallel.
+#[cfg(target_os = "linux")]
 fn pick_available_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
@@ -98,6 +110,7 @@ fn pick_available_port() -> u16 {
 /// This function looks for qemu-system-x86_64 processes whose command lines
 /// reference the VM's result path, avoiding false positives from other VMs
 /// running in parallel.
+#[cfg(target_os = "linux")]
 async fn has_qemu_processes(vm_result_path: &Path) -> bool {
     let canonical_path =
         std::fs::canonicalize(vm_result_path).unwrap_or_else(|_| vm_result_path.to_path_buf());
@@ -138,6 +151,7 @@ async fn has_qemu_processes(vm_result_path: &Path) -> bool {
 /// On success: Prints minimal output with log file path
 /// On failure: Test framework prints log file path and error details
 #[tokio::test]
+#[cfg(target_os = "linux")] // VM tests require KVM which is only available on Linux
 #[allow(clippy::disallowed_methods)] // Need minimal print output per CLAUDE.md
 async fn ubuntu_lifecycle() {
     // Create unique log file for this test run.

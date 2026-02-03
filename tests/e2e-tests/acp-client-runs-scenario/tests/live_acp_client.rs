@@ -31,10 +31,10 @@
 
 use acp_client_runs_scenario::access_point_handle::AccessPointHandle;
 use acp_client_runs_scenario::acp_client_handle::{AcpClientHandle, drain_until_prompt_response};
+use acp_client_runs_scenario::{short_socket_id, short_tmpdir};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::path::PathBuf;
-use tempfile::TempDir;
 use tracing::{debug, info};
 
 /// Initialize test tracing
@@ -74,8 +74,8 @@ async fn e2e_acp_client_single() -> Result<()> {
     info!("Test: e2e_acp_client_single");
 
     // Create temporary directory for test artifacts
-    let tmpdir = TempDir::new()?;
-    let socket_path = tmpdir.path().join(format!("acp-single-{}.sock", uuid::Uuid::new_v4()));
+    let tmpdir = short_tmpdir()?;
+    let socket_path = tmpdir.path().join(format!("sg-{}.sock", short_socket_id()));
     let scenario_path = scenarios_dir().join("ap_basic_roundtrip.yaml");
     let workdir = tmpdir.path().join("workdir");
     std::fs::create_dir_all(&workdir)?;
@@ -219,8 +219,8 @@ async fn e2e_acp_client_session_persistence() -> Result<()> {
     init();
     info!("Test: e2e_acp_client_session_persistence");
 
-    let tmpdir = TempDir::new()?;
-    let socket_path = tmpdir.path().join(format!("acp-persist-{}.sock", uuid::Uuid::new_v4()));
+    let tmpdir = short_tmpdir()?;
+    let socket_path = tmpdir.path().join(format!("ps-{}.sock", short_socket_id()));
     let scenario_path = scenarios_dir().join("ap_multi_client.yaml");
     let workdir = tmpdir.path().join("workdir");
     std::fs::create_dir_all(&workdir)?;
@@ -409,8 +409,8 @@ async fn e2e_acp_client_multi_concurrent() -> Result<()> {
     init();
     info!("Test: e2e_acp_client_multi_concurrent");
 
-    let tmpdir = TempDir::new()?;
-    let socket_path = tmpdir.path().join(format!("acp-multi-{}.sock", uuid::Uuid::new_v4()));
+    let tmpdir = short_tmpdir()?;
+    let socket_path = tmpdir.path().join(format!("ml-{}.sock", short_socket_id()));
     let scenario_path = scenarios_dir().join("ap_session_pooling.yaml");
     let workdir = tmpdir.path().join("workdir");
     std::fs::create_dir_all(&workdir)?;
@@ -600,8 +600,8 @@ async fn e2e_acp_client_daemonize_never_failure() -> Result<()> {
     init();
     info!("Test: e2e_acp_client_daemonize_never_failure");
 
-    let tmpdir = TempDir::new()?;
-    let socket_path = tmpdir.path().join(format!("acp-nonexistent-{}.sock", uuid::Uuid::new_v4()));
+    let tmpdir = short_tmpdir()?;
+    let socket_path = tmpdir.path().join(format!("ne-{}.sock", short_socket_id()));
 
     info!(
         socket = %socket_path.display(),

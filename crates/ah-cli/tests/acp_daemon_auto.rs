@@ -18,6 +18,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt},
     process::Command,
 };
+#[cfg(not(target_os = "macos"))]
 use tracing::warn;
 
 #[cfg(not(target_os = "macos"))]

@@ -138,7 +138,18 @@ impl FullStackBuilder {
     pub async fn spawn(self) -> Result<FullStackOrchestrator> {
         let scenario_file =
             self.scenario_file.ok_or_else(|| anyhow::anyhow!("scenario_file is required"))?;
-        let working_dir = self.working_dir.unwrap_or_else(std::env::temp_dir);
+        // Use a short temp dir to avoid exceeding Unix socket SUN_LEN on macOS.
+        // macOS `$TMPDIR` is under `/var/folders/…/T/` which is too long.
+        let working_dir = self.working_dir.unwrap_or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                std::path::PathBuf::from("/tmp")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                std::env::temp_dir()
+            }
+        });
 
         // Verify scenario file exists
         if !scenario_file.exists() {
@@ -156,12 +167,13 @@ impl FullStackBuilder {
         let proxy_port = allocate_port().await.context("Failed to allocate port for future use")?;
         debug!("Allocated port {} (not used by mock-agent)", proxy_port);
 
-        // Create unique socket path for access-point
-        let socket_path = working_dir.join(format!("full-stack-ap-{}.sock", uuid::Uuid::new_v4()));
+        // Create unique socket path for access-point.
+        // Use a short ID to stay under the macOS sun_path limit (104 bytes).
+        let socket_path = working_dir.join(format!("fs-ap-{}.sock", crate::short_socket_id()));
         debug!("Access-point socket path: {}", socket_path.display());
 
         // Create workdir for mock-agent
-        let mock_agent_workdir = working_dir.join(format!("mock-agent-{}", uuid::Uuid::new_v4()));
+        let mock_agent_workdir = working_dir.join(format!("ma-{}", crate::short_socket_id()));
         std::fs::create_dir_all(&mock_agent_workdir)
             .context("Failed to create mock-agent workdir")?;
 

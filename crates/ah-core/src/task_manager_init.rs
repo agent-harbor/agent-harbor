@@ -356,7 +356,7 @@ pub fn create_local_task_manager_with_multiplexer(
                 .map(|tm| Arc::new(tm) as Arc<dyn TaskManager>)
                 .map_err(|e| format!("Failed to create local task manager with Tmux: {}", e))
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(feature = "iterm2", target_os = "macos"))]
         MultiplexerType::ITerm2 => ITerm2Multiplexer::new()
             .map_err(|e| format!("iTerm2 multiplexer is not available: {}", e))
             .and_then(|mux| {

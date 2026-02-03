@@ -110,11 +110,10 @@ fn test_exec_logging_with_changed_home_env() {
     // Create a temp directory to act as the "session HOME"
     let session_home = TempDir::new().expect("Failed to create session home dir");
 
-    // Get the standard log path BEFORE running (this is where parent logs)
-    let parent_log = dirs::data_local_dir()
-        .expect("Failed to get data_local_dir")
-        .join("agent-harbor")
-        .join("agent-harbor.log");
+    // Get the standard log path BEFORE running (this is where parent logs).
+    // Use the logging library's own path resolution to stay consistent across
+    // platforms (macOS uses ~/Library/Logs/, Linux uses ~/.local/share/).
+    let parent_log = ah_logging::get_standard_log_path();
 
     // Ensure the parent log directory exists
     if let Some(parent_dir) = parent_log.parent() {

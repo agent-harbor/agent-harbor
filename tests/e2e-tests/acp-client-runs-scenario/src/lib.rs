@@ -183,6 +183,39 @@ impl TestConfig {
     }
 }
 
+/// Create a temporary directory suitable for holding Unix domain sockets.
+///
+/// On macOS the default `$TMPDIR` lives under `/var/folders/…/T/` which is
+/// long enough that socket paths easily exceed the `sun_path` limit (104 bytes).
+/// This helper uses `/tmp` as the base on macOS so that socket filenames stay
+/// short. On Linux `TempDir::new()` is fine because `sun_path` is 108 bytes
+/// and the default temp dir (`/tmp`) is already short.
+pub fn short_tmpdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        // Use /tmp explicitly. We go through tempfile::Builder to create a
+        // short prefix ("ah") to keep the overall path well under the
+        // sun_path limit of 104 bytes.
+        tempfile::Builder::new().prefix("ah").tempdir_in("/tmp")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::TempDir::new()
+    }
+}
+
+/// Generate a short unique suffix for socket filenames.
+///
+/// Full UUIDs are 36 characters which, combined with macOS temporary directory
+/// paths under `/var/folders/…/T/`, can exceed the Unix domain socket path
+/// limit (`sun_path` is 104 bytes on macOS). This helper returns an 8-character
+/// hex string derived from a UUID, which is sufficient for test uniqueness.
+pub fn short_socket_id() -> String {
+    let uuid = uuid::Uuid::new_v4();
+    // Use the first 8 hex characters of the UUID simple format
+    uuid.as_simple().to_string()[..8].to_string()
+}
+
 /// Test execution context that tracks state across the test
 pub struct TestContext {
     /// The loaded scenario
