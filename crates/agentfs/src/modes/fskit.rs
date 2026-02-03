@@ -37,25 +37,354 @@ use crate::output::{CommandOutput, SetupResult};
 
 // FSKit is only available on macOS 15.4+ (Sequoia)
 #[cfg(target_os = "macos")]
-mod fskit_impl {
+pub(crate) mod fskit_impl {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    use tempfile::TempDir;
+    use tokio::process::Command;
+    use tokio::time::{Duration, sleep};
+    use tracing::{debug, info, warn};
+
+    /// Size of the sparse backing image in megabytes.
+    ///
+    /// FSKit requires a raw disk image as a backing store. 50 MB is sufficient
+    /// for typical AgentFS operations and matches the size used in the reference
+    /// shell test (`tests/fskit/test_basic_mount.sh`).
+    const BACKING_IMAGE_SIZE_MB: u32 = 50;
+
+    /// Maximum number of retries when verifying the mount succeeded.
+    const MOUNT_VERIFY_RETRIES: u32 = 20;
+
+    /// Delay between mount verification retries.
+    const MOUNT_VERIFY_DELAY: Duration = Duration::from_millis(250);
+
+    /// The FSKit extension bundle identifier for AgentHarborFS.
+    const FSKIT_EXTENSION_ID: &str = "com.agentharbor.AgentHarbor.AgentHarborFS";
+
+    /// The FSKit module plugin protocol used for extension discovery.
+    const FSKIT_MODULE_PROTOCOL: &str = "com.apple.fskit.fsmodule";
+
+    /// The filesystem type name used in `mount -F -t <type>`.
+    const FSKIT_FS_TYPE: &str = "AgentHarborFS";
+
+    /// Internal state for an active FSKit mount.
+    ///
+    /// Holds all resources needed for cleanup in reverse order:
+    /// device detach, image removal (via TempDir drop), and unmount.
+    struct FSKitState {
+        /// Mount point path inside the temporary directory.
+        mount_point: PathBuf,
+        /// Device path obtained from `hdiutil attach` (e.g., `/dev/disk8`).
+        device_path: String,
+        /// Path to the sparse backing disk image file.
+        #[allow(dead_code)]
+        backing_image: PathBuf,
+        /// Temporary directory that owns the backing image and mount point.
+        /// Dropped automatically during cleanup, removing all contained files.
+        _temp_dir: TempDir,
+    }
+
+    /// Check if the AgentFS FSKit extension is activated.
+    ///
+    /// Uses `pluginkit -m -p com.apple.fskit.fsmodule` to query registered
+    /// FSKit modules and looks for the AgentHarborFS extension identifier.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the extension is found in the pluginkit output, `false` if
+    /// the command fails or the extension is not listed.
+    pub fn is_fskit_extension_active() -> bool {
+        let output = std::process::Command::new("pluginkit")
+            .args(["-m", "-p", FSKIT_MODULE_PROTOCOL])
+            .output();
+        match output {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                stdout.contains(FSKIT_EXTENSION_ID)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Create a sparse backing disk image using `mkfile`.
+    ///
+    /// The image is created inside the given temporary directory. `mkfile -n`
+    /// creates a sparse file that doesn't actually consume disk space until
+    /// written to, which is efficient for testing.
+    fn create_backing_image(temp_dir: &std::path::Path) -> Result<PathBuf, AgentFsError> {
+        let image_path = temp_dir.join("backing.dmg");
+        let size_arg = format!("{}m", BACKING_IMAGE_SIZE_MB);
+
+        debug!(
+            "Creating {}MB sparse backing image at {}",
+            BACKING_IMAGE_SIZE_MB,
+            image_path.display()
+        );
+
+        let output = std::process::Command::new("mkfile")
+            .args(["-n", &size_arg, image_path.to_str().unwrap()])
+            .output()
+            .map_err(|e| AgentFsError::MountFailed(format!("Failed to run mkfile: {}", e)))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AgentFsError::MountFailed(format!(
+                "mkfile failed (exit {}): {}",
+                output.status.code().unwrap_or(-1),
+                stderr
+            )));
+        }
+
+        Ok(image_path)
+    }
+
+    /// Attach a raw disk image using `hdiutil` and return the device path.
+    ///
+    /// Runs `hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount <path>`
+    /// which attaches the image as a raw block device without mounting it.
+    /// The output is parsed to extract the `/dev/diskN` device path.
+    ///
+    /// # Output Format
+    ///
+    /// `hdiutil attach` outputs lines like:
+    /// ```text
+    /// /dev/disk8              Apple_partition_scheme
+    /// ```
+    /// We extract the first whitespace-delimited token that starts with `/dev/disk`.
+    fn attach_device(image_path: &std::path::Path) -> Result<String, AgentFsError> {
+        debug!("Attaching raw disk image: {}", image_path.display());
+
+        let output = std::process::Command::new("hdiutil")
+            .args([
+                "attach",
+                "-imagekey",
+                "diskimage-class=CRawDiskImage",
+                "-nomount",
+                image_path.to_str().unwrap(),
+            ])
+            .output()
+            .map_err(|e| {
+                AgentFsError::MountFailed(format!("Failed to run hdiutil attach: {}", e))
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AgentFsError::MountFailed(format!(
+                "hdiutil attach failed (exit {}): {}",
+                output.status.code().unwrap_or(-1),
+                stderr
+            )));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        debug!("hdiutil attach output: {}", stdout.trim());
+
+        // Parse the device path from output. Each line may contain a device
+        // path as the first token. We look for `/dev/diskN` pattern.
+        for line in stdout.lines() {
+            let token = line.split_whitespace().next().unwrap_or("");
+            if token.starts_with("/dev/disk") {
+                info!("Attached device: {}", token);
+                return Ok(token.to_string());
+            }
+        }
+
+        Err(AgentFsError::MountFailed(format!(
+            "Could not parse device path from hdiutil output: {}",
+            stdout.trim()
+        )))
+    }
+
+    /// Detach a device using `hdiutil detach`.
+    ///
+    /// This is the reverse of `attach_device`. On failure, a force detach
+    /// is attempted as a fallback.
+    async fn detach_device(device_path: &str) {
+        debug!("Detaching device: {}", device_path);
+
+        let result = Command::new("hdiutil").args(["detach", device_path]).output().await;
+
+        match result {
+            Ok(output) if output.status.success() => {
+                debug!("Device {} detached successfully", device_path);
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                warn!(
+                    "hdiutil detach failed for {}, trying force: {}",
+                    device_path,
+                    stderr.trim()
+                );
+                // Force detach as fallback
+                let _ =
+                    Command::new("hdiutil").args(["detach", "-force", device_path]).output().await;
+            }
+            Err(e) => {
+                warn!("Failed to run hdiutil detach for {}: {}", device_path, e);
+            }
+        }
+    }
+
+    /// Mount the FSKit filesystem using `mount -F`.
+    ///
+    /// Runs `mount -F -t AgentHarborFS <device> <mount_point>`. This command
+    /// may print "Unable to invoke task" to stderr and exit non-zero even when
+    /// the mount actually succeeds (a known macOS quirk). Therefore, the mount
+    /// is always verified separately using `mount | grep`.
+    async fn mount_fskit(
+        device_path: &str,
+        mount_point: &std::path::Path,
+    ) -> Result<(), AgentFsError> {
+        info!(
+            "Mounting FSKit filesystem: device={}, mount_point={}",
+            device_path,
+            mount_point.display()
+        );
+
+        let output = Command::new("mount")
+            .args([
+                "-F",
+                "-t",
+                FSKIT_FS_TYPE,
+                device_path,
+                mount_point.to_str().unwrap(),
+            ])
+            .output()
+            .await
+            .map_err(|e| AgentFsError::MountFailed(format!("Failed to run mount -F: {}", e)))?;
+
+        // Log but don't fail on non-zero exit - mount -F often reports errors
+        // even when the mount succeeds. We verify with `mount | grep` below.
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            debug!(
+                "mount -F exited with status {} (this may be normal): {}",
+                output.status.code().unwrap_or(-1),
+                stderr.trim()
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Verify that a filesystem is mounted at the given mount point.
+    ///
+    /// Polls `mount` output for the mount point path, retrying up to
+    /// `MOUNT_VERIFY_RETRIES` times with `MOUNT_VERIFY_DELAY` between
+    /// attempts. This is necessary because `mount -F` may return before
+    /// the mount is actually visible.
+    async fn verify_mount(mount_point: &std::path::Path) -> Result<(), AgentFsError> {
+        let mount_str = mount_point.to_str().unwrap();
+
+        for attempt in 1..=MOUNT_VERIFY_RETRIES {
+            let output = Command::new("mount")
+                .output()
+                .await
+                .map_err(|e| AgentFsError::MountFailed(format!("Failed to run mount: {}", e)))?;
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if stdout.contains(mount_str) {
+                info!(
+                    "Mount verified at {} (attempt {}/{})",
+                    mount_str, attempt, MOUNT_VERIFY_RETRIES
+                );
+                return Ok(());
+            }
+
+            debug!(
+                "Mount not yet visible at {} (attempt {}/{})",
+                mount_str, attempt, MOUNT_VERIFY_RETRIES
+            );
+            sleep(MOUNT_VERIFY_DELAY).await;
+        }
+
+        Err(AgentFsError::MountFailed(format!(
+            "Mount at {} not visible after {} retries ({:?} total wait)",
+            mount_str,
+            MOUNT_VERIFY_RETRIES,
+            MOUNT_VERIFY_DELAY * MOUNT_VERIFY_RETRIES,
+        )))
+    }
+
+    /// Unmount a filesystem, falling back to force unmount on failure.
+    async fn unmount(mount_point: &std::path::Path) {
+        debug!("Unmounting: {}", mount_point.display());
+
+        let result = Command::new("umount").arg(mount_point).output().await;
+
+        match result {
+            Ok(output) if output.status.success() => {
+                debug!("Unmounted {} successfully", mount_point.display());
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                warn!(
+                    "umount failed for {}, trying force: {}",
+                    mount_point.display(),
+                    stderr.trim()
+                );
+                // Force unmount as fallback
+                let _ = Command::new("umount").args(["-f"]).arg(mount_point).output().await;
+            }
+            Err(e) => {
+                warn!("Failed to run umount for {}: {}", mount_point.display(), e);
+            }
+        }
+    }
+
+    /// Wait for the filesystem to become ready after mounting.
+    ///
+    /// After `mount -F` succeeds and the mount is verified, there may be a
+    /// brief delay before the filesystem is fully ready for I/O. This function
+    /// polls by attempting to list the mount point directory.
+    async fn wait_for_filesystem_ready(
+        mount_point: &std::path::Path,
+        timeout_duration: Duration,
+    ) -> Result<(), AgentFsError> {
+        let start = Instant::now();
+        let poll_interval = Duration::from_millis(100);
+
+        while start.elapsed() < timeout_duration {
+            // Try to read the directory to check if the filesystem is ready
+            match tokio::fs::read_dir(mount_point).await {
+                Ok(_) => {
+                    debug!(
+                        "Filesystem ready at {} after {:?}",
+                        mount_point.display(),
+                        start.elapsed()
+                    );
+                    return Ok(());
+                }
+                Err(_) => {
+                    sleep(poll_interval).await;
+                }
+            }
+        }
+
+        Err(AgentFsError::SetupTimeout(timeout_duration))
+    }
 
     /// FSKit-based AgentFS mode for macOS 15.4+.
     ///
     /// Manages the full mount lifecycle:
     /// 1. Extension validation (via pluginkit)
-    /// 2. Backing disk image creation (via hdiutil)
-    /// 3. Device attachment
+    /// 2. Backing disk image creation (via mkfile)
+    /// 3. Device attachment (via hdiutil)
     /// 4. FSKit mount (via `mount -F`)
-    /// 5. Cleanup (reverse order)
+    /// 5. Cleanup in reverse order (unmount, detach, temp dir drop)
     pub struct FSKitMode {
-        // Will be populated in M1 with mount state
+        /// Internal state, set after `setup()` is called and cleared on `teardown()`.
+        state: Arc<Mutex<Option<FSKitState>>>,
     }
 
     impl FSKitMode {
         /// Creates a new FSKitMode instance.
         pub fn new() -> Self {
-            Self {}
+            Self {
+                state: Arc::new(Mutex::new(None)),
+            }
         }
     }
 
@@ -71,33 +400,167 @@ mod fskit_impl {
             "fskit"
         }
 
-        async fn setup(&self, _config: &ModeConfig) -> Result<SetupResult, AgentFsError> {
-            Err(AgentFsError::InvalidConfig(
-                "FSKit mode not yet implemented (M1 pending)".to_string(),
-            ))
+        async fn setup(&self, config: &ModeConfig) -> Result<SetupResult, AgentFsError> {
+            // Step 1: Verify the FSKit extension is registered and active.
+            if !is_fskit_extension_active() {
+                return Err(AgentFsError::MountFailed(
+                    "AgentHarborFS FSKit extension is not active. \
+                     Ensure the AgentHarbor app is installed and the extension is \
+                     enabled in System Settings > General > Login Items & Extensions > \
+                     File System Extensions. For development, also run: \
+                     sudo systemextensionsctl developer on"
+                        .to_string(),
+                ));
+            }
+            info!("FSKit extension verified as active");
+
+            // Step 2: Create a temporary directory for the backing image and mount point.
+            let temp_dir = tempfile::Builder::new()
+                .prefix("agentfs-fskit-")
+                .tempdir()
+                .map_err(AgentFsError::Io)?;
+
+            debug!("Created temp directory: {}", temp_dir.path().display());
+
+            // Step 3: Create the sparse backing disk image.
+            let backing_image = create_backing_image(temp_dir.path())?;
+
+            // Step 4: Attach the image as a raw block device.
+            let device_path = attach_device(&backing_image)?;
+
+            // Step 5: Create the mount point directory inside the temp dir.
+            let mount_point = temp_dir.path().join("mount");
+            std::fs::create_dir_all(&mount_point).map_err(|e| {
+                AgentFsError::MountFailed(format!(
+                    "Failed to create mount point {}: {}",
+                    mount_point.display(),
+                    e
+                ))
+            })?;
+
+            // Step 6: Mount the FSKit filesystem.
+            // If mount fails, we need to detach the device before returning.
+            if let Err(e) = mount_fskit(&device_path, &mount_point).await {
+                detach_device(&device_path).await;
+                return Err(e);
+            }
+
+            // Step 7: Verify the mount is visible in the mount table.
+            // mount -F may report success/failure unreliably, so we always verify.
+            if let Err(e) = verify_mount(&mount_point).await {
+                detach_device(&device_path).await;
+                return Err(e);
+            }
+
+            // Step 8: Wait for the filesystem to be ready for I/O.
+            if let Err(e) = wait_for_filesystem_ready(&mount_point, config.timeout).await {
+                // Clean up on failure: unmount then detach
+                unmount(&mount_point).await;
+                detach_device(&device_path).await;
+                return Err(e);
+            }
+
+            info!(
+                "FSKit mount ready: mount_point={}, device={}",
+                mount_point.display(),
+                device_path
+            );
+
+            // Step 9: Store state for teardown.
+            let result_path = mount_point.clone();
+            *self.state.lock().unwrap() = Some(FSKitState {
+                mount_point,
+                device_path,
+                backing_image,
+                _temp_dir: temp_dir,
+            });
+
+            // Step 10: Return the mount point as the working directory.
+            Ok(SetupResult::new(result_path))
         }
 
         async fn execute_command(
             &self,
-            _command: &str,
-            _args: &[&str],
-            _working_dir: &Path,
+            command: &str,
+            args: &[&str],
+            working_dir: &Path,
         ) -> Result<CommandOutput, AgentFsError> {
-            Err(AgentFsError::CommandFailed(
-                "FSKit mode not yet implemented (M1 pending)".to_string(),
-            ))
+            // Verify setup was called
+            {
+                let state_guard = self.state.lock().unwrap();
+                if state_guard.is_none() {
+                    return Err(AgentFsError::InvalidConfig(
+                        "FSKitMode::execute_command() called before setup()".to_string(),
+                    ));
+                }
+            }
+
+            let start = Instant::now();
+
+            debug!("Executing command: {} {:?}", command, args);
+
+            let mut cmd = Command::new(command);
+            cmd.args(args)
+                .current_dir(working_dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+
+            let output = cmd.output().await.map_err(|e| {
+                AgentFsError::CommandFailed(format!("Failed to execute {}: {}", command, e))
+            })?;
+
+            let duration = start.elapsed();
+
+            debug!(
+                "Command '{}' completed in {:?} with exit code {:?}",
+                command,
+                duration,
+                output.status.code()
+            );
+
+            Ok(CommandOutput {
+                exit_code: output.status.code().unwrap_or(-1),
+                stdout: output.stdout,
+                stderr: output.stderr,
+                duration,
+                working_dir: working_dir.to_path_buf(),
+            })
         }
 
         async fn teardown(&self) -> Result<(), AgentFsError> {
-            // Teardown is idempotent - nothing to clean up yet
+            // Take the state out of the mutex (idempotent: returns None on second call)
+            let state_opt = {
+                let mut guard = self.state.lock().unwrap();
+                guard.take()
+            };
+
+            if let Some(state) = state_opt {
+                info!(
+                    "Tearing down FSKit mount: mount_point={}, device={}",
+                    state.mount_point.display(),
+                    state.device_path
+                );
+
+                // Step 1: Unmount the filesystem (with force fallback)
+                unmount(&state.mount_point).await;
+
+                // Step 2: Detach the backing device
+                detach_device(&state.device_path).await;
+
+                // Step 3: _temp_dir is dropped here, cleaning up the backing
+                // image and mount point directory automatically.
+                debug!("FSKit teardown complete");
+            }
+
             Ok(())
         }
 
         fn supports(&self, capability: Capability) -> bool {
             match capability {
-                // FSKit supports ioctl-like operations through its native XPC protocol,
-                // but we don't use traditional ioctl. For now, report false since
-                // the FSKit control plane uses a different mechanism.
+                // FSKit uses an XPC-based control plane rather than traditional
+                // ioctl. While FSKit supports rich control operations through its
+                // native protocol, the ioctl capability is reported as unsupported
+                // since the mechanism is fundamentally different.
                 Capability::Ioctl => false,
             }
         }
@@ -198,26 +661,253 @@ mod tests {
         );
     }
 
-    /// Verifies that setup returns a proper error since FSKit is not yet implemented.
+    /// Verifies that setup fails with a meaningful error when the FSKit extension
+    /// is not active, or succeeds if it happens to be available. On non-macOS
+    /// platforms the stub always returns an error.
     #[tokio::test]
     async fn test_fskit_mode_setup_returns_error() {
         let mode = FSKitMode::new();
         let config = ModeConfig::default();
         let result = mode.setup(&config).await;
+
+        // On non-macOS, the stub always fails. On macOS, it depends on
+        // whether the FSKit extension is actually installed.
+        #[cfg(not(target_os = "macos"))]
         assert!(
             result.is_err(),
-            "Setup should return an error for unimplemented FSKit mode"
+            "Setup should return an error on non-macOS platforms"
         );
+
+        #[cfg(target_os = "macos")]
+        {
+            if !fskit_impl::is_fskit_extension_active() {
+                assert!(
+                    result.is_err(),
+                    "Setup should fail when FSKit extension is not active"
+                );
+                // Verify the error message is helpful
+                let err_msg = format!("{}", result.unwrap_err());
+                assert!(
+                    err_msg.contains("extension"),
+                    "Error should mention the extension: {}",
+                    err_msg
+                );
+            } else {
+                // Extension is active - setup may succeed or fail for other reasons.
+                // If it succeeded, clean up.
+                if result.is_ok() {
+                    let _ = mode.teardown().await;
+                }
+            }
+        }
     }
 
-    /// Verifies that execute_command returns a proper error since FSKit is not yet implemented.
+    /// Verifies that execute_command returns an error when called before setup.
     #[tokio::test]
     async fn test_fskit_mode_execute_returns_error() {
         let mode = FSKitMode::new();
         let result = mode.execute_command("ls", &["-la"], Path::new("/tmp")).await;
         assert!(
             result.is_err(),
-            "execute_command should return an error for unimplemented FSKit mode"
+            "execute_command should return an error when called before setup"
         );
+    }
+
+    // =========================================================================
+    // Integration tests (actual FSKit filesystem operations)
+    //
+    // These tests require:
+    // - macOS 15.4+ (Sequoia)
+    // - AgentHarborFS FSKit extension installed and activated
+    // - Developer mode enabled: sudo systemextensionsctl developer on
+    //
+    // Run with: cargo test -p agentfs -- --ignored
+    // =========================================================================
+
+    #[cfg(target_os = "macos")]
+    mod integration {
+        use super::*;
+        use crate::config::ModeConfig;
+        use std::time::Duration;
+        use tracing::warn;
+
+        /// Check if the FSKit extension is available on this system.
+        fn fskit_available() -> bool {
+            fskit_impl::is_fskit_extension_active()
+        }
+
+        /// Test that FSKitMode can set up and tear down the full mount lifecycle.
+        ///
+        /// This test verifies:
+        /// - Extension check passes
+        /// - Backing image creation and device attachment
+        /// - FSKit mount via `mount -F`
+        /// - Mount verification
+        /// - Graceful teardown (unmount, detach, cleanup)
+        #[tokio::test]
+        #[ignore = "requires FSKit extension activated"]
+        async fn test_fskit_mode_setup_teardown() {
+            if !fskit_available() {
+                warn!("Skipping test: FSKit extension not active");
+                return;
+            }
+
+            let mode = FSKitMode::new();
+            let config = ModeConfig {
+                timeout: Duration::from_secs(30),
+                ..Default::default()
+            };
+
+            let result = mode.setup(&config).await;
+            match result {
+                Ok(setup_result) => {
+                    assert!(
+                        setup_result.working_dir.exists(),
+                        "Mount point should exist: {}",
+                        setup_result.working_dir.display()
+                    );
+
+                    // Teardown should succeed
+                    let teardown_result = mode.teardown().await;
+                    assert!(
+                        teardown_result.is_ok(),
+                        "Teardown failed: {:?}",
+                        teardown_result.err()
+                    );
+                }
+                Err(e) => {
+                    warn!("Setup failed: {:?}", e);
+                    warn!("This may indicate:");
+                    warn!("  - FSKit extension is not properly installed");
+                    warn!("  - Developer mode is not enabled");
+                    warn!("  - macOS version < 15.4");
+                    panic!("FSKitMode setup failed: {:?}", e);
+                }
+            }
+        }
+
+        /// Test that FSKitMode can execute a simple command against the mount.
+        ///
+        /// This test verifies:
+        /// - Commands run with the mount point as working directory
+        /// - stdout/stderr are captured correctly
+        /// - Exit codes are reported correctly
+        #[tokio::test]
+        #[ignore = "requires FSKit extension activated"]
+        async fn test_fskit_mode_execute_command() {
+            if !fskit_available() {
+                warn!("Skipping test: FSKit extension not active");
+                return;
+            }
+
+            let mode = FSKitMode::new();
+            let config = ModeConfig {
+                timeout: Duration::from_secs(30),
+                ..Default::default()
+            };
+
+            let setup_result = mode
+                .setup(&config)
+                .await
+                .expect("Setup should succeed for execute_command test");
+
+            // Execute 'ls' command - should succeed on the mount point
+            let output = mode
+                .execute_command("ls", &["-la"], &setup_result.working_dir)
+                .await
+                .expect("ls command should succeed");
+
+            assert_eq!(output.exit_code, 0, "ls should exit with code 0");
+
+            // Execute 'echo' command to verify stdout capture
+            let echo_output = mode
+                .execute_command("echo", &["hello", "fskit"], &setup_result.working_dir)
+                .await
+                .expect("echo command should succeed");
+
+            assert_eq!(echo_output.exit_code, 0);
+            let stdout_str = String::from_utf8_lossy(&echo_output.stdout);
+            assert!(
+                stdout_str.contains("hello fskit"),
+                "echo output should contain 'hello fskit', got: {}",
+                stdout_str
+            );
+
+            // Teardown
+            mode.teardown()
+                .await
+                .expect("Teardown should succeed after execute_command test");
+        }
+
+        /// Test that FSKitMode can create and read files on the mounted filesystem.
+        ///
+        /// This test verifies actual filesystem I/O operations work through
+        /// the FSKit mount, including write and read-back.
+        #[tokio::test]
+        #[ignore = "requires FSKit extension activated"]
+        async fn test_fskit_mode_file_operations() {
+            if !fskit_available() {
+                warn!("Skipping test: FSKit extension not active");
+                return;
+            }
+
+            let mode = FSKitMode::new();
+            let config = ModeConfig {
+                timeout: Duration::from_secs(30),
+                ..Default::default()
+            };
+
+            let setup_result = mode
+                .setup(&config)
+                .await
+                .expect("Setup should succeed for file_operations test");
+
+            let test_file = setup_result.working_dir.join("test_file.txt");
+            let test_content = "Hello from FSKitMode integration test!";
+
+            // Create a file using shell commands (via execute_command)
+            let write_output = mode
+                .execute_command(
+                    "sh",
+                    &[
+                        "-c",
+                        &format!("echo '{}' > '{}'", test_content, test_file.display()),
+                    ],
+                    &setup_result.working_dir,
+                )
+                .await
+                .expect("write command should succeed");
+
+            assert_eq!(
+                write_output.exit_code,
+                0,
+                "write should exit with code 0, stderr: {}",
+                String::from_utf8_lossy(&write_output.stderr)
+            );
+
+            // Read the file back
+            let read_output = mode
+                .execute_command(
+                    "cat",
+                    &[test_file.to_str().unwrap()],
+                    &setup_result.working_dir,
+                )
+                .await
+                .expect("cat command should succeed");
+
+            assert_eq!(read_output.exit_code, 0, "cat should exit with code 0");
+            let read_content = String::from_utf8_lossy(&read_output.stdout);
+            assert!(
+                read_content.contains(test_content),
+                "File content should contain '{}', got: {}",
+                test_content,
+                read_content
+            );
+
+            // Teardown
+            mode.teardown()
+                .await
+                .expect("Teardown should succeed after file_operations test");
+        }
     }
 }
