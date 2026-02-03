@@ -175,9 +175,70 @@ else
   echo "APFS setup skipped on $(uname -s) (macOS only)."
 fi
 
+# Set up FSKit/AgentFS test filesystem (macOS only)
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  echo "Setting up FSKit/AgentFS test filesystem..."
+
+  # Check if AgentFS FSKit extension is activated
+  if ! pluginkit -m -p com.apple.fskit.fsmodule 2>/dev/null | grep -q "com.agentharbor.AgentHarbor.AgentHarborFS"; then
+    echo "⚠️  Warning: AgentFS FSKit extension is not activated"
+    echo "   Please activate it in System Settings → General → Login Items & Extensions"
+    echo "   Skipping FSKit setup."
+  else
+    echo "✅ AgentFS FSKit extension is activated"
+
+    # Create backing disk image if it doesn't exist
+    if [ ! -f "$FSKIT_FILE" ]; then
+      echo "Creating 100MB FSKit backing image..."
+      mkfile -n 100m "$FSKIT_FILE"
+    else
+      echo "FSKit backing image already exists."
+    fi
+
+    # Check if already mounted
+    if mount | grep -q "$FSKIT_MOUNT_POINT"; then
+      echo "FSKit filesystem already mounted at $FSKIT_MOUNT_POINT"
+    else
+      echo "Attaching disk image and mounting FSKit filesystem..."
+
+      # Attach the disk image as raw disk
+      DISK_DEVICE=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$FSKIT_FILE" 2>/dev/null | awk '/\/dev\/disk[0-9]+/ {print $1}')
+
+      if [ -z "$DISK_DEVICE" ]; then
+        echo "❌ Error: Failed to attach disk image"
+      else
+        echo "✅ Disk attached as: $DISK_DEVICE"
+
+        # Save the disk device path for cleanup
+        echo "$DISK_DEVICE" >"$FSKIT_DEVICE_FILE"
+
+        # Create mount point
+        mkdir -p "$FSKIT_MOUNT_POINT"
+
+        # Mount with FSKit
+        if mount -F -t "$FSKIT_FS_TYPE" "$DISK_DEVICE" "$FSKIT_MOUNT_POINT" 2>/dev/null; then
+          echo "✅ FSKit filesystem mounted at $FSKIT_MOUNT_POINT"
+
+          # Set ownership
+          sudo chown -R "$USER:$GID" "$FSKIT_MOUNT_POINT"
+          echo "✅ FSKit test filesystem created and mounted"
+        else
+          echo "❌ Error: Failed to mount FSKit filesystem"
+          echo "   Check system logs: log show --predicate 'subsystem == \"com.agentfs.AgentFSKitExtension\"' --last 1m"
+          # Clean up disk device
+          hdiutil detach "$DISK_DEVICE" 2>/dev/null || true
+          rm -f "$FSKIT_DEVICE_FILE"
+        fi
+      fi
+    fi
+  fi
+else
+  echo "FSKit setup skipped on $(uname -s) (macOS only)."
+fi
+
 echo ""
 echo "Test filesystems setup complete!"
-echo "You can now run tests that use ZFS, Btrfs, and APFS providers."
+echo "You can now run tests that use ZFS, Btrfs, APFS, and FSKit/AgentFS providers."
 echo ""
 echo "To clean up later, run:"
 echo "  just cleanup-test-filesystems"

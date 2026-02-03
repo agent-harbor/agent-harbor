@@ -20,3 +20,9 @@ BTRFS_LOOP="/dev/loop99" # Use a high number to avoid conflicts
 # APFS configuration (macOS only)
 APFS_FILE="$CACHE_DIR/apfs_backing.sparseimage"
 APFS_VOLNAME="AH_test_apfs"
+
+# FSKit/AgentFS configuration (macOS only)
+FSKIT_FILE="$CACHE_DIR/fskit_backing.dmg"
+FSKIT_DEVICE_FILE="$CACHE_DIR/fskit_device.txt" # Stores the disk device path
+FSKIT_MOUNT_POINT="$CACHE_DIR/fskit_mount"
+FSKIT_FS_TYPE="AgentHarborFS" # Must match FSShortName in Info.plist

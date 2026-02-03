@@ -33,6 +33,35 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   rm -f "$APFS_FILE"
 fi
 
+# Clean up FSKit/AgentFS (macOS only)
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  echo "Cleaning up FSKit/AgentFS test filesystem..."
+
+  # Unmount if mounted
+  if mount | grep -q "$FSKIT_MOUNT_POINT"; then
+    echo "Unmounting FSKit filesystem..."
+    umount "$FSKIT_MOUNT_POINT" 2>/dev/null || true
+  fi
+
+  # Detach disk device if it exists
+  if [ -f "$FSKIT_DEVICE_FILE" ]; then
+    DISK_DEVICE=$(cat "$FSKIT_DEVICE_FILE" 2>/dev/null || echo "")
+    if [ -n "$DISK_DEVICE" ] && diskutil info "$DISK_DEVICE" >/dev/null 2>&1; then
+      echo "Detaching disk device $DISK_DEVICE..."
+      hdiutil detach "$DISK_DEVICE" 2>/dev/null || true
+    fi
+    rm -f "$FSKIT_DEVICE_FILE"
+  fi
+
+  # Remove mount point
+  if [ -d "$FSKIT_MOUNT_POINT" ]; then
+    rmdir "$FSKIT_MOUNT_POINT" 2>/dev/null || true
+  fi
+
+  # Remove backing file
+  rm -f "$FSKIT_FILE"
+fi
+
 # Remove files
 rm -rf "$CACHE_DIR"
 
