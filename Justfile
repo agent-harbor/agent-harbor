@@ -358,14 +358,23 @@ report-skipped-tests-github:
 
 # Run Rust tests
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace {{args}}
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace {{args}}; \
+    status=$?; \
+    "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
+    exit $status
 
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --profile single {{args}}
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --profile single {{args}}; \
+    status=$?; \
+    "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
+    exit $status
 
 # Run Rust tests with verbose output
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --verbose {{args}}
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run --workspace --verbose {{args}}; \
+    status=$?; \
+    "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
+    exit $status
 
 # Run Rust tests with sharding (for CI parallelization)
 # Usage: just test-rust-shard <shard> <total>

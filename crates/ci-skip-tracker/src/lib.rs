@@ -307,6 +307,138 @@ macro_rules! skip_in_ci_result {
     };
 }
 
+/// Unconditionally skips the current test, recording the reason.
+///
+/// Use this macro when you've already performed a check outside the macro
+/// and determined the test should be skipped. This is the most flexible
+/// skip mechanism.
+///
+/// # Example
+///
+/// ```ignore
+/// use ci_skip_tracker::skip;
+///
+/// #[test]
+/// fn test_with_custom_check() -> Result<(), Box<dyn std::error::Error>> {
+///     if !some_complex_condition() {
+///         skip!("Custom condition not met: feature X unavailable");
+///     }
+///
+///     // Test code here
+///     Ok(())
+/// }
+/// ```
+///
+/// # Note
+///
+/// This macro returns `Ok(())` for Result-returning tests. For tests that
+/// return `()`, use the returned value or just let it return.
+#[macro_export]
+macro_rules! skip {
+    ($reason:expr) => {{
+        let test_name = $crate::current_test_name();
+        tracing::warn!(
+            test = %test_name,
+            reason = $reason,
+            "Skipping test"
+        );
+        $crate::record_skipped_test(&test_name, $reason);
+        return Ok(());
+    }};
+}
+
+/// Unconditionally skips the current test (for tests returning `()`).
+///
+/// Similar to [`skip!`] but for tests that don't return a Result.
+#[macro_export]
+macro_rules! skip_void {
+    ($reason:expr) => {{
+        let test_name = $crate::current_test_name();
+        tracing::warn!(
+            test = %test_name,
+            reason = $reason,
+            "Skipping test"
+        );
+        $crate::record_skipped_test(&test_name, $reason);
+        return;
+    }};
+}
+
+/// Skips the test if a required binary is not available in PATH.
+///
+/// This macro checks if the specified binary exists using `which::which()`.
+/// If the binary is not found, it records the skip and returns early.
+///
+/// # Example
+///
+/// ```ignore
+/// use ci_skip_tracker::skip_if_binary_unavailable;
+///
+/// #[tokio::test]
+/// async fn e2e_opencode_test() -> Result<()> {
+///     skip_if_binary_unavailable!("opencode-local", "OpenCode E2E tests require opencode-local");
+///     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+///
+///     // Test code that uses both binaries
+///     Ok(())
+/// }
+/// ```
+///
+/// # Note
+///
+/// Requires the `which` crate as a dependency.
+#[macro_export]
+macro_rules! skip_if_binary_unavailable {
+    ($binary:expr, $reason:expr) => {
+        if which::which($binary).is_err() {
+            let test_name = $crate::current_test_name();
+            let full_reason = format!("{} (binary '{}' not in PATH)", $reason, $binary);
+            tracing::warn!(
+                test = %test_name,
+                binary = $binary,
+                reason = %full_reason,
+                "Skipping test: required binary not available"
+            );
+            $crate::record_skipped_test(&test_name, &full_reason);
+            return Ok(());
+        }
+    };
+}
+
+/// Skips the test if a required file or directory does not exist.
+///
+/// # Example
+///
+/// ```ignore
+/// use ci_skip_tracker::skip_if_path_missing;
+///
+/// #[test]
+/// fn test_with_scenario() -> Result<()> {
+///     let scenario = PathBuf::from("scenarios/test.yaml");
+///     skip_if_path_missing!(&scenario, "Test scenario file not found");
+///
+///     // Test code
+///     Ok(())
+/// }
+/// ```
+#[macro_export]
+macro_rules! skip_if_path_missing {
+    ($path:expr, $reason:expr) => {
+        if !$path.exists() {
+            let test_name = $crate::current_test_name();
+            let full_reason = format!("{} (path '{}' does not exist)", $reason, $path.display());
+            tracing::warn!(
+                test = %test_name,
+                path = %$path.display(),
+                reason = %full_reason,
+                "Skipping test: required path not found"
+            );
+            $crate::record_skipped_test(&test_name, &full_reason);
+            return Ok(());
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
