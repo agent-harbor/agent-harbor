@@ -112,6 +112,7 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
             pause_delete_buttons: String::new(),
         },
         recent_output: vec![],
+        arena: None,
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,

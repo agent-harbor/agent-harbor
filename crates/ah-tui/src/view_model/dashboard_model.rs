@@ -1516,7 +1516,8 @@ impl ViewModel {
                                                 if let Ok(mut task_card) =
                                                     task_card_for_session.lock()
                                                 {
-                                                    task_card.process_task_event(
+                                                    task_card.process_task_event_for_session(
+                                                        &session_id,
                                                         event,
                                                         &settings_for_session,
                                                     );
@@ -6493,6 +6494,10 @@ fn create_task_card_from_execution(
     settings: &Settings,
 ) -> TaskExecutionViewModel {
     let title = format_title_from_execution(&task);
+    let arena = crate::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
+        &task.agents,
+        task.state,
+    );
     let recent_output = task
         .activity
         .iter()
@@ -6592,6 +6597,7 @@ fn create_task_card_from_execution(
         height: 1, // Will be calculated in the view layer
         card_type,
         recent_output,
+        arena,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
         needs_redraw: false,
@@ -6759,6 +6765,12 @@ fn create_task_card_view_models(
                         .cloned()
                         .collect::<Vec<_>>();
 
+                    let arena =
+                        crate::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
+                            &task_execution.agents,
+                            task_execution.state,
+                        );
+
                     TaskExecutionViewModel {
                         id: task_execution.id.clone(),
                         task: task_execution.clone(),
@@ -6768,6 +6780,7 @@ fn create_task_card_view_models(
                         height: calculate_card_height(&task_execution, settings),
                         card_type,
                         recent_output,
+                        arena,
                         launch_command: None,
                         focus_element: TaskExecutionFocusState::None,
                         needs_redraw: false,
