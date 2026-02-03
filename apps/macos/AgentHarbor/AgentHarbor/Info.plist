@@ -7,7 +7,7 @@
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.agentfs.AgentHarbor</string>
+	<string>com.agentharbor.AgentHarbor</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -24,5 +24,7 @@
 	<string>Copyright © 2025 Agent Harbor. All rights reserved.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>AgentFS installs a file system extension to provide snapshot-based filesystem functionality</string>
 </dict>
 </plist>

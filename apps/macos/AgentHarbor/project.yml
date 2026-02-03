@@ -3,7 +3,7 @@
 
 name: AgentHarbor
 options:
-  bundleIdPrefix: com.agentfs
+  bundleIdPrefix: com.agentharbor
   deploymentTarget:
     macOS: 15.4
   createIntermediateGroups: true
@@ -22,14 +22,18 @@ targets:
           - '*.xcassets'
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.agentfs.AgentHarbor
+        PRODUCT_BUNDLE_IDENTIFIER: com.agentharbor.AgentHarbor
         CODE_SIGN_ENTITLEMENTS: AgentHarbor/AgentHarbor.entitlements
         LIBRARY_SEARCH_PATHS: ['$(PROJECT_DIR)/libs']
         LD_RUNPATH_SEARCH_PATHS: ['$(inherited)', '@executable_path/../Frameworks']
         MACOSX_DEPLOYMENT_TARGET: 15.4
         ENABLE_HARDENED_RUNTIME: true
-        CODE_SIGN_IDENTITY: '-'
+        # Code signing configuration
+        # Using Manual signing for system-extension.install entitlement
         CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: 22N368X833
+        CODE_SIGN_IDENTITY: 'Apple Development'
+        PROVISIONING_PROFILE_SPECIFIER: 'Agent Harbor Development'
       configs:
         Debug:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
@@ -38,15 +42,51 @@ targets:
           SWIFT_COMPILATION_MODE: wholemodule
     postCompileScripts:
       - script: |
-          # Copy the pre-built extension to the expected location
-          EXTENSION_PATH="../../../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex"
+          # Copy the pre-built FSKit extension to the expected location
+          # FSKit extensions must be in Contents/Extensions/, not Contents/PlugIns/
+
+          # Use PROJECT_DIR to find extension from Xcode project location
+          REPO_ROOT="${PROJECT_DIR}/../.."
+          EXTENSION_PATH="${REPO_ROOT}/adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex"
+
+          echo "Looking for extension at: $EXTENSION_PATH"
+
           if [ -d "$EXTENSION_PATH" ]; then
-            mkdir -p "${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}/Contents/PlugIns/"
-            cp -R "$EXTENSION_PATH" "${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}/Contents/PlugIns/"
+            mkdir -p "${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}/Contents/Extensions/"
+            cp -R "$EXTENSION_PATH" "${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}/Contents/Extensions/"
+            echo "✅ Copied FSKit extension to Contents/Extensions/"
           else
-            echo "Warning: Extension not found at $EXTENSION_PATH"
+            echo "❌ Error: Extension not found at $EXTENSION_PATH"
+            echo "PROJECT_DIR = ${PROJECT_DIR}"
+            echo "REPO_ROOT = ${REPO_ROOT}"
+            exit 1
           fi
-        name: Copy Extension to App Bundle
+        name: Copy FSKit Extension to App Bundle
+      - script: |
+          # Sign the copied extension bundle with the same identity as the host app
+          EXTENSION_BUNDLE="${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}/Contents/Extensions/AgentFSKitExtension.appex"
+          REPO_ROOT="${PROJECT_DIR}/../.."
+          ENTITLEMENTS_PATH="${REPO_ROOT}/adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements"
+
+          if [ -d "$EXTENSION_BUNDLE" ]; then
+            echo "Signing extension bundle at: $EXTENSION_BUNDLE"
+            echo "Using identity: ${CODE_SIGN_IDENTITY}"
+
+            # Sign the extension
+            codesign --force --sign "${CODE_SIGN_IDENTITY}" \
+              --entitlements "$ENTITLEMENTS_PATH" \
+              --timestamp \
+              --options runtime \
+              --deep \
+              "$EXTENSION_BUNDLE"
+
+            # Verify signature
+            codesign -vvv "$EXTENSION_BUNDLE" && echo "✅ Extension signature verified" || echo "❌ Extension signature failed"
+          else
+            echo "❌ Error: Extension bundle not found for signing at $EXTENSION_BUNDLE"
+            exit 1
+          fi
+        name: Sign FSKit Extension Bundle
 
 schemes:
   AgentHarbor:

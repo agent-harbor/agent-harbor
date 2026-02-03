@@ -10,7 +10,9 @@ authors.workspace = true
 repository.workspace = true
 
 [lib]
-crate-type = ["cdylib", "staticlib"]
+# Produce both staticlib (for C linking) and rlib (for Rust-to-Rust linking)
+# The rlib is needed for the unified FSKit library to consume this crate
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 agentfs-core = { workspace = true }
