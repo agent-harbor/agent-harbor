@@ -662,13 +662,6 @@ fn render_compact_task_card(
         return (hit_zones, state);
     }
 
-    if let Some(arena) = &card.arena {
-        let (keep_left, keep_right) = render_arena_task_contents(frame, inner, arena, theme);
-        hit_zones.arena_keep_left = keep_left;
-        hit_zones.arena_keep_right = keep_right;
-        return (hit_zones, state);
-    }
-
     let repo_name = std::path::Path::new(&card.metadata.repository)
         .file_name()
         .and_then(|n| n.to_str())
@@ -734,15 +727,17 @@ fn render_compact_task_card(
     };
 
     // Row 0: repo/branch
-    frame.render_widget(
-        Paragraph::new(repo_branch).style(Style::default().fg(theme.muted)),
-        Rect {
-            x: inner.x,
-            y: inner.y,
-            width: inner.width,
-            height: 1,
-        },
-    );
+    if inner.height >= 1 {
+        frame.render_widget(
+            Paragraph::new(repo_branch).style(Style::default().fg(theme.muted)),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+    }
 
     // Row 1: status + action button (right aligned)
     let status_row = Rect {
@@ -753,29 +748,37 @@ fn render_compact_task_card(
     };
 
     let mut stop_rect = None;
-    if let Some(action) = action_label {
-        let action_width = action.chars().count() as u16;
-        if action_width > 0 && status_row.width > action_width.saturating_add(1) {
-            let left_width = status_row.width - action_width - 1;
-            let left_area = Rect {
-                x: status_row.x,
-                y: status_row.y,
-                width: left_width,
-                height: 1,
-            };
-            let right_area = Rect {
-                x: status_row.x + status_row.width - action_width,
-                y: status_row.y,
-                width: action_width,
-                height: 1,
-            };
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                    .style(Style::default().fg(state_color).add_modifier(Modifier::DIM)),
-                left_area,
-            );
-            frame.render_widget(Paragraph::new(action).style(action_style), right_area);
-            stop_rect = Some(right_area);
+    if inner.height >= 2 {
+        if let Some(action) = action_label {
+            let action_width = action.chars().count() as u16;
+            if action_width > 0 && status_row.width > action_width.saturating_add(1) {
+                let left_width = status_row.width - action_width - 1;
+                let left_area = Rect {
+                    x: status_row.x,
+                    y: status_row.y,
+                    width: left_width,
+                    height: 1,
+                };
+                let right_area = Rect {
+                    x: status_row.x + status_row.width - action_width,
+                    y: status_row.y,
+                    width: action_width,
+                    height: 1,
+                };
+                frame.render_widget(
+                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
+                        .style(Style::default().fg(state_color).add_modifier(Modifier::DIM)),
+                    left_area,
+                );
+                frame.render_widget(Paragraph::new(action).style(action_style), right_area);
+                stop_rect = Some(right_area);
+            } else {
+                frame.render_widget(
+                    Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
+                        .style(Style::default().fg(state_color).add_modifier(Modifier::DIM)),
+                    status_row,
+                );
+            }
         } else {
             frame.render_widget(
                 Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
@@ -783,16 +786,24 @@ fn render_compact_task_card(
                 status_row,
             );
         }
-    } else {
-        frame.render_widget(
-            Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
-                .style(Style::default().fg(state_color).add_modifier(Modifier::DIM)),
-            status_row,
-        );
     }
 
-    // Row 2+: details (best-effort).
-    if inner.height >= 3 {
+    if let Some(arena) = &card.arena {
+        // Row 2+: arena panes
+        if inner.height >= 3 {
+            let arena_area = Rect {
+                x: inner.x,
+                y: inner.y.saturating_add(2),
+                width: inner.width,
+                height: inner.height.saturating_sub(2),
+            };
+            let (keep_left, keep_right) =
+                render_arena_task_contents(frame, arena_area, arena, theme);
+            hit_zones.arena_keep_left = keep_left;
+            hit_zones.arena_keep_right = keep_right;
+        }
+    } else if inner.height >= 3 {
+        // Row 2+: details (best-effort).
         let (detail_primary, detail_secondary) = if let TaskCardType::Active {
             activity_entries,
             ..
@@ -944,6 +955,13 @@ fn render_arena_side(
         height: 1,
     };
     let agent_label = side.agent.display_name();
+    let latest = side.recent_output.last().cloned().unwrap_or_else(|| "…".to_string());
+    let show_output_inline = inner.height <= 1;
+    let left_text = if show_output_inline {
+        format!("{}: {}", agent_label, latest)
+    } else {
+        agent_label
+    };
     let action_width = label.chars().count() as u16;
     let mut keep_rect = None;
 
@@ -963,7 +981,7 @@ fn render_arena_side(
         };
 
         frame.render_widget(
-            Paragraph::new(truncate_to_width(&agent_label, left_width as usize))
+            Paragraph::new(truncate_to_width(&left_text, left_width as usize))
                 .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
             left_area,
         );
@@ -974,7 +992,7 @@ fn render_arena_side(
         }
     } else {
         frame.render_widget(
-            Paragraph::new(truncate_to_width(&agent_label, header.width as usize))
+            Paragraph::new(truncate_to_width(&left_text, header.width as usize))
                 .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
             header,
         );

@@ -90,6 +90,22 @@ pub(crate) fn refresh_arena_state(card: &mut TaskEntryViewModel, available_model
         }
     };
 
+    // If the user explicitly selected two agents, treat the second one as the opponent.
+    if let Some(explicit_opponent) = card.selected_agents.get(1).cloned() {
+        if explicit_opponent.agent.software != primary.agent.software {
+            card.arena_mode_available = true;
+            card.arena_opponent = Some(explicit_opponent);
+        } else {
+            card.arena_mode_available = false;
+            card.arena_opponent = None;
+        }
+
+        if card.arena_mode_enabled && !card.arena_mode_available {
+            card.arena_mode_enabled = false;
+        }
+        return;
+    }
+
     let opponent = pick_arena_opponent(available_models, primary);
     card.arena_mode_available = opponent.is_some();
     card.arena_opponent = opponent;
