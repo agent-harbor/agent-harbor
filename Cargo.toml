@@ -18,6 +18,7 @@ members = [
   "crates/agentfs-fskit-bridge",
   "crates/agentfs-fskit-host",
   "crates/agentfs-fskit-sys",
+  "crates/agentfs-fskit-unified",
   "crates/agentfs-fuse-host",
   "crates/agentfs-fuse-stress",
   "crates/agentfs-interpose-shim",

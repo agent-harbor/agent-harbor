@@ -2,19 +2,27 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<!-- App Sandbox (required for system extensions) -->
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
-	<key>com.apple.security.application-groups</key>
-	<array>
-		<string>com.AgentHarbor.shared</string>
-	</array>
-	<key>com.apple.developer.system-extension.install</key>
-	<array>
-		<string>com.AgentHarbor.AgentFSKitExtension</string>
-	</array>
-	<key>com.apple.developer.fskit.fsmodule</key>
-	<true/>
+
+	<!-- File access permissions -->
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
+
+	<!-- FSKit filesystem module capability -->
+	<key>com.apple.developer.fskit.fsmodule</key>
+	<true/>
+
+	<!-- System Extension installation permission -->
+	<!-- Must match provisioning profile format (boolean, not array) -->
+	<key>com.apple.developer.system-extension.install</key>
+	<true/>
+
+	<!-- App Group for IPC with extension -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.agentharbor.AgentHarbor</string>
+	</array>
 </dict>
 </plist>

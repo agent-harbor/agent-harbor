@@ -12,7 +12,9 @@ repository.workspace = true
 
 [lib]
 name = "agentfs_fskit_bridge"
-crate-type = ["staticlib"]
+# Produce both staticlib (for C linking) and rlib (for Rust-to-Rust linking)
+# The rlib is needed for the unified FSKit library to consume this crate
+crate-type = ["staticlib", "rlib"]
 
 [features]
 # Feature to enable linking against the sys crate (disabled by default for testing)

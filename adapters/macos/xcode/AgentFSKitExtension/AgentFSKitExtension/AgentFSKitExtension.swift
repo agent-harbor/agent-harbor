@@ -21,8 +21,10 @@ func af_snapshot_create(_ fs: UInt64, _ name: UnsafePointer<CChar>?, _ out_id: U
 @_silgen_name("af_branch_create_from_snapshot")
 func af_branch_create_from_snapshot(_ fs: UInt64, _ snap: UnsafePointer<UInt8>?, _ name: UnsafePointer<CChar>?, _ out_id: UnsafeMutablePointer<UInt8>?) -> Int32
 
-@_silgen_name("af_bind_process_to_branch")
-func af_bind_process_to_branch(_ fs: UInt64, _ branch: UnsafePointer<UInt8>?) -> Int32
+// NOTE: af_bind_process_to_branch is for interpose mode only
+// FSKit uses branch directories instead of process binding
+// @_silgen_name("af_bind_process_to_branch")
+// func af_bind_process_to_branch(_ fs: UInt64, _ branch: UnsafePointer<UInt8>?) -> Int32
 
 /// XPC protocol for AgentFS control operations
 @objc protocol AgentFSControlProtocol {
@@ -103,20 +105,13 @@ class AgentFSControlService: NSObject, AgentFSControlProtocol, NSXPCListenerDele
     }
 
     func bindProcess(toBranch branchId: Data, reply: @escaping (Error?) -> Void) {
-        guard let fsId = fsId else {
-            reply(NSError(domain: "AgentFS", code: -1, userInfo: [NSLocalizedDescriptionKey: "No filesystem available"]))
-            return
-        }
-
-        let result = branchId.withUnsafeBytes { branchPtr in
-            af_bind_process_to_branch(fsId, branchPtr.baseAddress?.assumingMemoryBound(to: UInt8.self))
-        }
-
-        if result == 0 { // AfResult::AfOk = 0
-            reply(nil)
-        } else {
-            reply(NSError(domain: "AgentFS", code: Int(result), userInfo: [NSLocalizedDescriptionKey: "Failed to bind process to branch"]))
-        }
+        // NOTE: Process binding is not used in FSKit mode
+        // FSKit uses branch directories for isolation instead
+        // This method is kept for XPC protocol compatibility
+        reply(NSError(domain: "AgentFS", code: -2, userInfo: [
+            NSLocalizedDescriptionKey: "Process binding not supported in FSKit mode",
+            NSLocalizedRecoverySuggestionErrorKey: "Use branch directories (/branches/<branch-id>/) to access branches"
+        ]))
     }
 
     func listSnapshots(reply: @escaping ([Data]?, Error?) -> Void) {

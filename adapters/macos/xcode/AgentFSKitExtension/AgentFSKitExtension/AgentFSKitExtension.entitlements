@@ -2,15 +2,31 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<!-- REQUIRED: FSKit modules MUST be sandboxed -->
+	<!-- See: https://developer.apple.com/forums/thread/808246 -->
 	<key>com.apple.security.app-sandbox</key>
-	<false/>
-	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
-	<key>com.apple.security.network.client</key>
-	<false/>
-	<key>com.apple.security.network.server</key>
-	<false/>
+
+	<!-- FSKit filesystem module entitlement -->
+	<!-- See: https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.fskit.fsmodule -->
 	<key>com.apple.developer.fskit.fsmodule</key>
 	<true/>
+
+	<!-- User-selected file access (development) -->
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+
+	<!-- Application group for IPC with host app -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.agentharbor.AgentHarbor</string>
+	</array>
+
+	<!-- Temporary exception for broader file access during development -->
+	<!-- Remove or restrict for production -->
+	<key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
+	<array>
+		<string>/</string>
+	</array>
 </dict>
 </plist>

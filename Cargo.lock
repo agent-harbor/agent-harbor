@@ -388,6 +388,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentfs-fskit-unified"
+version = "0.1.0"
+dependencies = [
+ "agentfs-ffi",
+ "agentfs-fskit-bridge",
+ "agentfs-fskit-sys",
+]
+
+[[package]]
 name = "agentfs-fuse-host"
 version = "0.1.0"
 dependencies = [

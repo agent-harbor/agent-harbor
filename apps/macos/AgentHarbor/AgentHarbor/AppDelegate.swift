@@ -13,7 +13,7 @@ import SystemExtensions
 class AppDelegate: NSObject, NSApplicationDelegate {
 
     var window: NSWindow?
-    private let fsKitExtensionIdentifier = "com.AgentHarbor.AgentFSKitExtension"
+    private let fsKitExtensionIdentifier = "com.agentharbor.AgentHarbor.AgentHarborFS"
 
     #if canImport(SystemExtensions)
     @available(macOS 10.15, *)
@@ -54,7 +54,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         print("Registering embedded system extensions...")
 
         // Find the extension bundle
-        guard let extensionBundleURL = Bundle.main.builtInPlugInsURL?.appendingPathComponent("AgentFSKitExtension.appex") else {
+        // FSKit extensions should be in Extensions/, not PlugIns/
+        guard let extensionBundleURL = Bundle.main.url(forResource: "AgentFSKitExtension", withExtension: "appex", subdirectory: "Extensions") else {
             print("Error: Could not find AgentFSKitExtension bundle")
             return
         }
