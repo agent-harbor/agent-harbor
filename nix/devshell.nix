@@ -6,7 +6,7 @@
 # This module defines the devShell using perSystem, following flake-parts conventions.
 # Package sets are imported from package-sets/ via config.legacyPackages.
 
-{ ... }:
+{ inputs, ... }:
 {
   perSystem =
     {
@@ -14,10 +14,23 @@
       self',
       inputs',
       config,
+      system,
       ...
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
+
+      # Use the regular nixpkgs input from nixos-modules for packages that require Swift
+      # The current pkgs comes from nixpkgs-unstable which may have versions not in cache
+      # See: https://github.com/NixOS/nixpkgs/pull/350674 (mpv Swift requirement)
+      nixpkgs-cached = import inputs.nixos-modules.inputs.nixpkgs {
+        inherit system;
+        config.allowUnfree = true;
+      };
+
+      # Override packages to use cached versions
+      xcodegen-cached = if isDarwin then nixpkgs-cached.xcodegen else pkgs.xcodegen;
+      mpv-cached = if isDarwin then nixpkgs-cached.mpv else pkgs.mpv;
 
       # CodeTracer Python recorder package
       inherit (inputs'.codetracer-python-recorder.packages) codetracer-python-recorder;
@@ -134,20 +147,33 @@
       # due to macOS security requirements (kext approval in System Settings).
       #
       darwinPackages = pkgs.lib.optionals isDarwin [
-        # Xcode environment wrapper
-        (pkgs.xcodeenv.composeXcodeWrapper {
-          versions = [ "16.0" ]; # Match your installed Xcode version
-        })
+        # Note: We use system-installed Xcode (xcodebuild from /usr/bin/)
+        # rather than a Nix-managed Xcode environment (xcodeenv.composeXcodeWrapper)
+        # because building Xcode/Swift from source is slow and unnecessary.
+        # The DEVELOPER_DIR is explicitly unset in exportDarwinEnvVars to ensure
+        # the system Xcode is used.
+
         # Apple SDK frameworks
         # pkgs.darwin.apple_sdk.frameworks.CoreFoundation
         # pkgs.darwin.apple_sdk.frameworks.Security
         # macOS-specific tools
         pkgs.lima # Linux virtual machines on macOS
-        # Xcode project generation
-        pkgs.xcodegen
+        # Xcode project generation (uses cached version to avoid building Swift)
+        xcodegen-cached
         # Provide a reproducible Chrome for Puppeteer on macOS (unfree)
         pkgs.google-chrome
       ];
+
+      # Override videoTools to use cached mpv on Darwin
+      videoToolsOverride =
+        if isDarwin then
+          # Use cached mpv on Darwin to avoid building Swift
+          [
+            pkgs.ffmpeg-full
+            mpv-cached
+          ]
+        else
+          videoTools;
 
       # All packages combined
       allPackages =
@@ -156,7 +182,7 @@
         ++ darwinPackages
         ++ [ config.pre-commit.settings.package ]
         ++ terminalTestTools
-        ++ videoTools
+        ++ videoToolsOverride
         ++ guiTestTools;
 
       # Dynamically detect Chromium revision from playwright-driver.browsers
