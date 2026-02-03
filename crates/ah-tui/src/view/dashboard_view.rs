@@ -257,37 +257,6 @@ pub fn render(
         tasks_area_unpadded
     };
 
-    // Create display items (exact same logic as main.rs)
-    let mut display_items = Vec::new();
-
-    // Add draft cards first
-    for card in &view_model.draft_cards {
-        display_items.push(DisplayItem::Task(card.id.clone()));
-        if DRAW_FILTER_BAR_SPACING {
-            display_items.push(DisplayItem::Spacer);
-        }
-    }
-
-    display_items.push(DisplayItem::FilterBar);
-
-    // Add spacer after filter bar if enabled
-    if DRAW_FILTER_BAR_SPACING {
-        display_items.push(DisplayItem::Spacer);
-    }
-
-    // Add task cards
-    for card in &view_model.task_cards {
-        if let Ok(card_guard) = card.lock() {
-            display_items.push(DisplayItem::Task(card_guard.task.id.clone()));
-            display_items.push(DisplayItem::Spacer);
-        }
-    }
-
-    // Remove trailing spacer if present
-    if matches!(display_items.last(), Some(DisplayItem::Spacer)) {
-        display_items.pop();
-    }
-
     // Calculate filter bar height based on control variables
     let filter_bar_height = {
         let mut height = 1; // Middle line always present
@@ -301,132 +270,185 @@ pub fn render(
     };
 
     // ---------------------------------------------------------------------
-    // Scroll-aware layout: compute item heights, then choose a viewport
-    // window that keeps the focused element visible within tasks_area.
+    // Layout strategy:
+    // - Keep the draft "new task" card and filter bar pinned at the top
+    //   of the tasks area.
+    // - Only the list of existing task cards scrolls within the remaining
+    //   vertical space.
     // ---------------------------------------------------------------------
 
-    let mut items_with_heights: Vec<(DisplayItem, u16)> = Vec::new();
-    for item in display_items {
-        let item_height = match &item {
-            DisplayItem::Spacer => 1,
-            DisplayItem::FilterBar => filter_bar_height,
-            DisplayItem::Task(id) => {
-                // Calculate height based on card content and presentation needs
-                if let Some(card_info) = view_model.find_task_card_info(id.as_str()) {
-                    match card_info.card_type {
-                        TaskCardTypeEnum::Draft => view_model.draft_cards[card_info.index].height,
-                        TaskCardTypeEnum::Task => {
-                            if let Ok(card_guard) = view_model.task_cards[card_info.index].lock() {
-                                calculate_task_card_height(&card_guard)
-                            } else {
-                                1
-                            }
-                        }
-                    }
-                } else {
-                    1
-                }
-            }
-        };
-        items_with_heights.push((item, item_height));
+    // Header: draft cards + optional spacer(s) + filter bar (+ spacer).
+    let mut header_items_with_heights: Vec<(DisplayItem, u16)> = Vec::new();
+    for card in &view_model.draft_cards {
+        let height = card.height;
+        header_items_with_heights.push((DisplayItem::Task(card.id.clone()), height));
+        if DRAW_FILTER_BAR_SPACING {
+            header_items_with_heights.push((DisplayItem::Spacer, 1));
+        }
+    }
+
+    // Filter bar is also part of the pinned header section.
+    header_items_with_heights.push((DisplayItem::FilterBar, filter_bar_height));
+    if DRAW_FILTER_BAR_SPACING {
+        header_items_with_heights.push((DisplayItem::Spacer, 1));
+    }
+
+    // Scrollable task list: existing task cards and their spacers.
+    let mut task_items_with_heights: Vec<(DisplayItem, u16)> = Vec::new();
+    for card in &view_model.task_cards {
+        if let Ok(card_guard) = card.lock() {
+            let height = calculate_task_card_height(&card_guard);
+            task_items_with_heights.push((DisplayItem::Task(card_guard.task.id.clone()), height));
+            task_items_with_heights.push((DisplayItem::Spacer, 1));
+        }
+    }
+
+    // Remove trailing spacer from the scrollable list if present.
+    if task_items_with_heights
+        .last()
+        .map(|(item, _)| matches!(item, DisplayItem::Spacer))
+        .unwrap_or(false)
+    {
+        task_items_with_heights.pop();
     }
 
     let viewport_height = tasks_area.height;
-    if viewport_height == 0 || items_with_heights.is_empty() {
+    if viewport_height == 0 {
         return;
     }
 
-    // Compute total content height and basic scrollbar hints for ViewModel.
-    let mut total_content_height: u16 = 0;
-    for (_, h) in &items_with_heights {
-        total_content_height = total_content_height.saturating_add(*h);
-    }
-    view_model.total_content_height = total_content_height;
-    view_model.visible_area_height = viewport_height;
-    view_model.needs_scrollbar = total_content_height > viewport_height;
-
-    // Find index of the item that currently has focus so we can keep it visible.
-    let mut focused_index: usize = 0;
-    for (idx, (item, _)) in items_with_heights.iter().enumerate() {
-        let is_focused = match item {
-            DisplayItem::FilterBar => matches!(
-                view_model.focus_element,
-                DashboardFocusState::FilterBarLine
-                    | DashboardFocusState::FilterBarSeparator
-                    | DashboardFocusState::Filter(_)
-            ),
-            DisplayItem::Task(id) => {
-                if let Some(card_info) = view_model.find_task_card_info(id.as_str()) {
-                    match card_info.card_type {
-                        TaskCardTypeEnum::Draft => matches!(
-                            view_model.focus_element,
-                            DashboardFocusState::DraftTask(idx) if idx == card_info.index
-                        ),
-                        TaskCardTypeEnum::Task => matches!(
-                            view_model.focus_element,
-                            DashboardFocusState::ExistingTask(idx) if idx == card_info.index
-                        ),
-                    }
-                } else {
-                    false
-                }
-            }
-            DisplayItem::Spacer => false,
-        };
-
-        if is_focused {
-            focused_index = idx;
-            break;
-        }
+    // Compute total height of pinned header content.
+    let mut header_height: u16 = 0;
+    for (_, h) in &header_items_with_heights {
+        header_height = header_height.saturating_add(*h);
     }
 
-    // Choose a contiguous window of items around the focused one that fits
-    // into the available viewport_height. This keeps the focused card
-    // visible and provides a scrolling experience as focus moves.
-    let len = items_with_heights.len();
-    let mut start_index = focused_index;
-    let mut current_height = items_with_heights[focused_index].1;
+    // Define the scrollable area below the header.
+    let scroll_area_height = viewport_height.saturating_sub(header_height);
+    let scroll_area = Rect {
+        x: tasks_area.x,
+        y: tasks_area.y.saturating_add(header_height),
+        width: tasks_area.width,
+        height: scroll_area_height,
+    };
 
-    // Try to expand upwards as much as possible while keeping within viewport.
-    while start_index > 0 {
-        let next_height = items_with_heights[start_index - 1].1;
-        if current_height.saturating_add(next_height) > viewport_height {
-            break;
-        }
-        start_index -= 1;
-        current_height = current_height.saturating_add(next_height);
-    }
-
-    // Then expand downwards to fill remaining space.
-    let mut end_index = focused_index;
-    while end_index + 1 < len {
-        let next_height = items_with_heights[end_index + 1].1;
-        if current_height.saturating_add(next_height) > viewport_height {
-            break;
-        }
-        end_index += 1;
-        current_height = current_height.saturating_add(next_height);
-    }
-
-    // Derive a scroll offset in logical rows for diagnostics/telemetry.
-    let mut scroll_offset_rows: u16 = 0;
-    for (_, height) in items_with_heights.iter().take(start_index) {
-        scroll_offset_rows = scroll_offset_rows.saturating_add(*height);
-    }
-    view_model.scroll_offset = scroll_offset_rows;
-
-    // Materialize rects for the visible window only.
+    // First, materialize rects for the pinned header items (no scrolling).
     let mut item_rects: Vec<(DisplayItem, Rect)> = Vec::new();
     let mut y = tasks_area.y;
-    for (item, height) in items_with_heights.iter().take(end_index + 1).skip(start_index) {
+    for (item, height) in &header_items_with_heights {
+        if y >= tasks_area.y.saturating_add(viewport_height) {
+            break;
+        }
+        let remaining = tasks_area.y.saturating_add(viewport_height).saturating_sub(y);
+        if remaining == 0 {
+            break;
+        }
+        let clamped_height = (*height).min(remaining);
         let rect = Rect {
             x: tasks_area.x,
             y,
             width: tasks_area.width,
-            height: *height,
+            height: clamped_height,
         };
         item_rects.push((item.clone(), rect));
         y = y.saturating_add(*height);
+    }
+
+    // Then, materialize rects for the scrollable task list within scroll_area.
+    if scroll_area_height > 0 && !task_items_with_heights.is_empty() {
+        // Compute total content height and basic scrollbar hints for ViewModel.
+        let mut total_content_height: u16 = 0;
+        let mut prefix_sums: Vec<u16> = Vec::with_capacity(task_items_with_heights.len() + 1);
+        prefix_sums.push(0);
+        for (_, h) in &task_items_with_heights {
+            total_content_height = total_content_height.saturating_add(*h);
+            prefix_sums.push(total_content_height);
+        }
+        view_model.total_content_height = total_content_height;
+        view_model.visible_area_height = scroll_area_height;
+        view_model.needs_scrollbar = total_content_height > scroll_area_height;
+
+        // Determine current scroll offset in rows, clamped to valid range.
+        let max_offset = total_content_height.saturating_sub(scroll_area_height);
+        let mut row_offset = view_model.scroll_offset.min(max_offset);
+
+        // Find index and vertical span of the focused task card, if any.
+        let mut focused_index: Option<usize> = None;
+        for (idx, (item, _)) in task_items_with_heights.iter().enumerate() {
+            if let DisplayItem::Task(id) = item {
+                if let Some(card_info) = view_model.find_task_card_info(id.as_str()) {
+                    if matches!(card_info.card_type, TaskCardTypeEnum::Task)
+                        && matches!(
+                            view_model.focus_element,
+                            DashboardFocusState::ExistingTask(task_idx) if task_idx
+                                == card_info.index
+                        )
+                    {
+                        focused_index = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(f_idx) = focused_index {
+            let focused_top = prefix_sums[f_idx];
+            let focused_bottom = prefix_sums[f_idx + 1];
+
+            // Adjust row_offset minimally to keep the focused card visible.
+            if focused_top < row_offset {
+                // Focused card is above the viewport; scroll up just enough.
+                row_offset = focused_top;
+            } else if focused_bottom > row_offset.saturating_add(scroll_area_height) {
+                // Focused card is below the viewport; scroll down just enough.
+                row_offset = focused_bottom.saturating_sub(scroll_area_height);
+            }
+
+            // Clamp again to valid range.
+            row_offset = row_offset.min(max_offset);
+        }
+
+        // Snap row_offset to the start of an item so cards are not partially
+        // cut off at the top edge.
+        let mut start_index = 0usize;
+        let mut accumulated: u16 = 0;
+        for (idx, (_, h)) in task_items_with_heights.iter().enumerate() {
+            if accumulated.saturating_add(*h) > row_offset {
+                start_index = idx;
+                break;
+            }
+            accumulated = accumulated.saturating_add(*h);
+        }
+        row_offset = accumulated;
+        view_model.scroll_offset = row_offset;
+
+        // Materialize rects for the visible window of task items within scroll_area.
+        let mut y_scroll = scroll_area.y;
+        for (item, height) in task_items_with_heights.iter().skip(start_index) {
+            if y_scroll >= scroll_area.y.saturating_add(scroll_area_height) {
+                break;
+            }
+            let remaining =
+                scroll_area.y.saturating_add(scroll_area_height).saturating_sub(y_scroll);
+            if remaining == 0 {
+                break;
+            }
+            let clamped_height = (*height).min(remaining);
+            let rect = Rect {
+                x: scroll_area.x,
+                y: y_scroll,
+                width: scroll_area.width,
+                height: clamped_height,
+            };
+            item_rects.push((item.clone(), rect));
+            y_scroll = y_scroll.saturating_add(*height);
+        }
+    } else {
+        // No scrollable area or no tasks: keep scrollbar hints coherent.
+        view_model.total_content_height = 0;
+        view_model.visible_area_height = scroll_area_height;
+        view_model.needs_scrollbar = false;
+        view_model.scroll_offset = 0;
     }
 
     // Render display items
