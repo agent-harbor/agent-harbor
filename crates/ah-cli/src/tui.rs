@@ -27,6 +27,7 @@ use std::fs::{File, OpenOptions};
 use std::io::IsTerminal;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -718,8 +719,11 @@ impl TuiArgs {
             } else {
                 "attach-session"
             };
-            let run_tmux = |target: TtyTarget, set_ctty: bool| -> Result<std::process::Output> {
-                let mut cmd = std::process::Command::new("tmux");
+            let run_tmux_with_bin = |tmux_bin: &std::ffi::OsStr,
+                                     target: TtyTarget,
+                                     set_ctty: bool|
+             -> Result<std::process::Output> {
+                let mut cmd = std::process::Command::new(tmux_bin);
                 cmd.args([tmux_action, "-t", tmux_target.as_str()]);
                 match target {
                     TtyTarget::Inherit => {
@@ -778,6 +782,9 @@ impl TuiArgs {
                         }
                     })
             };
+            let run_tmux = |target: TtyTarget, set_ctty: bool| -> Result<std::process::Output> {
+                run_tmux_with_bin(std::ffi::OsStr::new("tmux"), target, set_ctty)
+            };
             let is_terminal_permission_error = |err: &anyhow::Error| {
                 err.chain()
                     .find_map(|cause| {
@@ -790,15 +797,17 @@ impl TuiArgs {
                     .is_some()
             };
 
-            let output = if stdin_tty && stdout_tty {
-                run_tmux(TtyTarget::Inherit, false)
+            let (primary_tty_target, primary_set_ctty) = if stdin_tty && stdout_tty {
+                (TtyTarget::Inherit, false)
             } else if tty_available {
-                run_tmux(TtyTarget::DevTty, false)
+                (TtyTarget::DevTty, false)
             } else if let Some(path) = tty_path.as_ref() {
-                run_tmux(TtyTarget::Path(path.clone()), true)
+                (TtyTarget::Path(path.clone()), true)
             } else {
-                run_tmux(TtyTarget::Inherit, false)
+                (TtyTarget::Inherit, false)
             };
+
+            let output = run_tmux(primary_tty_target.clone(), primary_set_ctty);
 
             let output = match output {
                 Ok(output) => output,
@@ -845,10 +854,53 @@ impl TuiArgs {
                             || stderr.contains("missing or unsuitable terminal");
                     }
                 }
+
+                // tmux client/server version mismatch can manifest as `open terminal failed: not a terminal`
+                // when attaching to an old tmux server after upgrading tmux. Detect this case and
+                // retry using the tmux binary that is currently running the server (when available).
+                let mut tmux_mismatch_hint: Option<String> = None;
+                let mut tmux_mismatch_attach_cmd: Option<String> = None;
+                if terminal_error && stderr.contains("not a terminal") {
+                    let client_version = Self::tmux_client_version();
+                    let server_version = Self::tmux_server_version(&tmux_target);
+                    if let (Some(client_version), Some(server_version)) =
+                        (client_version.as_ref(), server_version.as_ref())
+                    {
+                        if client_version != server_version {
+                            tmux_mismatch_hint = Some(format!(
+                                "Hint: tmux client/server versions differ (client {client_version}, server {server_version}). \
+This often happens after upgrading tmux without restarting the long-running tmux server. \
+Either restart the tmux server (`tmux kill-server`) or attach using the server's tmux binary."
+                            ));
+                            if let Some(server_tmux) = Self::tmux_server_executable(&tmux_target) {
+                                let fallback = run_tmux_with_bin(
+                                    server_tmux.as_os_str(),
+                                    primary_tty_target.clone(),
+                                    primary_set_ctty,
+                                )?;
+                                if fallback.status.success() {
+                                    return Ok(());
+                                }
+                                stderr = String::from_utf8_lossy(&fallback.stderr).to_string();
+                                terminal_error = stderr.contains("not a terminal")
+                                    || stderr.contains("open terminal failed")
+                                    || stderr.contains("missing or unsuitable terminal");
+                                tmux_mismatch_attach_cmd = Some(format!(
+                                    "{} {} -t {}",
+                                    server_tmux.display(),
+                                    tmux_action,
+                                    tmux_target
+                                ));
+                            }
+                        }
+                    }
+                }
                 if terminal_error {
                     let hint = if stderr.contains("not a terminal") {
-                        "Hint: reconnect with `ssh -tt -o RequestTTY=force` to ensure a \
-controlling TTY is available for tmux."
+                        tmux_mismatch_hint.as_deref().unwrap_or(
+                            "Hint: reconnect with `ssh -tt -o RequestTTY=force` to ensure a \
+controlling TTY is available for tmux.",
+                        )
                     } else if stderr.contains("missing or unsuitable terminal") {
                         "Hint: install terminfo for your terminal (e.g. Ghostty), or attach with \
 `TERM=xterm-256color tmux attach-session -t <target>`."
@@ -867,7 +919,11 @@ controlling TTY is available for tmux."
                         if !hint.is_empty() {
                             eprintln!("{hint}");
                         }
-                        eprintln!("Run: tmux attach-session -t {}", tmux_target);
+                        if let Some(cmd) = tmux_mismatch_attach_cmd.as_deref() {
+                            eprintln!("Run: {cmd}");
+                        } else {
+                            eprintln!("Run: tmux attach-session -t {}", tmux_target);
+                        }
                     }
                     return Ok(());
                 }
@@ -1045,6 +1101,71 @@ controlling TTY is available for tmux."
             None
         } else {
             Some(termname)
+        }
+    }
+
+    fn tmux_client_version() -> Option<String> {
+        let output = std::process::Command::new("tmux").arg("-V").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let rendered = String::from_utf8_lossy(&output.stdout);
+        let version = rendered.split_whitespace().nth(1)?.trim();
+        if version.is_empty() {
+            None
+        } else {
+            Some(version.to_string())
+        }
+    }
+
+    fn tmux_server_version(target: &str) -> Option<String> {
+        let output = std::process::Command::new("tmux")
+            .args(["display-message", "-p", "-t", target, "#{version}"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if version.is_empty() {
+            None
+        } else {
+            Some(version)
+        }
+    }
+
+    fn tmux_server_pid(target: &str) -> Option<u32> {
+        let output = std::process::Command::new("tmux")
+            .args(["display-message", "-p", "-t", target, "#{pid}"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let pid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        pid.parse::<u32>().ok()
+    }
+
+    fn tmux_server_executable(target: &str) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let pid = Self::tmux_server_pid(target)?;
+            let exe_link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+            // When the executable has been removed on disk, Linux appends " (deleted)".
+            // Strip it so we can best-effort re-run the server binary if it still exists.
+            let exe_rendered = exe_link.to_string_lossy();
+            let cleaned = exe_rendered.strip_suffix(" (deleted)").unwrap_or(&exe_rendered);
+            let cleaned = cleaned.trim();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(cleaned))
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = target;
+            None
         }
     }
 
