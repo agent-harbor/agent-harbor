@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Add Transport::FSKit enum variant; implement FSKitMode struct with AgentFsMode trait; handle mounts in-process without daemon
+  :next_steps: Add Transport::FSKit enum variant and FSKitMode skeleton; ensure workspace compiles
   :last_updated: 2026-02-03
   :current_milestone: M0
   :END:
@@ -25,260 +25,509 @@
   so we bypass daemon IPC (unlike some FUSE operations). FSKitMode handles mounting
   in-process, similar to FUSE standalone mode, making it simpler and more performant.
 
+  **Milestone Design Philosophy**: Each milestone builds from the core outward, is fully
+  verified by passing automated tests, and ensures no regressions to existing test suites.
+
+* Test Suite Overview
+
+  The AgentFS codebase has multiple test layers (innermost to outermost):
+
+  1. =crates/agentfs/= - Core transport layer
+     - Unit tests: =cargo test -p agentfs --lib=
+     - Integration tests: =shared_fs_tests.rs=, =branch_integration_tests.rs=, =branch_isolation_tests.rs=
+     - Uses rstest parametrization: =#[case::interpose]= and =#[case::fuse]=
+
+  2. =crates/ah-fs-snapshots/= - Provider layer
+     - Tests: =agentfs_provider.rs=, =provider_core_behavior_agentfs.rs=
+     - Uses =AgentFsProvider::with_mode(AgentFsMode::Fuse)= pattern
+
+  3. =crates/ah-cli/= - CLI layer
+     - Tests: CLI parsing, sandbox integration
+     - Uses =FsSnapshotsType= and =FsProviderArg= enums
+
+  4. =crates/agentfs-e2e-tests/= - E2E layer
+     - Tests: =src/macos/tests.rs=
+     - Full integration scenarios
+
+  5. =tests/fs-snapshots-test-harness/= - Test harness
+     - Parametrized cross-transport tests
+     - Backstore matrix tests
+
 * Milestones
 
-** M0: Transport Enum and FSKitMode Structure
+** M0: Core Transport Infrastructure (Compilation)
    :PROPERTIES:
    :status: planned
    :END:
 
 *** Deliverables
-    - [ ] Add =Transport::FSKit= variant to =agentfs/src/transport.rs=
-    - [ ] Add =AgentFsMode::FSKit= variant to =ah-fs-snapshots/src/agentfs.rs=
-    - [ ] Update =Transport::name()= method to include "fskit"
-    - [ ] Update =requested_transport()= to recognize "fskit" from =AGENTFS_TRANSPORT= env var
-    - [ ] Update =default_transport_for_platform()= to return FSKit on macOS 15.4+
+    - [ ] Add =Transport::FSKit= variant to =crates/agentfs/src/transport.rs=
+    - [ ] Update =Transport::name()= to return "fskit"
+    - [ ] Update =requested_transport()= to parse "fskit" from =AGENTFS_TRANSPORT= env var
+    - [ ] Update =default_transport_for_platform()= stub (returns Interpose for now, will be updated in M6)
     - [ ] Create =crates/agentfs/src/modes/fskit.rs= module skeleton
-    - [ ] Define =FSKitMode= struct with state fields (mount_point, disk_device, etc.)
+    - [ ] Define =FSKitMode= struct with state fields
+    - [ ] Add skeleton =impl AgentFsMode for FSKitMode= with =unimplemented!()= methods
+    - [ ] Export =FSKitMode= in =crates/agentfs/src/modes/mod.rs=
+    - [ ] Re-export =FSKitMode= in =crates/agentfs/src/lib.rs=
 
 *** Verification
-    - test_name: test_transport_fskit_variant
-      description: Verifies Transport::FSKit variant exists and name() returns "fskit"
+    - test_name: cargo build --workspace
+      description: Entire workspace compiles successfully with FSKit types
       status: pending
+      command: =cargo build --workspace=
 
-    - test_name: test_fskit_mode_creation
-      description: Verifies FSKitMode::new() creates instance with default config
+    - test_name: cargo test --workspace --lib
+      description: All library unit tests pass (no FSKit-specific tests yet)
       status: pending
-
-    - test_name: test_fskit_from_env_var
-      description: Verifies AGENTFS_TRANSPORT=fskit selects FSKit transport
-      status: pending
+      command: =cargo test --workspace --lib=
 
 *** Implementation Details
+    At this milestone, =FSKitMode= is a skeleton with =unimplemented!()= for all trait methods.
+    The goal is to establish the type structure without breaking any existing tests.
+
+    The =Transport= enum gets a new variant, and the transport selection logic recognizes "fskit",
+    but no functionality is implemented yet.
 
 *** Key Source Files
+    - =crates/agentfs/src/transport.rs= - Transport enum
+    - =crates/agentfs/src/modes/fskit.rs= - FSKitMode skeleton (new file)
+    - =crates/agentfs/src/modes/mod.rs= - Module exports
+    - =crates/agentfs/src/lib.rs= - Public API exports
 
 *** Outstanding Tasks
 
-** M1: FSKitMode AgentFsMode Implementation
+** M1: FSKitMode Basic Operations (Core agentfs unit tests)
    :PROPERTIES:
    :status: planned
    :END:
 
 *** Deliverables
+    - [ ] Implement =FSKitMode::new()= constructor
+    - [ ] Implement =AgentFsMode::name()= returning "fskit"
     - [ ] Implement =AgentFsMode::setup()= for FSKitMode
-      - Check extension activation via =pluginkit=
-      - Create backing disk image (100MB)
-      - Attach as raw disk device via =hdiutil=
-      - Mount using =mount -F -t AgentHarborFS=
-      - Return SetupResult with mount point path
-    - [ ] Implement =AgentFsMode::execute_command()= for FSKitMode
-      - Execute commands normally (filesystem already mounted)
-      - No special environment variables needed (unlike Interpose)
+      - Check extension activation via =pluginkit -m -p com.apple.fskit.fsmodule=
+      - Create backing disk image using =hdiutil create=
+      - Attach as raw device via =hdiutil attach -imagekey diskimage-class=CRawDiskImage=
+      - Mount using =mount -F -t AgentHarborFS <device> <mount_point>=
+      - Store mount state (mount_point, device_path, backing_file_path)
+      - Return =SetupResult= with working directory
     - [ ] Implement =AgentFsMode::teardown()= for FSKitMode
-      - Unmount filesystem via =umount=
-      - Detach disk device via =hdiutil=
-      - Remove backing disk image
-      - Handle idempotent cleanup
+      - Unmount via =umount <mount_point>=
+      - Detach device via =hdiutil detach <device>=
+      - Remove backing file
+      - Handle idempotent cleanup (multiple calls safe)
+    - [ ] Implement =AgentFsMode::execute_command()= for FSKitMode
+      - Execute commands with mount point as working directory
+      - No special environment variables needed
     - [ ] Implement =AgentFsMode::supports()= for capability checks
-    - [ ] Add =FSKitMode::name()= returning "fskit"
+      - Similar capabilities to FUSE (snapshots, branches, overlays)
+    - [ ] Add unit tests in =crates/agentfs/src/modes/fskit.rs= module
+      - =test_fskit_mode_new()= - Constructor works
+      - =test_fskit_mode_name()= - Returns "fskit"
+      - =test_fskit_available()= - Extension check logic
+    - [ ] Add helper: =find_fskit_extension_path()= to locate extension bundle
 
 *** Verification
-    - test_name: test_fskit_mode_setup_success
-      description: Verifies FSKitMode::setup() creates mount and returns valid path
+    - test_name: cargo test -p agentfs --lib
+      description: Core agentfs library unit tests pass (including new FSKitMode tests)
       status: pending
+      command: =cargo test -p agentfs --lib=
 
-    - test_name: test_fskit_mode_teardown_idempotent
-      description: Verifies FSKitMode::teardown() can be called multiple times safely
+    - test_name: test_fskit_mode_new
+      description: FSKitMode constructor succeeds
       status: pending
+      file: crates/agentfs/src/modes/fskit.rs
 
-    - test_name: test_fskit_mode_execute_command
-      description: Verifies commands execute successfully in FSKit mount point
+    - test_name: test_fskit_mode_name
+      description: FSKitMode::name() returns "fskit"
       status: pending
+      file: crates/agentfs/src/modes/fskit.rs
 
-    - test_name: test_fskit_extension_not_activated
-      description: Verifies setup fails gracefully when extension not activated
+    - test_name: test_fskit_extension_check
+      description: Extension activation check works correctly
       status: pending
+      file: crates/agentfs/src/modes/fskit.rs
 
 *** Implementation Details
-    FSKit mounting is handled entirely in-process without daemon IPC.
-    This is simpler than FUSE daemon mode and more similar to FUSE standalone mode.
-    FSKitMode directly executes hdiutil and mount commands, managing the full lifecycle.
+    FSKitMode manages the full mount lifecycle in-process:
+    1. Extension check: =pluginkit -m -p com.apple.fskit.fsmodule | grep AgentHarborFS=
+    2. Disk image: Create 100MB sparse image in temp directory
+    3. Device attach: =hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage <image>=
+    4. Mount: =mount -F -t AgentHarborFS <device> <mount_point>=
+    5. Cleanup: Reverse order (unmount, detach, remove file)
+
+    Similar to =FuseMode= standalone mode - no daemon IPC, all operations in-process.
+
+    Graceful degradation: If extension not activated, =setup()= returns error with helpful message.
 
 *** Key Source Files
+    - =crates/agentfs/src/modes/fskit.rs= - Full implementation
+    - =crates/agentfs/src/modes/fuse.rs= - Reference for standalone mode pattern
+    - =crates/agentfs/src/modes/interpose.rs= - Reference for mode implementation
 
 *** Outstanding Tasks
 
-** M2: AgentFS Provider Integration
+** M2: Shared Filesystem Tests (Core agentfs integration tests)
    :PROPERTIES:
    :status: planned
    :END:
 
 *** Deliverables
-    - [ ] Update =AgentFsProvider::effective_mode()= to include FSKit case
-    - [ ] Add FSKit handling in =AgentFsProvider= mount logic (ah-fs-snapshots/src/agentfs.rs)
-    - [ ] Implement FSKit mount/unmount without daemon IPC
-    - [ ] Handle FSKit mount point creation and cleanup
-    - [ ] Integrate with snapshot/branch operations
+    - [ ] Add =Transport::FSKit= case to =create_mode()= in =shared_fs_tests.rs=
+    - [ ] Add FSKit extension check to =transport_available()=
+      - Check =pluginkit= output for =com.agentharbor.AgentHarbor.AgentHarborFS=
+      - Check FSKit extension bundle exists
+    - [ ] Add =#[case::fskit(Transport::FSKit)]= to all test functions:
+      - =test_basic_open=
+      - =test_basic_read_write=
+      - =test_directory_operations=
+      - =test_file_metadata=
+      - And all other shared tests
+    - [ ] Ensure tests gracefully skip when FSKit not available
+    - [ ] Add =find_fskit_extension()= helper function
 
 *** Verification
-    - test_name: test_agentfs_provider_fskit_mode
-      description: Verifies AgentFsProvider with FSKit mode creates snapshots
+    - test_name: AGENTFS_TRANSPORT=fskit cargo test -p agentfs --test shared_fs_tests
+      description: All shared filesystem tests pass with FSKit transport
       status: pending
+      command: =AGENTFS_TRANSPORT=fskit cargo test -p agentfs --test shared_fs_tests=
 
-    - test_name: test_fskit_provider_no_daemon
-      description: Verifies FSKit provider works without daemon running
+    - test_name: cargo test -p agentfs --test shared_fs_tests
+      description: Shared tests still pass with default transport (no regression)
       status: pending
+      command: =cargo test -p agentfs --test shared_fs_tests=
 
-    - test_name: test_fskit_snapshot_branch_workflow
-      description: Verifies snapshot and branch creation with FSKit transport
+    - test_name: test_basic_open::fskit
+      description: Basic file open/read/write works with FSKit
       status: pending
-
-*** Implementation Details
-
-*** Key Source Files
-
-*** Outstanding Tasks
-
-** M3: Test Infrastructure Updates
-   :PROPERTIES:
-   :status: planned
-   :END:
-
-*** Deliverables
-    - [ ] Update =fs-snapshots-test-harness= to support FSKit transport
-    - [ ] Add FSKit test cases to =shared_fs_tests.rs=
-    - [ ] Update =test-filesystems-config.sh= to include FSKit (already done)
-    - [ ] Update =create-test-filesystems.sh= to setup FSKit (already done)
-    - [ ] Update =check-test-filesystems.sh= to verify FSKit (already done)
-    - [ ] Update =cleanup-test-filesystems.sh= to cleanup FSKit (already done)
-    - [ ] Add FSKit integration test in =agentfs-e2e-tests/src/macos/tests.rs=
-    - [ ] Update Justfile test targets to include FSKit mode
-
-*** Verification
-    - test_name: test_fskit_transport_in_harness
-      file: tests/fs-snapshots-test-harness/src/lib.rs
-      description: Verifies test harness can instantiate FSKit transport
-      status: pending
-
-    - test_name: test_shared_fs_fskit
       file: crates/agentfs/tests/shared_fs_tests.rs
-      description: Verifies shared filesystem tests pass with FSKit transport
+
+    - test_name: test_directory_operations::fskit
+      description: Directory operations work with FSKit
       status: pending
-
-    - test_name: just test-fskit-basic-mount
-      file: Justfile
-      description: Runs FSKit basic mount integration test
-      status: passing
-
-    - test_name: just create-test-filesystems
-      description: Verifies FSKit mount is created automatically on macOS
-      status: passing
+      file: crates/agentfs/tests/shared_fs_tests.rs
 
 *** Implementation Details
+    The =shared_fs_tests.rs= file uses rstest parametrization to run each test against
+    both Interpose and FUSE transports. We add FSKit as a third transport:
+
+    #+begin_src rust
+    #[rstest]
+    #[case::interpose(Transport::Interpose)]
+    #[case::fuse(Transport::Fuse)]
+    #[case::fskit(Transport::FSKit)]  // NEW
+    #[tokio::test]
+    #[serial(agentfs_shared)]
+    async fn test_basic_open(#[case] transport: Transport) {
+        // Test implementation
+    }
+    #+end_src
+
+    Tests gracefully skip if FSKit extension not activated, allowing test suite to pass
+    on systems without FSKit support.
 
 *** Key Source Files
+    - =crates/agentfs/tests/shared_fs_tests.rs= - Parametrized tests
+    - =crates/agentfs/tests/branch_integration_tests.rs= - Branch tests (add FSKit cases)
+    - =crates/agentfs/tests/branch_isolation_tests.rs= - Isolation tests (add FSKit cases)
 
 *** Outstanding Tasks
 
-** M4: In-Process Mount Alternative Path
+** M3: Provider Layer Integration (ah-fs-snapshots tests)
    :PROPERTIES:
    :status: planned
    :END:
 
 *** Deliverables
-    - [ ] Identify IPC mount creation request sites in codebase
-    - [ ] Add FSKit check before daemon IPC: if FSKit mode, mount directly
-    - [ ] Create helper function for in-process FSKit mounting
-    - [ ] Update error handling for FSKit mount failures
-    - [ ] Ensure proper cleanup on mount failure
-    - [ ] Document the alternative path decision
+    - [ ] Add =AgentFsMode::FSKit= variant to =ah-fs-snapshots/src/agentfs.rs= enum
+    - [ ] Update =AgentFsProvider::with_mode()= to handle =AgentFsMode::FSKit=
+    - [ ] Update =effective_mode()= stub (will return FSKit in M6 based on platform)
+    - [ ] Implement provider integration without daemon IPC
+      - FSKit mounts created in-process by provider
+      - No daemon client calls for FSKit mode
+    - [ ] Add test in =crates/ah-fs-snapshots/tests/agentfs_provider.rs=:
+      - =agentfs_prepare_snapshot_and_cleanup_cycle_fskit()= (macOS only)
+      - Similar to existing =_fuse= and =_interpose= variants
+    - [ ] Ensure provider tests work with FSKit mode
 
 *** Verification
-    - test_name: test_fskit_bypasses_daemon
-      description: Verifies FSKit mounting does not use daemon IPC
+    - test_name: cargo test -p ah-fs-snapshots
+      description: All provider tests pass including new FSKit variant
       status: pending
+      command: =cargo test -p ah-fs-snapshots=
 
-    - test_name: test_fskit_mount_failure_cleanup
-      description: Verifies proper cleanup when FSKit mount fails
+    - test_name: agentfs_prepare_snapshot_and_cleanup_cycle_fskit
+      description: Full snapshot/branch/cleanup lifecycle works with FSKit
       status: pending
+      file: crates/ah-fs-snapshots/tests/agentfs_provider.rs
+
+    - test_name: provider_core_behavior_agentfs tests
+      description: Core provider behavior tests pass with all modes
+      status: pending
+      file: crates/ah-fs-snapshots/tests/provider_core_behavior_agentfs.rs
 
 *** Implementation Details
+    The provider layer uses =AgentFsMode= enum to select transport. For FSKit:
+    - No daemon IPC (unlike Interpose)
+    - In-process mounting (like FUSE standalone mode)
+    - =AgentFsProvider::with_mode(AgentFsMode::FSKit)= creates FSKitMode instance
+    - Provider calls =mode.setup()= directly, no daemon involved
+
+    Test pattern follows existing FUSE tests:
+    #+begin_src rust
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    #[serial_test::file_serial(agentfs_fskit)]
+    #[test]
+    fn agentfs_prepare_snapshot_and_cleanup_cycle_fskit() -> Result<()> {
+        let provider = AgentFsProvider::with_mode(AgentFsMode::FSKit);
+        // Test snapshot/branch operations
+    }
+    #+end_src
 
 *** Key Source Files
+    - =crates/ah-fs-snapshots/src/agentfs.rs= - Provider implementation
+    - =crates/ah-fs-snapshots/tests/agentfs_provider.rs= - Provider tests
+    - =crates/ah-fs-snapshots/tests/provider_core_behavior_agentfs.rs= - Core behavior tests
 
 *** Outstanding Tasks
 
-** M5: CLI and Documentation
+** M4: CLI Layer (ah-cli tests)
    :PROPERTIES:
    :status: planned
    :END:
 
 *** Deliverables
-    - [ ] Add =AgentfsFskit= variant to =FsSnapshotsType= enum (crates/ah-cli/src/tui.rs)
-    - [ ] Add =AgentfsFskit= variant to =FsProviderArg= enum (crates/ah-cli/src/sandbox.rs)
-    - [ ] Implement =FsProviderArg::AgentfsFskit= handler in sandbox.rs
-    - [ ] Update =FsProviderArg::Agentfs= (auto mode) to prefer FSKit on macOS 15.4+
-    - [ ] Update AgentFS documentation to describe FSKit transport
-    - [ ] Add FSKit examples to README files
-    - [ ] Update =docs.agent-harbor.com= with FSKit documentation
+    - [ ] Add =AgentfsFskit= variant to =FsSnapshotsType= enum in =crates/ah-cli/src/tui.rs=
+      - Kebab-case serde: =AgentfsFskit= → ="agentfs-fskit"=
+    - [ ] Add =AgentfsFskit= variant to =FsProviderArg= enum in =crates/ah-cli/src/sandbox.rs=
+    - [ ] Implement =FsProviderArg::AgentfsFskit= handler in =sandbox.rs=
+      - Pattern: Match existing =AgentfsFuse= and =AgentfsInterpose= handlers
+      - Platform check: macOS only (return error on Linux)
+      - Create =AgentFsProvider::with_mode(AgentFsMode::FSKit)=
+      - Check capabilities, prepare workspace
+    - [ ] Add CLI parsing test for =--fs-snapshots=agentfs-fskit=
+    - [ ] Update error messages for FSKit unavailability
 
 *** Verification
-    - test_name: test_cli_fskit_flag
-      description: Verifies --fs-snapshots=agentfs-fskit parses correctly
+    - test_name: cargo test -p ah-cli
+      description: All CLI tests pass including FSKit flag parsing
       status: pending
+      command: =cargo test -p ah-cli=
 
-    - test_name: e2e_cli_fskit_sandbox
-      description: End-to-end test of ah sandbox with --fs-snapshots=agentfs-fskit
+    - test_name: test_fs_snapshots_type_parse_agentfs_fskit
+      description: FsSnapshotsType parses "agentfs-fskit" correctly
       status: pending
+      file: crates/ah-cli/src/tui.rs
+
+    - test_name: sandbox integration test with FSKit
+      description: Sandbox command works with --fs-snapshots=agentfs-fskit
+      status: pending
+      file: crates/ah-cli/src/sandbox.rs
 
 *** Implementation Details
-    Transport selection via =--fs-snapshots= flag with kebab-case serde:
-    - =AgentfsFskit= enum variant → ="agentfs-fskit"= CLI value
-    - =AgentfsFuse= enum variant → ="agentfs-fuse"= CLI value
-    - =AgentfsInterpose= enum variant → ="agentfs-interpose"= CLI value
-    - =Agentfs= enum variant → ="agentfs"= CLI value (auto-select)
+    CLI layer adds FSKit to the =--fs-snapshots= flag values:
 
-    The =ah agent sandbox= and =ah agent start= commands use:
+    Existing values:
+    - =agentfs= - Auto-select best AgentFS mode
+    - =agentfs-fuse= - Explicit FUSE transport
+    - =agentfs-interpose= - Explicit Interpose transport (macOS only)
 
-    =ah agent sandbox --fs-snapshots=agentfs-fskit -- bash=
+    New value:
+    - =agentfs-fskit= - Explicit FSKit transport (macOS 15.4+ only)
 
-    On Linux, =agentfs= (auto) maps to =agentfs-fuse=.
-    On macOS 15.4+, =agentfs= (auto) should prefer =agentfs-fskit=.
+    Handler pattern in =sandbox.rs= (~line 1500):
+    #+begin_src rust
+    FsProviderArg::AgentfsFskit => {
+        #[cfg(all(feature = "agentfs", target_os = "macos"))]
+        {
+            let provider = ah_fs_snapshots::AgentFsProvider::with_mode(
+                ah_fs_snapshots::AgentFsMode::FSKit
+            );
+            // Check capabilities, prepare workspace
+        }
+        #[cfg(all(feature = "agentfs", not(target_os = "macos")))]
+        {
+            return Err(anyhow!(
+                "AgentFS FSKit mode requires macOS 15.4+. \
+                 Use --fs-snapshots=agentfs-fuse on Linux."
+            ));
+        }
+    }
+    #+end_src
 
 *** Key Source Files
+    - =crates/ah-cli/src/tui.rs= - FsSnapshotsType enum
+    - =crates/ah-cli/src/sandbox.rs= - FsProviderArg enum and handler
+    - =crates/ah-cli/tests/= - CLI parsing tests
 
 *** Outstanding Tasks
 
-** M6: Platform Detection and Fallbacks
+** M5: E2E and Test Harness (Full test suite)
    :PROPERTIES:
    :status: planned
    :END:
 
 *** Deliverables
-    - [ ] Add macOS version detection (15.4+ required for FSKit)
-    - [ ] Implement graceful fallback to FUSE when FSKit unavailable
-    - [ ] Add extension activation check before attempting FSKit mount
-    - [ ] Update error messages to guide users when FSKit not available
-    - [ ] Add capability flags for FSKit-specific features
-    - [ ] Handle case where AgentFSKitExtension.appex not in /Applications
+    - [ ] Update =tests/fs-snapshots-test-harness/src/agentfs.rs=
+      - Re-export =FSKitMode= alongside =FuseMode= and =InterposeMode=
+      - Add FSKit to backstore matrix parsing (if needed)
+    - [ ] Add FSKit E2E test in =crates/agentfs-e2e-tests/src/macos/tests.rs=
+      - Similar to existing FUSE/Interpose E2E tests
+      - Test full lifecycle with FSKit extension
+    - [ ] Update =Justfile= test targets
+      - Add =test-agentfs-fskit= target
+      - Update =test-agentfs-all-transports= to include FSKit
+    - [ ] Ensure test harness scenarios work with FSKit
+    - [ ] Add FSKit to CI configuration (if applicable)
+
+*** Verification
+    - test_name: just test-rust
+      description: Entire Rust test suite passes (all packages, all tests)
+      status: pending
+      command: =just test-rust=
+
+    - test_name: AGENTFS_TRANSPORT=fskit just test-rust
+      description: Full test suite passes with FSKit as default transport
+      status: pending
+      command: =AGENTFS_TRANSPORT=fskit just test-rust=
+
+    - test_name: just test-agentfs-fskit
+      description: FSKit-specific test target runs successfully
+      status: pending
+      command: =just test-agentfs-fskit=
+
+    - test_name: fskit_e2e_lifecycle_test
+      description: E2E test of FSKit mount/snapshot/branch/cleanup lifecycle
+      status: pending
+      file: crates/agentfs-e2e-tests/src/macos/tests.rs
+
+*** Implementation Details
+    At this milestone, FSKit is fully integrated into the test infrastructure:
+
+    1. Test harness re-exports FSKitMode for use in parametrized tests
+    2. E2E tests validate full lifecycle on macOS with FSKit extension
+    3. Justfile targets allow easy testing of FSKit transport
+    4. All existing tests continue to pass (no regressions)
+
+    Justfile additions:
+    #+begin_src just
+    # Run shared FS tests with FSKit transport (macOS only)
+    test-agentfs-fskit:
+        AGENTFS_TRANSPORT=fskit cargo nextest run -p agentfs --test shared_fs_tests
+
+    # Run all AgentFS transports
+    test-agentfs-all-transports:
+        just test-agentfs-interpose
+        just test-agentfs-fuse
+        just test-agentfs-fskit
+    #+end_src
+
+*** Key Source Files
+    - =tests/fs-snapshots-test-harness/src/agentfs.rs= - Test harness exports
+    - =crates/agentfs-e2e-tests/src/macos/tests.rs= - E2E tests
+    - =Justfile= - Test targets
+
+*** Outstanding Tasks
+
+** M6: Platform Detection and Auto-selection (Graceful degradation)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Add macOS version detection function =supports_fskit()=
+      - Check macOS version >= 15.4
+      - Check extension activation status
+      - Check extension bundle exists
+    - [ ] Update =Transport::default_transport_for_platform()=
+      - On macOS 15.4+ with extension: prefer FSKit
+      - Otherwise: fall back to Interpose
+    - [ ] Update =AgentFsProvider::effective_mode()= for =AgentFsMode::Auto=
+      - Use =supports_fskit()= to determine mode
+      - Prefer FSKit when available, fall back to Interpose/FUSE
+    - [ ] Update =FsProviderArg::Agentfs= handler in =sandbox.rs=
+      - Auto-select FSKit on macOS 15.4+ when available
+      - Fall back gracefully when not available
+    - [ ] Add fallback tests
+      - Test auto-selection chooses FSKit when available
+      - Test graceful fallback when extension not activated
+      - Test version detection logic
+    - [ ] Update error messages with helpful guidance
+      - When FSKit unavailable: suggest activation steps
+      - When wrong macOS version: suggest upgrade or use fuse/interpose
 
 *** Verification
     - test_name: test_fskit_version_detection
-      description: Verifies FSKit only used on macOS 15.4+
+      description: Correctly detects macOS 15.4+ and FSKit availability
       status: pending
+      file: crates/agentfs/src/transport.rs
 
-    - test_name: test_fskit_fallback_to_fuse
-      description: Verifies graceful fallback when FSKit unavailable
+    - test_name: test_default_transport_prefers_fskit
+      description: On macOS 15.4+ with extension, default is FSKit
       status: pending
+      file: crates/agentfs/src/transport.rs
 
-    - test_name: test_fskit_extension_check
-      description: Verifies extension activation check before mount
+    - test_name: test_agentfs_auto_mode_fskit
+      description: AgentFsMode::Auto selects FSKit when available
       status: pending
+      file: crates/ah-fs-snapshots/src/agentfs.rs
+
+    - test_name: test_fskit_graceful_skip
+      description: Tests gracefully skip when FSKit unavailable (not fail)
+      status: pending
+      file: crates/agentfs/tests/shared_fs_tests.rs
+
+    - test_name: just test-rust (on macOS without FSKit)
+      description: Full test suite passes even without FSKit (graceful skip)
+      status: pending
+      command: =just test-rust= (on macOS < 15.4 or without extension)
 
 *** Implementation Details
+    Platform detection ensures FSKit is only used when truly available:
+
+    #+begin_src rust
+    fn supports_fskit() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            // Check macOS version >= 15.4
+            if !is_macos_15_4_or_later() {
+                return false;
+            }
+
+            // Check extension activation
+            let output = Command::new("pluginkit")
+                .args(&["-m", "-p", "com.apple.fskit.fsmodule"])
+                .output();
+
+            match output {
+                Ok(out) => {
+                    String::from_utf8_lossy(&out.stdout)
+                        .contains("com.agentharbor.AgentHarbor.AgentHarborFS")
+                }
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+    #+end_src
+
+    Auto-selection logic:
+    - On Linux: =agentfs= → =agentfs-fuse=
+    - On macOS < 15.4: =agentfs= → =agentfs-interpose=
+    - On macOS >= 15.4 with FSKit: =agentfs= → =agentfs-fskit=
+    - On macOS >= 15.4 without FSKit: =agentfs= → =agentfs-interpose= (fallback)
+
+    All tests continue to pass regardless of FSKit availability due to graceful skipping.
 
 *** Key Source Files
+    - =crates/agentfs/src/transport.rs= - Platform detection
+    - =crates/ah-fs-snapshots/src/agentfs.rs= - Auto mode selection
+    - =crates/ah-cli/src/sandbox.rs= - CLI auto mode
+    - =crates/agentfs/tests/shared_fs_tests.rs= - Graceful skip logic
 
 *** Outstanding Tasks
 
