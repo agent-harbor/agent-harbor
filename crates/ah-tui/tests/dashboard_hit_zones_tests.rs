@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
 use ah_tui::theme::Theme;
 use ah_tui::view::{HitTestRegistry, ViewCache, render};
+use ah_tui::view_model::task_execution::ArenaTaskViewModel;
 use ah_tui::view_model::task_execution::{
     TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel,
 };
@@ -73,6 +74,60 @@ fn make_task_vm(id: &str) -> TaskExecutionViewModel {
     }
 }
 
+fn make_arena_task_vm(id: &str) -> TaskExecutionViewModel {
+    let left = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "opus".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Opus".to_string()),
+        acp_stdio_launch_command: None,
+    };
+    let right = make_agent_choice();
+
+    let task = TaskExecution {
+        id: id.to_string(),
+        repository: "agent-harbor".to_string(),
+        branch: "main".to_string(),
+        agents: vec![left.clone(), right.clone()],
+        state: TaskState::Running,
+        timestamp: "2026-01-07T12:00:00Z".to_string(),
+        activity: vec![],
+        delivery_status: vec![],
+    };
+
+    let arena = ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state);
+
+    let metadata = TaskMetadataViewModel {
+        repository: task.repository.clone(),
+        branch: task.branch.clone(),
+        models: vec![left, right],
+        state: task.state,
+        timestamp: "12:00".to_string(),
+        delivery_indicators: String::new(),
+    };
+
+    TaskExecutionViewModel {
+        id: task.id.clone(),
+        task,
+        title: "Arena: Claude Opus vs GPT-5".to_string(),
+        metadata,
+        height: 5,
+        card_type: TaskCardType::Active {
+            activity_entries: vec![],
+            pause_delete_buttons: String::new(),
+        },
+        recent_output: vec![],
+        arena,
+        launch_command: None,
+        focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
+        needs_redraw: false,
+    }
+}
+
 fn render_dashboard(
     view_model: &mut ViewModel,
     width: u16,
@@ -120,6 +175,32 @@ fn task_cards_register_select_card_actions() {
     assert!(
         !has_open,
         "did not expect task cards to register OpenTaskWindow hit zones; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+#[test]
+fn arena_task_cards_register_keep_actions() {
+    let (mut log, log_path) = common::create_test_log("arena_task_cards_register_keep_actions");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_arena_task_vm("task-arena-001")))];
+
+    // Ensure drafts are hidden so the task grid is rendered in compact mode.
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let hits = render_dashboard(&mut vm, 80, 24, &theme);
+
+    let zones = hits.zones();
+    writeln!(log, "registered zones: {}", zones.len()).expect("write log");
+
+    let has_keep_left = zones.iter().any(|zone| zone.action == MouseAction::ArenaKeepLeft(0));
+    let has_keep_right = zones.iter().any(|zone| zone.action == MouseAction::ArenaKeepRight(0));
+
+    assert!(
+        has_keep_left && has_keep_right,
+        "expected arena keep hit zones; log={}",
         common::format_log_hint(&log_path, &mut log)
     );
 }
