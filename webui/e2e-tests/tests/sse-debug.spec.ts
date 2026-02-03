@@ -4,15 +4,35 @@
  */
 
 import { test, expect } from '@playwright/test';
+import { MockServerClient } from '../test-helpers/mock-server';
 
 /**
  * SSE Debugging Test
  *
  * This test helps identify why SSE events arrive but UI doesn't update.
+ * Uses MockServerClient to set up isolated mock data, avoiding the
+ * "Execution context was destroyed" error caused by navigating to `/`
+ * without mock data (which can trigger SSR failures and page reloads).
  */
 
 test.describe('SSE Live Updates Debug', () => {
   test('Debug SSE event flow and UI updates', async ({ page }) => {
+    // Set up mock data with an active (running) session for SSE testing
+    const mockServer = new MockServerClient();
+    const context = mockServer.createTestContext('sse-debug');
+
+    await context.setSessionsState([
+      {
+        id: 'sse-debug-session',
+        status: 'running',
+        prompt: 'Debug SSE event flow',
+        vcs: {
+          repo_url: 'https://github.com/test/repo',
+          branch: 'main',
+        },
+      },
+    ]);
+
     const consoleLogs: string[] = [];
     const consoleErrors: string[] = [];
 
@@ -25,24 +45,13 @@ test.describe('SSE Live Updates Debug', () => {
       }
     });
 
-    await page.goto('/');
-    await page.waitForLoadState('load');
-
-    // Wait a bit for client-side data loading
-    await page.waitForTimeout(2000);
+    // Navigate with mock data isolation (tenant/project query params)
+    await context.gotoWithMockData(page);
 
     // Debug: Check all task cards and their status
     const allCards = page.locator('[data-testid="task-card"]');
-    let cardCount = await allCards.count();
+    const cardCount = await allCards.count();
     console.log(`Found ${cardCount} total task cards after initial load`);
-
-    // If no cards found, wait a bit more and try again
-    if (cardCount === 0) {
-      console.log('Waiting longer for data to load...');
-      await page.waitForTimeout(3000);
-      cardCount = await allCards.count();
-      console.log(`Found ${cardCount} total task cards after waiting`);
-    }
 
     for (let i = 0; i < cardCount; i++) {
       const card = allCards.nth(i);
@@ -150,7 +159,10 @@ test.describe('SSE Live Updates Debug', () => {
       // Not making hard assertions to allow test to complete and show all logs
       expect(subscriptionLogs.length).toBeGreaterThan(0); // At least this should work
     } else {
-      console.log('No active sessions found - skipping SSE test');
+      console.log('No active sessions found - this is unexpected with mock data');
     }
+
+    // Clean up mock data
+    await context.cleanup();
   });
 });
