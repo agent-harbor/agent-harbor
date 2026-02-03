@@ -24,10 +24,9 @@
  */
 
 import { chromium } from 'playwright';
-import * as path from 'path';
-import * as os from 'os';
 import * as fs from 'fs';
 import { execSync } from 'child_process';
+import { getDefaultProfileName, getProfilePath } from './agent-browser-profiles.js';
 
 interface ServiceCheck {
   name: string;
@@ -37,10 +36,8 @@ interface ServiceCheck {
   loggedOutSelectors: string[];
 }
 
-const PROFILES_BASE = path.join(os.homedir(), '.local/share/agent-browser-profiles');
-
 // Default to the profile used by the Playwright MCP server
-const CONSOLIDATED_PROFILE = 'default';
+const CONSOLIDATED_PROFILE = getDefaultProfileName();
 
 // Services with aggressive bot detection that require visible mode
 const SERVICES_REQUIRING_VISIBLE = ['ChatGPT', 'Claude', 'Gemini', 'Grok'];
@@ -139,7 +136,7 @@ const services: ServiceCheck[] = [
 ];
 
 async function checkService(service: ServiceCheck): Promise<{ success: boolean; message: string }> {
-  const profilePath = path.join(PROFILES_BASE, service.profileDir, 'browsers/chromium');
+  const profilePath = getProfilePath(service.profileDir);
 
   if (!fs.existsSync(profilePath)) {
     return { success: false, message: `Profile directory not found: ${profilePath}` };

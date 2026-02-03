@@ -67,8 +67,10 @@ const PROFILES_BASE = getProfilesBaseDir();
  * Default profile name for consolidated development profile.
  * Contains authenticated sessions for all services (ChatGPT, Claude, Gemini, Grok, GitHub).
  * This should match the profile used by the Playwright MCP server for consistency.
+ *
+ * Can be overridden via AGENT_BROWSER_PROFILE environment variable.
  */
-const DEFAULT_PROFILE_NAME = 'default';
+const DEFAULT_PROFILE_NAME = process.env.AGENT_BROWSER_PROFILE || 'default';
 
 /**
  * Environment variable to skip live tests (useful for CI).
@@ -135,10 +137,23 @@ const IGNORED_DEFAULT_ARGS = ['--enable-automation'];
 
 /**
  * Get the base directory for agent browser profiles based on platform.
+ * Follows Agent Browser Profiles specification.
+ *
+ * Priority:
+ * 1. AGENT_BROWSER_PROFILES_DIR environment variable (override)
+ * 2. OS-specific defaults:
+ *    - macOS: $HOME/Library/Application Support/agent-browser-profiles
+ *    - Linux: $XDG_DATA_HOME/agent-browser-profiles or $HOME/.local/share/agent-browser-profiles
+ *    - Windows: %APPDATA%\agent-browser-profiles
  *
  * @returns Absolute path to the profiles base directory
  */
 function getProfilesBaseDir(): string {
+  // Check for environment variable override
+  if (process.env.AGENT_BROWSER_PROFILES_DIR) {
+    return process.env.AGENT_BROWSER_PROFILES_DIR;
+  }
+
   const platform = os.platform();
   const home = os.homedir();
 

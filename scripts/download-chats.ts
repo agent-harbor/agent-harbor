@@ -30,9 +30,9 @@
 
 import { chromium, type Page, type BrowserContext } from 'playwright';
 import * as path from 'path';
-import * as os from 'os';
 import * as fs from 'fs';
 import { execSync } from 'child_process';
+import { getProfilePath } from './agent-browser-profiles.js';
 
 // =============================================================================
 // Compositor Detection (for nested Wayland compositor support)
@@ -191,8 +191,6 @@ interface DownloadOptions {
 // Service Configurations
 // =============================================================================
 
-const PROFILES_BASE = path.join(os.homedir(), '.local/share/agent-browser-profiles');
-const DEFAULT_PROFILE = 'default';
 const DEFAULT_OUTPUT_DIR = './chat-exports';
 
 // Services with aggressive bot detection need visible mode
@@ -313,7 +311,7 @@ async function launchBrowser(options: DownloadOptions): Promise<BrowserContext> 
   // Auto-detect and configure persistent compositor if running
   configurePersistentCompositor();
 
-  const profilePath = path.join(PROFILES_BASE, DEFAULT_PROFILE, 'browsers/chromium');
+  const profilePath = getProfilePath();
 
   if (!fs.existsSync(profilePath)) {
     throw new Error(`Profile directory not found: ${profilePath}. Run login setup first.`);

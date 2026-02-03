@@ -53,6 +53,11 @@ import {
 } from './migrate-legacy-exports.js';
 import { FileDownloader } from './file-downloader.js';
 import { ResearchExtractor } from './research-extractor.js';
+import {
+  getProfilesBaseDir,
+  getDefaultProfileName,
+  getProfilePath,
+} from './agent-browser-profiles.js';
 
 // =============================================================================
 // Types
@@ -435,8 +440,8 @@ class ChatMaildir {
 // Configuration
 // =============================================================================
 
-const PROFILES_BASE = path.join(os.homedir(), '.local/share/agent-browser-profiles');
-const DEFAULT_PROFILE = 'default';
+const PROFILES_BASE = getProfilesBaseDir();
+const DEFAULT_PROFILE = getDefaultProfileName();
 const EXPORTS_BASE = './chat-exports';
 
 // Adapter registry - maps service names to their adapters
@@ -474,7 +479,7 @@ function configurePersistentCompositor(): void {
 async function launchBrowser(service: string): Promise<BrowserContext> {
   configurePersistentCompositor();
 
-  const profilePath = path.join(PROFILES_BASE, DEFAULT_PROFILE, 'browsers/chromium');
+  const profilePath = getProfilePath();
 
   if (!fs.existsSync(profilePath)) {
     throw new Error(`Profile directory not found: ${profilePath}`);
