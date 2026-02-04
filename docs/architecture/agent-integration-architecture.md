@@ -167,11 +167,16 @@ pub trait AgentOutputMatcher: Send + Sync {
 
 **Agent-specific patterns:**
 
+<!-- markdownlint-disable MD060 -->
+<!-- Table uses Unicode symbols which confuse column alignment calculation -->
+
 | Agent       | Message Indicator                   | Tool Output Indicator                |
 | ----------- | ----------------------------------- | ------------------------------------ |
 | Claude Code | Activity indicator: `⏺`            | Prefixes: `✦`, `✓`, `✗`, indentation |
 | Codex       | Lines between `shell>` prompts      | Lines after prompts                  |
 | Goose       | Lines outside `developer__*` blocks | Indented tool output                 |
+
+<!-- markdownlint-enable MD060 -->
 
 ### SessionFileWatcher Trait
 
