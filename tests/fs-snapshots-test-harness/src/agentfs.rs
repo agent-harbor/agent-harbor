@@ -10,7 +10,7 @@
 pub use agentfs::{ENV_TRANSPORT, Transport, requested_transport};
 
 // Re-export mode types from the agentfs crate for use in tests
-pub use agentfs::modes::{FuseMode, InterposeMode};
+pub use agentfs::modes::{FSKitMode, FuseMode, InterposeMode, is_fskit_extension_active};
 pub use agentfs::{AgentFsError, AgentFsMode, Capability, CommandOutput, ModeConfig, SetupResult};
 // Note: BackstoreSpec is defined locally in this module with additional methods
 // for converting to daemon protocol types. Use agentfs::BackstoreSpec for the
