@@ -626,6 +626,18 @@ mod fskit_impl {
 
 pub use fskit_impl::FSKitMode;
 
+/// Check if the AgentFS FSKit extension is activated on this platform.
+///
+/// On macOS, delegates to the actual pluginkit-based check. On other
+/// platforms, always returns `false` since FSKit is macOS-only.
+#[cfg(target_os = "macos")]
+pub use fskit_impl::is_fskit_extension_active;
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_fskit_extension_active() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

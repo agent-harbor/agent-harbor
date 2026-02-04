@@ -5,7 +5,7 @@
 // (see specs/Public/Logging-Guidelines.md "Test Code" section)
 #![allow(clippy::disallowed_methods)]
 
-//! Shared filesystem integration tests that run against both Interpose and FUSE backends.
+//! Shared filesystem integration tests that run against Interpose, FUSE, and FSKit backends.
 //!
 //! These tests execute the filesystem-agnostic test commands from the `agentfs-e2e-test-helper`
 //! binary against both transport modes, ensuring consistent behavior across backends.
@@ -17,13 +17,14 @@
 //!
 //! - For FUSE mode: macFUSE installed and the `agentfs-fuse-host` binary built
 //! - For Interpose mode: macOS with `agentfs-daemon` and `libagentfs_interpose_shim.dylib` built
-//! - For both modes: The `agentfs-e2e-test-helper` binary must be built
+//! - For FSKit mode: macOS 15.4+ with the AgentHarborFS FSKit extension activated
+//! - For all modes: The `agentfs-e2e-test-helper` binary must be built
 //!
 //! When prerequisites are not met, tests emit a skip message and return successfully,
 //! allowing the test suite to pass even on systems without FUSE or interpose support.
 
 use agentfs::config::{BackstoreSpec, ModeConfig};
-use agentfs::modes::{FuseMode, InterposeMode};
+use agentfs::modes::{FSKitMode, FuseMode, InterposeMode};
 use agentfs::{AgentFsError, AgentFsMode};
 use rstest::rstest;
 use serial_test::serial;
@@ -35,6 +36,7 @@ use std::time::Duration;
 enum Transport {
     Interpose,
     Fuse,
+    FSKit,
 }
 
 impl std::fmt::Display for Transport {
@@ -42,6 +44,7 @@ impl std::fmt::Display for Transport {
         match self {
             Transport::Interpose => write!(f, "interpose"),
             Transport::Fuse => write!(f, "fuse"),
+            Transport::FSKit => write!(f, "fskit"),
         }
     }
 }
@@ -71,6 +74,7 @@ fn create_mode(transport: Transport) -> Box<dyn AgentFsMode> {
     match transport {
         Transport::Interpose => Box::new(InterposeMode::new()),
         Transport::Fuse => Box::new(FuseMode::new()),
+        Transport::FSKit => Box::new(FSKitMode::new()),
     }
 }
 
@@ -92,6 +96,14 @@ fn transport_available(transport: Transport) -> bool {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Transport::Fuse => false,
+
+        #[cfg(target_os = "macos")]
+        Transport::FSKit => {
+            // Check if FSKit extension is activated via pluginkit
+            agentfs::modes::is_fskit_extension_active()
+        }
+        #[cfg(not(target_os = "macos"))]
+        Transport::FSKit => false,
     }
 }
 
@@ -166,7 +178,7 @@ async fn setup_mode(mode: &dyn AgentFsMode) -> Result<PathBuf, AgentFsError> {
 // Shared filesystem tests
 // =============================================================================
 //
-// Each test is parametrized over Transport::{Interpose, Fuse} using rstest.
+// Each test is parametrized over Transport::{Interpose, Fuse, FSKit} using rstest.
 // Tests are serialized to avoid concurrent FUSE mount conflicts.
 
 /// Test basic file open/read/write operations.
@@ -177,6 +189,7 @@ async fn setup_mode(mode: &dyn AgentFsMode) -> Result<PathBuf, AgentFsError> {
 #[rstest]
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
 #[tokio::test]
 #[serial(agentfs_shared)]
 async fn test_basic_open(#[case] transport: Transport) {
@@ -230,6 +243,7 @@ async fn test_basic_open(#[case] transport: Transport) {
 #[rstest]
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
 #[tokio::test]
 #[serial(agentfs_shared)]
 async fn test_directory_ops(#[case] transport: Transport) {
@@ -279,6 +293,7 @@ async fn test_directory_ops(#[case] transport: Transport) {
 #[rstest]
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
 #[tokio::test]
 #[serial(agentfs_shared)]
 async fn test_metadata_ops(#[case] transport: Transport) {
@@ -328,6 +343,7 @@ async fn test_metadata_ops(#[case] transport: Transport) {
 #[rstest]
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
 #[tokio::test]
 #[serial(agentfs_shared)]
 async fn test_namespace_ops(#[case] transport: Transport) {
