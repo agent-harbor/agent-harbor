@@ -20,6 +20,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+// Import the AgentFsMode trait from the agentfs crate under a different name
+// to avoid collision with the local AgentFsMode enum. This is needed for
+// calling setup()/teardown() on FSKitMode instances.
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+use agentfs::AgentFsMode as AgentFsModeTrait;
+
 #[cfg_attr(feature = "agentfs", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlatformSupport {
@@ -81,9 +87,10 @@ fn compute_vfs_relative_path(workspace_path: &std::path::Path) -> Option<String>
 
 /// AgentFS operation mode.
 ///
-/// On macOS, AgentFS supports two modes:
+/// On macOS, AgentFS supports three modes:
 /// - **Fuse**: Uses macFUSE kernel extension for true filesystem mounting
 /// - **Interpose**: Uses DYLD_INSERT_LIBRARIES to intercept syscalls (no kernel extension needed)
+/// - **FSKit**: Uses Apple's native FSKit framework (macOS 15.4+, no kernel extension needed)
 ///
 /// On Linux, only FUSE mode is supported (using libfuse).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -97,6 +104,12 @@ pub enum AgentFsMode {
     Fuse,
     /// Use interpose mode (macOS only, uses DYLD injection)
     Interpose,
+    /// Use FSKit mode (macOS 15.4+ only, uses Apple's native filesystem framework).
+    ///
+    /// FSKit mounts are created in-process without daemon IPC. The mount uses
+    /// `mount -F` directly, similar to FUSE standalone mode. Requires the
+    /// AgentHarborFS FSKit extension to be installed and activated.
+    FSKit,
 }
 
 pub struct AgentFsProvider {
@@ -466,6 +479,27 @@ impl FsSnapshotProvider for AgentFsProvider {
                         }
                     }
                 }
+                AgentFsMode::FSKit => {
+                    // FSKit mode requested - uses Apple's native FSKit framework (macOS 15.4+).
+                    // Unlike FUSE and Interpose, FSKit mounts are created in-process
+                    // without daemon IPC or socket discovery.
+                    tracing::info!("Using macOS FSKit mode");
+                    match self.prepare_fskit_workspace(repo, mode) {
+                        Ok(workspace) => {
+                            tracing::info!(
+                                workspace = %workspace.exec_path.display(),
+                                "Successfully prepared macOS FSKit workspace"
+                            );
+                            return Ok(workspace);
+                        }
+                        Err(e) => {
+                            return Err(Error::provider(format!(
+                                "AgentFS FSKit mode failed (explicitly requested): {}",
+                                e
+                            )));
+                        }
+                    }
+                }
                 AgentFsMode::Auto | AgentFsMode::Interpose => {
                     // Use interpose mode (default on macOS)
                     tracing::info!("Using macOS interpose mode");
@@ -695,6 +729,13 @@ impl FsSnapshotProvider for AgentFsProvider {
                         meta,
                     });
                 }
+                MacOsSession::FSKit(_) => {
+                    drop(state_guard);
+                    return Err(Error::provider(
+                        "Snapshot operations are not yet supported in FSKit mode. \
+                         The FSKit extension does not implement the snapshot protocol yet.",
+                    ));
+                }
             }
         }
 
@@ -824,6 +865,13 @@ impl FsSnapshotProvider for AgentFsProvider {
                     drop(state_guard);
                     Err(Error::provider(
                         "AgentFS FUSE snapshot exports are not yet supported on macOS",
+                    ))
+                }
+                MacOsSession::FSKit(_) => {
+                    drop(state_guard);
+                    Err(Error::provider(
+                        "Read-only snapshot mounts are not yet supported in FSKit mode. \
+                         The FSKit extension does not implement the snapshot protocol yet.",
                     ))
                 }
             }
@@ -969,6 +1017,13 @@ impl FsSnapshotProvider for AgentFsProvider {
                         cleanup_token,
                     })
                 }
+                MacOsSession::FSKit(_) => {
+                    drop(state_guard);
+                    Err(Error::provider(
+                        "Branching from snapshots is not yet supported in FSKit mode. \
+                         The FSKit extension does not implement the snapshot protocol yet.",
+                    ))
+                }
             }
         }
 
@@ -1053,10 +1108,11 @@ impl FsSnapshotProvider for AgentFsProvider {
         {
             let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
 
-            // Find session matching the directory - could be either interpose or FUSE
+            // Find session matching the directory - could be interpose, FUSE, or FSKit
             let session = state_guard.sessions.values().find(|session| match session {
                 MacOsSession::Interpose(s) => s.workspace_path == directory,
                 MacOsSession::Fuse(s) => s.workspace_path == directory,
+                MacOsSession::FSKit(s) => s.mount_point == directory || s.source_repo == directory,
             });
 
             let session = match session {
@@ -1130,6 +1186,13 @@ impl FsSnapshotProvider for AgentFsProvider {
                         })
                         .collect();
                     return Ok(results);
+                }
+                MacOsSession::FSKit(_) => {
+                    drop(state_guard);
+                    return Err(Error::provider(
+                        "Listing snapshots is not yet supported in FSKit mode. \
+                         The FSKit extension does not implement the snapshot protocol yet.",
+                    ));
                 }
             }
         }
@@ -1214,6 +1277,38 @@ impl FsSnapshotProvider for AgentFsProvider {
                             tracing::debug!(
                                 branch_id = %fuse_session.branch_id,
                                 "Successfully deleted AgentFS FUSE branch during cleanup"
+                            );
+                        }
+                    }
+                    MacOsSession::FSKit(fskit_session) => {
+                        // FSKit cleanup: tear down the in-process mount.
+                        // FSKitMode::teardown() is async, so we use a blocking runtime
+                        // to drive it from this synchronous cleanup method.
+                        tracing::debug!(
+                            mount_point = %fskit_session.mount_point.display(),
+                            "Tearing down FSKit mount during cleanup"
+                        );
+                        let rt = tokio::runtime::Handle::try_current()
+                            .map(|handle| {
+                                // We're already inside a tokio runtime; use block_in_place
+                                // to avoid nesting Runtime::block_on calls.
+                                handle.block_on(fskit_session.fskit_mode.teardown())
+                            })
+                            .unwrap_or_else(|_| {
+                                // No runtime available; create a temporary one for teardown.
+                                let rt = tokio::runtime::Runtime::new()
+                                    .expect("Failed to create tokio runtime for FSKit teardown");
+                                rt.block_on(fskit_session.fskit_mode.teardown())
+                            });
+                        if let Err(err) = rt {
+                            tracing::warn!(
+                                error = %err,
+                                "FSKit teardown failed during cleanup (non-fatal)"
+                            );
+                        } else {
+                            tracing::debug!(
+                                mount_point = %fskit_session.mount_point.display(),
+                                "Successfully tore down FSKit mount during cleanup"
                             );
                         }
                     }
@@ -1338,6 +1433,92 @@ impl AgentFsProvider {
 
         Ok(PreparedWorkspace {
             exec_path: workspace_path,
+            working_copy: requested_mode,
+            provider: SnapshotProviderKind::AgentFs,
+            cleanup_token,
+        })
+    }
+
+    /// Prepare a writable workspace using FSKit (macOS 15.4+).
+    ///
+    /// FSKit mode is fundamentally different from FUSE and Interpose because:
+    /// - **No daemon IPC**: The mount is created in-process via `FSKitMode::setup()`
+    /// - **No daemon socket**: No need for socket discovery or daemon connection
+    /// - **In-process mounting**: Uses `mount -F` directly with a backing disk image
+    ///
+    /// The workspace provides a mounted filesystem where the agent can read/write
+    /// files. Snapshot and branch operations are not yet supported through FSKit
+    /// and will return errors if attempted.
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    fn prepare_fskit_workspace(
+        &self,
+        repo: &Path,
+        mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace> {
+        let requested_mode = match mode {
+            WorkingCopyMode::Auto | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
+            other => return Self::unsupported_mode(other),
+        };
+
+        // Step 1: Check that the FSKit extension is registered and active.
+        if !agentfs::modes::is_fskit_extension_active() {
+            return Err(Error::provider(
+                "AgentFS FSKit extension is not active. \
+                 Ensure the AgentHarbor app is installed and the extension is \
+                 enabled in System Settings > General > Login Items & Extensions > \
+                 File System Extensions. For development, also run: \
+                 sudo systemextensionsctl developer on",
+            ));
+        }
+
+        // Step 2: Create and set up the FSKit mount.
+        // FSKitMode::setup() is async, so we need a tokio runtime to drive it.
+        let fskit_mode = agentfs::FSKitMode::new();
+        let config = agentfs::ModeConfig::default().with_base_dir(repo.to_path_buf());
+
+        let setup_result = tokio::runtime::Handle::try_current()
+            .map(|handle| handle.block_on(fskit_mode.setup(&config)))
+            .unwrap_or_else(|_| {
+                let rt = tokio::runtime::Runtime::new().map_err(|e| {
+                    agentfs::AgentFsError::MountFailed(format!(
+                        "Failed to create tokio runtime for FSKit setup: {}",
+                        e
+                    ))
+                })?;
+                rt.block_on(fskit_mode.setup(&config))
+            })
+            .map_err(|e| Error::provider(format!("FSKit setup failed: {}", e)))?;
+
+        let mount_point = setup_result.working_dir;
+
+        // Step 3: Register the session for cleanup tracking.
+        let cleanup_token = generate_unique_id();
+        let session = FSKitSession {
+            fskit_mode,
+            cleanup_token: cleanup_token.clone(),
+            mount_point: mount_point.clone(),
+            source_repo: repo.to_path_buf(),
+        };
+
+        self._state
+            .lock()
+            .expect("AgentFS provider state poisoned")
+            .sessions
+            .insert(cleanup_token.clone(), MacOsSession::FSKit(session));
+
+        tracing::info!(
+            provider = "AgentFS",
+            mode = "FSKit",
+            mount_point = %mount_point.display(),
+            source_repo = %repo.display(),
+            "Successfully prepared FSKit workspace"
+        );
+
+        // Return the repo path as exec_path. The FSKit mount provides the
+        // underlying filesystem support, but the agent executes against the
+        // original repo path (similar to interpose mode behavior).
+        Ok(PreparedWorkspace {
+            exec_path: repo.to_path_buf(),
             working_copy: requested_mode,
             provider: SnapshotProviderKind::AgentFs,
             cleanup_token,
@@ -1474,11 +1655,31 @@ impl AgentFsProvider {
     }
 }
 
-// On macOS, sessions can be either interpose-based (AgentFsSession) or FUSE-based (FuseSession)
+// On macOS, sessions can be interpose-based, FUSE-based, or FSKit-based
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 enum MacOsSession {
     Interpose(AgentFsSession),
     Fuse(FuseSession),
+    FSKit(FSKitSession),
+}
+
+/// Session state for an active FSKit mount.
+///
+/// FSKit mounts are in-process (no daemon IPC). The session holds the
+/// `FSKitMode` instance whose async `teardown()` method must be called
+/// during cleanup to unmount the filesystem and detach the backing device.
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+struct FSKitSession {
+    /// The FSKitMode instance managing the mount lifecycle.
+    fskit_mode: agentfs::FSKitMode,
+    /// Cleanup token for this session (used as the HashMap key;
+    /// retained here for consistency with other session types).
+    #[allow(dead_code)]
+    cleanup_token: String,
+    /// Path where the FSKit filesystem is mounted (inside a temp dir).
+    mount_point: PathBuf,
+    /// The original repository path passed to prepare_fskit_workspace.
+    source_repo: PathBuf,
 }
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]

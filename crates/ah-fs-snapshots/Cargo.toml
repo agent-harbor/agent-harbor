@@ -56,5 +56,6 @@ regex = "1.10"
 serial_test = { version = "3", features = ["file_locks"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+agentfs = { workspace = true }
 agentfs-client = { workspace = true }
 agentfs-e2e-tests = { workspace = true }

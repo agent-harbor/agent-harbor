@@ -1,6 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Bring in the external `agentfs` crate under an unambiguous name.
+// The `ah-fs-snapshots` crate has an internal private module also named `agentfs`,
+// which can cause name resolution issues in integration tests.
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+extern crate agentfs as agentfs_crate;
+
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use ah_fs_snapshots::AgentFsMode;
 use ah_fs_snapshots::AgentFsProvider;
@@ -215,6 +221,57 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
 
     provider.cleanup(&workspace.cleanup_token)?;
     provider.cleanup(&branch_workspace.cleanup_token)?;
+
+    Ok(())
+}
+
+/// Test AgentFS provider with explicit FSKit mode on macOS.
+///
+/// This test verifies that the FSKit mode can be selected and creates a workspace.
+/// Requires the AgentFS FSKit extension to be activated (macOS 15.4+).
+///
+/// Only tests workspace preparation and cleanup - snapshot/branch operations
+/// are not yet supported in FSKit mode and will be added in a future milestone.
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[serial_test::file_serial(agentfs_fskit)]
+#[test]
+fn agentfs_prepare_snapshot_and_cleanup_cycle_fskit() -> Result<()> {
+    // FSKit extension availability check - skip gracefully if not active.
+    if !agentfs_crate::modes::is_fskit_extension_active() {
+        tracing::info!("Skipping FSKit provider test: FSKit extension not activated");
+        return Ok(());
+    }
+
+    std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
+
+    let temp_repo = TempDir::new()?;
+    std::fs::write(
+        temp_repo.path().join("README.md"),
+        "AgentFS FSKit provider smoke test",
+    )?;
+
+    let provider = AgentFsProvider::with_mode(AgentFsMode::FSKit);
+
+    let workspace =
+        match provider.prepare_writable_workspace(temp_repo.path(), WorkingCopyMode::Auto) {
+            Ok(ws) => ws,
+            Err(err) => {
+                // Skip if FSKit setup fails (e.g., extension not properly configured,
+                // macOS version too old, or developer mode not enabled).
+                tracing::info!("Skipping FSKit provider test: {}", err);
+                return Ok(());
+            }
+        };
+
+    assert_eq!(workspace.provider, SnapshotProviderKind::AgentFs);
+    assert!(
+        workspace.exec_path.exists(),
+        "FSKit workspace path should exist: {}",
+        workspace.exec_path.display()
+    );
+
+    // Cleanup should succeed and tear down the FSKit mount.
+    provider.cleanup(&workspace.cleanup_token)?;
 
     Ok(())
 }

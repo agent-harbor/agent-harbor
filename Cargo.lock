@@ -951,6 +951,7 @@ dependencies = [
 name = "ah-fs-snapshots"
 version = "0.1.0"
 dependencies = [
+ "agentfs",
  "agentfs-client",
  "agentfs-daemon",
  "agentfs-e2e-tests",
