@@ -42,6 +42,7 @@ use crate::output::{CommandOutput, SetupResult};
 ///
 /// This is a pure string-parsing function with no platform dependency, placed
 /// at module level so it can be tested on all platforms.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Used in tests on all platforms
 pub(crate) fn parse_macos_version_at_least(version: &str, min_major: u32, min_minor: u32) -> bool {
     let parts: Vec<&str> = version.split('.').collect();
     if parts.len() < 2 {
@@ -626,16 +627,6 @@ pub(crate) mod fskit_impl {
 #[cfg(not(target_os = "macos"))]
 mod fskit_impl {
     use super::*;
-
-    /// Stub: always returns `false` on non-macOS platforms.
-    pub fn is_macos_15_4_or_later() -> bool {
-        false
-    }
-
-    /// Stub: always returns `false` on non-macOS platforms.
-    pub fn supports_fskit() -> bool {
-        false
-    }
 
     /// Stub FSKitMode for non-macOS platforms.
     ///
