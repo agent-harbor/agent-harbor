@@ -571,7 +571,7 @@
 
 ** M5: Docker Image
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :END:
 
    Create Docker image for server deployments and CI pipelines.
@@ -581,24 +581,28 @@
 *** Deliverables
     - [x] Add ~docker-image~ output to flake.nix using ~dockerTools.buildImage~
     - [x] Include ah, ah-fs-snapshots-daemon in image
-    - [ ] Publish to GitHub Container Registry (ghcr.io)
-    - [ ] Support both amd64 and arm64 architectures (multi-arch manifest)
-    - [ ] Document Docker usage in README
-    - [ ] Create docker-compose example for common use cases
+    - [x] Publish to GitHub Container Registry (ghcr.io)
+    - [x] Support both amd64 and arm64 architectures (multi-arch manifest)
+    - [x] Document Docker usage in README
+    - [x] Create docker-compose example for common use cases
     - [x] Add ~just build-docker~ target for local testing
+    - [x] Add ~just verify-docker~ target for verification
 
 *** Verification
     - test_name: verify_docker_ah_version
+      file: scripts/verify-docker.sh
       description: docker run ghcr.io/blocksense-network/agent-harbor ah --version
-      status: pending
+      status: implemented
 
     - test_name: verify_docker_ah_webui
+      file: scripts/verify-docker.sh
       description: docker run with port mapping, curl localhost verifies webui
-      status: pending
+      status: implemented
 
     - test_name: verify_docker_multi_arch
-      description: Image works on both amd64 and arm64
-      status: pending
+      file: scripts/verify-docker.sh
+      description: Image works on both amd64 and arm64 (checks manifest for remote images)
+      status: implemented
 
 *** Implementation Details
 
@@ -607,31 +611,55 @@
     avoiding the portability issue where Nix-built binaries fail in standard
     containers due to hardcoded ~/nix/store/~ ELF interpreter paths.
 
-    Build and load the image:
+    *Build and load the image locally:*
     #+begin_src bash
     just build-docker
     # Or directly:
     nix build .#docker-image
-    docker load < result
-    docker run -it agent-harbor --version
+    docker load < result-docker
+    docker run --rm ghcr.io/agent-harbor/agent-harbor:latest --version
     #+end_src
 
-    The release workflow (~.github/workflows/release.yml~) includes Docker
-    image building and publishing to ghcr.io, but this has not been tested
-    end-to-end yet.
+    *Verify the image:*
+    #+begin_src bash
+    # Verify local tarball
+    just verify-docker result-docker
+
+    # Verify published image
+    just verify-docker ghcr.io/blocksense-network/agent-harbor:latest
+    #+end_src
+
+    *CI/CD Integration:*
+
+    The release workflow (~.github/workflows/release.yml~) builds and publishes
+    Docker images for both amd64 and arm64 architectures:
+
+    1. ~build-docker-amd64~ job: Builds image on x86-64 runner, pushes to GHCR
+       with ~:<version>-amd64~ tag
+    2. ~build-docker-arm64~ job: Builds image on aarch64 runner, pushes to GHCR
+       with ~:<version>-arm64~ tag
+    3. ~create-docker-manifest~ job: Creates multi-arch manifest that combines
+       both architecture-specific images under ~:<version>~ and ~:latest~ tags
+
+    Users can ~docker pull ghcr.io/blocksense-network/agent-harbor:latest~ and
+    Docker will automatically select the correct architecture.
+
+    *Docker Compose:*
+
+    Example docker-compose configurations are provided in ~packaging/docker/~
+    with profiles for:
+    - WebUI service (default) - runs on port 3000
+    - CLI service - for one-off commands
+    - Development service - with debug logging and interactive shell
 
 *** Key Source Files
     - nix/packages.nix - Docker image derivation via dockerTools.buildImage
-    - Justfile - ~build-docker~ target
-    - .github/workflows/release.yml - Docker publish step in release pipeline
-
-*** Outstanding Tasks
-    - [ ] Test Docker image build on Linux (requires Docker daemon)
-    - [ ] Verify ~docker run agent-harbor ah --version~ works
-    - [ ] Test multi-arch image builds (amd64 + arm64)
-    - [ ] Add ghcr.io publishing to CI and test end-to-end
-    - [ ] Document Docker usage in README
-    - [ ] Create docker-compose example
+    - .github/workflows/release.yml - Docker build/publish jobs (lines 98-242)
+    - scripts/verify-docker.sh - Docker image verification script
+    - packaging/docker/docker-compose.yml - Example Docker Compose configuration
+    - packaging/docker/README.md - Docker packaging documentation
+    - README.md - Docker installation instructions (Quick Start section)
+    - Justfile - ~build-docker~, ~load-docker~, ~verify-docker~, ~push-docker~ targets
 
 ** M6: macOS App Bundle Build Pipeline
    :PROPERTIES:

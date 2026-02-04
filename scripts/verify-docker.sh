@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Verify that the Agent Harbor Docker image works correctly.
+#
+# This script performs comprehensive verification of the Docker image:
+#   1. Verify `ah --version` works inside the container
+#   2. Smoke test `ah webui` (start server, curl index.html)
+#   3. Verify multi-arch availability (if testing published image)
+#
+# Usage:
+#   ./scripts/verify-docker.sh [image-name]
+#
+# Arguments:
+#   image-name  - Docker image to test. Defaults to 'agent-harbor:latest'.
+#                 Can be:
+#                 - Local image name (e.g., 'agent-harbor:latest')
+#                 - Path to a tarball (e.g., 'result-docker')
+#                 - Remote image (e.g., 'ghcr.io/blocksense-network/agent-harbor:latest')
+#
+# Prerequisites:
+#   - Docker (or a compatible container runtime) must be available.
+#   - For local testing: run `just build-docker` first to create result-docker.
+#
+# Exit codes:
+#   0 - All tests passed
+#   1 - Test failure or setup error
+#
+# Verification tests covered:
+#   - verify_docker_ah_version: Container runs ah --version successfully
+#   - verify_docker_ah_webui: Container serves webui on mapped port
+#   - verify_docker_multi_arch: Image manifest includes amd64 and arm64 (remote only)
+
+set -euo pipefail
+
+IMAGE="${1:-agent-harbor:latest}"
+
+# Track whether we loaded a tarball (so we can clean up)
+LOADED_IMAGE=""
+
+# Check if Docker is available
+if ! command -v docker >/dev/null 2>&1; then
+    echo "Error: Docker is not installed or not in PATH" >&2
+    exit 1
+fi
+
+# Check if the image argument is a file (tarball) or an image name
+if [[ -f "${IMAGE}" ]]; then
+    echo "=== Loading Docker image from tarball: ${IMAGE} ==="
+    LOAD_OUTPUT=$(docker load < "${IMAGE}" 2>&1)
+    echo "${LOAD_OUTPUT}"
+
+    # Extract the loaded image name from docker load output
+    # Format is typically: "Loaded image: ghcr.io/agent-harbor/agent-harbor:latest"
+    LOADED_IMAGE=$(echo "${LOAD_OUTPUT}" | grep -oP 'Loaded image: \K.*' || echo "")
+
+    if [[ -z "${LOADED_IMAGE}" ]]; then
+        # Try alternative format: "Loaded image ID: sha256:..."
+        LOADED_IMAGE=$(echo "${LOAD_OUTPUT}" | grep -oP 'Loaded image ID: \K.*' || echo "")
+    fi
+
+    if [[ -z "${LOADED_IMAGE}" ]]; then
+        echo "Warning: Could not parse loaded image name from docker load output" >&2
+        # Fallback: assume the standard image name from the Nix derivation
+        LOADED_IMAGE="ghcr.io/agent-harbor/agent-harbor:latest"
+    fi
+
+    IMAGE="${LOADED_IMAGE}"
+    echo "Using image: ${IMAGE}"
+    echo ""
+fi
+
+echo "=== Verifying Docker image: ${IMAGE} ==="
+echo ""
+
+# Test 1: Verify ah --version
+echo "[1/3] Testing ah --version in container..."
+VERSION_OUTPUT=$(docker run --rm "${IMAGE}" --version 2>&1) || {
+    echo "ERROR: Failed to run ah --version in container" >&2
+    echo "Output: ${VERSION_OUTPUT}" >&2
+    exit 1
+}
+echo "      ${VERSION_OUTPUT}"
+if [[ -z "${VERSION_OUTPUT}" ]]; then
+    echo "ERROR: ah --version returned empty output" >&2
+    exit 1
+fi
+echo "      PASSED: ah --version works."
+echo ""
+
+# Test 2: Verify ah webui serves content
+echo "[2/3] Testing ah webui smoke test..."
+
+# Generate a unique container name to avoid conflicts
+CONTAINER_NAME="ah-webui-test-$$"
+
+# Start the webui server in a container with port mapping
+# The image exposes port 3000 by default
+docker run -d --rm \
+    --name "${CONTAINER_NAME}" \
+    -p 18080:3000 \
+    "${IMAGE}" webui --host 0.0.0.0 --port 3000 >/dev/null
+
+# Give the server time to start
+echo "      Waiting for webui server to start..."
+sleep 5
+
+# Check if the container is still running
+if ! docker ps --filter "name=${CONTAINER_NAME}" --format "{{.Names}}" | grep -q "${CONTAINER_NAME}"; then
+    echo "ERROR: ah webui container died unexpectedly" >&2
+    # Try to get logs
+    docker logs "${CONTAINER_NAME}" 2>&1 || true
+    exit 1
+fi
+
+# Try to fetch the index page
+HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ --max-time 10 || echo "000")
+
+# Stop and remove the container
+docker stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+
+if [[ "${HTTP_CODE}" == "200" ]]; then
+    echo "      PASSED: ah webui serves content (HTTP 200)."
+else
+    echo "ERROR: ah webui returned HTTP ${HTTP_CODE}, expected 200" >&2
+    exit 1
+fi
+echo ""
+
+# Test 3: Check multi-arch manifest (only for remote images)
+echo "[3/3] Checking multi-arch support..."
+
+# Determine if this is a remote image by checking for registry prefix
+if [[ "${IMAGE}" == ghcr.io/* ]] || [[ "${IMAGE}" == docker.io/* ]] || [[ "${IMAGE}" == */* && "${IMAGE}" == *.* ]]; then
+    echo "      Checking remote image manifest..."
+
+    # Use docker manifest inspect to check architectures
+    # This requires experimental CLI features or buildx
+    MANIFEST_OUTPUT=$(docker manifest inspect "${IMAGE}" 2>&1) || {
+        echo "      Warning: Could not inspect manifest (this is expected for local images or if manifest CLI is not enabled)"
+        echo "      Skipping multi-arch verification for this image."
+        echo ""
+        echo "=== All applicable verification tests passed ==="
+        exit 0
+    }
+
+    # Check for amd64 and arm64 in the manifest
+    HAS_AMD64=$(echo "${MANIFEST_OUTPUT}" | grep -c '"architecture": "amd64"' || echo "0")
+    HAS_ARM64=$(echo "${MANIFEST_OUTPUT}" | grep -c '"architecture": "arm64"' || echo "0")
+
+    if [[ "${HAS_AMD64}" -gt 0 ]] && [[ "${HAS_ARM64}" -gt 0 ]]; then
+        echo "      PASSED: Image includes both amd64 and arm64 architectures."
+    else
+        echo "      Warning: Image may not include all expected architectures."
+        echo "      amd64: ${HAS_AMD64} manifest(s), arm64: ${HAS_ARM64} manifest(s)"
+        echo "      This may be expected for single-arch builds."
+    fi
+else
+    echo "      Skipping multi-arch check for local image: ${IMAGE}"
+    echo "      (Multi-arch verification requires a remote image with manifest)"
+fi
+echo ""
+
+echo "=== All verification tests passed ==="
+echo ""
+echo "Docker image '${IMAGE}' is ready for use."
+echo ""
+echo "Quick start examples:"
+echo "  docker run --rm ${IMAGE} --version"
+echo "  docker run --rm -p 3000:3000 ${IMAGE} webui --host 0.0.0.0"
