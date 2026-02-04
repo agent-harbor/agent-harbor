@@ -587,10 +587,330 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ---
 
+### Phase 4.5: Branch Management ⬜ Not Started
+
+**Timeline**: Weeks 6-7
+**Dependencies**: Phase 4 milestones 4.1-4.4 complete
+
+#### Milestone 4.5.1: BranchInfo Data Model
+
+**Status**: ⬜ Not Started
+
+- [ ] Create `BranchInfo` struct in `ah-core`
+  - [ ] Add all required fields (name, is_current, is_default, is_protected, etc.)
+  - [ ] Add tip_commit, tip_commit_message, tip_commit_time fields
+  - [ ] Add ahead_count, behind_count fields
+  - [ ] Add is_remote, remote, upstream fields
+  - [ ] Implement `Hash`, `Eq`, `PartialEq` for comparison
+  - [ ] Add serialization/deserialization support
+  - [ ] Write unit tests for data model
+- [ ] Create `BranchState` enum (Active, Merged, Stale, Unknown)
+- [ ] Extend `RepositoryInfo` struct
+  - [ ] Add `default_branch: Option<String>` field
+  - [ ] Add `branches: Option<Vec<BranchInfo>>` field
+  - [ ] Add `branches_updated_at: Option<SystemTime>` field
+- [ ] Update existing tests to handle new fields
+
+**Verification**:
+
+- [ ] All unit tests pass
+- [ ] Documentation compiles without warnings
+- [ ] `cargo clippy` passes with no warnings
+- [ ] Backward compatibility with existing RepositoryInfo usage
+
+#### Milestone 4.5.2: Database Schema Extension
+
+**Status**: ⬜ Not Started
+
+- [ ] Design `branch_catalog` table schema
+  ```sql
+  CREATE TABLE branch_catalog (
+      id TEXT PRIMARY KEY,
+      repo_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      is_protected INTEGER NOT NULL DEFAULT 0,
+      tip_commit TEXT,
+      tip_commit_message TEXT,
+      tip_commit_time INTEGER,
+      ahead_count INTEGER,
+      behind_count INTEGER,
+      is_remote INTEGER NOT NULL DEFAULT 0,
+      remote TEXT,
+      upstream TEXT,
+      state TEXT NOT NULL DEFAULT 'unknown',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY (repo_id) REFERENCES repository_catalog(id) ON DELETE CASCADE,
+      UNIQUE (repo_id, name)
+  );
+  ```
+- [ ] Create migration_7 scripts in `ah-local-db`
+- [ ] Add indexes for common query patterns
+  - [ ] Index on `repo_id` for efficient joins
+  - [ ] Index on `state` for filtering by branch state
+  - [ ] Index on `is_default` for quick default branch lookup
+- [ ] Implement CRUD operations in `ah-local-db` (BranchCatalogStore)
+  - [ ] `insert_branch()`
+  - [ ] `get_branch(repo_id, name)`
+  - [ ] `list_branches(repo_id)`
+  - [ ] `update_branch()`
+  - [ ] `delete_branch()`
+  - [ ] `get_merged_branches(repo_id)`
+  - [ ] `get_stale_branches(repo_id, days)`
+- [ ] Write integration tests for database operations
+
+**Verification**:
+
+- [ ] Migrations run successfully on fresh database
+- [ ] CRUD operations work correctly
+- [ ] Foreign key constraints are enforced (CASCADE DELETE)
+- [ ] Indexes improve query performance
+
+#### Milestone 4.5.3: VcsRepo Branch Integration
+
+**Status**: ⬜ Not Started
+
+- [ ] Extend `VcsRepo` with branch metadata methods
+  - [ ] `get_branch_info(name: &str) -> Result<BranchInfo>`
+  - [ ] `list_branches_with_info() -> Result<Vec<BranchInfo>>`
+  - [ ] `get_ahead_behind(branch: &str, base: &str) -> Result<(usize, usize)>`
+  - [ ] `get_merged_branches() -> Result<Vec<String>>`
+  - [ ] `is_branch_stale(name: &str, days: u32) -> Result<bool>`
+- [ ] Add branch caching layer
+  - [ ] Cache branch list with configurable TTL
+  - [ ] Invalidate cache on branch operations
+  - [ ] Support force refresh
+- [ ] Support all VCS types
+  - [ ] Git implementation
+  - [ ] Mercurial implementation (if applicable)
+  - [ ] Bazaar implementation (if applicable)
+  - [ ] Fossil implementation (if applicable)
+- [ ] Write unit tests for each VCS type
+
+**Verification**:
+
+- [ ] All VCS types return consistent branch info
+- [ ] Ahead/behind counts are accurate
+- [ ] Merged/stale detection works correctly
+- [ ] Cache invalidation works as expected
+
+#### Milestone 4.5.4: CLI `ah repo branch` Subcommands
+
+**Status**: ⬜ Not Started
+
+- [ ] Implement `ah repo branch list` command
+  - [ ] Add flags: `--all`, `--remote`, `--merged`, `--stale`, `--json`
+  - [ ] Implement table formatting with icons (🌿, 🌱, 🪴, 🍂)
+  - [ ] Show ahead/behind counts
+  - [ ] Show relative timestamps
+  - [ ] Support sorting (by name, date, state)
+- [ ] Implement `ah repo branch show` command
+  - [ ] Display detailed branch info
+  - [ ] Show recent commits
+  - [ ] Support `--json` output
+- [ ] Implement `ah repo branch create` command
+  - [ ] Add `--from` flag for base branch
+  - [ ] Add `--checkout` flag
+  - [ ] Validate branch name
+  - [ ] Check for protected branch patterns
+- [ ] Implement `ah repo branch delete` command
+  - [ ] Add `--force` flag
+  - [ ] Add `--remote` flag to delete remote branch
+  - [ ] Prevent deletion of protected branches without force
+  - [ ] Add confirmation prompt
+- [ ] Implement `ah repo branch switch` command
+  - [ ] Add `--create` flag to create if not exists
+  - [ ] Warn on uncommitted changes
+  - [ ] Update current_branch in registry
+- [ ] Implement `ah repo branch rename` command
+  - [ ] Validate new branch name
+  - [ ] Handle remote branch renaming
+- [ ] Implement `ah repo branch cleanup` command
+  - [ ] Add `--merged` flag
+  - [ ] Add `--stale-days <N>` flag
+  - [ ] Add `--dry-run` flag
+  - [ ] Show summary of branches to delete
+  - [ ] Require confirmation for destructive operation
+
+**Verification**:
+
+- [ ] All commands work as specified
+- [ ] Help text is clear and accurate
+- [ ] JSON output is well-formed
+- [ ] Error messages are helpful
+- [ ] Protected branches are respected
+
+#### Milestone 4.5.5: TUI Branch Selector Modal
+
+**Status**: ⬜ Not Started
+
+- [ ] Design branch selector UI layout
+  - [ ] Create mockups
+  - [ ] Define keyboard shortcuts (Ctrl+B / Cmd+B)
+  - [ ] Plan accessibility features
+- [ ] Implement branch list rendering
+  - [ ] Display name, state, timestamp
+  - [ ] Add icons (🌿 default, 🌱 active, 🪴 merged, 🍂 stale)
+  - [ ] Show ahead/behind counts (+N -M format)
+  - [ ] Implement virtual scrolling for large lists
+- [ ] Implement fuzzy search
+  - [ ] Search by branch name
+  - [ ] Highlight matches
+  - [ ] Sort by relevance
+- [ ] Implement keyboard navigation
+  - [ ] Up/Down to navigate
+  - [ ] Enter to select/checkout
+  - [ ] Esc to cancel
+  - [ ] Ctrl+N to create new branch
+  - [ ] Del to delete branch (with confirmation)
+- [ ] Add branch actions
+  - [ ] Checkout selected branch
+  - [ ] Delete selected branch
+  - [ ] Refresh branch list
+- [ ] Implement the selector view in `ah-tui/src/view/branch_selector.rs`
+- [ ] Add view model in `ah-tui/src/view_model/branch_selector_model.rs`
+- [ ] Write comprehensive tests
+
+**Verification**:
+
+- [ ] UI renders correctly in various terminal sizes
+- [ ] Fuzzy search finds expected results
+- [ ] Keyboard navigation is smooth
+- [ ] Virtual scrolling handles 100+ branches
+- [ ] Colors work in 256-color and truecolor terminals
+
+#### Milestone 4.5.6: TUI Branch Creation Dialog
+
+**Status**: ⬜ Not Started
+
+- [ ] Design branch creation dialog layout
+  - [ ] Branch name input field
+  - [ ] Base branch dropdown
+  - [ ] Checkout after creation checkbox
+- [ ] Implement input validation
+  - [ ] Real-time branch name validation
+  - [ ] Show error for invalid characters
+  - [ ] Show warning for protected patterns
+  - [ ] Check for duplicate branch names
+- [ ] Implement creation workflow
+  - [ ] Create branch via VcsRepo
+  - [ ] Optionally checkout after creation
+  - [ ] Update branch list
+  - [ ] Update draft card branch display
+- [ ] Handle edge cases
+  - [ ] Uncommitted changes warning
+  - [ ] Remote branch conflicts
+  - [ ] Network errors
+- [ ] Write tests
+
+**Verification**:
+
+- [ ] Dialog renders correctly
+- [ ] Validation prevents invalid names
+- [ ] Branch creation works
+- [ ] Checkout after creation works
+- [ ] Error handling is user-friendly
+
+#### Milestone 4.5.7: Draft Card Branch Enhancements
+
+**Status**: ⬜ Not Started
+
+- [ ] Update draft card layout
+  - [ ] Show branch with state icon
+  - [ ] Display ahead/behind counts (e.g., `+3 -2`)
+  - [ ] Add visual indicator for dirty working tree
+- [ ] Implement branch field click handler
+  - [ ] Open branch selector modal
+  - [ ] Pre-select current branch
+- [ ] Update branch display on selection
+  - [ ] Refresh ahead/behind counts
+  - [ ] Update state icon
+- [ ] Persist branch selection with draft
+  - [ ] Store branch name in draft database
+  - [ ] Restore branch on draft load
+  - [ ] Handle case where branch no longer exists
+- [ ] Write tests
+
+**Verification**:
+
+- [ ] Branch displays correctly in draft card
+- [ ] Ahead/behind counts update on selection
+- [ ] Branch selection persists across restarts
+- [ ] Missing branch shows warning
+
+#### Milestone 4.5.8: WebUI Branch Integration
+
+**Status**: ⬜ Not Started
+
+- [ ] Implement branch API endpoints
+  - [ ] `GET /api/v1/repositories/{id}/branches`
+  - [ ] `GET /api/v1/repositories/{id}/branches/{name}`
+  - [ ] `POST /api/v1/repositories/{id}/branches`
+  - [ ] `DELETE /api/v1/repositories/{id}/branches/{name}`
+  - [ ] `POST /api/v1/repositories/{id}/branches/{name}/checkout`
+  - [ ] `POST /api/v1/repositories/{id}/branches/{name}/refresh`
+  - [ ] `GET /api/v1/repositories/{id}/branches/merged`
+  - [ ] `GET /api/v1/repositories/{id}/branches/stale`
+  - [ ] `POST /api/v1/repositories/{id}/branches/cleanup`
+- [ ] Create `BranchSelect` component
+  - [ ] Based on TomSelect
+  - [ ] Lazy loading for large branch lists
+  - [ ] Search with debouncing
+  - [ ] Show branch state icons and counts
+- [ ] Update draft card component
+  - [ ] Add branch dropdown
+  - [ ] Show ahead/behind counts
+  - [ ] Handle branch selection events
+- [ ] Add OpenAPI documentation
+- [ ] Write component tests
+
+**Verification**:
+
+- [ ] All endpoints return correct status codes
+- [ ] Response schemas match documentation
+- [ ] Branch dropdown works in WebUI
+- [ ] Selection updates draft state
+
+#### Milestone 4.5.9: Testing and Documentation
+
+**Status**: ⬜ Not Started
+
+- [ ] Write comprehensive unit tests
+  - [ ] BranchInfo data model tests
+  - [ ] BranchState enum tests
+  - [ ] Branch name validation tests
+  - [ ] Protected branch detection tests
+  - [ ] Ahead/behind calculation tests
+  - [ ] Stale branch detection tests
+- [ ] Write integration tests
+  - [ ] CLI command tests
+  - [ ] TUI modal tests
+  - [ ] API endpoint tests
+  - [ ] Cross-VCS compatibility tests
+- [ ] Write user documentation
+  - [ ] CLI command reference
+  - [ ] TUI keyboard shortcuts
+  - [ ] Configuration options
+  - [ ] Troubleshooting guide
+- [ ] Update existing documentation
+  - [ ] Update TUI-PRD.md with branch selector
+  - [ ] Update REST-Service/API.md with branch endpoints
+  - [ ] Update Configuration.md with branch settings
+
+**Verification**:
+
+- [ ] Test coverage > 80% for new code
+- [ ] All critical paths tested
+- [ ] Documentation is accurate and complete
+- [ ] Examples work as written
+
+---
+
 ### Phase 5: WebUI Integration ⬜ Not Started
 
-**Timeline**: Week 7
-**Dependencies**: Phase 4 complete
+**Timeline**: Week 8
+**Dependencies**: Phase 4 and Phase 4.5 complete
 
 #### Milestone 5.1: Repository API Endpoints
 
@@ -613,9 +933,6 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Implement `DELETE /api/v1/repositories/{id}`
   - [ ] Remove from registry
   - [ ] Clean up metadata
-- [ ] Implement `GET /api/v1/repositories/{id}/branches`
-  - [ ] Return list of branches
-  - [ ] Support pagination
 - [ ] Implement `POST /api/v1/repositories/scan`
   - [ ] Trigger repository scan
   - [ ] Return task ID for progress tracking
@@ -976,6 +1293,11 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Cache management
 - [ ] Database operations
 - [ ] Configuration parsing
+- [ ] Branch data models (BranchInfo, BranchState)
+- [ ] Branch name validation
+- [ ] Protected branch detection
+- [ ] Ahead/behind calculation
+- [ ] Stale branch detection
 
 ### Integration Tests
 
@@ -984,6 +1306,11 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] TUI interactions
 - [ ] WebUI workflows
 - [ ] REST API endpoints
+- [ ] Branch listing for various VCS types
+- [ ] Branch creation and deletion
+- [ ] Branch checkout with dirty working tree
+- [ ] Remote branch tracking
+- [ ] Branch cleanup operations
 
 ### Performance Tests
 
@@ -1026,6 +1353,16 @@ This status document tracks the implementation of multi-repository support in Ag
    - _Risk_: Large catalogs may consume too much memory
    - _Mitigation_: Implement LRU cache, lazy loading, pagination
    - _Fallback_: Add memory limits, periodic cache cleanup
+
+5. **Branch Operations Slow for Large Repos**
+   - _Risk_: Branch listing and ahead/behind calculation slow for repos with many branches
+   - _Mitigation_: Cache branch list, lazy-load metadata, background refresh
+   - _Fallback_: Show basic info first, load details on demand
+
+6. **Checkout Conflicts with Dirty Working Tree**
+   - _Risk_: Users may lose uncommitted changes during branch switch
+   - _Mitigation_: Warn/block checkout if uncommitted changes, offer stash option
+   - _Fallback_: Require explicit --force flag for checkout with dirty tree
 
 ### Product Risks
 
@@ -1138,6 +1475,10 @@ This status document tracks the implementation of multi-repository support in Ag
 - Repository health scoring
 - Dependency graph visualization
 - Custom provider plugins
+- Branch visualization (graphical branch history and merge graphs)
+- Branch policies (configurable rules for naming, protection, merge requirements)
+- Stale branch notifications (proactive alerts for abandoned branches)
+- Cross-repository branch sync (synchronize branches across related repos)
 
 ---
 
@@ -1145,5 +1486,6 @@ This status document tracks the implementation of multi-repository support in Ag
 
 | Date       | Change                                                                         | Author       |
 | ---------- | ------------------------------------------------------------------------------ | ------------ |
+| 2026-02-04 | Added Phase 4.5: Branch Management with 9 milestones                           | AI Assistant |
 | 2026-01-26 | Added architectural decision: keep `ah-repo` separate from `ah-repo-providers` | AI Assistant |
 | 2026-01-19 | Initial status document created                                                | AI Assistant |
