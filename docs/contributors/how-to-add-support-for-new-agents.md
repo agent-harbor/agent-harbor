@@ -329,6 +329,7 @@ mod tests {
 If the agent writes session files (JSONL or JSON conversation logs), implement a session file watcher. This is **required** for full Agent Harbor integration, even if the agent supports ACP.
 
 The session file watcher enables:
+
 - **Session forking**: Reading existing sessions to fork from a specific point
 - **Time travel**: Navigating session history for replay and debugging
 - **E2E testing**: Delivering events to LocalTaskManager/RemoteTaskManager
