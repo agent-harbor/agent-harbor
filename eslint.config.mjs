@@ -32,9 +32,14 @@ export default defineConfig(
         projectService: {
           noWarnOnMultipleProjects: true,
           defaultProject: 'tsconfig.eslint.json',
-          // Allow more files in default project (webui/app has ~40 test files)
-          maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 50,
+          // webui/app test files are excluded from webui/app/tsconfig.json (they have
+          // pre-existing strict-mode type errors). They fall through to the default
+          // project for linting. The limit must accommodate ~60 test files plus config
+          // files from other workspaces.
+          // See: https://typescript-eslint.io/troubleshooting/typed-linting#allowdefaultproject-glob-too-wide
+          maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 80,
           // Allow test files and config files that are not in any tsconfig.json
+          // (** globs are not supported here, so each directory must be listed)
           allowDefaultProject: [
             'packages/loop-driver/tests/*.ts',
             'packages/loop-driver/vitest.config.ts',
@@ -43,7 +48,7 @@ export default defineConfig(
             'js-libs/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
             'packages/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
             'webui/app/.storybook/*.{js,jsx,ts,tsx}',
-            // webui/app test files (** not allowed, must list each directory)
+            // webui/app test files and test utilities
             'webui/app/src/viewmodel/__tests__/*.{ts,tsx}',
             'webui/app/src/state/__tests__/*.{ts,tsx}',
             'webui/app/src/services/*.test.{ts,tsx}',
