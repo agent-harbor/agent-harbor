@@ -317,6 +317,64 @@ jobs:
           rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarborFS.provisionprofile
 
   # --------------------------------------------------------------------------
+  # Verify Linux Packages in Containers
+  #
+  # After building the Linux packages, run container-based installation tests
+  # to verify each package format works correctly:
+  #   - .deb in Ubuntu 24.04: install, ah --version, ah webui, uninstall
+  #   - .rpm in Fedora 40: install, ah --version, ah webui, uninstall
+  #   - AppImage in Ubuntu 24.04: run, ah --version, ah webui
+  #
+  # These tests catch issues like missing dependencies, broken binaries, or
+  # packaging errors before the release is published.
+  # --------------------------------------------------------------------------
+  verify-linux-packages:
+    name: Verify Linux packages in containers
+    needs: [build-linux]
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/
+
+      - name: List artifacts
+        run: ls -la dist/
+
+      - name: Find package files
+        id: find-packages
+        run: |
+          # Find the .deb, .rpm, and AppImage files
+          DEB_FILE=$(find dist/ -name '*.deb' -type f | head -1)
+          RPM_FILE=$(find dist/ -name '*.rpm' -type f | head -1)
+          APPIMAGE_FILE=$(find dist/ -name '*.AppImage' -type f | head -1)
+
+          echo "deb_file=${DEB_FILE}" >> $GITHUB_OUTPUT
+          echo "rpm_file=${RPM_FILE}" >> $GITHUB_OUTPUT
+          echo "appimage_file=${APPIMAGE_FILE}" >> $GITHUB_OUTPUT
+
+          echo "Found packages:"
+          echo "  DEB: ${DEB_FILE:-not found}"
+          echo "  RPM: ${RPM_FILE:-not found}"
+          echo "  AppImage: ${APPIMAGE_FILE:-not found}"
+
+      - name: Verify .deb package (Ubuntu 24.04)
+        if: steps.find-packages.outputs.deb_file != ''
+        run: ./scripts/verify-deb-install.sh "${{ steps.find-packages.outputs.deb_file }}"
+
+      - name: Verify .rpm package (Fedora 40)
+        if: steps.find-packages.outputs.rpm_file != ''
+        run: ./scripts/verify-rpm-install.sh "${{ steps.find-packages.outputs.rpm_file }}"
+
+      - name: Verify AppImage (Ubuntu 24.04)
+        if: steps.find-packages.outputs.appimage_file != ''
+        run: ./scripts/verify-appimage.sh "${{ steps.find-packages.outputs.appimage_file }}"
+
+  # --------------------------------------------------------------------------
   # Publish GitHub Release
   #
   # Collects all artifacts from the build jobs and publishes them as a GitHub
@@ -325,7 +383,7 @@ jobs:
   # --------------------------------------------------------------------------
   publish:
     name: Publish GitHub Release
-    needs: [build-linux, build-docker, build-macos]
+    needs: [build-linux, build-docker, build-macos, verify-linux-packages]
     if: ${{ !inputs.dry_run && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: [self-hosted, nixos, x86-64-v3]
     permissions:

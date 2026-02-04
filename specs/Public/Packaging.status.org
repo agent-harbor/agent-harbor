@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2: Implement container-based Linux package installation tests; M6: Create build-macos-bundle.sh orchestration script; M9: Begin Apple entitlement approval process
+  :next_steps: M3: Set up APT/YUM repositories; M6: Create build-macos-bundle.sh orchestration script; M9: Begin Apple entitlement approval process
   :last_updated: 2026-02-04
   :current_milestone: M6
   :END:
@@ -253,7 +253,7 @@
 
 ** M2: Linux Package Installation Testing (Containers)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Test package installation in Docker/Incus containers. This provides fast,
@@ -262,64 +262,82 @@
    *Addresses:* REQ-TST1, REQ-TST2, REQ-TST3, REQ-TST4, REQ-TST6
 
 *** Deliverables
-    - [ ] Create test script for .deb installation in Ubuntu container
-    - [ ] Create test script for .rpm installation in Fedora container
-    - [ ] Create test script for AppImage in Ubuntu container
-    - [ ] Test ~ah --version~ and ~ah webui~ smoke test in each container
-    - [ ] Integrate container tests into CI
-    - [ ] Test uninstall leaves no orphaned files
+    - [x] Create test script for .deb installation in Ubuntu container
+    - [x] Create test script for .rpm installation in Fedora container
+    - [x] Create test script for AppImage in Ubuntu container
+    - [x] Test ~ah --version~ and ~ah webui~ smoke test in each container
+    - [x] Integrate container tests into CI
+    - [x] Test uninstall leaves no orphaned files
 
 *** Verification
     - test_name: e2e_deb_install_ubuntu_container
+      file: scripts/verify-deb-install.sh
       description: Install .deb in Ubuntu 24.04 container, verify ah --version works
-      status: pending
+      status: implemented
 
     - test_name: e2e_rpm_install_fedora_container
+      file: scripts/verify-rpm-install.sh
       description: Install .rpm in Fedora 40 container, verify ah --version works
-      status: pending
+      status: implemented
 
     - test_name: e2e_appimage_ubuntu_container
+      file: scripts/verify-appimage.sh
       description: Run AppImage in Ubuntu container (no Nix), verify functionality
-      status: pending
+      status: implemented
 
     - test_name: e2e_deb_uninstall_clean
+      file: scripts/verify-deb-install.sh
       description: Verify apt remove agent-harbor leaves no orphaned files
-      status: pending
+      status: implemented
 
     - test_name: e2e_webui_smoke_test
+      file: scripts/verify-deb-install.sh, scripts/verify-rpm-install.sh, scripts/verify-appimage.sh
       description: Verify ah webui serves index.html in container
-      status: pending
+      status: implemented
 
 *** Implementation Details
-    *Container test script example:*
-    #+begin_src bash
-    #!/bin/bash
-    # scripts/test-deb-install.sh
-    set -e
+    Three verification scripts provide comprehensive container-based testing:
 
-    DEB_PATH="$1"
-    docker run --rm -v "$DEB_PATH:/pkg/agent-harbor.deb" ubuntu:24.04 bash -c '
-      set -e
-      dpkg -i /pkg/agent-harbor.deb || apt-get install -f -y
-      ah --version
-      # Smoke test webui (background, then curl)
-      ah webui &
-      sleep 2
-      curl -s http://localhost:3000 | grep -q "Agent Harbor"
-      # Test uninstall
-      apt-get remove -y agent-harbor
-      ! command -v ah  # Should not exist after removal
-    '
-    #+end_src
+    *1. scripts/verify-deb-install.sh*
+    Tests .deb installation in Ubuntu 24.04 container:
+    - Installs the .deb package via dpkg
+    - Verifies ~ah --version~ works
+    - Starts ~ah webui~ server and verifies HTTP 200 response
+    - Uninstalls package and verifies no orphaned files remain
+
+    *2. scripts/verify-rpm-install.sh*
+    Tests .rpm installation in Fedora 40 container:
+    - Installs the .rpm package via rpm
+    - Verifies ~ah --version~ works
+    - Starts ~ah webui~ server and verifies HTTP 200 response
+    - Uninstalls package and verifies no orphaned files remain
+
+    *3. scripts/verify-appimage.sh*
+    Tests AppImage execution in Ubuntu 24.04 container:
+    - Runs the AppImage with ~--privileged~ for FUSE/User Namespace support
+    - Verifies ~ah --version~ works
+    - Starts ~ah webui~ server and verifies HTTP 200 response
+
+    *CI Integration:*
+    The ~verify-linux-packages~ job in ~.github/workflows/release.yml~ runs
+    after the ~build-linux~ job and before ~publish~. It downloads the built
+    artifacts and runs all three verification scripts.
 
     *AppImage testing note:*
     AppImage requires FUSE. In Docker, use ~--privileged~ or ~--device /dev/fuse~.
-    Incus containers have better FUSE support out of the box.
+    The nix-appimage variant uses User Namespaces and squashfs for fast startup.
 
     *Future: VM-based testing*
     Full VM testing (using ~nix/vm-recipes~) is deferred until CI VM infrastructure
     is established. VMs provide more realistic testing (systemd, networking, etc.)
     but require more setup.
+
+*** Key Source Files
+    - scripts/verify-deb-install.sh - Ubuntu container .deb verification (139 lines)
+    - scripts/verify-rpm-install.sh - Fedora container .rpm verification (141 lines)
+    - scripts/verify-appimage.sh - Ubuntu container AppImage verification (113 lines)
+    - .github/workflows/release.yml - CI integration via verify-linux-packages job
+    - Justfile - ~verify-deb~, ~verify-rpm~, ~verify-appimage~ targets for local testing
 
 ** M3: APT/YUM Repository Setup
    :PROPERTIES:
