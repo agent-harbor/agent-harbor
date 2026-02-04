@@ -516,11 +516,7 @@ fn e2e_agent_message_byte_offsets() {
     // Flush
     let final_msg = detector.flush();
 
-    let all_messages: Vec<_> = messages1
-        .into_iter()
-        .chain(messages2.into_iter())
-        .chain(final_msg.into_iter())
-        .collect();
+    let all_messages: Vec<_> = messages1.into_iter().chain(messages2).chain(final_msg).collect();
 
     info!("Detected {} messages total", all_messages.len());
     for (i, msg) in all_messages.iter().enumerate() {
@@ -540,7 +536,7 @@ fn e2e_agent_message_byte_offsets() {
 
     // Second message should start after the first chunk was processed
     // The first chunk has a known byte length
-    let chunk1_len = chunk1.as_bytes().len() as u64;
+    let chunk1_len = chunk1.len() as u64;
     assert_eq!(
         all_messages[1].start_byte_offset,
         1000 + chunk1_len,

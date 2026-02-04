@@ -40,9 +40,9 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { workspace = true }
 
 # Utilities
+chrono = { version = "0.4", features = ["serde"] }
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
-chrono = { version = "0.4", features = ["serde"] }
 
 # Logging
 tracing = { workspace = true }
@@ -50,6 +50,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Test utilities
 ci-skip-tracker = { workspace = true }
+
+[features]
+# Feature gate for E2E tests requiring agent binaries and LLM API Proxy
+e2e_tests = []
 
 [dev-dependencies]
 # Already included in dependencies for lib.rs utilities to be available to tests
