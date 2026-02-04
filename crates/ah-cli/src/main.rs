@@ -13,6 +13,13 @@ async fn main() -> Result<()> {
     let matches = command.clone().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
+    // Shell completions are self-contained: generate output and exit immediately
+    // without loading configuration, setting up logging, or any other subsystem.
+    if let Commands::Completions(ref args) = cli.command {
+        ah_cli::completions::run(args);
+        return Ok(());
+    }
+
     // Load configuration from all sources (system, user, repo, repo-user, env, CLI)
     // Convert CLI arguments to JSON overrides following TOML naming conventions
     let cli_overrides = cli.to_json_overrides();
@@ -155,5 +162,8 @@ async fn main() -> Result<()> {
         Commands::Health(args) => args.run().await,
         Commands::Credentials(args) => args.run(&config_result).await,
         Commands::Webui(args) => args.run().await,
+        // Handled via early return above; this arm is unreachable but required
+        // for exhaustiveness.
+        Commands::Completions(_) => unreachable!("completions handled before config loading"),
     }
 }

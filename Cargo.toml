@@ -262,6 +262,7 @@ base64 = "0.22"
 cargo_metadata = "0.19"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4"
 crossterm = "0.28"
 ctor = "0.2"
 dirs = "5.0"
