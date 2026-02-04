@@ -713,6 +713,7 @@ mod classification_tests {
 
 #[cfg(feature = "e2e_tests")]
 mod e2e_tests {
+    #![allow(unused_imports)] // These imports will be used when tests are implemented
     use super::*;
     use std::time::Duration;
     use tempfile::TempDir;

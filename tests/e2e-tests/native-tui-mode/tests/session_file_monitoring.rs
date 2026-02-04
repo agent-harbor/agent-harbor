@@ -133,7 +133,6 @@ fn goose_assistant_message(content: &str) -> String {
 ///
 /// OpenCode uses a single JSON object (not JSONL) that contains the entire session.
 fn opencode_session(messages: Vec<String>) -> String {
-    let messages_json: Vec<String> = messages.iter().map(|m| m.clone()).collect();
     format!(
         r#"{{
   "session_id": "test-session-001",
@@ -143,7 +142,7 @@ fn opencode_session(messages: Vec<String>) -> String {
   "messages": [{}],
   "metadata": {{"cwd": "/workspace", "agent": "default", "provider": "openai"}}
 }}"#,
-        messages_json.join(",")
+        messages.join(",")
     )
 }
 
@@ -569,7 +568,7 @@ async fn test_session_file_watcher_batched_claude_code() {
     let mut rx = watcher.start(false).await.expect("Failed to start watcher");
 
     // Write multiple entries at once
-    let entries = vec![
+    let entries = [
         claude_user_message("Message 1", None),
         claude_assistant_message("Response 1", "uuid-1"),
         claude_user_message("Message 2", None),
@@ -669,7 +668,7 @@ async fn test_session_file_watcher_shell_calls_codex() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let session_path = temp_dir.path().join("session.rollout.jsonl");
 
-    let entries = vec![
+    let entries = [
         codex_session_meta(),
         codex_message("user", "Run ls command"),
         codex_shell_call("ls -la", "file1.txt\\nfile2.txt"),
@@ -823,7 +822,7 @@ async fn test_session_file_watcher_conversation_goose() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let session_path = temp_dir.path().join("20250115_120000.jsonl");
 
-    let entries = vec![
+    let entries = [
         goose_header("test-session"),
         goose_user_message("What is 2+2?"),
         goose_assistant_message("2+2 equals 4."),

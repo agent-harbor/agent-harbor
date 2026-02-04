@@ -216,13 +216,13 @@ async fn test_timeline_trimming_for_fork() -> Result<()> {
             executable: format!("/bin/cmd{}", i).into_bytes(),
             args: vec![],
             env: vec![],
-            start_time_ns: (i as u64) * 1000000000,
+            start_time_ns: i * 1_000_000_000,
         });
         adapter.on_command_end(CommandEnd {
             command_id: i,
             exit_code: 0,
             signal: 0,
-            end_time_ns: (i as u64) * 1000000000 + 500000,
+            end_time_ns: i * 1_000_000_000 + 500000,
         });
     }
 
