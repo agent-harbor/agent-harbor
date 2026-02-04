@@ -89,6 +89,23 @@ nix profile install github:blocksense-network/agent-harbor
 > [!NOTE]
 > Make sure you've enabled [flake support](https://wiki.nixos.org/wiki/Flakes#Setup)
 
+#### Docker
+
+Agent Harbor is available as a Docker image for server deployments and CI/CD pipelines. The image supports both amd64 and arm64 architectures.
+
+```bash
+# Pull the image
+docker pull ghcr.io/blocksense-network/agent-harbor:latest
+
+# Run ah --version
+docker run --rm ghcr.io/blocksense-network/agent-harbor --version
+
+# Start the WebUI on port 3000
+docker run -d -p 3000:3000 ghcr.io/blocksense-network/agent-harbor webui --host 0.0.0.0
+```
+
+For more advanced usage with docker-compose, see [packaging/docker/docker-compose.yml](./packaging/docker/docker-compose.yml).
+
 ### 2\. Launch the TUI Dashboard
 
 The main entry point for Agent Harbor is the Terminal User Interface (TUI). Just run `ah` in your repo:

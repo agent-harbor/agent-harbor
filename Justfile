@@ -2735,3 +2735,33 @@ build-docker:
     nix build .#docker-image -o result-docker
     @echo "Docker image built: result-docker"
     @echo "Load with: docker load < result-docker"
+
+# Build and load the Docker image into the local Docker daemon
+load-docker: build-docker
+    docker load < result-docker
+    @echo "Docker image loaded. Run with: docker run --rm ghcr.io/agent-harbor/agent-harbor:latest --version"
+
+# Verify Docker image works correctly (requires Docker daemon)
+# Usage: just verify-docker [image-name]
+# If no image is provided, uses result-docker tarball
+verify-docker image="result-docker":
+    ./scripts/verify-docker.sh "{{image}}"
+
+# Push Docker image to GHCR (requires authentication)
+# Usage: just push-docker <version>
+# Example: just push-docker 1.0.0
+# Note: You must be logged in to ghcr.io first:
+#   echo $GITHUB_TOKEN | docker login ghcr.io -u USERNAME --password-stdin
+push-docker version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! -f result-docker ]]; then
+        echo "Error: result-docker not found. Run 'just build-docker' first." >&2
+        exit 1
+    fi
+    docker load < result-docker
+    docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/blocksense-network/agent-harbor:{{version}}"
+    docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/blocksense-network/agent-harbor:latest"
+    docker push "ghcr.io/blocksense-network/agent-harbor:{{version}}"
+    docker push "ghcr.io/blocksense-network/agent-harbor:latest"
+    @echo "Pushed ghcr.io/blocksense-network/agent-harbor:{{version}} and :latest"
