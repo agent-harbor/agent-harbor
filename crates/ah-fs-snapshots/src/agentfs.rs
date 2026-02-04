@@ -97,7 +97,8 @@ fn compute_vfs_relative_path(workspace_path: &std::path::Path) -> Option<String>
 pub enum AgentFsMode {
     /// Auto-detect the best mode for the platform:
     /// - Linux: FUSE (only option)
-    /// - macOS: Interpose (default, no kernel extension needed)
+    /// - macOS 15.4+ with FSKit extension: FSKit (preferred)
+    /// - macOS (other): Interpose (default, no kernel extension needed)
     #[default]
     Auto,
     /// Use FUSE mode (requires libfuse on Linux or macFUSE on macOS)
@@ -141,7 +142,8 @@ impl AgentFsProvider {
     /// Resolve the effective mode for the current platform.
     ///
     /// - On Linux: Always returns Fuse (interpose not supported)
-    /// - On macOS with Auto: Returns Interpose (default)
+    /// - On macOS 15.4+ with FSKit: Returns FSKit (preferred)
+    /// - On macOS (other) with Auto: Returns Interpose (default)
     /// - On macOS with explicit mode: Returns that mode
     #[allow(dead_code)]
     fn effective_mode(&self) -> AgentFsMode {
@@ -153,7 +155,19 @@ impl AgentFsProvider {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    AgentFsMode::Interpose
+                    #[cfg(feature = "agentfs")]
+                    {
+                        if agentfs::modes::supports_fskit() {
+                            tracing::info!("FSKit available: auto-selecting FSKit mode");
+                            AgentFsMode::FSKit
+                        } else {
+                            AgentFsMode::Interpose
+                        }
+                    }
+                    #[cfg(not(feature = "agentfs"))]
+                    {
+                        AgentFsMode::Interpose
+                    }
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
@@ -480,10 +494,11 @@ impl FsSnapshotProvider for AgentFsProvider {
                     }
                 }
                 AgentFsMode::FSKit => {
-                    // FSKit mode requested - uses Apple's native FSKit framework (macOS 15.4+).
+                    // FSKit mode - uses Apple's native FSKit framework (macOS 15.4+).
                     // Unlike FUSE and Interpose, FSKit mounts are created in-process
                     // without daemon IPC or socket discovery.
-                    tracing::info!("Using macOS FSKit mode");
+                    let was_auto_selected = matches!(self.mode, AgentFsMode::Auto);
+                    tracing::info!(auto_selected = was_auto_selected, "Using macOS FSKit mode");
                     match self.prepare_fskit_workspace(repo, mode) {
                         Ok(workspace) => {
                             tracing::info!(
@@ -493,10 +508,21 @@ impl FsSnapshotProvider for AgentFsProvider {
                             return Ok(workspace);
                         }
                         Err(e) => {
-                            return Err(Error::provider(format!(
-                                "AgentFS FSKit mode failed (explicitly requested): {}",
-                                e
-                            )));
+                            if was_auto_selected {
+                                // FSKit was auto-selected based on platform detection but
+                                // failed (e.g., extension registered but not fully functional,
+                                // or tokio runtime conflict). Fall back to Interpose mode.
+                                tracing::warn!(
+                                    error = %e,
+                                    "FSKit auto-selected but failed, falling back to Interpose mode"
+                                );
+                                // Fall through to Interpose mode below
+                            } else {
+                                return Err(Error::provider(format!(
+                                    "AgentFS FSKit mode failed (explicitly requested): {}",
+                                    e
+                                )));
+                            }
                         }
                     }
                 }
@@ -1473,21 +1499,32 @@ impl AgentFsProvider {
 
         // Step 2: Create and set up the FSKit mount.
         // FSKitMode::setup() is async, so we need a tokio runtime to drive it.
+        //
+        // When called from within a tokio runtime (e.g., from an async CLI handler),
+        // we use `block_in_place` to safely block the current thread without panicking.
+        // When no runtime is active, we create a new one.
         let fskit_mode = agentfs::FSKitMode::new();
         let config = agentfs::ModeConfig::default().with_base_dir(repo.to_path_buf());
 
-        let setup_result = tokio::runtime::Handle::try_current()
-            .map(|handle| handle.block_on(fskit_mode.setup(&config)))
-            .unwrap_or_else(|_| {
+        let setup_result = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                // We're inside a tokio runtime. `handle.block_on()` would panic here,
+                // so we use `block_in_place` which moves this blocking call off the
+                // async worker thread pool, allowing the future to be polled safely.
+                tokio::task::block_in_place(|| handle.block_on(fskit_mode.setup(&config)))
+            }
+            Err(_) => {
+                // No active runtime - create a temporary one to drive the async setup.
                 let rt = tokio::runtime::Runtime::new().map_err(|e| {
-                    agentfs::AgentFsError::MountFailed(format!(
+                    Error::provider(format!(
                         "Failed to create tokio runtime for FSKit setup: {}",
                         e
                     ))
                 })?;
                 rt.block_on(fskit_mode.setup(&config))
-            })
-            .map_err(|e| Error::provider(format!("FSKit setup failed: {}", e)))?;
+            }
+        }
+        .map_err(|e| Error::provider(format!("FSKit setup failed: {}", e)))?;
 
         let mount_point = setup_result.working_dir;
 

@@ -12,8 +12,6 @@ use tracing::info;
 /// Environment variable for transport selection.
 pub const ENV_TRANSPORT: &str = "AGENTFS_TRANSPORT";
 
-const DEFAULT_TRANSPORT: &str = "interpose";
-
 /// Requested AgentFS transport backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Transport {
@@ -52,39 +50,52 @@ impl Transport {
 ///
 /// Reads the `AGENTFS_TRANSPORT` environment variable and parses it as a transport type.
 /// Valid values are "interpose", "fuse", or "fskit" (case-insensitive). If the variable
-/// is not set or contains an invalid value, falls back to the platform default:
+/// is not set, falls back to the platform default:
 ///
 /// - Linux: FUSE (interpose not supported)
-/// - macOS: Interpose (native syscall interception)
+/// - macOS 15.4+ with FSKit extension: FSKit (native Apple framework)
+/// - macOS (other): Interpose (native syscall interception)
 pub fn requested_transport() -> Transport {
-    let value = std::env::var(ENV_TRANSPORT)
-        .map(|s| s.to_lowercase())
-        .unwrap_or_else(|_| DEFAULT_TRANSPORT.to_string());
-
-    match value.as_str() {
-        "fuse" => Transport::Fuse,
-        "interpose" => Transport::Interpose,
-        "fskit" => Transport::FSKit,
-        other => {
-            info!(
-                requested = other,
-                "unknown AGENTFS_TRANSPORT value, defaulting to platform"
-            );
-            default_transport_for_platform()
+    match std::env::var(ENV_TRANSPORT) {
+        Ok(value) => {
+            let lower = value.to_lowercase();
+            match lower.as_str() {
+                "fuse" => Transport::Fuse,
+                "interpose" => Transport::Interpose,
+                "fskit" => Transport::FSKit,
+                other => {
+                    info!(
+                        requested = other,
+                        "unknown AGENTFS_TRANSPORT value, defaulting to platform"
+                    );
+                    default_transport_for_platform()
+                }
+            }
         }
+        Err(_) => default_transport_for_platform(),
     }
 }
 
 /// Returns the default transport for the current platform.
 ///
 /// - Linux: FUSE (interpose not supported due to different library loading mechanism)
-/// - macOS/other: Interpose (uses DYLD_INSERT_LIBRARIES)
+/// - macOS 15.4+ with FSKit extension: FSKit (native Apple framework, no kernel extensions)
+/// - macOS (other): Interpose (uses DYLD_INSERT_LIBRARIES)
 fn default_transport_for_platform() -> Transport {
     #[cfg(target_os = "linux")]
     {
         Transport::Fuse
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        if crate::modes::supports_fskit() {
+            info!("FSKit available: using FSKit as default transport");
+            Transport::FSKit
+        } else {
+            Transport::Interpose
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Transport::Interpose
     }
@@ -100,6 +111,26 @@ mod tests {
         assert_eq!(Transport::Interpose.name(), "interpose");
         assert_eq!(Transport::Fuse.name(), "fuse");
         assert_eq!(Transport::FSKit.name(), "fskit");
+    }
+
+    /// Verifies that default_transport_for_platform returns a valid transport.
+    #[test]
+    fn test_default_transport_for_platform() {
+        let transport = default_transport_for_platform();
+        // On any platform, should return a valid transport without panicking
+        let _ = transport.name();
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(transport, Transport::Fuse);
+
+        // On macOS, it depends on FSKit availability. Just verify it doesn't panic.
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                transport == Transport::Interpose || transport == Transport::FSKit,
+                "macOS default should be Interpose or FSKit"
+            );
+        }
     }
 
     /// Verifies that Transport variants implement PartialEq correctly.

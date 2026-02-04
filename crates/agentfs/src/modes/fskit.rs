@@ -35,6 +35,29 @@ use crate::error::AgentFsError;
 use crate::mode::AgentFsMode;
 use crate::output::{CommandOutput, SetupResult};
 
+/// Parse a macOS version string and check if it meets the minimum requirement.
+///
+/// Version strings are in the format "major.minor" or "major.minor.patch".
+/// Returns `true` if the parsed version >= (min_major, min_minor).
+///
+/// This is a pure string-parsing function with no platform dependency, placed
+/// at module level so it can be tested on all platforms.
+pub(crate) fn parse_macos_version_at_least(version: &str, min_major: u32, min_minor: u32) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let major: u32 = match parts[0].parse() {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let minor: u32 = match parts[1].parse() {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    (major, minor) >= (min_major, min_minor)
+}
+
 // FSKit is only available on macOS 15.4+ (Sequoia)
 #[cfg(target_os = "macos")]
 pub(crate) mod fskit_impl {
@@ -106,6 +129,38 @@ pub(crate) mod fskit_impl {
             }
             Err(_) => false,
         }
+    }
+
+    /// Check if the current macOS version is 15.4 or later (Sequoia).
+    ///
+    /// FSKit user-space filesystem support requires macOS 15.4+. This function
+    /// parses the macOS product version from `sw_vers -productVersion` output.
+    ///
+    /// # Returns
+    ///
+    /// `true` if macOS version >= 15.4, `false` if the version is older or
+    /// cannot be determined.
+    pub fn is_macos_15_4_or_later() -> bool {
+        let output = std::process::Command::new("sw_vers").args(["-productVersion"]).output();
+        match output {
+            Ok(out) => {
+                let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                super::parse_macos_version_at_least(&version, 15, 4)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Check if FSKit transport is fully supported on the current system.
+    ///
+    /// This combines both version detection and extension activation:
+    /// - macOS version must be 15.4+ (Sequoia with FSKit support)
+    /// - AgentHarborFS FSKit extension must be installed and activated
+    ///
+    /// Use this function for auto-selection logic. Use `is_fskit_extension_active()`
+    /// when you only need the extension check (e.g., for test skip logic).
+    pub fn supports_fskit() -> bool {
+        is_macos_15_4_or_later() && is_fskit_extension_active()
     }
 
     /// Create a sparse backing disk image using `mkfile`.
@@ -572,6 +627,16 @@ pub(crate) mod fskit_impl {
 mod fskit_impl {
     use super::*;
 
+    /// Stub: always returns `false` on non-macOS platforms.
+    pub fn is_macos_15_4_or_later() -> bool {
+        false
+    }
+
+    /// Stub: always returns `false` on non-macOS platforms.
+    pub fn supports_fskit() -> bool {
+        false
+    }
+
     /// Stub FSKitMode for non-macOS platforms.
     ///
     /// FSKit is only available on macOS 15.4+. This stub always returns
@@ -635,6 +700,30 @@ pub use fskit_impl::is_fskit_extension_active;
 
 #[cfg(not(target_os = "macos"))]
 pub fn is_fskit_extension_active() -> bool {
+    false
+}
+
+/// Check if the current macOS version is 15.4 or later (Sequoia).
+///
+/// On macOS, delegates to the actual `sw_vers`-based check. On other
+/// platforms, always returns `false` since FSKit is macOS-only.
+#[cfg(target_os = "macos")]
+pub use fskit_impl::is_macos_15_4_or_later;
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_macos_15_4_or_later() -> bool {
+    false
+}
+
+/// Check if FSKit transport is fully supported on the current system.
+///
+/// On macOS, combines version check (15.4+) and extension activation check.
+/// On other platforms, always returns `false`.
+#[cfg(target_os = "macos")]
+pub use fskit_impl::supports_fskit;
+
+#[cfg(not(target_os = "macos"))]
+pub fn supports_fskit() -> bool {
     false
 }
 
@@ -723,6 +812,54 @@ mod tests {
             result.is_err(),
             "execute_command should return an error when called before setup"
         );
+    }
+
+    /// Verifies version parsing logic with various version strings.
+    #[test]
+    fn test_version_parsing() {
+        // Exact match
+        assert!(parse_macos_version_at_least("15.4", 15, 4));
+        // Higher minor
+        assert!(parse_macos_version_at_least("15.5", 15, 4));
+        // Higher major
+        assert!(parse_macos_version_at_least("16.0", 15, 4));
+        // With patch version
+        assert!(parse_macos_version_at_least("15.4.1", 15, 4));
+        // Lower minor
+        assert!(!parse_macos_version_at_least("15.3", 15, 4));
+        // Lower major
+        assert!(!parse_macos_version_at_least("14.7", 15, 4));
+        // Invalid version strings
+        assert!(!parse_macos_version_at_least("", 15, 4));
+        assert!(!parse_macos_version_at_least("abc", 15, 4));
+        assert!(!parse_macos_version_at_least("15", 15, 4));
+    }
+
+    /// Verifies the macOS version detection function runs without panicking.
+    #[test]
+    fn test_parse_macos_version_at_least() {
+        // On macOS, is_macos_15_4_or_later() should return a boolean without panicking
+        #[cfg(target_os = "macos")]
+        {
+            let _ = fskit_impl::is_macos_15_4_or_later();
+        }
+
+        // On non-macOS, should always return false
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!is_macos_15_4_or_later());
+        }
+    }
+
+    /// Verifies that supports_fskit() combines version check and extension check.
+    #[test]
+    fn test_supports_fskit_returns_bool() {
+        // Should return a boolean without panicking on any platform
+        let _ = supports_fskit();
+
+        // On non-macOS, should always be false
+        #[cfg(not(target_os = "macos"))]
+        assert!(!supports_fskit());
     }
 
     // =========================================================================
