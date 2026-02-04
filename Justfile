@@ -1867,6 +1867,45 @@ install-agent-harbor-release: build-agent-harbor-release
     @echo "🚀 Launching from /Applications..."
     open /Applications/AgentHarbor.app
 
+# Build complete macOS app bundle with all components via orchestration script
+# This is the preferred method for CI and release builds.
+# Options:
+#   ARCH=aarch64|x86_64|universal (default: aarch64)
+#   RELEASE=true for release builds (default: debug)
+# Example: ARCH=universal RELEASE=true just build-macos-bundle
+build-macos-bundle:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-macos-bundle requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/build-macos-bundle.sh \
+        --arch ${ARCH:-aarch64} \
+        $(if [ "${RELEASE:-}" = "true" ]; then echo "--release"; fi)
+
+# Build macOS app bundle (release mode, aarch64)
+# Convenience target for release builds on Apple Silicon
+build-macos-bundle-release:
+    RELEASE=true just build-macos-bundle
+
+# Build macOS app bundle (universal binary - both aarch64 and x86_64)
+# Creates a universal app bundle that runs natively on both Intel and Apple Silicon
+build-macos-bundle-universal:
+    ARCH=universal just build-macos-bundle
+
+# Build macOS app bundle (universal release)
+# Full production build for distribution
+build-macos-bundle-universal-release:
+    ARCH=universal RELEASE=true just build-macos-bundle
+
+# Verify macOS app bundle structure and code signing
+# Runs automated checks on a built app bundle
+verify-macos-bundle bundle_path="apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app":
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: verify-macos-bundle requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/verify-macos-bundle.sh "{{ bundle_path }}"
+
 # Run basic FSKit extension integration test
 # Tests complete mount/unmount lifecycle with filesystem operations
 # Requires: AgentHarbor installed to /Applications and extension activated
