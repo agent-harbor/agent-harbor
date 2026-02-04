@@ -68,6 +68,10 @@
         ./nix/packages.nix
         ./nix/vm-recipes
         ./nix/devshell.nix
+        # Enable the `bundlers` perSystem option so nix/packages.nix can
+        # re-export bundler functions from NixOS/bundlers and nix-appimage.
+        # This allows `nix bundle --bundler .#toDEB .#agent-harbor` etc.
+        inputs.flake-parts.flakeModules.bundlers
       ];
     };
 
@@ -126,6 +130,22 @@
     osx-kvm = {
       url = "github:kholia/OSX-KVM";
       flake = false;
+    };
+
+    # Linux package bundlers for generating .deb, .rpm, and AppImage packages
+    # from Nix derivations. Used via `nix bundle --bundler` CLI commands.
+    # See: https://github.com/NixOS/bundlers
+    bundlers = {
+      url = "github:NixOS/bundlers";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
+    # Alternative AppImage bundler with User Namespace support.
+    # Produces self-contained AppImage executables for Linux.
+    # See: https://github.com/ralismark/nix-appimage
+    nix-appimage = {
+      url = "github:ralismark/nix-appimage";
+      inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
