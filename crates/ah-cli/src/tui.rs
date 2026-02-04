@@ -83,6 +83,8 @@ pub enum FsSnapshotsType {
     AgentfsFuse,
     /// AgentFS using interpose/DYLD injection (macOS only)
     AgentfsInterpose,
+    /// AgentFS using FSKit (macOS 15.4+ only, Apple's native filesystem framework)
+    AgentfsFskit,
     /// Git shadow commits
     Git,
     /// Disable filesystem snapshots
@@ -99,6 +101,7 @@ impl FsSnapshotsType {
             FsSnapshotsType::Agentfs => "agentfs",
             FsSnapshotsType::AgentfsFuse => "agentfs-fuse",
             FsSnapshotsType::AgentfsInterpose => "agentfs-interpose",
+            FsSnapshotsType::AgentfsFskit => "agentfs-fskit",
             FsSnapshotsType::Git => "git",
             FsSnapshotsType::Disable => "disable",
         }
@@ -111,6 +114,7 @@ impl FsSnapshotsType {
             FsSnapshotsType::Agentfs
                 | FsSnapshotsType::AgentfsFuse
                 | FsSnapshotsType::AgentfsInterpose
+                | FsSnapshotsType::AgentfsFskit
         )
     }
 }
