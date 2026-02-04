@@ -42,6 +42,13 @@ pub struct ServerConfig {
 
     /// Execution environment configuration
     pub execution: ExecutionConfig,
+
+    /// Enable serving the WebUI static assets alongside the API.
+    ///
+    /// When `true`, the server serves the embedded (or `AH_WEBUI_DIR`-overridden)
+    /// webui files as a fallback after the API routes. This is activated by
+    /// the `ah webui` subcommand.
+    pub enable_webui: bool,
 }
 
 /// Execution environment configuration
@@ -108,6 +115,7 @@ impl Default for ServerConfig {
             rate_limit: RateLimitConfig::default(),
             acp: AcpConfig::default(),
             execution: ExecutionConfig::default(),
+            enable_webui: false,
         }
     }
 }

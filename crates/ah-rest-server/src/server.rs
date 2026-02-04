@@ -227,7 +227,18 @@ impl Server {
             router = router.merge(mock_router.with_state(mock_state.clone()));
         }
 
-        router.with_state(state).layer(middleware_stack)
+        let mut app = router.with_state(state).layer(middleware_stack);
+
+        // When webui serving is enabled, merge the static asset router as a
+        // fallback so the API routes (/api/v1/...) always take precedence.
+        // The webui router is stateless (Router<()>), so we merge it after
+        // converting the main router to Router<()> via `with_state`.
+        if config.enable_webui {
+            let webui = crate::webui_assets::webui_router();
+            app = app.merge(webui);
+        }
+
+        app
     }
 
     /// Run the server

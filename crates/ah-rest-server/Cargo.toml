@@ -31,6 +31,7 @@ hyper = "1.5"
 tower = "0.5"
 tower-http = { version = "0.6", features = [
   "cors",
+  "fs",
   "trace",
   "compression-gzip",
   "request-id",
@@ -70,6 +71,10 @@ ah-rest-api-contract = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-scenario-format = { workspace = true }
 ah-snapshot-service = { workspace = true }
+
+# Embedded static assets for the WebUI
+mime_guess = "2"
+rust-embed = { workspace = true }
 
 # Core functionality
 ah-core = { workspace = true }
