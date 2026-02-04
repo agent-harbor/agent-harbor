@@ -47,6 +47,8 @@ enum FsProviderArg {
     AgentfsFuse,
     /// AgentFS using interpose mode (macOS only)
     AgentfsInterpose,
+    /// AgentFS using FSKit mode (macOS 15.4+ only)
+    AgentfsFskit,
     /// Git shadow commits
     Git,
     /// ZFS filesystem snapshots
@@ -1153,6 +1155,7 @@ fn convert_fs_snapshots_type(fs_snapshots: FsSnapshotsType) -> FsProviderArg {
         FsSnapshotsType::Agentfs => FsProviderArg::Agentfs,
         FsSnapshotsType::AgentfsFuse => FsProviderArg::AgentfsFuse,
         FsSnapshotsType::AgentfsInterpose => FsProviderArg::AgentfsInterpose,
+        FsSnapshotsType::AgentfsFskit => FsProviderArg::AgentfsFskit,
         FsSnapshotsType::Git => FsProviderArg::Git,
         FsSnapshotsType::Zfs => FsProviderArg::Zfs,
         FsSnapshotsType::Btrfs => FsProviderArg::Btrfs,
@@ -1495,6 +1498,73 @@ pub async fn prepare_workspace_with_fallback(
             {
                 return Err(anyhow::anyhow!(
                     "AgentFS interpose provider requested but not compiled (missing 'agentfs' feature)"
+                ));
+            }
+        }
+        FsProviderArg::AgentfsFskit => {
+            #[cfg(all(feature = "agentfs", target_os = "macos"))]
+            {
+                tracing::info!(
+                    target: "ah::sandbox::agentfs",
+                    provider_requested = "agentfs-fskit",
+                    workspace_path = %workspace_path.display(),
+                    "AgentFS FSKit mode explicitly requested for sandbox"
+                );
+
+                let provider = ah_fs_snapshots::AgentFsProvider::with_mode(
+                    ah_fs_snapshots::AgentFsMode::FSKit,
+                );
+                let capabilities = provider.detect_capabilities(workspace_path);
+
+                if capabilities.score > 0 {
+                    let mode = WorkingCopyMode::CowOverlay;
+                    let result = if let Some(existing_branch) = branch_id {
+                        provider.prepare_writable_workspace_with_branch(
+                            workspace_path,
+                            mode,
+                            existing_branch,
+                        )
+                    } else {
+                        provider.prepare_writable_workspace(workspace_path, mode)
+                    };
+
+                    match result {
+                        Ok(workspace) => {
+                            tracing::info!(
+                                target: "ah::sandbox::agentfs",
+                                provider = "AgentFS-FSKit",
+                                mode = ?mode,
+                                exec_path = %workspace.exec_path.display(),
+                                "Successfully prepared AgentFS FSKit workspace"
+                            );
+                            return Ok(workspace);
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                target: "ah::sandbox::agentfs",
+                                error = %err,
+                                "AgentFS FSKit mode failed"
+                            );
+                        }
+                    }
+                }
+                return Err(anyhow::anyhow!(
+                    "AgentFS FSKit mode explicitly requested but failed. \
+                     Ensure macOS 15.4+ and the AgentFS FSKit extension is activated \
+                     in System Settings → General → Login Items & Extensions → File System Extensions."
+                ));
+            }
+            #[cfg(all(feature = "agentfs", not(target_os = "macos")))]
+            {
+                return Err(anyhow::anyhow!(
+                    "AgentFS FSKit mode is only supported on macOS 15.4+. \
+                     Use --fs-snapshots=agentfs-fuse on Linux."
+                ));
+            }
+            #[cfg(not(feature = "agentfs"))]
+            {
+                return Err(anyhow::anyhow!(
+                    "AgentFS FSKit provider requested but not compiled (missing 'agentfs' feature)"
                 ));
             }
         }
