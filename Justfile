@@ -17,6 +17,24 @@ set shell := ["./scripts/nix-env.sh", "-c"]
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
 
+# macOS Code Signing Variables
+# ----------------------------
+# Sourced from ~/.config/agent-harbor-dev/env or .env (project-local).
+# Run `just user-setup` to auto-detect values. See env.sample for docs.
+
+# SHA-1 fingerprint of the developer's Apple Development certificate.
+# No default — must be set per developer via `just user-setup` or manually.
+CODESIGN_IDENTITY := env('CODESIGN_IDENTITY', '')
+
+# Apple Developer Team ID (shared across team)
+APPLE_DEVELOPMENT_TEAM := env('APPLE_DEVELOPMENT_TEAM', '22N368X833')
+
+# Code sign identity string for xcodebuild (the certificate type name, not the SHA-1)
+APPLE_CODE_SIGN_IDENTITY := env('APPLE_CODE_SIGN_IDENTITY', 'Apple Development')
+
+# Provisioning profile specifier for manual signing
+APPLE_PROVISIONING_PROFILE := env('APPLE_PROVISIONING_PROFILE', 'Agent Harbor Development')
+
 # Cargo Build Variables
 #
 # These variables define cargo build flags for individual components and combined builds.
@@ -188,6 +206,121 @@ setup-git:
     git config merge.spell-dict.name "Spell dictionary merge driver"
     git config merge.spell-dict.driver "python3 scripts/merge-spell-dicts.py %O %A %B %P"
     @echo "✓ Configured spell-dict merge driver for .cspell.json and .dic files"
+
+# Auto-detect macOS code signing identity and populate user config.
+# Creates ~/.config/agent-harbor-dev/env with CODESIGN_IDENTITY.
+# See env.sample for all configurable variables and
+# docs/contributors/how-to-set-up-code-signing-for-fskit-development.md for the full guide.
+user-setup:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    CONFIG_DIR="${HOME}/.config/agent-harbor-dev"
+    CONFIG_FILE="${CONFIG_DIR}/env"
+
+    # Code signing is macOS-only
+    if [ "$(uname -s)" != "Darwin" ]; then
+        echo "ℹ️  Code signing setup is only needed on macOS."
+        echo "   No configuration file created."
+        exit 0
+    fi
+
+    echo "🔍 Detecting macOS code signing identities..."
+    echo ""
+
+    # Query the keychain for valid codesigning certificates.
+    # The -v flag shows only valid (non-expired, trusted) identities.
+    IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
+
+    if [ -z "$IDENTITIES" ]; then
+        echo "❌ No valid codesigning identities found in your keychain."
+        echo ""
+        echo "To create one:"
+        echo "  1. Open Xcode > Settings > Accounts"
+        echo "  2. Sign in with your Apple ID (must be a member of team 22N368X833)"
+        echo "  3. Click 'Manage Certificates...' > '+' > 'Apple Development'"
+        echo ""
+        echo "See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
+        exit 1
+    fi
+
+    # Filter for "Apple Development" certificates (exclude "Developer ID", etc.).
+    # Each line from security find-identity looks like:
+    #   1) SHA1HASH "Apple Development: name@email.com (TEAMID)"
+    DEV_LINES=$(echo "$IDENTITIES" | grep '"Apple Development' || true)
+
+    if [ -z "$DEV_LINES" ]; then
+        echo "⚠️  Found codesigning identities, but none are 'Apple Development' certificates:"
+        echo "$IDENTITIES"
+        echo ""
+        echo "For FSKit development you need an 'Apple Development' certificate."
+        echo "See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
+        exit 1
+    fi
+
+    # Count matching certificates
+    NUM_CERTS=$(echo "$DEV_LINES" | wc -l | tr -d ' ')
+
+    if [ "$NUM_CERTS" -eq 1 ]; then
+        # Exactly one match — use it automatically
+        SHA1=$(echo "$DEV_LINES" | awk '{print $2}')
+        CERT_NAME=$(echo "$DEV_LINES" | sed 's/.*"\(.*\)"/\1/')
+        echo "✅ Found Apple Development certificate:"
+        echo "   $CERT_NAME"
+        echo "   SHA-1: $SHA1"
+    else
+        # Multiple matches — prompt user to select
+        echo "Found $NUM_CERTS Apple Development certificates:"
+        echo ""
+        INDEX=1
+        while IFS= read -r line; do
+            SHA=$(echo "$line" | awk '{print $2}')
+            NAME=$(echo "$line" | sed 's/.*"\(.*\)"/\1/')
+            echo "  $INDEX) $NAME"
+            echo "     SHA-1: $SHA"
+            INDEX=$((INDEX + 1))
+        done <<< "$DEV_LINES"
+        echo ""
+        read -rp "Select certificate number [1-$NUM_CERTS]: " SELECTION
+
+        if ! [[ "$SELECTION" =~ ^[0-9]+$ ]] || [ "$SELECTION" -lt 1 ] || [ "$SELECTION" -gt "$NUM_CERTS" ]; then
+            echo "❌ Invalid selection."
+            exit 1
+        fi
+
+        SELECTED_LINE=$(echo "$DEV_LINES" | sed -n "${SELECTION}p")
+        SHA1=$(echo "$SELECTED_LINE" | awk '{print $2}')
+        CERT_NAME=$(echo "$SELECTED_LINE" | sed 's/.*"\(.*\)"/\1/')
+        echo ""
+        echo "✅ Selected: $CERT_NAME"
+    fi
+
+    # Create config directory
+    mkdir -p "$CONFIG_DIR"
+
+    # Preserve existing non-CODESIGN_IDENTITY settings if the file exists
+    if [ -f "$CONFIG_FILE" ]; then
+        EXISTING=$(grep -v '^CODESIGN_IDENTITY=' "$CONFIG_FILE" | grep -v '^# Auto-detected by' | grep -v '^# Certificate:' || true)
+        if [ -n "$EXISTING" ]; then
+            echo "$EXISTING" > "$CONFIG_FILE"
+        else
+            : > "$CONFIG_FILE"
+        fi
+    fi
+
+    # Append the detected identity
+    {
+        echo "# Auto-detected by 'just user-setup' on $(date -Iseconds)"
+        echo "# Certificate: $CERT_NAME"
+        echo "CODESIGN_IDENTITY=$SHA1"
+    } >> "$CONFIG_FILE"
+
+    echo ""
+    echo "📝 Written to $CONFIG_FILE:"
+    echo "   CODESIGN_IDENTITY=$SHA1"
+    echo ""
+    echo "💡 Run 'direnv reload' or re-enter the directory to pick up the new value."
+    echo "   Then you can build with: just build-agent-harbor"
 
 # Check Rust code for compilation errors
 check:
@@ -1589,9 +1722,9 @@ build-agent-harbor-xcode:
         -configuration Debug \
         -arch arm64 \
         CODE_SIGN_STYLE=Manual \
-        DEVELOPMENT_TEAM=22N368X833 \
-        CODE_SIGN_IDENTITY="Apple Development" \
-        PROVISIONING_PROFILE_SPECIFIER="Agent Harbor Development"
+        DEVELOPMENT_TEAM={{ APPLE_DEVELOPMENT_TEAM }} \
+        CODE_SIGN_IDENTITY="{{ APPLE_CODE_SIGN_IDENTITY }}" \
+        PROVISIONING_PROFILE_SPECIFIER="{{ APPLE_PROVISIONING_PROFILE }}"
     @echo "✅ AgentHarbor (Xcode build) completed successfully!"
 
 # Set up the Xcode project for AgentHarbor (run once after cloning)
@@ -1623,15 +1756,21 @@ build-agent-harbor:
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Info.plist"
-    @echo "🔐 Signing extension bundle with provisioning profile..."
-    codesign --force --sign 1B2A590DFCE1E7698D61A98BC1BCCD001C7A0DB9 \
+    @if [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
+        echo "❌ CODESIGN_IDENTITY is not set. Cannot sign the app bundle."; \
+        echo "💡 Run 'just user-setup' to auto-detect your signing certificate,"; \
+        echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
+        exit 1; \
+    fi
+    @echo "🔐 Signing extension bundle..."
+    codesign --force --sign {{ CODESIGN_IDENTITY }} \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
         --timestamp \
         --options runtime \
         --deep \
         "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
-    @echo "🔐 Signing app bundle with provisioning profile..."
-    codesign --force --sign 1B2A590DFCE1E7698D61A98BC1BCCD001C7A0DB9 \
+    @echo "🔐 Signing app bundle..."
+    codesign --force --sign {{ CODESIGN_IDENTITY }} \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
         --timestamp \
         --options runtime \
@@ -1659,15 +1798,21 @@ build-agent-harbor-release:
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Info.plist"
-    @echo "🔐 Signing extension bundle with provisioning profile..."
-    codesign --force --sign 1B2A590DFCE1E7698D61A98BC1BCCD001C7A0DB9 \
+    @if [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
+        echo "❌ CODESIGN_IDENTITY is not set. Cannot sign the app bundle."; \
+        echo "💡 Run 'just user-setup' to auto-detect your signing certificate,"; \
+        echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
+        exit 1; \
+    fi
+    @echo "🔐 Signing extension bundle..."
+    codesign --force --sign {{ CODESIGN_IDENTITY }} \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
         --timestamp \
         --options runtime \
         --deep \
         "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
-    @echo "🔐 Signing app bundle with provisioning profile..."
-    codesign --force --sign 1B2A590DFCE1E7698D61A98BC1BCCD001C7A0DB9 \
+    @echo "🔐 Signing app bundle..."
+    codesign --force --sign {{ CODESIGN_IDENTITY }} \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
         --timestamp \
         --options runtime \
