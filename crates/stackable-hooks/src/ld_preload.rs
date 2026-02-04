@@ -214,6 +214,7 @@ macro_rules! __stackable_hook_register {
                 ) -> *mut [<__StackableNode_ $real_fn>];
             }
 
+            #[allow(unreachable_code)] // Required for hooks on diverging functions (e.g., exit -> !)
             pub unsafe extern "C" fn $hook_fn(
                 node: *mut [<__StackableNode_ $real_fn>],
                 $($v : $t),*
@@ -455,6 +456,8 @@ macro_rules! __stackable_hook_impl {
             }
 
             #[allow(clippy::too_many_arguments)]
+            #[allow(unreachable_code)] // Required for hooks on diverging functions (e.g., exit -> !)
+            #[allow(clippy::diverging_sub_expression)] // Required for hooks on diverging functions
             unsafe fn [<__stackable_call_chain_ $real_fn>](
                 shared: *mut [<__StackableShared_ $real_fn>],
                 start: *mut [<__StackableNode_ $real_fn>],
@@ -471,6 +474,8 @@ macro_rules! __stackable_hook_impl {
                 link_section = concat!(".gnu.linkonce.t.__stackable_dispatch_", stringify!($real_fn))
             )]
             #[no_mangle]
+            #[allow(unreachable_code)] // Required for hooks on diverging functions (e.g., exit -> !)
+            #[allow(clippy::diverging_sub_expression)] // Required for hooks on diverging functions
             pub unsafe extern "C" fn [<__stackable_dispatch_ $real_fn>]($($v : $t),*) -> $r {
                 let shared = [<__stackable_get_shared_ $real_fn>]();
                 if !$crate::ld_preload::hooks_enabled() {
@@ -486,6 +491,8 @@ macro_rules! __stackable_hook_impl {
 
             #[allow(non_snake_case)]
             #[allow(clippy::too_many_arguments)]
+            #[allow(unreachable_code)] // Required for hooks on diverging functions (e.g., exit -> !)
+            #[allow(clippy::diverging_sub_expression)] // Required for hooks on diverging functions
             #[no_mangle]
             pub unsafe extern "C" fn [<__stackable_call_next_ $real_fn>](
                 node: *mut [<__StackableNode_ $real_fn>],
@@ -558,6 +565,7 @@ macro_rules! __stackable_hook_impl {
                 }
             }
 
+            #[allow(unreachable_code)] // Required for hooks on diverging functions (e.g., exit -> !)
             pub unsafe extern "C" fn $hook_fn(
                 node: *mut [<__StackableNode_ $real_fn>],
                 $($v : $t),*
