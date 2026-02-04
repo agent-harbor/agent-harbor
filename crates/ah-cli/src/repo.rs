@@ -24,6 +24,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::branch::BranchArgs;
+
 /// Repository management commands.
 #[derive(Debug, Clone, Args)]
 pub struct RepoArgs {
@@ -56,6 +58,9 @@ pub enum RepoCommands {
 
     /// Remove a repository from the catalog
     Remove(RemoveArgs),
+
+    /// Branch management commands
+    Branch(BranchArgs),
 }
 
 /// Arguments for `ah repo list`
@@ -178,6 +183,14 @@ impl RepoArgs {
             }
             RepoCommands::Remove(args) => {
                 remove_repository(&registry, &args, self.json).await?;
+            }
+            RepoCommands::Branch(mut args) => {
+                // Propagate global --json flag to branch subcommand
+                if self.json {
+                    args.json = true;
+                }
+                // Pass registry to enable repository name resolution
+                args.run(&registry).await?;
             }
         }
 

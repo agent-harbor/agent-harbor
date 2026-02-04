@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 
 pub mod acp;
 pub mod agent;
+pub mod branch;
 pub mod cloud_coding;
 pub mod completions;
 pub mod config;

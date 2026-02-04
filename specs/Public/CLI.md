@@ -833,6 +833,187 @@ EXAMPLES
 
 Only removes the catalog entry; does not delete the repository from disk.
 
+#### ah repo branch
+
+The `ah repo branch` command group provides comprehensive branch management capabilities for repositories in the catalog. All subcommands support the `-C/--directory` option to specify a repository by path, name, or ID from the catalog.
+
+##### ah repo branch list
+
+```text
+ah repo branch list [OPTIONS]
+
+DESCRIPTION
+  List branches in a repository with filtering and sorting options. Shows branch name,
+  state (active/merged/stale), ahead/behind counts, and last commit timestamp.
+
+OPTIONS
+  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
+  -a, --all                       Show all branches (local and remote)
+  -r, --remote                    Show only remote-tracking branches
+  --merged                        Show only branches merged into the default branch
+  --stale [DAYS]                  Show only stale branches (default: 30 days)
+  --sort <FIELD>                  Sort by: name, date, or state (default: name)
+  --json                          Output as JSON for automation
+
+EXAMPLES
+  ah repo branch list
+  ah repo branch list --all
+  ah repo branch list --merged --sort date
+  ah repo branch list --stale 14
+  ah repo branch list -C myproject --json
+```
+
+Branch state icons in the output:
+
+- 🌿 Current branch
+- 🌱 Active/default branch
+- 🪴 Merged branch
+- 🍂 Stale branch
+- 🔒 Protected branch indicator
+
+##### ah repo branch show
+
+```text
+ah repo branch show [BRANCH] [OPTIONS]
+
+DESCRIPTION
+  Display detailed information about a specific branch including tip commit,
+  ahead/behind counts, upstream tracking, and branch state.
+
+OPTIONS
+  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
+  --json                          Output as JSON for automation
+
+ARGUMENTS
+  BRANCH                          Branch name (default: current branch)
+
+EXAMPLES
+  ah repo branch show
+  ah repo branch show main
+  ah repo branch show feature/auth --json
+```
+
+##### ah repo branch create
+
+```text
+ah repo branch create <NAME> [OPTIONS]
+
+DESCRIPTION
+  Create a new branch. Validates the branch name against VCS rules and checks
+  for protected branch patterns.
+
+OPTIONS
+  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
+  --from <REF>                    Base branch or commit to create from (default: current branch)
+  -c, --checkout                  Checkout the new branch after creation
+  --json                          Output as JSON for automation
+
+ARGUMENTS
+  NAME                            Name of the new branch
+
+EXAMPLES
+  ah repo branch create feature/new-ui
+  ah repo branch create hotfix/bug-123 --from main --checkout
+  ah repo branch create experiment --from v1.2.0
+```
+
+##### ah repo branch delete
+
+```text
+ah repo branch delete <BRANCH>... [OPTIONS]
+
+DESCRIPTION
+  Delete one or more branches. Prompts for confirmation unless --yes is specified.
+  Protected branches require --force to delete.
+
+OPTIONS
+  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
+  -f, --force                     Force deletion even if the branch has unmerged changes
+  --remote                        Also delete the remote branch (requires push access)
+  -y, --yes                       Skip confirmation prompt
+  --json                          Output as JSON for automation
+
+ARGUMENTS
+  BRANCH                          Branch name(s) to delete (can specify multiple)
+
+EXAMPLES
+  ah repo branch delete old-feature
+  ah repo branch delete feature/done bugfix/fixed --yes
+  ah repo branch delete main --force  # Delete protected branch
+```
+
+##### ah repo branch switch
+
+```text
+ah repo branch switch <BRANCH> [OPTIONS]
+
+DESCRIPTION
+  Switch to a different branch. Warns if there are uncommitted changes that may
+  be affected by the switch.
+
+OPTIONS
+  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
+  -c, --create                    Create the branch if it doesn't exist
+  --json                          Output as JSON for automation
+
+ARGUMENTS
+  BRANCH                          Branch name to switch to
+
+EXAMPLES
+  ah repo branch switch main
+  ah repo branch switch feature/new --create
+  ah repo branch switch develop -C ~/projects/myapp
+```
+
+##### ah repo branch rename
+
+```text
+ah repo branch rename <OLD_NAME> [NEW_NAME] [OPTIONS]
+
+DESCRIPTION
+  Rename a branch. If only one name is provided, renames the current branch to that name.
+
+OPTIONS
+  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
+  --json                          Output as JSON for automation
+
+ARGUMENTS
+  OLD_NAME                        Current branch name (or new name if renaming current branch)
+  NEW_NAME                        New branch name (optional if renaming current branch)
+
+EXAMPLES
+  ah repo branch rename new-name           # Rename current branch
+  ah repo branch rename old-branch new-branch
+  ah repo branch rename feature/wip feature/complete
+```
+
+##### ah repo branch cleanup
+
+```text
+ah repo branch cleanup [OPTIONS]
+
+DESCRIPTION
+  Clean up merged or stale branches. Shows a summary of branches to delete and
+  requires confirmation unless --yes is specified. Protected and current branches
+  are never deleted.
+
+OPTIONS
+  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
+  --merged                        Delete branches that have been merged into the default branch
+  --stale-days <DAYS>             Delete branches not updated in N days
+  --dry-run                       Show what would be deleted without actually deleting
+  -y, --yes                       Skip confirmation prompt
+  --json                          Output as JSON for automation
+
+EXAMPLES
+  ah repo branch cleanup --merged
+  ah repo branch cleanup --stale-days 60
+  ah repo branch cleanup --merged --stale-days 30 --dry-run
+  ah repo branch cleanup --merged --yes
+```
+
+At least one of `--merged` or `--stale-days` must be specified. The `--dry-run` option is recommended for previewing which branches would be deleted before committing to the cleanup.
+
 #### ah workspace list
 
 ```text

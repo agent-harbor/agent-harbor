@@ -800,6 +800,24 @@ impl RepositoryRegistry {
         }
     }
 
+    /// Get repository by exact name match.
+    ///
+    /// Names are case-sensitive and must match exactly. This is useful for
+    /// CLI commands where users can specify a repository by name instead of path.
+    pub async fn get_by_name(&self, name: &str) -> Result<Option<RepositoryInfo>> {
+        // Load from database (names are not cached by index since they may not be unique)
+        let store = RepositoryCatalogStore::new(self.db.pool(), &self.tenant);
+        let record = store.get_by_name(name).await?;
+
+        if let Some(record) = record {
+            let info = self.record_to_info(&record).await?;
+            self.update_cache(&info);
+            Ok(Some(info))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Add a new repository to the catalog.
     ///
     /// If a repository with the same ID already exists, returns an error.
@@ -1482,6 +1500,42 @@ mod tests {
         let retrieved = retrieved.unwrap();
         assert_eq!(retrieved.id, "test-repo-2");
         assert_eq!(retrieved.name, "Test Repo 2");
+    }
+
+    #[tokio::test]
+    async fn test_registry_add_and_get_by_name() {
+        let db = Database::open_in_memory().expect("Failed to create database");
+        let registry =
+            RepositoryRegistry::with_default_config(db).expect("Failed to create registry");
+
+        let repo = RepositoryInfo::new(
+            "test-repo-name".to_string(),
+            "My Special Repo".to_string(),
+            PathBuf::from("/test/special-repo"),
+            VcsType::Git,
+        );
+
+        registry.add(repo).await.expect("Failed to add repo");
+
+        // Get by name
+        let retrieved = registry
+            .get_by_name("My Special Repo")
+            .await
+            .expect("Failed to get repo by name");
+        assert!(retrieved.is_some());
+
+        let retrieved = retrieved.unwrap();
+        assert_eq!(retrieved.id, "test-repo-name");
+        assert_eq!(retrieved.name, "My Special Repo");
+        assert_eq!(retrieved.path, PathBuf::from("/test/special-repo"));
+
+        // Non-existent name should return None
+        let not_found = registry.get_by_name("Nonexistent Repo").await.expect("Failed to query");
+        assert!(not_found.is_none());
+
+        // Partial match should not work (exact match only)
+        let partial = registry.get_by_name("My Special").await.expect("Failed to query");
+        assert!(partial.is_none());
     }
 
     #[tokio::test]
