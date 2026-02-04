@@ -14,6 +14,11 @@
 //! 2. Actually spawns the process as a child (without terminal attachment)
 //! 3. Tracks the spawned process for cleanup
 //!
+//! When `open_window` is called with `WindowOptions::init_command`, this multiplexer
+//! also spawns that initial command as the "first pane" in the new window. This is
+//! required for exercising code paths that use `init_command` (for example, to inject
+//! environment variables at pane creation time in real multiplexers like tmux).
+//!
 //! This enables testing the full event flow:
 //! ```text
 //! LocalTaskManager → MockMultiplexer.split_pane(cmd) → spawn(cmd)
@@ -93,16 +98,32 @@ impl MockMultiplexer {
     ///
     /// The command is executed via `sh -c` to support shell syntax
     /// (pipes, environment variables, etc.)
-    fn spawn_command(cmd: &str) -> Result<Child, std::io::Error> {
+    fn spawn_command(
+        cmd: &str,
+        cwd: Option<&std::path::Path>,
+        env: Option<&[(String, String)]>,
+    ) -> Result<Child, std::io::Error> {
         info!("MockMultiplexer: spawning command: {}", cmd);
 
-        std::process::Command::new("sh")
+        let mut command = std::process::Command::new("sh");
+        command
             .arg("-c")
             .arg(cmd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit()) // Temporarily inherit stderr for debugging
-            .spawn()
+            .stderr(std::process::Stdio::inherit()); // Temporarily inherit stderr for debugging
+
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+
+        if let Some(env) = env {
+            for (key, value) in env {
+                command.env(key, value);
+            }
+        }
+
+        command.spawn()
     }
 }
 
@@ -138,13 +159,53 @@ impl Multiplexer for MockMultiplexer {
     }
 
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
-        let mut state = self.state.lock().unwrap();
-        let window_id = format!("mock-window-{}", state.next_window_id);
-        state.next_window_id += 1;
-        state.windows.push(window_id.clone());
+        let init_command = opts.init_command.map(str::to_string);
+        let cwd = opts.cwd.map(|p| p.to_path_buf());
+        let env = opts.env.map(|pairs| {
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<Vec<_>>()
+        });
 
-        let title = opts.title.unwrap_or("untitled");
-        state.commands.push(format!("open_window(title={})", title));
+        let (window_id, title) = {
+            let mut state = self.state.lock().unwrap();
+            let window_id = format!("mock-window-{}", state.next_window_id);
+            state.next_window_id += 1;
+            state.windows.push(window_id.clone());
+            // Simulate that each window starts with a single pane.
+            state.panes.push(window_id.clone());
+
+            let title = opts.title.unwrap_or("untitled");
+            state.commands.push(format!(
+                "open_window(title={}, init_cmd={})",
+                title,
+                opts.init_command.unwrap_or("")
+            ));
+
+            (window_id, title.to_string())
+        };
+
+        if let Some(command) = init_command.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            match Self::spawn_command(command, cwd.as_deref(), env.as_deref()) {
+                Ok(child) => {
+                    info!(
+                        "MockMultiplexer: spawned init_command process {} for window {} ({})",
+                        child.id(),
+                        window_id,
+                        title
+                    );
+                    let mut state = self.state.lock().unwrap();
+                    state.processes.insert(window_id.clone(), child);
+                }
+                Err(e) => {
+                    warn!(
+                        "MockMultiplexer: failed to spawn init_command '{}' for window {}: {}",
+                        command, window_id, e
+                    );
+                }
+            }
+        }
 
         Ok(window_id)
     }
@@ -170,7 +231,7 @@ impl Multiplexer for MockMultiplexer {
         // This enables testing the full event flow from spawned agents
         if let Some(command) = initial_cmd {
             if !command.is_empty() {
-                match Self::spawn_command(command) {
+                match Self::spawn_command(command, None, None) {
                     Ok(child) => {
                         info!(
                             "MockMultiplexer: spawned process {} for pane {}",

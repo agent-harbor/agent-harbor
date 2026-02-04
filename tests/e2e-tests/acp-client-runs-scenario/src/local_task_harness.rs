@@ -42,10 +42,91 @@ use ah_mux_core::SplitMode;
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
+
+fn is_git_repo(path: &Path) -> bool {
+    Command::new("git")
+        .args(["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
+    if is_git_repo(path) {
+        return Ok(());
+    }
+
+    let init = Command::new("git")
+        .args(["init"])
+        .current_dir(path)
+        .output()
+        .context("Failed to run git init")?;
+    if !init.status.success() {
+        anyhow::bail!(
+            "git init failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+    }
+
+    // Use local config so tests don't depend on user/global git config.
+    Command::new("git")
+        .args(["config", "user.email", "test@test.local"])
+        .current_dir(path)
+        .output()
+        .context("Failed to set git user.email")?;
+    Command::new("git")
+        .args(["config", "user.name", "Test User"])
+        .current_dir(path)
+        .output()
+        .context("Failed to set git user.name")?;
+
+    // Avoid failures when user has global commit signing enabled.
+    Command::new("git")
+        .args(["config", "commit.gpgsign", "false"])
+        .current_dir(path)
+        .output()
+        .context("Failed to disable git commit signing")?;
+
+    std::fs::write(path.join("README.md"), "# Test Repository\n")
+        .context("Failed to write README.md")?;
+
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(path)
+        .output()
+        .context("Failed to stage initial files")?;
+
+    let commit = Command::new("git")
+        .args(["-c", "commit.gpgsign=false", "commit", "-m", "Initial commit"])
+        .current_dir(path)
+        .output()
+        .context("Failed to run git commit")?;
+    if !commit.status.success() {
+        anyhow::bail!(
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit.stderr)
+        );
+    }
+
+    let branch = Command::new("git")
+        .args(["branch", "-M", "main"])
+        .current_dir(path)
+        .output()
+        .context("Failed to rename branch to main")?;
+    if !branch.status.success() {
+        anyhow::bail!(
+            "git branch -M main failed: {}",
+            String::from_utf8_lossy(&branch.stderr)
+        );
+    }
+
+    Ok(())
+}
 
 /// LocalTaskManager harness implementation.
 ///
@@ -139,8 +220,7 @@ impl LocalTaskHarness {
         };
 
         // Create LocalTaskManager so we can measure setup time separately from launch.
-        let task_manager = GenericLocalTaskManager::new(config, multiplexer)
-            .await
+        let task_manager = GenericLocalTaskManager::new(config, multiplexer, None)
             .context("Failed to create LocalTaskManager")?;
         info!(
             elapsed_ms = launch_start.elapsed().as_millis(),
@@ -583,6 +663,13 @@ impl LocalTaskHarnessBuilder {
             .working_dir
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
+        ensure_minimal_git_repo(&working_dir).with_context(|| {
+            format!(
+                "Failed to initialize minimal git repository in working_dir={}",
+                working_dir.display()
+            )
+        })?;
+
         Ok(LocalTaskHarness::new(
             scenario,
             self.scenario_path,
@@ -640,7 +727,7 @@ mod tests {
             config_file: None,
             mcp_config_path: None,
         };
-        let result = GenericLocalTaskManager::new(config, mux).await;
+        let result = GenericLocalTaskManager::new(config, mux, None);
 
         assert!(
             result.is_ok(),

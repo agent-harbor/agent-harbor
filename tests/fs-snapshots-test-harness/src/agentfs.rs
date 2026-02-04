@@ -186,6 +186,21 @@ impl FuseHarness {
             }
         }
 
+        // `allow_other` requires `user_allow_other` to be set in `/etc/fuse.conf` on many
+        // Linux runners. Default to single-user mounts unless explicitly requested.
+        let allow_other = std::env::var("AGENTFS_FUSE_ALLOW_OTHER")
+            .ok()
+            .map(|value| {
+                let value = value.trim().to_ascii_lowercase();
+                !(value.is_empty() || value == "0" || value == "false" || value == "no")
+            })
+            .unwrap_or(false);
+
+        // fuser enforces that `AutoUnmount` requires `AllowOther` or `AllowRoot`. When we're
+        // not using `allow_other`, default to `allow_root` so we can keep auto-unmount enabled
+        // without forcing `allow_other` on platforms where it's disallowed.
+        let allow_root = !allow_other;
+
         let request = AgentfsFuseMountRequest {
             mount_point: self
                 .mount_point
@@ -195,8 +210,8 @@ impl FuseHarness {
                 .to_vec(),
             uid: unsafe { libc::geteuid() },
             gid: unsafe { libc::getegid() },
-            allow_other: true,
-            allow_root: false,
+            allow_other,
+            allow_root,
             auto_unmount: true,
             writeback_cache: false,
             mount_timeout_ms: 15_000,

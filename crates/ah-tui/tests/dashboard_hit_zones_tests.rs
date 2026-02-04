@@ -61,6 +61,7 @@ fn make_task_vm(id: &str) -> TaskExecutionViewModel {
         task,
         title: "Task".to_string(),
         metadata,
+        info: Default::default(),
         height: 5,
         card_type: TaskCardType::Active {
             activity_entries: vec![],
@@ -115,6 +116,7 @@ fn make_arena_task_vm(id: &str) -> TaskExecutionViewModel {
         task,
         title: "Arena: Claude Opus vs GPT-5".to_string(),
         metadata,
+        info: Default::default(),
         height: 5,
         card_type: TaskCardType::Active {
             activity_entries: vec![],

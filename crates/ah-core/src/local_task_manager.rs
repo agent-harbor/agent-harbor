@@ -839,33 +839,20 @@ where
 
         let base_task_id = params.task_id().to_string();
 
-        // Use the repository path from the starting point if available.
-        // This allows tasks to be launched in a different repository than where the TUI was started.
-        // For FilesystemSnapshot or when no repository is specified, fall back to the process cwd.
-        let starting_dir = {
-            let repo_path = params.repository();
-            let process_cwd =
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-
-            if repo_path.is_empty() {
-                tracing::debug!(
-                    "No repository path in starting point, using process cwd: {}",
-                    process_cwd.display()
-                );
-                process_cwd
-            } else {
-                let repo_dir = std::path::PathBuf::from(repo_path);
-                if repo_dir != process_cwd {
-                    tracing::info!(
-                        "Task will execute in selected repository '{}' (different from TUI start directory '{}')",
-                        repo_dir.display(),
-                        process_cwd.display()
-                    );
+        let process_cwd =
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let current_dir = match params.starting_point() {
+            crate::task_manager::StartingPoint::RepositoryBranch { repository, .. }
+            | crate::task_manager::StartingPoint::RepositoryCommit { repository, .. } => {
+                let repo_dir = std::path::PathBuf::from(repository);
+                if repo_dir.is_dir() {
+                    repo_dir
+                } else {
+                    process_cwd.clone()
                 }
-                repo_dir
             }
+            crate::task_manager::StartingPoint::FilesystemSnapshot { .. } => process_cwd.clone(),
         };
-
         tracing::info!(
             "Using base task ID: {}, starting directory: {}",
             base_task_id,
@@ -1645,7 +1632,20 @@ where
 
     fn launch_commands(&self, params: &TaskLaunchParams) -> Vec<TaskLaunchCommand> {
         let base_task_id = params.task_id().to_string();
-        let current_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let process_cwd =
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let current_dir = match params.starting_point() {
+            crate::task_manager::StartingPoint::RepositoryBranch { repository, .. }
+            | crate::task_manager::StartingPoint::RepositoryCommit { repository, .. } => {
+                let repo_dir = std::path::PathBuf::from(repository);
+                if repo_dir.is_dir() {
+                    repo_dir
+                } else {
+                    process_cwd.clone()
+                }
+            }
+            crate::task_manager::StartingPoint::FilesystemSnapshot { .. } => process_cwd.clone(),
+        };
 
         let (_working_copy_mode, snapshot_id) = match params.starting_point() {
             crate::task_manager::StartingPoint::RepositoryBranch { .. } => {
@@ -2300,6 +2300,7 @@ mod tests {
         let manager = super::GenericLocalTaskManager::new(
             crate::AgentExecutionConfig {
                 config_file: None,
+                mcp_config_path: None,
                 recording_disabled: false,
             },
             DummyMultiplexer,
@@ -2465,6 +2466,7 @@ mod tests {
         let manager = super::GenericLocalTaskManager::new(
             crate::AgentExecutionConfig {
                 config_file: None,
+                mcp_config_path: None,
                 recording_disabled: false,
             },
             mux.clone(),
@@ -2613,6 +2615,7 @@ mod tests {
         let manager = super::GenericLocalTaskManager::new(
             crate::AgentExecutionConfig {
                 config_file: None,
+                mcp_config_path: None,
                 recording_disabled: false,
             },
             FailingSplitMux,
@@ -2774,6 +2777,7 @@ mod tests {
         let manager = super::GenericLocalTaskManager::new(
             crate::AgentExecutionConfig {
                 config_file: None,
+                mcp_config_path: None,
                 recording_disabled: false,
             },
             mux,
