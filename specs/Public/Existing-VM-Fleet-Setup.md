@@ -8,7 +8,7 @@ The design addresses four orthogonal concerns:
 
 1. **SSH Remote Execution** — a reusable abstraction for running commands on remote hosts.
 2. **VM Provisioning Recipe** — idempotent setup of any VM as a fleet worker.
-3. **Source Sync + Remote Build** — transferring a working copy to VMs and building from source.
+3. **Mutagen Sync + Remote Build** — continuous sync via Mutagen and building from source on VMs.
 4. **Fleet Orchestrator** — end-to-end coordination of setup, sync, build, and test across a fleet.
 
 Milestones tracking implementation progress are in [Multi-OS-Testing.status.md](Multi-OS-Testing.status.md) (M5A–M5H).
@@ -24,7 +24,7 @@ In practice, developers and CI environments often have **pre-existing VMs** — 
 ```
 ah-fleet-orchestrator (M5F–M5G)
   ├── ah-vm-provision   (M5B–M5C)
-  ├── ah-source-sync    (M5D–M5E)
+  ├── ah-mutagen-sync   (M5D–M5E)
   └── ah-remote-exec    (M5A)
         └── ah-domain-types, ah-config-types
 ```
@@ -223,54 +223,73 @@ ah-vm-provision setup --host linux-vm --step nix-install
 
 ---
 
-## 3. Source Sync + Remote Build (`ah-source-sync`)
+## 3. Mutagen Sync + Remote Build (`ah-mutagen-sync`)
 
 ### Purpose
 
-Synchronize the current working copy (or a specific git ref) to remote VMs and execute builds, enabling a fast development iteration loop.
+Keep the working copy continuously synchronized to remote VMs using [Mutagen](https://mutagen.io/), enabling a fast development iteration loop. Mutagen is the production sync mechanism for the fleet, providing bi-directional sync with conflict detection.
 
-### Source Sync
+### Mutagen Sync
 
-#### rsync Mode (Default)
+#### How It Works
 
-Uses rsync over SSH to transfer the working directory to the remote VM:
+Mutagen runs as a daemon that continuously watches for file changes and syncs them to remote VMs over SSH:
 
-```bash
-rsync -az --delete \
-  --filter=':- .gitignore' \
-  --exclude='target/' --exclude='node_modules/' --exclude='.git/' \
-  -e "ssh -p <port> -i <key> -o ControlPath=<socket>" \
-  ./ <user>@<host>:<workspace>/
+1. **Start**: `mutagen project start` begins syncing based on `mutagen.yml` configuration.
+2. **Continuous sync**: File changes are detected and transferred automatically.
+3. **Flush**: Before builds, `mutagen project flush` ensures all pending changes are synced.
+4. **Status**: `mutagen project list` shows sync status and any conflicts.
+5. **Terminate**: `mutagen project terminate` stops the sync daemon.
+
+#### Generated Configuration
+
+The `ah-mutagen-sync` crate generates a `mutagen.yml` from the fleet configuration:
+
+```yaml
+sync:
+  linux-vm:
+    alpha: '.'
+    beta: 'user@linux-vm:~/workspace/agent-harbor'
+    mode: 'two-way-resolved'
+    ignore:
+      paths:
+        - '.git/'
+        - 'target/'
+        - 'node_modules/'
+        - 'result/'
+
+  macos-vm:
+    alpha: '.'
+    beta: 'user@macos-vm:~/workspace/agent-harbor'
+    mode: 'two-way-resolved'
+    ignore:
+      paths:
+        - '.git/'
+        - 'target/'
+        - 'node_modules/'
+        - 'result/'
+
+  windows-vm:
+    alpha: '.'
+    beta: "user@windows-vm:C:\\workspace\\agent-harbor"
+    mode: 'two-way-resolved'
+    ignore:
+      paths:
+        - '.git/'
+        - 'target/'
+        - 'node_modules/'
+        - 'result/'
 ```
 
-Key flags:
+#### Per-OS Path Mapping
 
-- `--filter=':- .gitignore'` — respects `.gitignore` patterns, avoiding transfer of build artifacts and dependencies.
-- `--delete` — ensures the remote workspace is an exact mirror of local state (critical for reproducible builds).
-- Additional excludes configurable via TOML config and CLI flags.
-- ControlMaster socket reuse for SSH transport (from `ah-remote-exec`).
+| OS      | Default Remote Path      |
+| ------- | ------------------------ |
+| Linux   | `~/workspace/<project>`  |
+| macOS   | `~/workspace/<project>`  |
+| Windows | `C:\workspace\<project>` |
 
-#### git-ref Mode (CI)
-
-For CI workflows where a clean checkout is preferred:
-
-1. Push the current branch/tag to a remote accessible by the VM.
-2. SSH to the VM and run `git clone` or `git fetch + checkout`.
-
-This mode is useful when the local working directory has uncommitted changes that should not be included.
-
-### Why rsync, Not Mutagen?
-
-The [Multi-OS Testing](Multi-OS-Testing.md) spec (M6/M8) defines Mutagen for **continuous bi-directional sync** during coding sessions. rsync here serves a different purpose: **one-shot source transfer** before a build. The distinction:
-
-| Aspect    | rsync (M5D)                                 | Mutagen (M6/M8)                        |
-| --------- | ------------------------------------------- | -------------------------------------- |
-| Direction | One-way (local → remote)                    | Bi-directional                         |
-| Trigger   | Explicit CLI invocation                     | Continuous daemon                      |
-| Use case  | Development iteration (sync + build + test) | Live coding session sync               |
-| State     | Stateless                                   | Session-based with conflict resolution |
-
-Both are needed; they serve complementary workflows.
+Paths are configurable per-host in the fleet TOML configuration.
 
 ### Remote Build
 
@@ -295,17 +314,20 @@ Build profiles are configurable per-host via TOML config, allowing overrides for
 ### CLI
 
 ```bash
-# Sync working directory to a VM
-ah-source-sync sync --host linux-vm --config fleet.toml
+# Start Mutagen sync to all VMs in the fleet
+ah-mutagen-sync start --config fleet.toml
 
-# Sync and build
-ah-source-sync build --host linux-vm --config fleet.toml
+# Check sync status
+ah-mutagen-sync status --config fleet.toml
 
-# Sync a specific git ref
-ah-source-sync sync --host linux-vm --git-ref feature-branch
+# Flush (ensure all changes synced) before a build
+ah-mutagen-sync flush --config fleet.toml
 
-# Dry-run (report what would be synced)
-ah-source-sync sync --host linux-vm --dry-run
+# Flush and build on a specific VM
+ah-mutagen-sync build --host linux-vm --config fleet.toml
+
+# Stop the Mutagen sync daemon
+ah-mutagen-sync stop --config fleet.toml
 ```
 
 ---
@@ -324,7 +346,7 @@ End-to-end coordination of provisioning, syncing, building, and testing across a
   │                                                      │
   │  1. Connect to all VMs (parallel SSH reachability)   │
   │  2. Provision if --provision (parallel per-VM)       │
-  │  3. Sync working copy (parallel rsync per-VM)        │
+  │  3. Start/flush Mutagen sync to all VMs              │
   │  4. Build on all VMs (parallel per-VM)               │
   │  5. Run tests on selected VMs (parallel per-VM)      │
   │  6. Aggregate results + collect logs                 │
