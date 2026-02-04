@@ -1,4 +1,4 @@
-1826
+1843
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -114,6 +114,7 @@ EBUSY
 ECONNREFUSED
 EDQUOT
 EEXIST
+EFGH
 EINTR
 EINVAL
 EISDIR
@@ -187,6 +188,7 @@ Helicone
 Hgxtdr
 IDOR
 IFCHR
+IJKL
 INSTALLASSISTANT
 INVAL
 IPBT
@@ -209,6 +211,7 @@ Karabiner
 Kata
 Kauth
 Kbps
+Keygrip
 Khaos
 Kilian
 Kojima
@@ -225,6 +228,7 @@ Lume
 Lume's
 MAGICLINKS
 MILLIS
+MNOP
 MSDOS
 MSIX
 MSRV
@@ -312,6 +316,7 @@ Powerline
 Prodisup
 Proxyman
 QCOW
+QRST
 QUIC
 QXFE
 Quarkus
@@ -424,6 +429,7 @@ UNSANDBOXED
 URIs
 USERPROFILE
 USEVFORK
+UVWX
 Uipc
 Unikernel
 Unikernels
@@ -454,6 +460,7 @@ WFVM
 WRONLY
 WSIM
 WWDC
+WXYZ
 Wayland
 Weaveworks
 Winspool
@@ -501,6 +508,7 @@ appname
 argmin
 argparse
 args
+argstr
 asar
 asciinema
 astropy
@@ -967,6 +975,7 @@ isoformat
 isort
 isysroot
 iterm
+iyvspccffws
 jcja
 jcmd
 jefzda
@@ -986,6 +995,7 @@ kevent
 kevents
 kexec
 kexts
+keygrip
 keyid
 keymap
 keypair
@@ -1005,6 +1015,7 @@ kubernetes
 kupk
 kvmtool
 kwargs
+kybf
 lackeyjb
 landlock
 last_line
@@ -1019,7 +1030,9 @@ libagentfs
 libah
 libattr
 libc
+libcrypto
 libfuse
+libgcc
 libiconv
 libmyfs
 libproc
@@ -1166,6 +1179,7 @@ newwin
 newword
 nexe
 nextest
+nfpm
 nftables
 nixbld
 nixfmt
@@ -1176,6 +1190,7 @@ nmap
 noauto
 nocancel
 nocapture
+noconfirm
 nodev
 noexec
 nographic
@@ -1208,6 +1223,7 @@ numtide
 nvim
 nvram
 objc
+objdump
 objid
 ogsr
 oldpath
@@ -1263,6 +1279,7 @@ pids
 pidstats
 piggymetrics
 pijul
+pinentry
 pipefail
 pipewire
 pipx

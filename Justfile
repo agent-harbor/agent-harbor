@@ -186,6 +186,88 @@ ci-backstore-macos:
     just check
     cargo nextest run -p agentfs-backstore-macos
 
+# ============================================================================
+# Nix Package Installation Testing
+# ============================================================================
+# Test Nix package installation across multiple Linux distributions
+# See tests/nix-install-test/README.md for details
+
+# Test Nix installation using docker-test.sh with any args
+# Examples:
+#   just test-nix-install all                    # Test all 14 default distros (batch mode)
+#   just test-nix-install --watch                # Watch all distros with live updates
+#   just test-nix-install --watch fedora:41      # Watch specific distro
+#   just test-nix-install --clean --watch fedora:41  # Clean cache, then watch
+#   just test-nix-install --cache-packages all   # Cache packages for faster reruns
+#   just test-nix-install list                   # List available distros
+# Default runs: all (batch mode with all 14 default distros)
+test-nix-install +ARGS="all":
+    {{root-dir}}/tests/nix-install-test/docker-test.sh {{ARGS}}
+
+# List available distros for Nix installation testing
+test-nix-install-list:
+    {{root-dir}}/tests/nix-install-test/docker-test.sh list
+
+# Update install.nix with current store path for the local system
+# This updates the default path for the current architecture (or sets to null if not built)
+test-nix-install-update:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    INSTALL_NIX="{{root-dir}}/tests/nix-install-test/install.nix"
+    echo "Building .#ah and extracting store path..."
+    STORE_PATH=$(nix build .#ah --print-out-paths 2>/dev/null | head -1 || echo "")
+    if [[ -z "$STORE_PATH" ]]; then
+        echo "Warning: No store path available (package not built yet)"
+        STORE_PATH="null"
+    else
+        echo "Found store path: $STORE_PATH"
+        # Escape for sed
+        STORE_PATH="\"${STORE_PATH}\""
+    fi
+
+    # Detect system and determine which param to update
+    SYSTEM=$(nix eval --impure --expr 'builtins.currentSystem' 2>/dev/null || echo "unknown")
+    case "$SYSTEM" in
+        x86_64-linux)
+            PARAM="x86_64_linux_path"
+            ;;
+        aarch64-linux)
+            PARAM="aarch64_linux_path"
+            ;;
+        x86_64-darwin)
+            PARAM="x86_64_darwin_path"
+            ;;
+        aarch64-darwin)
+            PARAM="aarch64_darwin_path"
+            ;;
+        *)
+            echo "Warning: Unknown system '$SYSTEM', updating x86_64_linux_path as default"
+            PARAM="x86_64_linux_path"
+            ;;
+    esac
+
+    # Update the install.nix file - replace the default value (null or previous path)
+    # Pattern: param ? "..." or param ? null
+    sed -i -E "s|, ${PARAM} \? (\"[^\"]*\"|null)|, ${PARAM} ? ${STORE_PATH}|" "$INSTALL_NIX"
+
+    echo "Updated $PARAM in $INSTALL_NIX"
+    echo "New default: ${STORE_PATH}"
+
+    # Show git diff
+    git diff --no-color "$INSTALL_NIX" 2>/dev/null || true
+
+# Reset all store paths to null in install.nix (useful before releases)
+test-nix-install-reset:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    INSTALL_NIX="{{root-dir}}/tests/nix-install-test/install.nix"
+    for param in x86_64_linux_path aarch64_linux_path x86_64_darwin_path aarch64_darwin_path; do
+        sed -i -E "s|, ${param} \? (\"[^\"]*\"|null)|, ${param} ? null|" "$INSTALL_NIX"
+    done
+    echo "Reset all store paths to null in $INSTALL_NIX"
+    git diff --no-color "$INSTALL_NIX" 2>/dev/null || true
+
+
 [doc('Run a command to clean the repository of untracked files')]
 clean:
   git clean -fdx \
