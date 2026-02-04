@@ -1,0 +1,162 @@
+#+TITLE: AgentFS Coding Benchmarks Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Document how to run `just bench-agentfs-coding` and interpret outputs; decide whether to include `ah agent start` in-scope; consider wiring a fast smoke path into CI (keep longer perf runs manual/nightly)
+  :last_updated: 2026-02-04
+  :current_milestone: M3
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Replace the PR233-style low-level benchmarks and workaround-heavy fixes with a clean, high-level benchmark suite that exercises real user flows (ah agent sandbox / ah agent start). Port or re-implement only the minimal useful pieces on top of main now that the underlying issue is addressed (branch directory architecture work tracked as PR267).
+  :related_specs: [[file:AgentFS-Core-Testing.md][AgentFS-Core-Testing.md]], [[file:AgentFS.md][AgentFS.md]], [[file:Branch-Directory-Architecture.md][Branch-Directory-Architecture.md]], [[file:../CLI.md][CLI.md]], [[file:../MVP.status.md][MVP.status.md]]
+  :END:
+
+  A senior review of PR233 called out that the branch addressed real AgentFS issues,
+  but did so via poor workarounds (e.g., disabling kernel caches, moving locking to
+  user space). The benchmark design was also criticized for exercising low-level
+  APIs via a bespoke Rust program instead of higher-level interfaces that users
+  actually run.
+
+  This initiative restarts the effort on top of main. The goal is to:
+
+  - Build benchmarks around real CLI workflows (not bespoke low-level harnesses).
+  - Avoid workarounds that trade correctness/performance for superficial wins.
+  - Re-introduce only minimal, well-motivated primitives (like reflink) when they
+    are necessary and correctly implemented.
+
+* Milestones
+
+** M0: Reset Plan + Baseline Validation
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Create restart branch (coding-benchmarks-v2) on top of origin/main
+    - [X] Create this status file and begin milestone tracking
+    - [X] Record constraints from PR233 review and translate them into explicit "do not do" rules for this effort
+    - [X] Identify the PR267 root cause/fix (kernel VFS cache correctness) *in the codebase* and confirm there is a regression test
+    - [X] Decide the benchmark harness entrypoint and a stable results format (JSON schema + storage location)
+    - [X] Identify minimal port candidates from the prior effort (reflink, etc.) with file-level mapping
+
+*** Verification
+    - test_name: just lint-status-files
+      description: Status file linting passes (structure + properties).
+      status: pending
+
+*** Implementation Details
+    Constraints extracted from PR233 review (to be expanded with concrete links in References):
+    - Do not disable kernel caches as a "fix" for VFS behavior.
+    - Do not move correctness-critical locking from kernel/VFS semantics into ad-hoc user-space locks.
+    - Benchmark high-level, user-facing interfaces (ah CLI flows) rather than bespoke low-level harnesses.
+    - Prefer small, reproducible workloads and structured outputs over large one-off programs.
+
+    PR267 context (as fetched via `git fetch origin pull/267/head:pr-267`):
+    - Root cause: PID-based branching conflicts with Linux kernel VFS caching (dentry/page cache
+      keys don’t include calling process identity), leading to incorrect branch visibility.
+    - Fix: Branch Directory Architecture with `/branches/<id>/...` paths + sandbox integration for
+      branch confinement, plus kernel cache correctness tests.
+    - Regression coverage: `crates/agentfs/tests/branch_integration_tests.rs` (see M13 tests).
+
+    Benchmark harness decision:
+    - Entrypoint: `just bench-agentfs-coding` (new) that wraps `ah agent sandbox`.
+    - Workload: a small, representative command executed in sandbox (e.g., `cargo check` of a tiny fixture),
+      with a warm-up run + N measured runs.
+    - Output: JSONL (`results.jsonl`) + `summary.json`, written under `logs/agentfs-coding-bench-<timestamp>/`
+      (mirrors existing `scripts/test-fuse-performance.sh` patterns).
+
+    Minimal port mapping (PR233 → this initiative):
+    - Do not port:
+      - PR233 benchmark harness (`workspace_bench`) and supporting `bench/workspacebench/*` docs/scripts.
+      - PR233 workaround changes like "Disable FUSE entry caching" (review feedback explicitly calls this out as a poor fix strategy).
+    - Already present on origin/main (no port required):
+      - Reflink primitives exist in AgentFS core (`crates/agentfs-core/src/vfs.rs`).
+      - macOS backstore has clonefile-based reflink (`crates/agentfs-backstore-macos/src/lib.rs`).
+    - Candidate follow-up (evaluate separately; not required for benchmark restart):
+      - PR233 fix mapping FUSE request TID → TGID in `agentfs-fuse-host` (helps multithreaded clients share identity).
+
+*** Key Source Files
+    - specs/Public/AgentFS/AgentFS-Core-Testing.md - Mentions performance baselines and benchmark expectations
+    - specs/Public/AgentFS/Branch-Directory-Architecture.md - PR267 design rationale (kernel cache correctness)
+    - crates/agentfs-proto/src/messages.rs - Protocol mentions options like require_reflink
+    - crates/agentfs-backstore-macos/src/lib.rs - Existing APFS clonefile-based reflink implementation (reference for portability)
+    - crates/agentfs/tests/branch_integration_tests.rs - Branch directory + kernel cache integration coverage
+    - crates/agentfs-core/src/vfs.rs - Reflink probing and clone implementation for copy-up paths
+
+*** Outstanding Tasks
+    - [ ] Decide whether the benchmark should include `ah agent start` measurements (optional; requires agent/LLM setup)
+
+** M1: Benchmark Harness (High-Level CLI Flows)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Add a `just bench-agentfs-coding` (or similar) entrypoint that runs a fast benchmark suite locally
+    - [X] Implement a minimal workload that exercises a realistic flow via `ah agent sandbox` (warm-up + measured runs)
+    - [X] Emit structured results (JSON) with stable fields suitable for CI comparison and local debugging
+
+*** Verification
+    - test_name: e2e_agentfs_coding_benchmark_smoke
+      file: crates/ah-cli/tests/agentfs_coding_bench_smoke.rs
+      description: Runs the benchmark entrypoint once and validates the results schema.
+      status: passing
+
+*** Implementation Details
+    The initial harness targets `ah agent sandbox` since it does not require external LLM credentials.
+    The benchmark script will:
+    - Run a warm-up invocation (not counted)
+    - Run N measured invocations and record duration + exit status
+    - Emit JSONL results + a summary JSON with basic percentiles
+
+    Implemented:
+    - `scripts/bench-agentfs-coding.sh` (writes `results.jsonl` + `summary.json` under `logs/agentfs-coding-bench-<timestamp>/`)
+    - `just bench-agentfs-coding` recipe invoking the script
+    - Smoke test `e2e_agentfs_coding_benchmark_smoke` validating JSON schema + referenced run log existence
+
+*** Key Source Files
+    - scripts/test-fuse-performance.sh - Pattern for JSONL + summary.json benchmark logs
+    - scripts/test-agentfs-sandbox.sh - Existing harness invoking `ah agent sandbox`
+    - scripts/bench-agentfs-coding.sh - High-level coding benchmark harness (new)
+    - crates/ah-cli/tests/agentfs_coding_bench_smoke.rs - Smoke verification (new)
+
+** M2: Reflink (Clean Port / Re-implementation)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Implement reflink where it is actually needed (e.g., copy-up / snapshotting paths), with correct fallbacks
+    - [ ] Ensure reflink preserves metadata and fails safely when unsupported
+    - [ ] Add tests that validate reflink behavior (clone when supported; fallback otherwise) without requiring privileged setups
+
+*** Verification
+    - test_name: test_reflink_clones_or_falls_back
+      description: Verifies reflink clone semantics when supported and safe fallback when unsupported.
+      status: pending
+
+** M3: CI Integration + Documentation + PR
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Document how to run the benchmark locally and interpret results
+    - [ ] Wire a benchmark smoke test into CI (fast path); keep longer perf runs manual/nightly
+    - [ ] Ensure `just test-rust` and `just lint-rust` pass on Linux
+
+*** Verification
+    - test_name: just test-rust
+      description: Full Rust test suite passes.
+      status: pending
+
+    - test_name: just lint-rust
+      description: Rust lint suite passes.
+      status: pending
+
+* References
+
+  - PR233 (review feedback): [[https://github.com/blocksense-network/agent-harbor/pull/233][https://github.com/blocksense-network/agent-harbor/pull/233]]
+  - PR267 (root-cause fix referenced by PR233 review): [[https://github.com/blocksense-network/agent-harbor/pull/267][https://github.com/blocksense-network/agent-harbor/pull/267]]

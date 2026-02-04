@@ -1762,6 +1762,12 @@ test-agentfs-sandbox:
     cargo build -p ah-cli --features agentfs
     AH_ENABLE_AGENTFS_PROVIDER=1 ./scripts/test-agentfs-sandbox.sh
 
+# AgentFS coding benchmark (high-level `ah agent sandbox`)
+# Writes results under logs/agentfs-coding-bench-<timestamp>/
+bench-agentfs-coding *args:
+    cargo build -p ah-cli
+    ./scripts/bench-agentfs-coding.sh {{args}}
+
 # macOS Approach 1 E2E tests (requires running daemon)
 test-macos-interpose-e2e:
     cargo build -p ah-cli
