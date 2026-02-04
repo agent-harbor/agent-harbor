@@ -136,6 +136,178 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
   - [ ] Path-mapping configuration for upcoming sync/sandbox profiles (align with `Sandbox-Profiles.md`).
   - [ ] Container cleanup/GC utilities to avoid harbor0 congestion across repeated runs.
 
+## M5A–M5H — Existing VM Fleet Setup
+
+**Design Document**: See [`Existing-VM-Fleet-Setup.md`](Existing-VM-Fleet-Setup.md) for the full architecture covering four orthogonal concerns: SSH remote execution, VM provisioning recipes, source sync + remote build, and fleet orchestration.
+
+**Motivation**: Enable multi-OS fleet testing using pre-existing VMs (cloud instances, local VMs, bare-metal machines) without waiting for the Nix/QEMU VM-Recipes pipeline. Developers can point the tooling at any SSH-accessible Linux, macOS, or Windows machine and immediately start iterating on cross-platform builds and tests.
+
+**Dependency Graph**:
+
+```
+M5A (SSH Remote Executor)
+  ├──→ M5B (Nix + Prerequisites) ──→ M5C (Follower Install + Enrollment)
+  ├──→ M5D (Source Sync) ──→ M5E (Remote Build)
+  └──→ M5F (Fleet Orchestrator) ──→ M5G (Test Aggregation) ──→ M5H (E2E + Docs)
+```
+
+M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5F depends on M5A–M5E. M5G extends M5F. M5H is the capstone.
+
+### M5A — SSH Remote Executor Abstraction
+
+- **Deliverables**
+  - New crate `ah-remote-exec` (lib + bin under `crates/`) providing a reusable SSH execution abstraction.
+  - `RemoteHost` config struct: hostname/IP, port, username, authentication method (key file, password via sshpass, SSH agent), OS, tags.
+  - `RemoteSession` with methods: `exec(command, timeout) -> ExecOutput`, `copy_to(local, remote)`, `copy_from(remote, local)`, `is_reachable(timeout)`.
+  - SSH ControlMaster lifecycle management: `start_control_master()` / `stop_control_master()` for persistent multiplexed connections, following the [Multi-OS Testing](Multi-OS-Testing.md) session preflight pattern.
+  - `RemoteExecutor` trait enabling mock implementations for tests.
+  - Retry logic for transient SSH errors (connection refused, reset, timeout, broken pipe, `kex_exchange_identification`), extracted and generalized from `ah-harness-vm::VMInstance::exec()` and `is_transient_ssh_error()`.
+  - Per-OS command dispatch: Linux (`bash -lc`), macOS (`zsh -lc`), Windows (`powershell -NoProfile -Command`).
+  - Config types added to `ah-config-types` for `[[remote-hosts]]` configuration, participating in the config-core precedence chain.
+- **Verification**
+  - [ ] Unit tests: `RemoteHost` config serde round-trip; `AuthMethod` selection logic (key vs password vs agent); per-OS command wrapping.
+  - [ ] Mock tests: `MockRemoteExecutor` returns scripted outputs; timeout and transient-error retry paths exercised; max-attempts boundary verified.
+  - [ ] Integration test (gated by `AH_SSH_TESTS=1`): connect to localhost sshd, execute `echo ready`, verify output; copy file to/from remote.
+  - [ ] ControlMaster test: start control master → verify socket file created → exec reuses connection (single handshake in logs) → stop control master → verify socket removed.
+
+### M5B — VM Provisioning: Nix + Prerequisites
+
+- **Deliverables**
+  - New crate `ah-vm-provision` (lib + bin under `crates/`) providing idempotent VM provisioning over SSH via `ah-remote-exec`.
+  - `OsDetectionStep`: runs `uname -s` (Linux/macOS) or checks for PowerShell (Windows); sets OS-specific flags for subsequent steps.
+  - `NixInstallStep`: installs Nix in multi-user daemon mode via the official installer (`https://nixos.org/nix/install --daemon`); skips if `nix --version` already succeeds; verifies with `nix --version` + `nix-env --version` post-install. Windows deferred (uses native toolchains).
+  - `BuildPrerequisitesStep`: installs git, curl, rsync, and build tools via `nix profile install` (Linux/macOS) or `winget`/existing tools (Windows); skips tools where `--version` already succeeds.
+  - `SshKeySetupStep`: deploys fleet SSH public key to `~/.ssh/authorized_keys` on the remote VM; ensures correct permissions (700/600); skips if key already present.
+  - `WorkspaceSetupStep`: creates standard workspace directories (`~/workspace` on Linux/macOS, `C:\workspace` on Windows); skips if directory exists.
+  - Shell script alternative (`scripts/vm-setup/provision.sh`) for manual provisioning without the Rust tooling.
+  - Structured JSON progress events emitted per step for harness consumption.
+- **Verification**
+  - [ ] Unit tests: OS detection logic for Linux/macOS/Windows; idempotency check (already-installed returns Ok without executing); step ordering validation.
+  - [ ] Mock tests: `MockRemoteExecutor` scripts a full Nix installation sequence; verify correct commands sent in order; verify skip-on-precondition-met.
+  - [ ] Integration test (gated by `AH_VM_PROVISION_TESTS=1`): SSH to a VM, install Nix, verify `nix --version` returns expected output.
+  - [ ] Idempotency test: run provision twice on the same VM; second run reports all steps already satisfied and completes without modifications.
+
+### M5C — VM Provisioning: Follower Install + Fleet Enrollment
+
+- **Deliverables**
+  - Extension of `ah-vm-provision` with additional provisioning steps:
+  - `FollowerInstallStep`: installs `ah-followerd` binary on the remote VM via one of two modes:
+    - **Nix mode**: `nix profile install` from the project flake (reproducible, uses Nix binary cache).
+    - **Binary copy mode**: `scp` the locally pre-built `ah-followerd` binary to the remote VM (fast iteration, no Nix required on target).
+  - `FleetEnrollStep`: runs `ah-followerd --fleet <name> --name <vm-name> --os <os> --tag <tags>` on the remote VM; captures and stores the JSON enrollment record locally.
+  - `ah-vm-provision verify` subcommand: runs all step precondition checks in read-only mode without modifying the VM; reports per-step pass/fail status.
+  - TOML configuration for provisioning targets and options, following config-core precedence.
+- **Verification**
+  - [ ] Mock tests: full provision plan (all steps M5B + M5C) with scripted SSH responses; verify each step invoked in order with correct commands.
+  - [ ] Integration test (gated by `AH_VM_PROVISION_TESTS=1`): provision a real VM end-to-end including follower install and enrollment; verify enrollment record captured.
+  - [ ] Verify-only test: run `ah-vm-provision verify` on a provisioned VM; confirms installed state without modifying VM.
+  - [ ] Binary copy mode test: copy locally-built `ah-followerd` to remote VM; verify it executes and produces enrollment record.
+
+### M5D — Source Sync to Remote VMs
+
+- **Deliverables**
+  - New crate `ah-source-sync` (lib + bin under `crates/`) providing working-copy synchronization to remote VMs.
+  - **rsync mode** (default): syncs working directory over SSH using rsync with:
+    - `--filter=':- .gitignore'` to respect `.gitignore` patterns.
+    - `--delete` to ensure remote mirrors local state exactly.
+    - Configurable additional excludes (`target/`, `node_modules/`, `.git/`, `result/`).
+    - SSH ControlMaster socket reuse (via `ah-remote-exec`).
+    - Progress reporting via rsync's `--info=progress2` parsed into structured events.
+  - **git-ref mode**: pushes a specific git branch/tag to a remote accessible by the VM; SSH to the VM runs `git clone` or `git fetch + checkout`.
+  - `SyncConfig`: configurable excludes, remote workspace path, SSH settings.
+  - `SyncResult`: files transferred count, bytes transferred, duration, any errors.
+  - `--dry-run` mode: reports what would be synced without transferring.
+- **Verification**
+  - [ ] Unit tests: exclude list generation from `.gitignore` + configured excludes; rsync command construction with correct flags; SSH options inclusion.
+  - [ ] Mock tests: `MockRemoteExecutor` verifies rsync invocation with correct flags; progress event parsing from mock output.
+  - [ ] Integration test (gated by `AH_SOURCE_SYNC_TESTS=1`): sync a test directory to a VM; verify files match via `diff -r` on remote.
+  - [ ] Incremental sync test: modify one file locally, re-sync, verify only the changed file transferred (rsync delta efficiency).
+  - [ ] Dry-run test: verify no files transferred but sync report generated correctly.
+
+### M5E — Remote Build Execution
+
+- **Deliverables**
+  - Build execution module in `ah-source-sync` (or standalone crate `ah-remote-build`) providing:
+  - `BuildProfile`: per-OS build configuration:
+    - Linux: `nix develop --command cargo build` (reuses the project's Nix dev shell).
+    - macOS: `nix develop --command cargo build` (same, with Darwin-specific packages resolved by flake).
+    - Windows: `cargo build` (pre-installed Rust toolchain via rustup).
+    - Configurable per-host overrides via TOML config.
+  - `RemoteBuild::build(remote, profile, timeout) -> BuildResult`: SSHs to remote, changes to synced workspace, executes build command, streams stdout/stderr to unique local log file, returns exit code + duration + log path.
+  - `RemoteBuild::test(remote, profile, test_name, timeout) -> TestResult`: runs a specific test or test suite on the remote VM with the same logging pattern.
+  - Incremental build support: preserves `target/` directory between sync+build cycles.
+  - Environment variable forwarding: passes specified env vars to the remote build command.
+- **Verification**
+  - [ ] Unit tests: `BuildProfile` construction per OS; command generation; env var forwarding; log file path generation.
+  - [ ] Mock tests: verify correct SSH command sequence for build and test; log file creation and content capture.
+  - [ ] Integration test (gated by `AH_REMOTE_BUILD_TESTS=1`): sync source to a provisioned VM, build, verify binary exists on remote.
+  - [ ] Incremental build test: modify one source file, re-sync, re-build; verify build completes faster than a clean build.
+  - [ ] Test execution test: run a single test on remote VM; verify test output captured in log file with correct exit code.
+  - [ ] Failure test: introduce a compile error, attempt build, verify non-zero exit code and error message in log.
+
+### M5F — Fleet Orchestrator (Composition)
+
+- **Deliverables**
+  - New crate `ah-fleet-orchestrator` (lib + bin under `crates/`) composing `ah-remote-exec`, `ah-vm-provision`, and `ah-source-sync` into an end-to-end workflow.
+  - `FleetOrchestrator` struct managing a set of `RemoteHost` targets with parallel execution and configurable concurrency limit.
+  - TOML configuration for the fleet: list of VMs with SSH details, OS, tags, workspace paths, build profile overrides.
+  - Orchestration stages (each runs in parallel across VMs):
+    1. Connect to all VMs (SSH reachability check with timeout).
+    2. Optionally provision VMs (M5B/M5C steps, when `--provision` flag set).
+    3. Sync working copy to all VMs (rsync per M5D).
+    4. Build on all VMs (per M5E build profiles).
+  - `OrchestrationResult`: per-VM status (success/failure), build log paths, timing.
+  - CLI binary `ah-fleet-orchestrator` with subcommands: `setup`, `sync`, `build`, `full`, `verify`.
+  - Structured JSON event output per stage per VM for harness consumption.
+  - A failure in one VM does not block others; per-VM results collected independently.
+- **Verification**
+  - [ ] Unit tests: `OrchestrationPlan` TOML parsing and validation; stage sequencing; concurrency limit enforcement.
+  - [ ] Mock tests: full orchestration across 3 mock VMs (linux, darwin, windows); verify correct step ordering per VM; verify parallel execution.
+  - [ ] Integration test (gated by `AH_ORCHESTRATOR_TESTS=1`): full orchestration across 2+ real VMs; verify both build successfully.
+  - [ ] Partial failure test: one VM unreachable; orchestrator reports per-VM failure without blocking others; aggregate exit code is non-zero.
+  - [ ] Verify subcommand test: all VMs provisioned and reachable; `verify` returns success with per-VM status.
+  - [ ] Config precedence test: CLI flags override env vars override config file values.
+
+### M5G — Test Execution + Result Aggregation
+
+- **Deliverables**
+  - Extension of `ah-fleet-orchestrator` with test execution and result aggregation:
+  - `run_tests(selector, commands) -> FleetTestResult`: executes specified test commands on selected VMs using `ah-domain-types::TargetSelector` for host/tag/all filtering.
+  - `FleetTestResult` struct:
+    - Per-host: hostname, OS, exit code, stdout log path, stderr log path, duration.
+    - Aggregate: overall exit code (non-zero if any host fails), total duration, host count.
+    - JSON-serializable for harness consumption.
+  - Summary table printed to terminal on completion (host / OS / status / duration).
+  - Log collection: copies relevant log files from remote VMs to a local results directory.
+  - New `test` subcommand for the CLI: `ah-fleet-orchestrator test --all -- cargo test`.
+- **Verification**
+  - [ ] Unit tests: selector filtering (host, tag, all); result aggregation logic; exit code computation (non-zero if any host fails).
+  - [ ] Mock tests: 3 VMs (linux, darwin, windows tags); run test command; verify per-host results and aggregate exit code.
+  - [ ] Partial failure test: one VM test fails (non-zero exit); aggregate reflects failure; other host results preserved.
+  - [ ] Tag selector test: `--tag os=linux` runs only on Linux VMs; other VMs not contacted.
+  - [ ] Host selector test: `--host macos-vm` runs only on the specified host.
+  - [ ] Log collection test: verify remote log files copied to local results directory with correct naming.
+
+### M5H — End-to-End Verification + Documentation
+
+- **Deliverables**
+  - End-to-end integration test (`tests/fleet-vm-e2e/`):
+    - Test scenario: three pre-existing VMs (Linux, macOS, Windows).
+    - Full flow: verify connectivity → provision (idempotent) → sync working copy → build → run tests → collect results.
+    - Gated by `AH_FLEET_E2E_TESTS=1` environment variable.
+    - Follows test writing guidelines: unique log file per test, minimal output on success, log path printed on failure.
+  - Documentation:
+    - `docs/vm-setup-guide.md`: step-by-step guide for manually setting up existing VMs for fleet testing (SSH access, Nix install, follower enrollment).
+    - `docs/fleet-orchestrator-guide.md`: usage guide for the `ah-fleet-orchestrator` CLI (configuration, subcommands, examples).
+  - Example configuration files:
+    - `examples/fleet-cross-platform.toml`: config for a Linux + macOS + Windows fleet.
+    - `examples/fleet-two-linux-vms.toml`: minimal config for two Linux VMs.
+- **Verification**
+  - [ ] E2E test: full orchestration across 3 real VMs passes (gated by `AH_FLEET_E2E_TESTS=1`).
+  - [ ] Documentation: all CLI examples in docs are syntactically valid (extracted and parsed as smoke tests).
+  - [ ] Config examples: all example TOML files parse successfully via `ah-fleet-orchestrator verify`.
+  - [ ] `just lint-specs` passes with the updated status file and new design document.
+
 ## M5 — Simulation Harness (Cross-Platform VMs)
 
 **Implementation Plan**: See [`VM-Recipes-for-Multi-OS-Testing.md`](VM-Recipes-for-Multi-OS-Testing.md) for detailed design and [`VM-Recipes-for-Multi-OS-Testing.status.md`](VM-Recipes-for-Multi-OS-Testing.status.md) for milestone tracking (25 atomic milestones with automated verification).
