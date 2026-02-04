@@ -2589,3 +2589,42 @@ test-loop-driver:
 #        just run-loop-driver parse specs/Public/Long-Horizon-Loop-Driver.status.org
 run-loop-driver *args:
     cd packages/loop-driver && node dist/cli.js {{args}}
+
+# ============================================================================
+# Linux Package Bundling (requires Nix on Linux)
+# ============================================================================
+# Generate distributable Linux packages from the agent-harbor Nix derivation
+# using NixOS/bundlers and ralismark/nix-appimage.
+#
+# Bundler functions are re-exported in nix/packages.nix so that
+# `nix bundle --bundler .#<name>` uses the versions pinned in flake.lock.
+#
+# All three targets delegate to scripts/bundle-linux-package.sh which
+# validates the platform and invokes the appropriate nix bundle command.
+
+# Bundle the agent-harbor package as a .deb file (Linux only)
+bundle-deb:
+    ./scripts/bundle-linux-package.sh deb
+
+# Bundle the agent-harbor package as an .rpm file (Linux only)
+bundle-rpm:
+    ./scripts/bundle-linux-package.sh rpm
+
+# Bundle the agent-harbor package as an AppImage (Linux only)
+bundle-appimage:
+    ./scripts/bundle-linux-package.sh appimage
+
+# Verify a .deb package installs correctly in an Ubuntu container
+# Usage: just verify-deb <path-to-deb>
+verify-deb path:
+    ./scripts/verify-deb-install.sh "{{path}}"
+
+# Verify an .rpm package installs correctly in a Fedora container
+# Usage: just verify-rpm <path-to-rpm>
+verify-rpm path:
+    ./scripts/verify-rpm-install.sh "{{path}}"
+
+# Verify an AppImage runs correctly in an Ubuntu container
+# Usage: just verify-appimage <path-to-appimage>
+verify-appimage path:
+    ./scripts/verify-appimage.sh "{{path}}"
