@@ -47,46 +47,32 @@ describe('M6: Footer Shortcuts Dynamic UI Tests', () => {
     const sessions: Session[] = [
       {
         id: 'session-1',
-        name: 'Test Session 1',
         status: 'running',
         createdAt: '2025-01-26T10:00:00Z',
-        updatedAt: '2025-01-26T10:00:00Z',
-        agents: [{ model: 'claude-sonnet-4-5', instanceCount: 1 }],
-        repository: 'test/repo',
-        branch: 'main',
         recent_events: [],
-      },
+      } as unknown as Session,
       {
         id: 'session-2',
-        name: 'Test Session 2',
         status: 'completed',
         createdAt: '2025-01-26T09:00:00Z',
-        updatedAt: '2025-01-26T09:30:00Z',
-        agents: [{ model: 'claude-sonnet-4-5', instanceCount: 1 }],
-        repository: 'test/repo',
-        branch: 'feature',
         recent_events: [],
-      },
+      } as unknown as Session,
     ];
 
     const drafts: DraftTask[] = [
       {
         id: 'draft-1',
         prompt: 'Fix the bug',
-        repository: 'test/repo',
-        branch: 'main',
-        agents: [{ model: 'claude-sonnet-4-5', instanceCount: 1 }],
-      },
+        agents: [{ type: 'claude-sonnet-4-5', version: 'latest', instances: 1 }],
+      } as unknown as DraftTask,
       {
         id: 'draft-2',
         prompt: 'Implement feature',
-        repository: 'test/repo',
-        branch: 'feature',
         agents: [
-          { model: 'claude-sonnet-4-5', instanceCount: 2 },
-          { model: 'claude-opus-4-5', instanceCount: 1 },
+          { type: 'claude-sonnet-4-5', version: 'latest', instances: 2 },
+          { type: 'claude-opus-4-5', version: 'latest', instances: 1 },
         ],
-      },
+      } as unknown as DraftTask,
     ];
 
     store.initialize({ sessions, drafts });

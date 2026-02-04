@@ -35,8 +35,6 @@ export default defineConfig(
           // Allow only root-level config files and small out-of-project files.
           // webui/app test files (*.test.ts, __tests__/*) are covered by
           // tsconfig.test.json via project references in webui/app/tsconfig.json.
-          // Only the non-test utility files under src/test/ need allowDefaultProject
-          // because the project service doesn't resolve them through references.
           // See: https://typescript-eslint.io/blog/project-service/
           allowDefaultProject: [
             'packages/loop-driver/tests/*.ts',
@@ -46,7 +44,6 @@ export default defineConfig(
             'js-libs/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
             'packages/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
             'webui/app/.storybook/*.{js,jsx,ts,tsx}',
-            'webui/app/src/test/*.ts',
             'scripts/*.ts',
             'scripts/extractors/*.ts',
             'scripts/cloud-agents/*.ts',

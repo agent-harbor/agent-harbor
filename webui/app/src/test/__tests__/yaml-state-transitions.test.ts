@@ -110,7 +110,7 @@ async function runScenario(scenarioFile: string) {
     onSSEEvent: (sid, event) => {
       // Access private method via bracket notation — same pattern as
       // existing tests in e2e-scenario-tests.test.ts
-      store['applySessionEvent'](sid, event as SessionEvent);
+      store['applySessionEvent'](sid, event as unknown as SessionEvent);
     },
     getState,
   });

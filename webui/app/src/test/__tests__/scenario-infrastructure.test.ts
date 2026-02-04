@@ -44,7 +44,7 @@ describe('M11: Scenario Infrastructure', () => {
 
       // Verify ACP capabilities
       expect(scenario.acp).toBeDefined();
-      expect(scenario.acp?.capabilities?.loadSession).toBe(true);
+      expect((scenario.acp as any)?.capabilities?.loadSession).toBe(true);
 
       // Verify timeline contains expected step types
       const hasInitialize = scenario.timeline.some(step => 'initialize' in step);
@@ -118,13 +118,15 @@ describe('M11: Scenario Infrastructure', () => {
       expect(sessionId).toBe('session-load-basic-001');
 
       // Test filterTimelineSteps
-      const userInputSteps = filterTimelineSteps(scenario, 'userInputs');
+      // filterTimelineSteps has a generic constraint on keyof of a union type,
+      // which resolves to never. We use type assertions to work around this.
+      const userInputSteps = filterTimelineSteps(scenario, 'userInputs' as never);
       expect(Array.isArray(userInputSteps)).toBe(true);
       expect(userInputSteps.length).toBeGreaterThan(0);
 
-      const sessionStartSteps = filterTimelineSteps(scenario, 'sessionStart');
+      const sessionStartSteps = filterTimelineSteps(scenario, 'sessionStart' as never);
       expect(sessionStartSteps.length).toBe(1);
-      expect(sessionStartSteps[0].sessionId).toBe('session-load-basic-001');
+      expect((sessionStartSteps[0] as unknown as { sessionId: string }).sessionId).toBe('session-load-basic-001');
     });
   });
 
@@ -190,7 +192,7 @@ describe('M11: Scenario Infrastructure', () => {
       // Verify events have increasing timestamps
       const timestamps = result.events.map(e => e.timestamp);
       for (let i = 1; i < timestamps.length; i++) {
-        expect(timestamps[i]).toBeGreaterThanOrEqual(timestamps[i - 1]);
+        expect(timestamps[i]!).toBeGreaterThanOrEqual(timestamps[i - 1]!);
       }
     });
 

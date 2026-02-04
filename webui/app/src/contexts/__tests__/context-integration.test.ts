@@ -134,7 +134,7 @@ describe('M3.4: Context Integration Tests', () => {
               id: 'draft-initial-1',
               prompt: 'Test prompt 1',
               repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
-              agents: [{ type: 'claude', version: 'sonnet-4.5' }],
+              agents: [{ type: 'claude', version: 'sonnet-4.5', instances: 1 }],
               runtime: { type: 'devcontainer' },
               delivery: { mode: 'pr' },
               createdAt: new Date().toISOString(),
@@ -144,7 +144,7 @@ describe('M3.4: Context Integration Tests', () => {
               id: 'draft-initial-2',
               prompt: 'Test prompt 2',
               repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
-              agents: [{ type: 'claude', version: 'sonnet-4.5' }],
+              agents: [{ type: 'claude', version: 'sonnet-4.5', instances: 1 }],
               runtime: { type: 'devcontainer' },
               delivery: { mode: 'pr' },
               createdAt: new Date().toISOString(),
@@ -165,7 +165,7 @@ describe('M3.4: Context Integration Tests', () => {
             store.createDraft({
               prompt: 'New draft',
               repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
-              agents: [{ type: 'claude', version: 'sonnet-4.5' }],
+              agents: [{ type: 'claude', version: 'sonnet-4.5', instances: 1 }],
               runtime: { type: 'devcontainer' },
               delivery: { mode: 'pr' },
             }),
@@ -195,7 +195,7 @@ describe('M3.4: Context Integration Tests', () => {
             store.createDraft({
               prompt: 'Test draft',
               repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
-              agents: [{ type: 'claude', version: 'sonnet-4.5' }],
+              agents: [{ type: 'claude', version: 'sonnet-4.5', instances: 1 }],
               runtime: { type: 'devcontainer' },
               delivery: { mode: 'pr' },
             }),
@@ -227,7 +227,7 @@ describe('M3.4: Context Integration Tests', () => {
             id: 'draft-1',
             prompt: 'Initial prompt',
             repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
-            agents: [{ type: 'claude', version: 'sonnet-4.5' }],
+            agents: [{ type: 'claude', version: 'sonnet-4.5', instances: 1 }],
             runtime: { type: 'devcontainer' },
             delivery: { mode: 'pr' },
             createdAt: new Date().toISOString(),
@@ -283,13 +283,13 @@ describe('M3.4: Context Integration Tests', () => {
               status: 'running',
               createdAt: '2024-01-02T00:00:00Z', // Newer - should be first
               recent_events: [],
-            } as Session,
+            } as unknown as Session,
             {
               id: 'session-2',
               status: 'completed',
               createdAt: '2024-01-01T00:00:00Z', // Older - should be second
               recent_events: [],
-            } as Session,
+            } as unknown as Session,
           ];
 
           store.initialize({ sessions: initialSessions });
@@ -325,7 +325,7 @@ describe('M3.4: Context Integration Tests', () => {
             status: 'running',
             createdAt: new Date().toISOString(),
             recent_events: [],
-          } as Session;
+          } as unknown as Session;
 
           store.initialize({ sessions: [initialSession] });
 
@@ -431,7 +431,7 @@ describe('M3.4: Context Integration Tests', () => {
             id: 'draft-1',
             prompt: 'Initial',
             repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
-            agents: [{ type: 'claude', version: 'sonnet-4.5' }],
+            agents: [{ type: 'claude', version: 'sonnet-4.5', instances: 1 }],
             runtime: { type: 'devcontainer' },
             delivery: { mode: 'pr' },
             createdAt: new Date().toISOString(),
@@ -490,7 +490,7 @@ describe('M3.4: Context Integration Tests', () => {
             id: 'draft-1',
             prompt: 'Initial',
             repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
-            agents: [{ type: 'claude', version: 'sonnet-4.5' }],
+            agents: [{ type: 'claude', version: 'sonnet-4.5', instances: 1 }],
             runtime: { type: 'devcontainer' },
             delivery: { mode: 'pr' },
             createdAt: new Date().toISOString(),
@@ -554,7 +554,7 @@ describe('M3.4: Context Integration Tests', () => {
             status: 'running',
             createdAt: new Date().toISOString(),
             recent_events: [],
-          } as Session;
+          } as unknown as Session;
 
           store.initialize({ sessions: [session] });
 
@@ -597,7 +597,7 @@ describe('M3.4: Context Integration Tests', () => {
             status: 'running',
             createdAt: new Date().toISOString(),
             recent_events: [],
-          } as Session;
+          } as unknown as Session;
 
           store.initialize({ sessions: [session] });
 
@@ -657,7 +657,7 @@ describe('M3.4: Context Integration Tests', () => {
               store.createDraft({
                 prompt: 'Draft 1',
                 repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
-                agents: [{ type: 'claude', version: 'sonnet-4.5' }],
+                agents: [{ type: 'claude', version: 'sonnet-4.5', instances: 1 }],
                 runtime: { type: 'devcontainer' },
                 delivery: { mode: 'pr' },
               }),
@@ -666,7 +666,7 @@ describe('M3.4: Context Integration Tests', () => {
               store.createDraft({
                 prompt: 'Draft 2',
                 repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
-                agents: [{ type: 'claude', version: 'sonnet-4.5' }],
+                agents: [{ type: 'claude', version: 'sonnet-4.5', instances: 1 }],
                 runtime: { type: 'devcontainer' },
                 delivery: { mode: 'pr' },
               }),
@@ -675,7 +675,7 @@ describe('M3.4: Context Integration Tests', () => {
               store.createDraft({
                 prompt: 'Draft 3',
                 repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
-                agents: [{ type: 'claude', version: 'sonnet-4.5' }],
+                agents: [{ type: 'claude', version: 'sonnet-4.5', instances: 1 }],
                 runtime: { type: 'devcontainer' },
                 delivery: { mode: 'pr' },
               }),
@@ -713,19 +713,19 @@ describe('M3.4: Context Integration Tests', () => {
               status: 'running',
               createdAt: new Date().toISOString(),
               recent_events: [],
-            } as Session,
+            } as unknown as Session,
             {
               id: 'session-2',
               status: 'running',
               createdAt: new Date().toISOString(),
               recent_events: [],
-            } as Session,
+            } as unknown as Session,
             {
               id: 'session-3',
               status: 'running',
               createdAt: new Date().toISOString(),
               recent_events: [],
-            } as Session,
+            } as unknown as Session,
           ];
 
           store.initialize({ sessions });
@@ -769,7 +769,7 @@ describe('M3.4: Context Integration Tests', () => {
             id: 'draft-1',
             prompt: 'Test task',
             repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
-            agents: [{ type: 'claude', version: 'sonnet-4.5' }],
+            agents: [{ type: 'claude', version: 'sonnet-4.5', instances: 1 }],
             runtime: { type: 'devcontainer' },
             delivery: { mode: 'pr' },
             createdAt: new Date().toISOString(),

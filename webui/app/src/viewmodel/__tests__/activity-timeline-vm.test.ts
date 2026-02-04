@@ -59,7 +59,7 @@ function createTestCards(count: number, typePattern?: ActivityCardType[]): Activ
   return Array.from({ length: count }, (_, i) =>
     createTestCard({
       id: `card-${i}`,
-      type: types[i % types.length],
+      type: types[i % types.length]!,
       timestamp: new Date(Date.now() + i * 1000),
       content: { text: `Content ${i}`, index: i },
     }),

@@ -15,6 +15,7 @@
 import { describe, it, expect } from 'vitest';
 import type { SessionEvent } from '~/lib/api';
 import {
+  type ActivityRow,
   type LiveActivityState,
   applyEventToActivity,
   formatActivityRow,
@@ -173,9 +174,9 @@ describe('Activity Row Formatting', () => {
       const result = applyEventToActivity(initial, event);
 
       expect(result.rows).toHaveLength(3);
-      expect(result.rows[0]?.text).toBe('First thought');
-      expect(result.rows[1]?.text).toBe('Second thought');
-      expect(result.rows[2]?.text).toBe('Third thought');
+      expect((result.rows[0] as any).text).toBe('First thought');
+      expect((result.rows[1] as any).text).toBe('Second thought');
+      expect((result.rows[2] as any).text).toBe('Third thought');
     });
   });
 
@@ -201,9 +202,9 @@ describe('Activity Row Formatting', () => {
       expect(result.rows).toHaveLength(3);
 
       // First (oldest) should be gone
-      expect(result.rows[0]?.text).toBe('Second');
-      expect(result.rows[1]?.text).toBe('Third');
-      expect(result.rows[2]?.text).toBe('Fourth (newest)');
+      expect((result.rows[0] as any).text).toBe('Second');
+      expect((result.rows[1] as any).text).toBe('Third');
+      expect((result.rows[2] as any).text).toBe('Fourth (newest)');
     });
   });
 

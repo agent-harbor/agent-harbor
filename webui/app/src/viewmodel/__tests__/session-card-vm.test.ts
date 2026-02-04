@@ -496,7 +496,7 @@ describe('SessionCard ViewModel Tests', () => {
     it('test_edge_undefined_recent_events: handles session with undefined recent_events', () => {
       const vm = new SessionCardVM(
         createTestConfig({
-          session: createTestSession({ recent_events: undefined }),
+          session: (() => { const { recent_events: _, ...s } = createTestSession(); return s; })(),
           activityLines: ['', '', ''],
         }),
       );

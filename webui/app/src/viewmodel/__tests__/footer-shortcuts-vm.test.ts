@@ -289,8 +289,8 @@ describe('M-MVVM-4: Footer Shortcuts ViewModel Tests', () => {
 
       const shortcuts = vm.getShortcutsForContext();
 
-      expect(shortcuts[0].keys).toBe('Enter');
-      expect(shortcuts[0].action).toContain('Launch');
+      expect(shortcuts[0]!.keys).toBe('Enter');
+      expect(shortcuts[0]!.action).toContain('Launch');
     });
 
     it('test_draft_textarea_shortcuts_shift_enter: verifies Shift+Enter New Line', () => {
@@ -720,7 +720,7 @@ describe('M-MVVM-4: Footer Shortcuts ViewModel Tests', () => {
 
       // Can get shortcuts for any context without changing current context
       const modalShortcuts = vm.getShortcutsForContextType('modal');
-      expect(modalShortcuts[0].keys).toBe('Esc');
+      expect(modalShortcuts[0]!.keys).toBe('Esc');
 
       // Current context should still be default
       expect(vm.context).toBe('default');

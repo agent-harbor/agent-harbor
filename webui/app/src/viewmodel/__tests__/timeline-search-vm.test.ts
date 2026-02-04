@@ -1595,7 +1595,8 @@ describe('Timeline Search ViewModel Tests', () => {
     });
 
     it('test_get_card_content_undefined: handles undefined getCardContent', () => {
-      const vm = new TimelineSearchVM(createTestConfig({ getCardContent: undefined }));
+      const { getCardContent: _, ...configWithoutGetCardContent } = createTestConfig();
+      const vm = new TimelineSearchVM(configWithoutGetCardContent);
       vm.activate();
       vm.setCardIds(['card-1']);
 

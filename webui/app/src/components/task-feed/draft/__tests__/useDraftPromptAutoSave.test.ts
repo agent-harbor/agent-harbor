@@ -6,8 +6,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createSignal } from 'solid-js';
 import { Effect } from 'effect';
-import { TestClockImpl, advanceTime, resetTestTime } from '~/services/clock';
+import { type Clock, TestClockImpl, advanceTime, resetTestTime } from '~/services/clock';
 import { useDraftPromptAutoSave } from '../useDraftPromptAutoSave';
+
+// TestClockImpl satisfies the Clock interface methods but lacks the Context.Tag
+// metadata properties (Id, Type, [TagTypeId]). Cast once here for reuse in tests.
+const testClock = TestClockImpl as unknown as Clock;
 
 describe('useDraftPromptAutoSave', () => {
   beforeEach(async () => {
@@ -24,7 +28,7 @@ describe('useDraftPromptAutoSave', () => {
         initialPrompt,
         onSave,
         debounceMs: 500,
-        clock: TestClockImpl,
+        clock: testClock,
       });
 
       // Simulate rapid typing
@@ -60,7 +64,7 @@ describe('useDraftPromptAutoSave', () => {
         initialPrompt,
         onSave,
         debounceMs: 500,
-        clock: TestClockImpl,
+        clock: testClock,
       });
 
       // First change
@@ -96,7 +100,7 @@ describe('useDraftPromptAutoSave', () => {
         initialPrompt,
         onSave,
         debounceMs: 500,
-        clock: TestClockImpl,
+        clock: testClock,
       });
 
       // Schedule first save
@@ -129,7 +133,7 @@ describe('useDraftPromptAutoSave', () => {
         initialPrompt,
         onSave,
         debounceMs: 500,
-        clock: TestClockImpl,
+        clock: testClock,
       });
 
       // Initial state should be saved
@@ -162,7 +166,7 @@ describe('useDraftPromptAutoSave', () => {
         initialPrompt,
         onSave,
         debounceMs: 500,
-        clock: TestClockImpl,
+        clock: testClock,
       });
 
       // First change
@@ -202,7 +206,7 @@ describe('useDraftPromptAutoSave', () => {
         initialPrompt,
         onSave,
         debounceMs: 500,
-        clock: TestClockImpl,
+        clock: testClock,
       });
 
       autoSave.scheduleAutoSave('test');
@@ -228,7 +232,7 @@ describe('useDraftPromptAutoSave', () => {
         initialPrompt,
         onSave,
         debounceMs: 500,
-        clock: TestClockImpl,
+        clock: testClock,
       });
 
       // Change to same value as initial
@@ -255,7 +259,7 @@ describe('useDraftPromptAutoSave', () => {
         initialPrompt,
         onSave,
         debounceMs: 500,
-        clock: TestClockImpl,
+        clock: testClock,
       });
 
       // Make a change
@@ -285,7 +289,7 @@ describe('useDraftPromptAutoSave', () => {
       const autoSave = useDraftPromptAutoSave({
         initialPrompt,
         onSave,
-        clock: TestClockImpl,
+        clock: testClock,
       });
 
       expect(autoSave.prompt()).toBe('initial');
@@ -304,7 +308,7 @@ describe('useDraftPromptAutoSave', () => {
         initialPrompt,
         onSave,
         debounceMs: 1000, // Custom 1s delay
-        clock: TestClockImpl,
+        clock: testClock,
       });
 
       autoSave.scheduleAutoSave('test');
@@ -330,7 +334,7 @@ describe('useDraftPromptAutoSave', () => {
         initialPrompt,
         onSave,
         // debounceMs not specified - should default to 500
-        clock: TestClockImpl,
+        clock: testClock,
       });
 
       autoSave.scheduleAutoSave('test');

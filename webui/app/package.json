@@ -16,7 +16,7 @@
     "lint:fix": "eslint src --ext .ts,.tsx,.js,.jsx --fix",
     "format": "prettier --write src/**/*.{ts,tsx,js,jsx,json}",
     "format:check": "prettier --check src/**/*.{ts,tsx,js,jsx,json}",
-    "type-check": "tsc --noEmit",
+    "type-check": "tsc -b --noEmit",
     "knip": "knip",
     "knip:strict": "knip --strict",
     "type-coverage": "type-coverage",

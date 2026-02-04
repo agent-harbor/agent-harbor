@@ -121,7 +121,8 @@ describe('AgentActivity ViewModel Tests', () => {
     });
 
     it('test_tool_row_no_lastline: converts tool event without lastLine', () => {
-      const event = createToolEvent({ lastLine: undefined });
+      const { lastLine: _, ...eventWithoutLastLine } = createToolEvent();
+      const event = { ...eventWithoutLastLine } as Parameters<typeof eventToRow>[0];
       const row = eventToRow(event);
 
       expect(row.type).toBe('tool');
