@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 pub mod acp;
 pub mod agent;
 pub mod cloud_coding;
+pub mod completions;
 pub mod config;
 pub mod config_commands;
 pub mod credentials;
@@ -88,6 +89,8 @@ pub enum Commands {
     Credentials(credentials::CredentialsArgs),
     /// Start the Agent Harbor WebUI server
     Webui(webui::WebuiArgs),
+    /// Generate shell completions for the ah CLI
+    Completions(completions::CompletionsArgs),
 }
 
 #[derive(Subcommand)]
@@ -151,6 +154,7 @@ impl Cli {
             Commands::Config { .. } => {}
             Commands::Credentials(_) => {}
             Commands::Webui(_) => {}
+            Commands::Completions(_) => {}
         }
     }
 

@@ -196,6 +196,15 @@ clean:
     -e .pre-commit-config.yaml \
     -- {{root-dir}}
 
+# Generate shell completions for the `ah` CLI.
+# Usage: just generate-completions bash > ah.bash
+generate-completions shell:
+    cargo run --package ah-cli --bin ah -- completions --shell {{ shell }}
+
+# Verify the Homebrew formula is syntactically valid.
+verify-homebrew-formula:
+    ./scripts/verify-homebrew-formula.sh
+
 reinstall-pre-commit-hooks:
     git config --unset-all core.hooksPath
     prek install -f --hook-type pre-commit

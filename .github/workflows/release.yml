@@ -226,6 +226,32 @@ jobs:
           CODESIGN_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
         run: nix develop -c just build-agent-harbor-release
 
+      # Create a CLI-only tarball for Homebrew and direct downloads.
+      # This packages the ah and ah-fs-snapshots-daemon binaries separately
+      # from the GUI .app bundle.
+      - name: Package CLI tarball
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ARCH="$(uname -m)"
+          # Map uname -m to our naming convention
+          case "$ARCH" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x86_64" ;;
+            *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+          esac
+          BUILD_DIR="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release"
+          mkdir -p "ah-macos-${ARCH_NAME}"
+          cp "${BUILD_DIR}/ah" "ah-macos-${ARCH_NAME}/"
+          cp "${BUILD_DIR}/ah-fs-snapshots-daemon" "ah-macos-${ARCH_NAME}/"
+          tar czf "ah-macos-${ARCH_NAME}.tar.gz" "ah-macos-${ARCH_NAME}/"
+
+      - name: Upload CLI tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-cli-tarball
+          path: ah-macos-*.tar.gz
+          retention-days: 7
+
       # Create a compressed DMG from the signed .app bundle, then sign the
       # DMG itself so that Gatekeeper can verify it before mounting.
       - name: Create DMG
@@ -318,6 +344,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: macos-dmg
+          path: dist/
+
+      - name: Download macOS CLI tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-cli-tarball
           path: dist/
 
       - name: List release artifacts

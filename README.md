@@ -57,15 +57,15 @@ Here is the fastest way to get an agent working on your project.
 > [!IMPORTANT]
 > More (classic `Linux` / `MacOS` / `Windows`) packages are to come soon :tm:
 
-<!-- TODO: bring back when we have stable packages -->
-<!--
 #### macOS
 
 ```bash
 # Via Homebrew
-brew install blocksense/tap/agent-harbor
+brew install blocksense-network/tap/agent-harbor
 ```
 
+<!-- TODO: bring back when we have stable packages -->
+<!--
 #### Linux
 
 ```bash
