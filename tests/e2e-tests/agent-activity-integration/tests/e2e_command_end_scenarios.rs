@@ -395,11 +395,14 @@ async fn test_m4_command_end_signal_termination() {
     assert!(has_start, "CommandStart event should be captured");
 
     // Look for any CommandEnd event with a signal
-    let command_end_with_signal = events.iter().find(|e| match e {
-        SessionEvent::CommandEnd {
-            signal: Some(_), ..
-        } => true,
-        _ => false,
+    let command_end_with_signal = events.iter().find(|e| {
+        matches!(
+            e,
+            SessionEvent::CommandEnd {
+                signal: Some(_),
+                ..
+            }
+        )
     });
 
     if let Some(SessionEvent::CommandEnd {
