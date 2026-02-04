@@ -10,24 +10,28 @@
 //! # Usage
 //!
 //! ```bash
-//! # Using a config file
-//! ah-vm-provision --config provision.toml
+//! # Full provisioning using a config file
+//! ah-vm-provision setup --config provision.toml
 //!
 //! # Direct host specification
-//! ah-vm-provision --host 192.168.1.100 --user admin --key ~/.ssh/id_ed25519 \
+//! ah-vm-provision setup --host 192.168.1.100 --user admin --key ~/.ssh/id_ed25519 \
 //!     --public-key "ssh-ed25519 AAAA... fleet@example.com"
 //!
 //! # Verify mode (check without executing)
-//! ah-vm-provision --config provision.toml --verify
+//! ah-vm-provision verify --config provision.toml
+//!
+//! # Run specific step
+//! ah-vm-provision setup --host linux-vm --step follower-install
+//! ah-vm-provision setup --host linux-vm --step fleet-enroll
 //! ```
 
 use ah_remote_exec::{RemoteExecutor, RemoteHost, SshConfig, SshRemoteExecutor};
-use std::path::PathBuf;
 use ah_vm_provision::{
     AuthMethod, OperatingSystem, PlanSummary, ProvisionConfig, ProvisionError, ProvisionPlan,
     Result, StepStatus,
 };
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
@@ -40,60 +44,111 @@ use tracing_subscriber::EnvFilter;
     author
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Path to TOML configuration file.
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     config: Option<PathBuf>,
 
     /// Target host (hostname or IP address).
-    #[arg(long, env = "AH_PROVISION_HOST")]
+    #[arg(long, env = "AH_PROVISION_HOST", global = true)]
     host: Option<String>,
 
     /// SSH username.
-    #[arg(short, long, env = "AH_PROVISION_USER")]
+    #[arg(short, long, env = "AH_PROVISION_USER", global = true)]
     user: Option<String>,
 
     /// SSH port (default: 22).
-    #[arg(short, long, default_value = "22")]
+    #[arg(short, long, default_value = "22", global = true)]
     port: u16,
 
     /// Path to SSH private key file.
-    #[arg(short = 'k', long)]
+    #[arg(short = 'k', long, global = true)]
     key: Option<PathBuf>,
 
     /// SSH password (not recommended - use key file instead).
-    #[arg(long, env = "AH_PROVISION_PASSWORD", hide_env_values = true)]
+    #[arg(long, env = "AH_PROVISION_PASSWORD", hide_env_values = true, global = true)]
     password: Option<String>,
 
     /// SSH public key to add to authorized_keys.
-    #[arg(long, env = "AH_PROVISION_PUBLIC_KEY")]
+    #[arg(long, env = "AH_PROVISION_PUBLIC_KEY", global = true)]
     public_key: Option<String>,
 
     /// Custom workspace path.
-    #[arg(long)]
+    #[arg(long, global = true)]
     workspace: Option<String>,
 
-    /// Run in verify mode (check without executing).
-    #[arg(short = 'V', long)]
-    verify: bool,
-
     /// Skip Nix installation.
-    #[arg(long)]
+    #[arg(long, global = true)]
     skip_nix: bool,
 
     /// Skip build prerequisites.
-    #[arg(long)]
+    #[arg(long, global = true)]
     skip_prereqs: bool,
 
+    /// Skip follower daemon installation.
+    #[arg(long, global = true)]
+    skip_follower: bool,
+
+    /// Skip fleet enrollment.
+    #[arg(long, global = true)]
+    skip_enrollment: bool,
+
     /// Output results as JSON.
-    #[arg(long)]
+    #[arg(long, global = true)]
     json: bool,
 
     /// Verbose output.
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     verbose: bool,
+
+    /// Run in verify mode (check without executing) - deprecated, use 'verify' subcommand.
+    #[arg(short = 'V', long, global = true, hide = true)]
+    verify: bool,
 }
 
+/// CLI subcommands.
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Run full provisioning (default if no subcommand specified).
+    Setup {
+        /// Run only a specific step.
+        #[arg(long)]
+        step: Option<String>,
+    },
+    /// Verify provisioning state without making changes.
+    ///
+    /// Runs all step precondition checks in read-only mode and reports
+    /// per-step pass/fail status.
+    Verify,
+}
+
+/// Available step names for --step option.
+const AVAILABLE_STEPS: &[&str] = &[
+    "os-detection",
+    "nix-install",
+    "build-prereqs",
+    "ssh-key-setup",
+    "workspace-setup",
+    "follower-install",
+    "fleet-enroll",
+];
+
 impl Args {
+    /// Determine if we should run in verify mode.
+    fn is_verify_mode(&self) -> bool {
+        self.verify || matches!(self.command, Some(Command::Verify))
+    }
+
+    /// Get the specific step to run (if any).
+    fn specific_step(&self) -> Option<&str> {
+        match &self.command {
+            Some(Command::Setup { step }) => step.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Build a ProvisionConfig from CLI arguments.
     fn to_config(&self) -> Result<ProvisionConfig> {
         if let Some(ref path) = self.config {
@@ -123,7 +178,7 @@ impl Args {
             if let Some(ref ws) = self.workspace {
                 config.provisioning.workspace_path = Some(ws.clone());
             }
-            if self.verify {
+            if self.is_verify_mode() {
                 config.options.verify_only = true;
             }
             if self.skip_nix {
@@ -131,6 +186,12 @@ impl Args {
             }
             if self.skip_prereqs {
                 config.options.skip_prerequisites = true;
+            }
+            if self.skip_follower {
+                config.options.skip_follower = true;
+            }
+            if self.skip_enrollment {
+                config.options.skip_enrollment = true;
             }
 
             config.validate()?;
@@ -174,11 +235,14 @@ impl Args {
             provisioning: ah_vm_provision::ProvisioningConfig {
                 ssh_public_key: public_key.clone(),
                 workspace_path: self.workspace.clone(),
+                ..Default::default()
             },
             options: ah_vm_provision::StepOptions {
                 skip_nix: self.skip_nix,
                 skip_prerequisites: self.skip_prereqs,
-                verify_only: self.verify,
+                skip_follower: self.skip_follower,
+                skip_enrollment: self.skip_enrollment,
+                verify_only: self.is_verify_mode(),
                 ..Default::default()
             },
         };
@@ -307,12 +371,46 @@ async fn main() -> ExitCode {
         }
     }
 
+    // Validate step name if provided.
+    if let Some(step_name) = args.specific_step() {
+        if !AVAILABLE_STEPS.contains(&step_name) {
+            if args.json {
+                let error_json = serde_json::json!({
+                    "error": format!("Unknown step '{}'. Available steps: {:?}", step_name, AVAILABLE_STEPS),
+                    "type": "configuration_error"
+                });
+                println!("{}", error_json);
+            } else {
+                eprintln!(
+                    "Unknown step '{}'. Available steps: {}",
+                    step_name,
+                    AVAILABLE_STEPS.join(", ")
+                );
+            }
+            return ExitCode::FAILURE;
+        }
+    }
+
     // Create provisioning plan.
-    let plan = ProvisionPlan::standard(&config.provisioning.ssh_public_key);
+    // Use standard plan (without follower/enrollment) unless those steps are explicitly enabled.
+    let use_full_plan = !config.options.skip_follower || !config.options.skip_enrollment;
+    let plan = if use_full_plan && !config.provisioning.enrollment.fleet_name.is_empty() {
+        ProvisionPlan::full(
+            &config.provisioning.ssh_public_key,
+            &config.provisioning.follower,
+            &config.provisioning.enrollment,
+            &config.target.host,
+        )
+    } else {
+        ProvisionPlan::standard(&config.provisioning.ssh_public_key)
+    };
+
+    // Set remote host for enrollment record keeping.
+    plan.set_remote_host(&config.target.host).await;
 
     // Execute or verify.
     let start = std::time::Instant::now();
-    let results = if config.options.verify_only {
+    let results = if args.is_verify_mode() {
         tracing::info!("Running in verify mode (no changes will be made)");
         match plan.verify(&executor).await {
             Ok(r) => r,

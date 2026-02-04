@@ -24,7 +24,7 @@ ah-domain-types = { workspace = true }
 ah-remote-exec = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-chrono = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
 clap = { workspace = true, features = ["derive", "env"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,6 +33,7 @@ tokio = { workspace = true, features = ["full", "process", "fs", "io-util"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+uuid = { workspace = true }
 
 [dev-dependencies]
 rstest = { workspace = true }

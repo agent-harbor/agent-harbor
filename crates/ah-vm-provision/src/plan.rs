@@ -22,11 +22,12 @@
 //! The plan continues executing subsequent steps even if earlier steps
 //! are skipped (idempotent behavior).
 
+use crate::config::{EnrollmentConfig, FollowerConfig, FollowerInstallModeConfig};
 use crate::error::{ProvisionError, Result};
 use crate::step::{ProvisionStep, StepResult, StepStatus};
 use crate::steps::{
-    BuildPrerequisitesStep, DetectedOs, NixInstallStep, OsDetectionStep, SshKeySetupStep,
-    WorkspaceSetupStep,
+    BuildPrerequisitesStep, DetectedOs, FleetEnrollStep, FollowerInstallMode, FollowerInstallStep,
+    NixInstallStep, OsDetectionStep, SshKeySetupStep, WorkspaceSetupStep,
 };
 use ah_remote_exec::RemoteExecutor;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,10 @@ pub struct ProvisionPlan {
     ssh_key_setup: Option<Arc<SshKeySetupStep>>,
     /// Workspace setup step (needs OS info).
     workspace_setup: Option<Arc<WorkspaceSetupStep>>,
+    /// Follower install step (needs OS and Nix info).
+    follower_install: Option<Arc<FollowerInstallStep>>,
+    /// Fleet enrollment step (needs OS info).
+    fleet_enroll: Option<Arc<FleetEnrollStep>>,
 }
 
 impl ProvisionPlan {
@@ -62,6 +67,8 @@ impl ProvisionPlan {
             build_prereqs: None,
             ssh_key_setup: None,
             workspace_setup: None,
+            follower_install: None,
+            fleet_enroll: None,
         }
     }
 
@@ -73,6 +80,9 @@ impl ProvisionPlan {
     /// 3. Build prerequisites (git, curl, rsync)
     /// 4. SSH key setup (using the provided public key)
     /// 5. Workspace directory setup
+    ///
+    /// Note: This does not include follower install and fleet enrollment steps.
+    /// Use [`Self::full`] for a plan that includes those steps.
     pub fn standard(ssh_public_key: impl Into<String>) -> Self {
         let mut plan = Self::new();
 
@@ -100,6 +110,64 @@ impl ProvisionPlan {
         let workspace = Arc::new(WorkspaceSetupStep::new());
         plan.workspace_setup = Some(Arc::clone(&workspace));
         plan.steps.push(workspace);
+
+        plan
+    }
+
+    /// Create a full provisioning plan including follower install and fleet enrollment.
+    ///
+    /// This creates a plan with:
+    /// 1. OS detection
+    /// 2. Nix installation
+    /// 3. Build prerequisites (git, curl, rsync)
+    /// 4. SSH key setup (using the provided public key)
+    /// 5. Workspace directory setup
+    /// 6. Follower daemon installation
+    /// 7. Fleet enrollment
+    pub fn full(
+        ssh_public_key: impl Into<String>,
+        follower_config: &FollowerConfig,
+        enrollment_config: &EnrollmentConfig,
+        target_hostname: &str,
+    ) -> Self {
+        let mut plan = Self::standard(ssh_public_key);
+
+        // Follower install step.
+        let follower_mode = match follower_config.mode {
+            FollowerInstallModeConfig::Nix => FollowerInstallMode::Nix {
+                flake_ref: follower_config.flake_ref.clone(),
+            },
+            FollowerInstallModeConfig::BinaryCopy => FollowerInstallMode::BinaryCopy {
+                local_path: follower_config
+                    .local_binary_path
+                    .clone()
+                    .unwrap_or_default(),
+                remote_path: follower_config
+                    .remote_binary_path
+                    .clone()
+                    .unwrap_or_else(|| "/usr/local/bin/ah-followerd".to_string()),
+            },
+        };
+        let mut follower_step = FollowerInstallStep::with_mode(follower_mode);
+        if let Some(ref version) = follower_config.expected_version {
+            follower_step = follower_step.with_expected_version(version);
+        }
+        let follower = Arc::new(follower_step);
+        plan.follower_install = Some(Arc::clone(&follower));
+        plan.steps.push(follower);
+
+        // Fleet enrollment step.
+        let host_name = enrollment_config.expand_host_name(target_hostname);
+        let enroll = Arc::new(
+            FleetEnrollStep::new(
+                &enrollment_config.fleet_name,
+                host_name,
+                enrollment_config.tags.clone(),
+            )
+            .with_enrollment_dir(&enrollment_config.enrollment_records_dir),
+        );
+        plan.fleet_enroll = Some(Arc::clone(&enroll));
+        plan.steps.push(enroll);
 
         plan
     }
@@ -155,6 +223,16 @@ impl ProvisionPlan {
         if let Some(ref workspace) = self.workspace_setup {
             workspace.set_os(os).await;
         }
+
+        // Propagate to follower install step.
+        if let Some(ref follower) = self.follower_install {
+            follower.set_os(os).await;
+        }
+
+        // Propagate to fleet enrollment step.
+        if let Some(ref enroll) = self.fleet_enroll {
+            enroll.set_os(os).await;
+        }
     }
 
     /// Update Nix availability after Nix install step.
@@ -166,6 +244,27 @@ impl ProvisionPlan {
 
         if let Some(ref prereqs) = self.build_prereqs {
             prereqs.set_nix_available(nix_available).await;
+        }
+
+        // Propagate to follower install step.
+        if let Some(ref follower) = self.follower_install {
+            follower.set_nix_available(nix_available).await;
+        }
+    }
+
+    /// Set the remote host address on the fleet enrollment step.
+    pub async fn set_remote_host(&self, host: &str) {
+        if let Some(ref enroll) = self.fleet_enroll {
+            enroll.set_remote_host(host).await;
+        }
+    }
+
+    /// Get the enrollment record after successful enrollment.
+    pub async fn enrollment_record(&self) -> Option<crate::steps::EnrollmentRecord> {
+        if let Some(ref enroll) = self.fleet_enroll {
+            enroll.enrollment_record().await
+        } else {
+            None
         }
     }
 
