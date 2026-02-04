@@ -156,10 +156,24 @@ fn run_provider_matrix(provider: String) -> Result<()> {
                 }
             }
             Transport::FSKit => {
-                // FSKit transport is not yet implemented (M1 pending).
-                // When selected, log and return early.
-                info!("AgentFS FSKit transport not yet implemented");
-                return Ok(());
+                #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                {
+                    // FSKit transport doesn't use a daemon or backstore matrix.
+                    // Just enable the provider and run the provider matrix directly.
+                    if !agentfs::is_fskit_extension_active() {
+                        info!("AgentFS FSKit extension not active, skipping");
+                        return Ok(());
+                    }
+                    std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
+                    std::env::set_var(agentfs::ENV_TRANSPORT, "fskit");
+                    info!("Running provider matrix with FSKit transport");
+                }
+
+                #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+                {
+                    info!("AgentFS FSKit transport unavailable on this platform");
+                    return Ok(());
+                }
             }
         }
     }

@@ -873,6 +873,21 @@ test-agentfs-fuse: build-fuse-test-binaries
 test-agentfs-shared: build-interpose-test-binaries build-fuse-test-binaries
     cargo nextest run -p agentfs --test shared_fs_tests -- --ignored
 
+# Run AgentFS shared tests with FSKit transport (macOS 15.4+ only, requires FSKit extension)
+# FSKit tests don't need build-fuse-test-binaries or build-interpose-test-binaries
+# because FSKit uses in-process mounting with no daemon or shim
+test-agentfs-fskit:
+    AGENTFS_TRANSPORT=fskit cargo nextest run -p agentfs --test shared_fs_tests
+
+# Run AgentFS provider tests with FSKit transport (macOS 15.4+ only)
+test-agentfs-fskit-provider:
+    AGENTFS_TRANSPORT=fskit cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentfs
+
+# Run all AgentFS transport-specific tests
+test-agentfs-all-transports: test-agentfs-fuse test-agentfs-shared
+    @echo "Note: FSKit tests require macOS 15.4+ with extension enabled."
+    @echo "Run 'just test-agentfs-fskit' separately if FSKit is available."
+
 # Run all FUSE tests (requires sudo)
 # This runs all FUSE harness tests and the full pjdfstest suite
 test-fuse-all:
