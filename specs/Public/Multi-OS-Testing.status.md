@@ -147,7 +147,7 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
 ```
 M5A (SSH Remote Executor)
   ├──→ M5B (Nix + Prerequisites) ──→ M5C (Follower Install + Enrollment)
-  ├──→ M5D (Source Sync) ──→ M5E (Remote Build)
+  ├──→ M5D (Mutagen Sync) ──→ M5E (Remote Build)
   └──→ M5F (Fleet Orchestrator) ──→ M5G (Test Aggregation) ──→ M5H (E2E + Docs)
 ```
 
@@ -203,26 +203,28 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - [ ] Verify-only test: run `ah-vm-provision verify` on a provisioned VM; confirms installed state without modifying VM.
   - [ ] Binary copy mode test: copy locally-built `ah-followerd` to remote VM; verify it executes and produces enrollment record.
 
-### M5D — Source Sync to Remote VMs
+### M5D — Mutagen Sync to Remote VMs
 
 - **Deliverables**
-  - New crate `ah-source-sync` (lib + bin under `crates/`) providing working-copy synchronization to remote VMs.
-  - **rsync mode** (default): syncs working directory over SSH using rsync with:
-    - `--filter=':- .gitignore'` to respect `.gitignore` patterns.
-    - `--delete` to ensure remote mirrors local state exactly.
-    - Configurable additional excludes (`target/`, `node_modules/`, `.git/`, `result/`).
-    - SSH ControlMaster socket reuse (via `ah-remote-exec`).
-    - Progress reporting via rsync's `--info=progress2` parsed into structured events.
-  - **git-ref mode**: pushes a specific git branch/tag to a remote accessible by the VM; SSH to the VM runs `git clone` or `git fetch + checkout`.
-  - `SyncConfig`: configurable excludes, remote workspace path, SSH settings.
-  - `SyncResult`: files transferred count, bytes transferred, duration, any errors.
-  - `--dry-run` mode: reports what would be synced without transferring.
+  - New crate `ah-mutagen-sync` (lib + bin under `crates/`) wrapping Mutagen for working-copy synchronization to remote VMs.
+  - `MutagenProject` struct managing a Mutagen sync session:
+    - Generates `mutagen.yml` configuration with sync entries per VM in the fleet.
+    - Per-OS path mapping: Linux (`~/workspace/<project>`), macOS (`~/workspace/<project>`), Windows (`C:\workspace\<project>`).
+    - Configurable ignores (`.git/`, `target/`, `node_modules/`, `result/`) merged with `.gitignore` patterns.
+  - Mutagen lifecycle management via `ah-remote-exec`:
+    - `start()`: runs `mutagen project start` to begin syncing to all VMs.
+    - `flush()`: runs `mutagen project flush` to ensure all pending changes are synced before builds.
+    - `status()`: runs `mutagen project list` to check sync status and detect conflicts.
+    - `terminate()`: runs `mutagen project terminate` for cleanup.
+  - `SyncConfig`: configurable ignores, remote workspace paths per OS, flush timeout.
+  - `SyncStatus`: per-VM sync state (synced, syncing, conflicts, errors).
+  - Integration with fleet config: automatically generates Mutagen entries from `[[fleet.hosts]]`.
 - **Verification**
-  - [ ] Unit tests: exclude list generation from `.gitignore` + configured excludes; rsync command construction with correct flags; SSH options inclusion.
-  - [ ] Mock tests: `MockRemoteExecutor` verifies rsync invocation with correct flags; progress event parsing from mock output.
-  - [ ] Integration test (gated by `AH_SOURCE_SYNC_TESTS=1`): sync a test directory to a VM; verify files match via `diff -r` on remote.
-  - [ ] Incremental sync test: modify one file locally, re-sync, verify only the changed file transferred (rsync delta efficiency).
-  - [ ] Dry-run test: verify no files transferred but sync report generated correctly.
+  - [ ] Unit tests: `mutagen.yml` generation from fleet config; ignore list merging; per-OS path mapping.
+  - [ ] Mock tests: verify correct Mutagen CLI invocations for start/flush/status/terminate lifecycle.
+  - [ ] Integration test (gated by `AH_MUTAGEN_SYNC_TESTS=1`): start Mutagen project syncing to a real VM; create a file locally; flush; verify file appears on remote.
+  - [ ] Conflict detection test: create conflicting changes on local and remote; verify `status()` reports conflict.
+  - [ ] Flush timeout test: verify flush operation respects timeout and returns error on exceeded.
 
 ### M5E — Remote Build Execution
 
@@ -233,28 +235,28 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
     - macOS: `nix develop --command cargo build` (same, with Darwin-specific packages resolved by flake).
     - Windows: `cargo build` (pre-installed Rust toolchain via rustup).
     - Configurable per-host overrides via TOML config.
-  - `RemoteBuild::build(remote, profile, timeout) -> BuildResult`: SSHs to remote, changes to synced workspace, executes build command, streams stdout/stderr to unique local log file, returns exit code + duration + log path.
-  - `RemoteBuild::test(remote, profile, test_name, timeout) -> TestResult`: runs a specific test or test suite on the remote VM with the same logging pattern.
-  - Incremental build support: preserves `target/` directory between sync+build cycles.
+  - `RemoteBuild::build(remote, profile, timeout) -> BuildResult`: flushes Mutagen sync, SSHs to remote, changes to synced workspace, executes build command, streams stdout/stderr to unique local log file, returns exit code + duration + log path.
+  - `RemoteBuild::test(remote, profile, test_name, timeout) -> TestResult`: flushes Mutagen sync, runs a specific test or test suite on the remote VM with the same logging pattern.
+  - Incremental build support: Mutagen keeps `target/` directory in sync; only changed files trigger rebuilds.
   - Environment variable forwarding: passes specified env vars to the remote build command.
 - **Verification**
   - [ ] Unit tests: `BuildProfile` construction per OS; command generation; env var forwarding; log file path generation.
   - [ ] Mock tests: verify correct SSH command sequence for build and test; log file creation and content capture.
-  - [ ] Integration test (gated by `AH_REMOTE_BUILD_TESTS=1`): sync source to a provisioned VM, build, verify binary exists on remote.
-  - [ ] Incremental build test: modify one source file, re-sync, re-build; verify build completes faster than a clean build.
+  - [ ] Integration test (gated by `AH_REMOTE_BUILD_TESTS=1`): Mutagen sync + flush to a provisioned VM, build, verify binary exists on remote.
+  - [ ] Incremental build test: modify one source file, Mutagen syncs automatically, re-build; verify build completes faster than a clean build.
   - [ ] Test execution test: run a single test on remote VM; verify test output captured in log file with correct exit code.
   - [ ] Failure test: introduce a compile error, attempt build, verify non-zero exit code and error message in log.
 
 ### M5F — Fleet Orchestrator (Composition)
 
 - **Deliverables**
-  - New crate `ah-fleet-orchestrator` (lib + bin under `crates/`) composing `ah-remote-exec`, `ah-vm-provision`, and `ah-source-sync` into an end-to-end workflow.
+  - New crate `ah-fleet-orchestrator` (lib + bin under `crates/`) composing `ah-remote-exec`, `ah-vm-provision`, and `ah-mutagen-sync` into an end-to-end workflow.
   - `FleetOrchestrator` struct managing a set of `RemoteHost` targets with parallel execution and configurable concurrency limit.
   - TOML configuration for the fleet: list of VMs with SSH details, OS, tags, workspace paths, build profile overrides.
   - Orchestration stages (each runs in parallel across VMs):
     1. Connect to all VMs (SSH reachability check with timeout).
     2. Optionally provision VMs (M5B/M5C steps, when `--provision` flag set).
-    3. Sync working copy to all VMs (rsync per M5D).
+    3. Start/flush Mutagen sync to all VMs (per M5D).
     4. Build on all VMs (per M5E build profiles).
   - `OrchestrationResult`: per-VM status (success/failure), build log paths, timing.
   - CLI binary `ah-fleet-orchestrator` with subcommands: `setup`, `sync`, `build`, `full`, `verify`.
