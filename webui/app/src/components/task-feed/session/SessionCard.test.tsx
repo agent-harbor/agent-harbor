@@ -85,7 +85,6 @@ describe('M7: Session Card Component Tests', () => {
     prompt: 'Test task prompt',
     status: 'running',
     createdAt: '2025-01-26T10:00:00Z',
-    updatedAt: '2025-01-26T10:00:00Z',
     vcs: {
       repo_url: 'https://github.com/test/repo.git',
       branch: 'main',
@@ -96,7 +95,7 @@ describe('M7: Session Card Component Tests', () => {
     },
     recent_events: [],
     ...overrides,
-  });
+  }) as Session;
 
   const setupMocks = (
     options: {

@@ -48,9 +48,13 @@ import type { DraftTask } from '../../../lib/api';
 import { DraftTaskCard } from './DraftTaskCard';
 
 // Mock useDraftPromptAutoSave to control save status
-let mockAutoSaveState = {
+let mockAutoSaveState: {
+  prompt: () => string;
+  saveStatus: () => 'unsaved' | 'saving' | 'saved' | 'error';
+  scheduleAutoSave: ReturnType<typeof vi.fn>;
+} = {
   prompt: () => '',
-  saveStatus: () => 'saved' as const,
+  saveStatus: () => 'saved',
   scheduleAutoSave: vi.fn(),
 };
 
@@ -157,7 +161,7 @@ describe('M8: Draft Card Component Tests', () => {
     // Configure auto-save mock
     mockAutoSaveState = {
       prompt: () => options.prompt || drafts[0]?.prompt || '',
-      saveStatus: () => options.saveStatus || 'saved',
+      saveStatus: () => options.saveStatus ?? 'saved',
       scheduleAutoSave: vi.fn(),
     };
 

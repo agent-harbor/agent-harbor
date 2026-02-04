@@ -321,7 +321,7 @@ export function filterTimelineSteps<T extends keyof TimelineStep>(
   stepType: T,
 ): Array<TimelineStep[T]> {
   return scenario.timeline
-    .filter((step): step is { [K in T]: TimelineStep[K] } => stepType in step)
+    .filter((step): step is TimelineStep & Record<T, unknown> => stepType in step)
     .map(step => step[stepType]);
 }
 

@@ -34,7 +34,7 @@ import { ToastContainer } from '../../components/ui/Toast';
 
 // Import types
 import type { Session, DraftTask } from '../../lib/api';
-import type { Toast as ToastType } from '../../contexts/ToastContext';
+import type { Toast as ToastType } from '../../components/ui/Toast';
 
 // Mock SSE manager to prevent real network calls
 vi.mock('../../lib/sse-manager', () => ({
@@ -79,7 +79,6 @@ function createSession(overrides?: Partial<Session>): Session {
     prompt: 'Test task prompt',
     status: 'running',
     createdAt: '2025-01-26T10:00:00Z',
-    updatedAt: '2025-01-26T10:00:00Z',
     vcs: {
       repo_url: 'https://github.com/test/repo.git',
       branch: 'main',
@@ -88,6 +87,8 @@ function createSession(overrides?: Partial<Session>): Session {
       type: 'claude-sonnet-4-5',
       version: '1.0.0',
     },
+    runtime: { type: 'local' },
+    links: { self: '', events: '', logs: '' },
     recent_events: [
       { type: 'thinking', text: 'Analyzing the issue...', timestamp: 100 },
       { type: 'tool_execution', tool_name: 'Bash', last_line: 'running tests...', timestamp: 200 },
@@ -110,14 +111,13 @@ function createDraft(overrides?: Partial<DraftTask>): DraftTask {
     createdAt: '2025-01-26T09:00:00Z',
     updatedAt: '2025-01-26T09:30:00Z',
     repo: {
+      mode: 'git',
       url: 'https://github.com/test/repo.git',
       branch: 'main',
     },
-    agent: {
-      type: 'claude-sonnet-4-5',
-      version: '1.0.0',
-    },
-    saveStatus: 'saved',
+    agents: [{ type: 'claude-sonnet-4-5', version: '1.0.0', instances: 1 }],
+    runtime: { type: 'local' },
+    delivery: { mode: 'branch' },
     ...overrides,
   };
 }
@@ -580,7 +580,7 @@ describe('M13: Accessibility Tests', () => {
       // PRD: "Draft textarea receives focus when card selected"
 
       const draft = createDraft();
-      setupMocks({ drafts: [draft], focusedDraftId: 'draft-1', textareaFocused: true });
+      setupMocks({ drafts: [draft], focusedDraftId: 'draft-1' });
 
       render(() => <DraftTaskCard draft={draft} />);
 

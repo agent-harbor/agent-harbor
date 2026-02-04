@@ -1185,13 +1185,13 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
       // Assert
       const comparison = indicator.getModelComparison();
       expect(comparison).toHaveLength(1);
-      expect(comparison[0].modelId).toBe('claude-opus-4');
-      expect(comparison[0].responseTimeMs).toBe(500);
-      expect(comparison[0].tokensPerSecond).toBe(200); // 100 / 0.5s = 200 TPS
-      expect(comparison[0].successRate).toBe(100);
-      expect(comparison[0].costAccumulated).toBe(0.05);
-      expect(comparison[0].requestCount).toBe(1);
-      expect(comparison[0].failedRequestCount).toBe(0);
+      expect(comparison[0]!.modelId).toBe('claude-opus-4');
+      expect(comparison[0]!.responseTimeMs).toBe(500);
+      expect(comparison[0]!.tokensPerSecond).toBe(200); // 100 / 0.5s = 200 TPS
+      expect(comparison[0]!.successRate).toBe(100);
+      expect(comparison[0]!.costAccumulated).toBe(0.05);
+      expect(comparison[0]!.requestCount).toBe(1);
+      expect(comparison[0]!.failedRequestCount).toBe(0);
     });
 
     it('test_model_comparison_multiple_models: verifies metrics for multiple models', () => {
@@ -1215,8 +1215,8 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
       // Assert: Sorted by model ID
       const comparison = indicator.getModelComparison();
       expect(comparison).toHaveLength(2);
-      expect(comparison[0].modelId).toBe('claude-opus-4');
-      expect(comparison[1].modelId).toBe('claude-sonnet-4');
+      expect(comparison[0]!.modelId).toBe('claude-opus-4');
+      expect(comparison[1]!.modelId).toBe('claude-sonnet-4');
     });
 
     it('test_model_comparison_accumulates: verifies metrics accumulate for same model', () => {
@@ -1240,10 +1240,10 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
       // Assert
       const comparison = indicator.getModelComparison();
       expect(comparison).toHaveLength(1);
-      expect(comparison[0].modelId).toBe('claude-opus-4');
-      expect(comparison[0].responseTimeMs).toBe(500); // Average: (400 + 600) / 2
-      expect(comparison[0].costAccumulated).toBeCloseTo(0.1, 4); // Sum: 0.04 + 0.06
-      expect(comparison[0].requestCount).toBe(2);
+      expect(comparison[0]!.modelId).toBe('claude-opus-4');
+      expect(comparison[0]!.responseTimeMs).toBe(500); // Average: (400 + 600) / 2
+      expect(comparison[0]!.costAccumulated).toBeCloseTo(0.1, 4); // Sum: 0.04 + 0.06
+      expect(comparison[0]!.requestCount).toBe(2);
     });
 
     it('test_model_comparison_with_failures: verifies model metrics include failures', () => {
@@ -1272,9 +1272,9 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
 
       // Assert
       const comparison = indicator.getModelComparison();
-      expect(comparison[0].requestCount).toBe(3);
-      expect(comparison[0].failedRequestCount).toBe(1);
-      expect(comparison[0].successRate).toBeCloseTo(66.67, 1); // 2/3 = 66.67%
+      expect(comparison[0]!.requestCount).toBe(3);
+      expect(comparison[0]!.failedRequestCount).toBe(1);
+      expect(comparison[0]!.successRate).toBeCloseTo(66.67, 1); // 2/3 = 66.67%
     });
 
     it('test_model_comparison_sorted_by_id: verifies models sorted alphabetically by ID', () => {
@@ -1470,7 +1470,7 @@ describe('M12: Context Window Indicator ViewModel Tests', () => {
 
       // Assert: TPS should be 0 to avoid infinity
       const comparison = indicator.getModelComparison();
-      expect(comparison[0].tokensPerSecond).toBe(0);
+      expect(comparison[0]!.tokensPerSecond).toBe(0);
     });
 
     it('test_edge_case_negative_budget: verifies negative budget treated as no limit', () => {

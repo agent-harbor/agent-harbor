@@ -518,9 +518,9 @@ describe('Session Tabs ViewModel Tests', () => {
       });
 
       const sessions = vm.sessions;
-      expect(sessions[0].id).toBe('s1');
-      expect(sessions[1].id).toBe('s2');
-      expect(sessions[2].id).toBe('s3');
+      expect(sessions[0]!.id).toBe('s1');
+      expect(sessions[1]!.id).toBe('s2');
+      expect(sessions[2]!.id).toBe('s3');
     });
   });
 
@@ -552,8 +552,8 @@ describe('Session Tabs ViewModel Tests', () => {
 
       expect(sessions.length).toBe(4);
       // Verify it's a copy
-      sessions[0].label = 'Modified';
-      expect(vm.sessions[0].label).toBe('Planning');
+      sessions[0]!.label = 'Modified';
+      expect(vm.sessions[0]!.label).toBe('Planning');
     });
 
     it('test_session_count: returns correct count', () => {
@@ -1141,8 +1141,8 @@ describe('Session Tabs ViewModel Tests', () => {
       ]);
 
       const sessions = vm.sessions;
-      expect(sessions[0].id).toBe('session-3');
-      expect(sessions[2].id).toBe('session-1');
+      expect(sessions[0]!.id).toBe('session-3');
+      expect(sessions[2]!.id).toBe('session-1');
     });
 
     it('test_clear_sessions: clears all sessions', () => {
@@ -1374,7 +1374,7 @@ describe('Session Tabs ViewModel Tests', () => {
         sessions: [createSession({ label: 'Session \u{1F680} Rocket' })],
       });
 
-      expect(vm.sessions[0].label).toBe('Session \u{1F680} Rocket');
+      expect(vm.sessions[0]!.label).toBe('Session \u{1F680} Rocket');
     });
 
     it('test_multiple_active_sessions: handles multiple active sessions', () => {
@@ -1463,7 +1463,7 @@ describe('Session Tabs ViewModel Tests', () => {
         sessions: [createSession({ status: 'completed' })],
       });
 
-      expect(vm.sessions[0].status).toBe('completed');
+      expect(vm.sessions[0]!.status).toBe('completed');
     });
 
     it('test_active_indicator: active sessions return active status', () => {
@@ -1472,7 +1472,7 @@ describe('Session Tabs ViewModel Tests', () => {
         sessions: [createSession({ status: 'active' })],
       });
 
-      expect(vm.sessions[0].status).toBe('active');
+      expect(vm.sessions[0]!.status).toBe('active');
     });
 
     it('test_failed_indicator: failed sessions return failed status', () => {
@@ -1481,7 +1481,7 @@ describe('Session Tabs ViewModel Tests', () => {
         sessions: [createSession({ status: 'failed' })],
       });
 
-      expect(vm.sessions[0].status).toBe('failed');
+      expect(vm.sessions[0]!.status).toBe('failed');
     });
 
     it('test_queued_indicator: queued sessions return queued status', () => {
@@ -1490,7 +1490,7 @@ describe('Session Tabs ViewModel Tests', () => {
         sessions: [createSession({ status: 'queued' })],
       });
 
-      expect(vm.sessions[0].status).toBe('queued');
+      expect(vm.sessions[0]!.status).toBe('queued');
     });
 
     it('test_all_indicators_in_task: task with all status types', () => {
@@ -1516,7 +1516,7 @@ describe('Session Tabs ViewModel Tests', () => {
         sessions: [createSession({ status: 'queued' })],
       });
 
-      expect(vm.sessions[0].status).toBe('queued');
+      expect(vm.sessions[0]!.status).toBe('queued');
 
       vm.updateSessionState('session-1', 'active');
       expect(vm.getSessionState('session-1')).toBe('active');
@@ -1544,7 +1544,6 @@ describe('Session Tabs ViewModel Tests', () => {
     it('test_typical_session_lifecycle: typical session lifecycle', () => {
       const config = createConfig({
         sessions: [],
-        selectedSessionId: undefined,
       });
       const vm = new SessionTabsVM(config);
 

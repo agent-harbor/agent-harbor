@@ -1013,7 +1013,7 @@ describe('Instructions Card ViewModel Tests', () => {
       vm.submit();
 
       expect(onSubmit).toHaveBeenCalledTimes(1);
-      const data: InstructionsSubmissionData = onSubmit.mock.calls[0][0];
+      const data: InstructionsSubmissionData = onSubmit.mock.calls[0]![0];
 
       expect(data.text).toBe('Fix the bug');
       expect(data.trimmedText).toBe('Fix the bug');
@@ -1029,7 +1029,7 @@ describe('Instructions Card ViewModel Tests', () => {
 
       vm.submit();
 
-      const data: InstructionsSubmissionData = onSubmit.mock.calls[0][0];
+      const data: InstructionsSubmissionData = onSubmit.mock.calls[0]![0];
       expect(data.position).toBe('bottom');
       expect(data.forkIndex).toBeNull();
       expect(data.createsBranch).toBe(false);
@@ -1285,7 +1285,7 @@ describe('Instructions Card ViewModel Tests', () => {
       vm.submit();
       expect(onSubmit).toHaveBeenCalled();
 
-      const data: InstructionsSubmissionData = onSubmit.mock.calls[0][0];
+      const data: InstructionsSubmissionData = onSubmit.mock.calls[0]![0];
       expect(data.createsBranch).toBe(true);
       expect(data.forkIndex).toBe(5);
       expect(data.agents.get('claude-3-opus')).toBe(2);

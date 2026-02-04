@@ -220,7 +220,7 @@ export class ScenarioRunner {
     try {
       // Execute each timeline step
       for (let i = 0; i < this.scenario.timeline.length; i++) {
-        const step = this.scenario.timeline[i];
+        const step = this.scenario.timeline[i]!;
         await this.executeStep(step, i);
       }
 

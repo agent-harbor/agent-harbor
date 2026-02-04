@@ -226,11 +226,11 @@ describe('Storage Service', () => {
         expect(result).toHaveLength(3);
 
         // Valid drafts should load successfully
-        expect(result[0].draft).toEqual({ id: 'd1', prompt: 'Valid draft' });
-        expect(result[2].draft).toEqual({ id: 'd3', prompt: 'Another valid draft' });
+        expect(result[0]!.draft).toEqual({ id: 'd1', prompt: 'Valid draft' });
+        expect(result[2]!.draft).toEqual({ id: 'd3', prompt: 'Another valid draft' });
 
         // Corrupted draft should have error
-        expect(result[1].error).toContain('Failed to parse JSON');
+        expect(result[1]!.error).toContain('Failed to parse JSON');
       });
     });
 
@@ -673,7 +673,7 @@ describe('Storage Service', () => {
         });
 
         // Final version should be latest
-        expect(result[4].version).toBe(5);
+        expect(result[4]!.version).toBe(5);
       });
 
       it('should isolate storage between different data types', async () => {

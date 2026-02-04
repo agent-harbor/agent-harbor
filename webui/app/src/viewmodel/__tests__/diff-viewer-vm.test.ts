@@ -568,10 +568,10 @@ describe('Diff Viewer ViewModel Tests', () => {
 
       // Assert
       expect(lines).toHaveLength(1);
-      expect(lines[0].type).toBe('hunk');
-      expect(lines[0].content).toBe('@@ -1,5 +1,10 @@ function foo()');
-      expect(lines[0].oldLineNumber).toBeNull();
-      expect(lines[0].newLineNumber).toBeNull();
+      expect(lines[0]!.type).toBe('hunk');
+      expect(lines[0]!.content).toBe('@@ -1,5 +1,10 @@ function foo()');
+      expect(lines[0]!.oldLineNumber).toBeNull();
+      expect(lines[0]!.newLineNumber).toBeNull();
     });
 
     it('test_diff_viewer_parse_additions: parseDiffLines identifies additions', () => {
@@ -584,10 +584,10 @@ describe('Diff Viewer ViewModel Tests', () => {
 
       // Assert
       expect(lines).toHaveLength(2);
-      expect(lines[1].type).toBe('addition');
-      expect(lines[1].content).toBe('added line');
-      expect(lines[1].oldLineNumber).toBeNull();
-      expect(lines[1].newLineNumber).toBe(1);
+      expect(lines[1]!.type).toBe('addition');
+      expect(lines[1]!.content).toBe('added line');
+      expect(lines[1]!.oldLineNumber).toBeNull();
+      expect(lines[1]!.newLineNumber).toBe(1);
     });
 
     it('test_diff_viewer_parse_deletions: parseDiffLines identifies deletions', () => {
@@ -600,10 +600,10 @@ describe('Diff Viewer ViewModel Tests', () => {
 
       // Assert
       expect(lines).toHaveLength(2);
-      expect(lines[1].type).toBe('deletion');
-      expect(lines[1].content).toBe('removed line');
-      expect(lines[1].oldLineNumber).toBe(1);
-      expect(lines[1].newLineNumber).toBeNull();
+      expect(lines[1]!.type).toBe('deletion');
+      expect(lines[1]!.content).toBe('removed line');
+      expect(lines[1]!.oldLineNumber).toBe(1);
+      expect(lines[1]!.newLineNumber).toBeNull();
     });
 
     it('test_diff_viewer_parse_context: parseDiffLines identifies context lines', () => {
@@ -616,10 +616,10 @@ describe('Diff Viewer ViewModel Tests', () => {
 
       // Assert
       expect(lines).toHaveLength(2);
-      expect(lines[1].type).toBe('context');
-      expect(lines[1].content).toBe('context line');
-      expect(lines[1].oldLineNumber).toBe(1);
-      expect(lines[1].newLineNumber).toBe(1);
+      expect(lines[1]!.type).toBe('context');
+      expect(lines[1]!.content).toBe('context line');
+      expect(lines[1]!.oldLineNumber).toBe(1);
+      expect(lines[1]!.newLineNumber).toBe(1);
     });
 
     it('test_diff_viewer_parse_line_numbers: line numbers calculated correctly', () => {
@@ -639,7 +639,7 @@ describe('Diff Viewer ViewModel Tests', () => {
       // - context line 3: old=4, new=5
 
       // Find the first context line after first hunk
-      const firstContext = lines[1];
+      const firstContext = lines[1]!;
       expect(firstContext.type).toBe('context');
       expect(firstContext.oldLineNumber).toBe(1);
       expect(firstContext.newLineNumber).toBe(1);
@@ -763,8 +763,8 @@ describe('Diff Viewer ViewModel Tests', () => {
 
       // Assert
       expect(vm.fileCount).toBe(2);
-      expect(vm.files[0].id).toBe('new-file-1');
-      expect(vm.files[1].id).toBe('new-file-2');
+      expect(vm.files[0]!.id).toBe('new-file-1');
+      expect(vm.files[1]!.id).toBe('new-file-2');
     });
 
     it('test_diff_viewer_update_resets_index: updating files resets currentFileIndex', () => {
@@ -853,11 +853,11 @@ describe('Diff Viewer ViewModel Tests', () => {
       });
 
       // Assert
-      expect(vm.files[0].status).toBe('added');
-      expect(vm.files[1].status).toBe('modified');
-      expect(vm.files[2].status).toBe('deleted');
-      expect(vm.files[3].status).toBe('renamed');
-      expect(vm.files[3].oldPath).toBe('old/path.ts');
+      expect(vm.files[0]!.status).toBe('added');
+      expect(vm.files[1]!.status).toBe('modified');
+      expect(vm.files[2]!.status).toBe('deleted');
+      expect(vm.files[3]!.status).toBe('renamed');
+      expect(vm.files[3]!.oldPath).toBe('old/path.ts');
     });
 
     it('test_diff_viewer_parse_multiline_hunk: parses multiple hunk headers', () => {
@@ -870,8 +870,8 @@ describe('Diff Viewer ViewModel Tests', () => {
       // Assert: Should have 2 hunk headers
       const hunkLines = lines.filter(l => l.type === 'hunk');
       expect(hunkLines).toHaveLength(2);
-      expect(hunkLines[0].content).toContain('@@ -1,5 +1,7 @@');
-      expect(hunkLines[1].content).toContain('@@ -10,3 +12,4 @@');
+      expect(hunkLines[0]!.content).toContain('@@ -1,5 +1,7 @@');
+      expect(hunkLines[1]!.content).toContain('@@ -10,3 +12,4 @@');
     });
 
     it('test_diff_viewer_parse_hunk_without_count: parses hunk header without count', () => {
@@ -885,10 +885,10 @@ describe('Diff Viewer ViewModel Tests', () => {
 
       // Assert
       expect(lines).toHaveLength(2);
-      expect(lines[0].type).toBe('hunk');
-      expect(lines[1].type).toBe('context');
-      expect(lines[1].oldLineNumber).toBe(5);
-      expect(lines[1].newLineNumber).toBe(7);
+      expect(lines[0]!.type).toBe('hunk');
+      expect(lines[1]!.type).toBe('context');
+      expect(lines[1]!.oldLineNumber).toBe(5);
+      expect(lines[1]!.newLineNumber).toBe(7);
     });
 
     it('test_diff_viewer_totals_empty: totals are 0 with no files', () => {
