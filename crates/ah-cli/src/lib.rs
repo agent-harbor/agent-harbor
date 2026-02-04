@@ -19,6 +19,7 @@ pub mod task;
 pub mod test_config;
 pub mod transport;
 pub mod tui;
+pub mod webui;
 
 pub trait SubcommandOverrides {
     fn config_path(&self) -> &'static str;
@@ -85,6 +86,8 @@ pub enum Commands {
     Health(health::HealthArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
+    /// Start the Agent Harbor WebUI server
+    Webui(webui::WebuiArgs),
 }
 
 #[derive(Subcommand)]
@@ -147,6 +150,7 @@ impl Cli {
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}
             Commands::Credentials(_) => {}
+            Commands::Webui(_) => {}
         }
     }
 

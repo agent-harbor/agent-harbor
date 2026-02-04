@@ -154,5 +154,6 @@ async fn main() -> Result<()> {
         }
         Commands::Health(args) => args.run().await,
         Commands::Credentials(args) => args.run(&config_result).await,
+        Commands::Webui(args) => args.run().await,
     }
 }
