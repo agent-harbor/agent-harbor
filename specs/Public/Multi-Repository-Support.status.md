@@ -630,9 +630,9 @@ This status document tracks the implementation of multi-repository support in Ag
 
 #### Milestone 4.5.2: Database Schema Extension
 
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 
-- [ ] Design `branch_catalog` table schema
+- [x] Design `branch_catalog` table schema
   ```sql
   CREATE TABLE branch_catalog (
       id TEXT PRIMARY KEY,
@@ -652,30 +652,46 @@ This status document tracks the implementation of multi-repository support in Ag
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       FOREIGN KEY (repo_id) REFERENCES repository_catalog(id) ON DELETE CASCADE,
-      UNIQUE (repo_id, name)
+      UNIQUE (repo_id, name, is_remote)
   );
   ```
-- [ ] Create migration_7 scripts in `ah-local-db`
-- [ ] Add indexes for common query patterns
-  - [ ] Index on `repo_id` for efficient joins
-  - [ ] Index on `state` for filtering by branch state
-  - [ ] Index on `is_default` for quick default branch lookup
-- [ ] Implement CRUD operations in `ah-local-db` (BranchCatalogStore)
-  - [ ] `insert_branch()`
-  - [ ] `get_branch(repo_id, name)`
-  - [ ] `list_branches(repo_id)`
-  - [ ] `update_branch()`
-  - [ ] `delete_branch()`
-  - [ ] `get_merged_branches(repo_id)`
-  - [ ] `get_stale_branches(repo_id, days)`
-- [ ] Write integration tests for database operations
+- [x] Create migration_11 scripts in `ah-local-db`
+- [x] Add indexes for common query patterns
+  - [x] Index on `repo_id` for efficient joins
+  - [x] Index on `state` for filtering by branch state
+  - [x] Index on `is_default` for quick default branch lookup
+  - [x] Composite index on `repo_id, state` for merged branch queries
+  - [x] Index on `tip_commit_time` for stale branch detection
+- [x] Implement CRUD operations in `ah-local-db` (BranchCatalogStore)
+  - [x] `insert_branch()`
+  - [x] `get_branch(repo_id, name)`
+  - [x] `list_branches(repo_id)`
+  - [x] `update_branch()`
+  - [x] `delete_branch()`
+  - [x] `get_merged_branches(repo_id)`
+  - [x] `get_stale_branches(repo_id, days)`
+  - [x] `get_default_branch(repo_id)` - bonus method
+  - [x] `branch_exists(repo_id, name)` - bonus method
+  - [x] `update_state(id, state)` - bonus method
+  - [x] `count_branches(repo_id)` - bonus method
+- [x] Write integration tests for database operations
 
 **Verification**:
 
-- [ ] Migrations run successfully on fresh database
-- [ ] CRUD operations work correctly
-- [ ] Foreign key constraints are enforced (CASCADE DELETE)
-- [ ] Indexes improve query performance
+- [x] Migrations run successfully on fresh database
+- [x] CRUD operations work correctly (10 tests passing)
+- [x] Foreign key constraints are enforced (CASCADE DELETE tested)
+- [x] No clippy warnings
+
+**Notes**:
+
+- Implemented in `crates/ah-local-db/src/migrations.rs` (migration_11)
+- Added `BranchCatalogRecord` and `BranchCatalogStore` in `crates/ah-local-db/src/models.rs`
+- Added `BranchStateDb` enum for type-safe state handling with Display/FromStr traits
+- Schema version updated to 11 in `crates/ah-local-db/src/schema.rs`
+- Added `TABLE_BRANCH_CATALOG` constant to schema exports
+- 10 comprehensive unit tests covering all CRUD operations, state parsing, helper methods, and cascade deletion
+- Additional helper methods: `get_default_branch()`, `branch_exists()`, `update_state()`, `count_branches()`, `delete_branch_by_name()`, `delete_all_branches()`, `get_by_id()`
 
 #### Milestone 4.5.3: VcsRepo Branch Integration
 

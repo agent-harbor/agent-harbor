@@ -64,6 +64,10 @@ pub use models::{
     AuditEventStats,
     AuditEventStore,
     AuditEventType,
+    // Branch catalog types
+    BranchCatalogRecord,
+    BranchCatalogStore,
+    BranchStateDb,
     CreateAuditEventParams,
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,

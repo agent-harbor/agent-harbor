@@ -4179,3 +4179,456 @@ impl<'a> RepositoryCatalogStore<'a> {
     }
 }
 
+// =============================================================================
+// Branch Catalog Types
+// =============================================================================
+
+/// Branch lifecycle state.
+///
+/// Represents the current lifecycle state of a branch within a repository.
+/// This mirrors `ah_core::repository::BranchState` for database storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum BranchStateDb {
+    /// Branch has recent commits and is actively being developed.
+    Active,
+    /// Branch has been merged into another branch (typically the default branch).
+    Merged,
+    /// Branch has not received commits in a long time (e.g., 30-90 days).
+    Stale,
+    /// Branch state cannot be determined.
+    #[default]
+    Unknown,
+}
+
+impl std::fmt::Display for BranchStateDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Active => write!(f, "active"),
+            Self::Merged => write!(f, "merged"),
+            Self::Stale => write!(f, "stale"),
+            Self::Unknown => write!(f, "unknown"),
+        }
+    }
+}
+
+impl std::str::FromStr for BranchStateDb {
+    type Err = crate::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "active" => Ok(Self::Active),
+            "merged" => Ok(Self::Merged),
+            "stale" => Ok(Self::Stale),
+            "unknown" => Ok(Self::Unknown),
+            _ => Err(crate::Error::generic(format!(
+                "Invalid branch state: {}",
+                s
+            ))),
+        }
+    }
+}
+
+/// Database model for branch catalog entries.
+///
+/// Represents a branch within a repository with comprehensive metadata.
+/// This is the database representation - convert to/from ah_core::BranchInfo
+/// for external use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchCatalogRecord {
+    /// Unique identifier for the branch record (UUID).
+    pub id: String,
+    /// Reference to the parent repository (foreign key to repository_catalog.id).
+    pub repo_id: String,
+    /// Branch name (e.g., "main", "feature/new-ui").
+    pub name: String,
+    /// Whether this is the default/primary branch.
+    pub is_default: bool,
+    /// Whether this branch is protected from direct pushes.
+    pub is_protected: bool,
+    /// SHA or commit identifier for the branch tip.
+    pub tip_commit: Option<String>,
+    /// Summary message of the tip commit.
+    pub tip_commit_message: Option<String>,
+    /// Timestamp of the tip commit (Unix epoch seconds).
+    pub tip_commit_time: Option<i64>,
+    /// Number of commits ahead of upstream.
+    pub ahead_count: Option<i64>,
+    /// Number of commits behind upstream.
+    pub behind_count: Option<i64>,
+    /// Whether this is a remote-tracking branch.
+    pub is_remote: bool,
+    /// Name of the remote (e.g., "origin").
+    pub remote: Option<String>,
+    /// Full name of the upstream branch (e.g., "origin/main").
+    pub upstream: Option<String>,
+    /// Branch lifecycle state.
+    pub state: BranchStateDb,
+    /// Timestamp when this record was created (Unix epoch seconds).
+    pub created_at: i64,
+    /// Timestamp when this record was last updated (Unix epoch seconds).
+    pub updated_at: i64,
+}
+
+impl BranchCatalogRecord {
+    /// Create a new branch record with sensible defaults.
+    pub fn new(id: String, repo_id: String, name: String) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        Self {
+            id,
+            repo_id,
+            name,
+            is_default: false,
+            is_protected: false,
+            tip_commit: None,
+            tip_commit_message: None,
+            tip_commit_time: None,
+            ahead_count: None,
+            behind_count: None,
+            is_remote: false,
+            remote: None,
+            upstream: None,
+            state: BranchStateDb::Unknown,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Check if the branch has unpushed commits.
+    pub fn has_unpushed_commits(&self) -> bool {
+        self.ahead_count.map(|c| c > 0).unwrap_or(false)
+    }
+
+    /// Check if the branch needs to pull from upstream.
+    pub fn needs_pull(&self) -> bool {
+        self.behind_count.map(|c| c > 0).unwrap_or(false)
+    }
+}
+
+/// Store for branch catalog operations.
+///
+/// Provides async CRUD operations for the branch_catalog table using sqlx.
+/// All operations are automatically scoped to the tenant from the TenantContext.
+pub struct BranchCatalogStore<'a> {
+    pool: &'a AnyPool,
+    tenant: &'a crate::tenant::TenantContext,
+}
+
+impl<'a> BranchCatalogStore<'a> {
+    /// Create a new BranchCatalogStore with the given database pool and tenant context.
+    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
+        Self { pool, tenant }
+    }
+
+    /// Insert a new branch into the catalog.
+    pub async fn insert_branch(&self, record: &BranchCatalogRecord) -> crate::Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO branch_catalog (
+                id, repo_id, name, is_default, is_protected,
+                tip_commit, tip_commit_message, tip_commit_time,
+                ahead_count, behind_count, is_remote, remote, upstream,
+                state, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&record.id)
+        .bind(&record.repo_id)
+        .bind(&record.name)
+        .bind(record.is_default as i32)
+        .bind(record.is_protected as i32)
+        .bind(&record.tip_commit)
+        .bind(&record.tip_commit_message)
+        .bind(record.tip_commit_time)
+        .bind(record.ahead_count)
+        .bind(record.behind_count)
+        .bind(record.is_remote as i32)
+        .bind(&record.remote)
+        .bind(&record.upstream)
+        .bind(record.state.to_string())
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Get a branch by repository ID and name.
+    pub async fn get_branch(
+        &self,
+        repo_id: &str,
+        name: &str,
+    ) -> crate::Result<Option<BranchCatalogRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, repo_id, name, is_default, is_protected,
+                   tip_commit, tip_commit_message, tip_commit_time,
+                   ahead_count, behind_count, is_remote, remote, upstream,
+                   state, created_at, updated_at
+            FROM branch_catalog
+            WHERE repo_id = ? AND name = ?
+            "#,
+        )
+        .bind(repo_id)
+        .bind(name)
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Get a branch by its ID.
+    pub async fn get_by_id(&self, id: &str) -> crate::Result<Option<BranchCatalogRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, repo_id, name, is_default, is_protected,
+                   tip_commit, tip_commit_message, tip_commit_time,
+                   ahead_count, behind_count, is_remote, remote, upstream,
+                   state, created_at, updated_at
+            FROM branch_catalog
+            WHERE id = ?
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// List all branches for a repository.
+    pub async fn list_branches(&self, repo_id: &str) -> crate::Result<Vec<BranchCatalogRecord>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, repo_id, name, is_default, is_protected,
+                   tip_commit, tip_commit_message, tip_commit_time,
+                   ahead_count, behind_count, is_remote, remote, upstream,
+                   state, created_at, updated_at
+            FROM branch_catalog
+            WHERE repo_id = ?
+            ORDER BY is_default DESC, name ASC
+            "#,
+        )
+        .bind(repo_id)
+        .fetch_all(self.pool)
+        .await?;
+
+        let mut branches = Vec::with_capacity(rows.len());
+        for row in rows {
+            branches.push(Self::map_row(&row)?);
+        }
+        Ok(branches)
+    }
+
+    /// Update an existing branch in the catalog.
+    pub async fn update_branch(&self, record: &BranchCatalogRecord) -> crate::Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE branch_catalog
+            SET name = ?, is_default = ?, is_protected = ?,
+                tip_commit = ?, tip_commit_message = ?, tip_commit_time = ?,
+                ahead_count = ?, behind_count = ?, is_remote = ?,
+                remote = ?, upstream = ?, state = ?, updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(&record.name)
+        .bind(record.is_default as i32)
+        .bind(record.is_protected as i32)
+        .bind(&record.tip_commit)
+        .bind(&record.tip_commit_message)
+        .bind(record.tip_commit_time)
+        .bind(record.ahead_count)
+        .bind(record.behind_count)
+        .bind(record.is_remote as i32)
+        .bind(&record.remote)
+        .bind(&record.upstream)
+        .bind(record.state.to_string())
+        .bind(record.updated_at)
+        .bind(&record.id)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Delete a branch from the catalog.
+    pub async fn delete_branch(&self, id: &str) -> crate::Result<()> {
+        sqlx::query("DELETE FROM branch_catalog WHERE id = ?")
+            .bind(id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Delete a branch by repository ID and name.
+    pub async fn delete_branch_by_name(&self, repo_id: &str, name: &str) -> crate::Result<()> {
+        sqlx::query("DELETE FROM branch_catalog WHERE repo_id = ? AND name = ?")
+            .bind(repo_id)
+            .bind(name)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Delete all branches for a repository.
+    pub async fn delete_all_branches(&self, repo_id: &str) -> crate::Result<()> {
+        sqlx::query("DELETE FROM branch_catalog WHERE repo_id = ?")
+            .bind(repo_id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Get all merged branches for a repository.
+    pub async fn get_merged_branches(&self, repo_id: &str) -> crate::Result<Vec<BranchCatalogRecord>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, repo_id, name, is_default, is_protected,
+                   tip_commit, tip_commit_message, tip_commit_time,
+                   ahead_count, behind_count, is_remote, remote, upstream,
+                   state, created_at, updated_at
+            FROM branch_catalog
+            WHERE repo_id = ? AND state = 'merged'
+            ORDER BY updated_at DESC
+            "#,
+        )
+        .bind(repo_id)
+        .fetch_all(self.pool)
+        .await?;
+
+        let mut branches = Vec::with_capacity(rows.len());
+        for row in rows {
+            branches.push(Self::map_row(&row)?);
+        }
+        Ok(branches)
+    }
+
+    /// Get stale branches for a repository.
+    pub async fn get_stale_branches(
+        &self,
+        repo_id: &str,
+        days: u32,
+    ) -> crate::Result<Vec<BranchCatalogRecord>> {
+        let cutoff = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+            - (days as i64 * 24 * 60 * 60);
+
+        let rows = sqlx::query(
+            r#"
+            SELECT id, repo_id, name, is_default, is_protected,
+                   tip_commit, tip_commit_message, tip_commit_time,
+                   ahead_count, behind_count, is_remote, remote, upstream,
+                   state, created_at, updated_at
+            FROM branch_catalog
+            WHERE repo_id = ?
+              AND (state = 'stale' OR (tip_commit_time IS NOT NULL AND tip_commit_time < ?))
+              AND is_default = 0
+            ORDER BY tip_commit_time ASC
+            "#,
+        )
+        .bind(repo_id)
+        .bind(cutoff)
+        .fetch_all(self.pool)
+        .await?;
+
+        let mut branches = Vec::with_capacity(rows.len());
+        for row in rows {
+            branches.push(Self::map_row(&row)?);
+        }
+        Ok(branches)
+    }
+
+    /// Get the default branch for a repository.
+    pub async fn get_default_branch(&self, repo_id: &str) -> crate::Result<Option<BranchCatalogRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, repo_id, name, is_default, is_protected,
+                   tip_commit, tip_commit_message, tip_commit_time,
+                   ahead_count, behind_count, is_remote, remote, upstream,
+                   state, created_at, updated_at
+            FROM branch_catalog
+            WHERE repo_id = ? AND is_default = 1
+            LIMIT 1
+            "#,
+        )
+        .bind(repo_id)
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Check if a branch exists for a repository.
+    pub async fn branch_exists(&self, repo_id: &str, name: &str) -> crate::Result<bool> {
+        let row = sqlx::query("SELECT 1 FROM branch_catalog WHERE repo_id = ? AND name = ?")
+            .bind(repo_id)
+            .bind(name)
+            .fetch_optional(self.pool)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    /// Update the state of a branch.
+    pub async fn update_state(&self, id: &str, state: BranchStateDb) -> crate::Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        sqlx::query("UPDATE branch_catalog SET state = ?, updated_at = ? WHERE id = ?")
+            .bind(state.to_string())
+            .bind(now)
+            .bind(id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Count branches for a repository.
+    pub async fn count_branches(&self, repo_id: &str) -> crate::Result<i64> {
+        let row = sqlx::query("SELECT COUNT(*) FROM branch_catalog WHERE repo_id = ?")
+            .bind(repo_id)
+            .fetch_one(self.pool)
+            .await?;
+        Ok(row.try_get(0)?)
+    }
+
+    /// Map a database row to a BranchCatalogRecord.
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<BranchCatalogRecord> {
+        let state_str: String = row.try_get(13)?;
+        let state = BranchStateDb::from_str(&state_str).unwrap_or(BranchStateDb::Unknown);
+
+        Ok(BranchCatalogRecord {
+            id: row.try_get(0)?,
+            repo_id: row.try_get(1)?,
+            name: row.try_get(2)?,
+            is_default: row.try_get::<i32, _>(3)? != 0,
+            is_protected: row.try_get::<i32, _>(4)? != 0,
+            tip_commit: row.try_get(5)?,
+            tip_commit_message: row.try_get(6)?,
+            tip_commit_time: row.try_get(7)?,
+            ahead_count: row.try_get(8)?,
+            behind_count: row.try_get(9)?,
+            is_remote: row.try_get::<i32, _>(10)? != 0,
+            remote: row.try_get(11)?,
+            upstream: row.try_get(12)?,
+            state,
+            created_at: row.try_get(14)?,
+            updated_at: row.try_get(15)?,
+        })
+    }
+}

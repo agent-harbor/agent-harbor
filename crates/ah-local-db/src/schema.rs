@@ -11,10 +11,11 @@
 ///
 /// This is updated whenever a new migration is added.
 /// Version 8: Created proper Tasks table as first-class user entity, made feedback task-centric.
-/// Tasks are the user's unit of work. Sessions belong to tasks. Feedback belongs to tasks.
-/// Loop-specific state (strategy, iteration, phase) is managed by the loop driver in files.
 /// Version 9: Added audit_events table for sandbox filesystem access audit logging.
-pub const SCHEMA_VERSION: u32 = 9;
+/// Version 10: Added repository_catalog and repository_metadata tables.
+/// Version 11: Added repository_id to drafts table.
+/// Version 12: Added branch_catalog table for branch metadata storage.
+pub const SCHEMA_VERSION: u32 = 12;
 
 // Table names
 pub const TABLE_SCHEMA_MIGRATIONS: &str = "schema_migrations";
@@ -30,6 +31,9 @@ pub const TABLE_FS_SNAPSHOTS: &str = "fs_snapshots";
 pub const TABLE_KV: &str = "kv";
 pub const TABLE_FEEDBACK_REQUESTS: &str = "feedback_requests";
 pub const TABLE_AUDIT_EVENTS: &str = "audit_events";
+pub const TABLE_REPOSITORY_CATALOG: &str = "repository_catalog";
+pub const TABLE_REPOSITORY_METADATA: &str = "repository_metadata";
+pub const TABLE_BRANCH_CATALOG: &str = "branch_catalog";
 
 // Column names for repos table
 pub mod repos {
