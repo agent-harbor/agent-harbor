@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3: Set up APT/YUM repositories; M6: Create build-macos-bundle.sh orchestration script; M9: Begin Apple entitlement approval process
+  :next_steps: M3: Set up APT/YUM repositories; M7: Configure DMG appearance and first-launch helper; M9: Begin Apple entitlement approval process
   :last_updated: 2026-02-04
-  :current_milestone: M6
+  :current_milestone: M7
   :END:
 
 * Introduction
@@ -632,7 +632,7 @@
 
 ** M6: macOS App Bundle Build Pipeline
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :END:
 
    Define and implement the complete build pipeline for creating the macOS app bundle
@@ -648,55 +648,71 @@
    *Addresses:* REQ-CI2, REQ-PC1, REQ-PC2, REQ-PC7, REQ-MAC1, REQ-MAC7
 
 *** Deliverables
-    - [ ] Create ~scripts/build-macos-bundle.sh~ orchestrating the full pipeline
+    - [x] Create ~scripts/build-macos-bundle.sh~ orchestrating the full pipeline
     - [x] Build ~ah~ CLI for target architecture (aarch64 or x86_64)
     - [x] Build ~ah-fs-snapshots-daemon~ for target architecture
     - [x] Build AgentHarbor.app + AgentFSKitExtension.appex via SwiftPM or xcodebuild
     - [x] Implement inside-out code signing in the build script
-    - [ ] Create Justfile targets: ~just build-macos-bundle~
-    - [ ] Document the complete build pipeline in ~docs/macOS-Build-Pipeline.md~
+    - [x] Create Justfile targets: ~just build-macos-bundle~
+    - [x] Document the complete build pipeline in ~docs/macOS-Build-Pipeline.md~
+    - [x] Add automated verification tests for bundle structure and signing
 
 *** Verification
     - test_name: verify_ah_binary_runs
+      file: scripts/verify-macos-bundle.sh
       description: Built ah binary runs on target architecture
-      status: pending
+      status: implemented
 
     - test_name: verify_bundle_contains_all_components
+      file: scripts/verify-macos-bundle.sh
       description: App bundle contains host app, CLI binaries, and FSKit extension
-      status: pending
+      status: implemented
 
     - test_name: verify_fskit_extension_in_correct_location
+      file: scripts/verify-macos-bundle.sh
       description: AgentFSKitExtension.appex is in Contents/Extensions/
-      status: pending
+      status: implemented
 
     - test_name: verify_fskit_extension_entitlements
+      file: scripts/verify-macos-bundle.sh
       description: Extension embeds com.apple.developer.fskit.fsmodule entitlement
-      status: pending
+      status: implemented
 
     - test_name: verify_inside_out_signing
+      file: scripts/verify-macos-bundle.sh
       description: Extension is signed before host app (codesign -dvvv shows valid signatures)
-      status: pending
+      status: implemented
 
 *** Implementation Details
 
-    The core build components are functional:
-    - ~just build-agent-harbor~ builds the app for development (Apple Development signing)
-    - ~just build-agent-harbor-release~ builds for release distribution
-    - ~just build-agent-harbor-xcode~ builds via xcodebuild with team ID and profiles
-    - Inside-out code signing is implemented (extension first, then host app)
-    - Code signing identity is parameterized via ~CODESIGN_IDENTITY~ environment variable
-      (set up by ~just user-setup~ for development, injected via secrets in CI)
+    The build pipeline is now fully orchestrated by ~scripts/build-macos-bundle.sh~:
 
-    What remains is a single ~scripts/build-macos-bundle.sh~ orchestration script
-    that ties together the Rust CLI build, webui build, and SwiftPM/xcodebuild
-    step into one command suitable for CI.
+    1. *Build webui* - Compiles the SolidStart CSR application (~webui/app~)
+    2. *Build CLI binaries* - Compiles ~ah~ and ~ah-fs-snapshots-daemon~ for target arch
+    3. *Build FSKit extension* - Builds ~AgentFSKitExtension.appex~ via existing targets
+    4. *Build host app* - Builds ~AgentHarbor~ SwiftUI application via SwiftPM
+    5. *Assemble bundle* - Creates app bundle structure, copies all components
+    6. *Code sign* - Signs inside-out (CLI binaries, extension, then host app)
+
+    *Justfile targets:*
+    - ~just build-macos-bundle~ - Debug build for aarch64 (development)
+    - ~just build-macos-bundle-release~ - Release build for aarch64
+    - ~just build-macos-bundle-universal~ - Universal binary (Intel + Apple Silicon)
+    - ~just build-macos-bundle-universal-release~ - Universal release build
+    - ~just verify-macos-bundle~ - Verify bundle structure and signing
+
+    *Environment variables:*
+    - ~ARCH~ - Target architecture: aarch64 (default), x86_64, or universal
+    - ~RELEASE~ - Set to "true" for release builds
+    - ~CODESIGN_IDENTITY~ - Code signing certificate SHA-1 (set via ~just user-setup~)
 
     *Signing order (inside-out, per [[https://developer.apple.com/library/archive/technotes/tn2206/_index.html][Apple TN2206]]):*
 
     Do NOT use ~--deep~. Sign each component explicitly, innermost first:
 
-    1. Sign ~AgentFSKitExtension.appex~ with FSKit entitlements
-    2. Sign ~AgentHarbor.app~ with host app entitlements
+    1. Sign CLI binaries in ~Resources/cli/~
+    2. Sign ~AgentFSKitExtension.appex~ with FSKit entitlements
+    3. Sign ~AgentHarbor.app~ with host app entitlements
 
     *Final app bundle structure:*
 
@@ -716,16 +732,13 @@
     #+end_example
 
 *** Key Source Files
+    - scripts/build-macos-bundle.sh - Main orchestration script (380+ lines)
+    - scripts/verify-macos-bundle.sh - Bundle verification script (290+ lines)
+    - docs/macOS-Build-Pipeline.md - Complete build pipeline documentation
     - apps/macos/AgentHarbor/ - SwiftPM package and build directory
     - apps/macos/AgentHarbor/project.yml - XcodeGen project configuration
     - adapters/macos/xcode/AgentFSKitExtension/ - FSKit extension source
-    - Justfile - ~build-agent-harbor~, ~build-agent-harbor-release~ targets
-
-*** Outstanding Tasks
-    - [ ] Create ~scripts/build-macos-bundle.sh~ orchestrating full pipeline (Rust + webui + SwiftPM)
-    - [ ] Create ~just build-macos-bundle~ Justfile target wrapping the script
-    - [ ] Document the complete build pipeline in ~docs/macOS-Build-Pipeline.md~
-    - [ ] Add automated verification tests for bundle structure and signing
+    - Justfile - Build targets (~build-macos-bundle~, ~verify-macos-bundle~)
 
 ** M7: macOS DMG Assembly and Distribution
    :PROPERTIES:

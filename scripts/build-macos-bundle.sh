@@ -1,0 +1,523 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# =============================================================================
+# build-macos-bundle.sh - macOS App Bundle Orchestration Script
+# =============================================================================
+#
+# This script orchestrates the complete build pipeline for the AgentHarbor macOS
+# app bundle. It ties together multiple build systems (Cargo, yarn, SwiftPM/xcodebuild)
+# into a single command suitable for CI and local development.
+#
+# The build process follows Apple's inside-out code signing requirements:
+#   1. Build CLI binaries (ah, ah-fs-snapshots-daemon)
+#   2. Build webui static files
+#   3. Build AgentFSKitExtension.appex
+#   4. Build AgentHarbor.app host application
+#   5. Assemble app bundle (copy CLI binaries to Resources/cli/)
+#   6. Sign extension FIRST, then host app (inside-out signing)
+#
+# Usage:
+#   ./scripts/build-macos-bundle.sh [OPTIONS]
+#
+# Options:
+#   --arch ARCH         Target architecture: aarch64 (default), x86_64, or universal
+#   --sign IDENTITY     Code signing identity (SHA-1 or name). Default: $CODESIGN_IDENTITY
+#   --release           Build in release mode (default: debug)
+#   --skip-webui        Skip webui build (use existing dist/)
+#   --skip-cli          Skip CLI binary build (use existing binaries)
+#   --output-dir DIR    Custom output directory (default: based on config)
+#   --help              Show this help message
+#
+# Environment Variables:
+#   CODESIGN_IDENTITY           Default code signing identity
+#   APPLE_DEVELOPMENT_TEAM      Apple Developer Team ID (default: 22N368X833)
+#   WEBUI_EMBED_DIR             Override webui assets directory
+#
+# See docs/macOS-Build-Pipeline.md for detailed documentation.
+# =============================================================================
+
+set -euo pipefail
+
+# -----------------------------------------------------------------------------
+# Configuration and Defaults
+# -----------------------------------------------------------------------------
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# Default values
+ARCH="aarch64"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+BUILD_CONFIG="debug"
+SKIP_WEBUI=false
+SKIP_CLI=false
+OUTPUT_DIR=""
+
+# Apple team configuration (from Justfile)
+APPLE_DEVELOPMENT_TEAM="${APPLE_DEVELOPMENT_TEAM:-22N368X833}"
+
+# Color output helpers
+red()    { printf "\033[0;31m%s\033[0m\n" "$*"; }
+yellow() { printf "\033[1;33m%s\033[0m\n" "$*"; }
+green()  { printf "\033[0;32m%s\033[0m\n" "$*"; }
+blue()   { printf "\033[0;34m%s\033[0m\n" "$*"; }
+
+# -----------------------------------------------------------------------------
+# Usage and Argument Parsing
+# -----------------------------------------------------------------------------
+
+usage() {
+    sed -n '3,42p' "$0" | sed 's/^# \?//'
+    exit 0
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --arch)
+                ARCH="$2"
+                if [[ "$ARCH" != "aarch64" && "$ARCH" != "x86_64" && "$ARCH" != "universal" ]]; then
+                    red "Error: --arch must be 'aarch64', 'x86_64', or 'universal'"
+                    exit 1
+                fi
+                shift 2
+                ;;
+            --sign)
+                SIGN_IDENTITY="$2"
+                shift 2
+                ;;
+            --release)
+                BUILD_CONFIG="release"
+                shift
+                ;;
+            --skip-webui)
+                SKIP_WEBUI=true
+                shift
+                ;;
+            --skip-cli)
+                SKIP_CLI=true
+                shift
+                ;;
+            --output-dir)
+                OUTPUT_DIR="$2"
+                shift 2
+                ;;
+            --help|-h)
+                usage
+                ;;
+            *)
+                red "Error: Unknown option $1"
+                usage
+                ;;
+        esac
+    done
+}
+
+# -----------------------------------------------------------------------------
+# Platform Checks
+# -----------------------------------------------------------------------------
+
+check_platform() {
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        red "Error: This script must be run on macOS."
+        echo "The macOS app bundle build requires:"
+        echo "  - Xcode command-line tools"
+        echo "  - Swift toolchain"
+        echo "  - Code signing certificates"
+        exit 1
+    fi
+
+    # Check for required tools
+    local missing_tools=()
+
+    if ! command -v swift &>/dev/null; then
+        missing_tools+=("swift (install Xcode or Xcode Command Line Tools)")
+    fi
+
+    if ! command -v codesign &>/dev/null; then
+        missing_tools+=("codesign (part of Xcode Command Line Tools)")
+    fi
+
+    if ! command -v cargo &>/dev/null; then
+        missing_tools+=("cargo (install Rust toolchain)")
+    fi
+
+    if ! command -v yarn &>/dev/null; then
+        missing_tools+=("yarn (install via npm or brew)")
+    fi
+
+    if [[ ${#missing_tools[@]} -gt 0 ]]; then
+        red "Error: Missing required tools:"
+        for tool in "${missing_tools[@]}"; do
+            echo "  - $tool"
+        done
+        exit 1
+    fi
+}
+
+check_signing_identity() {
+    if [[ -z "$SIGN_IDENTITY" ]]; then
+        red "Error: No code signing identity specified."
+        echo ""
+        echo "Set the identity via one of these methods:"
+        echo "  1. Run 'just user-setup' to auto-detect your certificate"
+        echo "  2. Set CODESIGN_IDENTITY environment variable"
+        echo "  3. Pass --sign <identity> to this script"
+        echo ""
+        echo "See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
+        exit 1
+    fi
+
+    # Verify the identity exists in the keychain
+    if ! security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_IDENTITY"; then
+        yellow "Warning: Could not verify signing identity '$SIGN_IDENTITY' in keychain."
+        yellow "Build will continue, but signing may fail."
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Path Configuration
+# -----------------------------------------------------------------------------
+
+configure_paths() {
+    # Determine Rust target triple
+    case "$ARCH" in
+        aarch64)
+            RUST_TARGET="aarch64-apple-darwin"
+            SWIFT_ARCH="arm64"
+            ;;
+        x86_64)
+            RUST_TARGET="x86_64-apple-darwin"
+            SWIFT_ARCH="x86_64"
+            ;;
+        universal)
+            # Universal builds require both architectures
+            RUST_TARGET_ARM="aarch64-apple-darwin"
+            RUST_TARGET_X86="x86_64-apple-darwin"
+            SWIFT_ARCH="arm64 x86_64"
+            ;;
+    esac
+
+    # Build output directories
+    SWIFT_BUILD_DIR="$PROJECT_ROOT/apps/macos/AgentHarbor/.build"
+    CARGO_TARGET_DIR="$PROJECT_ROOT/target"
+
+    # Configure output path based on architecture and config
+    if [[ -z "$OUTPUT_DIR" ]]; then
+        if [[ "$ARCH" == "universal" ]]; then
+            OUTPUT_DIR="$SWIFT_BUILD_DIR/apple-macosx/$BUILD_CONFIG"
+        else
+            OUTPUT_DIR="$SWIFT_BUILD_DIR/${SWIFT_ARCH}-apple-macosx/$BUILD_CONFIG"
+        fi
+    fi
+
+    APP_BUNDLE="$OUTPUT_DIR/AgentHarbor.app"
+
+    # Source paths
+    FSKIT_EXTENSION_SRC="$PROJECT_ROOT/adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex"
+    FSKIT_ENTITLEMENTS="$PROJECT_ROOT/adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements"
+    HOST_ENTITLEMENTS="$PROJECT_ROOT/apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements"
+    INFO_PLIST_TEMPLATE="$PROJECT_ROOT/apps/macos/AgentHarbor/AgentHarbor/Info.plist"
+    WEBUI_DIST="$PROJECT_ROOT/webui/app/dist/client"
+}
+
+# -----------------------------------------------------------------------------
+# Build Steps
+# -----------------------------------------------------------------------------
+
+step_build_webui() {
+    if $SKIP_WEBUI; then
+        yellow "Skipping webui build (--skip-webui)"
+        return 0
+    fi
+
+    blue "[1/6] Building webui static files..."
+
+    cd "$PROJECT_ROOT/webui/app"
+
+    # Install dependencies if needed
+    if [[ ! -d "node_modules" ]]; then
+        echo "Installing yarn dependencies..."
+        yarn install
+    fi
+
+    # Build the webui in CSR mode
+    yarn build
+
+    if [[ ! -d "$WEBUI_DIST" ]]; then
+        red "Error: webui build did not produce expected output at $WEBUI_DIST"
+        exit 1
+    fi
+
+    green "  Webui built successfully"
+}
+
+step_build_cli_binaries() {
+    if $SKIP_CLI; then
+        yellow "Skipping CLI binary build (--skip-cli)"
+        return 0
+    fi
+
+    blue "[2/6] Building CLI binaries (ah, ah-fs-snapshots-daemon)..."
+
+    cd "$PROJECT_ROOT"
+
+    # Set environment for webui embedding
+    export WEBUI_EMBED_DIR="${WEBUI_EMBED_DIR:-$WEBUI_DIST}"
+
+    local cargo_profile
+    if [[ "$BUILD_CONFIG" == "release" ]]; then
+        cargo_profile="--release"
+    else
+        cargo_profile=""
+    fi
+
+    if [[ "$ARCH" == "universal" ]]; then
+        # Build for both architectures
+        echo "Building for aarch64-apple-darwin..."
+        cargo build $cargo_profile --target "$RUST_TARGET_ARM" --package ah-cli --package ah-fs-snapshots-daemon
+
+        echo "Building for x86_64-apple-darwin..."
+        cargo build $cargo_profile --target "$RUST_TARGET_X86" --package ah-cli --package ah-fs-snapshots-daemon
+
+        green "  CLI binaries built for both architectures"
+    else
+        echo "Building for $RUST_TARGET..."
+        cargo build $cargo_profile --target "$RUST_TARGET" --package ah-cli --package ah-fs-snapshots-daemon
+
+        green "  CLI binaries built successfully"
+    fi
+}
+
+step_build_fskit_extension() {
+    blue "[3/6] Building AgentFSKitExtension..."
+
+    cd "$PROJECT_ROOT"
+
+    # The extension is built as part of the adapters/macos build
+    # Use the existing just target which handles the Rust FFI library build
+    if [[ "$BUILD_CONFIG" == "release" ]]; then
+        just build-agentfs-extension-release
+    else
+        just build-agentfs-extension-debug
+    fi
+
+    if [[ ! -d "$FSKIT_EXTENSION_SRC" ]]; then
+        red "Error: FSKit extension not found at $FSKIT_EXTENSION_SRC"
+        red "Expected AgentFSKitExtension.appex to be built by 'just build-agentfs-extension-*'"
+        exit 1
+    fi
+
+    green "  FSKit extension built successfully"
+}
+
+step_build_host_app() {
+    blue "[4/6] Building AgentHarbor host application..."
+
+    cd "$PROJECT_ROOT/apps/macos/AgentHarbor"
+
+    local swift_config
+    if [[ "$BUILD_CONFIG" == "release" ]]; then
+        swift_config="release"
+    else
+        swift_config="debug"
+    fi
+
+    # Build with Swift Package Manager
+    swift build --configuration "$swift_config"
+
+    green "  Host application built successfully"
+}
+
+step_assemble_bundle() {
+    blue "[5/6] Assembling app bundle..."
+
+    # Create bundle directory structure
+    mkdir -p "$APP_BUNDLE/Contents/MacOS"
+    mkdir -p "$APP_BUNDLE/Contents/Resources/cli"
+    mkdir -p "$APP_BUNDLE/Contents/Extensions"
+
+    # Copy the main executable
+    local swift_build_config
+    if [[ "$BUILD_CONFIG" == "release" ]]; then
+        swift_build_config="release"
+    else
+        swift_build_config="debug"
+    fi
+
+    # Determine the Swift build output path
+    local swift_products_dir
+    if [[ "$ARCH" == "universal" ]]; then
+        swift_products_dir="$SWIFT_BUILD_DIR/apple-macosx/$swift_build_config"
+    else
+        swift_products_dir="$SWIFT_BUILD_DIR/${SWIFT_ARCH}-apple-macosx/$swift_build_config"
+    fi
+
+    echo "Copying AgentHarbor executable..."
+    cp "$swift_products_dir/AgentHarbor" "$APP_BUNDLE/Contents/MacOS/"
+
+    # Copy CLI binaries
+    echo "Copying CLI binaries to Resources/cli/..."
+    local cargo_config_dir
+    if [[ "$BUILD_CONFIG" == "release" ]]; then
+        cargo_config_dir="release"
+    else
+        cargo_config_dir="debug"
+    fi
+
+    if [[ "$ARCH" == "universal" ]]; then
+        # Create universal binaries using lipo
+        echo "Creating universal CLI binaries..."
+
+        lipo -create \
+            "$CARGO_TARGET_DIR/$RUST_TARGET_ARM/$cargo_config_dir/ah" \
+            "$CARGO_TARGET_DIR/$RUST_TARGET_X86/$cargo_config_dir/ah" \
+            -output "$APP_BUNDLE/Contents/Resources/cli/ah"
+
+        lipo -create \
+            "$CARGO_TARGET_DIR/$RUST_TARGET_ARM/$cargo_config_dir/ah-fs-snapshots-daemon" \
+            "$CARGO_TARGET_DIR/$RUST_TARGET_X86/$cargo_config_dir/ah-fs-snapshots-daemon" \
+            -output "$APP_BUNDLE/Contents/Resources/cli/ah-fs-snapshots-daemon"
+    else
+        cp "$CARGO_TARGET_DIR/$RUST_TARGET/$cargo_config_dir/ah" "$APP_BUNDLE/Contents/Resources/cli/"
+        cp "$CARGO_TARGET_DIR/$RUST_TARGET/$cargo_config_dir/ah-fs-snapshots-daemon" "$APP_BUNDLE/Contents/Resources/cli/"
+    fi
+
+    # Make CLI binaries executable
+    chmod +x "$APP_BUNDLE/Contents/Resources/cli/ah"
+    chmod +x "$APP_BUNDLE/Contents/Resources/cli/ah-fs-snapshots-daemon"
+
+    # Copy FSKit extension
+    echo "Copying FSKit extension to Extensions/..."
+    cp -R "$FSKIT_EXTENSION_SRC" "$APP_BUNDLE/Contents/Extensions/"
+
+    # Process and copy Info.plist
+    echo "Processing Info.plist..."
+    sed -e 's/\$(EXECUTABLE_NAME)/AgentHarbor/g' \
+        -e 's/\$(PRODUCT_NAME)/AgentHarbor/g' \
+        -e 's/\$(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
+        "$INFO_PLIST_TEMPLATE" > "$APP_BUNDLE/Contents/Info.plist"
+
+    green "  App bundle assembled successfully"
+}
+
+step_code_sign() {
+    blue "[6/6] Code signing (inside-out order)..."
+
+    # Apple's inside-out signing requirement (TN2206):
+    # Sign nested bundles and executables first, then the containing bundle.
+
+    # Step 1: Sign CLI binaries in Resources/cli/
+    echo "Signing CLI binaries..."
+    codesign --force --sign "$SIGN_IDENTITY" \
+        --timestamp \
+        --options runtime \
+        "$APP_BUNDLE/Contents/Resources/cli/ah"
+
+    codesign --force --sign "$SIGN_IDENTITY" \
+        --timestamp \
+        --options runtime \
+        "$APP_BUNDLE/Contents/Resources/cli/ah-fs-snapshots-daemon"
+
+    # Step 2: Sign the FSKit extension (MUST be signed before host app)
+    echo "Signing FSKit extension..."
+    codesign --force --sign "$SIGN_IDENTITY" \
+        --entitlements "$FSKIT_ENTITLEMENTS" \
+        --timestamp \
+        --options runtime \
+        "$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex"
+
+    # Verify extension signature
+    if ! codesign -vvv "$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex" 2>&1; then
+        red "Error: FSKit extension signature verification failed"
+        exit 1
+    fi
+
+    # Step 3: Sign the host app bundle (last, contains everything else)
+    echo "Signing host application..."
+    codesign --force --sign "$SIGN_IDENTITY" \
+        --entitlements "$HOST_ENTITLEMENTS" \
+        --timestamp \
+        --options runtime \
+        "$APP_BUNDLE"
+
+    # Verify final bundle signature
+    if ! codesign -vvv "$APP_BUNDLE" 2>&1; then
+        red "Error: App bundle signature verification failed"
+        exit 1
+    fi
+
+    green "  Code signing completed successfully"
+}
+
+# -----------------------------------------------------------------------------
+# Summary Output
+# -----------------------------------------------------------------------------
+
+print_summary() {
+    echo ""
+    green "=========================================="
+    green " macOS App Bundle Build Complete"
+    green "=========================================="
+    echo ""
+    echo "Configuration:"
+    echo "  Architecture:  $ARCH"
+    echo "  Build config:  $BUILD_CONFIG"
+    echo "  Sign identity: ${SIGN_IDENTITY:0:20}..."
+    echo ""
+    echo "Output:"
+    echo "  App bundle:    $APP_BUNDLE"
+    echo ""
+    echo "Bundle contents:"
+    echo "  Contents/MacOS/AgentHarbor"
+    echo "  Contents/Extensions/AgentFSKitExtension.appex"
+    echo "  Contents/Resources/cli/ah"
+    echo "  Contents/Resources/cli/ah-fs-snapshots-daemon"
+    echo ""
+    echo "Next steps:"
+    echo "  - Test locally:  open '$APP_BUNDLE'"
+    echo "  - Install:       cp -R '$APP_BUNDLE' /Applications/"
+    echo "  - Verify:        ./scripts/verify-macos-bundle.sh '$APP_BUNDLE'"
+    echo ""
+}
+
+# -----------------------------------------------------------------------------
+# Main Entry Point
+# -----------------------------------------------------------------------------
+
+main() {
+    echo ""
+    blue "macOS App Bundle Build Script"
+    blue "=============================="
+    echo ""
+
+    # Parse command-line arguments
+    parse_args "$@"
+
+    # Perform pre-flight checks
+    check_platform
+    configure_paths
+    check_signing_identity
+
+    echo "Build configuration:"
+    echo "  Architecture:  $ARCH"
+    echo "  Build config:  $BUILD_CONFIG"
+    echo "  Output:        $OUTPUT_DIR"
+    echo ""
+
+    # Execute build steps
+    step_build_webui
+    step_build_cli_binaries
+    step_build_fskit_extension
+    step_build_host_app
+    step_assemble_bundle
+    step_code_sign
+
+    # Print summary
+    print_summary
+}
+
+# Run main with all arguments
+main "$@"
