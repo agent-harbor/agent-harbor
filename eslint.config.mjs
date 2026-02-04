@@ -32,14 +32,12 @@ export default defineConfig(
         projectService: {
           noWarnOnMultipleProjects: true,
           defaultProject: 'tsconfig.eslint.json',
-          // webui/app test files are excluded from webui/app/tsconfig.json (they have
-          // pre-existing strict-mode type errors). They fall through to the default
-          // project for linting. The limit must accommodate ~60 test files plus config
-          // files from other workspaces.
-          // See: https://typescript-eslint.io/troubleshooting/typed-linting#allowdefaultproject-glob-too-wide
-          maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 80,
-          // Allow test files and config files that are not in any tsconfig.json
-          // (** globs are not supported here, so each directory must be listed)
+          // Allow only root-level config files and small out-of-project files.
+          // webui/app test files (*.test.ts, __tests__/*) are covered by
+          // tsconfig.test.json via project references in webui/app/tsconfig.json.
+          // Only the non-test utility files under src/test/ need allowDefaultProject
+          // because the project service doesn't resolve them through references.
+          // See: https://typescript-eslint.io/blog/project-service/
           allowDefaultProject: [
             'packages/loop-driver/tests/*.ts',
             'packages/loop-driver/vitest.config.ts',
@@ -48,20 +46,7 @@ export default defineConfig(
             'js-libs/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
             'packages/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
             'webui/app/.storybook/*.{js,jsx,ts,tsx}',
-            // webui/app test files and test utilities
-            'webui/app/src/viewmodel/__tests__/*.{ts,tsx}',
-            'webui/app/src/state/__tests__/*.{ts,tsx}',
-            'webui/app/src/services/*.test.{ts,tsx}',
-            'webui/app/src/test/*.{ts,tsx}',
-            'webui/app/src/test/__tests__/*.{ts,tsx}',
-            'webui/app/src/test/livestore/*.{ts,tsx}',
-            'webui/app/src/components/ui/*.test.{ts,tsx}',
-            'webui/app/src/components/ui/__tests__/*.{ts,tsx}',
-            'webui/app/src/components/task-feed/draft/*.test.{ts,tsx}',
-            'webui/app/src/components/task-feed/draft/__tests__/*.{ts,tsx}',
-            'webui/app/src/components/task-feed/session/*.test.{ts,tsx}',
-            'webui/app/src/contexts/__tests__/*.{ts,tsx}',
-            'webui/app/src/routes/__tests__/*.{ts,tsx}',
+            'webui/app/src/test/*.ts',
             'scripts/*.ts',
             'scripts/extractors/*.ts',
             'scripts/cloud-agents/*.ts',
