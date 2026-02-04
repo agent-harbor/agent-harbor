@@ -106,6 +106,7 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
         task,
         title: format!("Task {}", index),
         metadata,
+        info: Default::default(),
         height: 5,
         card_type: TaskCardType::Active {
             activity_entries: activity,

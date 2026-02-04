@@ -1039,8 +1039,8 @@ fn mouse_scroll_does_not_move_dashboard_focus_with_launch_options_open() {
     // Scroll while the modal is open. Previously this would also change the
     // dashboard focus via hierarchical navigation; now it should be confined
     // to the modal only and not move the background task selection.
-    vm.update(Msg::MouseScrollDown).unwrap();
-    vm.update(Msg::MouseScrollUp).unwrap();
+    vm.update(Msg::MouseScrollDown { column: 0, row: 0 }).unwrap();
+    vm.update(Msg::MouseScrollUp { column: 0, row: 0 }).unwrap();
 
     writeln!(
         log,

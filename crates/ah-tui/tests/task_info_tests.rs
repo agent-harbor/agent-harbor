@@ -69,6 +69,9 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
             activity_entries: Vec::new(),
             pause_delete_buttons: String::new(),
         },
+        recent_output: Vec::new(),
+        arena: None,
+        launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
         token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
@@ -254,12 +257,12 @@ fn task_info_modal_scrolling_wraps_around() {
 
     // Scroll down exactly len times; index should wrap back to 0.
     for _ in 0..len {
-        vm.update(Msg::MouseScrollDown).unwrap();
+        vm.update(Msg::MouseScrollDown { column: 0, row: 0 }).unwrap();
     }
     assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 0);
 
     // Scroll up once from 0; index should wrap to the last item.
-    vm.update(Msg::MouseScrollUp).unwrap();
+    vm.update(Msg::MouseScrollUp { column: 0, row: 0 }).unwrap();
     let last_index = len - 1;
     assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, last_index);
 }

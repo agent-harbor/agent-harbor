@@ -1637,7 +1637,20 @@ where
 
     fn launch_commands(&self, params: &TaskLaunchParams) -> Vec<TaskLaunchCommand> {
         let base_task_id = params.task_id().to_string();
-        let current_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let process_cwd =
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let current_dir = match params.starting_point() {
+            crate::task_manager::StartingPoint::RepositoryBranch { repository, .. }
+            | crate::task_manager::StartingPoint::RepositoryCommit { repository, .. } => {
+                let repo_dir = std::path::PathBuf::from(repository);
+                if repo_dir.is_dir() {
+                    repo_dir
+                } else {
+                    process_cwd.clone()
+                }
+            }
+            crate::task_manager::StartingPoint::FilesystemSnapshot { .. } => process_cwd.clone(),
+        };
 
         let (_working_copy_mode, snapshot_id) = match params.starting_point() {
             crate::task_manager::StartingPoint::RepositoryBranch { .. } => {
@@ -2331,6 +2344,7 @@ mod tests {
         let manager = super::GenericLocalTaskManager::new(
             crate::AgentExecutionConfig {
                 config_file: None,
+                mcp_config_path: None,
                 recording_disabled: false,
             },
             DummyMultiplexer,
@@ -2496,6 +2510,7 @@ mod tests {
         let manager = super::GenericLocalTaskManager::new(
             crate::AgentExecutionConfig {
                 config_file: None,
+                mcp_config_path: None,
                 recording_disabled: false,
             },
             mux.clone(),
@@ -2644,6 +2659,7 @@ mod tests {
         let manager = super::GenericLocalTaskManager::new(
             crate::AgentExecutionConfig {
                 config_file: None,
+                mcp_config_path: None,
                 recording_disabled: false,
             },
             FailingSplitMux,
@@ -2805,6 +2821,7 @@ mod tests {
         let manager = super::GenericLocalTaskManager::new(
             crate::AgentExecutionConfig {
                 config_file: None,
+                mcp_config_path: None,
                 recording_disabled: false,
             },
             mux,

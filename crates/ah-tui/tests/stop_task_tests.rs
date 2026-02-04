@@ -169,6 +169,7 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
             timestamp: task.timestamp.clone(),
             delivery_indicators: String::new(),
         },
+        info: Default::default(),
         height: 1,
         card_type: match state {
             TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged => {
@@ -236,6 +237,7 @@ fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewMod
             timestamp: task.timestamp.clone(),
             delivery_indicators: String::new(),
         },
+        info: Default::default(),
         height: 1,
         card_type: TaskCardType::Active {
             activity_entries: Vec::new(),

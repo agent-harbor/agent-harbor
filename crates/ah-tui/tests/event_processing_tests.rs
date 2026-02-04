@@ -843,7 +843,7 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         writeln!(log, "Sending stopped status event").expect("write log");
-        let status_event = TaskEvent::Status {
+        let status_event = SessionEvent::Status {
             status: TaskState::Stopped,
             ts: Utc::now(),
         };
@@ -878,21 +878,21 @@ mod event_processing_tests {
         let mut vm = create_test_view_model_with_active_task();
 
         writeln!(log, "Sending completed status event").expect("write log");
-        let completed_event = TaskEvent::Status {
+        let completed_event = SessionEvent::Status {
             status: TaskState::Completed,
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", completed_event);
 
         writeln!(log, "Sending stopped status event after completion").expect("write log");
-        let stopped_event = TaskEvent::Status {
+        let stopped_event = SessionEvent::Status {
             status: TaskState::Stopped,
             ts: Utc::now(),
         };
         vm.process_task_event("test_task_1", stopped_event);
 
         writeln!(log, "Sending running status event after completion").expect("write log");
-        let running_event = TaskEvent::Status {
+        let running_event = SessionEvent::Status {
             status: TaskState::Running,
             ts: Utc::now(),
         };
