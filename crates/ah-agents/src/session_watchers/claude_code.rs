@@ -756,7 +756,7 @@ mod tests {
         let mut rx = watcher.start(false).await.expect("Failed to start watcher");
 
         // Write multiple entries at once
-        let entries = vec![
+        let entries = [
             make_user_message("Message 1", None),
             make_assistant_message("Response 1", "uuid-1"),
             make_user_message("Message 2", None),
