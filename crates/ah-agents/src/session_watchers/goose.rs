@@ -661,7 +661,7 @@ mod tests {
         let mut rx = watcher.start(false).await.expect("Failed to start");
 
         // Write multiple entries at once
-        let entries = vec![
+        let entries = [
             make_header("test-session"),
             make_user_message("Message 1"),
             make_assistant_message("Response 1"),
@@ -692,7 +692,7 @@ mod tests {
         let session_path = temp_dir.path().join("20250115_120000.jsonl");
 
         // Create file with existing entries
-        let entries = vec![
+        let entries = [
             make_header("test-session"),
             make_user_message("Old message"),
         ];
@@ -741,7 +741,7 @@ mod tests {
         let session_path = temp_dir.path().join("20250115_120000.jsonl");
 
         // Create file with tool request and response
-        let entries = vec![
+        let entries = [
             make_header("test-session"),
             make_tool_request("developer__shell", "tc_test"),
             make_tool_response("tc_test", "command output"),

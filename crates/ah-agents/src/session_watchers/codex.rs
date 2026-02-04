@@ -858,7 +858,7 @@ mod tests {
 
         // Write multiple entries at once
         // Note: make_shell_call produces 2 events (ToolUse + ToolResult), so 5 entries = 6 events
-        let entries = vec![
+        let entries = [
             make_session_meta(),                     // 1 event
             make_message("user", "Message 1"),       // 1 event
             make_message("assistant", "Response 1"), // 1 event
@@ -890,7 +890,7 @@ mod tests {
         let session_path = temp_dir.path().join("session.rollout.jsonl");
 
         // Create file with existing entries
-        let entries = vec![make_session_meta(), make_message("user", "Old message")];
+        let entries = [make_session_meta(), make_message("user", "Old message")];
         fs::write(&session_path, entries.join("\n") + "\n")
             .await
             .expect("Failed to write");
