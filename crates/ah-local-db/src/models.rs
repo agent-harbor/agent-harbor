@@ -4002,6 +4002,30 @@ impl<'a> RepositoryCatalogStore<'a> {
         }
     }
 
+    /// Get a repository by exact name match.
+    ///
+    /// Names are matched case-sensitively and must be an exact match.
+    /// Only returns repositories belonging to the current tenant.
+    pub async fn get_by_name(&self, name: &str) -> crate::Result<Option<RepositoryCatalogRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            WHERE name = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(name)
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
     /// List all repositories in the catalog for the current tenant.
     pub async fn list(&self) -> crate::Result<Vec<RepositoryCatalogRecord>> {
         let rows = sqlx::query(

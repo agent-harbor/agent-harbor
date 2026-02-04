@@ -1,4 +1,4 @@
-1978
+1981
 "fa\xE7ade"
 "Fran\xE7ois"
 AAAAC
@@ -975,6 +975,7 @@ mycrop
 myfs
 myfuse
 myminio
+myproject
 mypy
 myrepo
 mysecurityapp
@@ -1012,6 +1013,7 @@ NEWNET
 NEWNS
 newpath
 NEWPID
+newproject
 NEWTIME
 newtype
 newuidmap
@@ -1096,6 +1098,7 @@ OCSP
 octocrab
 ogsr
 oldpath
+oldproject
 Ollama
 omkarcloud
 oneline

@@ -244,15 +244,15 @@ impl AgentExecutor {
                 cmd_parts.push("--headless".to_string());
             }
 
-            if let Some(socket_name) = task_manager_socket_path {
-                cmd_parts.push("--task-manager-socket".to_string());
-                cmd_parts.push(socket_name.to_string());
-            }
+            // if let Some(socket_name) = task_manager_socket_path {
+            //     cmd_parts.push("--task-manager-socket".to_string());
+            //     cmd_parts.push(socket_name.to_string());
+            // }
 
-            if let Some(session_sock) = session_socket_path {
-                cmd_parts.push("--session-socket".to_string());
-                cmd_parts.push(session_sock.to_string_lossy().to_string());
-            }
+            // if let Some(session_sock) = session_socket_path {
+            //     cmd_parts.push("--session-socket".to_string());
+            //     cmd_parts.push(session_sock.to_string_lossy().to_string());
+            // }
 
             // Add --out-file parameter with the default recordings path only when persistence is requested
             if persist_recording {

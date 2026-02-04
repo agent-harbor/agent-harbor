@@ -129,6 +129,186 @@ impl VcsRepo {
         Ok(())
     }
 
+    /// Create a new branch from a specified base branch or commit.
+    ///
+    /// Unlike `create_local_branch` which creates from the current HEAD,
+    /// this method creates a branch from a specified starting point.
+    ///
+    /// # Arguments
+    ///
+    /// * `branch_name` - The name of the new branch to create
+    /// * `from_ref` - The base branch, tag, or commit to create from
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::InvalidBranchName` if the branch name is invalid.
+    /// Returns `VcsError::BranchExists` if the branch already exists.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// repo.create_branch_from("feature/new", "main")?;
+    /// ```
+    pub fn create_branch_from(&self, branch_name: &str, from_ref: &str) -> VcsResult<()> {
+        if !Self::valid_branch_name(branch_name) {
+            return Err(VcsError::InvalidBranchName(branch_name.to_string()));
+        }
+
+        if self.branch_exists(branch_name)? {
+            return Err(VcsError::BranchExists(branch_name.to_string()));
+        }
+
+        match self.vcs_type {
+            VcsType::Git => {
+                let cmd = vec![
+                    "git".to_string(),
+                    "branch".to_string(),
+                    branch_name.to_string(),
+                    from_ref.to_string(),
+                ];
+                self.run_command(&cmd)?;
+            }
+            _ => {
+                return Err(VcsError::Other(format!(
+                    "create_branch_from not implemented for {}",
+                    self.vcs_type
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Delete a local branch.
+    ///
+    /// By default, this performs a safe delete which fails if the branch
+    /// has unmerged changes. Use `force=true` to force deletion regardless
+    /// of merge status.
+    ///
+    /// # Arguments
+    ///
+    /// * `branch_name` - The name of the branch to delete
+    /// * `force` - If true, force deletion even if the branch has unmerged changes
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::BranchNotFound` if the branch doesn't exist.
+    /// Returns `VcsError::ProtectedBranch` if trying to delete a protected branch.
+    /// Returns `VcsError::CommandFailed` if the branch has unmerged changes and force=false.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// // Safe delete (fails if unmerged)
+    /// repo.delete_branch("feature/old", false)?;
+    /// // Force delete
+    /// repo.delete_branch("feature/abandoned", true)?;
+    /// ```
+    pub fn delete_branch(&self, branch_name: &str, force: bool) -> VcsResult<()> {
+        if !self.branch_exists(branch_name)? {
+            return Err(VcsError::BranchNotFound(branch_name.to_string()));
+        }
+
+        if self.is_protected_branch(branch_name) && !force {
+            return Err(VcsError::ProtectedBranch(branch_name.to_string()));
+        }
+
+        match self.vcs_type {
+            VcsType::Git => {
+                let flag = if force { "-D" } else { "-d" };
+                let cmd = vec![
+                    "git".to_string(),
+                    "branch".to_string(),
+                    flag.to_string(),
+                    branch_name.to_string(),
+                ];
+                self.run_command(&cmd)?;
+            }
+            _ => {
+                return Err(VcsError::Other(format!(
+                    "delete_branch not implemented for {}",
+                    self.vcs_type
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Rename a local branch.
+    ///
+    /// # Arguments
+    ///
+    /// * `old_name` - The current name of the branch
+    /// * `new_name` - The new name for the branch
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::BranchNotFound` if the old branch doesn't exist.
+    /// Returns `VcsError::BranchExists` if the new branch name already exists.
+    /// Returns `VcsError::InvalidBranchName` if the new name is invalid.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// repo.rename_branch("feature/old-name", "feature/new-name")?;
+    /// ```
+    pub fn rename_branch(&self, old_name: &str, new_name: &str) -> VcsResult<()> {
+        if !Self::valid_branch_name(new_name) {
+            return Err(VcsError::InvalidBranchName(new_name.to_string()));
+        }
+
+        if !self.branch_exists(old_name)? {
+            return Err(VcsError::BranchNotFound(old_name.to_string()));
+        }
+
+        if self.branch_exists(new_name)? {
+            return Err(VcsError::BranchExists(new_name.to_string()));
+        }
+
+        match self.vcs_type {
+            VcsType::Git => {
+                let cmd = vec![
+                    "git".to_string(),
+                    "branch".to_string(),
+                    "-m".to_string(),
+                    old_name.to_string(),
+                    new_name.to_string(),
+                ];
+                self.run_command(&cmd)?;
+            }
+            _ => {
+                return Err(VcsError::Other(format!(
+                    "rename_branch not implemented for {}",
+                    self.vcs_type
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Check if the working directory has uncommitted changes.
+    ///
+    /// Returns true if there are staged, unstaged, or untracked changes.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// if repo.has_uncommitted_changes()? {
+    ///     println!("Warning: You have uncommitted changes");
+    /// }
+    /// ```
+    pub fn has_uncommitted_changes(&self) -> VcsResult<bool> {
+        let status = self.working_copy_status()?;
+        Ok(!status.is_empty())
+    }
+
     /// Get the default branch name
     pub fn default_branch(&self) -> &'static str {
         self.vcs_type.default_branch()
