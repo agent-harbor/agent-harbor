@@ -2547,7 +2547,7 @@ impl ViewModel {
                 "list-panes",
                 "-a",
                 "-F",
-                "#{pane_id}\t#{session_name}:#{window_index}\t#{pane_title}\t#{pane_start_command}",
+                "#{pane_id}\t#{session_name}:#{window_index}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}",
             ])
             .output();
 
@@ -2579,20 +2579,26 @@ impl ViewModel {
 
         let mut pane_target: Option<(String, String)> = None;
         for line in String::from_utf8_lossy(&panes_output.stdout).lines() {
-            let mut parts = line.splitn(4, '\t');
+            let mut parts = line.splitn(6, '\t');
             let pane_id = parts.next().unwrap_or("").to_string();
             let window_target = parts.next().unwrap_or("").to_string();
             let pane_title = parts.next().unwrap_or("");
             let start_command = parts.next().unwrap_or("");
+            let tagged_task_id = parts.next().unwrap_or("").trim();
+            let tagged_session_id = parts.next().unwrap_or("").trim();
 
             if pane_id.is_empty() || window_target.is_empty() {
                 continue;
             }
 
-            if match_terms
+            let matched_by_tags = match_terms
                 .iter()
-                .any(|term| pane_title.contains(term) || start_command.contains(term))
-            {
+                .any(|term| tagged_task_id == term || tagged_session_id == term);
+            let matched_by_text = match_terms
+                .iter()
+                .any(|term| pane_title.contains(term) || start_command.contains(term));
+
+            if matched_by_tags || matched_by_text {
                 pane_target = Some((window_target, pane_id));
                 break;
             }
@@ -3349,7 +3355,9 @@ impl Default for AdvancedLaunchOptions {
             allow_containers: false,
             allow_vms: false,
             allow_web_search: false,
-            interactive_mode: true,
+            // Default to non-interactive execution so tasks complete and return control to the
+            // dashboard automatically. Users can opt into interactive sessions via Launch Options.
+            interactive_mode: false,
             non_interactive: false,
             // Default to native agent UI style (agents run with their native TUI)
             output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),

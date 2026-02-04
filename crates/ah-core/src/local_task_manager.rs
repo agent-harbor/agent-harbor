@@ -213,6 +213,20 @@ fn best_effort_set_tmux_pane_title(pane_id: &str, title: &str) {
         .status();
 }
 
+fn best_effort_set_tmux_pane_user_option(pane_id: &str, option: &str, value: &str) {
+    let _ = std::process::Command::new("tmux")
+        .args(["set-option", "-p", "-t", pane_id, option, value])
+        .status();
+}
+
+fn best_effort_tag_tmux_task_pane(pane_id: &str, task_id: &str, session_id: &str) {
+    // Use per-pane user options so the dashboard can reliably "step into" task panes even when
+    // window names are auto-renamed or the agent updates terminal titles.
+    // Ref: https://man.openbsd.org/tmux.1 (FORMATS and user options via "#{@option}")
+    best_effort_set_tmux_pane_user_option(pane_id, "@ah_task_id", task_id);
+    best_effort_set_tmux_pane_user_option(pane_id, "@ah_session_id", session_id);
+}
+
 fn best_effort_disable_tmux_window_auto_rename(window_id: &str) {
     let _ = std::process::Command::new("tmux")
         .args([
@@ -1437,6 +1451,7 @@ where
                     if !tasks_window_id.is_empty() && !first_agent_pane.is_empty() {
                         let pane_title = format!("ah-task-{}", base_task_id);
                         best_effort_set_tmux_pane_title(&first_agent_pane, &pane_title);
+                        best_effort_tag_tmux_task_pane(&first_agent_pane, &base_task_id, &session_id);
 
                         window_id = Some(tasks_window_id);
                         split_source = Some(first_agent_pane);
@@ -1486,11 +1501,17 @@ where
 
                 match layout_result {
                     Ok(layout_handle) => {
+                        if is_tmux {
+                            best_effort_disable_tmux_window_auto_rename(&layout_handle.window_id);
+                        }
                         let agent_pane = layout_handle
                             .panes
                             .get(&PaneRole::Agent)
                             .cloned()
                             .unwrap_or_else(|| layout_handle.window_id.clone());
+                        if is_tmux {
+                            best_effort_tag_tmux_task_pane(&agent_pane, &base_task_id, &session_id);
+                        }
                         if use_shared_tasks_window {
                             best_effort_set_tmux_window_background(&layout_handle.window_id);
                         }
@@ -1567,11 +1588,15 @@ where
                     if use_shared_tasks_window {
                         let pane_title = format!("ah-task-{}", base_task_id);
                         best_effort_set_tmux_pane_title(&pane_id, &pane_title);
+                        best_effort_tag_tmux_task_pane(&pane_id, &base_task_id, &session_id);
 
                         let mut shared_state = self.shared_tasks_window.lock().unwrap();
                         if let Some(ref mut state) = *shared_state {
                             state.split_source = pane_id.clone();
                         }
+                    }
+                    if is_tmux && !use_shared_tasks_window {
+                        best_effort_tag_tmux_task_pane(&pane_id, &base_task_id, &session_id);
                     }
 
                     split_source = Some(pane_id);
