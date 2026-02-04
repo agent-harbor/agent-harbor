@@ -326,8 +326,18 @@ fn repository_search_filters_with_typing_and_backspace() {
 
     // Check that search_query was updated
     let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
-    writeln!(log, "After typing 's': search_query='{}'", repo_selector.search_query).expect("write log");
-    writeln!(log, "Filtered repos count: {}", repo_selector.filtered_repositories.len()).expect("write log");
+    writeln!(
+        log,
+        "After typing 's': search_query='{}'",
+        repo_selector.search_query
+    )
+    .expect("write log");
+    writeln!(
+        log,
+        "Filtered repos count: {}",
+        repo_selector.filtered_repositories.len()
+    )
+    .expect("write log");
     assert_eq!(
         repo_selector.search_query, "s",
         "Search query should be 's' after typing (log: {log_hint})"
@@ -341,7 +351,12 @@ fn repository_search_filters_with_typing_and_backspace() {
     );
 
     let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
-    writeln!(log, "After typing 'e': search_query='{}'", repo_selector.search_query).expect("write log");
+    writeln!(
+        log,
+        "After typing 'e': search_query='{}'",
+        repo_selector.search_query
+    )
+    .expect("write log");
     assert_eq!(
         repo_selector.search_query, "se",
         "Search query should be 'se' after typing (log: {log_hint})"
@@ -355,7 +370,12 @@ fn repository_search_filters_with_typing_and_backspace() {
     );
 
     let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
-    writeln!(log, "After backspace: search_query='{}'", repo_selector.search_query).expect("write log");
+    writeln!(
+        log,
+        "After backspace: search_query='{}'",
+        repo_selector.search_query
+    )
+    .expect("write log");
     assert_eq!(
         repo_selector.search_query, "s",
         "Search query should be 's' after backspace (log: {log_hint})"
@@ -368,8 +388,18 @@ fn repository_search_filters_with_typing_and_backspace() {
     );
 
     let repo_selector = vm.repository_selector.as_ref().expect("repository_selector still exists");
-    writeln!(log, "After second backspace: search_query='{}'", repo_selector.search_query).expect("write log");
-    writeln!(log, "Final filtered repos count: {}", repo_selector.filtered_repositories.len()).expect("write log");
+    writeln!(
+        log,
+        "After second backspace: search_query='{}'",
+        repo_selector.search_query
+    )
+    .expect("write log");
+    writeln!(
+        log,
+        "Final filtered repos count: {}",
+        repo_selector.filtered_repositories.len()
+    )
+    .expect("write log");
     assert_eq!(
         repo_selector.search_query, "",
         "Search query should be empty after clearing (log: {log_hint})"

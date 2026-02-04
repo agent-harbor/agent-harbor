@@ -58,6 +58,269 @@ impl std::fmt::Display for RepositoryState {
     }
 }
 
+/// State of a branch indicating its lifecycle status.
+///
+/// Branches can be in various states depending on their relationship to the default
+/// branch and their recent activity. This helps users identify which branches may
+/// need attention (e.g., stale branches that should be cleaned up).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BranchState {
+    /// Branch is actively being worked on.
+    ///
+    /// This is the default state for branches that don't match other criteria.
+    #[default]
+    Active,
+
+    /// Branch has been merged into the default branch.
+    ///
+    /// These branches are typically safe to delete.
+    Merged,
+
+    /// Branch has not been updated in a long time.
+    ///
+    /// The threshold for "stale" is configurable, but typically 30-90 days.
+    Stale,
+
+    /// Branch state cannot be determined.
+    ///
+    /// This may occur if the branch's commit history cannot be analyzed.
+    Unknown,
+}
+
+impl std::fmt::Display for BranchState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Active => write!(f, "active"),
+            Self::Merged => write!(f, "merged"),
+            Self::Stale => write!(f, "stale"),
+            Self::Unknown => write!(f, "unknown"),
+        }
+    }
+}
+
+/// Comprehensive metadata about a branch within a repository.
+///
+/// This structure contains all information needed to identify, display, and work with
+/// a branch. It supports both local and remote branches, including tracking relationships
+/// and ahead/behind counts relative to the upstream branch.
+///
+/// # Example
+///
+/// ```ignore
+/// use ah_core::repository::{BranchInfo, BranchState};
+/// use std::time::SystemTime;
+///
+/// let branch = BranchInfo::new("feature/new-ui".to_string());
+/// assert_eq!(branch.name, "feature/new-ui");
+/// assert_eq!(branch.state, BranchState::Active);
+/// assert!(!branch.is_current);
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchInfo {
+    /// The full branch name (e.g., "main", "feature/new-ui").
+    ///
+    /// For remote branches, this does NOT include the remote prefix.
+    /// Use `remote` field to determine the remote name.
+    pub name: String,
+
+    /// Whether this is the currently checked-out branch.
+    pub is_current: bool,
+
+    /// Whether this is the default/primary branch for the repository.
+    ///
+    /// Typically "main", "master", "trunk", or "default" depending on VCS type.
+    pub is_default: bool,
+
+    /// Whether this branch is protected from direct pushes.
+    ///
+    /// Protected branches typically require pull requests and may have
+    /// additional CI requirements before merging.
+    pub is_protected: bool,
+
+    /// SHA or commit identifier for the branch tip.
+    ///
+    /// For Git, this is the 40-character SHA-1 hash.
+    pub tip_commit: Option<String>,
+
+    /// Summary message of the tip commit.
+    ///
+    /// This is typically the first line of the commit message.
+    pub tip_commit_message: Option<String>,
+
+    /// Timestamp of the tip commit.
+    ///
+    /// Used for sorting branches by recency and detecting stale branches.
+    #[serde(default, with = "option_system_time_serde")]
+    pub tip_commit_time: Option<SystemTime>,
+
+    /// Number of commits this branch is ahead of the upstream/tracking branch.
+    ///
+    /// `None` if no upstream is configured or if the count cannot be determined.
+    pub ahead_count: Option<usize>,
+
+    /// Number of commits this branch is behind the upstream/tracking branch.
+    ///
+    /// `None` if no upstream is configured or if the count cannot be determined.
+    pub behind_count: Option<usize>,
+
+    /// Whether this is a remote-tracking branch (e.g., origin/main).
+    pub is_remote: bool,
+
+    /// Name of the remote this branch belongs to or tracks.
+    ///
+    /// For local branches with an upstream, this is the remote name (e.g., "origin").
+    /// For remote-tracking branches, this is the remote they belong to.
+    pub remote: Option<String>,
+
+    /// Full name of the upstream branch this branch tracks.
+    ///
+    /// For example, "origin/main" or "upstream/develop".
+    pub upstream: Option<String>,
+
+    /// Current lifecycle state of the branch.
+    pub state: BranchState,
+
+    /// Timestamp when this branch info was last updated.
+    #[serde(default = "SystemTime::now", with = "system_time_serde")]
+    pub updated_at: SystemTime,
+}
+
+impl BranchInfo {
+    /// Create a new branch info with minimal required fields.
+    ///
+    /// Other fields are initialized with sensible defaults.
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            is_current: false,
+            is_default: false,
+            is_protected: false,
+            tip_commit: None,
+            tip_commit_message: None,
+            tip_commit_time: None,
+            ahead_count: None,
+            behind_count: None,
+            is_remote: false,
+            remote: None,
+            upstream: None,
+            state: BranchState::Active,
+            updated_at: SystemTime::now(),
+        }
+    }
+
+    /// Create a new branch info for the current branch.
+    pub fn new_current(name: String) -> Self {
+        let mut branch = Self::new(name);
+        branch.is_current = true;
+        branch
+    }
+
+    /// Create a new branch info for a default/primary branch.
+    pub fn new_default(name: String) -> Self {
+        let mut branch = Self::new(name);
+        branch.is_default = true;
+        branch.is_protected = true; // Default branches are typically protected
+        branch
+    }
+
+    /// Create a new branch info for a remote-tracking branch.
+    pub fn new_remote(name: String, remote: String) -> Self {
+        let mut branch = Self::new(name);
+        branch.is_remote = true;
+        branch.remote = Some(remote);
+        branch
+    }
+
+    /// Set the tip commit information.
+    pub fn with_tip_commit(
+        mut self,
+        commit: String,
+        message: Option<String>,
+        time: Option<SystemTime>,
+    ) -> Self {
+        self.tip_commit = Some(commit);
+        self.tip_commit_message = message;
+        self.tip_commit_time = time;
+        self.updated_at = SystemTime::now();
+        self
+    }
+
+    /// Set the ahead/behind counts relative to upstream.
+    pub fn with_ahead_behind(mut self, ahead: usize, behind: usize) -> Self {
+        self.ahead_count = Some(ahead);
+        self.behind_count = Some(behind);
+        self.updated_at = SystemTime::now();
+        self
+    }
+
+    /// Set the upstream tracking branch.
+    pub fn with_upstream(mut self, upstream: String, remote: Option<String>) -> Self {
+        self.upstream = Some(upstream);
+        if let Some(r) = remote {
+            self.remote = Some(r);
+        }
+        self.updated_at = SystemTime::now();
+        self
+    }
+
+    /// Mark this branch as protected.
+    pub fn with_protected(mut self, protected: bool) -> Self {
+        self.is_protected = protected;
+        self.updated_at = SystemTime::now();
+        self
+    }
+
+    /// Set the branch state.
+    pub fn with_state(mut self, state: BranchState) -> Self {
+        self.state = state;
+        self.updated_at = SystemTime::now();
+        self
+    }
+
+    /// Check if the branch has commits ahead of upstream.
+    pub fn has_unpushed_commits(&self) -> bool {
+        self.ahead_count.map(|c| c > 0).unwrap_or(false)
+    }
+
+    /// Check if the branch is behind upstream.
+    pub fn needs_pull(&self) -> bool {
+        self.behind_count.map(|c| c > 0).unwrap_or(false)
+    }
+
+    /// Get the display string for ahead/behind counts.
+    ///
+    /// Returns something like "+3 -2" or "+0 -0" if both are zero.
+    /// Returns `None` if no upstream is configured.
+    pub fn ahead_behind_display(&self) -> Option<String> {
+        match (self.ahead_count, self.behind_count) {
+            (Some(ahead), Some(behind)) => Some(format!("+{} -{}", ahead, behind)),
+            _ => None,
+        }
+    }
+}
+
+/// Implement Hash based on branch name and remote status.
+///
+/// Two branches are considered the same if they have the same name and
+/// the same remote (or both are local).
+impl Hash for BranchInfo {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.is_remote.hash(state);
+        self.remote.hash(state);
+    }
+}
+
+/// Equality based on branch name and remote status.
+impl PartialEq for BranchInfo {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.is_remote == other.is_remote && self.remote == other.remote
+    }
+}
+
+impl Eq for BranchInfo {}
+
 /// Comprehensive metadata about a repository.
 ///
 /// This structure contains all information needed to identify, locate, and work with
@@ -119,6 +382,30 @@ pub struct RepositoryInfo {
     /// Timestamp when this repository's metadata was last updated.
     #[serde(with = "system_time_serde")]
     pub updated_at: SystemTime,
+
+    /// Name of the default/primary branch for this repository.
+    ///
+    /// Typically "main", "master", "trunk", or "default" depending on VCS type
+    /// and repository configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+
+    /// Cached list of branches in this repository.
+    ///
+    /// This is populated when branch information is fetched and may become stale.
+    /// Check `branches_updated_at` to determine freshness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches: Option<Vec<BranchInfo>>,
+
+    /// Timestamp when the branches list was last updated.
+    ///
+    /// Used to determine if the cached branch list is stale and needs refreshing.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_system_time_serde"
+    )]
+    pub branches_updated_at: Option<SystemTime>,
 }
 
 impl RepositoryInfo {
@@ -139,6 +426,9 @@ impl RepositoryInfo {
             metadata: HashMap::new(),
             created_at: now,
             updated_at: now,
+            default_branch: None,
+            branches: None,
+            branches_updated_at: None,
         }
     }
 
@@ -157,6 +447,53 @@ impl RepositoryInfo {
     /// Get extended metadata value.
     pub fn get_metadata(&self, key: &str) -> Option<&str> {
         self.metadata.get(key).map(|s| s.as_str())
+    }
+
+    /// Set the default branch for this repository.
+    pub fn set_default_branch(&mut self, branch: String) {
+        self.default_branch = Some(branch);
+        self.updated_at = SystemTime::now();
+    }
+
+    /// Set the branches list for this repository.
+    ///
+    /// Also updates `branches_updated_at` to the current time.
+    pub fn set_branches(&mut self, branches: Vec<BranchInfo>) {
+        self.branches = Some(branches);
+        self.branches_updated_at = Some(SystemTime::now());
+        self.updated_at = SystemTime::now();
+    }
+
+    /// Get the current branch as a `BranchInfo` if available.
+    ///
+    /// Searches the cached branches list for the current branch.
+    pub fn current_branch_info(&self) -> Option<&BranchInfo> {
+        self.branches
+            .as_ref()
+            .and_then(|branches| branches.iter().find(|b| b.is_current))
+    }
+
+    /// Get the default branch as a `BranchInfo` if available.
+    ///
+    /// Searches the cached branches list for the default branch.
+    pub fn default_branch_info(&self) -> Option<&BranchInfo> {
+        self.branches
+            .as_ref()
+            .and_then(|branches| branches.iter().find(|b| b.is_default))
+    }
+
+    /// Check if the cached branches list is stale.
+    ///
+    /// Returns `true` if branches haven't been fetched or were fetched longer
+    /// than `max_age` ago.
+    pub fn branches_are_stale(&self, max_age: Duration) -> bool {
+        match self.branches_updated_at {
+            Some(updated) => SystemTime::now()
+                .duration_since(updated)
+                .map(|age| age > max_age)
+                .unwrap_or(true),
+            None => true, // Never fetched, so stale
+        }
     }
 }
 
@@ -820,6 +1157,11 @@ impl RepositoryRegistry {
             metadata,
             created_at,
             updated_at,
+            // Branch information is not stored in the database catalog record.
+            // It is fetched on-demand from the VCS and cached in memory.
+            default_branch: None,
+            branches: None,
+            branches_updated_at: None,
         })
     }
 
@@ -906,6 +1248,35 @@ mod system_time_serde {
     {
         let secs = u64::deserialize(deserializer)?;
         Ok(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+    }
+}
+
+/// Helper module for Option<SystemTime> serialization.
+///
+/// Serializes `None` as JSON null and `Some(time)` as Unix timestamp.
+mod option_system_time_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub fn serialize<S>(time: &Option<SystemTime>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match time {
+            Some(t) => {
+                let duration = t.duration_since(UNIX_EPOCH).map_err(serde::ser::Error::custom)?;
+                serializer.serialize_some(&duration.as_secs())
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<SystemTime>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let secs: Option<u64> = Option::deserialize(deserializer)?;
+        Ok(secs.map(|s| UNIX_EPOCH + std::time::Duration::from_secs(s)))
     }
 }
 
@@ -1455,5 +1826,425 @@ mod tests {
         );
         assert_eq!(retrieved.current_branch, Some("main".to_string()));
         assert_eq!(retrieved.state, RepositoryState::Healthy);
+    }
+
+    // ===== BranchState Tests =====
+
+    #[test]
+    fn test_branch_state_default() {
+        let state = BranchState::default();
+        assert_eq!(state, BranchState::Active);
+    }
+
+    #[test]
+    fn test_branch_state_display() {
+        assert_eq!(BranchState::Active.to_string(), "active");
+        assert_eq!(BranchState::Merged.to_string(), "merged");
+        assert_eq!(BranchState::Stale.to_string(), "stale");
+        assert_eq!(BranchState::Unknown.to_string(), "unknown");
+    }
+
+    #[test]
+    fn test_branch_state_serialization() {
+        let states = [
+            BranchState::Active,
+            BranchState::Merged,
+            BranchState::Stale,
+            BranchState::Unknown,
+        ];
+
+        for state in states {
+            let json = serde_json::to_string(&state).expect("serialization failed");
+            let deserialized: BranchState =
+                serde_json::from_str(&json).expect("deserialization failed");
+            assert_eq!(state, deserialized);
+        }
+    }
+
+    #[test]
+    fn test_branch_state_kebab_case() {
+        // Verify kebab-case is used in serialization
+        let json = serde_json::to_string(&BranchState::Active).expect("serialization failed");
+        assert_eq!(json, "\"active\"");
+
+        // Test deserialization from kebab-case
+        let state: BranchState =
+            serde_json::from_str("\"merged\"").expect("deserialization failed");
+        assert_eq!(state, BranchState::Merged);
+    }
+
+    // ===== BranchInfo Tests =====
+
+    #[test]
+    fn test_branch_info_new() {
+        let branch = BranchInfo::new("feature/test".to_string());
+
+        assert_eq!(branch.name, "feature/test");
+        assert!(!branch.is_current);
+        assert!(!branch.is_default);
+        assert!(!branch.is_protected);
+        assert!(branch.tip_commit.is_none());
+        assert!(branch.tip_commit_message.is_none());
+        assert!(branch.tip_commit_time.is_none());
+        assert!(branch.ahead_count.is_none());
+        assert!(branch.behind_count.is_none());
+        assert!(!branch.is_remote);
+        assert!(branch.remote.is_none());
+        assert!(branch.upstream.is_none());
+        assert_eq!(branch.state, BranchState::Active);
+    }
+
+    #[test]
+    fn test_branch_info_new_current() {
+        let branch = BranchInfo::new_current("main".to_string());
+
+        assert_eq!(branch.name, "main");
+        assert!(branch.is_current);
+        assert!(!branch.is_default);
+    }
+
+    #[test]
+    fn test_branch_info_new_default() {
+        let branch = BranchInfo::new_default("main".to_string());
+
+        assert_eq!(branch.name, "main");
+        assert!(branch.is_default);
+        assert!(branch.is_protected); // Default branches are protected by default
+        assert!(!branch.is_current);
+    }
+
+    #[test]
+    fn test_branch_info_new_remote() {
+        let branch = BranchInfo::new_remote("main".to_string(), "origin".to_string());
+
+        assert_eq!(branch.name, "main");
+        assert!(branch.is_remote);
+        assert_eq!(branch.remote, Some("origin".to_string()));
+    }
+
+    #[test]
+    fn test_branch_info_with_tip_commit() {
+        let commit_time = SystemTime::now();
+        let branch = BranchInfo::new("feature/test".to_string()).with_tip_commit(
+            "abc123def456".to_string(),
+            Some("Add new feature".to_string()),
+            Some(commit_time),
+        );
+
+        assert_eq!(branch.tip_commit, Some("abc123def456".to_string()));
+        assert_eq!(
+            branch.tip_commit_message,
+            Some("Add new feature".to_string())
+        );
+        assert_eq!(branch.tip_commit_time, Some(commit_time));
+    }
+
+    #[test]
+    fn test_branch_info_with_ahead_behind() {
+        let branch = BranchInfo::new("feature/test".to_string()).with_ahead_behind(3, 2);
+
+        assert_eq!(branch.ahead_count, Some(3));
+        assert_eq!(branch.behind_count, Some(2));
+    }
+
+    #[test]
+    fn test_branch_info_with_upstream() {
+        let branch = BranchInfo::new("feature/test".to_string()).with_upstream(
+            "origin/feature/test".to_string(),
+            Some("origin".to_string()),
+        );
+
+        assert_eq!(branch.upstream, Some("origin/feature/test".to_string()));
+        assert_eq!(branch.remote, Some("origin".to_string()));
+    }
+
+    #[test]
+    fn test_branch_info_with_protected() {
+        let branch = BranchInfo::new("main".to_string()).with_protected(true);
+        assert!(branch.is_protected);
+
+        let unprotected = BranchInfo::new("feature".to_string()).with_protected(false);
+        assert!(!unprotected.is_protected);
+    }
+
+    #[test]
+    fn test_branch_info_with_state() {
+        let branch = BranchInfo::new("old-feature".to_string()).with_state(BranchState::Stale);
+        assert_eq!(branch.state, BranchState::Stale);
+    }
+
+    #[test]
+    fn test_branch_info_has_unpushed_commits() {
+        let no_counts = BranchInfo::new("test".to_string());
+        assert!(!no_counts.has_unpushed_commits());
+
+        let with_ahead = BranchInfo::new("test".to_string()).with_ahead_behind(5, 0);
+        assert!(with_ahead.has_unpushed_commits());
+
+        let zero_ahead = BranchInfo::new("test".to_string()).with_ahead_behind(0, 3);
+        assert!(!zero_ahead.has_unpushed_commits());
+    }
+
+    #[test]
+    fn test_branch_info_needs_pull() {
+        let no_counts = BranchInfo::new("test".to_string());
+        assert!(!no_counts.needs_pull());
+
+        let with_behind = BranchInfo::new("test".to_string()).with_ahead_behind(0, 5);
+        assert!(with_behind.needs_pull());
+
+        let zero_behind = BranchInfo::new("test".to_string()).with_ahead_behind(3, 0);
+        assert!(!zero_behind.needs_pull());
+    }
+
+    #[test]
+    fn test_branch_info_ahead_behind_display() {
+        let no_counts = BranchInfo::new("test".to_string());
+        assert!(no_counts.ahead_behind_display().is_none());
+
+        let with_counts = BranchInfo::new("test".to_string()).with_ahead_behind(3, 2);
+        assert_eq!(
+            with_counts.ahead_behind_display(),
+            Some("+3 -2".to_string())
+        );
+
+        let zero_counts = BranchInfo::new("test".to_string()).with_ahead_behind(0, 0);
+        assert_eq!(
+            zero_counts.ahead_behind_display(),
+            Some("+0 -0".to_string())
+        );
+    }
+
+    #[test]
+    fn test_branch_info_equality() {
+        let branch1 = BranchInfo::new("feature".to_string());
+        let branch2 = BranchInfo::new("feature".to_string());
+        let branch3 = BranchInfo::new("other".to_string());
+
+        // Same name and local -> equal
+        assert_eq!(branch1, branch2);
+
+        // Different name -> not equal
+        assert_ne!(branch1, branch3);
+
+        // Remote with same name -> not equal to local
+        let remote = BranchInfo::new_remote("feature".to_string(), "origin".to_string());
+        assert_ne!(branch1, remote);
+
+        // Two remotes with same name but different remotes -> not equal
+        let remote2 = BranchInfo::new_remote("feature".to_string(), "upstream".to_string());
+        assert_ne!(remote, remote2);
+    }
+
+    #[test]
+    fn test_branch_info_hash() {
+        use std::collections::HashSet;
+
+        let branch1 = BranchInfo::new("feature".to_string());
+        let branch2 = BranchInfo::new("feature".to_string());
+
+        let mut set = HashSet::new();
+        set.insert(branch1);
+        set.insert(branch2);
+
+        // Should only have one entry since they're equal
+        assert_eq!(set.len(), 1);
+
+        // Adding a remote with same name should create a new entry
+        set.insert(BranchInfo::new_remote(
+            "feature".to_string(),
+            "origin".to_string(),
+        ));
+        assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn test_branch_info_serialization() {
+        let branch = BranchInfo::new("feature/test".to_string())
+            .with_tip_commit(
+                "abc123".to_string(),
+                Some("Test commit".to_string()),
+                Some(SystemTime::now()),
+            )
+            .with_ahead_behind(2, 1)
+            .with_upstream(
+                "origin/feature/test".to_string(),
+                Some("origin".to_string()),
+            )
+            .with_state(BranchState::Active);
+
+        // Test JSON serialization roundtrip
+        let json = serde_json::to_string(&branch).expect("serialization failed");
+        let deserialized: BranchInfo = serde_json::from_str(&json).expect("deserialization failed");
+
+        assert_eq!(branch.name, deserialized.name);
+        assert_eq!(branch.tip_commit, deserialized.tip_commit);
+        assert_eq!(branch.tip_commit_message, deserialized.tip_commit_message);
+        assert_eq!(branch.ahead_count, deserialized.ahead_count);
+        assert_eq!(branch.behind_count, deserialized.behind_count);
+        assert_eq!(branch.upstream, deserialized.upstream);
+        assert_eq!(branch.state, deserialized.state);
+    }
+
+    #[test]
+    fn test_branch_info_serialization_with_none_values() {
+        let branch = BranchInfo::new("simple".to_string());
+
+        // Test JSON serialization with None values
+        let json = serde_json::to_string(&branch).expect("serialization failed");
+        let deserialized: BranchInfo = serde_json::from_str(&json).expect("deserialization failed");
+
+        assert_eq!(branch.name, deserialized.name);
+        assert!(deserialized.tip_commit.is_none());
+        assert!(deserialized.tip_commit_time.is_none());
+        assert!(deserialized.ahead_count.is_none());
+        assert!(deserialized.upstream.is_none());
+    }
+
+    // ===== RepositoryInfo Branch Extension Tests =====
+
+    #[test]
+    fn test_repository_info_set_default_branch() {
+        let mut repo = RepositoryInfo::new(
+            "test-id".to_string(),
+            "test-repo".to_string(),
+            PathBuf::from("/path/to/repo"),
+            VcsType::Git,
+        );
+
+        assert!(repo.default_branch.is_none());
+
+        repo.set_default_branch("main".to_string());
+
+        assert_eq!(repo.default_branch, Some("main".to_string()));
+    }
+
+    #[test]
+    fn test_repository_info_set_branches() {
+        let mut repo = RepositoryInfo::new(
+            "test-id".to_string(),
+            "test-repo".to_string(),
+            PathBuf::from("/path/to/repo"),
+            VcsType::Git,
+        );
+
+        assert!(repo.branches.is_none());
+        assert!(repo.branches_updated_at.is_none());
+
+        let branches = vec![
+            BranchInfo::new_default("main".to_string()),
+            BranchInfo::new_current("feature/test".to_string()),
+            BranchInfo::new("bugfix/issue-123".to_string()),
+        ];
+
+        repo.set_branches(branches);
+
+        assert!(repo.branches.is_some());
+        assert_eq!(repo.branches.as_ref().unwrap().len(), 3);
+        assert!(repo.branches_updated_at.is_some());
+    }
+
+    #[test]
+    fn test_repository_info_current_branch_info() {
+        let mut repo = RepositoryInfo::new(
+            "test-id".to_string(),
+            "test-repo".to_string(),
+            PathBuf::from("/path/to/repo"),
+            VcsType::Git,
+        );
+
+        // No branches set
+        assert!(repo.current_branch_info().is_none());
+
+        // Set branches without current
+        repo.set_branches(vec![
+            BranchInfo::new_default("main".to_string()),
+            BranchInfo::new("feature".to_string()),
+        ]);
+        assert!(repo.current_branch_info().is_none());
+
+        // Set branches with current
+        repo.set_branches(vec![
+            BranchInfo::new_default("main".to_string()),
+            BranchInfo::new_current("feature".to_string()),
+        ]);
+
+        let current = repo.current_branch_info();
+        assert!(current.is_some());
+        assert_eq!(current.unwrap().name, "feature");
+        assert!(current.unwrap().is_current);
+    }
+
+    #[test]
+    fn test_repository_info_default_branch_info() {
+        let mut repo = RepositoryInfo::new(
+            "test-id".to_string(),
+            "test-repo".to_string(),
+            PathBuf::from("/path/to/repo"),
+            VcsType::Git,
+        );
+
+        // No branches set
+        assert!(repo.default_branch_info().is_none());
+
+        // Set branches with default
+        repo.set_branches(vec![
+            BranchInfo::new_default("main".to_string()),
+            BranchInfo::new_current("feature".to_string()),
+        ]);
+
+        let default = repo.default_branch_info();
+        assert!(default.is_some());
+        assert_eq!(default.unwrap().name, "main");
+        assert!(default.unwrap().is_default);
+    }
+
+    #[test]
+    fn test_repository_info_branches_are_stale() {
+        let mut repo = RepositoryInfo::new(
+            "test-id".to_string(),
+            "test-repo".to_string(),
+            PathBuf::from("/path/to/repo"),
+            VcsType::Git,
+        );
+
+        // Never fetched -> stale
+        assert!(repo.branches_are_stale(Duration::from_secs(60)));
+
+        // Just fetched -> not stale
+        repo.set_branches(vec![]);
+        assert!(!repo.branches_are_stale(Duration::from_secs(60)));
+
+        // With very short TTL -> stale
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(repo.branches_are_stale(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn test_repository_info_branch_serialization() {
+        let mut repo = RepositoryInfo::new(
+            "test-id".to_string(),
+            "test-repo".to_string(),
+            PathBuf::from("/path/to/repo"),
+            VcsType::Git,
+        );
+
+        repo.set_default_branch("main".to_string());
+        repo.set_branches(vec![
+            BranchInfo::new_default("main".to_string()),
+            BranchInfo::new_current("feature".to_string()),
+        ]);
+
+        // Serialize and deserialize
+        let json = serde_json::to_string(&repo).expect("serialization failed");
+        let deserialized: RepositoryInfo =
+            serde_json::from_str(&json).expect("deserialization failed");
+
+        assert_eq!(repo.default_branch, deserialized.default_branch);
+        assert_eq!(
+            repo.branches.as_ref().map(|b| b.len()),
+            deserialized.branches.as_ref().map(|b| b.len())
+        );
+        assert!(deserialized.branches_updated_at.is_some());
     }
 }

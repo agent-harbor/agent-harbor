@@ -123,8 +123,8 @@ pub use rest_task_manager::{GenericRestTaskManager, RestApiClient, RestTaskManag
 
 /// Repository catalog and discovery infrastructure.
 pub use repository::{
-    RepositoryInfo, RepositoryProvider, RepositoryRegistry, RepositoryRegistryConfig,
-    RepositoryState,
+    BranchInfo, BranchState, RepositoryInfo, RepositoryProvider, RepositoryRegistry,
+    RepositoryRegistryConfig, RepositoryState,
 };
 
 /// Workspace files enumeration for repository file discovery.
