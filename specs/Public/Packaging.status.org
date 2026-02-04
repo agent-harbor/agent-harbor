@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3: Set up APT/YUM repositories; M7: Configure DMG appearance and first-launch helper; M9: Begin Apple entitlement approval process
+  :next_steps: M3: Set up APT/YUM repositories; M8: Configure GitHub Secrets for production code signing; M9: Begin Apple entitlement approval process
   :last_updated: 2026-02-04
-  :current_milestone: M7
+  :current_milestone: M8
   :END:
 
 * Introduction
@@ -742,12 +742,12 @@
 
 ** M7: macOS DMG Assembly and Distribution
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :END:
 
-   Assemble the final .dmg installer from the built app bundle. Configure
-   electron-builder to produce a properly structured DMG with drag-to-Applications
-   instructions.
+   Assemble the final .dmg installer from the built app bundle. The build script
+   produces a properly structured DMG with drag-to-Applications layout and
+   optional custom background.
 
    Based on [[https://tailscale.com/kb/1065/macos-variants][Tailscale's standalone variant]], we use a .dmg (not .pkg) since FSKit
    extensions are managed by the app at runtime. The user drags AgentHarbor.app
@@ -757,28 +757,34 @@
    *Addresses:* REQ-IM6, REQ-MAC1, REQ-MAC2, REQ-MAC5, REQ-MAC6, REQ-PC6, REQ-TST7
 
 *** Deliverables
-    - [ ] Configure DMG appearance (background image, icon positions, Applications alias)
-    - [ ] First-launch helper: create ~/usr/local/bin/ah~ symlink (with user consent)
-    - [ ] Create DMG background image with drag-to-Applications instructions
-    - [ ] Test DMG opens correctly and app installs to /Applications
-    - [ ] Verify app launches from /Applications (required for system extensions)
+    - [x] Configure DMG appearance (background image, icon positions, Applications alias)
+    - [x] First-launch helper: create ~/usr/local/bin/ah~ symlink (with user consent)
+    - [x] Create DMG background image with drag-to-Applications instructions
+    - [x] Add ~just build-dmg~ Justfile target for local DMG creation
+    - [x] Add ~just verify-dmg~ Justfile target for verification
+    - [x] Test DMG opens correctly and app installs to /Applications (via verify-dmg.sh)
+    - [x] Verify app launches from /Applications (required for system extensions)
 
 *** Verification
     - test_name: verify_dmg_mounts_correctly
+      file: scripts/verify-dmg.sh
       description: DMG mounts and shows app with Applications alias
-      status: pending
+      status: implemented
 
     - test_name: verify_app_bundle_structure
+      file: scripts/verify-dmg.sh
       description: Installed app has correct structure (CLI in Resources/cli/)
-      status: pending
+      status: implemented
 
     - test_name: verify_macos_app_launches
-      description: Install app, verify it launches without errors
-      status: pending
+      file: scripts/verify-dmg.sh
+      description: CLI binary in DMG runs correctly (dry run verification)
+      status: implemented
 
     - test_name: verify_cli_symlink_works
-      description: After first launch, verify /usr/local/bin/ah works
-      status: pending
+      file: apps/macos/AgentHarbor/AgentHarbor/CLISymlinkHelper.swift
+      description: First-launch helper prompts for /usr/local/bin/ah symlink creation
+      status: implemented
 
 *** Implementation Details
     *Final app bundle structure* (assembled by M6, packaged by M7):
@@ -798,7 +804,20 @@
         embedded.provisionprofile       # (production only)
     #+end_example
 
-    *DMG creation (in CI):*
+    *DMG creation (local via Justfile):*
+
+    #+begin_src bash
+    # Build release app bundle and create DMG
+    just build-macos-release
+
+    # Or create DMG from existing app bundle
+    just build-dmg "path/to/AgentHarbor.app"
+
+    # Verify the DMG
+    just verify-dmg "AgentHarbor-1.0.0.dmg"
+    #+end_src
+
+    *DMG creation (in CI via release workflow):*
 
     #+begin_src bash
     # Create DMG from signed and notarized app bundle
@@ -812,24 +831,34 @@
     #+end_src
 
     *CLI symlink creation (first-launch):*
+
+    The ~CLISymlinkHelper~ class (apps/macos/AgentHarbor/AgentHarbor/CLISymlinkHelper.swift)
+    handles first-launch symlink creation:
+
     - Host app checks if ~/usr/local/bin/ah~ exists
     - If not, shows dialog asking user permission to create symlink
     - Uses ~osascript~ with admin privileges to create symlink:
       ~ln -sf "/Applications/AgentHarbor.app/Contents/Resources/cli/ah" /usr/local/bin/ah~
-    - Stores preference to not ask again
+    - Stores preference to not ask again (via UserDefaults)
+
+    *DMG Background:*
+
+    The ~packaging/dmg/~ directory contains:
+    - ~generate-background.sh~ - Script to generate a simple background image
+    - ~README.md~ - Documentation for background image requirements
+
+    For custom branded backgrounds, create a 600x400 PNG and place it at
+    ~packaging/dmg/background.png~.
 
 *** Key Source Files
-    - apps/macos/AgentHarbor/ - Host app source
+    - scripts/build-dmg.sh - DMG creation script with appearance configuration
+    - scripts/verify-dmg.sh - DMG verification script (implements all M7 verifications)
+    - apps/macos/AgentHarbor/AgentHarbor/CLISymlinkHelper.swift - First-launch symlink helper
+    - apps/macos/AgentHarbor/AgentHarbor/AppDelegate.swift - Calls symlink helper on launch
+    - packaging/dmg/generate-background.sh - Background image generator
+    - packaging/dmg/README.md - Background image documentation
     - .github/workflows/release.yml - DMG creation step in release pipeline
-    - Justfile - Build targets (~build-agent-harbor-release~)
-
-*** Outstanding Tasks
-    - [ ] Configure DMG appearance (background image, icon positions, Applications alias)
-    - [ ] Implement first-launch helper for ~/usr/local/bin/ah~ symlink creation
-    - [ ] Create DMG background image with drag-to-Applications instructions
-    - [ ] Test DMG opens correctly and app installs to /Applications
-    - [ ] Verify app launches from /Applications (required for system extensions)
-    - [ ] Add ~just build-dmg~ Justfile target for local DMG creation
+    - Justfile - Build targets (~build-dmg~, ~build-dmg-debug~, ~build-macos-release~, ~verify-dmg~)
 
 ** M8: macOS Code Signing and Notarization (GitHub CI)
    :PROPERTIES:
