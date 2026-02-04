@@ -1707,6 +1707,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-vm-provision"
+version = "0.1.0"
+dependencies = [
+ "ah-domain-types",
+ "ah-remote-exec",
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "clap",
+ "rstest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-test",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ah-workflows"
 version = "0.2.0"
 dependencies = [
