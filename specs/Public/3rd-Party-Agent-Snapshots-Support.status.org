@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: All milestones complete. Consider additional agent integrations or UX improvements.
   :last_updated: 2026-02-01
-  :current_milestone: COMPLETE
+  :current_milestone: M13
   :END:
 
 * Introduction
@@ -30,7 +30,7 @@
 
 ** M0: ACP Event Capture Infrastructure
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: none
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -99,7 +99,7 @@
 
 ** M1: Expected Events from LLM Proxy
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M0
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -234,7 +234,7 @@
 
 ** M2: SnapshotEventAssociation and AHR Integration
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M0, M1
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -307,7 +307,7 @@
 
 ** M3: AgentSessionWriter Trait and Mock-Agent Writer
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M0
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -374,7 +374,7 @@
 
 ** M4: Claude Code Session Writer
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M3
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -438,7 +438,7 @@
 
 ** M5: Claude Code Integration with Hooks
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M4
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -484,7 +484,7 @@
 
 ** M6: Codex Session Writer
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M3
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -543,7 +543,7 @@
 
 ** M7: Codex Integration
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M6
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -607,7 +607,7 @@
 
 ** M8: Goose and OpenCode Session Writers
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M3
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -686,7 +686,7 @@
 
 ** M9: Command Tracing Shim Integration
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M0, M2
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -755,7 +755,7 @@
 
 ** M10: Filtered Snapshot Policy (Non-ACP Mode)
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M1, M9
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -831,7 +831,7 @@
 
 ** M11: Session Forking Workflow
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M2, M3, M4
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -896,7 +896,7 @@
 
 ** M12: Claude Code Fork and Resume E2E
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M4, M5, M11
    :completed: 2026-01-XX (PR #312)
    :END:
@@ -953,7 +953,7 @@
 
 ** M13: Terminal Line Mapping in SessionViewer
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M2
    :completed: 2026-01-XX (PR #312)
    :END:

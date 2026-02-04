@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: All milestones complete. Consider real agent E2E tests with LLM API Proxy.
   :last_updated: 2026-02-01
-  :current_milestone: COMPLETE
+  :current_milestone: M8
   :END:
 
 * Introduction
@@ -74,7 +74,7 @@
 
 ** M0: Wire CommandTraceBridge into REST Server
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: none
    :completed: 2026-02-01
    :END:
@@ -114,7 +114,7 @@
 
 ** M1: Extend Protocol with FileWrite in Request Enum
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: none
    :completed: 2026-02-01
    :END:
@@ -166,7 +166,7 @@
 
 ** M2: Integrate ShimEventAdapter for ObservedEvent Generation
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M0, M1
    :completed: 2026-02-01
    :END:
@@ -203,7 +203,7 @@
 
 ** M3: Wire FilteredSnapshotPolicy for Automatic Snapshots
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M1, M2
    :completed: 2026-02-01
    :END:
@@ -244,7 +244,7 @@
 
 ** M4: CommandEnd Event Support
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M0
    :completed: 2026-02-01
    :END:
@@ -276,7 +276,7 @@
 
 ** M5: E2E Test Suite for Native TUI Mode Pipeline
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M0, M1, M2, M3, M4
    :completed: 2026-02-01
    :END:
@@ -311,7 +311,7 @@
 
 ** M6: Extend AgentOutputMatcher for Agent Message Detection
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: none
    :completed: 2026-02-01
    :END:
@@ -481,7 +481,7 @@
 
 ** M7: Real-time PTY Stream Processing for Message Events
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M6
    :completed: 2026-02-01
    :END:
@@ -632,7 +632,7 @@
 
 ** M8: Session File Monitoring for Agent Messages (Alternative/Complement)
    :PROPERTIES:
-   :status: done
+   :status: completed
    :prerequisites: M6
    :completed: 2026-02-01
    :END:
