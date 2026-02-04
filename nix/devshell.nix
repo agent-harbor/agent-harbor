@@ -54,6 +54,7 @@
         versionControlSystems
         markdownTools
         formattingTools
+        copyPasteDetectors
         cargoTools
         autotoolsBuildDeps
         playwrightTools
@@ -73,6 +74,7 @@
         ++ versionControlSystems
         ++ markdownTools
         ++ formattingTools
+        ++ copyPasteDetectors
         ++ cargoTools
         ++ autotoolsBuildDeps
         ++ playwrightTools

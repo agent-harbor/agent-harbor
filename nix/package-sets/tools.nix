@@ -191,6 +191,19 @@
         ];
       });
 
+      # jscpd — copy/paste detector for 150+ programming languages
+      # Uses Rabin-Karp algorithm for finding duplicated code blocks.
+      # https://github.com/kucherenko/jscpd
+      # https://www.npmjs.com/package/jscpd
+      #
+      # Not available in nixpkgs. The upstream repo is a pnpm monorepo
+      # (no package-lock.json), making buildNpmPackage impractical.
+      # We use npx to fetch and cache the package on first invocation,
+      # consistent with the project's existing Node.js tool patterns.
+      jscpd = pkgs.writeShellScriptBin "jscpd" ''
+        exec ${pkgs.nodejs}/bin/npx --yes jscpd@4.0.8 "$@"
+      '';
+
     in
     {
       legacyPackages = {
@@ -333,6 +346,21 @@
           pkgs.nodePackages.cspell
           pkgs.nodePackages.prettier
           (pkgs.nodePackages."@mermaid-js/mermaid-cli")
+        ];
+
+        # Copy/paste detection tools
+        # CPD (from PMD) supports C/C++, Go, Kotlin, Rust, Swift, Python, Ruby, and many more:
+        #   https://pmd.github.io/pmd/pmd_userdocs_cpd.html
+        # jscpd supports 150+ formats using Rabin-Karp algorithm:
+        #   https://github.com/kucherenko/jscpd
+        #
+        # NOTE: pmd/cpd requires a working JDK. The Zulu and Temurin JDK builds
+        # from nixpkgs crash on macOS 26+ (SIGBUS in CodeHeap::allocate). The
+        # package is included so it works on Linux and on macOS once the upstream
+        # JDK issue is resolved in nixpkgs.
+        copyPasteDetectors = [
+          pkgs.pmd
+          jscpd
         ];
 
         # Code formatting and linting tools
