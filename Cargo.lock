@@ -999,6 +999,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-fleet-orchestrator"
+version = "0.1.0"
+dependencies = [
+ "ah-domain-types",
+ "ah-mutagen-sync",
+ "ah-remote-build",
+ "ah-remote-exec",
+ "ah-vm-provision",
+ "async-trait",
+ "chrono",
+ "clap",
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-test",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "ah-fleetctl"
 version = "0.2.0"
 dependencies = [
