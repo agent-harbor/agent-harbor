@@ -225,7 +225,13 @@ fn check_milestones(file: &StatusFile, result: &mut LintResult) {
                 Some(milestone.line),
             );
         } else if let Some(prop) = milestone.properties.get("status") {
-            let valid_statuses = ["planned", "in_progress", "completed", "blocked"];
+            let valid_statuses = [
+                "planned",
+                "in_progress",
+                "partially_completed",
+                "completed",
+                "blocked",
+            ];
             if !valid_statuses.contains(&prop.value.as_str()) {
                 result.error(
                     format!(

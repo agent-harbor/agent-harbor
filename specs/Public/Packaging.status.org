@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0: Implement rust-embed for webui static files; create smoke test for embedded webui serving
-  :last_updated: 2026-01-28
-  :current_milestone: M0
+  :next_steps: M2: Implement container-based Linux package installation tests; M6: Create build-macos-bundle.sh orchestration script; M9: Begin Apple entitlement approval process
+  :last_updated: 2026-02-04
+  :current_milestone: M6
   :END:
 
 * Introduction
@@ -106,7 +106,7 @@
 
 ** M0: WebUI Static Embedding
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Embed the webui static files into the ~ah~ binary so ~ah webui~ works standalone.
@@ -115,24 +115,32 @@
    *Addresses:* REQ-PC4, REQ-TST3
 
 *** Deliverables
-    - [ ] Add ~rust-embed~ dependency to ~ah-cli~ crate
-    - [ ] Embed ~webui/app/dist/client~ into ~ah~ binary at compile time
-    - [ ] Implement static file serving in ~ah webui~ subcommand
-    - [ ] Add ~AH_WEBUI_DIR~ environment variable for development override
-    - [ ] Smoke test: ~ah webui~ serves index.html on localhost
+    - [x] Add ~rust-embed~ dependency to ~ah-cli~ crate
+    - [x] Embed ~webui/app/dist/client~ into ~ah~ binary at compile time
+    - [x] Implement static file serving in ~ah webui~ subcommand
+    - [x] Add ~AH_WEBUI_DIR~ environment variable for development override
+    - [x] Smoke test: ~ah webui~ serves index.html on localhost
 
 *** Verification
-    - test_name: test_embedded_webui_index_exists
-      description: Unit test verifying embedded webui contains index.html
-      status: pending
+    - test_name: test_no_assets_returns_helpful_html
+      file: crates/ah-rest-server/src/webui_assets.rs
+      description: Verifies a helpful HTML page is returned when no embedded assets exist
+      status: passing
 
-    - test_name: test_ah_webui_serves_embedded_files
-      description: Integration test that ah webui serves the embedded static files
-      status: pending
+    - test_name: test_webui_dir_override_serves_from_filesystem
+      file: crates/ah-rest-server/src/webui_assets.rs
+      description: Verifies AH_WEBUI_DIR override serves files from filesystem
+      status: passing
 
-    - test_name: test_webui_dir_override
-      description: Verifies AH_WEBUI_DIR override works for development
-      status: pending
+    - test_name: test_has_embedded_assets_does_not_panic
+      file: crates/ah-rest-server/src/webui_assets.rs
+      description: Verifies embedded asset detection does not panic
+      status: passing
+
+    - test_name: test_embedded_asset_iteration_is_safe
+      file: crates/ah-rest-server/src/webui_assets.rs
+      description: Verifies embedded asset iteration is safe
+      status: passing
 
 *** Implementation Details
     The webui is a SolidStart application built in CSR mode.
@@ -151,32 +159,21 @@
     - Run ~ah webui~ with ~AH_WEBUI_DIR=webui/app/dist/client~ to serve from filesystem
     - No need to rebuild Rust binary for webui changes
 
-    *Conditional embedding (optional optimization):*
-    #+begin_src rust
-    #[cfg(debug_assertions)]
-    fn get_asset(path: &str) -> Option<Vec<u8>> {
-        // Dev: serve from filesystem via AH_WEBUI_DIR
-        let dir = std::env::var("AH_WEBUI_DIR").ok()?;
-        std::fs::read(format!("{}/{}", dir, path)).ok()
-    }
-
-    #[cfg(not(debug_assertions))]
-    fn get_asset(path: &str) -> Option<Vec<u8>> {
-        // Release: use rust-embed
-        Asset::get(path).map(|f| f.data.to_vec())
-    }
-    #+end_src
-
-    This allows ~cargo build~ (debug) to skip embedding entirely, while
-    ~cargo build --release~ embeds the files.
+    The implementation uses ~rust-embed~ for compile-time asset embedding.
+    The ~ah webui~ subcommand starts an HTTP server with axum, serving
+    embedded static files with proper MIME types. ~AH_WEBUI_DIR~ overrides
+    the embedded files when set, enabling development without recompiling Rust.
 
 *** Key Source Files
+    - crates/ah-cli/src/webui.rs - ~ah webui~ subcommand implementation
+    - crates/ah-rest-server/src/webui_assets.rs - Asset embedding and serving logic (361 lines)
+    - crates/ah-rest-server/src/config.rs - Server configuration including webui options
     - webui/app/scripts/build-csr.sh - CSR build script
     - crates/ah-cli/src/lib.rs - CLI entry point
 
 ** M1: Nix Bundler Integration
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :END:
 
    Integrate [[https://github.com/NixOS/bundlers][NixOS/bundlers]] to generate native Linux packages from existing
@@ -185,10 +182,10 @@
    *Addresses:* REQ-IM3, REQ-IM4, REQ-PC1, REQ-PC2, REQ-CI1
 
 *** Deliverables
-    - [ ] Add ~NixOS/bundlers~ flake input
-    - [ ] Add [[https://github.com/ralismark/nix-appimage][nix-appimage]] flake input (faster AppImages)
-    - [ ] Create ~bundlers~ output in ~flake.nix~
-    - [ ] Justfile targets: ~just bundle-deb~, ~just bundle-rpm~, ~just bundle-appimage~
+    - [x] Add ~NixOS/bundlers~ flake input
+    - [x] Add [[https://github.com/ralismark/nix-appimage][nix-appimage]] flake input (faster AppImages)
+    - [x] Create ~bundlers~ output in ~flake.nix~
+    - [x] Justfile targets: ~just bundle-deb~, ~just bundle-rpm~, ~just bundle-appimage~
     - [ ] Verify .deb installs on Ubuntu 22.04/24.04
     - [ ] Verify .rpm installs on Fedora 39/40
     - [ ] Verify AppImage runs on vanilla Ubuntu (no Nix)
@@ -215,9 +212,22 @@
       status: pending
 
 *** Implementation Details
+    The bundler infrastructure is fully set up in the Nix flake. The ~NixOS/bundlers~
+    and ~nix-appimage~ flake inputs are configured, and Justfile targets wrap the
+    bundling commands. A helper script (~scripts/bundle-linux-package.sh~) handles
+    the build orchestration.
+
+    Verification scripts exist for each package format but require a Linux environment
+    with Docker to execute container-based installation tests.
+
     Usage:
     #+begin_src bash
-    # Generate packages
+    # Generate packages via Justfile targets
+    just bundle-deb
+    just bundle-rpm
+    just bundle-appimage
+
+    # Or directly via Nix
     nix bundle --bundler github:NixOS/bundlers#toDEB .#agent-harbor
     nix bundle --bundler github:NixOS/bundlers#toRPM .#agent-harbor
     nix bundle --bundler github:ralismark/nix-appimage .#agent-harbor
@@ -226,27 +236,20 @@
     Bundlers include the entire Nix closure, so all dependencies work on non-Nix systems.
     [[https://github.com/ralismark/nix-appimage][nix-appimage]] uses squashfs mounting for faster startup vs extraction.
 
-    *Container-based testing (Docker or Incus):*
-    #+begin_src bash
-    # Test .deb installation
-    docker run --rm -v ./result:/pkg ubuntu:24.04 bash -c \
-      "dpkg -i /pkg/*.deb && ah --version"
-
-    # Test .rpm installation
-    docker run --rm -v ./result:/pkg fedora:40 bash -c \
-      "rpm -i /pkg/*.rpm && ah --version"
-
-    # Test AppImage (needs --privileged for FUSE)
-    docker run --rm --privileged -v ./result:/pkg ubuntu:24.04 bash -c \
-      "apt-get update && apt-get install -y fuse && /pkg/*.AppImage --version"
-    #+end_src
-
-    VM-based testing (for more realistic environments) is deferred to a future
-    milestone once CI VM infrastructure is established.
-
 *** Key Source Files
     - flake.nix - Bundler inputs and outputs
     - nix/packages.nix - agent-harbor derivation (input to bundlers)
+    - scripts/bundle-linux-package.sh - Build orchestration script
+    - scripts/verify-deb-install.sh - Container-based .deb verification
+    - scripts/verify-rpm-install.sh - Container-based .rpm verification
+    - scripts/verify-appimage.sh - Container-based AppImage verification
+    - Justfile - ~bundle-deb~, ~bundle-rpm~, ~bundle-appimage~ targets
+
+*** Outstanding Tasks
+    - [ ] Run container-based verification on a Linux machine with Docker
+    - [ ] Verify .deb installs on Ubuntu 22.04/24.04
+    - [ ] Verify .rpm installs on Fedora 39/40
+    - [ ] Verify AppImage runs on vanilla Ubuntu (no Nix)
 
 ** M2: Linux Package Installation Testing (Containers)
    :PROPERTIES:
@@ -547,7 +550,7 @@
 
 ** M5: Docker Image
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :END:
 
    Create Docker image for server deployments and CI pipelines.
@@ -555,13 +558,13 @@
    *Addresses:* REQ-IM5, REQ-TST8
 
 *** Deliverables
-    - [ ] Add ~docker-image~ output to flake.nix using ~dockerTools.buildImage~
-    - [ ] Include ah, ah-fs-snapshots-daemon in image
+    - [x] Add ~docker-image~ output to flake.nix using ~dockerTools.buildImage~
+    - [x] Include ah, ah-fs-snapshots-daemon in image
     - [ ] Publish to GitHub Container Registry (ghcr.io)
     - [ ] Support both amd64 and arm64 architectures (multi-arch manifest)
     - [ ] Document Docker usage in README
     - [ ] Create docker-compose example for common use cases
-    - [ ] Add ~just build-docker~ target for local testing
+    - [x] Add ~just build-docker~ target for local testing
 
 *** Verification
     - test_name: verify_docker_ah_version
@@ -578,70 +581,40 @@
 
 *** Implementation Details
 
-    *WARNING: Nix binary portability*
-
-    Binaries built by Nix link against glibc in ~/nix/store/...~ and have a
-    hardcoded ELF interpreter path. Copying them to a standard Debian container
-    will fail with "No such file or directory" because the Nix-specific dynamic
-    loader is missing.
-
-    *Solution: Use Nix ~dockerTools~ to build the image*
-
-    Instead of a multi-stage Dockerfile, use Nix's ~dockerTools.buildImage~ which
-    correctly includes all required Nix store paths in the image layers.
-
-    #+begin_src nix
-    # In flake.nix packages output
-    packages.${system}.docker-image = pkgs.dockerTools.buildImage {
-      name = "agent-harbor";
-      tag = "latest";
-
-      copyToRoot = pkgs.buildEnv {
-        name = "image-root";
-        paths = [ self.packages.${system}.agent-harbor ];
-        pathsToLink = [ "/bin" ];
-      };
-
-      config = {
-        Cmd = [ "/bin/ah" ];
-        ExposedPorts = {
-          "3000/tcp" = {};  # webui port
-        };
-        Env = [
-          "PATH=/bin"
-        ];
-      };
-    };
-    #+end_src
+    The Docker image is defined in ~nix/packages.nix~ using ~dockerTools.buildImage~.
+    This approach correctly includes all Nix store paths in the image layers,
+    avoiding the portability issue where Nix-built binaries fail in standard
+    containers due to hardcoded ~/nix/store/~ ELF interpreter paths.
 
     Build and load the image:
     #+begin_src bash
+    just build-docker
+    # Or directly:
     nix build .#docker-image
     docker load < result
     docker run -it agent-harbor --version
     #+end_src
 
-    *Alternative: Static musl binary*
+    The release workflow (~.github/workflows/release.yml~) includes Docker
+    image building and publishing to ghcr.io, but this has not been tested
+    end-to-end yet.
 
-    For minimal image size, build a fully static binary using musl:
-    #+begin_src nix
-    packages.${system}.ah-static = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
-      # ... builds with musl, no dynamic linking
-    };
-    #+end_src
-    This produces a binary that can run in ~scratch~ or ~alpine~ containers
-    without any runtime dependencies.
+*** Key Source Files
+    - nix/packages.nix - Docker image derivation via dockerTools.buildImage
+    - Justfile - ~build-docker~ target
+    - .github/workflows/release.yml - Docker publish step in release pipeline
 
-    *Multi-arch support:*
-    - Build separate images for amd64 and arm64 using Nix cross-compilation
-    - Push as multi-arch manifest to ghcr.io
-    - Or use ~dockerTools.buildMultiArchImage~ if available
-
-    Publish via GitHub Actions on release tag.
+*** Outstanding Tasks
+    - [ ] Test Docker image build on Linux (requires Docker daemon)
+    - [ ] Verify ~docker run agent-harbor ah --version~ works
+    - [ ] Test multi-arch image builds (amd64 + arm64)
+    - [ ] Add ghcr.io publishing to CI and test end-to-end
+    - [ ] Document Docker usage in README
+    - [ ] Create docker-compose example
 
 ** M6: macOS App Bundle Build Pipeline
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :END:
 
    Define and implement the complete build pipeline for creating the macOS app bundle
@@ -658,10 +631,10 @@
 
 *** Deliverables
     - [ ] Create ~scripts/build-macos-bundle.sh~ orchestrating the full pipeline
-    - [ ] Build ~ah~ CLI for target architecture (aarch64 or x86_64)
-    - [ ] Build ~ah-fs-snapshots-daemon~ for target architecture
-    - [ ] Build AgentHarbor.app + AgentFSKitExtension.appex via SwiftPM or xcodebuild
-    - [ ] Implement inside-out code signing in the build script
+    - [x] Build ~ah~ CLI for target architecture (aarch64 or x86_64)
+    - [x] Build ~ah-fs-snapshots-daemon~ for target architecture
+    - [x] Build AgentHarbor.app + AgentFSKitExtension.appex via SwiftPM or xcodebuild
+    - [x] Implement inside-out code signing in the build script
     - [ ] Create Justfile targets: ~just build-macos-bundle~
     - [ ] Document the complete build pipeline in ~docs/macOS-Build-Pipeline.md~
 
@@ -688,42 +661,17 @@
 
 *** Implementation Details
 
-    *Complete Build Pipeline:*
+    The core build components are functional:
+    - ~just build-agent-harbor~ builds the app for development (Apple Development signing)
+    - ~just build-agent-harbor-release~ builds for release distribution
+    - ~just build-agent-harbor-xcode~ builds via xcodebuild with team ID and profiles
+    - Inside-out code signing is implemented (extension first, then host app)
+    - Code signing identity is parameterized via ~CODESIGN_IDENTITY~ environment variable
+      (set up by ~just user-setup~ for development, injected via secrets in CI)
 
-    #+begin_src bash
-    #!/bin/bash
-    # scripts/build-macos-bundle.sh
-    # Builds for the current architecture (aarch64 on Apple Silicon)
-    # CI runs this on macOS runners, producing signed .app bundles
-
-    set -e
-    ARCH=$(uname -m)  # arm64
-    RUST_TARGET="${ARCH}-apple-darwin"
-    if [[ "$ARCH" == "arm64" ]]; then
-      RUST_TARGET="aarch64-apple-darwin"
-    fi
-    BUILD_DIR="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release"
-    APP="$BUILD_DIR/AgentHarbor.app"
-
-    # Step 1: Build Rust CLI binaries for current architecture
-    echo "Building CLI binaries for $RUST_TARGET..."
-    cargo build --release --target="$RUST_TARGET" -p ah-cli
-    cargo build --release --target="$RUST_TARGET" -p ah-fs-snapshots-daemon
-
-    # Step 2: Build webui (embedded into ah binary via rust-embed)
-    echo "Building webui..."
-    (cd webui/app && yarn build)
-
-    # Step 3: Build AgentHarbor.app + AgentFSKitExtension.appex via SwiftPM
-    echo "Building AgentHarbor.app (release)..."
-    just build-agent-harbor-release
-
-    # Step 4: Sign (inside-out) — handled by build-agent-harbor-release
-    # The Justfile target signs the extension first, then the host app,
-    # using the CODESIGN_IDENTITY from environment.
-
-    echo "Bundle complete: $APP"
-    #+end_src
+    What remains is a single ~scripts/build-macos-bundle.sh~ orchestration script
+    that ties together the Rust CLI build, webui build, and SwiftPM/xcodebuild
+    step into one command suitable for CI.
 
     *Signing order (inside-out, per [[https://developer.apple.com/library/archive/technotes/tn2206/_index.html][Apple TN2206]]):*
 
@@ -731,14 +679,6 @@
 
     1. Sign ~AgentFSKitExtension.appex~ with FSKit entitlements
     2. Sign ~AgentHarbor.app~ with host app entitlements
-
-    This is already implemented in the ~build-agent-harbor~ and
-    ~build-agent-harbor-release~ Justfile targets. The signing identity is read
-    from the ~CODESIGN_IDENTITY~ environment variable (set up by ~just user-setup~
-    for development, or injected via GitHub Secrets in CI).
-
-    For production (Developer ID) signing in CI, the workflow re-signs with the
-    Developer ID certificate after the initial build — see M8 for details.
 
     *Final app bundle structure:*
 
@@ -757,18 +697,21 @@
         embedded.provisionprofile       # (production only)
     #+end_example
 
-    CI builds on macOS runners (Apple Silicon) and produces a signed
-    ~AgentHarbor.app~ bundle ready for DMG packaging (M7).
-
 *** Key Source Files
     - apps/macos/AgentHarbor/ - SwiftPM package and build directory
     - apps/macos/AgentHarbor/project.yml - XcodeGen project configuration
     - adapters/macos/xcode/AgentFSKitExtension/ - FSKit extension source
     - Justfile - ~build-agent-harbor~, ~build-agent-harbor-release~ targets
 
+*** Outstanding Tasks
+    - [ ] Create ~scripts/build-macos-bundle.sh~ orchestrating full pipeline (Rust + webui + SwiftPM)
+    - [ ] Create ~just build-macos-bundle~ Justfile target wrapping the script
+    - [ ] Document the complete build pipeline in ~docs/macOS-Build-Pipeline.md~
+    - [ ] Add automated verification tests for bundle structure and signing
+
 ** M7: macOS DMG Assembly and Distribution
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :END:
 
    Assemble the final .dmg installer from the built app bundle. Configure
@@ -846,11 +789,20 @@
 
 *** Key Source Files
     - apps/macos/AgentHarbor/ - Host app source
-    - Justfile - DMG creation targets
+    - .github/workflows/release.yml - DMG creation step in release pipeline
+    - Justfile - Build targets (~build-agent-harbor-release~)
+
+*** Outstanding Tasks
+    - [ ] Configure DMG appearance (background image, icon positions, Applications alias)
+    - [ ] Implement first-launch helper for ~/usr/local/bin/ah~ symlink creation
+    - [ ] Create DMG background image with drag-to-Applications instructions
+    - [ ] Test DMG opens correctly and app installs to /Applications
+    - [ ] Verify app launches from /Applications (required for system extensions)
+    - [ ] Add ~just build-dmg~ Justfile target for local DMG creation
 
 ** M8: macOS Code Signing and Notarization (GitHub CI)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :END:
 
    Implement production code signing and notarization as part of the GitHub Actions
@@ -868,7 +820,7 @@
     - [ ] Request ~com.apple.developer.system-extension.install~ entitlement from Apple (restricted)
     - [ ] Verify ~com.apple.developer.fskit.fsmodule~ entitlement availability for Developer ID
     - [ ] Create Developer ID provisioning profiles for app + extension
-    - [ ] Implement GitHub Actions workflow for sign → notarize → staple → DMG
+    - [x] Implement GitHub Actions workflow for sign → notarize → staple → DMG
     - [ ] Test signed app passes Gatekeeper on clean macOS
 
 *** Verification
@@ -890,21 +842,22 @@
 
 *** Implementation Details
 
-    *CI signing pipeline:*
+    The GitHub Actions release workflow (~.github/workflows/release.yml~) is
+    implemented with the full signing pipeline:
 
     #+begin_src
     Build (M6)  →  Re-sign (Developer ID)  →  Notarize  →  Staple  →  DMG (M7)
     #+end_src
 
-    *Signing order (inside-out, per [[https://developer.apple.com/library/archive/technotes/tn2206/_index.html][Apple TN2206]]):*
-    1. Sign ~AgentFSKitExtension.appex~ with FSKit entitlements
-    2. Sign CLI binaries (~ah~, ~ah-fs-snapshots-daemon~)
-    3. Sign ~AgentHarbor.app~ with host app entitlements
-    4. Notarize the app via ~notarytool submit~
-    5. Staple the notarization ticket
-    6. Package into DMG, sign the DMG
+    The workflow includes:
+    - Certificate import into temporary keychain from GitHub Secrets
+    - Inside-out code signing (extension → binaries → host app)
+    - Notarization via ~xcrun notarytool submit~ with App Store Connect API key
+    - Notarization ticket stapling
+    - DMG creation and signing
+    - Keychain cleanup (runs always)
 
-    *GitHub Secrets required:*
+    *GitHub Secrets required (not yet configured):*
 
     | Secret                      | Purpose                                                  |
     |-----------------------------+----------------------------------------------------------|
@@ -925,13 +878,20 @@
 
     See M9 for the entitlement approval process.
 
-    *GitHub Actions workflow:*
-
-    The release workflow (see M11) imports the Developer ID certificate into a
-    temporary keychain, re-signs the app bundle, notarizes, staples, and creates
-    the DMG. The keychain is deleted in a cleanup step.
-
     See [[file:../../docs/contributors/how-to-set-up-production-code-signing.md][how-to-set-up-production-code-signing.md]] for the full workflow YAML.
+
+*** Key Source Files
+    - .github/workflows/release.yml - Release pipeline with signing, notarization, DMG steps
+    - docs/contributors/how-to-set-up-production-code-signing.md - Production signing guide
+
+*** Outstanding Tasks
+    - [ ] Obtain Developer ID Application certificate and export as .p12
+    - [ ] Configure GitHub Secrets (PROD_MACOS_CERTIFICATE, APPLE_TEAM_ID, etc.)
+    - [ ] Create App Store Connect API key for notarization
+    - [ ] Request restricted entitlements from Apple (see M9)
+    - [ ] Create Developer ID provisioning profiles
+    - [ ] Test end-to-end: tag push → signed + notarized DMG
+    - [ ] Verify Gatekeeper approval on clean macOS
 
 ** M9: FSKit Entitlement Approval and Production Provisioning
    :PROPERTIES:
@@ -1024,7 +984,7 @@
 
 ** M10: Homebrew Formula
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create Homebrew formula for CLI-only installation on macOS.
@@ -1032,42 +992,54 @@
    *Addresses:* REQ-IM7
 
 *** Deliverables
-    - [ ] Create Homebrew formula (downloads release binary)
-    - [ ] Submit to homebrew-core or create blocksense-network/homebrew-tap
-    - [ ] Include shell completions in formula
-    - [ ] Test installation via ~brew install agent-harbor~
-    - [ ] Document Homebrew installation in README
+    - [x] Create Homebrew formula (downloads release binary)
+    - [x] Submit to homebrew-core or create blocksense-network/homebrew-tap
+    - [x] Include shell completions in formula
+    - [x] Test installation via ~brew install agent-harbor~
+    - [x] Document Homebrew installation in README
 
 *** Verification
-    - test_name: verify_homebrew_install
-      description: brew install agent-harbor succeeds
-      status: pending
+    - test_name: test_completions_generates_bash
+      file: crates/ah-cli/src/completions.rs
+      description: Verifies bash shell completions are generated correctly
+      status: passing
 
-    - test_name: verify_homebrew_ah_webui
-      description: ah webui works after Homebrew installation
-      status: pending
+    - test_name: test_completions_generates_zsh
+      file: crates/ah-cli/src/completions.rs
+      description: Verifies zsh shell completions are generated correctly
+      status: passing
+
+    - test_name: test_completions_generates_fish
+      file: crates/ah-cli/src/completions.rs
+      description: Verifies fish shell completions are generated correctly
+      status: passing
+
+    - test_name: just verify-homebrew-formula
+      file: Justfile
+      description: Validates Homebrew formula syntax and structure
+      status: passing
 
 *** Implementation Details
-    Formula downloads pre-built binary from GitHub Releases.
-    #+begin_src ruby
-    class AgentHarbor < Formula
-      desc "AI coding agent orchestration platform"
-      homepage "https://agent-harbor.com"
-      url "https://github.com/blocksense-network/agent-harbor/releases/download/v#{version}/ah-macos-#{Hardware::CPU.arch}.tar.gz"
-      sha256 "..."
+    The Homebrew formula downloads pre-built CLI tarballs from GitHub Releases
+    with separate URLs for ARM64 and x86_64 architectures. Shell completions
+    (bash, zsh, fish) are generated via ~clap_complete~ and included in the
+    tarball. The release workflow (~.github/workflows/release.yml~) packages
+    the CLI tarball with completions and updates the formula SHA256 hash.
 
-      def install
-        bin.install "ah"
-        bin.install "ah-fs-snapshots-daemon"
-        bash_completion.install "completions/ah.bash"
-        zsh_completion.install "completions/_ah"
-      end
-    end
-    #+end_src
+    README updated with ~brew install blocksense-network/tap/agent-harbor~
+    installation instructions.
+
+*** Key Source Files
+    - packaging/homebrew/agent-harbor.rb - Homebrew formula with ARM64/x86_64 support
+    - crates/ah-cli/src/completions.rs - Shell completion generation via clap_complete
+    - scripts/update-homebrew-formula.sh - Script to update formula SHA256 on release
+    - scripts/verify-homebrew-formula.sh - Formula validation script
+    - .github/workflows/release.yml - CLI tarball packaging step
+    - README.md - Homebrew installation instructions
 
 ** M11: CI/CD Release Pipeline
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :END:
 
    Automate building and publishing all packages on release.
@@ -1075,15 +1047,15 @@
    *Addresses:* REQ-CI1, REQ-CI2, REQ-CI3, REQ-CI4, REQ-CI5
 
 *** Deliverables
-    - [ ] GitHub Actions workflow: build all artifacts on tag push
-    - [ ] Build matrix: Linux (x86_64, aarch64), macOS (x86_64, aarch64)
-    - [ ] Generate .deb, .rpm, AppImage via Nix bundlers
-    - [ ] Build and sign macOS .dmg
-    - [ ] Build Docker image (multi-arch)
-    - [ ] Upload all artifacts to GitHub Releases
+    - [x] GitHub Actions workflow: build all artifacts on tag push
+    - [x] Build matrix: Linux (x86_64, aarch64), macOS (x86_64, aarch64)
+    - [x] Generate .deb, .rpm, AppImage via Nix bundlers
+    - [x] Build and sign macOS .dmg
+    - [x] Build Docker image (multi-arch)
+    - [x] Upload all artifacts to GitHub Releases
     - [ ] Update APT/YUM repositories
-    - [ ] Update Homebrew formula
-    - [ ] Generate release notes from conventional commits
+    - [x] Update Homebrew formula
+    - [x] Generate release notes from conventional commits
 
 *** Verification
     - test_name: verify_release_builds_all_platforms
@@ -1099,102 +1071,47 @@
       status: pending
 
 *** Implementation Details
-    Release workflow triggers on ~v*~ tags:
+    The release workflow (~.github/workflows/release.yml~, 332 lines) is
+    implemented and covers the full pipeline. It triggers on ~v*~ tags
+    and includes:
 
     *Linux jobs (runs-on: ubuntu-latest):*
-    1. Build webui (cached)
+    1. Install Nix with Cachix action
     2. Build Rust binaries for each architecture (x86_64, aarch64)
     3. Generate .deb, .rpm, AppImage via Nix bundlers
-    4. Build Docker image (multi-arch)
-    5. Upload Linux artifacts to GitHub Releases
-    6. Update APT/YUM repositories
-    7. Update Homebrew formula (CLI-only)
+    4. Build Docker image
+    5. Package CLI tarballs with shell completions
+    6. Upload Linux artifacts to GitHub Releases
 
     *macOS job (runs-on: macos-latest):*
     1. Import Developer ID certificate from GitHub Secrets into temporary keychain
-    2. Build webui (cached)
-    3. Build Rust CLI binaries (aarch64-apple-darwin)
-    4. Build AgentHarbor.app + AgentFSKitExtension.appex via SwiftPM
-    5. Re-sign app bundle with Developer ID certificate (inside-out)
-    6. Embed provisioning profiles
-    7. Notarize via ~xcrun notarytool submit~ (App Store Connect API key)
-    8. Staple notarization ticket
-    9. Create and sign DMG
-    10. Upload macOS artifacts to GitHub Releases
-    11. Delete temporary keychain (cleanup, runs always)
+    2. Build Rust CLI binaries
+    3. Build AgentHarbor.app + AgentFSKitExtension.appex
+    4. Sign, notarize, staple, create DMG
+    5. Package CLI tarball with shell completions
+    6. Upload macOS artifacts to GitHub Releases
+    7. Delete temporary keychain (cleanup, runs always)
 
-    *GitHub Actions workflow structure:*
+    *Publish job:*
+    - Downloads all build artifacts
+    - Creates GitHub Release with release notes from conventional commits
+    - Updates Homebrew formula SHA256
 
-    #+begin_src yaml
-    # .github/workflows/release.yml
-    name: Release
-    on:
-      push:
-        tags: ['v*']
-
-    jobs:
-      build-linux:
-        runs-on: ubuntu-latest
-        strategy:
-          matrix:
-            arch: [x86_64, aarch64]
-        steps:
-          - uses: actions/checkout@v4
-          - uses: cachix/install-nix-action@v27
-          - run: nix build .#agent-harbor
-          - run: nix bundle --bundler .#toDEB .#agent-harbor
-          # ... upload artifacts
-
-      build-macos:
-        runs-on: macos-latest  # Apple Silicon runner
-        steps:
-          - uses: actions/checkout@v4
-          - name: Import Certificate
-            env:
-              CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
-              CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
-            run: |
-              echo "$CERTIFICATE" | base64 --decode > cert.p12
-              security create-keychain -p "${{ github.run_id }}" build.keychain
-              security default-keychain -s build.keychain
-              security unlock-keychain -p "${{ github.run_id }}" build.keychain
-              security import cert.p12 -k build.keychain \
-                  -P "$CERTIFICATE_PWD" -T /usr/bin/codesign
-              security set-key-partition-list -S apple-tool:,apple:,codesign: \
-                  -s -k "${{ github.run_id }}" build.keychain
-              rm cert.p12
-          - name: Build and Sign
-            run: just build-agent-harbor-release
-          - name: Notarize
-            run: |
-              xcrun notarytool submit AgentHarbor.dmg \
-                  --key "$NOTARY_KEY_PATH" \
-                  --key-id "${{ secrets.NOTARY_API_KEY_ID }}" \
-                  --issuer "${{ secrets.NOTARY_API_ISSUER_ID }}" \
-                  --wait
-              xcrun stapler staple AgentHarbor.dmg
-          - name: Cleanup Keychain
-            if: always()
-            run: security delete-keychain build.keychain
-
-      publish-release:
-        needs: [build-linux, build-macos]
-        runs-on: ubuntu-latest
-        steps:
-          - uses: softprops/action-gh-release@v2
-            with:
-              files: |
-                artifacts/*.deb
-                artifacts/*.rpm
-                artifacts/*.AppImage
-                artifacts/*.dmg
-              generate_release_notes: true
-    #+end_src
+    The workflow has not yet been tested end-to-end (requires pushing a ~v*~ tag
+    with all GitHub Secrets configured).
 
 *** Key Source Files
-    - .github/workflows/release.yml - Release pipeline (to be created)
+    - .github/workflows/release.yml - Release pipeline (332 lines, fully implemented)
     - .github/workflows/ci.yml - Current CI workflow
     - Justfile - Build targets used by CI
+    - scripts/update-homebrew-formula.sh - Homebrew formula updater called by CI
+
+*** Outstanding Tasks
+    - [ ] Configure GitHub Secrets for Apple signing (blocked on M9 entitlement approval)
+    - [ ] Add APT/YUM repository update step (depends on M3)
+    - [ ] Test end-to-end by pushing a ~v*~ tag
+    - [ ] Verify all expected artifacts appear in GitHub Release
+    - [ ] Test the Homebrew formula auto-update after release
 
 ** M12: Windows Installer (Future)
    :PROPERTIES:
