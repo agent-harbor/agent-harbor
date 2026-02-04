@@ -167,35 +167,7 @@ signing variables (`APPLE_DEVELOPMENT_TEAM`, `APPLE_CODE_SIGN_IDENTITY`,
 `APPLE_PROVISIONING_PROFILE`) have team-wide defaults and rarely need to be
 changed. See `env.sample` at the project root for the full list.
 
-## Step 5 — Disable SIP and AMFI (Development Only)
-
-For **development and testing**, FSKit extensions can run without a full
-provisioning profile if System Integrity Protection (SIP) and AMFI are
-disabled. This is already documented in the
-[FSKit Mounting Guide](../FSKit-Mounting-Guide.md), but here is a summary:
-
-1. Boot into macOS Recovery (hold Power button on Apple Silicon, or Cmd+R on
-   Intel).
-2. Open **Terminal** from the Utilities menu.
-3. Run:
-   ```bash
-   csrutil disable
-   nvram boot-args="amfi_get_out_of_my_way=1"
-   ```
-4. Reboot normally.
-5. Enable developer mode:
-   ```bash
-   sudo systemextensionsctl developer on
-   ```
-
-With SIP and AMFI disabled, the system will load extensions even if the
-provisioning profile is not perfect. This is the easiest path for day-to-day
-development, but **never ship builds tested only in this mode** — always
-validate with full signing before release.
-
-Reference: [Testing an FSKit System Extension in CI](../../specs/Research/AgentFS/Testing-an-FSKit-System-Extension-in-CI.md)
-
-## Step 6 — Build and Test
+## Step 5 — Build and Test
 
 ```bash
 # Build the extension + host app (debug, with code signing)
@@ -257,15 +229,13 @@ Option B).
 - Make sure the app is in `/Applications` (not in the build directory).
 - Relaunch the app.
 - Check `pluginkit -m -p com.apple.fskit.fsmodule` for registration.
-- If using SIP-disabled mode, ensure `systemextensionsctl developer on` is
-  active.
+- Ensure `systemextensionsctl developer on` is active.
 
 ### "Operation not permitted" on mount
 
 - Verify the extension is code-signed: `codesign -v /Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex`
 - Verify entitlements include `com.apple.developer.fskit.fsmodule`.
-- Check that SIP/AMFI are disabled for development, or that the provisioning
-  profile is correctly installed.
+- Check that the provisioning profile is correctly installed.
 
 ## References
 
