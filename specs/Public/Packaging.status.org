@@ -42,11 +42,10 @@
    |----------+------------------------------------+-----------------------------------------------------|
    | REQ-PC1  | ~ah~ CLI binary                    | Must work standalone without GUI                    |
    | REQ-PC2  | ~ah-fs-snapshots-daemon~           | Background service for filesystem snapshots         |
-   | REQ-PC3  | ~sandbox-tools~ bundle (macOS)     | bash, coreutils, git for DYLD_INSERT_LIBRARIES interpose mode |
    | REQ-PC4  | Embedded webui static files        | Required for ~ah webui~ command to work standalone  |
    | REQ-PC5  | Shell completions (bash/zsh/fish)  | Developer experience                                |
-   | REQ-PC6  | GUI application (Electron)         | Desktop users                                       |
-   | REQ-PC7  | System extensions (future)         | FSKit/EndpointSecurity for advanced sandboxing      |
+   | REQ-PC6  | GUI application                    | Desktop users (native SwiftUI on macOS)             |
+   | REQ-PC7  | FSKit extension (macOS)            | AgentFS filesystem exposed via FSKit on macOS 15.4+ |
 
 ** macOS-Specific Requirements
 
@@ -60,7 +59,7 @@
    | REQ-MAC4  | Notarization                               | Required for Gatekeeper approval                         |
    | REQ-MAC5  | No .pkg required for system extensions     | App manages extension lifecycle at runtime               |
    | REQ-MAC6  | CLI symlink creation                       | App creates /usr/local/bin/ah on first launch or install |
-   | REQ-MAC7  | Entitlements for ES/FSKit                  | com.apple.developer.endpoint-security.client, etc.       |
+   | REQ-MAC7  | Entitlements for FSKit                     | com.apple.developer.fskit.fsmodule, system-extension.install |
 
    *Key insight from [[https://tailscale.com/kb/1065/macos-variants][Tailscale's macOS variants]]*: System extensions can be
    distributed in a .app bundle without a .pkg installer. The app handles extension
@@ -87,7 +86,7 @@
    | REQ-TST1  | Smoke test in clean VM               | Verify package installs on fresh Ubuntu/Fedora      |
    | REQ-TST2  | ~ah --version~ succeeds              | Basic functionality check                           |
    | REQ-TST3  | ~ah webui~ serves embedded files     | Verify webui embedding works                        |
-   | REQ-TST4  | sandbox-tools accessible             | Verify AH_SANDBOX_TOOLS_DIR is set correctly        |
+   | REQ-TST4  | FSKit extension activates            | Verify FSKit extension registers and mounts (macOS) |
    | REQ-TST5  | Upgrade path works                   | Old version -> new version via package manager      |
    | REQ-TST6  | Uninstall is clean                   | No orphaned files after removal                     |
    | REQ-TST7  | macOS app launches                   | GUI starts, CLI symlink works                       |
@@ -183,7 +182,7 @@
    Integrate [[https://github.com/NixOS/bundlers][NixOS/bundlers]] to generate native Linux packages from existing
    Nix derivations.
 
-   *Addresses:* REQ-IM3, REQ-IM4, REQ-PC1, REQ-PC2, REQ-PC3, REQ-CI1
+   *Addresses:* REQ-IM3, REQ-IM4, REQ-PC1, REQ-PC2, REQ-CI1
 
 *** Deliverables
     - [ ] Add ~NixOS/bundlers~ flake input
@@ -646,22 +645,24 @@
    :END:
 
    Define and implement the complete build pipeline for creating the macOS app bundle
-   with all components: Electron GUI, CLI binaries, sandbox-tools, and system extensions
-   (EndpointSecurity, FSKit). This is a complex packaging task requiring careful
-   orchestration of builds, code signing, and electron-builder configuration.
+   with all components: native SwiftUI host app, CLI binaries, and the FSKit extension
+   (~AgentFSKitExtension.appex~). The host app is built with SwiftPM/xcodebuild
+   and includes the FSKit extension in ~Contents/Extensions/~.
 
-   *Addresses:* REQ-CI2, REQ-PC1, REQ-PC2, REQ-PC3, REQ-PC7, REQ-MAC1, REQ-MAC7
+   The interpose shim approach (~DYLD_INSERT_LIBRARIES~ + sandbox-tools) has been
+   superseded by the FSKit transport for macOS 15.4+. The AgentFS filesystem is
+   now exposed as a native FSKit Unary File System extension, eliminating the need
+   for bundled Unix tools.
+
+   *Addresses:* REQ-CI2, REQ-PC1, REQ-PC2, REQ-PC7, REQ-MAC1, REQ-MAC7
 
 *** Deliverables
-    - [ ] Implement ~scripts/bundle-macos-tools.sh~ using install_name_tool approach
-    - [ ] Build system extensions (.systemextension bundles)
     - [ ] Create ~scripts/build-macos-bundle.sh~ orchestrating the full pipeline
     - [ ] Build ~ah~ CLI for target architecture (aarch64 or x86_64)
     - [ ] Build ~ah-fs-snapshots-daemon~ for target architecture
-    - [ ] Configure electron-builder with ~afterPack~ hook for system extensions
-    - [ ] Configure custom ~sign~ function for correct signing order
-    - [ ] Create Justfile targets: ~just build-macos-cli~, ~just build-macos-bundle~
-    - [ ] *DEV SHELL:* Enable fixed sandbox-tools in Nix dev shell on macOS
+    - [ ] Build AgentHarbor.app + AgentFSKitExtension.appex via SwiftPM or xcodebuild
+    - [ ] Implement inside-out code signing in the build script
+    - [ ] Create Justfile targets: ~just build-macos-bundle~
     - [ ] Document the complete build pipeline in ~docs/macOS-Build-Pipeline.md~
 
 *** Verification
@@ -669,28 +670,20 @@
       description: Built ah binary runs on target architecture
       status: pending
 
-    - test_name: verify_sandbox_tools_portable
-      description: sandbox-tools run on clean macOS without Nix installed
-      status: pending
-
-    - test_name: verify_sandbox_tools_no_nix_store_strings
-      description: Scan relocated binaries for /nix/store strings, fail if found
-      status: pending
-
-    - test_name: verify_sandbox_tools_functional
-      description: Run each tool after fixup (bash --version, git --version, etc.)
-      status: pending
-
     - test_name: verify_bundle_contains_all_components
-      description: App bundle contains Electron, CLI, sandbox-tools, and system extensions
+      description: App bundle contains host app, CLI binaries, and FSKit extension
       status: pending
 
-    - test_name: verify_sysext_in_correct_location
-      description: System extensions are in Contents/Library/SystemExtensions/
+    - test_name: verify_fskit_extension_in_correct_location
+      description: AgentFSKitExtension.appex is in Contents/Extensions/
       status: pending
 
-    - test_name: verify_devshell_uses_fixed_sandbox_tools
-      description: Nix dev shell on macOS uses relocated sandbox-tools (no /nix/store paths in runtime)
+    - test_name: verify_fskit_extension_entitlements
+      description: Extension embeds com.apple.developer.fskit.fsmodule entitlement
+      status: pending
+
+    - test_name: verify_inside_out_signing
+      description: Extension is signed before host app (codesign -dvvv shows valid signatures)
       status: pending
 
 *** Implementation Details
@@ -700,330 +693,78 @@
     #+begin_src bash
     #!/bin/bash
     # scripts/build-macos-bundle.sh
-    # Builds for the current architecture (x86_64 or aarch64)
-    # CI runs this separately for each arch, producing arch-specific .dmg files
+    # Builds for the current architecture (aarch64 on Apple Silicon)
+    # CI runs this on macOS runners, producing signed .app bundles
 
     set -e
-    ARCH=$(uname -m)  # x86_64 or arm64
+    ARCH=$(uname -m)  # arm64
     RUST_TARGET="${ARCH}-apple-darwin"
     if [[ "$ARCH" == "arm64" ]]; then
       RUST_TARGET="aarch64-apple-darwin"
     fi
-    BUNDLE_DIR="electron-app/dist/mac/Agent Harbor.app"
+    BUILD_DIR="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release"
+    APP="$BUILD_DIR/AgentHarbor.app"
 
-    # Step 1: Build CLI binaries for current architecture
+    # Step 1: Build Rust CLI binaries for current architecture
     echo "Building CLI binaries for $RUST_TARGET..."
     cargo build --release --target="$RUST_TARGET" -p ah-cli
     cargo build --release --target="$RUST_TARGET" -p ah-fs-snapshots-daemon
 
-    # Step 2: Copy binaries to electron resources
-    mkdir -p electron-app/resources/cli
-    cp "target/$RUST_TARGET/release/ah" electron-app/resources/cli/
-    cp "target/$RUST_TARGET/release/ah-fs-snapshots-daemon" electron-app/resources/cli/
-
-    # Step 3: Bundle relocatable sandbox-tools (for interpose mode)
-    # Builds from Nix, then fixes paths with install_name_tool to make portable
-    echo "Bundling relocatable sandbox-tools..."
-    scripts/bundle-macos-tools.sh electron-app/resources/cli/sandbox-tools
-
-    # Step 4: Build webui (if not already embedded in ah binary)
+    # Step 2: Build webui (embedded into ah binary via rust-embed)
     echo "Building webui..."
     (cd webui/app && yarn build)
 
-    # Step 5: Build Electron app with electron-builder
-    echo "Building Electron app..."
-    (cd electron-app && yarn build)
+    # Step 3: Build AgentHarbor.app + AgentFSKitExtension.appex via SwiftPM
+    echo "Building AgentHarbor.app (release)..."
+    just build-agent-harbor-release
 
-    echo "Bundle complete: $BUNDLE_DIR"
+    # Step 4: Sign (inside-out) — handled by build-agent-harbor-release
+    # The Justfile target signs the extension first, then the host app,
+    # using the CODESIGN_IDENTITY from environment.
+
+    echo "Bundle complete: $APP"
     #+end_src
 
-    *electron-builder.yml configuration:*
+    *Signing order (inside-out, per [[https://developer.apple.com/library/archive/technotes/tn2206/_index.html][Apple TN2206]]):*
 
-    Per [[https://www.electron.build/mac.html][electron-builder macOS docs]] and [[https://developer.apple.com/library/archive/technotes/tn2206/_index.html][Apple TN2206]], system extensions
-    require special handling:
+    Do NOT use ~--deep~. Sign each component explicitly, innermost first:
 
-    #+begin_src yaml
-    # electron-app/electron-builder.yml
-    mac:
-      target:
-        - target: dmg
-          arch:
-            - x64
-            - arm64
-      hardenedRuntime: true
-      gatekeeperAssess: false
-      entitlements: build/entitlements.mac.plist
-      entitlementsInherit: build/entitlements.mac.inherit.plist
+    1. Sign ~AgentFSKitExtension.appex~ with FSKit entitlements
+    2. Sign ~AgentHarbor.app~ with host app entitlements
 
-      # CLI binaries go to Contents/Resources/cli/
-      extraResources:
-        - from: "resources/cli"
-          to: "cli"
-          filter:
-            - "**/*"
+    This is already implemented in the ~build-agent-harbor~ and
+    ~build-agent-harbor-release~ Justfile targets. The signing identity is read
+    from the ~CODESIGN_IDENTITY~ environment variable (set up by ~just user-setup~
+    for development, or injected via GitHub Secrets in CI).
 
-      # System extensions go to Contents/Library/SystemExtensions/
-      # Must be placed via afterPack hook (see below)
-
-    # Use custom afterPack to place system extensions
-    afterPack: "./scripts/electron-after-pack.js"
-
-    # Use custom sign function for correct signing order
-    # System extensions must be signed BEFORE main app (inside-out)
-    sign: "./scripts/electron-custom-sign.js"
-    #+end_src
-
-    *afterPack hook (place system extensions):*
-
-    #+begin_src javascript
-    // scripts/electron-after-pack.js
-    const fs = require('fs');
-    const path = require('path');
-
-    exports.default = async function(context) {
-      const appPath = context.appOutDir;
-      const contentsPath = path.join(appPath, 'Agent Harbor.app', 'Contents');
-
-      // Create SystemExtensions directory
-      const sysextDir = path.join(contentsPath, 'Library', 'SystemExtensions');
-      fs.mkdirSync(sysextDir, { recursive: true });
-
-      // Copy system extension bundles
-      const extensions = [
-        'AgentHarborES.systemextension',    // EndpointSecurity
-        'AgentHarborFS.systemextension',    // FSKit
-      ];
-
-      for (const ext of extensions) {
-        const src = path.join('build', 'systemextensions', ext);
-        const dst = path.join(sysextDir, ext);
-        if (fs.existsSync(src)) {
-          fs.cpSync(src, dst, { recursive: true });
-          console.log(`Copied ${ext} to ${sysextDir}`);
-        }
-      }
-    };
-    #+end_src
-
-    *Custom sign function (inside-out signing order):*
-
-    Per [[https://developer.apple.com/library/archive/technotes/tn2206/_index.html][Apple TN2206]]: "Sign from the inside out. If A depends on B, sign B
-    before you sign A." Do NOT use ~--deep~.
-
-    #+begin_src javascript
-    // scripts/electron-custom-sign.js
-    const { execSync } = require('child_process');
-    const path = require('path');
-    const fs = require('fs');
-
-    exports.default = async function(context) {
-      const appPath = context.path;
-      const identity = process.env.CSC_NAME || 'Developer ID Application';
-      const entitlements = context.options.entitlements;
-      const entitlementsInherit = context.options.entitlementsInherit;
-
-      function codesign(target, ent = entitlementsInherit) {
-        console.log(`Signing: ${target}`);
-        execSync(`codesign --force --options runtime --timestamp ` +
-                 `--entitlements "${ent}" --sign "${identity}" "${target}"`,
-                 { stdio: 'inherit' });
-      }
-
-      // 1. Sign system extensions FIRST (innermost)
-      const sysextDir = path.join(appPath, 'Contents', 'Library', 'SystemExtensions');
-      if (fs.existsSync(sysextDir)) {
-        for (const ext of fs.readdirSync(sysextDir)) {
-          if (ext.endsWith('.systemextension')) {
-            // System extensions need their own entitlements
-            const sysextEntitlements = `build/entitlements.${ext.replace('.systemextension', '')}.plist`;
-            codesign(path.join(sysextDir, ext), sysextEntitlements);
-          }
-        }
-      }
-
-      // 2. Sign CLI binaries
-      const cliDir = path.join(appPath, 'Contents', 'Resources', 'cli');
-      if (fs.existsSync(cliDir)) {
-        for (const bin of fs.readdirSync(cliDir)) {
-          const binPath = path.join(cliDir, bin);
-          if (fs.statSync(binPath).isFile()) {
-            codesign(binPath);
-          }
-        }
-        // Sign sandbox-tools
-        const toolsDir = path.join(cliDir, 'sandbox-tools');
-        if (fs.existsSync(toolsDir)) {
-          // Sign libs first, then bins
-          const libDir = path.join(toolsDir, 'lib');
-          if (fs.existsSync(libDir)) {
-            for (const lib of fs.readdirSync(libDir)) {
-              codesign(path.join(libDir, lib));
-            }
-          }
-          const binDir = path.join(toolsDir, 'bin');
-          if (fs.existsSync(binDir)) {
-            for (const bin of fs.readdirSync(binDir)) {
-              codesign(path.join(binDir, bin));
-            }
-          }
-        }
-      }
-
-      // 3. Sign frameworks (if any)
-      const frameworksDir = path.join(appPath, 'Contents', 'Frameworks');
-      if (fs.existsSync(frameworksDir)) {
-        for (const fw of fs.readdirSync(frameworksDir)) {
-          if (fw.endsWith('.framework')) {
-            codesign(path.join(frameworksDir, fw));
-          }
-        }
-      }
-
-      // 4. Sign main app LAST (outermost)
-      codesign(appPath, entitlements);
-
-      console.log('Custom signing complete');
-    };
-    #+end_src
+    For production (Developer ID) signing in CI, the workflow re-signs with the
+    Developer ID certificate after the initial build — see M8 for details.
 
     *Final app bundle structure:*
 
     #+begin_example
-    Agent Harbor.app/
+    AgentHarbor.app/
       Contents/
         MacOS/
-          Agent Harbor              # Electron main process
+          AgentHarbor                   # SwiftUI host app
+        Extensions/
+          AgentFSKitExtension.appex     # FSKit filesystem extension
         Resources/
           cli/
-            ah                      # CLI binary (arch-specific)
+            ah                          # CLI binary (arch-specific)
             ah-fs-snapshots-daemon
-            sandbox-tools/          # For interpose mode
-              bin/
-              lib/
-        Library/
-          SystemExtensions/
-            AgentHarborES.systemextension  # EndpointSecurity
-            AgentHarborFS.systemextension  # FSKit (filesystem)
-        Frameworks/
-          Electron Framework.framework
-          ...
+        Info.plist
+        embedded.provisionprofile       # (production only)
     #+end_example
 
-    CI builds each architecture separately, producing ~Agent-Harbor-x64.dmg~ and
-    ~Agent-Harbor-arm64.dmg~. The install script detects the user's architecture
-    and downloads the appropriate package.
-
-    *sandbox-tools purpose:*
-    The sandbox-tools (bash, coreutils, git, etc.) are required **only on macOS**
-    for the AgentFS interpose mode. When using ~DYLD_INSERT_LIBRARIES~ to inject
-    the interpose shim into SIP-protected processes, the shim needs a known-good
-    set of Unix tools available. See [[file:AgentFS/AgentFS.md][AgentFS.md]] for interpose mode details.
-
-    sandbox-tools are NOT needed on:
-    - Linux (uses ~LD_PRELOAD~ which works without workarounds)
-    - Windows (uses different injection mechanism)
-
-    *sandbox-tools portability solution:*
-
-    Nix binaries have hardcoded paths to ~/nix/store/...~ and cannot simply be
-    copied to machines without Nix. The [[https://discourse.nixos.org/t/nix-bundle-on-darwin/24481][~nix bundle~ command has known issues on Darwin]],
-    especially on Apple Silicon. Our solution is to fix the Nix-derived sandbox-tools binaries using
-    [[https://medium.com/@donblas/fun-with-rpath-otool-and-install-name-tool-e3e41ae86172][~install_name_tool~]] to rewrite ~/nix/store/...~ paths to ~@loader_path~ or
-    ~@executable_path~ relative paths, then bundle the required dylibs alongside
-    the binaries.
-
-    *Implementation:*
-
-    #+begin_src bash
-    # scripts/bundle-macos-tools.sh
-    # 1. Build sandbox-tools via Nix
-    nix build .#sandbox-tools -o ./sandbox-tools-nix
-
-    # 2. Copy binaries to bundle directory
-    mkdir -p "$BUNDLE_DIR/bin" "$BUNDLE_DIR/lib"
-    cp ./sandbox-tools-nix/bin/* "$BUNDLE_DIR/bin/"
-
-    # 3. For each binary, find dylib dependencies and fix paths
-    for bin in "$BUNDLE_DIR/bin/"*; do
-      # Get list of dylibs from /nix/store
-      otool -L "$bin" | grep '/nix/store' | awk '{print $1}' | while read dylib; do
-        dylib_name=$(basename "$dylib")
-        # Copy dylib to bundle
-        cp "$dylib" "$BUNDLE_DIR/lib/$dylib_name"
-        # Rewrite path in binary
-        install_name_tool -change "$dylib" "@loader_path/../lib/$dylib_name" "$bin"
-      done
-    done
-
-    # 4. Recursively fix dylib dependencies (dylibs that depend on other dylibs)
-    # ... (similar loop for dylibs in $BUNDLE_DIR/lib/)
-
-    # 5. Verify no /nix/store paths remain in binaries
-    echo "Scanning for residual /nix/store paths..."
-    FAILED=0
-    for file in "$BUNDLE_DIR/bin/"* "$BUNDLE_DIR/lib/"*; do
-      if strings "$file" | grep -q '/nix/store'; then
-        echo "ERROR: $file contains /nix/store paths:"
-        strings "$file" | grep '/nix/store' | head -5
-        FAILED=1
-      fi
-    done
-    if [ "$FAILED" -eq 1 ]; then
-      echo "FATAL: Residual /nix/store paths found. These will cause runtime failures."
-      exit 1
-    fi
-
-    # 6. Functional verification - run each tool
-    echo "Verifying tools are functional..."
-    "$BUNDLE_DIR/bin/bash" --version || { echo "ERROR: bash failed"; exit 1; }
-    "$BUNDLE_DIR/bin/git" --version || { echo "ERROR: git failed"; exit 1; }
-    "$BUNDLE_DIR/bin/ls" --version || { echo "ERROR: coreutils failed"; exit 1; }
-    echo "All sandbox-tools verified successfully."
-    #+end_src
-
-    *Handling residual /nix/store strings:*
-
-    If the scan finds hardcoded paths (e.g., in git's compiled-in config paths),
-    options include:
-    - Use ~sed~ or binary patching to replace paths (fragile, may break signatures)
-    - Build the tools with ~--prefix~ pointing to a relative or placeholder path
-    - Use environment variables at runtime to override compiled-in paths
-    - Accept the limitation and document which tools have reduced functionality
-
-    *Dev shell integration:*
-
-    To ensure developers test the same binary configuration as end users, the
-    Nix dev shell on macOS should use the relocated sandbox-tools instead of
-    the native Nix paths. This catches path-related issues during development.
-
-    #+begin_src nix
-    # In flake.nix devShell for darwin
-    devShells.${system}.default = pkgs.mkShell {
-      # ... other inputs ...
-      shellHook = ''
-        # On macOS, use relocated sandbox-tools to match production behavior
-        if [[ "$(uname)" == "Darwin" ]]; then
-          # Build relocated sandbox-tools if not present
-          if [[ ! -d ".sandbox-tools-relocated" ]]; then
-            echo "Building relocated sandbox-tools for dev testing..."
-            scripts/bundle-macos-tools.sh .sandbox-tools-relocated
-          fi
-          export AH_SANDBOX_TOOLS_DIR="$PWD/.sandbox-tools-relocated"
-        fi
-      '';
-    };
-    #+end_src
-
-    The ~.sandbox-tools-relocated~ directory should be added to ~.gitignore~.
-    This ensures all local testing exercises the same code paths as the
-    distributed application.
-
-    *ACTION REQUIRED:* Implement ~scripts/bundle-macos-tools.sh~ and integrate
-    into the Nix dev shell before M6 implementation begins.
+    CI builds on macOS runners (Apple Silicon) and produces a signed
+    ~AgentHarbor.app~ bundle ready for DMG packaging (M7).
 
 *** Key Source Files
-    - electron-app/electron-builder.yml - Packaging configuration
-    - nix/packages.nix - sandbox-tools Nix derivation
+    - apps/macos/AgentHarbor/ - SwiftPM package and build directory
+    - apps/macos/AgentHarbor/project.yml - XcodeGen project configuration
+    - adapters/macos/xcode/AgentFSKitExtension/ - FSKit extension source
+    - Justfile - ~build-agent-harbor~, ~build-agent-harbor-release~ targets
 
 ** M7: macOS DMG Assembly and Distribution
    :PROPERTIES:
@@ -1034,8 +775,10 @@
    electron-builder to produce a properly structured DMG with drag-to-Applications
    instructions.
 
-   Based on [[https://tailscale.com/kb/1065/macos-variants][Tailscale's standalone variant]], we use a .dmg (not .pkg) since system
-   extensions are managed by the app at runtime via SystemExtensions framework.
+   Based on [[https://tailscale.com/kb/1065/macos-variants][Tailscale's standalone variant]], we use a .dmg (not .pkg) since FSKit
+   extensions are managed by the app at runtime. The user drags AgentHarbor.app
+   to /Applications, and the FSKit extension activates automatically when the
+   app registers it.
 
    *Addresses:* REQ-IM6, REQ-MAC1, REQ-MAC2, REQ-MAC5, REQ-MAC6, REQ-PC6, REQ-TST7
 
@@ -1067,64 +810,66 @@
     *Final app bundle structure* (assembled by M6, packaged by M7):
 
     #+begin_example
-    Agent Harbor.app/
+    AgentHarbor.app/
       Contents/
         MacOS/
-          Agent Harbor          # Electron main process
+          AgentHarbor                   # SwiftUI host app
+        Extensions/
+          AgentFSKitExtension.appex     # FSKit filesystem extension
         Resources/
           cli/
-            ah                  # CLI binary (arch-specific)
+            ah                          # CLI binary (arch-specific)
             ah-fs-snapshots-daemon
-            sandbox-tools/      # For interpose mode (bash, coreutils, git)
-        Library/
-          SystemExtensions/     # (Future: FSKit, ES extensions)
+        Info.plist
+        embedded.provisionprofile       # (production only)
     #+end_example
 
-    *electron-builder DMG configuration:*
+    *DMG creation (in CI):*
 
-    #+begin_src yaml
-    dmg:
-      contents:
-        - x: 130
-          y: 220
-        - x: 410
-          y: 220
-          type: link
-          path: /Applications
-      background: build/dmg-background.png
-      window:
-        width: 540
-        height: 380
+    #+begin_src bash
+    # Create DMG from signed and notarized app bundle
+    hdiutil create -volname "AgentHarbor" \
+        -srcfolder "AgentHarbor.app" \
+        -ov -format UDZO \
+        "AgentHarbor.dmg"
+
+    # Sign the DMG itself
+    codesign --sign "$DEVELOPER_ID" --timestamp "AgentHarbor.dmg"
     #+end_src
 
     *CLI symlink creation (first-launch):*
-    - Electron main process checks if ~/usr/local/bin/ah~ exists
+    - Host app checks if ~/usr/local/bin/ah~ exists
     - If not, shows dialog asking user permission to create symlink
     - Uses ~osascript~ with admin privileges to create symlink:
-      ~ln -sf "/Applications/Agent Harbor.app/Contents/Resources/cli/ah" /usr/local/bin/ah~
+      ~ln -sf "/Applications/AgentHarbor.app/Contents/Resources/cli/ah" /usr/local/bin/ah~
     - Stores preference to not ask again
 
 *** Key Source Files
-    - electron-app/electron-builder.yml - DMG configuration
-    - electron-app/src/main/index.ts - First-launch CLI setup
+    - apps/macos/AgentHarbor/ - Host app source
+    - Justfile - DMG creation targets
 
-** M8: macOS Code Signing and Notarization
+** M8: macOS Code Signing and Notarization (GitHub CI)
    :PROPERTIES:
    :status: planned
    :END:
 
-   Implement code signing and notarization for macOS distribution.
+   Implement production code signing and notarization as part of the GitHub Actions
+   release pipeline. All production signing happens in CI — developers only use
+   Apple Development certificates locally (set up via ~just user-setup~).
+
+   See [[file:../../docs/contributors/how-to-set-up-production-code-signing.md][how-to-set-up-production-code-signing.md]] for the complete guide.
 
    *Addresses:* REQ-MAC3, REQ-MAC4, REQ-CI4
 
 *** Deliverables
-    - [ ] Obtain Apple Developer ID Application certificate
-    - [ ] Obtain Apple Developer ID Installer certificate (for future .pkg if needed)
-    - [ ] Create entitlements.plist with required permissions
-    - [ ] Configure electron-builder for code signing
-    - [ ] Implement afterSign hook for notarization
-    - [ ] Store credentials securely in CI (GitHub Secrets)
-    - [ ] Test signed app passes Gatekeeper
+    - [ ] Obtain Developer ID Application certificate for CI
+    - [ ] Export certificate as .p12 and store in GitHub Secrets
+    - [ ] Create App Store Connect API key for notarization
+    - [ ] Request ~com.apple.developer.system-extension.install~ entitlement from Apple (restricted)
+    - [ ] Verify ~com.apple.developer.fskit.fsmodule~ entitlement availability for Developer ID
+    - [ ] Create Developer ID provisioning profiles for app + extension
+    - [ ] Implement GitHub Actions workflow for sign → notarize → staple → DMG
+    - [ ] Test signed app passes Gatekeeper on clean macOS
 
 *** Verification
     - test_name: verify_code_signature_valid
@@ -1139,125 +884,142 @@
       description: App launches without Gatekeeper warning on fresh Mac
       status: pending
 
+    - test_name: verify_ci_signing_workflow
+      description: GitHub Actions workflow successfully signs and notarizes on tag push
+      status: pending
+
 *** Implementation Details
-    Signing order (innermost to outermost):
-    1. Sign helper binaries (ah, sandbox-tools)
-    2. Sign frameworks and plugins
-    3. Sign system extensions (if present)
-    4. Sign main app bundle
-    5. Notarize complete app
-    6. Staple notarization ticket
 
-    CI secrets required:
-    - ~APPLE_ID~ - Apple Developer account email
-    - ~APPLE_APP_SPECIFIC_PASSWORD~ - Generated from appleid.apple.com
-    - ~APPLE_TEAM_ID~ - Team ID from developer portal
-    - ~CSC_LINK~ - Base64-encoded .p12 certificate
-    - ~CSC_KEY_PASSWORD~ - Certificate password
+    *CI signing pipeline:*
 
-** M9: macOS System Extensions Build
+    #+begin_src
+    Build (M6)  →  Re-sign (Developer ID)  →  Notarize  →  Staple  →  DMG (M7)
+    #+end_src
+
+    *Signing order (inside-out, per [[https://developer.apple.com/library/archive/technotes/tn2206/_index.html][Apple TN2206]]):*
+    1. Sign ~AgentFSKitExtension.appex~ with FSKit entitlements
+    2. Sign CLI binaries (~ah~, ~ah-fs-snapshots-daemon~)
+    3. Sign ~AgentHarbor.app~ with host app entitlements
+    4. Notarize the app via ~notarytool submit~
+    5. Staple the notarization ticket
+    6. Package into DMG, sign the DMG
+
+    *GitHub Secrets required:*
+
+    | Secret                      | Purpose                                                  |
+    |-----------------------------+----------------------------------------------------------|
+    | ~PROD_MACOS_CERTIFICATE~    | Base64-encoded Developer ID Application .p12             |
+    | ~PROD_MACOS_CERTIFICATE_PWD~| Password for the .p12 file                               |
+    | ~APPLE_TEAM_ID~             | Team ID (22N368X833)                                     |
+    | ~NOTARY_API_KEY~            | Base64-encoded App Store Connect API key (.p8)           |
+    | ~NOTARY_API_KEY_ID~         | Key ID from App Store Connect                            |
+    | ~NOTARY_API_ISSUER_ID~     | Issuer ID from App Store Connect                         |
+
+    *Provisioning profiles:*
+
+    The ~com.apple.developer.system-extension.install~ entitlement is
+    **restricted** and requires Apple approval before it can be included in a
+    Developer ID provisioning profile. The ~com.apple.developer.fskit.fsmodule~
+    entitlement may also require approval — check the App ID capabilities in the
+    Apple Developer portal.
+
+    See M9 for the entitlement approval process.
+
+    *GitHub Actions workflow:*
+
+    The release workflow (see M11) imports the Developer ID certificate into a
+    temporary keychain, re-signs the app bundle, notarizes, staples, and creates
+    the DMG. The keychain is deleted in a cleanup step.
+
+    See [[file:../../docs/contributors/how-to-set-up-production-code-signing.md][how-to-set-up-production-code-signing.md]] for the full workflow YAML.
+
+** M9: FSKit Entitlement Approval and Production Provisioning
    :PROPERTIES:
    :status: planned
    :END:
 
-   Build the FSKit and EndpointSecurity system extensions. These are built separately
-   from the Electron app and integrated via the M6 ~afterPack~ hook. System extensions
-   require special entitlements that must be requested from Apple.
+   Obtain the Apple entitlements required for distributing the FSKit extension
+   via Developer ID (outside the App Store). This is a prerequisite for M8
+   production signing.
+
+   The FSKit extension (~AgentFSKitExtension.appex~) is already built as part of
+   the AgentHarbor SwiftPM package (M6). This milestone focuses on the Apple
+   approval process and provisioning profile creation for production distribution.
 
    *Addresses:* REQ-PC7, REQ-MAC1, REQ-MAC7
 
 *** Deliverables
-    - [ ] Request ~com.apple.developer.endpoint-security.client~ entitlement from Apple
-    - [ ] Request ~com.apple.developer.fskit.container~ entitlement from Apple
-    - [ ] Create Xcode project for EndpointSecurity system extension
-    - [ ] Create Xcode project for FSKit system extension
-    - [ ] Build ~AgentHarborES.systemextension~ bundle
-    - [ ] Build ~AgentHarborFS.systemextension~ bundle
-    - [ ] Create entitlements files for each extension
-    - [ ] Implement SystemExtensions framework activation in Electron main process
-    - [ ] Handle user consent flow for extension installation
-    - [ ] Create Justfile targets: ~just build-sysext~
+    - [ ] Verify ~com.apple.developer.fskit.fsmodule~ is available for Developer ID distribution
+    - [ ] Request ~com.apple.developer.system-extension.install~ entitlement (restricted)
+    - [ ] Create Developer ID provisioning profile for AgentFSKitExtension
+    - [ ] Create Developer ID provisioning profile for AgentHarbor host app
+    - [ ] Embed provisioning profiles in production builds
+    - [ ] Document the approval process for future reference
 
 *** Verification
-    - test_name: verify_sysext_bundles_built
-      description: System extension .systemextension bundles are created
+    - test_name: verify_fskit_entitlement_in_profile
+      description: Developer ID provisioning profile includes fskit.fsmodule entitlement
       status: pending
 
-    - test_name: verify_sysext_entitlements
-      description: Extensions have correct entitlements embedded
+    - test_name: verify_sysext_entitlement_in_profile
+      description: Host app profile includes system-extension.install entitlement
       status: pending
 
-    - test_name: verify_sysext_activates
-      description: System extension activates successfully on macOS
-      status: pending
-
-    - test_name: verify_sysext_deactivates
-      description: System extension deactivates when app removed
+    - test_name: verify_production_signed_extension_activates
+      description: Production-signed FSKit extension activates on macOS with SIP enabled
       status: pending
 
 *** Implementation Details
-    Per [[https://developer.apple.com/documentation/systemextensions/installing-system-extensions-and-drivers][Apple documentation]] and [[https://developer.apple.com/system-extensions/][System Extensions overview]]:
 
-    *System extension characteristics:*
-    - Live in ~Contents/Library/SystemExtensions/~ in the app bundle
-    - Are activated at runtime via ~OSSystemExtensionRequest~
-    - Require user consent on first activation (System Preferences prompt)
-    - Are automatically removed when containing app is deleted
-    - Do NOT require a .pkg installer
-    - App must be in ~/Applications~ for installation to work
+    *Required entitlements:*
 
-    *Entitlements required:*
+    | Entitlement                                         | Component            | Status                       |
+    |-----------------------------------------------------+----------------------+------------------------------|
+    | ~com.apple.developer.fskit.fsmodule~                | FSKit extension      | Check portal; may need request |
+    | ~com.apple.developer.system-extension.install~      | Host app             | Restricted — requires Apple approval |
+    | ~com.apple.security.app-sandbox~                    | FSKit extension      | Standard                     |
 
-    #+begin_src xml
-    <!-- build/entitlements.AgentHarborES.plist (EndpointSecurity) -->
-    <?xml version="1.0" encoding="UTF-8"?>
-    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "...">
-    <plist version="1.0">
-    <dict>
-      <key>com.apple.developer.endpoint-security.client</key>
-      <true/>
-      <key>com.apple.developer.team-identifier</key>
-      <string>$(DEVELOPMENT_TEAM)</string>
-      <key>com.apple.security.application-groups</key>
-      <array>
-        <string>$(TeamIdentifierPrefix)com.agentharbor</string>
-      </array>
-    </dict>
-    </plist>
-    #+end_src
+    *Apple entitlement approval process:*
 
-    *Activation flow in Electron main process:*
+    1. **Check current status**: Go to [[https://developer.apple.com/account/resources/identifiers/list][Certificates, Identifiers & Profiles > Identifiers]].
+       Select the App ID (~com.agentharbor.AgentHarbor~). Check if the required
+       capabilities are listed. If a capability shows as "Configurable" or has a
+       request link, it requires approval.
 
-    #+begin_src swift
-    // Called from Electron via native module
-    import SystemExtensions
+    2. **Request restricted entitlements**: For ~system-extension.install~, Apple
+       requires a formal request:
+       - Go to [[https://developer.apple.com/contact/request/system-extension/][System Extension Request Form]]
+       - Provide the App ID, team ID, and a description of the extension's purpose
+       - Apple typically responds within 1–2 weeks
+       - Once approved, the entitlement appears as available in the App ID
 
-    class ExtensionManager: NSObject, OSSystemExtensionRequestDelegate {
-        func activateExtension(identifier: String) {
-            let request = OSSystemExtensionRequest.activationRequest(
-                forExtensionWithIdentifier: identifier,
-                queue: .main
-            )
-            request.delegate = self
-            OSSystemExtensionManager.shared.submitRequest(request)
-        }
+    3. **FSKit entitlement**: As of macOS 15.4, FSKit is a new framework.
+       Check the [[https://developer.apple.com/help/account/reference/supported-capabilities-macos/][Supported Capabilities (macOS)]] page. If ~fskit.fsmodule~ does
+       not appear in the Developer ID column, file a request via
+       [[https://developer.apple.com/bug-reporting/][Feedback Assistant]] or contact Apple Developer Support.
 
-        func request(_ request: OSSystemExtensionRequest,
-                     didFinishWithResult result: OSSystemExtensionRequest.Result) {
-            // Handle success
-        }
+    4. **Create provisioning profiles**: Once entitlements are approved:
+       - Go to [[https://developer.apple.com/account/resources/profiles/list][Profiles]] in the developer portal
+       - Create a **Developer ID** profile for each App ID
+       - Select the Developer ID Application certificate
+       - Select the approved entitlements
+       - Download the ~.provisionprofile~ files
 
-        func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
-            // User must approve in System Preferences > Security & Privacy
-        }
-    }
-    #+end_src
+    5. **Embed profiles in builds**: Place the provisioning profile at
+       ~Contents/embedded.provisionprofile~ inside the app bundle **before**
+       code signing. The CI workflow handles this automatically.
 
-    *Build integration:*
-    - System extensions are built via Xcode (separate from Electron build)
-    - Output placed in ~build/systemextensions/~
-    - M6 ~afterPack~ hook copies them to ~Contents/Library/SystemExtensions/~
-    - M6 custom sign function signs them before main app (inside-out order)
+    *Timeline considerations:*
+    - Apple entitlement approval can take 1–2 weeks (sometimes longer)
+    - Start the request process early, before M8 implementation
+    - Development builds with SIP/AMFI disabled do not require approved entitlements
+    - Production builds (SIP enabled) require the full entitlement + profile chain
+
+    *Fallback:* If Apple declines or delays the entitlement approval, the CLI
+    tools (~ah~, ~ah-fs-snapshots-daemon~) can still be distributed via Homebrew
+    (M10) and direct download without the FSKit extension. The FUSE transport
+    remains available as an alternative on macOS for users willing to install
+    macFUSE.
 
 
 ** M10: Homebrew Formula
@@ -1338,18 +1100,101 @@
 
 *** Implementation Details
     Release workflow triggers on ~v*~ tags:
+
+    *Linux jobs (runs-on: ubuntu-latest):*
     1. Build webui (cached)
-    2. Build Rust binaries for each platform
-    3. Generate packages via Nix bundlers
-    4. Build macOS .dmg (on macOS runner)
-    5. Build Docker image
-    6. Sign and notarize macOS app
-    7. Upload to GitHub Releases
-    8. Update package repositories (APT/YUM)
-    9. Update Homebrew formula
+    2. Build Rust binaries for each architecture (x86_64, aarch64)
+    3. Generate .deb, .rpm, AppImage via Nix bundlers
+    4. Build Docker image (multi-arch)
+    5. Upload Linux artifacts to GitHub Releases
+    6. Update APT/YUM repositories
+    7. Update Homebrew formula (CLI-only)
+
+    *macOS job (runs-on: macos-latest):*
+    1. Import Developer ID certificate from GitHub Secrets into temporary keychain
+    2. Build webui (cached)
+    3. Build Rust CLI binaries (aarch64-apple-darwin)
+    4. Build AgentHarbor.app + AgentFSKitExtension.appex via SwiftPM
+    5. Re-sign app bundle with Developer ID certificate (inside-out)
+    6. Embed provisioning profiles
+    7. Notarize via ~xcrun notarytool submit~ (App Store Connect API key)
+    8. Staple notarization ticket
+    9. Create and sign DMG
+    10. Upload macOS artifacts to GitHub Releases
+    11. Delete temporary keychain (cleanup, runs always)
+
+    *GitHub Actions workflow structure:*
+
+    #+begin_src yaml
+    # .github/workflows/release.yml
+    name: Release
+    on:
+      push:
+        tags: ['v*']
+
+    jobs:
+      build-linux:
+        runs-on: ubuntu-latest
+        strategy:
+          matrix:
+            arch: [x86_64, aarch64]
+        steps:
+          - uses: actions/checkout@v4
+          - uses: cachix/install-nix-action@v27
+          - run: nix build .#agent-harbor
+          - run: nix bundle --bundler .#toDEB .#agent-harbor
+          # ... upload artifacts
+
+      build-macos:
+        runs-on: macos-latest  # Apple Silicon runner
+        steps:
+          - uses: actions/checkout@v4
+          - name: Import Certificate
+            env:
+              CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
+              CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
+            run: |
+              echo "$CERTIFICATE" | base64 --decode > cert.p12
+              security create-keychain -p "${{ github.run_id }}" build.keychain
+              security default-keychain -s build.keychain
+              security unlock-keychain -p "${{ github.run_id }}" build.keychain
+              security import cert.p12 -k build.keychain \
+                  -P "$CERTIFICATE_PWD" -T /usr/bin/codesign
+              security set-key-partition-list -S apple-tool:,apple:,codesign: \
+                  -s -k "${{ github.run_id }}" build.keychain
+              rm cert.p12
+          - name: Build and Sign
+            run: just build-agent-harbor-release
+          - name: Notarize
+            run: |
+              xcrun notarytool submit AgentHarbor.dmg \
+                  --key "$NOTARY_KEY_PATH" \
+                  --key-id "${{ secrets.NOTARY_API_KEY_ID }}" \
+                  --issuer "${{ secrets.NOTARY_API_ISSUER_ID }}" \
+                  --wait
+              xcrun stapler staple AgentHarbor.dmg
+          - name: Cleanup Keychain
+            if: always()
+            run: security delete-keychain build.keychain
+
+      publish-release:
+        needs: [build-linux, build-macos]
+        runs-on: ubuntu-latest
+        steps:
+          - uses: softprops/action-gh-release@v2
+            with:
+              files: |
+                artifacts/*.deb
+                artifacts/*.rpm
+                artifacts/*.AppImage
+                artifacts/*.dmg
+              generate_release_notes: true
+    #+end_src
 
 *** Key Source Files
+    - .github/workflows/release.yml - Release pipeline (to be created)
     - .github/workflows/ci.yml - Current CI workflow
+    - Justfile - Build targets used by CI
 
 ** M12: Windows Installer (Future)
    :PROPERTIES:
@@ -1387,7 +1232,6 @@
     *Key challenges:*
     - AgentFS: Requires WinFsp (Windows File System Proxy) instead of FUSE
     - Code signing: Requires EV certificate or cloud HSM for SmartScreen reputation
-    - No sandbox-tools needed (macOS-specific for DYLD_INSERT_LIBRARIES workaround)
 
 *** Key Source Files
     - specs/Public/Windows.Release.status.md - Detailed Windows release plan
