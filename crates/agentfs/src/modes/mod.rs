@@ -20,6 +20,7 @@ mod fuse;
 mod interpose;
 
 pub use fskit::FSKitMode;
+pub use fskit::is_fskit_extension_active;
 pub use fuse::FuseMode;
 pub use interpose::InterposeMode;
 
