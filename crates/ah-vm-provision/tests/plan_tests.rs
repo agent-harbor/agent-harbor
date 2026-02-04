@@ -8,15 +8,19 @@
 //! - Correct commands are sent in the right order
 //! - Steps are skipped when preconditions are met
 //! - OS context is properly propagated between steps
+//! - M5C: Follower install and fleet enrollment steps work correctly
 
 use ah_remote_exec::{MockRemoteExecutor, ScriptedResponse};
 use ah_vm_provision::{
-    steps::{NixInstallStep, OsDetectionStep, WorkspaceSetupStep},
-    PlanSummary, ProvisionPlan, StepStatus,
+    steps::{FleetEnrollStep, FollowerInstallStep, NixInstallStep, OsDetectionStep, WorkspaceSetupStep},
+    EnrollmentConfig, FollowerConfig, PlanSummary, ProvisionPlan, ProvisionStep, StepStatus,
 };
+use std::path::PathBuf;
 use std::sync::Arc;
+use tempfile::TempDir;
 
 const TEST_PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... test@example.com";
+const NIX_SOURCE: &str = ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true";
 
 /// Script a mock executor for a complete Linux provisioning sequence.
 fn script_linux_provisioning_sequence(mock: &mut MockRemoteExecutor) {
@@ -324,4 +328,267 @@ async fn test_windows_nix_unsupported() {
     let nix_result = results.iter().find(|r| r.step_name == "NixInstall").unwrap();
     assert_eq!(nix_result.status, StepStatus::Unsupported);
     assert!(nix_result.message.contains("not supported on Windows"));
+}
+
+// ===========================================================================
+// M5C: Full Provision Plan Tests (including follower install and enrollment)
+// ===========================================================================
+
+/// Script a mock executor for a full provisioning sequence including follower and enrollment.
+fn script_full_provisioning_sequence(mock: &mut MockRemoteExecutor) {
+    // OS detection.
+    mock.script_response("uname -s", ScriptedResponse::success("Linux\n"));
+    mock.script_response("uname -r", ScriptedResponse::success("5.15.0-generic\n"));
+
+    // Nix already installed.
+    mock.script_response(
+        &format!("{}; nix --version", NIX_SOURCE),
+        ScriptedResponse::success("nix (Nix) 2.18.1\n"),
+    );
+
+    // Build prerequisites already installed.
+    mock.script_response("git --version", ScriptedResponse::success("git version 2.40.0\n"));
+    mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
+    mock.script_response("rsync --version", ScriptedResponse::success("rsync version 3.2.7\n"));
+
+    // SSH key already in authorized_keys.
+    let key_id = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...";
+    mock.script_response(
+        &format!(
+            "grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true",
+            key_id
+        ),
+        ScriptedResponse::success(&format!("{}\n", TEST_PUBLIC_KEY)),
+    );
+
+    // Workspace already exists.
+    mock.script_response(
+        "test -d ~/workspace && echo 'exists' || true",
+        ScriptedResponse::success("exists\n"),
+    );
+
+    // ah-followerd already installed.
+    mock.script_response(
+        &format!("{}; ah-followerd --version", NIX_SOURCE),
+        ScriptedResponse::success("ah-followerd 1.0.0\n"),
+    );
+
+    // Fleet enrollment - host already enrolled (status check).
+    mock.script_response(
+        &format!("{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'", NIX_SOURCE),
+        ScriptedResponse::success("enrolled\n"),
+    );
+}
+
+/// Verify full plan contains all expected steps including follower and enrollment.
+#[test]
+fn test_full_plan_step_count() {
+    let follower_config = FollowerConfig::default();
+    let enrollment_config = EnrollmentConfig {
+        fleet_name: "dev-fleet".to_string(),
+        host_name_template: "{hostname}".to_string(),
+        tags: vec!["arch=x86_64".to_string()],
+        enrollment_records_dir: PathBuf::from("/tmp/enrollments"),
+    };
+
+    let plan = ProvisionPlan::full(
+        TEST_PUBLIC_KEY,
+        &follower_config,
+        &enrollment_config,
+        "test-host",
+    );
+
+    assert_eq!(plan.step_count(), 7);
+
+    let names = plan.step_names();
+    assert_eq!(names[0], "OsDetection");
+    assert_eq!(names[1], "NixInstall");
+    assert_eq!(names[2], "BuildPrerequisites");
+    assert_eq!(names[3], "SshKeySetup");
+    assert_eq!(names[4], "WorkspaceSetup");
+    assert_eq!(names[5], "FollowerInstall");
+    assert_eq!(names[6], "FleetEnroll");
+}
+
+/// Verify a fully provisioned system with follower and enrollment already done
+/// results in all steps being skipped (except OS detection).
+#[tokio::test]
+async fn test_full_plan_idempotent_all_skipped() {
+    let temp_dir = TempDir::new().unwrap();
+
+    let mut mock = MockRemoteExecutor::new("test-host", "testuser");
+    script_full_provisioning_sequence(&mut mock);
+
+    // Create a pre-existing enrollment record.
+    let enrollment_record = ah_vm_provision::EnrollmentRecord::new(
+        "test-host",
+        "dev-fleet",
+        ah_vm_provision::OperatingSystem::Linux,
+        vec!["arch=x86_64".to_string()],
+    );
+    enrollment_record.save(temp_dir.path()).unwrap();
+
+    let follower_config = FollowerConfig::default();
+    let enrollment_config = EnrollmentConfig {
+        fleet_name: "dev-fleet".to_string(),
+        host_name_template: "{hostname}".to_string(),
+        tags: vec!["arch=x86_64".to_string()],
+        enrollment_records_dir: temp_dir.path().to_path_buf(),
+    };
+
+    let plan = ProvisionPlan::full(
+        TEST_PUBLIC_KEY,
+        &follower_config,
+        &enrollment_config,
+        "test-host",
+    );
+
+    let results = plan.execute(&mock).await.unwrap();
+
+    assert_eq!(results.len(), 7);
+
+    // OS detection always completes.
+    assert_eq!(results[0].step_name, "OsDetection");
+    assert_eq!(results[0].status, StepStatus::Completed);
+
+    // All other steps should be skipped.
+    for result in results.iter().skip(1) {
+        assert!(
+            result.status == StepStatus::Skipped,
+            "Expected {} to be skipped, but was {:?}",
+            result.step_name,
+            result.status
+        );
+    }
+}
+
+/// Verify follower install step is invoked with correct commands.
+#[tokio::test]
+async fn test_follower_install_commands() {
+    let mut mock = MockRemoteExecutor::new("test-host", "testuser");
+
+    // ah-followerd already installed.
+    mock.script_response(
+        &format!("{}; ah-followerd --version", NIX_SOURCE),
+        ScriptedResponse::success("ah-followerd 1.0.0\n"),
+    );
+
+    let step = FollowerInstallStep::new();
+    step.set_os(ah_vm_provision::OperatingSystem::Linux).await;
+    step.set_nix_available(true).await;
+
+    let result = step.execute(&mock).await.unwrap();
+
+    assert_eq!(result.status, StepStatus::Skipped);
+    assert!(result.message.contains("already installed"));
+}
+
+/// Verify fleet enrollment step is invoked and record is saved.
+#[tokio::test]
+async fn test_fleet_enrollment_saves_record() {
+    let temp_dir = TempDir::new().unwrap();
+    let mut mock = MockRemoteExecutor::new("test-host", "testuser");
+
+    // Not enrolled yet (status check fails).
+    mock.script_response(
+        &format!("{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'", NIX_SOURCE),
+        ScriptedResponse::failure(1, "not enrolled"),
+    );
+
+    // Enrollment succeeds.
+    mock.script_response(
+        &format!(
+            "{}; ah-followerd enroll --fleet 'dev-fleet' --name 'test-host' --os linux --tag 'arch=x86_64'",
+            NIX_SOURCE
+        ),
+        ScriptedResponse::success(""),
+    );
+
+    let step = FleetEnrollStep::new("dev-fleet", "test-host", vec!["arch=x86_64".to_string()])
+        .with_enrollment_dir(temp_dir.path());
+    step.set_os(ah_vm_provision::OperatingSystem::Linux).await;
+
+    let result = step.execute(&mock).await.unwrap();
+
+    assert_eq!(result.status, StepStatus::Completed);
+    assert!(result.message.contains("enrolled"));
+
+    // Verify record was saved.
+    let record_path = temp_dir.path().join("test-host.json");
+    assert!(record_path.exists());
+}
+
+/// Verify verify mode on full plan.
+#[tokio::test]
+async fn test_full_plan_verify_mode() {
+    let temp_dir = TempDir::new().unwrap();
+    let mut mock = MockRemoteExecutor::new("test-host", "testuser");
+
+    // OS detection for verify mode.
+    mock.script_response("uname -s", ScriptedResponse::success("Linux\n"));
+    mock.script_response("uname -r", ScriptedResponse::success("5.15.0\n"));
+
+    // Nix installed.
+    mock.script_response(
+        &format!("{}; nix --version", NIX_SOURCE),
+        ScriptedResponse::success("nix (Nix) 2.18.1\n"),
+    );
+
+    // ah-followerd installed.
+    mock.script_response(
+        &format!("{}; ah-followerd --version", NIX_SOURCE),
+        ScriptedResponse::success("ah-followerd 1.0.0\n"),
+    );
+
+    // Workspace exists.
+    mock.script_response(
+        "test -d ~/workspace && echo 'exists' || true",
+        ScriptedResponse::success("exists\n"),
+    );
+
+    // Build prereqs.
+    mock.script_response("git --version", ScriptedResponse::success("git 2.40.0\n"));
+    mock.script_response("curl --version", ScriptedResponse::success("curl 8.0.0\n"));
+    mock.script_response("rsync --version", ScriptedResponse::success("rsync 3.2.7\n"));
+
+    // SSH key.
+    let key_id = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...";
+    mock.script_response(
+        &format!("grep -F '{}' ~/.ssh/authorized_keys 2>/dev/null || true", key_id),
+        ScriptedResponse::success(&format!("{}\n", TEST_PUBLIC_KEY)),
+    );
+
+    // Fleet enrollment - status check.
+    mock.script_response(
+        &format!("{}; ah-followerd status --fleet 'dev-fleet' --name 'test-host'", NIX_SOURCE),
+        ScriptedResponse::failure(1, "not enrolled"),
+    );
+
+    let follower_config = FollowerConfig::default();
+    let enrollment_config = EnrollmentConfig {
+        fleet_name: "dev-fleet".to_string(),
+        host_name_template: "{hostname}".to_string(),
+        tags: vec![],
+        enrollment_records_dir: temp_dir.path().to_path_buf(),
+    };
+
+    let plan = ProvisionPlan::full(
+        TEST_PUBLIC_KEY,
+        &follower_config,
+        &enrollment_config,
+        "test-host",
+    );
+
+    let results = plan.verify(&mock).await.unwrap();
+
+    // Verify mode should return results for all steps.
+    assert_eq!(results.len(), 7);
+
+    // OS detection always runs.
+    assert_eq!(results[0].status, StepStatus::Completed);
+
+    // Most steps should be skipped (preconditions satisfied).
+    // FleetEnroll should indicate it would be executed.
+    let enroll_result = results.iter().find(|r| r.step_name == "FleetEnroll").unwrap();
+    assert_eq!(enroll_result.status, StepStatus::Completed); // "Would be executed"
 }

@@ -146,7 +146,10 @@ pub mod step;
 pub mod steps;
 
 // Re-export commonly used types at the crate root.
-pub use config::{AuthMethod, ProvisionConfig, ProvisioningConfig, StepOptions, TargetConfig};
+pub use config::{
+    AuthMethod, EnrollmentConfig, FollowerConfig, FollowerInstallModeConfig, ProvisionConfig,
+    ProvisioningConfig, StepOptions, TargetConfig,
+};
 pub use error::{ProvisionError, Result};
 pub use plan::{PlanPhase, PlanProgressEvent, PlanSummary, ProvisionPlan};
 pub use step::{ProvisionStep, StepPhase, StepProgressEvent, StepResult, StepStatus};
@@ -154,3 +157,6 @@ pub use step::{ProvisionStep, StepPhase, StepProgressEvent, StepResult, StepStat
 // Re-export domain types that are part of our public API.
 pub use ah_domain_types::OperatingSystem;
 pub use ah_remote_exec::{ExecOutput, MockRemoteExecutor, RemoteExecutor, ScriptedResponse};
+
+// Re-export step types for use by callers who want to create custom plans.
+pub use steps::{EnrollmentRecord, FleetEnrollStep, FollowerInstallMode, FollowerInstallStep};

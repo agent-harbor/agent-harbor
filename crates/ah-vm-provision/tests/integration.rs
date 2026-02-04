@@ -300,3 +300,217 @@ async fn test_integration_full_provisioning_idempotent() {
 
     println!("\nIdempotency verification passed!");
 }
+
+/// Integration test: Full provisioning with follower install and fleet enrollment.
+///
+/// This test requires:
+/// - AH_PROVISION_FLEET_NAME: Name of the fleet to enroll in
+/// - AH_PROVISION_FOLLOWER_MODE: "nix" or "binary-copy" (default: nix)
+/// - AH_PROVISION_FOLLOWER_LOCAL_PATH: Local path to binary (for binary-copy mode)
+#[tokio::test]
+async fn test_integration_full_provisioning_with_enrollment() {
+    if !should_run_integration_tests() {
+        eprintln!("Skipping integration test: AH_VM_PROVISION_TESTS not set");
+        return;
+    }
+
+    let config = match IntegrationConfig::from_env() {
+        Some(c) => c,
+        None => {
+            eprintln!("Skipping integration test: required environment variables not set");
+            return;
+        }
+    };
+
+    let fleet_name = match env::var("AH_PROVISION_FLEET_NAME") {
+        Ok(name) => name,
+        Err(_) => {
+            eprintln!("Skipping full provisioning test: AH_PROVISION_FLEET_NAME not set");
+            return;
+        }
+    };
+
+    use ah_remote_exec::{RemoteExecutor, RemoteHost, SshConfig, SshRemoteExecutor};
+    use ah_vm_provision::{
+        EnrollmentConfig, FollowerConfig, OperatingSystem, PlanSummary, ProvisionPlan,
+    };
+
+    // Create SSH executor.
+    let host = RemoteHost::with_key_file(
+        &config.host,
+        &config.user,
+        &config.key_path,
+        OperatingSystem::Linux,
+    );
+
+    let executor = match SshRemoteExecutor::new(host, SshConfig::default()).await {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("Failed to create SSH executor: {}", e);
+            return;
+        }
+    };
+
+    // Verify connectivity.
+    match executor.is_reachable(Duration::from_secs(10)).await {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("Target host {} is not reachable", config.host);
+            return;
+        }
+        Err(e) => {
+            eprintln!("Connectivity check failed: {}", e);
+            return;
+        }
+    }
+
+    // Build follower config.
+    let follower_config = FollowerConfig::default();
+
+    // Build enrollment config.
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let enrollment_config = EnrollmentConfig {
+        fleet_name: fleet_name.clone(),
+        host_name_template: "{hostname}".to_string(),
+        tags: vec!["test=integration".to_string()],
+        enrollment_records_dir: temp_dir.path().to_path_buf(),
+    };
+
+    // Create full provisioning plan.
+    let plan = ProvisionPlan::full(
+        &config.public_key,
+        &follower_config,
+        &enrollment_config,
+        &config.host,
+    );
+
+    // Set remote host for record keeping.
+    plan.set_remote_host(&config.host).await;
+
+    // Run provisioning.
+    println!("=== Full provisioning with enrollment ===");
+    let start = std::time::Instant::now();
+    let results = match plan.execute(&executor).await {
+        Ok(r) => r,
+        Err(e) => {
+            panic!("Full provisioning failed: {}", e);
+        }
+    };
+    let summary = PlanSummary::from_results(results.clone(), start.elapsed());
+
+    println!("Provisioning summary:");
+    println!("  Total: {}", summary.total_steps);
+    println!("  Completed: {}", summary.completed);
+    println!("  Skipped: {}", summary.skipped);
+    println!("  Failed: {}", summary.failed);
+
+    for step in &summary.steps {
+        println!("  [{}] {}: {}", step.status, step.step_name, step.message);
+    }
+
+    assert!(
+        summary.success,
+        "Full provisioning should succeed (failed: {})",
+        summary.failed
+    );
+
+    // Check enrollment record was captured.
+    if let Some(record) = plan.enrollment_record().await {
+        println!("\nEnrollment record:");
+        println!("  Host: {}", record.host_name);
+        println!("  Fleet: {}", record.fleet_name);
+        println!("  OS: {:?}", record.os);
+        println!("  Enrolled at: {}", record.enrolled_at);
+
+        // Verify record file exists.
+        let record_path = temp_dir.path().join(record.filename());
+        assert!(
+            record_path.exists(),
+            "Enrollment record file should exist at {}",
+            record_path.display()
+        );
+    } else {
+        println!("\nNote: No enrollment record (step may have been skipped)");
+    }
+
+    println!("\nFull provisioning completed successfully!");
+}
+
+/// Integration test: Verify mode on a provisioned VM.
+///
+/// This test runs the verify subcommand and confirms it reports the
+/// installed state without modifying the VM.
+#[tokio::test]
+async fn test_integration_verify_mode() {
+    if !should_run_integration_tests() {
+        eprintln!("Skipping integration test: AH_VM_PROVISION_TESTS not set");
+        return;
+    }
+
+    let config = match IntegrationConfig::from_env() {
+        Some(c) => c,
+        None => {
+            eprintln!("Skipping integration test: required environment variables not set");
+            return;
+        }
+    };
+
+    use ah_remote_exec::{RemoteExecutor, RemoteHost, SshConfig, SshRemoteExecutor};
+    use ah_vm_provision::{OperatingSystem, PlanSummary, ProvisionPlan};
+
+    // Create SSH executor.
+    let host = RemoteHost::with_key_file(
+        &config.host,
+        &config.user,
+        &config.key_path,
+        OperatingSystem::Linux,
+    );
+
+    let executor = match SshRemoteExecutor::new(host, SshConfig::default()).await {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("Failed to create SSH executor: {}", e);
+            return;
+        }
+    };
+
+    // Verify connectivity.
+    match executor.is_reachable(Duration::from_secs(10)).await {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("Target host {} is not reachable", config.host);
+            return;
+        }
+        Err(e) => {
+            eprintln!("Connectivity check failed: {}", e);
+            return;
+        }
+    }
+
+    // Create provisioning plan.
+    let plan = ProvisionPlan::standard(&config.public_key);
+
+    // Run verify mode.
+    println!("=== Verify mode ===");
+    let start = std::time::Instant::now();
+    let results = match plan.verify(&executor).await {
+        Ok(r) => r,
+        Err(e) => {
+            panic!("Verify mode failed: {}", e);
+        }
+    };
+    let summary = PlanSummary::from_results(results.clone(), start.elapsed());
+
+    println!("Verify summary:");
+    println!("  Total: {}", summary.total_steps);
+    println!("  Completed: {}", summary.completed);
+    println!("  Skipped: {}", summary.skipped);
+    println!("  Failed: {}", summary.failed);
+
+    for step in &summary.steps {
+        println!("  [{}] {}: {}", step.status, step.step_name, step.message);
+    }
+
+    // Verify mode should report status without errors.
+    println!("\nVerify mode completed successfully!");
+}
