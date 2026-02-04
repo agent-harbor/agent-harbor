@@ -1906,6 +1906,51 @@ verify-macos-bundle bundle_path="apps/macos/AgentHarbor/.build/arm64-apple-macos
     fi
     ./scripts/verify-macos-bundle.sh "{{ bundle_path }}"
 
+# Build macOS DMG installer from a signed app bundle
+# This creates a compressed DMG with drag-to-Applications layout
+# Options:
+#   APP_PATH: Path to AgentHarbor.app (default: release build output)
+#   OUTPUT_PATH: Output DMG file path (default: AgentHarbor-<version>.dmg)
+#   CODESIGN_IDENTITY: Signing identity for DMG (optional)
+# Example: just build-dmg
+# Example: just build-dmg "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
+build-dmg app_path="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app":
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-dmg requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/build-dmg.sh \
+        --app "{{ app_path }}" \
+        $(if [ -n "${CODESIGN_IDENTITY:-}" ]; then echo "--sign $CODESIGN_IDENTITY"; fi)
+
+# Build macOS DMG from debug app bundle
+build-dmg-debug:
+    just build-dmg "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
+
+# Build complete macOS release: app bundle + DMG
+# This is the full release pipeline for local builds
+# Builds the app bundle in release mode, then creates a signed DMG
+build-macos-release:
+    @echo "Building release app bundle..."
+    just build-macos-bundle-release
+    @echo ""
+    @echo "Creating DMG installer..."
+    just build-dmg
+
+# Verify macOS DMG installer
+# Checks that the DMG mounts correctly and contains expected contents
+verify-dmg dmg_path:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: verify-dmg requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/verify-dmg.sh "{{ dmg_path }}"
+
+# Generate DMG background image (requires ImageMagick)
+# Creates a simple drag-to-Applications background image
+generate-dmg-background:
+    ./packaging/dmg/generate-background.sh
+
 # Run basic FSKit extension integration test
 # Tests complete mount/unmount lifecycle with filesystem operations
 # Requires: AgentHarbor installed to /Applications and extension activated
