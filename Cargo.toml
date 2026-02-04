@@ -67,6 +67,7 @@ members = [
   "crates/ah-mux-core",
   # Recording and replay
   "crates/ah-recorder",
+  "crates/ah-remote-exec",
   "crates/ah-repo",
   "crates/ah-repo-providers",
   # REST API and TUI
@@ -215,6 +216,7 @@ ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-mux = { path = "./crates/ah-mux" }
 ah-mux-core = { path = "./crates/ah-mux-core" }
 ah-recorder = { path = "./crates/ah-recorder" }
+ah-remote-exec = { path = "./crates/ah-remote-exec" }
 ah-repo = { path = "./crates/ah-repo" }
 ah-repo-providers = { path = "./crates/ah-repo-providers" }
 ah-rest-api-contract = { path = "./crates/ah-rest-api-contract" }
