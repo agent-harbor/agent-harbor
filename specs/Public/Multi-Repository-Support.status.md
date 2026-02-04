@@ -587,36 +587,46 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ---
 
-### Phase 4.5: Branch Management ⬜ Not Started
+### Phase 4.5: Branch Management 🟡 In Progress
 
 **Timeline**: Weeks 6-7
 **Dependencies**: Phase 4 milestones 4.1-4.4 complete
 
 #### Milestone 4.5.1: BranchInfo Data Model
 
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 
-- [ ] Create `BranchInfo` struct in `ah-core`
-  - [ ] Add all required fields (name, is_current, is_default, is_protected, etc.)
-  - [ ] Add tip_commit, tip_commit_message, tip_commit_time fields
-  - [ ] Add ahead_count, behind_count fields
-  - [ ] Add is_remote, remote, upstream fields
-  - [ ] Implement `Hash`, `Eq`, `PartialEq` for comparison
-  - [ ] Add serialization/deserialization support
-  - [ ] Write unit tests for data model
-- [ ] Create `BranchState` enum (Active, Merged, Stale, Unknown)
-- [ ] Extend `RepositoryInfo` struct
-  - [ ] Add `default_branch: Option<String>` field
-  - [ ] Add `branches: Option<Vec<BranchInfo>>` field
-  - [ ] Add `branches_updated_at: Option<SystemTime>` field
-- [ ] Update existing tests to handle new fields
+- [x] Create `BranchInfo` struct in `ah-core`
+  - [x] Add all required fields (name, is_current, is_default, is_protected, etc.)
+  - [x] Add tip_commit, tip_commit_message, tip_commit_time fields
+  - [x] Add ahead_count, behind_count fields
+  - [x] Add is_remote, remote, upstream fields
+  - [x] Implement `Hash`, `Eq`, `PartialEq` for comparison
+  - [x] Add serialization/deserialization support
+  - [x] Write unit tests for data model
+- [x] Create `BranchState` enum (Active, Merged, Stale, Unknown)
+- [x] Extend `RepositoryInfo` struct
+  - [x] Add `default_branch: Option<String>` field
+  - [x] Add `branches: Option<Vec<BranchInfo>>` field
+  - [x] Add `branches_updated_at: Option<SystemTime>` field
+- [x] Update existing tests to handle new fields
 
 **Verification**:
 
-- [ ] All unit tests pass
-- [ ] Documentation compiles without warnings
-- [ ] `cargo clippy` passes with no warnings
-- [ ] Backward compatibility with existing RepositoryInfo usage
+- [x] All unit tests pass (47 repository tests passing including 27 new tests)
+- [x] Documentation compiles without warnings
+- [x] `cargo clippy` passes with no warnings
+- [x] Backward compatibility with existing RepositoryInfo usage
+
+**Notes**:
+
+- Implemented in `crates/ah-core/src/repository.rs`
+- Added `BranchState` enum with Active, Merged, Stale, Unknown variants
+- Added `BranchInfo` struct with comprehensive builder-style methods
+- Added `option_system_time_serde` module for `Option<SystemTime>` serialization
+- Extended `RepositoryInfo` with branch helper methods: `set_default_branch()`, `set_branches()`, `current_branch_info()`, `default_branch_info()`, `branches_are_stale()`
+- Branch information is cached in-memory and not persisted to database (fetched on-demand from VCS)
+- 27 new unit tests covering all BranchState/BranchInfo functionality
 
 #### Milestone 4.5.2: Database Schema Extension
 

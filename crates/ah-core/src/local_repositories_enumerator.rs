@@ -208,6 +208,9 @@ mod tests {
             metadata: std::collections::HashMap::new(),
             created_at: std::time::SystemTime::now(),
             updated_at: std::time::SystemTime::now(),
+            default_branch: None,
+            branches: None,
+            branches_updated_at: None,
         };
         registry.add(repo_info).await.expect("add repo");
 
