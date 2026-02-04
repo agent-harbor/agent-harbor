@@ -6,11 +6,15 @@
 //! This crate provides a unified interface for working with different VCS types
 //! (Git, Mercurial, Bazaar, Fossil) with consistent APIs for common operations.
 
+pub mod branch;
+pub mod branch_cache;
 pub mod error;
 pub mod repo;
 pub mod test_helpers;
 pub mod vcs_types;
 
+pub use branch::{VcsBranchInfo, VcsBranchState};
+pub use branch_cache::{BranchCache, BranchCacheConfig};
 pub use error::{VcsError, VcsResult};
 pub use repo::{FileStream, VcsRepo};
 pub use vcs_types::VcsType;
