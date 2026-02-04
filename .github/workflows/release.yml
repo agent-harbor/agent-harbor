@@ -1,0 +1,332 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Release Pipeline
+#
+# Triggered on version tags (v*). Builds and publishes:
+# - Linux: .deb, .rpm, AppImage packages via Nix bundlers
+# - Linux: Docker image via Nix dockerTools
+# - macOS: AgentHarbor.app signed with Developer ID, notarized, packaged as DMG
+#
+# All artifacts are uploaded to GitHub Releases.
+#
+# Prerequisites (GitHub Secrets):
+#   CACHIX_AUTH_TOKEN              - Nix binary cache authentication
+#   PROD_MACOS_CERTIFICATE         - Base64-encoded Developer ID Application .p12
+#   PROD_MACOS_CERTIFICATE_PWD     - .p12 password
+#   PROD_MACOS_SIGNING_IDENTITY    - Full signing identity string, e.g.
+#                                    "Developer ID Application: Company (TEAMID)"
+#   APPLE_TEAM_ID                  - Apple Developer Team ID
+#   NOTARY_API_KEY                 - Base64-encoded App Store Connect API key (.p8)
+#   NOTARY_API_KEY_ID              - API key ID
+#   NOTARY_API_ISSUER_ID           - API issuer ID
+#   PROVISION_PROFILE_APP          - Base64-encoded host app provisioning profile
+#   PROVISION_PROFILE_EXTENSION    - Base64-encoded FSKit extension provisioning profile
+#
+# See docs/contributors/how-to-set-up-production-code-signing.md for setup guide.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (build artifacts but do not publish)'
+        type: boolean
+        default: true
+
+# Only one release pipeline should run at a time for a given tag.
+# Do not cancel in-progress runs — a half-published release is worse than waiting.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Linux Packages (.deb, .rpm, AppImage)
+  #
+  # Each format is built via `nix bundle` through the Justfile targets defined
+  # in scripts/bundle-linux-package.sh. Output symlinks (result-deb, etc.)
+  # point into the Nix store; we dereference them into dist/ for upload.
+  # --------------------------------------------------------------------------
+  build-linux:
+    name: Build Linux packages
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build .deb package
+        run: nix develop -c just bundle-deb
+
+      - name: Build .rpm package
+        run: nix develop -c just bundle-rpm
+
+      - name: Build AppImage
+        run: nix develop -c just bundle-appimage
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          # Nix bundle outputs are symlinks into the store; dereference them.
+          cp -L result-deb/* dist/ 2>/dev/null || true
+          cp -L result-rpm/* dist/ 2>/dev/null || true
+          cp -L result-appimage/* dist/ 2>/dev/null || true
+          ls -la dist/
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/*
+          retention-days: 7
+
+  # --------------------------------------------------------------------------
+  # Docker Image
+  #
+  # Built via Nix dockerTools (`nix build .#docker-image`). The resulting
+  # tarball is loaded into Docker, tagged with the release version, and pushed
+  # to GHCR. The push is skipped in dry-run mode.
+  # --------------------------------------------------------------------------
+  build-docker:
+    name: Build Docker image
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build Docker image
+        run: nix develop -c just build-docker
+
+      - name: Load and tag Docker image
+        run: |
+          docker load < result-docker
+          VERSION="${GITHUB_REF_NAME#v}"
+          docker tag agent-harbor:latest "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}"
+          docker tag agent-harbor:latest "ghcr.io/${{ github.repository_owner }}/agent-harbor:latest"
+
+      - name: Push to GHCR
+        if: ${{ !inputs.dry_run }}
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          VERSION="${GITHUB_REF_NAME#v}"
+          docker push "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}"
+          docker push "ghcr.io/${{ github.repository_owner }}/agent-harbor:latest"
+
+  # --------------------------------------------------------------------------
+  # macOS App Bundle (AgentHarbor.app)
+  #
+  # Signing follows Apple's inside-out order (TN2206):
+  #   1. Sign AgentFSKitExtension.appex (FSKit extension)
+  #   2. Sign AgentHarbor.app (host app)
+  #   3. Create and sign DMG
+  #   4. Notarize the DMG with Apple
+  #   5. Staple the notarization ticket
+  #
+  # The `build-agent-harbor-release` Justfile target handles steps 1-2.
+  # The CODESIGN_IDENTITY env var is read by the Justfile to select the
+  # Developer ID certificate imported into the ephemeral keychain.
+  #
+  # See docs/contributors/how-to-set-up-production-code-signing.md
+  # --------------------------------------------------------------------------
+  build-macos:
+    name: Build macOS app
+    runs-on: [self-hosted, nix-darwin]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      # Import the Developer ID Application certificate into a temporary
+      # keychain that is destroyed in the cleanup step. The partition list
+      # grants codesign access without an interactive prompt.
+      - name: Import Code Signing Certificate
+        env:
+          CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
+          CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
+          KEYCHAIN_PASSWORD: ${{ github.run_id }}
+        run: |
+          echo "$CERTIFICATE" | base64 --decode > certificate.p12
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+
+          security import certificate.p12 \
+              -k build.keychain \
+              -P "$CERTIFICATE_PWD" \
+              -T /usr/bin/codesign
+
+          # Allow codesign to access the keychain without an interactive prompt.
+          # Reference: https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development
+          security set-key-partition-list \
+              -S apple-tool:,apple:,codesign: \
+              -s -k "$KEYCHAIN_PASSWORD" build.keychain
+
+          rm certificate.p12
+
+      # Provisioning profiles must be placed in the standard macOS location so
+      # that codesign and Xcode can discover them during the build.
+      - name: Install Provisioning Profiles
+        env:
+          PROFILE_APP: ${{ secrets.PROVISION_PROFILE_APP }}
+          PROFILE_EXT: ${{ secrets.PROVISION_PROFILE_EXTENSION }}
+        run: |
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "$PROFILE_APP" | base64 --decode \
+              > ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile
+          echo "$PROFILE_EXT" | base64 --decode \
+              > ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarborFS.provisionprofile
+
+      # The App Store Connect API key authenticates notarytool without
+      # requiring an Apple ID password or interactive login.
+      - name: Prepare Notarization Key
+        env:
+          API_KEY: ${{ secrets.NOTARY_API_KEY }}
+        run: |
+          mkdir -p ~/private_keys
+          echo "$API_KEY" | base64 --decode > ~/private_keys/AuthKey.p8
+
+      - name: Build AgentHarbor (Release)
+        env:
+          CODESIGN_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
+        run: nix develop -c just build-agent-harbor-release
+
+      # Create a compressed DMG from the signed .app bundle, then sign the
+      # DMG itself so that Gatekeeper can verify it before mounting.
+      - name: Create DMG
+        env:
+          CODESIGN_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
+        run: |
+          APP="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
+          VERSION="${GITHUB_REF_NAME#v}"
+
+          hdiutil create -volname "AgentHarbor" \
+              -srcfolder "$APP" \
+              -ov -format UDZO \
+              "AgentHarbor-${VERSION}.dmg"
+
+          codesign --sign "$CODESIGN_IDENTITY" --timestamp "AgentHarbor-${VERSION}.dmg"
+
+      # Submit the DMG to Apple's notary service and wait for approval.
+      # Notarization is skipped in dry-run mode to avoid consuming Apple
+      # notarization quota during testing.
+      - name: Notarize
+        if: ${{ !inputs.dry_run }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          xcrun notarytool submit "AgentHarbor-${VERSION}.dmg" \
+              --key ~/private_keys/AuthKey.p8 \
+              --key-id "${{ secrets.NOTARY_API_KEY_ID }}" \
+              --issuer "${{ secrets.NOTARY_API_ISSUER_ID }}" \
+              --wait
+
+      # Staple the notarization ticket into the DMG so that Gatekeeper can
+      # verify it offline without contacting Apple's servers.
+      - name: Staple Notarization Ticket
+        if: ${{ !inputs.dry_run }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          xcrun stapler staple "AgentHarbor-${VERSION}.dmg"
+
+      # Verify the signed and notarized DMG passes Gatekeeper assessment.
+      - name: Verify Signatures
+        if: ${{ !inputs.dry_run }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          xcrun stapler validate "AgentHarbor-${VERSION}.dmg"
+          spctl --assess --type open --context context:primary-signature \
+              --verbose "AgentHarbor-${VERSION}.dmg"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: AgentHarbor-*.dmg
+          retention-days: 7
+
+      # Always destroy the ephemeral keychain and remove sensitive files,
+      # even if earlier steps failed. This prevents credentials from
+      # persisting on the self-hosted runner between jobs.
+      - name: Clean Up Keychain and Credentials
+        if: always()
+        run: |
+          security delete-keychain build.keychain || true
+          rm -f ~/private_keys/AuthKey.p8
+          rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile
+          rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarborFS.provisionprofile
+
+  # --------------------------------------------------------------------------
+  # Publish GitHub Release
+  #
+  # Collects all artifacts from the build jobs and publishes them as a GitHub
+  # Release. Pre-release tags (-rc, -beta, -alpha) are marked accordingly.
+  # This job is skipped entirely in dry-run mode.
+  # --------------------------------------------------------------------------
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-docker, build-macos]
+    if: ${{ !inputs.dry_run && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/
+
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/
+
+      - name: List release artifacts
+        run: ls -la dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
