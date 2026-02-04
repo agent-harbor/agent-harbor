@@ -2423,6 +2423,7 @@ mod tests {
                 profile: None,
                 focus: false,
                 init_command: None,
+                env: None,
             };
 
             let window_id = kitty.open_window(&opts).unwrap();
@@ -2460,6 +2461,7 @@ mod tests {
                 profile: None,
                 focus: true, // Should focus the window
                 init_command: None,
+                env: None,
             };
 
             // This will open new tab and focus it
@@ -2503,6 +2505,7 @@ mod tests {
                 profile: None,
                 focus: false,
                 init_command: None,
+                env: None,
             };
 
             let window_id = kitty.open_window(&window_opts).unwrap();
@@ -2580,6 +2583,7 @@ mod tests {
                 profile: None,
                 focus: false,
                 init_command: None,
+                env: None,
             };
 
             let window_id = kitty.open_window(&window_opts).unwrap();
@@ -2614,6 +2618,7 @@ mod tests {
                 profile: None,
                 focus: false,
                 init_command: None,
+                env: None,
             };
 
             let window_result = kitty.open_window(&window_opts);
@@ -2684,6 +2689,7 @@ mod tests {
                 profile: None,
                 focus: false,
                 init_command: None,
+                env: None,
             };
 
             let window_opts2 = WindowOptions {
@@ -2692,6 +2698,7 @@ mod tests {
                 profile: None,
                 focus: false,
                 init_command: None,
+                env: None,
             };
 
             let window1_result = kitty.open_window(&window_opts1);
@@ -2780,6 +2787,7 @@ mod tests {
                     profile: None,
                     focus: false,
                     init_command: None,
+                    env: None,
                 },
                 WindowOptions {
                     title: Some("beta-window-006"),
@@ -2787,6 +2795,7 @@ mod tests {
                     profile: None,
                     focus: false,
                     init_command: None,
+                    env: None,
                 },
                 WindowOptions {
                     title: Some("alpha-other-006"),
@@ -2794,6 +2803,7 @@ mod tests {
                     profile: None,
                     focus: false,
                     init_command: None,
+                    env: None,
                 },
             ];
 
@@ -2957,6 +2967,7 @@ mod tests {
                 profile: None,
                 focus: false,
                 init_command: None,
+                env: None,
             };
 
             let window_result = kitty.open_window(&window_opts);

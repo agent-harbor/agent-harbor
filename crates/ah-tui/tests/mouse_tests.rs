@@ -329,6 +329,7 @@ mod tests {
             task,
             title: "Task".to_string(),
             metadata,
+            info: Default::default(),
             height: 5,
             card_type: TaskCardType::Active {
                 activity_entries: vec![],
