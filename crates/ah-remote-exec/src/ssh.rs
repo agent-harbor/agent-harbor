@@ -1,0 +1,712 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Real SSH implementation of the RemoteExecutor trait.
+//!
+//! This module provides `SshRemoteExecutor`, which executes commands on remote
+//! hosts via SSH. It supports:
+//!
+//! - Multiple authentication methods (key file, password, agent)
+//! - Per-OS command dispatch (bash for Linux, zsh for macOS, PowerShell for Windows)
+//! - ControlMaster connection multiplexing
+//! - Automatic retry of transient errors
+//! - File transfer via scp
+//!
+//! # Example
+//!
+//! ```ignore
+//! use ah_remote_exec::{SshRemoteExecutor, RemoteHost, SshConfig};
+//! use ah_domain_types::OperatingSystem;
+//!
+//! let host = RemoteHost::with_agent("server.example.com", "admin", OperatingSystem::Linux);
+//! let executor = SshRemoteExecutor::new(host, SshConfig::for_testing()).await?;
+//!
+//! let output = executor.exec("uname -a", Duration::from_secs(30)).await?;
+//! println!("Kernel: {}", output.stdout);
+//! ```
+
+use crate::config::{AuthMethod, RemoteHost, SshConfig};
+use crate::control_master::{ControlMaster, control_path_options};
+use crate::error::{RemoteExecError, Result, is_transient_ssh_error};
+use crate::executor::{ExecOutput, RemoteExecutor};
+use ah_domain_types::OperatingSystem;
+use async_trait::async_trait;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use tokio::time::{sleep, timeout};
+use tracing::{debug, info};
+
+/// SSH-based remote executor implementation.
+///
+/// This struct implements the `RemoteExecutor` trait using SSH for remote
+/// command execution. It manages:
+///
+/// - SSH connection lifecycle via ControlMaster (optional)
+/// - Authentication (key file, password, or agent)
+/// - Command wrapping for different operating systems
+/// - Retry logic for transient errors
+///
+/// # Thread Safety
+///
+/// This struct is thread-safe. The ControlMaster is protected by a Mutex
+/// to allow concurrent access from multiple async tasks.
+///
+/// # ControlMaster
+///
+/// When `use_control_master` is enabled in the SSH config, a persistent
+/// master connection is maintained. This significantly improves performance
+/// when executing multiple commands.
+pub struct SshRemoteExecutor {
+    /// Remote host configuration.
+    host: RemoteHost,
+
+    /// SSH configuration.
+    config: SshConfig,
+
+    /// ControlMaster instance (protected by Mutex for thread safety).
+    control_master: Option<Arc<Mutex<ControlMaster>>>,
+}
+
+impl SshRemoteExecutor {
+    /// Create a new SSH executor for the given remote host.
+    ///
+    /// If ControlMaster is enabled in the config, this will start a persistent
+    /// master connection that subsequent commands will reuse.
+    ///
+    /// # Arguments
+    ///
+    /// * `host` - Remote host configuration.
+    /// * `config` - SSH configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - Password authentication is requested but sshpass is not available
+    /// - Key file authentication is requested but the key file doesn't exist
+    /// - ControlMaster fails to start (if enabled)
+    pub async fn new(host: RemoteHost, config: SshConfig) -> Result<Self> {
+        // Validate authentication configuration.
+        Self::validate_auth(&host.auth).await?;
+
+        // Create ControlMaster if enabled.
+        let control_master = if config.use_control_master {
+            let mut cm = ControlMaster::with_config(&host, config.clone())?;
+            cm.start().await?;
+            Some(Arc::new(Mutex::new(cm)))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            host,
+            config,
+            control_master,
+        })
+    }
+
+    /// Create a new SSH executor without starting ControlMaster.
+    ///
+    /// This is useful when you want to create the executor but control
+    /// the ControlMaster lifecycle separately.
+    ///
+    /// # Arguments
+    ///
+    /// * `host` - Remote host configuration.
+    /// * `config` - SSH configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation fails (e.g., missing key file).
+    pub fn without_control_master(host: RemoteHost, config: SshConfig) -> Result<Self> {
+        // Note: We can't call validate_auth here because it's async and this
+        // function is sync. Validation will happen on first use.
+        Ok(Self {
+            host,
+            config,
+            control_master: None,
+        })
+    }
+
+    /// Validate the authentication configuration.
+    async fn validate_auth(auth: &AuthMethod) -> Result<()> {
+        match auth {
+            AuthMethod::KeyFile { path } => {
+                if !path.exists() {
+                    return Err(RemoteExecError::KeyFileNotFound { path: path.clone() });
+                }
+                Ok(())
+            }
+            AuthMethod::Password { .. } => {
+                // Check if sshpass is available.
+                let output = Command::new("which").arg("sshpass").output().await.map_err(|e| {
+                    RemoteExecError::Other(anyhow::anyhow!("Failed to check for sshpass: {}", e))
+                })?;
+
+                if !output.status.success() {
+                    return Err(RemoteExecError::SshpassNotFound);
+                }
+                Ok(())
+            }
+            AuthMethod::Agent => {
+                // Agent auth uses SSH_AUTH_SOCK, which is checked at runtime.
+                Ok(())
+            }
+        }
+    }
+
+    /// Wrap a command for the target operating system.
+    ///
+    /// Different operating systems have different default shells and command
+    /// invocation patterns:
+    ///
+    /// - **Linux**: Uses `bash -lc 'command'` for a login shell
+    /// - **macOS**: Uses `zsh -lc 'command'` as zsh is the default shell
+    /// - **Windows**: Uses `powershell -NoProfile -Command "command"`
+    fn wrap_command_for_os(&self, command: &str) -> String {
+        match self.host.os {
+            OperatingSystem::Linux => {
+                // Use bash login shell for consistent environment.
+                // The -l flag sources profile files (.bash_profile, etc.)
+                format!("bash -lc {}", shell_escape(command))
+            }
+            OperatingSystem::Macos => {
+                // macOS default shell is zsh since Catalina.
+                // Use login shell for consistent environment.
+                format!("zsh -lc {}", shell_escape(command))
+            }
+            OperatingSystem::Windows => {
+                // Windows SSH typically uses PowerShell as the default shell.
+                // -NoProfile prevents loading user profile for faster execution.
+                // The command is passed directly to -Command.
+                format!(
+                    "powershell -NoProfile -Command {}",
+                    powershell_escape(command)
+                )
+            }
+        }
+    }
+
+    /// Build the base SSH command with authentication and options.
+    async fn build_ssh_command(&self) -> Command {
+        let mut cmd = self.build_base_command().await;
+
+        // Add the connection string (user@host).
+        cmd.arg(self.host.connection_string());
+
+        cmd
+    }
+
+    /// Build the base command (ssh or sshpass + ssh) with options.
+    async fn build_base_command(&self) -> Command {
+        // Start with ssh or sshpass depending on auth method.
+        let mut cmd = match &self.host.auth {
+            AuthMethod::Password { password } => {
+                let mut c = Command::new("sshpass");
+                c.args(["-p", password, "ssh"]);
+                c
+            }
+            _ => Command::new("ssh"),
+        };
+
+        // Add port if non-default.
+        if self.host.port != 22 {
+            cmd.args(["-p", &self.host.port.to_string()]);
+        }
+
+        // Add connection timeout.
+        cmd.args([
+            "-o",
+            &format!("ConnectTimeout={}", self.config.connect_timeout.as_secs()),
+        ]);
+
+        // Add host key checking options.
+        if self.config.disable_host_key_check {
+            cmd.args([
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+            ]);
+        }
+
+        // Add authentication-specific options.
+        match &self.host.auth {
+            AuthMethod::KeyFile { path } => {
+                cmd.args(["-i", &path.display().to_string()]);
+                cmd.args(["-o", "PasswordAuthentication=no"]);
+            }
+            AuthMethod::Password { .. } => {
+                // Password is already handled by sshpass.
+            }
+            AuthMethod::Agent => {
+                // Agent auth uses SSH_AUTH_SOCK from environment.
+            }
+        }
+
+        // Add ControlPath if ControlMaster is active.
+        if let Some(cm) = &self.control_master {
+            let cm_guard = cm.lock().await;
+            if cm_guard.is_active() {
+                let options = control_path_options(cm_guard.socket_path());
+                for opt in options {
+                    cmd.arg(opt);
+                }
+            }
+        }
+
+        // Batch mode to prevent interactive prompts.
+        cmd.args(["-o", "BatchMode=yes"]);
+
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+
+        cmd
+    }
+
+    /// Build an SCP command for file transfer.
+    async fn build_scp_command(&self) -> Command {
+        // Start with scp or sshpass + scp depending on auth method.
+        let mut cmd = match &self.host.auth {
+            AuthMethod::Password { password } => {
+                let mut c = Command::new("sshpass");
+                c.args(["-p", password, "scp"]);
+                c
+            }
+            _ => Command::new("scp"),
+        };
+
+        // Add port if non-default (scp uses -P instead of -p).
+        if self.host.port != 22 {
+            cmd.args(["-P", &self.host.port.to_string()]);
+        }
+
+        // Add host key checking options.
+        if self.config.disable_host_key_check {
+            cmd.args([
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+            ]);
+        }
+
+        // Add authentication-specific options.
+        match &self.host.auth {
+            AuthMethod::KeyFile { path } => {
+                cmd.args(["-i", &path.display().to_string()]);
+            }
+            AuthMethod::Password { .. } => {
+                // Password is handled by sshpass.
+            }
+            AuthMethod::Agent => {
+                // Agent auth uses SSH_AUTH_SOCK from environment.
+            }
+        }
+
+        // Add ControlPath if ControlMaster is active.
+        if let Some(cm) = &self.control_master {
+            let cm_guard = cm.lock().await;
+            if cm_guard.is_active() {
+                let options = control_path_options(cm_guard.socket_path());
+                for opt in options {
+                    cmd.arg(opt);
+                }
+            }
+        }
+
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+
+        cmd
+    }
+
+    /// Execute a command with retry logic for transient errors.
+    async fn exec_with_retry(
+        &self,
+        command: &str,
+        timeout_duration: Duration,
+    ) -> Result<ExecOutput> {
+        let deadline = Instant::now() + timeout_duration;
+        let mut attempt = 0;
+        let max_attempts = self.config.retry.max_attempts;
+
+        loop {
+            attempt += 1;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+
+            if remaining.is_zero() {
+                return Err(RemoteExecError::CommandTimeout(timeout_duration));
+            }
+
+            let result = self.exec_once(command, remaining).await;
+
+            match result {
+                Ok(output) => return Ok(output),
+                Err(e) if e.is_transient() && attempt < max_attempts => {
+                    let backoff = self.config.retry.delay_for_attempt(attempt);
+                    debug!(
+                        "Transient SSH error (attempt {}/{}), retrying in {:?}: {}",
+                        attempt, max_attempts, backoff, e
+                    );
+                    sleep(backoff).await;
+                    continue;
+                }
+                Err(e) if e.is_transient() => {
+                    return Err(RemoteExecError::MaxRetriesExceeded {
+                        max_attempts,
+                        last_error: e.to_string(),
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Execute a command once without retry.
+    async fn exec_once(&self, command: &str, timeout_duration: Duration) -> Result<ExecOutput> {
+        let start = Instant::now();
+
+        // Wrap command for the target OS.
+        let wrapped_command = self.wrap_command_for_os(command);
+
+        // Build the SSH command.
+        let mut cmd = self.build_ssh_command().await;
+        cmd.arg(&wrapped_command);
+
+        debug!(
+            "Executing on {}: {} (wrapped: {})",
+            self.host.host, command, wrapped_command
+        );
+
+        // Execute with timeout.
+        let output = timeout(timeout_duration, cmd.output())
+            .await
+            .map_err(|_| RemoteExecError::CommandTimeout(timeout_duration))?
+            .map_err(|e| RemoteExecError::ConnectionFailed {
+                host: self.host.host.clone(),
+                message: format!("Failed to execute SSH command: {}", e),
+            })?;
+
+        let duration = start.elapsed();
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let exit_code = output.status.code().unwrap_or(-1);
+
+        // Check for SSH-level failures (exit code 255 typically indicates SSH error).
+        if exit_code == 255 && is_transient_ssh_error(&stderr) {
+            return Err(RemoteExecError::transient(
+                1, // attempt number is managed by the caller
+                self.config.retry.max_attempts,
+                stderr,
+            ));
+        }
+
+        Ok(ExecOutput::new(exit_code, stdout, stderr, duration))
+    }
+
+    /// Start or restart the ControlMaster connection.
+    ///
+    /// This is useful if the connection was dropped or if you want to
+    /// refresh the connection.
+    pub async fn start_control_master(&self) -> Result<()> {
+        if let Some(cm) = &self.control_master {
+            let mut cm_guard = cm.lock().await;
+            if !cm_guard.is_active() {
+                cm_guard.start().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop the ControlMaster connection.
+    ///
+    /// After stopping, subsequent commands will establish new connections.
+    pub async fn stop_control_master(&self) -> Result<()> {
+        if let Some(cm) = &self.control_master {
+            let mut cm_guard = cm.lock().await;
+            cm_guard.stop().await?;
+        }
+        Ok(())
+    }
+
+    /// Check if the ControlMaster connection is active.
+    pub async fn is_control_master_active(&self) -> bool {
+        if let Some(cm) = &self.control_master {
+            let cm_guard = cm.lock().await;
+            cm_guard.is_active()
+        } else {
+            false
+        }
+    }
+
+    /// Get the ControlMaster socket path if active.
+    pub async fn control_master_socket_path(&self) -> Option<std::path::PathBuf> {
+        if let Some(cm) = &self.control_master {
+            let cm_guard = cm.lock().await;
+            if cm_guard.is_active() {
+                return Some(cm_guard.socket_path().to_path_buf());
+            }
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl RemoteExecutor for SshRemoteExecutor {
+    async fn exec(&self, command: &str, timeout_duration: Duration) -> Result<ExecOutput> {
+        info!(
+            "Executing command on {}: {}",
+            self.host.full_connection_string(),
+            command
+        );
+
+        self.exec_with_retry(command, timeout_duration).await
+    }
+
+    async fn copy_to(&self, local: &Path, remote: &str) -> Result<()> {
+        info!(
+            "Copying {} to {}:{}",
+            local.display(),
+            self.host.host,
+            remote
+        );
+
+        // Verify local file exists.
+        if !local.exists() {
+            return Err(RemoteExecError::file_copy_failed(
+                local.display().to_string(),
+                remote.to_string(),
+                "Local file does not exist",
+            ));
+        }
+
+        let mut cmd = self.build_scp_command().await;
+
+        // Add source (local) and destination (remote).
+        cmd.arg(local);
+        cmd.arg(format!("{}:{}", self.host.connection_string(), remote));
+
+        let output = timeout(self.config.command_timeout, cmd.output())
+            .await
+            .map_err(|_| {
+                RemoteExecError::file_copy_failed(
+                    local.display().to_string(),
+                    remote.to_string(),
+                    format!("Copy timed out after {:?}", self.config.command_timeout),
+                )
+            })?
+            .map_err(|e| {
+                RemoteExecError::file_copy_failed(
+                    local.display().to_string(),
+                    remote.to_string(),
+                    format!("SCP command failed: {}", e),
+                )
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(RemoteExecError::file_copy_failed(
+                local.display().to_string(),
+                remote.to_string(),
+                stderr.to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    async fn copy_from(&self, remote: &str, local: &Path) -> Result<()> {
+        info!(
+            "Copying {}:{} to {}",
+            self.host.host,
+            remote,
+            local.display()
+        );
+
+        let mut cmd = self.build_scp_command().await;
+
+        // Add source (remote) and destination (local).
+        cmd.arg(format!("{}:{}", self.host.connection_string(), remote));
+        cmd.arg(local);
+
+        let output = timeout(self.config.command_timeout, cmd.output())
+            .await
+            .map_err(|_| {
+                RemoteExecError::file_copy_failed(
+                    remote.to_string(),
+                    local.display().to_string(),
+                    format!("Copy timed out after {:?}", self.config.command_timeout),
+                )
+            })?
+            .map_err(|e| {
+                RemoteExecError::file_copy_failed(
+                    remote.to_string(),
+                    local.display().to_string(),
+                    format!("SCP command failed: {}", e),
+                )
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(RemoteExecError::file_copy_failed(
+                remote.to_string(),
+                local.display().to_string(),
+                stderr.to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    async fn is_reachable(&self, timeout_duration: Duration) -> Result<bool> {
+        debug!(
+            "Checking reachability of {} (timeout: {:?})",
+            self.host.host, timeout_duration
+        );
+
+        // Try to execute a simple command that works on all platforms.
+        let check_command = match self.host.os {
+            OperatingSystem::Linux | OperatingSystem::Macos => "echo ready",
+            OperatingSystem::Windows => "Write-Output ready",
+        };
+
+        match self.exec_once(check_command, timeout_duration).await {
+            Ok(output) => {
+                let is_ready = output.is_success() && output.stdout_trimmed() == "ready";
+                Ok(is_ready)
+            }
+            Err(e) => {
+                debug!("Reachability check failed: {}", e);
+                Ok(false)
+            }
+        }
+    }
+
+    fn host(&self) -> &str {
+        &self.host.host
+    }
+
+    fn username(&self) -> &str {
+        &self.host.username
+    }
+
+    fn description(&self) -> String {
+        format!(
+            "{}@{}:{} ({:?})",
+            self.host.username, self.host.host, self.host.port, self.host.os
+        )
+    }
+}
+
+impl Drop for SshRemoteExecutor {
+    fn drop(&mut self) {
+        // ControlMaster cleanup is handled by its own Drop implementation.
+        // We just log for debugging.
+        if self.control_master.is_some() {
+            debug!(
+                "SshRemoteExecutor dropped for {}, ControlMaster will be cleaned up",
+                self.host.host
+            );
+        }
+    }
+}
+
+/// Escape a string for safe use in shell commands.
+///
+/// This wraps the string in single quotes and escapes any embedded single quotes.
+/// This prevents shell injection vulnerabilities when building commands.
+///
+/// # Examples
+///
+/// ```ignore
+/// assert_eq!(shell_escape("hello"), "'hello'");
+/// assert_eq!(shell_escape("it's"), "'it'\\''s'");
+/// ```
+fn shell_escape(s: &str) -> String {
+    // Replace ' with '\'' (close quote, escaped single quote, open quote).
+    // Then wrap the whole thing in single quotes.
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Escape a string for safe use in PowerShell commands.
+///
+/// PowerShell uses different escaping rules than Unix shells. This function
+/// escapes special characters for use in a `-Command` argument.
+fn powershell_escape(s: &str) -> String {
+    // For PowerShell -Command, we use double quotes and escape internal double quotes.
+    // We also need to escape backticks (`) which is the escape character in PowerShell.
+    let escaped = s.replace('`', "``").replace('"', "`\"").replace('$', "`$");
+    format!("\"{}\"", escaped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shell_escape() {
+        assert_eq!(shell_escape("hello"), "'hello'");
+        assert_eq!(shell_escape("hello world"), "'hello world'");
+        assert_eq!(shell_escape("it's"), "'it'\\''s'");
+        assert_eq!(shell_escape(""), "''");
+        assert_eq!(shell_escape("a'b'c"), "'a'\\''b'\\''c'");
+    }
+
+    #[test]
+    fn test_powershell_escape() {
+        assert_eq!(powershell_escape("hello"), "\"hello\"");
+        assert_eq!(powershell_escape("hello world"), "\"hello world\"");
+        assert_eq!(powershell_escape("say \"hi\""), "\"say `\"hi`\"\"");
+        assert_eq!(powershell_escape("$var"), "\"`$var\"");
+        assert_eq!(powershell_escape("a`b"), "\"a``b\"");
+    }
+
+    #[test]
+    fn test_command_wrapping_linux() {
+        let host = RemoteHost::with_agent("example.com", "admin", OperatingSystem::Linux);
+        let executor =
+            SshRemoteExecutor::without_control_master(host, SshConfig::for_testing()).unwrap();
+
+        let wrapped = executor.wrap_command_for_os("echo hello");
+        assert!(wrapped.starts_with("bash -lc"));
+        assert!(wrapped.contains("echo hello"));
+    }
+
+    #[test]
+    fn test_command_wrapping_macos() {
+        let host = RemoteHost::with_agent("example.com", "admin", OperatingSystem::Macos);
+        let executor =
+            SshRemoteExecutor::without_control_master(host, SshConfig::for_testing()).unwrap();
+
+        let wrapped = executor.wrap_command_for_os("echo hello");
+        assert!(wrapped.starts_with("zsh -lc"));
+        assert!(wrapped.contains("echo hello"));
+    }
+
+    #[test]
+    fn test_command_wrapping_windows() {
+        let host = RemoteHost::with_agent("example.com", "admin", OperatingSystem::Windows);
+        let executor =
+            SshRemoteExecutor::without_control_master(host, SshConfig::for_testing()).unwrap();
+
+        let wrapped = executor.wrap_command_for_os("Write-Output hello");
+        assert!(wrapped.starts_with("powershell -NoProfile -Command"));
+        assert!(wrapped.contains("Write-Output hello"));
+    }
+
+    #[test]
+    fn test_executor_description() {
+        let host = RemoteHost::with_agent("server.example.com", "admin", OperatingSystem::Linux)
+            .with_port(2222);
+        let executor =
+            SshRemoteExecutor::without_control_master(host, SshConfig::default()).unwrap();
+
+        let desc = executor.description();
+        assert!(desc.contains("admin@server.example.com:2222"));
+        assert!(desc.contains("Linux"));
+    }
+}

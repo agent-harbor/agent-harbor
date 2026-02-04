@@ -1318,6 +1318,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-remote-exec"
+version = "0.1.0"
+dependencies = [
+ "ah-domain-types",
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "rstest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-test",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "ah-repo"
 version = "0.2.0"
 dependencies = [
