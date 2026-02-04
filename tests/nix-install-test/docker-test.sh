@@ -122,11 +122,44 @@ trap cleanup_on_exit EXIT TERM
 # Logging utilities
 # ============================================================================
 
-info() { echo -e "${BLUE}[INFO]${NC} $*"; }
-warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-error() { echo -e "${RED}[ERROR]${NC} $*"; }
-success() { echo -e "${GREEN}[PASS]${NC} $*"; }
-fail() { echo -e "${RED}[FAIL]${NC} $*"; }
+# CI mode detection
+ci_mode=""
+
+info() {
+  if [ -n "$ci_mode" ]; then
+    echo "[INFO] $*"
+  else
+    echo -e "${BLUE}[INFO]${NC} $*"
+  fi
+}
+warn() {
+  if [ -n "$ci_mode" ]; then
+    echo "[WARN] $*"
+  else
+    echo -e "${YELLOW}[WARN]${NC} $*"
+  fi
+}
+error() {
+  if [ -n "$ci_mode" ]; then
+    echo "[ERROR] $*"
+  else
+    echo -e "${RED}[ERROR]${NC} $*"
+  fi
+}
+success() {
+  if [ -n "$ci_mode" ]; then
+    echo "[PASS] $*"
+  else
+    echo -e "${GREEN}[PASS]${NC} $*"
+  fi
+}
+fail() {
+  if [ -n "$ci_mode" ]; then
+    echo "[FAIL] $*"
+  else
+    echo -e "${RED}[FAIL]${NC} $*"
+  fi
+}
 die() {
   error "$*"
   exit 1
@@ -136,11 +169,124 @@ die() {
 # Helper functions
 # ============================================================================
 
+# ============================================================================
+# CI mode helpers
+# ============================================================================
+
+# Output distros as JSON for CI matrix generation
+output_ci_matrix() {
+  local -a distros=("$@")
+  echo "{\"include\":["
+  local first=1
+  for distro in "${distros[@]}"; do
+    # Sanitize distro name for use in artifact names (replace : and / with -)
+    local safe_name=$(echo "$distro" | tr ':/' '-')
+    if [ "$first" -eq 1 ]; then
+      first=0
+    else
+      echo ","
+    fi
+    echo -n "  {\"distro\":\"$distro\",\"safe_name\":\"$safe_name\"}"
+  done
+  echo ""
+  echo "]}"
+}
+
+# Get the short distro name (without registry prefix or tag) for caching
+get_distro_cache_key() {
+  local distro="$1"
+  # Extract just the distro name and tag for the cache key
+  # e.g., "ubuntu:24.04" -> "ubuntu-24.04"
+  # e.g., "quay.io/centos/centos:stream9" -> "centos-stream9"
+  local basename=$(basename "$distro")
+  echo "$basename" | tr ':' '-'
+}
+
+# CI mode: run single distro test with plain output
+# Outputs logs to stdout for GitHub Actions capture
+run_ci_test() {
+  local distro="$1"
+  local cache_packages="${2:-}"
+
+  info "Starting CI test for $distro"
+  echo "::group::Test Setup"
+  echo "distro=$distro"
+  echo "cache_packages=$cache_packages"
+  echo "::endgroup::"
+
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  info "Using temp dir: $tmpdir"
+
+  # Determine which image to use
+  local image_to_use="$distro"
+  if [ -n "$cache_packages" ]; then
+    local cached_img
+    cached_img=$(get_cached_base_image "$distro")
+    if [ -n "$cached_img" ]; then
+      image_to_use="$cached_img"
+      info "Using cached base image: $cached_img"
+    else
+      info "No cached image found, using original: $distro"
+    fi
+  fi
+
+  # Generate test script
+  generate_test_script "/test/test.log" >"$tmpdir/test.sh"
+  chmod +x "$tmpdir/test.sh"
+  touch "$tmpdir/test.log"
+
+  local start_time end_time duration
+  start_time=$(date +%s)
+
+  echo "::group::Docker Run"
+  info "Starting container..."
+
+  local container_name="${CONTAINER_PREFIX}ci-$(date +%s)"
+  local exit_code=0
+
+  # Run container and capture logs in real-time for CI
+  if ! docker run --rm \
+    --name "$container_name" \
+    --env "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
+    -v "$tmpdir:/test:rw" \
+    "$image_to_use" \
+    /test/test.sh 2>&1; then
+    exit_code=1
+  fi
+
+  end_time=$(date +%s)
+  duration=$((end_time - start_time))
+
+  echo "::endgroup::"
+
+  # Output logs
+  echo "::group::Test Logs"
+  if [ -f "$tmpdir/test.log" ]; then
+    cat "$tmpdir/test.log"
+  fi
+  echo "::endgroup::"
+
+  # Cleanup
+  rm -rf "$tmpdir"
+
+  # Output result in GitHub Actions format
+  if [ "$exit_code" -eq 0 ]; then
+    echo "::notice::✓ $distro passed (${duration}s)"
+    success "$distro - ${duration}s"
+    return 0
+  else
+    echo "::error::✗ $distro failed (${duration}s)"
+    fail "$distro - ${duration}s"
+    return 1
+  fi
+}
+
 generate_test_script() {
   local log_file="${1:-/tmp/test.log}"
-  cat <<BASH
-#!/bin/bash
-set -eo pipefail
+  cat <<SH
+#!/bin/sh
+set -e
 
 # Redirect all output to log file for debugging
 exec > "$log_file" 2>&1
@@ -188,6 +334,9 @@ elif command -v zypper >/dev/null 2>&1; then
   zypper install -y curl git xz ca-certificates
 elif command -v emerge >/dev/null 2>&1; then
   echo "  -> Using emerge (Gentoo)"
+  # Disable sandbox features for Docker container compatibility
+  export FEATURES="-ipc-sandbox -network-sandbox -pid-sandbox"
+  echo "  -> Disabled Portage sandbox features (Docker compatibility)"
   # Check if all required binaries are already installed (cached environment)
   if command -v bash >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && \
      command -v git >/dev/null 2>&1 && command -v xz >/dev/null 2>&1; then
@@ -222,15 +371,15 @@ fi
 
 echo "  -> Configuring Nix..."
 mkdir -p ~/.config/nix
-if [ -n "${GITHUB_TOKEN:-}" ]; then
-  echo "access-tokens = github.com=$GITHUB_TOKEN" >> ~/.config/nix/nix.conf
+if [ -n "\${GITHUB_TOKEN:-}" ]; then
+echo "access-tokens = github.com=\$GITHUB_TOKEN" >> ~/.config/nix/nix.conf
   echo "  -> Added GitHub token to Nix config"
 fi
-cat >> ~/.config/nix/nix.conf << 'EOF'
+cat >> ~/.config/nix/nix.conf << 'CONF'
 experimental-features = nix-command flakes
 extra-substituters = https://agent-harbor.cachix.org
 extra-trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=
-EOF
+CONF
 echo "  -> Nix config written to ~/.config/nix/nix.conf"
 cat ~/.config/nix/nix.conf | sed 's/^/     /'
 
@@ -295,7 +444,7 @@ echo "  -> Health check passed"
 echo ""
 echo "=== All tests passed! ==="
 echo "Completed at: \$(date -Iseconds)"
-BASH
+SH
 }
 
 # ============================================================================
@@ -757,7 +906,7 @@ watch_mode_with_cache() {
           --env "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
           -v "$tmpdir:/test:rw" \
           "$image_to_use" \
-          bash /test/test.sh >"$tmpdir/docker-run.log" 2>&1; then
+          /test/test.sh >"$tmpdir/docker-run.log" 2>&1; then
           statuses[$distro]="failed (start)"
           echo "Container failed to start - see $tmpdir/docker-run.log" >>"${log_paths[$distro]}"
           cat "$tmpdir/docker-run.log" >>"${log_paths[$distro]}" 2>/dev/null || true
@@ -949,7 +1098,7 @@ watch_mode() {
       --env "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
       -v "$tmpdir:/test:rw" \
       "$distro" \
-      bash /test/test.sh >"$tmpdir/docker-run.log" 2>&1; then
+      /test/test.sh >"$tmpdir/docker-run.log" 2>&1; then
       statuses[$distro]="failed (start)"
       # Log the failure
       echo "Container failed to start - see $tmpdir/docker-run.log" >>"$tmpdir/test.log"
@@ -1169,7 +1318,7 @@ batch_mode() {
       --env "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
       -v "$tmpdir:/test:rw" \
       "$distro" \
-      /bin/sh /test/test.sh 2>&1 | tee "$tmpdir/output.log"; then
+      /test/test.sh 2>&1 | tee "$tmpdir/output.log"; then
 
       end_time=$(date +%s)
       duration=$((end_time - start_time))
@@ -1208,6 +1357,7 @@ main() {
   local distros_to_test=()
   local mode="batch"
   local cache_packages=""
+  local single_distro=""
 
   # Parse arguments
   if [ "$#" -eq 0 ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
@@ -1217,6 +1367,8 @@ main() {
     echo ""
     echo "Options:"
     echo "  --watch           Run in watch mode with real-time status updates"
+    echo "  --ci              Run in CI mode (non-interactive, plain output, single distro)"
+    echo "  --ci-matrix       Output distros as JSON matrix for GitHub Actions"
     echo "  --cache-packages  Cache system packages in base images (speeds up subsequent runs)"
     echo "  --clean-all       Remove ALL cached base images (DANGER: loses Gentoo cache!)"
     echo "  --clean-tests     Remove test containers only (keeps cached base images)"
@@ -1228,9 +1380,17 @@ main() {
     echo "  list       List available distros"
     echo ""
     echo "Examples:"
+    echo "  # Interactive modes"
     echo "  GITHUB_TOKEN=\$(gh auth token) $0 all"
     echo "  $0 --watch ubuntu:24.04 debian:12"
     echo "  $0 --watch --cache-packages all      # Parallel cache build + test in watch mode"
+    echo ""
+    echo "  # CI/GitHub Actions modes"
+    echo "  $0 --ci ubuntu:24.04                 # Single distro, non-interactive"
+    echo "  $0 --ci --cache-packages fedora:41 # CI mode with cache"
+    echo "  $0 --ci-matrix all                   # Output JSON matrix for GHA"
+    echo ""
+    echo "  # Maintenance"
     echo "  $0 --clean-tests --watch all         # Clean test containers, keep gentoo cache"
     echo "  $0 --clean-all --watch fedora:41     # Force fresh install (removes ALL caches)"
     echo "  $0 --keep-logs --watch alpine:3.20   # Keep logs for debugging"
@@ -1243,6 +1403,15 @@ main() {
     case "$1" in
     --watch)
       mode="watch"
+      shift
+      ;;
+    --ci)
+      ci_mode="1"
+      mode="ci"
+      shift
+      ;;
+    --ci-matrix)
+      mode="ci-matrix"
       shift
       ;;
     --cache-packages)
@@ -1285,8 +1454,26 @@ main() {
     esac
   done
 
-  # Default to all if no distros specified
-  if [ ${#distros_to_test[@]} -eq 0 ]; then
+  # Handle CI matrix mode (output JSON and exit)
+  if [ "$mode" = "ci-matrix" ]; then
+    # Default to all if no distros specified
+    if [ ${#distros_to_test[@]} -eq 0 ]; then
+      distros_to_test=("${DEFAULT_TEST_DISTROS[@]}")
+    fi
+    output_ci_matrix "${distros_to_test[@]}"
+    exit 0
+  fi
+
+  # CI mode requires exactly one distro
+  if [ "$mode" = "ci" ]; then
+    if [ ${#distros_to_test[@]} -ne 1 ]; then
+      die "CI mode requires exactly one distro (got ${#distros_to_test[@]}: ${distros_to_test[*]})"
+    fi
+    single_distro="${distros_to_test[0]}"
+  fi
+
+  # Default to all if no distros specified (for batch and watch modes)
+  if [ ${#distros_to_test[@]} -eq 0 ] && [ "$mode" != "ci" ]; then
     distros_to_test=("${DEFAULT_TEST_DISTROS[@]}")
   fi
 
@@ -1296,21 +1483,28 @@ main() {
   fi
 
   info "Mode: $mode"
-  info "Testing: ${distros_to_test[*]}"
+  if [ "$mode" = "ci" ]; then
+    info "Distro: $single_distro"
+  else
+    info "Testing: ${distros_to_test[*]}"
+  fi
   if [ -n "${cache_packages:-}" ]; then info "Package caching enabled"; fi
   if [ -n "${GITHUB_TOKEN:-}" ]; then info "GitHub token: provided"; else info "GitHub token: not provided"; fi
   echo ""
 
   # Run in appropriate mode
-  if [ "$mode" = "watch" ]; then
+  case "$mode" in
+  ci)
+    run_ci_test "$single_distro" "$cache_packages"
+    ;;
+  watch)
     if [ -n "$cache_packages" ]; then
-      # Watch mode with integrated parallel cache building
       watch_mode_with_cache "${distros_to_test[@]}"
     else
-      # Regular watch mode (no caching)
       watch_mode "${distros_to_test[@]}"
     fi
-  else
+    ;;
+  batch)
     # Batch mode - build cache sequentially if requested
     local -a effective_distros=()
     if [ -n "$cache_packages" ]; then
@@ -1323,7 +1517,8 @@ main() {
       effective_distros=("${distros_to_test[@]}")
     fi
     batch_mode "${effective_distros[@]}"
-  fi
+    ;;
+  esac
 }
 
 # Run main if executed directly

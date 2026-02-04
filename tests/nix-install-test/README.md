@@ -340,27 +340,120 @@ just test-nix-install-all
 
 ## CI/CD Integration
 
-Example GitHub Actions workflow:
+The framework provides special modes for CI/CD environments that are non-interactive and output plain text with proper exit codes.
+
+### GitHub Actions Matrix Strategy
+
+The recommended approach for CI is to use the matrix generation feature:
 
 ```yaml
 name: Test Nix Installation
+
 on: [push, pull_request]
 
 jobs:
-  test-install:
-    strategy:
-      matrix:
-        distro: [ubuntu, debian, fedora, almalinux]
+  # Generate the test matrix
+  matrix:
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.generate.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
-      - name: Test installation
+      - name: Generate test matrix
+        id: generate
+        run: |
+          MATRIX=$(./tests/nix-install-test/docker-test.sh --ci-matrix all)
+          echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
+
+  # Test each distro in parallel
+  test:
+    needs: matrix
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test Nix installation
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cd tests/nix-install-test
-          ./docker-test.sh ${{ matrix.distro }}
+          ./tests/nix-install-test/docker-test.sh --ci ${{ matrix.distro }}
 ```
+
+### CI Mode Features
+
+The `--ci` flag provides:
+
+- **Non-interactive output** - No ANSI escape codes, plain text only
+- **GitHub Actions annotations** - Uses `::group::`, `::notice::`, `::error::` for log grouping
+- **Single distro focus** - Runs one distro at a time (for matrix jobs)
+- **Proper exit codes** - Returns 0 on success, 1 on failure
+- **Full log output** - Streams all logs to stdout for CI capture
+
+### CI Matrix Generation
+
+Generate a JSON matrix for GitHub Actions:
+
+```bash
+# Generate matrix for all default distros
+./docker-test.sh --ci-matrix all
+# Output: {"include":[{"distro":"ubuntu:24.04","safe_name":"ubuntu-24.04"},...]}
+
+# Generate matrix for specific distros
+./docker-test.sh --ci-matrix ubuntu:24.04 fedora:41 debian:12
+```
+
+The `safe_name` field is useful for artifact naming (replaces `:` and `/` with `-`).
+
+### Using Just Commands
+
+Convenient Just targets for CI:
+
+```bash
+# Output matrix JSON
+just test-nix-install-matrix
+
+# Run single distro test (for matrix jobs)
+just test-nix-install-ci ubuntu:24.04
+
+# Run with cache (requires Docker layer caching setup)
+just test-nix-install-ci-with-cache ubuntu:24.04
+```
+
+### Docker Layer Caching in CI
+
+To cache the native package installations (avoiding Gentoo 30-minute compiles on every run):
+
+```yaml
+- name: Cache Docker layers
+  uses: actions/cache@v4
+  with:
+    path: /tmp/.docker-cache
+    key: docker-cache-${{ matrix.safe_name }}-${{ github.sha }}
+    restore-keys: |
+      docker-cache-${{ matrix.safe_name }}-
+
+- name: Load cached images
+  run: |
+    if [ -f /tmp/.docker-cache/${{ matrix.safe_name }}.tar ]; then
+      docker load < /tmp/.docker-cache/${{ matrix.safe_name }}.tar
+    fi
+
+- name: Test with cache
+  run: |
+    ./docker-test.sh --ci --cache-packages ${{ matrix.distro }}
+
+- name: Save cached images
+  run: |
+    mkdir -p /tmp/.docker-cache
+    CACHED_IMG=$(docker images -q ah-test-base-${{ matrix.safe_name }} 2>/dev/null)
+    if [ -n "$CACHED_IMG" ]; then
+      docker save ah-test-base-${{ matrix.safe_name }} > /tmp/.docker-cache/${{ matrix.safe_name }}.tar
+    fi
+```
+
+See the full workflow in `.github/workflows/test-nix-install.yml`.
 
 ## Quick Test Guide
 
@@ -383,11 +476,18 @@ just test-nix-install --clean --watch fedora:41
 ### For CI/CD (Non-Interactive)
 
 ```bash
-# Batch mode - runs all tests and reports at end
-./tests/nix-install-test/docker-test.sh all
+# Generate matrix JSON for GitHub Actions
+./tests/nix-install-test/docker-test.sh --ci-matrix all
+
+# Run single distro test (for matrix jobs)
+./tests/nix-install-test/docker-test.sh --ci ubuntu:24.04
 
 # With GitHub token for private repos
-GITHUB_TOKEN=$(gh auth token) ./tests/nix-install-test/docker-test.sh all
+GITHUB_TOKEN=$(gh auth token) ./tests/nix-install-test/docker-test.sh --ci ubuntu:24.04
+
+# Using Just (convenient shortcuts)
+just test-nix-install-matrix
+just test-nix-install-ci ubuntu:24.04
 ```
 
 ### Testing Locally Without Docker
