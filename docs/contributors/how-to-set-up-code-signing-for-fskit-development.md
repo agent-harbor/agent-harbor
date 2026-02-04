@@ -47,17 +47,24 @@ making the build system use it.
 
 Reference: [Apple — Invite team members](https://developer.apple.com/help/account/manage-your-team/invite-team-members)
 
-## Step 2 — Create Your Apple Development Certificate
+## Step 2 — Add Your Apple Account to Xcode
 
-The recommended approach is to let Xcode handle it automatically:
+1. Open **Xcode > Settings > Accounts** (⌘,).
+2. Click the **+** button in the bottom-left corner.
+3. Choose **Apple ID** from the account type list.
+4. Sign in with the Apple ID you added to the team in Step 1.
+5. After signing in, your account appears in the sidebar. Select it and verify
+   that team `22N368X833` is listed under "Team".
 
-1. Open **Xcode > Settings > Accounts** (Cmd+,).
-2. Click **+** in the bottom-left and sign in with the Apple ID you added to
-   the team.
-3. Select the team (`22N368X833`) in the team dropdown.
-4. Click **Manage Certificates...**.
-5. Click **+** in the bottom-left and choose **Apple Development**.
-6. Xcode creates a certificate signing request, sends it to Apple, downloads
+## Step 3 — Create Your Apple Development Certificate
+
+With your account added, let Xcode create the certificate automatically:
+
+1. In **Xcode > Settings > Accounts**, select your account.
+2. Select the team (`22N368X833`) in the team list.
+3. Click **Manage Certificates...**.
+4. Click **+** in the bottom-left and choose **Apple Development**.
+5. Xcode creates a certificate signing request, sends it to Apple, downloads
    the signed certificate, and installs both the certificate and its private key
    in your login keychain.
 
@@ -71,7 +78,7 @@ certificate in **Keychain Access > login > My Certificates**.
 >
 > Reference: [TN3125 — Inside Code Signing: Provisioning Profiles](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles)
 
-## Step 3 — Configure Your Signing Identity
+## Step 4 — Configure Your Signing Identity
 
 The simplest approach is to run the automated setup:
 
@@ -110,7 +117,7 @@ echo "CODESIGN_IDENTITY=your-40-char-sha1-hash-here" > ~/.config/agent-harbor-de
 You can also set overrides in the project-local `.env` file (gitignored).
 See `env.sample` at the project root for all available variables.
 
-## Step 4 — Create or Update the Provisioning Profile
+## Step 5 — Create or Update the Provisioning Profile
 
 A provisioning profile ties together:
 
@@ -139,7 +146,7 @@ A provisioning profile ties together:
 If you use the `just build-agent-harbor` or `just build-agent-harbor-release`
 targets, signing happens via explicit `codesign` calls. These targets read
 the `CODESIGN_IDENTITY` environment variable (your certificate's SHA-1
-fingerprint), which is set up by `just user-setup` in Step 3.
+fingerprint), which is set up by `just user-setup` in Step 4.
 
 You may also need a provisioning profile:
 
@@ -167,7 +174,7 @@ signing variables (`APPLE_DEVELOPMENT_TEAM`, `APPLE_CODE_SIGN_IDENTITY`,
 `APPLE_PROVISIONING_PROFILE`) have team-wide defaults and rarely need to be
 changed. See `env.sample` at the project root for the full list.
 
-## Step 5 — Build and Test
+## Step 6 — Build and Test
 
 ```bash
 # Build the extension + host app (debug, with code signing)
@@ -216,12 +223,12 @@ error: /path/to/AgentHarbor.app: No identity found
 
 Your keychain does not contain a certificate matching the signing identity.
 Run `security find-identity -v -p codesigning` and verify you have a valid
-Apple Development certificate. If not, repeat Step 2.
+Apple Development certificate. If not, repeat Step 3.
 
 ### "Profile doesn't include signing certificate"
 
 The provisioning profile was created before your certificate existed. Ask a
-team Admin to regenerate the profile with your certificate included (Step 4,
+team Admin to regenerate the profile with your certificate included (Step 5,
 Option B).
 
 ### Extension Not Appearing in System Settings
