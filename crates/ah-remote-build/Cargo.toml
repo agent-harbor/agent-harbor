@@ -1,0 +1,47 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-remote-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Remote build execution on VMs after Mutagen sync"
+
+[lib]
+name = "ah_remote_build"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ah-remote-build"
+path = "src/bin/main.rs"
+
+[dependencies]
+# Workspace dependencies (internal crates)
+ah-domain-types = { workspace = true }
+ah-mutagen-sync = { workspace = true }
+ah-remote-exec = { workspace = true }
+
+# Workspace dependencies (external)
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+clap = { workspace = true, features = ["derive", "env"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full", "process", "fs", "io-util"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+uuid = { workspace = true }
+
+[dev-dependencies]
+rstest = { workspace = true }
+tempfile = { workspace = true }
+tokio-test = "0.4"
+
+[features]
+default = []
