@@ -1254,6 +1254,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-mutagen-sync"
+version = "0.1.0"
+dependencies = [
+ "ah-domain-types",
+ "anyhow",
+ "chrono",
+ "clap",
+ "rstest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-test",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ah-mux"
 version = "0.2.0"
 dependencies = [
@@ -1726,6 +1747,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

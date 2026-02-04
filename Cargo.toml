@@ -65,6 +65,7 @@ members = [
   "crates/ah-macos-launcher",
   "crates/ah-mux",
   "crates/ah-mux-core",
+  "crates/ah-mutagen-sync",
   # Recording and replay
   "crates/ah-recorder",
   "crates/ah-remote-exec",
@@ -216,6 +217,7 @@ ah-logging = { path = "./crates/ah-logging" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-mux = { path = "./crates/ah-mux" }
 ah-mux-core = { path = "./crates/ah-mux-core" }
+ah-mutagen-sync = { path = "./crates/ah-mutagen-sync" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }
 ah-repo = { path = "./crates/ah-repo" }
