@@ -2628,3 +2628,17 @@ verify-rpm path:
 # Usage: just verify-appimage <path-to-appimage>
 verify-appimage path:
     ./scripts/verify-appimage.sh "{{path}}"
+
+# ============================================================================
+# Docker Image (requires Nix; Linux builder needed for full build)
+# ============================================================================
+# Build a Docker image containing the `ah` CLI and `ah-fs-snapshots-daemon`.
+# The image is built via Nix's dockerTools.buildImage and output as a tarball.
+# On macOS, a remote Linux builder is required to produce the image.
+# Load the resulting tarball with: docker load < result-docker
+
+# Build Docker image via Nix (outputs a tarball)
+build-docker:
+    nix build .#docker-image -o result-docker
+    @echo "Docker image built: result-docker"
+    @echo "Load with: docker load < result-docker"

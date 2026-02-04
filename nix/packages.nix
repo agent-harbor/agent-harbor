@@ -233,6 +233,49 @@
             chmod -w $out/bin/ah-followerd
           '';
 
+      # Docker image for server deployments and CI pipelines.
+      # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
+      # Built with `dockerTools.buildImage` which produces a tarball that can
+      # be loaded with `docker load`. The image targets Linux regardless of
+      # the build host. Multi-arch support (amd64/arm64) is provided by the
+      # flake's `systems` list — each system produces its own image tarball.
+      #
+      # Note: sandbox-tools are intentionally excluded because they are
+      # macOS-specific; Docker containers run on Linux.
+      #
+      # See: https://nixos.org/manual/nixpkgs/stable/#sec-pkgs-dockerTools
+      docker-image = pkgs.dockerTools.buildImage {
+        name = "ghcr.io/agent-harbor/agent-harbor";
+        tag = "latest";
+
+        copyToRoot = pkgs.buildEnv {
+          name = "image-root";
+          paths = [
+            ah-binary
+            ah-fs-snapshot-daemon-binary
+            # Provide TLS/SSL certificate authority bundle so that outbound
+            # HTTPS connections (e.g. to cloud APIs) work out of the box.
+            pkgs.cacert
+          ];
+          pathsToLink = [
+            "/bin"
+            "/etc"
+          ];
+        };
+
+        config = {
+          Cmd = [ "/bin/ah" ];
+          ExposedPorts = {
+            "3000/tcp" = { };
+          };
+          Env = [
+            "PATH=/bin"
+            # Standard location for the CA bundle provided by pkgs.cacert
+            "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
+          ];
+        };
+      };
+
     in
     {
       # Expose ah-followerd via legacyPackages so it can be consumed by other modules
@@ -247,6 +290,7 @@
         ah-followerd = ah-followerd-binary;
         agent-harbor = agent-harbor;
         sandbox-tools = sandbox-tools;
+        docker-image = docker-image;
         pjdfstest = pjdfstest;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
         default = ah-binary;
