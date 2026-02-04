@@ -21,6 +21,8 @@ mod interpose;
 
 pub use fskit::FSKitMode;
 pub use fskit::is_fskit_extension_active;
+pub use fskit::is_macos_15_4_or_later;
+pub use fskit::supports_fskit;
 pub use fuse::FuseMode;
 pub use interpose::InterposeMode;
 
