@@ -1114,6 +1114,12 @@ test-agentfs-sandbox:
     cargo build -p ah-cli --features agentfs
     AH_ENABLE_AGENTFS_PROVIDER=1 ./scripts/test-agentfs-sandbox.sh
 
+# AgentFS coding benchmark (high-level `ah agent sandbox`)
+# Writes results under logs/agentfs-coding-bench-<timestamp>/
+bench-agentfs-coding *args:
+    cargo build -p ah-cli
+    ./scripts/bench-agentfs-coding.sh {{args}}
+
 # F19 user-mode restart/orphan cleanup harness (no sudo required)
 test-agentfs-user-restart:
     ./scripts/test-agentfs-user-restart.py
