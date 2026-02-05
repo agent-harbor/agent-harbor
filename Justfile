@@ -1708,6 +1708,17 @@ electron-test-all: electron-build-webui
     @echo "Running all Electron tests (unit + integration)..."
     yarn workspace agent-harbor-gui playwright test --project=unit --project=electron
 
+# Run Electron integration tests in CI (assumes builds are already done)
+# This is called from within xvfb-run-test.sh in the CI workflow
+electron-test-integration-ci:
+    @echo "Running Electron integration tests (CI mode)..."
+    @# Start mock server with webui serving enabled
+    target/debug/mock_server --bind 127.0.0.1:3001 --cors --webui &
+    @sleep 2
+    @# Run the playwright tests
+    yarn workspace agent-harbor-gui playwright test --project=electron || (pkill -f mock_server; exit 1)
+    @pkill -f mock_server || true
+
 # Run all Electron GUI checks (lint, type-check)
 electron-check:
     just electron-lint
