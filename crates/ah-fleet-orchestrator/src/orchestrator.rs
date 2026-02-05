@@ -31,7 +31,9 @@
 //! A failure on one VM does not block others. Each VM runs through its
 //! stages independently, and results are collected and aggregated at the end.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use futures::future::join_all;
@@ -41,7 +43,11 @@ use tracing::{debug, error, info, warn};
 use crate::config::{FleetConfig, VmConfig};
 use crate::error::Result;
 use crate::result::{OrchestrationResult, StageEvent, StagePhase, VmResult, VmStatus};
+use crate::selector::TestSelector;
 use crate::stage::{OrchestrationStage, StageExecutor};
+use crate::test_runner::{FleetTestResult, HostTestResult};
+
+use ah_remote_exec::{RemoteExecutor, SshConfig, SshRemoteExecutor, RemoteHost};
 
 /// Fleet orchestrator for multi-VM operations.
 ///
@@ -248,6 +254,258 @@ impl FleetOrchestrator {
         stages: Vec<OrchestrationStage>,
     ) -> Result<OrchestrationResult> {
         self.execute(stages).await
+    }
+
+    /// Run tests on selected VMs in the fleet.
+    ///
+    /// This method executes a test command on VMs matching the given selector,
+    /// collects results from each VM, and aggregates them into a single result.
+    ///
+    /// # Arguments
+    ///
+    /// * `selector` - Specifies which VMs to run tests on (all, by host, by tag).
+    /// * `command` - The test command to execute (e.g., "cargo test").
+    /// * `timeout` - Maximum time to wait for the test command on each VM.
+    /// * `results_dir` - Optional directory to store log files.
+    ///
+    /// # Returns
+    ///
+    /// A `FleetTestResult` containing:
+    /// - Per-host results with exit codes, log paths, and durations
+    /// - Aggregate exit code (non-zero if any host fails)
+    /// - Total duration and host counts
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use ah_fleet_orchestrator::{FleetOrchestrator, TestSelector};
+    /// use std::time::Duration;
+    ///
+    /// let result = orchestrator.run_tests(
+    ///     TestSelector::all(),
+    ///     "cargo test",
+    ///     Duration::from_secs(300),
+    ///     Some("/tmp/results".into()),
+    /// ).await?;
+    ///
+    /// if result.is_success() {
+    ///     println!("All tests passed!");
+    /// }
+    /// ```
+    pub async fn run_tests(
+        &self,
+        selector: TestSelector,
+        command: &str,
+        timeout: Duration,
+        results_dir: Option<PathBuf>,
+    ) -> Result<FleetTestResult> {
+        let started_at = Utc::now();
+        let mut fleet_result = FleetTestResult::new(command, started_at);
+
+        // Select VMs based on the selector
+        let selected_vms = selector.select(&self.config.vms);
+
+        if selected_vms.is_empty() {
+            warn!("No VMs selected for test execution (selector: {})", selector.description());
+            fleet_result.finalize();
+            return Ok(fleet_result);
+        }
+
+        info!(
+            "Running tests on {} VMs: {:?}",
+            selected_vms.len(),
+            selected_vms.iter().map(|v| &v.name).collect::<Vec<_>>()
+        );
+
+        // Create results directory if specified
+        let results_base = if let Some(ref dir) = results_dir {
+            let timestamp = started_at.format("%Y%m%d-%H%M%S").to_string();
+            let base = dir.join(&timestamp);
+            if let Err(e) = std::fs::create_dir_all(&base) {
+                warn!("Failed to create results directory {:?}: {}", base, e);
+            }
+            Some(base)
+        } else {
+            None
+        };
+
+        // Create tasks for each selected VM
+        let tasks: Vec<_> = selected_vms
+            .into_iter()
+            .map(|vm| {
+                let vm_config = vm.clone();
+                let _settings = self.config.fleet.clone();  // Reserved for future timeout configuration
+                let semaphore = Arc::clone(&self.semaphore);
+                let cmd = command.to_string();
+                let vm_results_dir = results_base.as_ref().map(|b| b.join(&vm_config.name));
+
+                tokio::spawn(async move {
+                    // Acquire semaphore permit
+                    let _permit = semaphore.acquire().await.expect("semaphore closed");
+
+                    let test_started_at = Utc::now();
+                    let start = std::time::Instant::now();
+
+                    debug!("Starting test on VM: {}", vm_config.name);
+
+                    // Create results directory for this VM if needed
+                    if let Some(ref dir) = vm_results_dir {
+                        if let Err(e) = std::fs::create_dir_all(dir) {
+                            warn!("Failed to create VM results directory {:?}: {}", dir, e);
+                        }
+                    }
+
+                    // Create SSH executor
+                    let host = create_remote_host(&vm_config);
+                    let config = SshConfig::for_testing();
+
+                    let executor = match SshRemoteExecutor::new(host, config).await {
+                        Ok(e) => e,
+                        Err(e) => {
+                            let duration = start.elapsed();
+                            warn!(
+                                "Failed to create SSH executor for {}: {}",
+                                vm_config.name, e
+                            );
+                            return HostTestResult::execution_error(
+                                &vm_config.name,
+                                vm_config.os,
+                                format!("SSH connection failed: {}", e),
+                                duration,
+                                test_started_at,
+                            );
+                        }
+                    };
+
+                    // Execute the test command
+                    match executor.exec(&cmd, timeout).await {
+                        Ok(output) => {
+                            let duration = start.elapsed();
+                            info!(
+                                "Test on {} completed: exit_code={}, duration={:?}",
+                                vm_config.name, output.exit_code, duration
+                            );
+
+                            let mut result = HostTestResult::new(
+                                &vm_config.name,
+                                vm_config.os,
+                                output.exit_code,
+                                duration,
+                                test_started_at,
+                            )
+                            .with_stdout(truncate_output(&output.stdout, 10000))
+                            .with_stderr(truncate_output(&output.stderr, 10000));
+
+                            // Write log files if results directory is available
+                            if let Some(ref dir) = vm_results_dir {
+                                let stdout_path = dir.join("stdout.log");
+                                let stderr_path = dir.join("stderr.log");
+
+                                if let Err(e) = std::fs::write(&stdout_path, &output.stdout) {
+                                    warn!("Failed to write stdout log: {}", e);
+                                } else {
+                                    result = result.with_stdout_log(stdout_path);
+                                }
+
+                                if let Err(e) = std::fs::write(&stderr_path, &output.stderr) {
+                                    warn!("Failed to write stderr log: {}", e);
+                                } else {
+                                    result = result.with_stderr_log(stderr_path);
+                                }
+                            }
+
+                            result
+                        }
+                        Err(e) => {
+                            let duration = start.elapsed();
+                            warn!("Test execution failed on {}: {}", vm_config.name, e);
+                            HostTestResult::execution_error(
+                                &vm_config.name,
+                                vm_config.os,
+                                format!("Test execution failed: {}", e),
+                                duration,
+                                test_started_at,
+                            )
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        // Wait for all tasks to complete
+        let host_results = join_all(tasks).await;
+
+        // Collect results
+        for task_result in host_results {
+            match task_result {
+                Ok(host_result) => {
+                    fleet_result.add_result(host_result);
+                }
+                Err(e) => {
+                    error!("Test task panicked: {:?}", e);
+                    // We can't easily identify which VM panicked, so we just log it
+                }
+            }
+        }
+
+        fleet_result.finalize();
+
+        if let Some(ref dir) = results_base {
+            fleet_result = fleet_result.with_results_dir(dir);
+        }
+
+        info!(
+            "Test run completed: {} passed, {} failed, total time: {:?}",
+            fleet_result.success_count,
+            fleet_result.failure_count,
+            fleet_result.total_duration
+        );
+
+        Ok(fleet_result)
+    }
+}
+
+/// Create a RemoteHost from VmConfig.
+///
+/// This is a helper function to convert the orchestrator's VM configuration
+/// into the remote executor's host representation.
+fn create_remote_host(vm_config: &VmConfig) -> RemoteHost {
+    let mut host = match vm_config.effective_auth() {
+        ah_remote_exec::AuthMethod::KeyFile { path } => RemoteHost::with_key_file(
+            &vm_config.hostname,
+            &vm_config.username,
+            path,
+            vm_config.os,
+        ),
+        ah_remote_exec::AuthMethod::Password { password } => RemoteHost::with_password(
+            &vm_config.hostname,
+            &vm_config.username,
+            password,
+            vm_config.os,
+        ),
+        ah_remote_exec::AuthMethod::Agent => RemoteHost::with_agent(
+            &vm_config.hostname,
+            &vm_config.username,
+            vm_config.os,
+        ),
+    };
+
+    host.port = vm_config.port;
+    host.tags = vm_config.domain_tags();
+    host
+}
+
+/// Truncate output to a maximum length for in-memory storage.
+///
+/// This keeps the last N characters of the output to preserve
+/// the most relevant (usually most recent) information.
+fn truncate_output(output: &str, max_len: usize) -> String {
+    if output.len() <= max_len {
+        output.to_string()
+    } else {
+        // Keep the last max_len characters
+        let truncated: String = output.chars().rev().take(max_len).collect::<String>().chars().rev().collect();
+        format!("...[truncated]...\n{}", truncated)
     }
 }
 

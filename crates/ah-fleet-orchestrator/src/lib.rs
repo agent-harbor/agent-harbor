@@ -169,7 +169,10 @@ pub mod config;
 pub mod error;
 pub mod orchestrator;
 pub mod result;
+pub mod selector;
 pub mod stage;
+pub mod table;
+pub mod test_runner;
 
 // Re-export commonly used types at the crate root for convenience.
 pub use config::{
@@ -182,7 +185,10 @@ pub use orchestrator::{FleetOrchestrator, FleetOrchestratorBuilder};
 pub use result::{
     OrchestrationResult, StageEvent, StagePhase, StageResult, VmResult, VmStatus,
 };
+pub use selector::TestSelector;
 pub use stage::{OrchestrationStage, StageExecutor};
+pub use table::{format_summary, format_table, TableStyle};
+pub use test_runner::{FleetTestResult, HostTestResult};
 
 // Re-export domain types that are part of our public API.
 pub use ah_domain_types::{OperatingSystem, Tag};
