@@ -664,13 +664,16 @@ pub fn process_activity_event(
         SessionEvent::SandboxCommandCompleted {
             execution_id,
             exit_code,
+            pipeline_status,
             ..
         } => {
             // Update existing sandbox command entry to mark as completed
+            // and populate pipeline metadata if available
             if let Some(AgentActivityRow::ToolUse {
                 ref mut completed,
                 ref mut status,
                 ref mut last_line,
+                ref mut pipeline,
                 ..
             }) = activity_entries.iter_mut().rev().find(|entry| {
                 matches!(entry, AgentActivityRow::ToolUse { tool_execution_id: exec_id, .. } if exec_id == execution_id)
@@ -684,6 +687,13 @@ pub fn process_activity_event(
                 if last_line.is_none() {
                     *last_line = Some(format!("exit code: {:?}", exit_code));
                 }
+
+                // Populate pipeline metadata from pipeline_status if available
+                // This enables per-segment coloring in the RAN card (green=success, red=failure, gray=skipped)
+                if let Some(statuses) = pipeline_status {
+                    *pipeline = Some(PipelineMeta::from_pipeline_status(statuses));
+                }
+
                 modified = true;
             }
         }
