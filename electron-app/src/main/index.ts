@@ -17,6 +17,13 @@ import {
   getWebuiStatus,
   requestRestartAhWebui,
 } from './ah-webui-subprocess';
+import {
+  getWebuiConfig,
+  getWebuiConfigValue,
+  setWebuiConfigValue,
+  resetWebuiConfig,
+  type WebuiConfig,
+} from './config';
 const { helloFromRust, getPlatform } = guiCore;
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
@@ -111,15 +118,39 @@ function createMainWindow(): void {
   }
 
   // Load the WebUI
-  // Priority: WEBUI_URL env var > ah webui subprocess > fallback error
+  // Priority: WEBUI_URL env var > ah webui subprocess (if autoStart enabled) > waiting page
   const loadWebUI = async () => {
-    let webuiUrl: string;
+    let webuiUrl: string | null = null;
 
     if (process.env.WEBUI_URL) {
       // Development override: use provided URL (e.g., mock server)
       webuiUrl = process.env.WEBUI_URL;
       console.log(`[main] Using WEBUI_URL override: ${webuiUrl}`);
     } else {
+      // Check if autoStart is enabled in config
+      const autoStart = getWebuiConfigValue('autoStart');
+
+      if (!autoStart) {
+        // AutoStart disabled - show waiting page with manual start option
+        console.log('[main] WebUI autoStart is disabled, showing waiting page');
+        if (mainWindow) {
+          mainWindow.loadURL(`data:text/html,
+            <html>
+              <head><title>${APP_NAME}</title></head>
+              <body style="font-family: system-ui; padding: 40px; text-align: center;">
+                <h1>${APP_NAME}</h1>
+                <p>WebUI auto-start is disabled.</p>
+                <p>Use the menu or IPC to start the WebUI manually.</p>
+                <p style="margin-top: 20px; color: #666;">
+                  <em>To enable auto-start, set <code>webui.autoStart: true</code> in config.</em>
+                </p>
+              </body>
+            </html>
+          `);
+        }
+        return;
+      }
+
       // Production: start ah webui subprocess
       try {
         console.log('[main] Starting ah webui subprocess...');
@@ -139,9 +170,9 @@ function createMainWindow(): void {
                 <pre style="text-align: left; background: #f5f5f5; padding: 10px; max-width: 600px; margin: 20px auto; overflow-x: auto;">${error}</pre>
                 <p style="margin-top: 20px;">
                   <strong>Troubleshooting:</strong><br>
-                  • Ensure the app is properly installed<br>
-                  • Check Console.app for detailed error logs<br>
-                  • Try running 'ah webui' from Terminal
+                  - Ensure the app is properly installed<br>
+                  - Check Console.app for detailed error logs<br>
+                  - Try running 'ah webui' from Terminal
                 </p>
               </body>
             </html>
@@ -152,22 +183,24 @@ function createMainWindow(): void {
     }
 
     // Load the WebUI URL
-    mainWindow?.loadURL(webuiUrl).catch(err => {
-      console.error('Failed to load WebUI:', err);
-      if (mainWindow) {
-        mainWindow.loadURL(`data:text/html,
-          <html>
-            <head><title>${APP_NAME} - Error</title></head>
-            <body style="font-family: system-ui; padding: 40px; text-align: center;">
-              <h1>${APP_NAME}</h1>
-              <p style="color: red;">Failed to load WebUI from ${webuiUrl}</p>
-              <p><em>The server started but the page could not be loaded.</em></p>
-              <pre style="text-align: left; background: #f5f5f5; padding: 10px;">${err}</pre>
-            </body>
-          </html>
-        `);
-      }
-    });
+    if (webuiUrl) {
+      mainWindow?.loadURL(webuiUrl).catch(err => {
+        console.error('Failed to load WebUI:', err);
+        if (mainWindow) {
+          mainWindow.loadURL(`data:text/html,
+            <html>
+              <head><title>${APP_NAME} - Error</title></head>
+              <body style="font-family: system-ui; padding: 40px; text-align: center;">
+                <h1>${APP_NAME}</h1>
+                <p style="color: red;">Failed to load WebUI from ${webuiUrl}</p>
+                <p><em>The server started but the page could not be loaded.</em></p>
+                <pre style="text-align: left; background: #f5f5f5; padding: 10px;">${err}</pre>
+              </body>
+            </html>
+          `);
+        }
+      });
+    }
   };
 
   loadWebUI();
@@ -296,6 +329,81 @@ ipcMain.handle('automation-load', async (_evt, url: string) => {
 });
 
 ipcMain.handle('automation-id', () => automationShell.id());
+
+// ============================================================================
+// WebUI Configuration IPC Handlers (M3)
+// ============================================================================
+
+/**
+ * Handle renderer request for complete webui configuration.
+ * Returns all webui settings with defaults applied.
+ */
+ipcMain.handle('webui-config-get', () => {
+  try {
+    return { success: true, config: getWebuiConfig() };
+  } catch (error) {
+    console.error('[main] Failed to get webui config:', error);
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+});
+
+/**
+ * Handle renderer request to get a single webui config value.
+ * @param key - The config key to retrieve
+ */
+ipcMain.handle('webui-config-get-value', (_evt, key: keyof WebuiConfig) => {
+  try {
+    return { success: true, value: getWebuiConfigValue(key) };
+  } catch (error) {
+    console.error(`[main] Failed to get webui config value '${key}':`, error);
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+});
+
+/**
+ * Handle renderer request to set a single webui config value.
+ * @param key - The config key to update
+ * @param value - The new value
+ */
+ipcMain.handle(
+  'webui-config-set-value',
+  <K extends keyof WebuiConfig>(_evt: unknown, key: K, value: WebuiConfig[K]) => {
+    try {
+      setWebuiConfigValue(key, value);
+      console.log(`[main] WebUI config '${key}' set to:`, value);
+      return { success: true };
+    } catch (error) {
+      console.error(`[main] Failed to set webui config value '${key}':`, error);
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  },
+);
+
+/**
+ * Handle renderer request to reset webui config to defaults.
+ */
+ipcMain.handle('webui-config-reset', () => {
+  try {
+    resetWebuiConfig();
+    console.log('[main] WebUI config reset to defaults');
+    return { success: true, config: getWebuiConfig() };
+  } catch (error) {
+    console.error('[main] Failed to reset webui config:', error);
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+});
 
 // ============================================================================
 // WebUI Status IPC Handlers (M2)

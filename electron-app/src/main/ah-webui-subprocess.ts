@@ -17,6 +17,7 @@ import { spawn, ChildProcess } from 'child_process';
 import { join } from 'path';
 import { app } from 'electron';
 import { createServer } from 'net';
+import { getWebuiConfig, DEFAULT_WEBUI_CONFIG } from './config';
 
 // Subprocess state
 let ahProcess: ChildProcess | null = null;
@@ -26,10 +27,47 @@ let webuiPort: number | null = null;
 // Per the spec (Agent-Harbor-GUI.md):
 // - If crash occurs within 10 seconds of start: show error, don't auto-restart
 // - If crash occurs after stable operation (>10s): auto-restart with exponential backoff
-// - Maximum 3 restart attempts before showing persistent error
+// - Maximum restart attempts (configurable) before showing persistent error
 const STABILITY_THRESHOLD_MS = 10000; // 10 seconds - time to consider server "stable"
-const MAX_RESTART_ATTEMPTS = 3;
 const INITIAL_BACKOFF_MS = 1000; // Start with 1 second backoff
+
+// Configuration is read dynamically from electron-store via getWebuiConfig()
+// These helper functions abstract away the config access for cleaner code
+function getMaxRestartAttempts(): number {
+  try {
+    return getWebuiConfig().maxRestartAttempts;
+  } catch {
+    // Fallback if store is not available (e.g., in automation mode)
+    return DEFAULT_WEBUI_CONFIG.maxRestartAttempts;
+  }
+}
+
+function getRestartOnCrash(): boolean {
+  try {
+    return getWebuiConfig().restartOnCrash;
+  } catch {
+    // Fallback if store is not available
+    return DEFAULT_WEBUI_CONFIG.restartOnCrash;
+  }
+}
+
+function getStartupTimeout(): number {
+  try {
+    return getWebuiConfig().startupTimeout;
+  } catch {
+    // Fallback if store is not available
+    return DEFAULT_WEBUI_CONFIG.startupTimeout;
+  }
+}
+
+function getConfiguredPort(): number | null {
+  try {
+    return getWebuiConfig().port;
+  } catch {
+    // Fallback if store is not available
+    return DEFAULT_WEBUI_CONFIG.port;
+  }
+}
 
 let lastStartTime: number | null = null;
 let restartCount = 0;
@@ -176,9 +214,15 @@ export async function startAhWebui(isRestart: boolean = false): Promise<string> 
   }
 
   const ahBinary = getAhBinaryPath();
-  const port = await findAvailablePort();
 
-  console.log(`[ah-webui] Starting subprocess: ${ahBinary} webui --port ${port}`);
+  // Use configured port if set, otherwise find an available port
+  const configuredPort = getConfiguredPort();
+  const port = configuredPort !== null ? configuredPort : await findAvailablePort();
+
+  console.log(
+    `[ah-webui] Starting subprocess: ${ahBinary} webui --port ${port}` +
+      (configuredPort !== null ? ' (fixed port from config)' : ' (random port)'),
+  );
   emitStatusUpdate({ status: 'starting', port });
 
   // Record start time for stability tracking
@@ -218,8 +262,9 @@ export async function startAhWebui(isRestart: boolean = false): Promise<string> 
     handleUnexpectedExit(code, signal);
   });
 
-  // Wait for server to be ready
-  await waitForServer(port);
+  // Wait for server to be ready, using configured timeout
+  const startupTimeout = getStartupTimeout();
+  await waitForServer(port, startupTimeout);
 
   webuiPort = port;
   const url = `http://127.0.0.1:${port}`;
@@ -237,7 +282,8 @@ export async function startAhWebui(isRestart: boolean = false): Promise<string> 
  * Implements the restart policy from Agent-Harbor-GUI.md:
  * - If crash occurs within 10 seconds of start: show error, don't auto-restart
  * - If crash occurs after stable operation (>10s): auto-restart with exponential backoff
- * - Maximum 3 restart attempts before showing persistent error
+ * - Maximum restart attempts (configurable) before showing persistent error
+ * - Auto-restart can be disabled via config (restartOnCrash: false)
  */
 function handleUnexpectedExit(_code: number | null, _signal: NodeJS.Signals | null): void {
   // If we're intentionally stopping, don't attempt restart
@@ -269,19 +315,31 @@ function handleUnexpectedExit(_code: number | null, _signal: NodeJS.Signals | nu
     return;
   }
 
+  // Check if auto-restart is disabled in config
+  const restartOnCrash = getRestartOnCrash();
+  if (!restartOnCrash) {
+    console.log('[ah-webui] Auto-restart disabled in config (restartOnCrash: false)');
+    emitStatusUpdate({
+      status: 'error',
+      error: 'WebUI crashed unexpectedly. Auto-restart is disabled. Please restart manually.',
+    });
+    return;
+  }
+
   // Server was stable before crash, attempt auto-restart with backoff
-  if (restartCount >= MAX_RESTART_ATTEMPTS) {
+  const maxRestartAttempts = getMaxRestartAttempts();
+  if (restartCount >= maxRestartAttempts) {
     console.error(
-      `[ah-webui] Maximum restart attempts (${MAX_RESTART_ATTEMPTS}) reached. ` +
+      `[ah-webui] Maximum restart attempts (${maxRestartAttempts}) reached. ` +
         'Giving up auto-restart.',
     );
     emitStatusUpdate({
       status: 'error',
       error:
-        `WebUI crashed ${MAX_RESTART_ATTEMPTS} times. ` +
+        `WebUI crashed ${maxRestartAttempts} times. ` +
         'Auto-restart disabled. Please restart manually.',
       restartAttempt: restartCount,
-      maxRestartAttempts: MAX_RESTART_ATTEMPTS,
+      maxRestartAttempts: maxRestartAttempts,
     });
     return;
   }
@@ -289,7 +347,7 @@ function handleUnexpectedExit(_code: number | null, _signal: NodeJS.Signals | nu
   // Schedule restart with exponential backoff
   restartCount++;
   console.log(
-    `[ah-webui] Scheduling restart attempt ${restartCount}/${MAX_RESTART_ATTEMPTS} ` +
+    `[ah-webui] Scheduling restart attempt ${restartCount}/${maxRestartAttempts} ` +
       `in ${currentBackoffMs}ms`,
   );
 
@@ -297,7 +355,7 @@ function handleUnexpectedExit(_code: number | null, _signal: NodeJS.Signals | nu
     status: 'restarting',
     error: `WebUI crashed unexpectedly. Restarting in ${Math.round(currentBackoffMs / 1000)}s...`,
     restartAttempt: restartCount,
-    maxRestartAttempts: MAX_RESTART_ATTEMPTS,
+    maxRestartAttempts: maxRestartAttempts,
   });
 
   restartTimerId = setTimeout(() => {
@@ -325,7 +383,7 @@ export function getWebuiStatus(): WebuiStatusUpdate {
     return {
       status: 'restarting',
       restartAttempt: restartCount,
-      maxRestartAttempts: MAX_RESTART_ATTEMPTS,
+      maxRestartAttempts: getMaxRestartAttempts(),
     };
   }
 
@@ -370,7 +428,8 @@ export async function requestRestartAhWebui(): Promise<string> {
  * Called internally after a crash when auto-restart is appropriate.
  */
 async function restartAhWebui(): Promise<void> {
-  console.log(`[ah-webui] Attempting restart (attempt ${restartCount}/${MAX_RESTART_ATTEMPTS})`);
+  const maxRestartAttempts = getMaxRestartAttempts();
+  console.log(`[ah-webui] Attempting restart (attempt ${restartCount}/${maxRestartAttempts})`);
 
   try {
     await startAhWebui(true);
@@ -381,7 +440,7 @@ async function restartAhWebui(): Promise<void> {
       status: 'error',
       error: `Restart failed: ${error instanceof Error ? error.message : String(error)}`,
       restartAttempt: restartCount,
-      maxRestartAttempts: MAX_RESTART_ATTEMPTS,
+      maxRestartAttempts: maxRestartAttempts,
     });
   }
 }
@@ -479,8 +538,17 @@ export const __testUtils = {
   /** Get stability threshold constant */
   getStabilityThresholdMs: () => STABILITY_THRESHOLD_MS,
 
-  /** Get max restart attempts constant */
-  getMaxRestartAttempts: () => MAX_RESTART_ATTEMPTS,
+  /** Get max restart attempts from config (or default) */
+  getMaxRestartAttempts: () => getMaxRestartAttempts(),
+
+  /** Get restart on crash setting from config (or default) */
+  getRestartOnCrash: () => getRestartOnCrash(),
+
+  /** Get startup timeout from config (or default) */
+  getStartupTimeout: () => getStartupTimeout(),
+
+  /** Get configured port from config (or null for random) */
+  getConfiguredPort: () => getConfiguredPort(),
 
   /** Get initial backoff constant */
   getInitialBackoffMs: () => INITIAL_BACKOFF_MS,
@@ -589,19 +657,31 @@ export function __testHandleUnexpectedExit(
     return;
   }
 
+  // Check if auto-restart is disabled in config
+  const restartOnCrash = getRestartOnCrash();
+  if (!restartOnCrash) {
+    console.log('[ah-webui] Auto-restart disabled in config (restartOnCrash: false)');
+    emitStatusUpdate({
+      status: 'error',
+      error: 'WebUI crashed unexpectedly. Auto-restart is disabled. Please restart manually.',
+    });
+    return;
+  }
+
   // Server was stable before crash, attempt auto-restart with backoff
-  if (restartCount >= MAX_RESTART_ATTEMPTS) {
+  const maxRestartAttempts = getMaxRestartAttempts();
+  if (restartCount >= maxRestartAttempts) {
     console.error(
-      `[ah-webui] Maximum restart attempts (${MAX_RESTART_ATTEMPTS}) reached. ` +
+      `[ah-webui] Maximum restart attempts (${maxRestartAttempts}) reached. ` +
         'Giving up auto-restart.',
     );
     emitStatusUpdate({
       status: 'error',
       error:
-        `WebUI crashed ${MAX_RESTART_ATTEMPTS} times. ` +
+        `WebUI crashed ${maxRestartAttempts} times. ` +
         'Auto-restart disabled. Please restart manually.',
       restartAttempt: restartCount,
-      maxRestartAttempts: MAX_RESTART_ATTEMPTS,
+      maxRestartAttempts: maxRestartAttempts,
     });
     return;
   }
@@ -609,7 +689,7 @@ export function __testHandleUnexpectedExit(
   // Schedule restart with exponential backoff
   restartCount++;
   console.log(
-    `[ah-webui] Scheduling restart attempt ${restartCount}/${MAX_RESTART_ATTEMPTS} ` +
+    `[ah-webui] Scheduling restart attempt ${restartCount}/${maxRestartAttempts} ` +
       `in ${currentBackoffMs}ms`,
   );
 
@@ -617,7 +697,7 @@ export function __testHandleUnexpectedExit(
     status: 'restarting',
     error: `WebUI crashed unexpectedly. Restarting in ${Math.round(currentBackoffMs / 1000)}s...`,
     restartAttempt: restartCount,
-    maxRestartAttempts: MAX_RESTART_ATTEMPTS,
+    maxRestartAttempts: maxRestartAttempts,
   });
 
   restartTimerId = setTimeout(() => {
