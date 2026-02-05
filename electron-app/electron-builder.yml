@@ -18,6 +18,7 @@ files:
 
 # macOS configuration
 mac:
+  icon: assets/icon.icns
   category: public.app-category.developer-tools
   target:
     - target: dmg
