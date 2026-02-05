@@ -2,14 +2,14 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Address M3 tmux mouse/scroll ergonomics; investigate branch/path selectors; investigate GPT-5.2 task launch flakiness.
+  :next_steps: Finish M4 coverage for stop/clear lifecycle + step-in/out navigation; address M3 tmux mouse/scroll ergonomics; investigate Codex default launch flakiness and subscription/account errors.
   :last_updated: 2026-02-05
-  :current_milestone: M3
+  :current_milestone: M4
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Make the TUI dashboard more usable by default (2x2 larger task grid, clear reprompt cues, meaningful task names, and a strong default arena model combo).
+  :initiative_goals: Make the TUI dashboard a daily-driver for cycling between 3-4 long-horizon tasks across repos (clear readiness cues, reliable selectors, smooth step-in/out navigation, robust stop/clear lifecycle, and strong default arena pairing).
   :related_specs: [[file:TUI-Dashboard-MVP.md][TUI-Dashboard-MVP.md]], [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Task-Entry-TUI-PRD.md][Task-Entry-TUI-PRD.md]], [[file:TUI-Keyboard-Shortcuts.md][TUI-Keyboard-Shortcuts.md]], [[file:Testing-TUI-with-Ratatui-TestBackend.md][Testing-TUI-with-Ratatui-TestBackend.md]]
   :END:
 
@@ -124,3 +124,67 @@
     - [ ] Identify which tmux options / terminal modes interfere with scrollback vs. mouse capture.
     - [ ] Add a documented toggle (and/or runtime hint) for switching between mouse capture and text selection.
     - [ ] Investigate click hit-test latency in the dashboard and add regression coverage if possible.
+
+** M4: Daily-driver workflow verification matrix
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] Repository selector accepts a typed existing directory path.
+    - [ ] Repository selector supports enumerated repos (non-empty list) and applies selection.
+    - [x] Branch selector populates for the selected repository (background load).
+    - [ ] Branch selector supports typing a branch name.
+    - [ ] Model selector supports multi-agent and arena selection; arena opponent must be a different provider.
+    - [ ] Stepping into an existing task focuses the correct session pane(s); returning to dashboard preserves selection.
+    - [ ] Stop transitions to Clear when a task reaches a terminal state (Completed/Failed/Cancelled/Stopped); Clear removes the task card.
+    - [ ] Arena mode: both panes are visible, and “keep left/right” actions are clickable.
+
+*** Verification
+    - test_name: test_dashboard_completed_task_renders_clear_action
+      description: Render snapshot contains a terminal-state task card with the Clear action (regression for Stop→Clear UI).
+      file: crates/ah-tui/tests/dashboard_grid_render.rs
+      status: passing
+
+    - test_name: test_repository_modal_accepts_existing_directory_path
+      description: Repository search modal accepts a typed existing directory path and applies it to the draft card.
+      file: crates/ah-tui/tests/dashboard_selectors_tests.rs
+      status: passing
+
+    - test_name: test_repository_modal_rejects_missing_directory_path
+      description: Repository search modal rejects a typed non-existent directory path with an actionable error message.
+      file: crates/ah-tui/tests/dashboard_selectors_tests.rs
+      status: passing
+
+    - test_name: test_branch_modal_populates_after_background_load
+      description: Opening the branch modal triggers a background branch load for the selected repo and populates modal options when the load completes.
+      file: crates/ah-tui/tests/dashboard_selectors_tests.rs
+      status: passing
+
+    - test_name: verify_daily_driver_multi_task_cycle_3_to_4_tasks
+      description: Manual workflow verification of cycling focus between 3–4 tasks across different repos, stepping into tasks, sending prompts, and returning to the dashboard without losing state.
+      status: pending
+
+    - test_name: verify_arena_launch_and_keep_actions
+      description: Manual workflow verification of launching arena tasks, observing both panes, and using keep-left/keep-right without UI glitches.
+      status: pending
+
+    - test_name: verify_stop_clear_and_task_completion_transitions
+      description: Manual verification that stopping a running task and natural completion both produce a terminal state and show Clear (not Stop), and that Clear removes the card.
+      status: pending
+
+    - test_name: verify_repo_branch_model_selectors
+      description: Manual verification that repository/branch/model selectors are non-empty, searchable, and apply correctly (including custom path + typed branch).
+      status: pending
+
+    - test_name: verify_zoom_navigation_copy_paste_tmux
+      description: Manual verification of tmux zoom/unzoom, scrollback/copy-mode selection, and consistent mouse click responsiveness while running the dashboard.
+      status: pending
+
+    - test_name: verify_codex_and_claude_subscription_auth
+      description: Manual verification that Codex and Claude sessions can authenticate to the user's existing subscriptions and successfully answer a simple prompt.
+      status: pending
+
+    - test_name: verify_default_codex_launch_reliability_10x
+      description: Manual stress check that repeatedly launching tasks with the default Codex model succeeds reliably (no every-other-run failures).
+      status: pending
