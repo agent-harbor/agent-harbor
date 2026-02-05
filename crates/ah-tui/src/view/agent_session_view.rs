@@ -906,19 +906,25 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
         AgentActivityRow::UserInput {
             author,
             content,
+            input_type,
             confirmed,
             timestamp: _timestamp,
         } => {
+            // Generate the title based on author and input type:
+            // - Current user (author == "you"/"YOU"): "YOU WROTE" or "YOU SAID"
+            // - Collaborative user: "JOHN WROTE" or "JOHN SAID"
+            let verb = input_type.verb();
             let label = if author.eq_ignore_ascii_case("you") {
-                "YOU WROTE".to_string()
+                format!("YOU {}", verb)
             } else {
-                format!("{} WROTE", author.to_ascii_uppercase())
+                format!("{} {}", author.to_ascii_uppercase(), verb)
             };
 
             let segments: Vec<ControlSegment> = vec!["❐".into(), "▼".into(), "14:22".into()];
 
             // Place spinner inside the card body (lower-right) instead of control box.
-            let display_content = if !confirmed {
+            // For unconfirmed input, show a spinner indicator to reflect optimistic UI state.
+            let display_content = if !*confirmed {
                 if let Some(spinner) = theme.spinners.get("awaiting_confirmation") {
                     let frame = spinner.current_frame(std::time::Duration::ZERO);
                     format!("{content}  {}", frame.text)

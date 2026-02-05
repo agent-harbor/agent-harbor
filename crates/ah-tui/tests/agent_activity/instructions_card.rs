@@ -43,7 +43,7 @@ use ah_core::SessionEvent;
 use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::{AgentSessionViewModel, FocusArea};
-use ah_tui::view_model::task_execution::AgentActivityRow;
+use ah_tui::view_model::task_execution::{AgentActivityRow, InputType};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Modifier;
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
@@ -489,6 +489,7 @@ fn test_submit_creates_unconfirmed_user_input() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Test".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -524,6 +525,7 @@ fn test_submit_unconfirmed_shows_spinner() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Test instructions".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -552,6 +554,7 @@ fn test_submit_user_input_label() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Help me with this".into(),
+        input_type: InputType::Text,
         confirmed: true,
         timestamp: std::time::Instant::now(),
     });
@@ -645,6 +648,7 @@ fn test_submit_complete_workflow() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: content.clone(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -697,6 +701,7 @@ fn test_server_ack_confirms_user_input() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Fix the bug".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -740,6 +745,7 @@ fn test_server_ack_fuzzy_matching() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Fix the authentication bug".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -774,6 +780,7 @@ fn test_server_ack_removes_spinner() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Confirmed instruction".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -948,6 +955,7 @@ fn test_complete_submission_lifecycle() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: typed_content.clone(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -1034,6 +1042,7 @@ fn test_multiple_sequential_submissions() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "First instruction".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -1054,6 +1063,7 @@ fn test_multiple_sequential_submissions() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Second instruction".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -1129,6 +1139,7 @@ fn test_instructions_unconfirmed_snapshot() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Test the new feature".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -1145,6 +1156,7 @@ fn test_instructions_confirmed_snapshot() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Test the new feature".into(),
+        input_type: InputType::Text,
         confirmed: true,
         timestamp: std::time::Instant::now(),
     });
@@ -1297,6 +1309,7 @@ fn test_instructions_card_optimistic_submit() {
     vm.push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Test".into(),
+        input_type: InputType::Text,
         confirmed: false, // Unconfirmed - should show spinner indicator
         timestamp: std::time::Instant::now(),
     });

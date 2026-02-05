@@ -76,6 +76,7 @@ fn renders_interleaved_events_and_user_input() {
         ah_tui::view_model::task_execution::AgentActivityRow::UserInput {
             author: "You".into(),
             content: "Hello".into(),
+            input_type: ah_tui::view_model::task_execution::InputType::Text,
             confirmed: false,
             timestamp: std::time::Instant::now(),
         },
