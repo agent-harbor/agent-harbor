@@ -401,13 +401,16 @@ jobs:
           xcrun stapler staple "AgentHarbor-${VERSION}.dmg"
 
       # Verify the signed and notarized DMG passes Gatekeeper assessment.
+      # This runs comprehensive checks:
+      #   - Code signature validity (codesign --verify)
+      #   - Notarization ticket stapling (stapler validate)
+      #   - Gatekeeper acceptance (spctl --assess)
+      #   - Correct entitlements for FSKit extension
       - name: Verify Signatures
         if: ${{ !inputs.dry_run }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          xcrun stapler validate "AgentHarbor-${VERSION}.dmg"
-          spctl --assess --type open --context context:primary-signature \
-              --verbose "AgentHarbor-${VERSION}.dmg"
+          ./scripts/verify-macos-signing.sh "AgentHarbor-${VERSION}.dmg"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
