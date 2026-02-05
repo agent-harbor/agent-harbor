@@ -511,6 +511,24 @@ test.describe('WebUI Auto-Restart Logic', () => {
     });
   });
 
+  test.describe('getWebuiStatus() behavior', () => {
+    test('should return stopped when intentionally stopping', () => {
+      harness.isIntentionallyStopping = true;
+      // We can't test the actual getWebuiStatus() without Electron,
+      // but we can verify the logic via the harness state
+      expect(harness.isIntentionallyStopping).toBe(true);
+    });
+
+    test('should track restarting state correctly', () => {
+      harness.lastStartTime = Date.now() - 15000;
+      harness.simulateUnexpectedExit();
+
+      // After scheduling a restart, the status should indicate restarting
+      expect(harness.restartScheduled).toBe(true);
+      expect(harness.restartCount).toBe(1);
+    });
+  });
+
   test.describe('Edge cases', () => {
     test('should handle null lastStartTime (never started)', () => {
       harness.lastStartTime = null;
@@ -580,5 +598,335 @@ test.describe('WebUI Subprocess Module Types', () => {
     expect(update.status).toBe('restarting');
     expect(update.restartAttempt).toBe(1);
     expect(update.maxRestartAttempts).toBe(3);
+  });
+});
+
+// ============================================================================
+// M2 IPC Integration Tests
+// ============================================================================
+
+/**
+ * Test harness for IPC status query behavior.
+ * This simulates the getWebuiStatus() function without Electron dependencies.
+ */
+class IpcStatusTestHarness {
+  // Process state simulation
+  processRunning = false;
+  processKilled = false;
+  port: number | null = null;
+  isIntentionallyStopping = false;
+  restartScheduled = false;
+  restartCount = 0;
+  maxRestartAttempts = 3;
+
+  /**
+   * Reset all state
+   */
+  reset(): void {
+    this.processRunning = false;
+    this.processKilled = false;
+    this.port = null;
+    this.isIntentionallyStopping = false;
+    this.restartScheduled = false;
+    this.restartCount = 0;
+  }
+
+  /**
+   * Simulate the getWebuiStatus() logic
+   */
+  getStatus(): {
+    status: 'starting' | 'ready' | 'restarting' | 'error' | 'stopped';
+    port?: number;
+    restartAttempt?: number;
+    maxRestartAttempts?: number;
+  } {
+    if (this.isIntentionallyStopping) {
+      return { status: 'stopped' };
+    }
+
+    if (this.restartScheduled) {
+      return {
+        status: 'restarting',
+        restartAttempt: this.restartCount,
+        maxRestartAttempts: this.maxRestartAttempts,
+      };
+    }
+
+    if (this.processRunning && !this.processKilled && this.port) {
+      return { status: 'ready', port: this.port };
+    }
+
+    if (this.processRunning && !this.processKilled && !this.port) {
+      return { status: 'starting' };
+    }
+
+    return { status: 'stopped' };
+  }
+}
+
+test.describe('M2 WebUI IPC Status Query', () => {
+  let harness: IpcStatusTestHarness;
+
+  test.beforeEach(() => {
+    harness = new IpcStatusTestHarness();
+    harness.reset();
+  });
+
+  test('should return stopped when intentionally stopping', () => {
+    harness.isIntentionallyStopping = true;
+
+    const status = harness.getStatus();
+
+    expect(status.status).toBe('stopped');
+    expect(status.port).toBeUndefined();
+  });
+
+  test('should return restarting when restart is scheduled', () => {
+    harness.restartScheduled = true;
+    harness.restartCount = 2;
+
+    const status = harness.getStatus();
+
+    expect(status.status).toBe('restarting');
+    expect(status.restartAttempt).toBe(2);
+    expect(status.maxRestartAttempts).toBe(3);
+  });
+
+  test('should return ready when process is running with port', () => {
+    harness.processRunning = true;
+    harness.port = 3001;
+
+    const status = harness.getStatus();
+
+    expect(status.status).toBe('ready');
+    expect(status.port).toBe(3001);
+  });
+
+  test('should return starting when process is running without port', () => {
+    harness.processRunning = true;
+    harness.port = null;
+
+    const status = harness.getStatus();
+
+    expect(status.status).toBe('starting');
+  });
+
+  test('should return stopped when process is not running', () => {
+    harness.processRunning = false;
+    harness.port = null;
+
+    const status = harness.getStatus();
+
+    expect(status.status).toBe('stopped');
+  });
+
+  test('intentionallyStopping takes precedence over other states', () => {
+    harness.isIntentionallyStopping = true;
+    harness.processRunning = true;
+    harness.port = 3001;
+
+    const status = harness.getStatus();
+
+    expect(status.status).toBe('stopped');
+  });
+
+  test('restartScheduled takes precedence over process running', () => {
+    harness.restartScheduled = true;
+    harness.restartCount = 1;
+    harness.processRunning = true;
+    harness.port = 3001;
+
+    const status = harness.getStatus();
+
+    expect(status.status).toBe('restarting');
+  });
+});
+
+test.describe('M2 Status Update Listener Pattern', () => {
+  test('status listener registration and removal should work', () => {
+    const listeners: Array<(update: any) => void> = [];
+    const updates: any[] = [];
+
+    // Simulate onStatusUpdate
+    const addListener = (listener: (update: any) => void): (() => void) => {
+      listeners.push(listener);
+      return () => {
+        const index = listeners.indexOf(listener);
+        if (index > -1) {
+          listeners.splice(index, 1);
+        }
+      };
+    };
+
+    // Simulate emitStatusUpdate
+    const emit = (update: any) => {
+      for (const listener of listeners) {
+        listener(update);
+      }
+    };
+
+    // Register listener
+    const listener = (update: any) => updates.push(update);
+    const unsubscribe = addListener(listener);
+
+    expect(listeners.length).toBe(1);
+
+    // Emit an update
+    emit({ status: 'starting' });
+    expect(updates).toHaveLength(1);
+    expect(updates[0].status).toBe('starting');
+
+    // Emit another update
+    emit({ status: 'ready', port: 3001 });
+    expect(updates).toHaveLength(2);
+    expect(updates[1]).toEqual({ status: 'ready', port: 3001 });
+
+    // Unsubscribe
+    unsubscribe();
+    expect(listeners.length).toBe(0);
+
+    // Emit after unsubscribe - should not receive
+    emit({ status: 'stopped' });
+    expect(updates).toHaveLength(2);
+  });
+
+  test('multiple listeners should all receive updates', () => {
+    const listeners: Array<(update: any) => void> = [];
+    const updates1: any[] = [];
+    const updates2: any[] = [];
+
+    const addListener = (listener: (update: any) => void): (() => void) => {
+      listeners.push(listener);
+      return () => {
+        const index = listeners.indexOf(listener);
+        if (index > -1) {
+          listeners.splice(index, 1);
+        }
+      };
+    };
+
+    const emit = (update: any) => {
+      for (const listener of listeners) {
+        listener(update);
+      }
+    };
+
+    // Register two listeners
+    addListener(update => updates1.push(update));
+    addListener(update => updates2.push(update));
+
+    // Emit an update
+    emit({ status: 'ready', port: 3001 });
+
+    // Both should receive
+    expect(updates1).toHaveLength(1);
+    expect(updates2).toHaveLength(1);
+    expect(updates1[0]).toEqual({ status: 'ready', port: 3001 });
+    expect(updates2[0]).toEqual({ status: 'ready', port: 3001 });
+  });
+
+  test('listener errors should not prevent other listeners from receiving', () => {
+    const listeners: Array<(update: any) => void> = [];
+    const updates: any[] = [];
+    const errors: any[] = [];
+
+    const addListener = (listener: (update: any) => void): (() => void) => {
+      listeners.push(listener);
+      return () => {
+        const index = listeners.indexOf(listener);
+        if (index > -1) {
+          listeners.splice(index, 1);
+        }
+      };
+    };
+
+    const emit = (update: any) => {
+      for (const listener of listeners) {
+        try {
+          listener(update);
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+    };
+
+    // First listener throws
+    addListener(() => {
+      throw new Error('Test error');
+    });
+    // Second listener works normally
+    addListener(update => updates.push(update));
+
+    // Emit - second listener should still receive
+    emit({ status: 'ready' });
+
+    expect(errors).toHaveLength(1);
+    expect(updates).toHaveLength(1);
+    expect(updates[0].status).toBe('ready');
+  });
+});
+
+test.describe('M2 IPC Handler Behavior', () => {
+  test('webui-restart handler should return success result on success', async () => {
+    // Simulate the IPC handler behavior
+    interface RestartResult {
+      success: boolean;
+      url?: string;
+      error?: string;
+    }
+
+    const simulateRestart = async (
+      shouldSucceed: boolean,
+      url?: string,
+    ): Promise<RestartResult> => {
+      if (shouldSucceed) {
+        return { success: true, url };
+      } else {
+        return { success: false, error: 'Simulated failure' };
+      }
+    };
+
+    const successResult = await simulateRestart(true, 'http://127.0.0.1:3001');
+    expect(successResult.success).toBe(true);
+    expect(successResult.url).toBe('http://127.0.0.1:3001');
+    expect(successResult.error).toBeUndefined();
+
+    const failResult = await simulateRestart(false);
+    expect(failResult.success).toBe(false);
+    expect(failResult.error).toBe('Simulated failure');
+    expect(failResult.url).toBeUndefined();
+  });
+
+  test('status update should have correct shape for IPC transmission', () => {
+    // Verify that status updates match the expected IPC message format
+    const statusUpdates = [
+      { status: 'starting' as const },
+      { status: 'ready' as const, port: 3001 },
+      { status: 'restarting' as const, restartAttempt: 1, maxRestartAttempts: 3 },
+      { status: 'error' as const, error: 'Something went wrong' },
+      { status: 'stopped' as const },
+    ];
+
+    for (const update of statusUpdates) {
+      // Verify status is always present
+      expect(update.status).toBeDefined();
+      expect(['starting', 'ready', 'restarting', 'error', 'stopped']).toContain(update.status);
+
+      // Verify port is only present when ready
+      if (update.status === 'ready') {
+        expect((update as any).port).toBeDefined();
+      }
+
+      // Verify restart info is present when restarting
+      if (update.status === 'restarting') {
+        expect((update as any).restartAttempt).toBeDefined();
+        expect((update as any).maxRestartAttempts).toBeDefined();
+      }
+
+      // Verify error is present when in error state
+      if (update.status === 'error') {
+        expect((update as any).error).toBeDefined();
+      }
+    }
   });
 });

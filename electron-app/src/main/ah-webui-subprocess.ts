@@ -310,6 +310,62 @@ function handleUnexpectedExit(_code: number | null, _signal: NodeJS.Signals | nu
 }
 
 /**
+ * Get the current WebUI status.
+ * This is used by the IPC handler to respond to status requests from the renderer.
+ *
+ * @returns The current status including port if running, or error if applicable
+ */
+export function getWebuiStatus(): WebuiStatusUpdate {
+  if (isIntentionallyStopping) {
+    return { status: 'stopped' };
+  }
+
+  if (restartTimerId !== null) {
+    // A restart is scheduled
+    return {
+      status: 'restarting',
+      restartAttempt: restartCount,
+      maxRestartAttempts: MAX_RESTART_ATTEMPTS,
+    };
+  }
+
+  if (ahProcess && !ahProcess.killed && webuiPort) {
+    return { status: 'ready', port: webuiPort };
+  }
+
+  if (ahProcess && !ahProcess.killed && !webuiPort) {
+    // Process is running but not ready yet
+    return { status: 'starting' };
+  }
+
+  // Process is not running
+  return { status: 'stopped' };
+}
+
+/**
+ * Manually restart the webui subprocess.
+ * This is called via IPC from the renderer when user requests a restart.
+ * It resets the restart state and starts fresh.
+ *
+ * @returns Promise resolving to the new WebUI URL, or rejecting on error
+ */
+export async function requestRestartAhWebui(): Promise<string> {
+  console.log('[ah-webui] Manual restart requested');
+
+  // Stop the current process if running
+  stopAhWebui();
+
+  // Reset restart state for a fresh start
+  resetRestartState();
+
+  // Clear intentional stop flag since this is a new explicit start
+  isIntentionallyStopping = false;
+
+  // Start fresh
+  return startAhWebui(false);
+}
+
+/**
  * Attempt to restart the webui subprocess.
  * Called internally after a crash when auto-restart is appropriate.
  */

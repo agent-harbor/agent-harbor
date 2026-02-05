@@ -32,6 +32,41 @@ contextBridge.exposeInMainWorld('electronAPI', {
   automationLoad: (url: string) => ipcRenderer.invoke('automation-load', url),
   automationId: () => ipcRenderer.invoke('automation-id'),
 
+  // WebUI status IPC (M2)
+  /**
+   * Request the current webui status from the main process.
+   * @returns Promise resolving to the current WebuiStatusUpdate
+   */
+  requestWebuiStatus: () => ipcRenderer.invoke('webui-status-request'),
+
+  /**
+   * Request a restart of the webui subprocess.
+   * @returns Promise resolving to { success: true, url: string } or { success: false, error: string }
+   */
+  requestWebuiRestart: () => ipcRenderer.invoke('webui-restart'),
+
+  /**
+   * Register a callback for webui status updates.
+   * @param callback Function called with WebuiStatusUpdate when status changes
+   * @returns Cleanup function to remove the listener
+   */
+  onWebuiStatusUpdate: (
+    callback: (update: {
+      status: 'starting' | 'ready' | 'restarting' | 'error' | 'stopped';
+      port?: number;
+      error?: string;
+      restartAttempt?: number;
+      maxRestartAttempts?: number;
+    }) => void,
+  ): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, update: any) => callback(update);
+    ipcRenderer.on('webui-status-update', handler);
+    // Return cleanup function
+    return () => {
+      ipcRenderer.removeListener('webui-status-update', handler);
+    };
+  },
+
   // IPC communication channel (for future WebUI integration)
   send: (channel: string, data: any) => {
     // Whitelist of allowed channels
@@ -78,6 +113,28 @@ contextBridge.exposeInMainWorld('electronAPI', {
 });
 
 // Type definitions for the exposed API (for TypeScript consumers)
+
+/**
+ * WebUI status update type matching the main process WebuiStatusUpdate interface.
+ * Duplicated here for type safety in the renderer process.
+ */
+export interface WebuiStatusUpdate {
+  status: 'starting' | 'ready' | 'restarting' | 'error' | 'stopped';
+  port?: number;
+  error?: string;
+  restartAttempt?: number;
+  maxRestartAttempts?: number;
+}
+
+/**
+ * Result of the webui restart request.
+ */
+export interface WebuiRestartResult {
+  success: boolean;
+  url?: string;
+  error?: string;
+}
+
 declare global {
   interface Window {
     electronAPI: {
@@ -95,6 +152,11 @@ declare global {
       }) => Promise<number | null>;
       automationLoad: (url: string) => Promise<void>;
       automationId: () => Promise<number | null>;
+      // WebUI status IPC (M2)
+      requestWebuiStatus: () => Promise<WebuiStatusUpdate>;
+      requestWebuiRestart: () => Promise<WebuiRestartResult>;
+      onWebuiStatusUpdate: (callback: (update: WebuiStatusUpdate) => void) => () => void;
+      // Legacy IPC communication channel
       send: (channel: string, data: any) => void;
       receive: (channel: string, func: (...args: any[]) => void) => void;
       removeAllListeners: (channel: string) => void;
