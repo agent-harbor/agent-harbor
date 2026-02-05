@@ -68,15 +68,15 @@ REPO_BASEURL="https://yum.agent-harbor.com"
 
 # Color output helpers (disabled in CI or when not a tty)
 if [[ -t 1 ]] && [[ "${CI:-}" != "true" ]]; then
-    RED='\033[0;31m'
-    GREEN='\033[0;32m'
-    YELLOW='\033[1;33m'
-    NC='\033[0m' # No Color
+  RED='\033[0;31m'
+  GREEN='\033[0;32m'
+  YELLOW='\033[1;33m'
+  NC='\033[0m' # No Color
 else
-    RED=''
-    GREEN=''
-    YELLOW=''
-    NC=''
+  RED=''
+  GREEN=''
+  YELLOW=''
+  NC=''
 fi
 
 log_info() { echo -e "${GREEN}[INFO]${NC} $*"; }
@@ -84,7 +84,7 @@ log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
 usage() {
-    cat <<EOF
+  cat <<EOF
 Usage: $0 [OPTIONS]
 
 Build a YUM/DNF repository from .rpm packages.
@@ -107,75 +107,75 @@ EOF
 
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
-    case $1 in
-        -i|--input-dir)
-            INPUT_DIR="$2"
-            shift 2
-            ;;
-        -o|--output-dir)
-            OUTPUT_DIR="$2"
-            shift 2
-            ;;
-        -k|--gpg-key-id)
-            GPG_KEY_ID="$2"
-            shift 2
-            ;;
-        --skip-signing)
-            SKIP_SIGNING=true
-            shift
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        *)
-            log_error "Unknown option: $1"
-            usage
-            exit 1
-            ;;
-    esac
+  case $1 in
+  -i | --input-dir)
+    INPUT_DIR="$2"
+    shift 2
+    ;;
+  -o | --output-dir)
+    OUTPUT_DIR="$2"
+    shift 2
+    ;;
+  -k | --gpg-key-id)
+    GPG_KEY_ID="$2"
+    shift 2
+    ;;
+  --skip-signing)
+    SKIP_SIGNING=true
+    shift
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    log_error "Unknown option: $1"
+    usage
+    exit 1
+    ;;
+  esac
 done
 
 # Validate input directory
 if [[ ! -d "${INPUT_DIR}" ]]; then
-    log_error "Input directory does not exist: ${INPUT_DIR}"
-    exit 1
+  log_error "Input directory does not exist: ${INPUT_DIR}"
+  exit 1
 fi
 
 # Find .rpm files
 RPM_FILES=()
 while IFS= read -r -d '' file; do
-    RPM_FILES+=("$file")
+  RPM_FILES+=("$file")
 done < <(find "${INPUT_DIR}" -maxdepth 1 -name "*.rpm" -type f -print0 2>/dev/null)
 
 if [[ ${#RPM_FILES[@]} -eq 0 ]]; then
-    log_error "No .rpm files found in ${INPUT_DIR}"
-    exit 1
+  log_error "No .rpm files found in ${INPUT_DIR}"
+  exit 1
 fi
 
 log_info "Found ${#RPM_FILES[@]} .rpm file(s) in ${INPUT_DIR}"
 
 # Validate GPG key if signing is enabled
 if [[ "${SKIP_SIGNING}" == "false" ]]; then
-    if [[ -z "${GPG_KEY_ID}" ]]; then
-        log_error "GPG_KEY_ID not set. Either set the environment variable, use --gpg-key-id, or use --skip-signing"
-        exit 1
-    fi
+  if [[ -z "${GPG_KEY_ID}" ]]; then
+    log_error "GPG_KEY_ID not set. Either set the environment variable, use --gpg-key-id, or use --skip-signing"
+    exit 1
+  fi
 
-    # Verify the GPG key exists
-    if ! gpg --list-keys "${GPG_KEY_ID}" >/dev/null 2>&1; then
-        log_error "GPG key not found in keyring: ${GPG_KEY_ID}"
-        log_error "Available keys:"
-        gpg --list-keys --keyid-format long 2>/dev/null | grep -E "^pub|^uid" || true
-        exit 1
-    fi
-    log_info "Using GPG key: ${GPG_KEY_ID}"
+  # Verify the GPG key exists
+  if ! gpg --list-keys "${GPG_KEY_ID}" >/dev/null 2>&1; then
+    log_error "GPG key not found in keyring: ${GPG_KEY_ID}"
+    log_error "Available keys:"
+    gpg --list-keys --keyid-format long 2>/dev/null | grep -E "^pub|^uid" || true
+    exit 1
+  fi
+  log_info "Using GPG key: ${GPG_KEY_ID}"
 fi
 
 # Check for createrepo_c
 if ! command -v createrepo_c >/dev/null 2>&1; then
-    log_error "createrepo_c not found. Please install it or enter the Nix dev shell."
-    exit 1
+  log_error "createrepo_c not found. Please install it or enter the Nix dev shell."
+  exit 1
 fi
 
 # Create output directory structure
@@ -185,8 +185,8 @@ mkdir -p "${OUTPUT_DIR}/packages"
 # Copy RPM files to the repository
 log_info "Copying packages to repository..."
 for rpm_file in "${RPM_FILES[@]}"; do
-    log_info "  Copying: $(basename "${rpm_file}")"
-    cp "${rpm_file}" "${OUTPUT_DIR}/packages/"
+  log_info "  Copying: $(basename "${rpm_file}")"
+  cp "${rpm_file}" "${OUTPUT_DIR}/packages/"
 done
 
 # Generate repository metadata with createrepo_c
@@ -196,35 +196,35 @@ done
 #   --workers: Use multiple workers for faster processing
 log_info "Generating repository metadata with createrepo_c..."
 createrepo_c \
-    --database \
-    --workers 4 \
-    --verbose \
-    "${OUTPUT_DIR}"
+  --database \
+  --workers 4 \
+  --verbose \
+  "${OUTPUT_DIR}"
 
 # Sign the repository metadata
 if [[ "${SKIP_SIGNING}" == "false" ]]; then
-    log_info "Signing repository metadata (repomd.xml)..."
+  log_info "Signing repository metadata (repomd.xml)..."
 
-    # Sign repomd.xml with detached ASCII-armored signature
-    # This is the standard way to sign YUM/DNF repositories
-    # DNF verifies this signature when repo_gpgcheck=1
-    gpg --batch --yes \
-        --default-key "${GPG_KEY_ID}" \
-        --detach-sign \
-        --armor \
-        --output "${OUTPUT_DIR}/repodata/repomd.xml.asc" \
-        "${OUTPUT_DIR}/repodata/repomd.xml"
+  # Sign repomd.xml with detached ASCII-armored signature
+  # This is the standard way to sign YUM/DNF repositories
+  # DNF verifies this signature when repo_gpgcheck=1
+  gpg --batch --yes \
+    --default-key "${GPG_KEY_ID}" \
+    --detach-sign \
+    --armor \
+    --output "${OUTPUT_DIR}/repodata/repomd.xml.asc" \
+    "${OUTPUT_DIR}/repodata/repomd.xml"
 
-    log_info "Repository metadata signed successfully"
+  log_info "Repository metadata signed successfully"
 
-    # Export the public GPG key
-    log_info "Exporting public GPG key to ${OUTPUT_DIR}/gpg-key.asc"
-    gpg --armor --export "${GPG_KEY_ID}" > "${OUTPUT_DIR}/gpg-key.asc"
+  # Export the public GPG key
+  log_info "Exporting public GPG key to ${OUTPUT_DIR}/gpg-key.asc"
+  gpg --armor --export "${GPG_KEY_ID}" >"${OUTPUT_DIR}/gpg-key.asc"
 fi
 
 # Create a .repo file for easy repository configuration
 # Users can copy this to /etc/yum.repos.d/
-cat > "${OUTPUT_DIR}/${REPO_NAME}.repo" <<EOF
+cat >"${OUTPUT_DIR}/${REPO_NAME}.repo" <<EOF
 # Agent Harbor YUM Repository
 # Copy this file to /etc/yum.repos.d/agent-harbor.repo
 #
@@ -243,7 +243,7 @@ type=rpm-md
 EOF
 
 # Create a README for the repository
-cat > "${OUTPUT_DIR}/README.md" <<'EOF'
+cat >"${OUTPUT_DIR}/README.md" <<'EOF'
 # Agent Harbor YUM/DNF Repository
 
 This is the official YUM/DNF repository for Agent Harbor.
@@ -346,12 +346,12 @@ find "${OUTPUT_DIR}" -type f \( -name "*.rpm" -o -name "repomd.xml*" -o -name "*
 echo ""
 
 if [[ "${SKIP_SIGNING}" == "true" ]]; then
-    log_warn "Repository was built WITHOUT GPG signing (--skip-signing)"
-    log_warn "This is suitable for local testing only."
+  log_warn "Repository was built WITHOUT GPG signing (--skip-signing)"
+  log_warn "This is suitable for local testing only."
 else
-    echo "GPG signing: Enabled (${GPG_KEY_ID})"
-    echo "Public key: ${OUTPUT_DIR}/gpg-key.asc"
-    echo "Repo config: ${OUTPUT_DIR}/${REPO_NAME}.repo"
+  echo "GPG signing: Enabled (${GPG_KEY_ID})"
+  echo "Public key: ${OUTPUT_DIR}/gpg-key.asc"
+  echo "Repo config: ${OUTPUT_DIR}/${REPO_NAME}.repo"
 fi
 
 echo ""

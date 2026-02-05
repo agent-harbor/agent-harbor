@@ -10,6 +10,7 @@ This directory contains assets for the macOS DMG installer appearance.
 ## Background Image Requirements
 
 The background image should:
+
 - Be 600x400 pixels (matching `DMG_WINDOW_WIDTH` and `DMG_WINDOW_HEIGHT` in build-dmg.sh)
 - Include a visual indication of where to drag the app (left side) and Applications folder (right side)
 - Use a clean, professional design consistent with Agent Harbor branding

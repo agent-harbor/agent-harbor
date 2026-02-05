@@ -13,6 +13,7 @@ curl -fsSL https://install.agentharbor.io | sh
 ```
 
 This script automatically:
+
 - Detects your Linux distribution
 - Adds the appropriate package repository (APT or YUM)
 - Installs the GPG signing key
@@ -32,7 +33,8 @@ curl -fsSL https://install.agentharbor.io | sh -s -- --help
 ```
 
 **Supported distributions:**
-- Ubuntu 22.04+, Debian 11+, Pop!_OS, Linux Mint
+
+- Ubuntu 22.04+, Debian 11+, Pop!\_OS, Linux Mint
 - Fedora 39+, RHEL 8+, CentOS Stream, Rocky Linux, AlmaLinux
 - Amazon Linux 2023
 
@@ -76,10 +78,10 @@ sudo dnf install agent-harbor
 
 ## Repository URLs
 
-| Repository | URL | Purpose |
-|------------|-----|---------|
-| APT | `https://apt.agent-harbor.com` | Debian/Ubuntu packages |
-| YUM | `https://yum.agent-harbor.com` | Fedora/RHEL/CentOS packages |
+| Repository | URL                            | Purpose                     |
+| ---------- | ------------------------------ | --------------------------- |
+| APT        | `https://apt.agent-harbor.com` | Debian/Ubuntu packages      |
+| YUM        | `https://yum.agent-harbor.com` | Fedora/RHEL/CentOS packages |
 
 ## Supported Distributions
 
@@ -250,11 +252,11 @@ The private key must be stored as a GitHub Secret for CI:
 1. Go to Repository Settings > Secrets and variables > Actions
 2. Create the following secrets:
 
-| Secret | Description |
-|--------|-------------|
+| Secret            | Description                                                           |
+| ----------------- | --------------------------------------------------------------------- |
 | `GPG_SIGNING_KEY` | Base64-encoded private key: `base64 -w0 agent-harbor-signing-key.asc` |
-| `GPG_KEY_ID` | Key fingerprint (40 hex characters) |
-| `GPG_PASSPHRASE` | Key passphrase (if set during generation) |
+| `GPG_KEY_ID`      | Key fingerprint (40 hex characters)                                   |
+| `GPG_PASSPHRASE`  | Key passphrase (if set during generation)                             |
 
 ### Key Rotation
 
@@ -294,11 +296,11 @@ For each bucket:
    - Apply to both buckets
 3. Save the credentials for GitHub Secrets:
 
-| Secret | Value |
-|--------|-------|
-| `CLOUDFLARE_ACCOUNT_ID` | Account ID (from dashboard URL) |
-| `CLOUDFLARE_R2_ACCESS_KEY` | Access Key ID |
-| `CLOUDFLARE_R2_SECRET_KEY` | Secret Access Key |
+| Secret                     | Value                           |
+| -------------------------- | ------------------------------- |
+| `CLOUDFLARE_ACCOUNT_ID`    | Account ID (from dashboard URL) |
+| `CLOUDFLARE_R2_ACCESS_KEY` | Access Key ID                   |
+| `CLOUDFLARE_R2_SECRET_KEY` | Secret Access Key               |
 
 ### DNS Configuration
 

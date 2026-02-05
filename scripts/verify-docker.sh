@@ -41,34 +41,34 @@ LOADED_IMAGE=""
 
 # Check if Docker is available
 if ! command -v docker >/dev/null 2>&1; then
-    echo "Error: Docker is not installed or not in PATH" >&2
-    exit 1
+  echo "Error: Docker is not installed or not in PATH" >&2
+  exit 1
 fi
 
 # Check if the image argument is a file (tarball) or an image name
 if [[ -f "${IMAGE}" ]]; then
-    echo "=== Loading Docker image from tarball: ${IMAGE} ==="
-    LOAD_OUTPUT=$(docker load < "${IMAGE}" 2>&1)
-    echo "${LOAD_OUTPUT}"
+  echo "=== Loading Docker image from tarball: ${IMAGE} ==="
+  LOAD_OUTPUT=$(docker load <"${IMAGE}" 2>&1)
+  echo "${LOAD_OUTPUT}"
 
-    # Extract the loaded image name from docker load output
-    # Format is typically: "Loaded image: ghcr.io/agent-harbor/agent-harbor:latest"
-    LOADED_IMAGE=$(echo "${LOAD_OUTPUT}" | grep -oP 'Loaded image: \K.*' || echo "")
+  # Extract the loaded image name from docker load output
+  # Format is typically: "Loaded image: ghcr.io/agent-harbor/agent-harbor:latest"
+  LOADED_IMAGE=$(echo "${LOAD_OUTPUT}" | grep -oP 'Loaded image: \K.*' || echo "")
 
-    if [[ -z "${LOADED_IMAGE}" ]]; then
-        # Try alternative format: "Loaded image ID: sha256:..."
-        LOADED_IMAGE=$(echo "${LOAD_OUTPUT}" | grep -oP 'Loaded image ID: \K.*' || echo "")
-    fi
+  if [[ -z "${LOADED_IMAGE}" ]]; then
+    # Try alternative format: "Loaded image ID: sha256:..."
+    LOADED_IMAGE=$(echo "${LOAD_OUTPUT}" | grep -oP 'Loaded image ID: \K.*' || echo "")
+  fi
 
-    if [[ -z "${LOADED_IMAGE}" ]]; then
-        echo "Warning: Could not parse loaded image name from docker load output" >&2
-        # Fallback: assume the standard image name from the Nix derivation
-        LOADED_IMAGE="ghcr.io/agent-harbor/agent-harbor:latest"
-    fi
+  if [[ -z "${LOADED_IMAGE}" ]]; then
+    echo "Warning: Could not parse loaded image name from docker load output" >&2
+    # Fallback: assume the standard image name from the Nix derivation
+    LOADED_IMAGE="ghcr.io/agent-harbor/agent-harbor:latest"
+  fi
 
-    IMAGE="${LOADED_IMAGE}"
-    echo "Using image: ${IMAGE}"
-    echo ""
+  IMAGE="${LOADED_IMAGE}"
+  echo "Using image: ${IMAGE}"
+  echo ""
 fi
 
 echo "=== Verifying Docker image: ${IMAGE} ==="
@@ -77,14 +77,14 @@ echo ""
 # Test 1: Verify ah --version
 echo "[1/3] Testing ah --version in container..."
 VERSION_OUTPUT=$(docker run --rm "${IMAGE}" --version 2>&1) || {
-    echo "ERROR: Failed to run ah --version in container" >&2
-    echo "Output: ${VERSION_OUTPUT}" >&2
-    exit 1
+  echo "ERROR: Failed to run ah --version in container" >&2
+  echo "Output: ${VERSION_OUTPUT}" >&2
+  exit 1
 }
 echo "      ${VERSION_OUTPUT}"
 if [[ -z "${VERSION_OUTPUT}" ]]; then
-    echo "ERROR: ah --version returned empty output" >&2
-    exit 1
+  echo "ERROR: ah --version returned empty output" >&2
+  exit 1
 fi
 echo "      PASSED: ah --version works."
 echo ""
@@ -98,9 +98,9 @@ CONTAINER_NAME="ah-webui-test-$$"
 # Start the webui server in a container with port mapping
 # The image exposes port 3000 by default
 docker run -d --rm \
-    --name "${CONTAINER_NAME}" \
-    -p 18080:3000 \
-    "${IMAGE}" webui --host 0.0.0.0 --port 3000 >/dev/null
+  --name "${CONTAINER_NAME}" \
+  -p 18080:3000 \
+  "${IMAGE}" webui --host 0.0.0.0 --port 3000 >/dev/null
 
 # Give the server time to start
 echo "      Waiting for webui server to start..."
@@ -108,10 +108,10 @@ sleep 5
 
 # Check if the container is still running
 if ! docker ps --filter "name=${CONTAINER_NAME}" --format "{{.Names}}" | grep -q "${CONTAINER_NAME}"; then
-    echo "ERROR: ah webui container died unexpectedly" >&2
-    # Try to get logs
-    docker logs "${CONTAINER_NAME}" 2>&1 || true
-    exit 1
+  echo "ERROR: ah webui container died unexpectedly" >&2
+  # Try to get logs
+  docker logs "${CONTAINER_NAME}" 2>&1 || true
+  exit 1
 fi
 
 # Try to fetch the index page
@@ -121,10 +121,10 @@ HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ --max
 docker stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
 if [[ "${HTTP_CODE}" == "200" ]]; then
-    echo "      PASSED: ah webui serves content (HTTP 200)."
+  echo "      PASSED: ah webui serves content (HTTP 200)."
 else
-    echo "ERROR: ah webui returned HTTP ${HTTP_CODE}, expected 200" >&2
-    exit 1
+  echo "ERROR: ah webui returned HTTP ${HTTP_CODE}, expected 200" >&2
+  exit 1
 fi
 echo ""
 
@@ -133,32 +133,32 @@ echo "[3/3] Checking multi-arch support..."
 
 # Determine if this is a remote image by checking for registry prefix
 if [[ "${IMAGE}" == ghcr.io/* ]] || [[ "${IMAGE}" == docker.io/* ]] || [[ "${IMAGE}" == */* && "${IMAGE}" == *.* ]]; then
-    echo "      Checking remote image manifest..."
+  echo "      Checking remote image manifest..."
 
-    # Use docker manifest inspect to check architectures
-    # This requires experimental CLI features or buildx
-    MANIFEST_OUTPUT=$(docker manifest inspect "${IMAGE}" 2>&1) || {
-        echo "      Warning: Could not inspect manifest (this is expected for local images or if manifest CLI is not enabled)"
-        echo "      Skipping multi-arch verification for this image."
-        echo ""
-        echo "=== All applicable verification tests passed ==="
-        exit 0
-    }
+  # Use docker manifest inspect to check architectures
+  # This requires experimental CLI features or buildx
+  MANIFEST_OUTPUT=$(docker manifest inspect "${IMAGE}" 2>&1) || {
+    echo "      Warning: Could not inspect manifest (this is expected for local images or if manifest CLI is not enabled)"
+    echo "      Skipping multi-arch verification for this image."
+    echo ""
+    echo "=== All applicable verification tests passed ==="
+    exit 0
+  }
 
-    # Check for amd64 and arm64 in the manifest
-    HAS_AMD64=$(echo "${MANIFEST_OUTPUT}" | grep -c '"architecture": "amd64"' || echo "0")
-    HAS_ARM64=$(echo "${MANIFEST_OUTPUT}" | grep -c '"architecture": "arm64"' || echo "0")
+  # Check for amd64 and arm64 in the manifest
+  HAS_AMD64=$(echo "${MANIFEST_OUTPUT}" | grep -c '"architecture": "amd64"' || echo "0")
+  HAS_ARM64=$(echo "${MANIFEST_OUTPUT}" | grep -c '"architecture": "arm64"' || echo "0")
 
-    if [[ "${HAS_AMD64}" -gt 0 ]] && [[ "${HAS_ARM64}" -gt 0 ]]; then
-        echo "      PASSED: Image includes both amd64 and arm64 architectures."
-    else
-        echo "      Warning: Image may not include all expected architectures."
-        echo "      amd64: ${HAS_AMD64} manifest(s), arm64: ${HAS_ARM64} manifest(s)"
-        echo "      This may be expected for single-arch builds."
-    fi
+  if [[ "${HAS_AMD64}" -gt 0 ]] && [[ "${HAS_ARM64}" -gt 0 ]]; then
+    echo "      PASSED: Image includes both amd64 and arm64 architectures."
+  else
+    echo "      Warning: Image may not include all expected architectures."
+    echo "      amd64: ${HAS_AMD64} manifest(s), arm64: ${HAS_ARM64} manifest(s)"
+    echo "      This may be expected for single-arch builds."
+  fi
 else
-    echo "      Skipping multi-arch check for local image: ${IMAGE}"
-    echo "      (Multi-arch verification requires a remote image with manifest)"
+  echo "      Skipping multi-arch check for local image: ${IMAGE}"
+  echo "      (Multi-arch verification requires a remote image with manifest)"
 fi
 echo ""
 

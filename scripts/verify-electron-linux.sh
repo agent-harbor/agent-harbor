@@ -54,37 +54,37 @@ PACKAGE_PATH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --deb)
-      TEST_DEB=true
-      shift
-      ;;
-    --rpm)
-      TEST_RPM=true
-      shift
-      ;;
-    --appimage)
-      TEST_APPIMAGE=true
-      shift
-      ;;
-    --all)
-      TEST_DEB=true
-      TEST_RPM=true
-      TEST_APPIMAGE=true
-      shift
-      ;;
-    --skip-launch)
-      SKIP_LAUNCH=true
-      shift
-      ;;
-    -*)
-      echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--deb|--rpm|--appimage|--all] [--skip-launch] [path]" >&2
-      exit 1
-      ;;
-    *)
-      PACKAGE_PATH="$1"
-      shift
-      ;;
+  --deb)
+    TEST_DEB=true
+    shift
+    ;;
+  --rpm)
+    TEST_RPM=true
+    shift
+    ;;
+  --appimage)
+    TEST_APPIMAGE=true
+    shift
+    ;;
+  --all)
+    TEST_DEB=true
+    TEST_RPM=true
+    TEST_APPIMAGE=true
+    shift
+    ;;
+  --skip-launch)
+    SKIP_LAUNCH=true
+    shift
+    ;;
+  -*)
+    echo "Unknown option: $1" >&2
+    echo "Usage: $0 [--deb|--rpm|--appimage|--all] [--skip-launch] [path]" >&2
+    exit 1
+    ;;
+  *)
+    PACKAGE_PATH="$1"
+    shift
+    ;;
   esac
 done
 
@@ -106,15 +106,15 @@ find_package() {
   local search_dir="$2"
 
   case "$type" in
-    deb)
-      find "$search_dir" -maxdepth 2 -name "*.deb" 2>/dev/null | head -1
-      ;;
-    rpm)
-      find "$search_dir" -maxdepth 2 -name "*.rpm" 2>/dev/null | head -1
-      ;;
-    appimage)
-      find "$search_dir" -maxdepth 2 -name "*.AppImage" 2>/dev/null | head -1
-      ;;
+  deb)
+    find "$search_dir" -maxdepth 2 -name "*.deb" 2>/dev/null | head -1
+    ;;
+  rpm)
+    find "$search_dir" -maxdepth 2 -name "*.rpm" 2>/dev/null | head -1
+    ;;
+  appimage)
+    find "$search_dir" -maxdepth 2 -name "*.AppImage" 2>/dev/null | head -1
+    ;;
   esac
 }
 
@@ -495,21 +495,21 @@ main() {
       # Single file specified - determine type and test
       local ext="${PACKAGE_PATH##*.}"
       case "$ext" in
-        deb)
-          TEST_DEB=true
-          TEST_RPM=false
-          TEST_APPIMAGE=false
-          ;;
-        rpm)
-          TEST_DEB=false
-          TEST_RPM=true
-          TEST_APPIMAGE=false
-          ;;
-        AppImage)
-          TEST_DEB=false
-          TEST_RPM=false
-          TEST_APPIMAGE=true
-          ;;
+      deb)
+        TEST_DEB=true
+        TEST_RPM=false
+        TEST_APPIMAGE=false
+        ;;
+      rpm)
+        TEST_DEB=false
+        TEST_RPM=true
+        TEST_APPIMAGE=false
+        ;;
+      AppImage)
+        TEST_DEB=false
+        TEST_RPM=false
+        TEST_APPIMAGE=true
+        ;;
       esac
     fi
   fi

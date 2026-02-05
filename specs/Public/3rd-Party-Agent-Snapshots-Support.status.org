@@ -43,34 +43,12 @@
    EXECUTES those tools. This gives Agent Harbor perfect visibility into all tool
    executions without any interposition or hooking.
 
-*** Relevant Specs (read these first)
-    - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "Core Data Structures" defines
-      ObservedEventTimeline and ObservedEventKind that need to be implemented
-    - [[file:Agent-Time-Travel.md][Agent-Time-Travel.md]] - Section "Session Moment" explains why we capture events
-    - [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][E2E Test DESIGN.md]] - Section "Understanding ACP Protocol Roles" explains the
-      counterintuitive naming where the agent is the "server" and Agent Harbor is the "client"
-
-*** Existing Source Files (read for context)
-    - =crates/ah-rest-server/src/acp/mod.rs= - ACP gateway entry point, shows module structure
-    - =crates/ah-rest-server/src/acp/gateway.rs= - ACP transport handling (WebSocket, stdio, UDS)
-    - =crates/ah-rest-server/src/acp/transport.rs= - ACP transport implementations
-    - =crates/ah-rest-server/src/acp/translator.rs= - JSON-RPC to internal type translation
-    - =crates/ah-core/src/task_manager.rs= - TaskManager holds session state, where timeline will live
-    - =crates/ah-core/src/session.rs= - Session types that will need timeline integration
-    - =crates/mock-agent/src/handlers.rs= - Mock agent's ACP tool handlers (reference implementation)
-
 *** Deliverables
     - [ ] Define ObservedEventTimeline and ObservedEvent data structures in ah-core
     - [ ] Define ObservedEventKind enum (ToolExecution, FileModification, TerminalCommand, AgentMessage)
     - [ ] Implement event capture in ACP client tool handlers (terminal/create, fs/write_text_file, etc.)
     - [ ] Add event timeline to TaskManager session state
     - [ ] Basic logging/debugging output for captured events
-
-*** Files to Create/Modify
-    - =crates/ah-core/src/observed_events.rs= (NEW) - ObservedEventTimeline and related types
-    - =crates/ah-core/src/lib.rs= (MODIFY) - Export new types
-    - =crates/ah-rest-server/src/acp/translator.rs= (MODIFY) - Capture events during tool execution
-    - =crates/ah-core/src/task_manager.rs= (MODIFY) - Add timeline to session state
 
 *** Verification
     - test_name: test_observed_event_timeline_construction
@@ -90,7 +68,27 @@
       harness: Use existing TestHarness infrastructure from DESIGN.md
 
 *** Implementation Details
-    (To be populated during implementation)
+    *Relevant Specs*:
+    - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "Core Data Structures" defines
+      ObservedEventTimeline and ObservedEventKind that need to be implemented
+    - [[file:Agent-Time-Travel.md][Agent-Time-Travel.md]] - Section "Session Moment" explains why we capture events
+    - [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][E2E Test DESIGN.md]] - Section "Understanding ACP Protocol Roles" explains the
+      counterintuitive naming where the agent is the "server" and Agent Harbor is the "client"
+
+    *Existing Source Files*:
+    - =crates/ah-rest-server/src/acp/mod.rs= - ACP gateway entry point, shows module structure
+    - =crates/ah-rest-server/src/acp/gateway.rs= - ACP transport handling (WebSocket, stdio, UDS)
+    - =crates/ah-rest-server/src/acp/transport.rs= - ACP transport implementations
+    - =crates/ah-rest-server/src/acp/translator.rs= - JSON-RPC to internal type translation
+    - =crates/ah-core/src/task_manager.rs= - TaskManager holds session state, where timeline will live
+    - =crates/ah-core/src/session.rs= - Session types that will need timeline integration
+    - =crates/mock-agent/src/handlers.rs= - Mock agent's ACP tool handlers (reference implementation)
+
+    *Files to Create/Modify*:
+    - =crates/ah-core/src/observed_events.rs= (NEW) - ObservedEventTimeline and related types
+    - =crates/ah-core/src/lib.rs= (MODIFY) - Export new types
+    - =crates/ah-rest-server/src/acp/translator.rs= (MODIFY) - Capture events during tool execution
+    - =crates/ah-core/src/task_manager.rs= (MODIFY) - Add timeline to session state
 
 *** Key Source Files
     - crates/ah-core/src/observed_events.rs - ObservedEventTimeline and related types
@@ -117,225 +115,6 @@
    about expected events in real-time via a notification socket, similar to how the
    recorder IPC notifies about snapshots.
 
-*** Test Topology (proxy chaining)
-
-   The E2E tests for M1 use a *proxy chain* topology where two llm-api-proxy
-   instances are chained together. This simulates real-world usage where the
-   proxy sits between an agent and the actual LLM provider.
-
-   #+BEGIN_SRC
-   Test Topology for Expected Events (Proxy Chain):
-
-   ┌─────────────────────────────────────────────────────────────────────────────┐
-   │                           Test Process                                       │
-   │  ┌────────────────────────────────────────────────────────────────────────┐ │
-   │  │                     TestOrchestrator                                    │ │
-   │  │  1. Spawns Proxy #2 (test-server mode, port B) - replays scenario      │ │
-   │  │  2. Spawns Proxy #1 (proxy mode, port A) with --notification-socket    │ │
-   │  │  3. Configures Proxy #1 via /prepare-session to forward to Proxy #2    │ │
-   │  │  4. Spawns real ACP agent (e.g., codex-acp) pointing to Proxy #1       │ │
-   │  │  5. Connects to Proxy #1's notification socket                         │ │
-   │  │  6. Runs agent interaction, collects expected events                   │ │
-   │  │  7. Verifies expected events match scenario tool_use definitions       │ │
-   │  └────────────────────────────────────────────────────────────────────────┘ │
-   │                                                                              │
-   │  ┌──────────────────────┐                                                   │
-   │  │  Real ACP Agent      │                                                   │
-   │  │  (e.g., codex-acp)   │                                                   │
-   │  │                      │                                                   │
-   │  │  - Uses OpenAI or    │                                                   │
-   │  │    Anthropic API     │                                                   │
-   │  │  - Executes tools    │                                                   │
-   │  │    via ACP           │                                                   │
-   │  └──────────┬───────────┘                                                   │
-   │             │ HTTP (OpenAI/Anthropic format)                                │
-   │             ▼                                                                │
-   │  ┌──────────────────────────────────────────────┐                           │
-   │  │  LLM API Proxy #1 (proxy mode, port A)       │                           │
-   │  │                                              │                           │
-   │  │  NEW: --notification-socket <path>           │───▶ Unix Socket           │
-   │  │                                              │     (ExpectedEvent        │
-   │  │  - Receives LLM requests from agent          │      notifications)       │
-   │  │  - Extracts tool_use from streaming responses│                           │
-   │  │  - Sends ExpectedEventNotification via socket│                           │
-   │  │  - Forwards request to configured backend    │                           │
-   │  └──────────┬───────────────────────────────────┘                           │
-   │             │ HTTP (forwarded to backend)                                   │
-   │             ▼                                                                │
-   │  ┌──────────────────────────────────────────────┐                           │
-   │  │  LLM API Proxy #2 (test-server mode, port B) │                           │
-   │  │                                              │                           │
-   │  │  - Replays scenario file                     │                           │
-   │  │  - Returns mock LLM responses with tool_use  │                           │
-   │  │  - Simulates real LLM provider behavior      │                           │
-   │  └──────────────────────────────────────────────┘                           │
-   └─────────────────────────────────────────────────────────────────────────────┘
-   #+END_SRC
-
-   *Session Configuration* (via /prepare-session on Proxy #1):
-   #+BEGIN_SRC json
-   {
-     "api_key": "test-session-key",
-     "providers": [{
-       "name": "mock-backend",
-       "base_url": "http://127.0.0.1:<port-B>",
-       "headers": {}
-     }],
-     "model_mappings": [],
-     "default_provider": "mock-backend"
-   }
-   #+END_SRC
-
-   This topology is similar to the M28 cross-style translation tests but:
-   1. Uses `proxy` subcommand instead of `test-server` for Proxy #1
-   2. Adds `--notification-socket` flag to Proxy #1
-   3. Spawns a real ACP agent instead of mock-agent
-   4. Test collects and verifies expected events from the socket
-
-*** Notification Socket Design
-
-   The proxy uses a Unix domain socket (identical to =ah-recorder/src/ipc.rs=)
-   to notify external components about expected events in real-time.
-
-   #+BEGIN_SRC rust
-   // Protocol: Length-prefixed SSZ over Unix domain socket
-   // Format: [4-byte little-endian length][raw SSZ bytes]
-   //
-   // This follows the same pattern as ah-recorder/src/ipc.rs
-
-   use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
-
-   /// Expected event notification sent from proxy to listeners (SSZ union enum)
-   #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
-   #[ssz(enum_behaviour = "union")]
-   pub enum ExpectedEventRequest {
-       /// New expected event: (session_id bytes, event_index, event data)
-       Event(ExpectedEventData),
-       /// Session ended
-       SessionEnd(Vec<u8>),  // session_id as UTF-8 bytes
-   }
-
-   #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
-   pub struct ExpectedEventData {
-       /// Session identifier (UTF-8 bytes)
-       pub session_id: Vec<u8>,
-
-       /// Sequence number within this session
-       pub event_index: u32,
-
-       /// Tool name (UTF-8 bytes)
-       pub tool_name: Vec<u8>,
-
-       /// Tool use ID from the LLM response (UTF-8 bytes)
-       pub tool_use_id: Vec<u8>,
-
-       /// Signature type: 0=FilePath, 1=CommandPrefix, 2=ArgsHash
-       pub signature_type: u8,
-
-       /// Signature value (UTF-8 bytes) - path, command prefix, or hash
-       pub signature_value: Vec<u8>,
-
-       /// Whether this tool may modify the filesystem
-       pub may_modify_fs: bool,
-
-       /// Source format: 0=OpenAI, 1=Anthropic
-       pub source_format: u8,
-
-       /// Timestamp when the LLM response was received (nanoseconds)
-       pub received_at_ns: u64,
-   }
-
-   /// Response from listener (SSZ union enum)
-   #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
-   #[ssz(enum_behaviour = "union")]
-   pub enum ExpectedEventResponse {
-       /// Acknowledgment: (event_index)
-       Ack(u32),
-       /// Error: (error message as UTF-8 bytes)
-       Error(Vec<u8>),
-   }
-   #+END_SRC
-
-   *Why a separate socket instead of HTTP?*
-
-   1. **Real-time streaming**: Socket provides push-based delivery without polling
-   2. **Low latency**: Avoids HTTP overhead for high-frequency notifications
-   3. **Established pattern**: Follows =ah-recorder/src/ipc.rs= architecture
-   4. **Decoupling**: Proxy doesn't need to know about TaskManager internals
-
-*** How the TUI/TaskManager Learns About Expected Events
-
-   In production usage, Agent Harbor spawns the LLM API proxy in `proxy` mode
-   (not `test-server` mode) to sit between the agent and the real LLM provider.
-
-   #+BEGIN_SRC
-   Connection Flow (Production):
-
-   1. TUI/ah-rest-server spawns LLM API proxy with:
-      llm-api-proxy proxy \
-        --port <port> \
-        --notification-socket <path>
-
-   2. Agent is configured to use proxy URL (http://127.0.0.1:<port>)
-      - Via ANTHROPIC_BASE_URL or OPENAI_BASE_URL environment variables
-      - Or via agent-specific configuration
-
-   3. Agent's LLM requests flow through proxy to real provider:
-      Agent → Proxy (port) → Real LLM Provider (api.anthropic.com, etc.)
-
-   4. Proxy creates Unix socket at <path> and accepts connections
-
-   5. TaskManager in ah-rest-server connects to the socket
-
-   6. When proxy intercepts LLM response with tool_use (streaming or complete):
-      a. Parses streaming chunks to extract complete tool_use blocks
-      b. Creates ExpectedEvent for each tool_use
-      c. Sends ExpectedEventNotification over socket (SSZ-encoded)
-      d. Forwards response to agent unchanged
-
-   7. TaskManager receives notification:
-      a. Adds to ExpectedEventTimeline for the session (keyed by API key)
-      b. FilteredSnapshotPolicy can use it for snapshot decisions
-      c. TUI can display "pending tool execution" indicator
-   #+END_SRC
-
-   #+BEGIN_SRC
-   Connection Flow (Testing with Proxy Chain):
-
-   1. TestOrchestrator spawns two proxy instances:
-      a. Proxy #2: llm-api-proxy test-server --port <B> --scenario-file <file>
-      b. Proxy #1: llm-api-proxy proxy --port <A> --notification-socket <path>
-
-   2. Configure Proxy #1 to forward to Proxy #2 via /prepare-session:
-      POST http://127.0.0.1:<A>/prepare-session
-      {"api_key": "...", "providers": [{"base_url": "http://127.0.0.1:<B>", ...}], ...}
-
-   3. Spawn real ACP agent (codex-acp) configured to use Proxy #1:
-      ANTHROPIC_BASE_URL=http://127.0.0.1:<A> codex-acp ...
-
-   4. Agent's requests flow: Agent → Proxy #1 → Proxy #2 (scenario replay)
-
-   5. Test connects to notification socket and collects ExpectedEventNotifications
-
-   6. Test verifies collected events match scenario file's tool_use definitions
-   #+END_SRC
-
-*** Relevant Specs (read these first)
-    - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "ExpectedEventTimeline" defines
-      the data structures; Section "Asynchronous Considerations" explains timing challenges
-    - [[file:Scenario-Format.md][Scenario-Format.md]] - Describes timeline events like agentToolUse that map to expected events
-    - [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][E2E Test DESIGN.md]] - TestOrchestrator setup for spawning proxy and agent
-
-*** Existing Source Files (read for context)
-    - =crates/llm-api-proxy/src/proxy.rs= - Core proxy logic, SessionManager for state
-    - =crates/llm-api-proxy/src/converters/openai_to_anthropic.rs= - Format conversion (shows message structure)
-    - =crates/llm-api-proxy/src/converters/anthropic_to_openai.rs= - Format conversion (shows tool_use structure)
-    - =crates/llm-api-proxy/src/routing/mod.rs= - Request routing logic
-    - =crates/llm-api-proxy/src/scenario/mod.rs= - Scenario-based mock responses
-    - =crates/ah-recorder/src/ipc.rs= - *IPC pattern to follow* - Unix socket with length-prefixed messages
-    - =tests/e2e-tests/acp-client-runs-scenario/src/orchestrator.rs= - TestOrchestrator for proxy spawning
-    - =tests/e2e-tests/acp-client-runs-scenario/tests/live_translation.rs= - *Test pattern to follow*
-
 *** Deliverables
     - [ ] Define ExpectedEventTimeline and ExpectedEvent data structures in ah-core
     - [ ] Define ToolArgsSignature for matching expected to observed events
@@ -352,50 +131,6 @@
     - [ ] Add =spawn_real_acp_agent()= to TestOrchestrator (for codex-acp, etc.)
     - [ ] Implement event matching logic (ExpectedEvent <-> ObservedEvent)
     - [ ] Add =--llm-proxy-notification-socket= to ah-rest-server config
-
-*** Files to Create/Modify
-    - =crates/ah-core/src/expected_events.rs= (NEW) - ExpectedEventTimeline, ExpectedEvent types
-    - =crates/llm-api-proxy/src/expected_events.rs= (NEW) - Extraction from streaming responses
-    - =crates/llm-api-proxy/src/notification_socket.rs= (NEW) - Unix socket server (SSZ protocol)
-    - =crates/ah-core/src/expected_events_client.rs= (NEW) - Unix socket client for TaskManager
-    - =crates/ah-core/src/event_matching.rs= (NEW) - Event matching logic
-    - =crates/llm-api-proxy/src/main.rs= (MODIFY) - Add --notification-socket flag to proxy subcommand
-    - =crates/llm-api-proxy/src/proxy.rs= (MODIFY) - Integrate event extraction and notification on response path
-    - =tests/e2e-tests/acp-client-runs-scenario/src/orchestrator.rs= (MODIFY) - Add:
-      - spawn_proxy_chain_with_expected_events() - spawns both proxies, configures forwarding
-      - spawn_real_acp_agent() - spawns codex-acp or other real agents
-    - =tests/e2e-tests/acp-client-runs-scenario/src/proxy_handle.rs= (MODIFY) - Add notification socket path to handle
-    - =tests/e2e-tests/acp-client-runs-scenario/tests/expected_events.rs= (NEW) - E2E tests for proxy chain
-
-*** Tool Use Format Reference
-    *Anthropic format* (from LLM response):
-    #+BEGIN_SRC json
-    {
-      "type": "tool_use",
-      "id": "toolu_01XYZ...",
-      "name": "write_file",
-      "input": {"path": "foo.txt", "content": "hello"}
-    }
-    #+END_SRC
-
-    *OpenAI format* (from LLM response):
-    #+BEGIN_SRC json
-    {
-      "tool_calls": [{
-        "id": "call_abc123",
-        "type": "function",
-        "function": {"name": "write_file", "arguments": "{\"path\":\"foo.txt\",\"content\":\"hello\"}"}
-      }]
-    }
-    #+END_SRC
-
-    *Streaming chunks* (OpenAI):
-    #+BEGIN_SRC json
-    {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_abc123","type":"function","function":{"name":"write_file","arguments":""}}]}}]}
-    {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}
-    {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"foo.txt\""}}]}}]}
-    ...
-    #+END_SRC
 
 *** Verification
 
@@ -461,7 +196,30 @@
       location: tests/e2e-tests/acp-client-runs-scenario/tests/expected_events.rs
 
 *** Implementation Details
-    (To be populated during implementation)
+    *Relevant Specs*:
+    - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "ExpectedEventTimeline" defines
+      the data structures; Section "Asynchronous Considerations" explains timing challenges
+    - [[file:Scenario-Format.md][Scenario-Format.md]] - Describes timeline events like agentToolUse that map to expected events
+    - [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][E2E Test DESIGN.md]] - TestOrchestrator setup for spawning proxy and agent
+
+    *Existing Source Files*:
+    - =crates/llm-api-proxy/src/proxy.rs= - Core proxy logic, SessionManager for state
+    - =crates/llm-api-proxy/src/converters/= - Format conversion (shows message and tool_use structure)
+    - =crates/ah-recorder/src/ipc.rs= - IPC pattern to follow - Unix socket with length-prefixed messages
+    - =tests/e2e-tests/acp-client-runs-scenario/src/orchestrator.rs= - TestOrchestrator for proxy spawning
+
+    *Files to Create/Modify*:
+    - =crates/ah-core/src/expected_events.rs= (NEW) - ExpectedEventTimeline, ExpectedEvent types
+    - =crates/llm-api-proxy/src/expected_events.rs= (NEW) - Extraction from streaming responses
+    - =crates/llm-api-proxy/src/notification_socket.rs= (NEW) - Unix socket server (SSZ protocol)
+    - =crates/ah-core/src/expected_events_client.rs= (NEW) - Unix socket client for TaskManager
+    - =crates/ah-core/src/event_matching.rs= (NEW) - Event matching logic
+
+    *Test Topology*: E2E tests use proxy chain topology with two llm-api-proxy instances
+    chained together. See [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][E2E Test DESIGN.md]] for details.
+
+    *Notification Socket Design*: Uses Unix domain socket with length-prefixed SSZ protocol
+    (identical to =ah-recorder/src/ipc.rs=) for real-time expected event notifications.
 
 *** Key Source Files
     - crates/ah-core/src/expected_events.rs - ExpectedEventTimeline types
@@ -487,17 +245,6 @@
    so we can associate each snapshot with the specific tool execution that
    triggered it, and map that to terminal output lines.
 
-*** Relevant Specs (read these first)
-    - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "SnapshotEventAssociation" and
-      "Terminal Output Mapping" define the association structure and mapping algorithm
-    - [[file:ah-agent-record.md][ah-agent-record.md]] - AHR format specification (if exists)
-
-*** Existing Source Files (read for context)
-    - =crates/ah-recorder/src/ahr_events.rs= - AhrEvent, AhrSnapshot structs (current format)
-    - =crates/ah-recorder/src/pty_utils.rs= - PTY utilities
-    - =crates/ah-recorder/src/lib.rs= - Recorder entry points
-    - =crates/ah-tui/src/view_model/session_viewer_model.rs= - How viewer uses AHR data
-
 *** Deliverables
     - [ ] Define SnapshotEventAssociation struct
     - [ ] Extend REC_SNAPSHOT in AHR format with event indices
@@ -505,26 +252,6 @@
     - [ ] Store associations in recorder's in-memory timeline
     - [ ] Add TerminalState methods for snapshot-to-line mapping
     - [ ] Implement export of associations in branch-points command
-
-*** Files to Create/Modify
-    - =crates/ah-recorder/src/snapshot_association.rs= (NEW) - SnapshotEventAssociation
-    - =crates/ah-recorder/src/ahr_events.rs= (MODIFY) - Extend AhrSnapshot with event indices
-    - =crates/ah-recorder/src/lib.rs= (MODIFY) - Add IPC handler for snapshot notifications
-    - =crates/ah-cli/src/= (MODIFY) - Update branch-points command
-
-*** AHR REC_SNAPSHOT Extension
-    Current format:
-    #+BEGIN_SRC
-    REC_SNAPSHOT: ts_ns (u64), label_len (u16), label (bytes)
-    #+END_SRC
-
-    Extended format:
-    #+BEGIN_SRC
-    REC_SNAPSHOT_V2: ts_ns (u64), label_len (u16), label (bytes),
-                     expected_event_idx (u32, 0xFFFFFFFF if none),
-                     observed_event_idx (u32),
-                     pty_byte_offset (u64)
-    #+END_SRC
 
 *** Verification
     - test_name: test_rec_snapshot_event_indices
@@ -548,7 +275,26 @@
       location: tests/e2e-tests/ (new test file)
 
 *** Implementation Details
-    (To be populated during implementation)
+    *Relevant Specs*:
+    - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "SnapshotEventAssociation" and
+      "Terminal Output Mapping" define the association structure and mapping algorithm
+    - [[file:ah-agent-record.md][ah-agent-record.md]] - AHR format specification (if exists)
+
+    *Existing Source Files*:
+    - =crates/ah-recorder/src/ahr_events.rs= - AhrEvent, AhrSnapshot structs (current format)
+    - =crates/ah-recorder/src/pty_utils.rs= - PTY utilities
+    - =crates/ah-recorder/src/lib.rs= - Recorder entry points
+    - =crates/ah-tui/src/view_model/session_viewer_model.rs= - How viewer uses AHR data
+
+    *Files to Create/Modify*:
+    - =crates/ah-recorder/src/snapshot_association.rs= (NEW) - SnapshotEventAssociation
+    - =crates/ah-recorder/src/ahr_events.rs= (MODIFY) - Extend AhrSnapshot with event indices
+    - =crates/ah-recorder/src/lib.rs= (MODIFY) - Add IPC handler for snapshot notifications
+    - =crates/ah-cli/src/= (MODIFY) - Update branch-points command
+
+    *AHR REC_SNAPSHOT Extension*:
+    - Current: =REC_SNAPSHOT: ts_ns (u64), label_len (u16), label (bytes)=
+    - Extended: =REC_SNAPSHOT_V2: ts_ns, label_len, label, expected_event_idx (u32), observed_event_idx (u32), pty_byte_offset (u64)=
 
 *** Key Source Files
     - crates/ah-recorder/src/snapshot_association.rs - SnapshotEventAssociation
@@ -571,16 +317,6 @@
    JSONL with header+messages). The AgentSessionWriter trait abstracts over these
    formats so we can generate compatible session files from ObservedEventTimeline.
 
-*** Relevant Specs (read these first)
-    - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "AgentSessionWriter Trait"
-      defines the complete trait interface with all methods
-
-*** Existing Source Files (read for context)
-    - =crates/mock-agent/src/main.rs= - Mock agent entry point
-    - =crates/mock-agent/src/handlers.rs= - Mock agent's tool handlers
-    - =crates/mock-agent/src/client.rs= - Mock agent's ACP client
-    - =crates/ah-agents/= - Agent-specific code (may need to be created)
-
 *** Deliverables
     - [ ] Define AgentSessionWriter trait in ah-core
     - [ ] Define SessionFileContent struct
@@ -588,48 +324,6 @@
     - [ ] Add inject_message capability
     - [ ] Add trim_to_event_index capability
     - [ ] Implement storage_pattern and file_extension methods
-
-*** Files to Create/Modify
-    - =crates/ah-core/src/session_writer.rs= (NEW) - AgentSessionWriter trait
-    - =crates/ah-core/src/lib.rs= (MODIFY) - Export AgentSessionWriter
-    - =crates/mock-agent/src/session_writer.rs= (NEW) - MockAgentSessionWriter
-
-*** AgentSessionWriter Trait Definition
-    #+BEGIN_SRC rust
-    pub trait AgentSessionWriter: Send + Sync {
-        /// Return the agent type this writer handles
-        fn agent_type(&self) -> AgentType;
-
-        /// Generate a complete session file from observed events
-        fn generate_session_file(
-            &self,
-            timeline: &ObservedEventTimeline,
-            up_to_event_index: usize,
-            session_metadata: &SessionMetadata,
-        ) -> Result<SessionFileContent>;
-
-        /// Trim an existing session file to a specific event boundary
-        fn trim_session_file(
-            &self,
-            original_path: &Path,
-            up_to_event_index: usize,
-            timeline: &ObservedEventTimeline,
-        ) -> Result<SessionFileContent>;
-
-        /// Inject a user message at the end of the session
-        fn inject_message(
-            &self,
-            session_content: &mut SessionFileContent,
-            message: &str,
-        ) -> Result<()>;
-
-        /// File extension for this agent's session files
-        fn file_extension(&self) -> &'static str;
-
-        /// Storage pattern for session files (e.g., ~/.claude/projects/<encoded>/*)
-        fn storage_pattern(&self, project_path: &Path) -> PathBuf;
-    }
-    #+END_SRC
 
 *** Verification
     - test_name: test_mock_agent_session_writer_generation
@@ -653,7 +347,20 @@
       location: tests/e2e-tests/acp-client-runs-scenario/ (new test file)
 
 *** Implementation Details
-    (To be populated during implementation)
+    *Relevant Specs*:
+    - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "AgentSessionWriter Trait"
+      defines the complete trait interface with all methods
+
+    *Existing Source Files*:
+    - =crates/mock-agent/src/main.rs= - Mock agent entry point
+    - =crates/mock-agent/src/handlers.rs= - Mock agent's tool handlers
+    - =crates/mock-agent/src/client.rs= - Mock agent's ACP client
+    - =crates/ah-agents/= - Agent-specific code (may need to be created)
+
+    *Files to Create/Modify*:
+    - =crates/ah-core/src/session_writer.rs= (NEW) - AgentSessionWriter trait
+    - =crates/ah-core/src/lib.rs= (MODIFY) - Export AgentSessionWriter
+    - =crates/mock-agent/src/session_writer.rs= (NEW) - MockAgentSessionWriter
 
 *** Key Source Files
     - crates/ah-core/src/session_writer.rs - AgentSessionWriter trait
@@ -675,16 +382,6 @@
    separate entries linked by tool_use_id. Understanding this format is critical
    for generating files that Claude Code can resume.
 
-*** Relevant Specs (read these first)
-    - [[file:../../Research/Claude-Session-File-Format.md][Claude-Session-File-Format.md]] - Complete Claude Code session format specification
-      with JSONL structure, UUID threading, and entry types
-    - [[file:3rd-Party-Agents/Claude-Code.md][Claude-Code.md]] - Claude Code integration notes, session storage locations
-    - [[file:3rd-Party-Agents/Claude-Code-Hooks.md][Claude-Code-Hooks.md]] - Hook system that provides transcript_path
-
-*** Existing Source Files (read for context)
-    - =crates/ah-agent-claude/= - Existing Claude Code integration code (if any)
-    - =crates/ah-cli/src/health/agents/claude.rs= - Claude Code health checks
-
 *** Deliverables
     - [ ] Implement ClaudeCodeSessionWriter
     - [ ] Generate proper UUID parent-child threading
@@ -692,31 +389,6 @@
     - [ ] Handle tool_use and tool_result entry pairs
     - [ ] Implement storage_pattern for ~/.claude/projects/<encoded-path>/
     - [ ] Add version and metadata fields
-
-*** Files to Create/Modify
-    - =crates/ah-agents/src/claude_code/session_writer.rs= (NEW) - ClaudeCodeSessionWriter
-    - =crates/ah-agents/src/claude_code/mod.rs= (NEW or MODIFY) - Module structure
-    - =crates/ah-agents/Cargo.toml= (MODIFY) - Add uuid dependency
-
-*** Claude Code Session Entry Types
-    #+BEGIN_SRC
-    type: "user"       → User message with prompt
-    type: "assistant"  → Agent text response
-    type: "tool_use"   → Tool invocation (has tool_use_id, tool_name, args)
-    type: "tool_result"→ Tool result (has tool_use_id reference, is_error, content)
-    #+END_SRC
-
-    UUID Threading:
-    - Each entry has ~uuid~ (self) and ~parentUuid~ (parent in conversation tree)
-    - tool_result's parentUuid points to the tool_use entry
-    - Subsequent assistant entries point to the previous entry
-
-*** Storage Pattern
-    Session files are stored at:
-    =~/.claude/projects/<base64url-encoded-path>/<session-id>.jsonl=
-
-    Where <base64url-encoded-path> is the project directory path encoded with
-    base64url (URL-safe base64 without padding).
 
 *** Verification
     - test_name: test_claude_session_uuid_threading
@@ -772,56 +444,12 @@
    SessionEnd) that execute external commands at key moments. We can use these
    to trigger snapshots and capture the transcript_path for comparison.
 
-*** Relevant Specs (read these first)
-    - [[file:3rd-Party-Agents/Claude-Code-Hooks.md][Claude-Code-Hooks.md]] - Complete hook system documentation with JSON input format
-    - [[file:3rd-Party-Agents/Claude-Code.md][Claude-Code.md]] - Claude Code CLI options and configuration
-
-*** Existing Source Files (read for context)
-    - =crates/ah-cli/src/health/agents/claude.rs= - Claude Code detection logic
-    - =~/.claude/settings.json= - Where hooks are configured (user system)
-
 *** Deliverables
     - [ ] Implement Claude Code hook handler for Agent Harbor
     - [ ] Configure PostToolUse hook to trigger snapshots
     - [ ] Capture transcript_path from hook input
     - [ ] Compare generated session files with native ones
     - [ ] Handle SessionEnd hook for verification
-
-*** Files to Create/Modify
-    - =crates/ah-agents/src/claude_code/hooks.rs= (NEW) - Hook handler implementation
-    - =crates/ah-agents/src/claude_code/mod.rs= (MODIFY) - Export hook handler
-
-*** Hook Input Format (from Claude Code docs)
-    PostToolUse hook receives JSON on stdin:
-    #+BEGIN_SRC json
-    {
-      "session_id": "abc123",
-      "transcript_path": "/Users/user/.claude/projects/xxx/abc123.jsonl",
-      "tool": {
-        "name": "write_file",
-        "input": {"path": "foo.txt", "content": "hello"}
-      },
-      "result": {
-        "content": "File written successfully",
-        "is_error": false
-      }
-    }
-    #+END_SRC
-
-*** Hook Configuration
-    In ~/.claude/settings.json:
-    #+BEGIN_SRC json
-    {
-      "hooks": {
-        "PostToolUse": [
-          {"command": "ah hook post-tool-use"}
-        ],
-        "SessionEnd": [
-          {"command": "ah hook session-end"}
-        ]
-      }
-    }
-    #+END_SRC
 
 *** Verification
     - test_name: e2e_claude_code_hook_event_capture
@@ -862,14 +490,6 @@
    LocalShellCall, FunctionCall) or an EventMsg. Understanding this format is needed
    to generate files Codex can resume.
 
-*** Relevant Specs (read these first)
-    - [[file:../../Research/Codex-Session-File-Format.md][Codex-Session-File-Format.md]] - Complete Codex rollout format specification
-    - [[file:3rd-Party-Agents/Codex.md][Codex.md]] - Codex CLI integration notes, storage locations
-
-*** Existing Source Files (read for context)
-    - =crates/ah-agent-codex/= - Existing Codex integration code (if any)
-    - =crates/ah-cli/src/health/agents/codex.rs= - Codex health checks
-
 *** Deliverables
     - [ ] Implement CodexSessionWriter
     - [ ] Generate session_meta header line
@@ -877,27 +497,6 @@
     - [ ] Handle ResponseItem variants (Message, LocalShellCall, FunctionCall)
     - [ ] Implement storage_pattern for ~/.codex/sessions/YYYY/MM/DD/
     - [ ] Add git metadata to session_meta
-
-*** Files to Create/Modify
-    - =crates/ah-agents/src/codex/session_writer.rs= (NEW) - CodexSessionWriter
-    - =crates/ah-agents/src/codex/mod.rs= (NEW or MODIFY) - Module structure
-
-*** Codex Session Format
-    Line 1 (session_meta):
-    #+BEGIN_SRC json
-    {"type":"session_meta","session_id":"...","cwd":"/path","model":"gpt-4","git_state":{...}}
-    #+END_SRC
-
-    Subsequent lines (RolloutItem):
-    #+BEGIN_SRC json
-    {"type":"response_item","item":{"type":"message","content":[{"type":"text","text":"..."}]}}
-    {"type":"response_item","item":{"type":"local_shell_call","id":"...","call_id":"...","action":{"type":"shell","cmd":["ls","-la"]},"output":"..."}}
-    {"type":"event_msg","msg":{"type":"task_complete"}}
-    #+END_SRC
-
-*** Storage Pattern
-    Session files are stored at:
-    =~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl=
 
 *** Verification
     - test_name: test_codex_session_meta_format
@@ -954,32 +553,6 @@
       called after each RolloutItem is written, receiving the JSON entry as an argument.
       This enables event capture when running Codex in its native (non-ACP) mode.
 
-*** Relevant Specs (read these first)
-    - [[file:3rd-Party-Agents/Codex.md][Codex.md]] - Codex CLI integration notes, ACP support, resume commands
-    - [[file:../../Research/Codex-Session-File-Format.md][Codex-Session-File-Format.md]] - Session format for validation
-
-*** Existing Source Files (read for context)
-    - =vendor/codex/codex-rs/core/src/rollout/recorder.rs= - Rollout hook implementation
-    - =vendor/codex/codex-rs/tui/src/cli.rs= - CLI definition with =--rollout-hook= flag
-    - =vendor/codex-acp/= - ACP mode Codex agent
-    - =crates/ah-agent-codex/= - Existing Codex integration code
-    - =crates/ah-cli/src/health/agents/codex.rs= - Codex health checks
-
-*** Rollout Hook Format
-    The =--rollout-hook= flag accepts a command that is executed after each RolloutItem
-    is written to the session file. The JSON-serialized RolloutItem is passed as the
-    last argument.
-
-    #+BEGIN_SRC bash
-    # Example: trigger snapshot after each rollout entry
-    codex --rollout-hook ah,hook,codex-rollout-entry -- "your prompt"
-    #+END_SRC
-
-    The hook receives RolloutItem JSON which can be:
-    - ={"type":"response_item","item":{"type":"local_shell_call",...}}= - Shell execution
-    - ={"type":"response_item","item":{"type":"message",...}}= - Agent message
-    - ={"type":"event_msg","msg":{...}}= - Event messages
-
 *** Deliverables
     - [ ] Implement Codex rollout hook handler for Agent Harbor (=ah hook codex-rollout-entry=)
     - [ ] Parse RolloutItem JSON and create ObservedEvents
@@ -987,18 +560,6 @@
     - [ ] Verify event capture via ACP mode (codex-acp) - no hooks needed
     - [ ] Test session file resume with generated files
     - [ ] Document both integration modes
-
-*** Files to Create/Modify
-    - =crates/ah-agents/src/codex/hooks.rs= (NEW) - Rollout hook handler
-    - =crates/ah-agents/src/codex/integration.rs= (NEW) - Codex integration
-    - =crates/ah-agents/src/codex/mod.rs= (MODIFY) - Export hook handler and integration
-    - =crates/ah-cli/src/hook/= (MODIFY) - Add codex-rollout-entry subcommand
-
-*** Codex Resume Command
-    #+BEGIN_SRC bash
-    codex --resume <session-id>
-    codex --resume-from <path-to-rollout-file>
-    #+END_SRC
 
 *** Verification
     - test_name: e2e_codex_acp_event_capture
@@ -1048,64 +609,11 @@
    followed by message entries with toolRequest/toolResponse content blocks.
    OpenCode uses JSON export format with a messages array.
 
-*** Relevant Specs (read these first)
-    - [[file:../../Research/Goose-Session-File-Format.md][Goose-Session-File-Format.md]] - Goose JSONL format specification
-    - [[file:../../Research/OpenCode-Session-File-Format.md][OpenCode-Session-File-Format.md]] - OpenCode JSON format specification
-    - [[file:3rd-Party-Agents/Goose.md][Goose.md]] - Goose integration notes (if exists)
-    - [[file:3rd-Party-Agents/OpenCode.md][OpenCode.md]] - OpenCode integration notes
-
-*** Existing Source Files (read for context)
-    - None yet - these are new implementations
-
 *** Deliverables
     - [ ] Implement GooseSessionWriter (JSONL with header + message entries)
     - [ ] Implement OpenCodeSessionWriter (JSON export format)
     - [ ] Map tool names between Agent Harbor and agent-specific names
     - [ ] Structural comparison tests against real agent session output
-
-*** Files to Create/Modify
-    - =crates/ah-agents/src/goose/session_writer.rs= (NEW) - GooseSessionWriter
-    - =crates/ah-agents/src/goose/mod.rs= (NEW) - Module structure
-    - =crates/ah-agents/src/opencode/session_writer.rs= (NEW) - OpenCodeSessionWriter
-    - =crates/ah-agents/src/opencode/mod.rs= (NEW) - Module structure
-
-*** Tool Name Mapping
-    | Agent Harbor Tool | Goose Tool | OpenCode Tool |
-    |-------------------+------------+---------------|
-    | Bash / terminal   | developer__shell | shell / execute |
-    | Read / readFile   | developer__text_editor (read) | read_file |
-    | Write / writeFile | developer__text_editor (write) | write_file |
-    | Edit / editFile   | developer__text_editor (edit) | edit_file |
-    | Grep              | developer__text_editor (search) | search |
-
-*** Goose Session Format
-    Line 1 (header):
-    #+BEGIN_SRC json
-    {"working_dir":"/path","description":"...","message_count":12,"total_tokens":4523,"model":"claude-3-5-sonnet","provider":"anthropic","session_id":"abc123","created":1719324750.0}
-    #+END_SRC
-
-    Message entries:
-    #+BEGIN_SRC json
-    {"role":"user","content":[{"type":"text","text":"List files"}],"created":1719324751.0}
-    {"role":"assistant","content":[{"type":"text","text":"I'll list the files."},{"type":"toolRequest","id":"tc_001","tool_name":"developer__shell","arguments":{"command":"ls -la"}}],"created":1719324752.0}
-    {"role":"assistant","content":[{"type":"toolResponse","id":"tc_001","tool_name":"developer__shell","content":"total 8\n..."}],"created":1719324753.0}
-    #+END_SRC
-
-*** OpenCode Session Format
-    #+BEGIN_SRC json
-    {
-      "session_id": "abc123",
-      "created_at": "2025-09-09T23:36:16.000Z",
-      "updated_at": "2025-09-10T00:15:32.000Z",
-      "model": "openai/gpt-4",
-      "messages": [
-        {"role": "user", "content": "...", "timestamp": "..."},
-        {"role": "assistant", "content": "...", "tool_calls": [...], "timestamp": "..."},
-        {"role": "tool", "tool_call_id": "...", "content": "..."}
-      ],
-      "metadata": {"cwd": "/path", "agent": "default", "provider": "openai"}
-    }
-    #+END_SRC
 
 *** Verification
     - test_name: test_goose_session_header_format
@@ -1181,40 +689,12 @@
    (macOS) to intercept process launches and file operations. This lets us capture
    what the agent is doing even when it doesn't use ACP.
 
-*** Relevant Specs (read these first)
-    - [[file:Command-Execution-Tracing.md][Command-Execution-Tracing.md]] - Complete shim architecture, message protocol,
-      passthrough recorder mode
-    - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "Command Tracing Shim Adapter"
-
-*** Existing Source Files (read for context)
-    - =crates/ah-command-trace-proto/src/messages.rs= - CommandStart, CommandChunk, CommandEnd messages
-    - =crates/ah-command-trace-shim/src/= - Shim implementation (C or Rust)
-    - =crates/ah-command-trace-server/src/lib.rs= - Server that receives shim messages
-    - =crates/ah-command-trace-client/= - Client for communicating with server
-
 *** Deliverables
     - [ ] Extend shim to emit file write events (intercept write syscalls to tracked paths)
     - [ ] Add ObservedEvent generation from CommandStart/CommandChunk messages
     - [ ] Wire shim events to ObservedEventTimeline
     - [ ] Implement file path filtering (only track workspace files)
     - [ ] Add snapshot triggers on file write completion
-
-*** Files to Create/Modify
-    - =crates/ah-command-trace-shim/src/file_tracking.rs= (NEW or MODIFY) - File write interception
-    - =crates/ah-core/src/shim_event_adapter.rs= (NEW) - Shim event to ObservedEvent conversion
-    - =crates/ah-command-trace-server/src/lib.rs= (MODIFY) - Add file write event handling
-    - =crates/ah-command-trace-proto/src/messages.rs= (MODIFY) - Add FileWrite message type
-
-*** Command Trace Protocol Extension
-    New message type for file writes:
-    #+BEGIN_SRC rust
-    pub struct FileWrite {
-        pub command_id: u64,      // Command that wrote the file
-        pub path: Vec<u8>,        // File path written
-        pub bytes_written: u64,   // Number of bytes
-        pub timestamp_ns: u64,    // When write completed
-    }
-    #+END_SRC
 
 *** Verification
     - test_name: test_shim_file_write_detection
@@ -1293,17 +773,6 @@
    snapshots. The filtering is only needed when using the command tracing shim (M9)
    to intercept tool executions from agents running in their native (non-ACP) mode.
 
-*** Relevant Specs (read these first)
-    - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "FilteredSnapshotPolicy"
-      defines the policy interface and matching algorithm
-    - [[file:Command-Execution-Tracing.md][Command-Execution-Tracing.md]] - Shim-based command interception (M9 prerequisite)
-
-*** Existing Source Files (read for context)
-    - =crates/ah-core/src/expected_events.rs= - ExpectedEventTimeline from M1
-    - =crates/ah-core/src/event_matching.rs= - Event matching logic from M1
-    - =crates/ah-command-trace-server/src/lib.rs= - Shim server from M9
-    - =crates/ah-core/src/shim_event_adapter.rs= - Shim event adapter from M9
-
 *** Deliverables
     - [ ] Define FilteredSnapshotPolicy struct
     - [ ] Implement event matching between observed (from shim) and expected (from LLM proxy)
@@ -1311,58 +780,6 @@
     - [ ] Wire policy into shim event processing pipeline
     - [ ] Create shared library (libah-expected-events-notifier) for sending notification
           events that can be linked into test processes (for mock-agent-session testing)
-
-*** Files to Create/Modify
-    - =crates/ah-core/src/filtered_snapshot_policy.rs= (NEW) - FilteredSnapshotPolicy
-    - =crates/ah-core/src/lib.rs= (MODIFY) - Export FilteredSnapshotPolicy
-    - =crates/ah-command-trace-server/src/lib.rs= (MODIFY) - Integrate policy into event handling
-    - =crates/libah-expected-events-notifier/= (NEW) - Shared library for sending expected
-          event notifications (C-compatible FFI for linking into test processes)
-
-*** FilteredSnapshotPolicy Interface
-    #+BEGIN_SRC rust
-    pub struct FilteredSnapshotPolicy {
-        expected_timeline: Arc<RwLock<ExpectedEventTimeline>>,
-        matching_config: MatchingConfig,
-    }
-
-    impl FilteredSnapshotPolicy {
-        /// Check if an observed event should trigger a snapshot
-        pub fn should_snapshot(&self, observed: &ObservedEvent) -> bool {
-            // Only snapshot if this observed event matches an expected event from the LLM
-            let timeline = self.expected_timeline.read();
-            timeline.find_matching_expected(observed, &self.matching_config).is_some()
-        }
-
-        /// Update the expected timeline (called when proxy receives LLM response)
-        pub fn add_expected_event(&self, event: ExpectedEvent) {
-            self.expected_timeline.write().push(event);
-        }
-    }
-    #+END_SRC
-
-*** Testing Approach
-
-    Since we cannot control third-party agents to force them to execute internal
-    commands, we test this milestone by extending the =just run-mock-agent-session=
-    process:
-
-    1. *Shared Notification Library*: Create =libah-expected-events-notifier=, a
-       C-compatible shared library that can send ExpectedEvent notifications to
-       the LLM proxy's notification socket. This allows test processes to simulate
-       LLM responses without running the actual proxy.
-
-    2. *Extended Mock Agent Session*: Modify the mock-agent-session to:
-       - Link against libah-expected-events-notifier
-       - Send expected events for tools it will execute (simulating LLM responses)
-       - Execute actual file edits and shell commands
-       - Also execute "spurious" commands NOT in the expected events list
-
-    3. *Non-ACP Mode Testing*: Launch the extended mock-agent-session in non-ACP
-       mode (as a real third-party agent would run), with the command tracing shim
-       intercepting its executions. Verify:
-       - Tool executions matching expected events → snapshot created
-       - Spurious tool executions (not in expected list) → NO snapshot created
 
 *** Verification
     - test_name: test_filtered_snapshot_policy_matching
@@ -1416,17 +833,6 @@
    requires coordinating snapshot restoration, session file generation, and
    agent launch configuration.
 
-*** Relevant Specs (read these first)
-    - [[file:Agent-Time-Travel.md][Agent-Time-Travel.md]] - High-level time-travel goals and user experience
-    - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "Session Forking Workflow"
-      with complete algorithm
-    - [[file:FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]] - FsSnapshotProvider.branch_from_snapshot()
-
-*** Existing Source Files (read for context)
-    - =crates/ah-fs-snapshots-traits/src/lib.rs= - branch_from_snapshot() method
-    - =crates/ah-core/src/agent_executor.rs= - Agent launch logic
-    - =crates/ah-core/src/task_config.rs= - Task configuration
-
 *** Deliverables
     - [ ] Implement SessionForker orchestrator
     - [ ] Integrate with FsSnapshotProvider.branch_from_snapshot()
@@ -1434,35 +840,6 @@
     - [ ] Inject user message at end of session file
     - [ ] Prepare AgentLaunchConfig for resume mode
     - [ ] Return ForkedSession with workspace and launch info
-
-*** Files to Create/Modify
-    - =crates/ah-core/src/session_forker.rs= (NEW) - SessionForker orchestrator
-    - =crates/ah-core/src/lib.rs= (MODIFY) - Export SessionForker
-
-*** SessionForker Interface
-    #+BEGIN_SRC rust
-    pub struct SessionForker {
-        snapshot_provider: Arc<dyn FsSnapshotProvider>,
-        session_writers: HashMap<AgentType, Arc<dyn AgentSessionWriter>>,
-    }
-
-    impl SessionForker {
-        pub async fn fork_session(
-            &self,
-            snapshot_ref: &SnapshotRef,
-            event_timeline: &ObservedEventTimeline,
-            up_to_event_index: usize,
-            injected_message: &str,
-            agent_type: AgentType,
-        ) -> Result<ForkedSession>;
-    }
-
-    pub struct ForkedSession {
-        pub workspace: PreparedWorkspace,
-        pub session_file_path: PathBuf,
-        pub launch_config: AgentLaunchConfig,
-    }
-    #+END_SRC
 
 *** Verification
     - test_name: test_session_forker_creates_branch_workspace
@@ -1518,48 +895,11 @@
    real Claude Code session mid-conversation and resume it with Claude Code
    continuing from exactly where it left off, with an injected message.
 
-*** Relevant Specs (read these first)
-    - [[file:3rd-Party-Agents/Claude-Code.md][Claude-Code.md]] - Claude Code resume command: =claude --resume <session-id>=
-    - [[file:../../Research/Claude-Session-File-Format.md][Claude-Session-File-Format.md]] - Session format requirements
-
-*** Existing Source Files (read for context)
-    - All files from M4 and M5 (Claude Code Session Writer and Hooks)
-    - =crates/ah-core/src/session_forker.rs= - From M11 (Session Forking Workflow)
-
 *** Deliverables
     - [ ] E2E test: run Claude Code session, create snapshot, fork, resume
     - [ ] Verify forked session continues from correct state
     - [ ] Verify injected message is processed by Claude Code
     - [ ] Document any edge cases or limitations
-
-*** Files to Create/Modify
-    - =tests/e2e-tests/claude-code-fork/= (NEW) - E2E test directory
-
-*** Test Scenario
-    *Phase 1: Initial Session (create fork point)*
-    1. Start Claude Code against llm-api-proxy (test-server) with scenario A
-    2. Scenario A: LLM tells agent to create test.txt with content "version 1"
-    3. Agent executes write_file tool
-    4. Scenario A: LLM tells agent to append " - modified" to test.txt
-    5. Agent executes edit_file tool
-    6. Create snapshot at this tool completion boundary (fork point)
-    7. Scenario A continues: LLM tells agent to create another.txt
-    8. Agent executes write_file tool (this happens AFTER fork point)
-
-    *Phase 2: Fork and Resume*
-    1. Fork from the snapshot created in step 6
-    2. Inject message: "Print the contents of test.txt"
-    3. Start new llm-api-proxy (test-server) with scenario B for resumed session
-    4. Launch Claude Code in resume mode with forked session file
-
-    *Phase 3: Verification*
-    1. Inspect Claude Code's initial request to proxy:
-       - Should contain conversation history up to fork point (steps 2-6)
-       - Should NOT contain "create another.txt" (happened after fork)
-       - Should contain the injected message
-    2. Scenario B responds with cat command for test.txt
-    3. Verify file contents: "version 1 - modified" (state at fork point)
-    4. Verify another.txt does NOT exist (created after fork point)
 
 *** Verification
     - test_name: e2e_claude_code_fork_conversation_history
@@ -1628,47 +968,6 @@
    These heuristics must be developed custom for each supported agent and may
    need version-specific or configuration-specific variations.
 
-*** Relevant Specs (read these first)
-    - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "Terminal Output Mapping"
-
-*** Existing Source Files (read for context)
-    - =crates/ah-recorder/src/terminal_state.rs= - TerminalState with vt100 parser, LineIndex,
-      snapshot positioning, line content access
-    - =crates/ah-recorder/src/pty.rs= - RecordingSession that feeds data to TerminalState
-    - =crates/ah-tui/src/view/session_viewer.rs= - SessionViewer widget
-    - =crates/ah-tui/src/view_model/session_viewer_model.rs= - SessionViewer state/model
-
-*** Agent Output Patterns
-
-    *Claude Code*:
-    #+BEGIN_SRC
-    ⏺ I'll create the file for you.
-
-    ✦ Write(file.txt)
-      Creating file with content...
-
-    ✓ Created file.txt (42 bytes)
-
-    ←── Snapshot indicator goes here (empty line or after "Created" line)
-    #+END_SRC
-
-    *Codex*:
-    #+BEGIN_SRC
-    shell> cat file.txt
-    [output lines...]
-
-    ←── Snapshot indicator goes here
-    #+END_SRC
-
-    *Goose*:
-    #+BEGIN_SRC
-    developer__shell: ls -la
-    total 8
-    -rw-r--r-- 1 user staff 42 ...
-
-    ←── Snapshot indicator goes here
-    #+END_SRC
-
 *** Deliverables
     - [ ] Define AgentOutputMatcher trait for agent-specific line detection
     - [ ] Implement ClaudeCodeOutputMatcher with patterns for tool start/end
@@ -1678,74 +977,6 @@
     - [ ] Integrate matchers with SessionViewer for gutter indicator display
     - [ ] Enable click-to-fork at snapshot indicator positions
     - [ ] Show event metadata on snapshot hover/focus
-
-*** Files to Create/Modify
-    - =crates/ah-agents/src/output_matchers/mod.rs= (NEW) - AgentOutputMatcher trait
-    - =crates/ah-agents/src/output_matchers/claude_code.rs= (NEW) - Claude Code patterns
-    - =crates/ah-agents/src/output_matchers/codex.rs= (NEW) - Codex patterns
-    - =crates/ah-agents/src/output_matchers/goose.rs= (NEW) - Goose patterns
-    - =crates/ah-tui/src/view/session_viewer.rs= (MODIFY) - Snapshot indicator rendering
-
-*** AgentOutputMatcher Trait
-    #+BEGIN_SRC rust
-    /// Trait for agent-specific terminal output pattern matching
-    pub trait AgentOutputMatcher: Send + Sync {
-        /// Returns the agent type this matcher handles
-        fn agent_type(&self) -> AgentType;
-
-        /// Check if a line marks the start of a tool execution
-        /// Returns Some(tool_name) if this line starts a tool execution
-        fn is_tool_start(&self, line_content: &str) -> Option<String>;
-
-        /// Check if a line marks the end of a tool execution's output
-        fn is_tool_end(&self, line_content: &str, tool_name: &str) -> bool;
-
-        /// Find the best line for placing a snapshot indicator after a tool execution
-        /// Given the tool start line and current terminal state, returns the line
-        /// where the indicator should appear (prefer empty line after output)
-        fn find_indicator_line(
-            &self,
-            terminal: &TerminalState,
-            tool_start_line: LineIndex,
-            snapshot_line: LineIndex,  // Line where snapshot was actually recorded
-        ) -> LineIndex;
-    }
-
-    // Example implementation sketch for Claude Code
-    impl AgentOutputMatcher for ClaudeCodeOutputMatcher {
-        fn is_tool_start(&self, line: &str) -> Option<String> {
-            // Match patterns like "✦ Write(file.txt)" or "✦ Bash"
-            if line.starts_with("✦ ") {
-                let tool_part = line.trim_start_matches("✦ ");
-                // Extract tool name from "Write(file.txt)" or "Bash"
-                Some(extract_tool_name(tool_part))
-            } else {
-                None
-            }
-        }
-
-        fn is_tool_end(&self, line: &str, _tool_name: &str) -> bool {
-            // Match patterns like "✓ Created file.txt" or "✓ Command completed"
-            line.starts_with("✓ ")
-        }
-
-        fn find_indicator_line(
-            &self,
-            terminal: &TerminalState,
-            _tool_start: LineIndex,
-            snapshot_line: LineIndex,
-        ) -> LineIndex {
-            // Look for empty line after snapshot_line, otherwise use snapshot_line
-            let next_line = snapshot_line + 1;
-            if let Some(content) = terminal.line_content_by_line_index(next_line) {
-                if content.trim().is_empty() {
-                    return next_line;
-                }
-            }
-            snapshot_line
-        }
-    }
-    #+END_SRC
 
 *** Verification
     - test_name: test_claude_code_output_matcher_tool_start

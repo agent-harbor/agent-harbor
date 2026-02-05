@@ -1,4 +1,4 @@
-1798
+1826
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -416,6 +416,7 @@ Toolhelp
 Truecolor
 Turbopack
 UCRT
+UDZO
 UEFI
 UIPC
 UIs
@@ -606,6 +607,7 @@ clonable
 cloneable
 clonefile
 closedir
+cloudflarestorage
 cloudimg
 cmdline
 cmsg
@@ -618,6 +620,7 @@ codegen
 codepoint
 codepoints
 codesign
+codesigning
 codexpolicy
 colorspace
 compadd
@@ -635,12 +638,14 @@ controllen
 conv
 cooldown
 copyfile
+copyto
 copyup
 coreutils
 cpio
 cpuid
 cpus
 creat
+createrepo
 creds
 critcmp
 crosshairs
@@ -662,6 +667,7 @@ datagram
 datetime
 daytona
 deamon
+dearmor
 debootstrap
 debugfs
 debuginfo
@@ -698,6 +704,7 @@ dispay
 distributables
 distro
 distros
+dists
 dladdr
 dlopen
 dlsym
@@ -725,6 +732,7 @@ drwxrwxr
 dtolnay
 dtruss
 dumpable
+dvvv
 dydl
 dylib
 dylibs
@@ -804,6 +812,7 @@ fiemap
 filder
 fileapi
 filehandles
+filelists
 fileno
 fileset
 filtergraph
@@ -834,6 +843,7 @@ fsbench
 fsetxattr
 fseventsd
 fskit
+fskitd
 fslckout
 fsmodule
 fsprogs
@@ -857,6 +867,7 @@ getattrlistbulk
 getcwd
 getenv
 getfattr
+getfd
 getgid
 getpeereid
 getpeerucred
@@ -882,6 +893,7 @@ gofmt
 goldens
 googlecode
 googleusercontent
+gpgconf
 gpts
 grantpt
 granularities
@@ -930,6 +942,7 @@ initialise
 initialprompt
 inlining
 inmem
+inmemory
 inodes
 inotify
 inplace
@@ -962,6 +975,7 @@ joshka
 journaling
 json
 jsonlines
+jsrsasign
 juhaku
 jziw
 karabiner
@@ -972,6 +986,7 @@ kevent
 kevents
 kexec
 kexts
+keyid
 keymap
 keypair
 keypresses
@@ -1169,6 +1184,7 @@ nomount
 nonblocking
 noninteractive
 nosandbox
+nosniff
 nosuid
 notarytool
 notif
@@ -1254,6 +1270,7 @@ pixman
 pjdfs
 pjdfstest
 pjdfstests
+pkgbuild
 pkgs
 pkill
 plists
@@ -1281,6 +1298,7 @@ preconfigured
 preexec
 prefs
 prek
+prereqs
 prerm
 prespecified
 println
@@ -1294,6 +1312,7 @@ progname
 promptingguide
 proptest
 prost
+provisionprofile
 proxyport
 proxytunnel
 pseudoterminal
@@ -1311,6 +1330,7 @@ pwauth
 pwrite
 pwritev
 pwsh
+pwuser
 pyarrow
 pycache
 pydantic
@@ -1340,12 +1360,14 @@ ratatui
 rawvideo
 rcapture
 rcfgijxcjgaa
+rclone
 rdbg
 rdev
 readahead
 readlines
 readlink
 readlinkat
+readv
 readyz
 realpath
 reanchor
@@ -1373,7 +1395,10 @@ renameatx
 renamex
 reparenting
 replayable
+repodata
+repomd
 repr
+reprepro
 reqeusts
 reqwest
 rescan
@@ -1495,6 +1520,7 @@ sourcegraph
 spack
 sparseimage
 spawnp
+spctl
 speckit
 spiffe
 spindump
@@ -1556,6 +1582,7 @@ sweap
 swtpm
 symlinkat
 sympy
+syntaxhighlight
 sysadminctl
 syscall
 syscalls
@@ -1644,6 +1671,7 @@ unallowed
 unasserted
 unattend
 unddownloaded
+undock
 unentitled
 unidiff
 uniffi
