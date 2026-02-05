@@ -170,6 +170,26 @@ base64 -i AgentHarbor.provisionprofile | pbcopy
 # Add as PROVISION_PROFILE_APP secret
 ```
 
+### How Profiles Are Used in the Build
+
+The build script (`scripts/build-macos-bundle.sh`) embeds provisioning profiles into
+the app bundle at these locations:
+
+- **Host app:** `AgentHarbor.app/Contents/embedded.provisionprofile`
+- **FSKit extension:** `AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile`
+
+The profiles link the code signing identity to the entitlements approved by Apple.
+Without embedded profiles, the app will build and sign successfully but Gatekeeper
+may reject it on machines with SIP enabled.
+
+**Development builds:** When `PROVISION_PROFILE_APP` and `PROVISION_PROFILE_EXTENSION`
+environment variables are not set, the build script skips profile embedding. This
+allows local development without requiring production profiles.
+
+**Production builds:** The CI workflow decodes profiles from secrets and passes
+their paths to the build script via environment variables. The script then copies
+the profiles into the bundle before code signing.
+
 ## Step 5 — Configure GitHub Secrets
 
 Add these secrets to the GitHub repository (Settings > Secrets and variables >
@@ -346,6 +366,46 @@ The provisioning profile does not include the required entitlements. Verify
 that the Apple entitlement approval (Step 3) is complete and the profile was
 regenerated afterward.
 
+### "No provisioning profile embedded"
+
+If the verification script warns about missing provisioning profiles:
+
+1. **For development builds:** This is expected. Development builds with Apple
+   Development certificates don't require provisioning profiles when SIP is
+   disabled.
+
+2. **For production builds:** Ensure the GitHub secrets are configured:
+   - `PROVISION_PROFILE_APP` - Base64-encoded host app profile
+   - `PROVISION_PROFILE_EXTENSION` - Base64-encoded extension profile
+
+   Verify the profiles were created correctly in the Apple Developer Portal:
+   ```bash
+   # Decode and inspect a profile
+   base64 -d <<< "$PROVISION_PROFILE_APP" > /tmp/profile.provisionprofile
+   security cms -D -i /tmp/profile.provisionprofile | less
+   ```
+
+   Look for the `Entitlements` section to verify the required capabilities are
+   included.
+
+### Inspecting Provisioning Profiles
+
+To inspect an embedded provisioning profile:
+
+```bash
+# Extract profile contents (requires the app bundle)
+security cms -D -i AgentHarbor.app/Contents/embedded.provisionprofile
+
+# For the extension profile
+security cms -D -i AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile
+```
+
+Key fields to check:
+- `Name`: Profile name from the Developer Portal
+- `TeamIdentifier`: Should match your Team ID (22N368X833)
+- `Entitlements`: Must include all required entitlements
+- `ExpirationDate`: Profiles expire after 1 year and must be renewed
+
 ### Gatekeeper Rejection
 
 ```bash
@@ -383,6 +443,7 @@ The verification script (`scripts/verify-macos-signing.sh`) checks:
 - Correct entitlements for FSKit extension
 - Hardened runtime enabled
 - DMG signature (if applicable)
+- **Embedded provisioning profiles** (warns if missing, doesn't fail)
 
 ### Manual Verification Commands
 

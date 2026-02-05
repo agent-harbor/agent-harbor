@@ -328,16 +328,32 @@ jobs:
 
       # Provisioning profiles must be placed in the standard macOS location so
       # that codesign and Xcode can discover them during the build.
+      # The profiles are optional - if secrets are not configured, the build
+      # will succeed but without embedded provisioning profiles (development mode).
       - name: Install Provisioning Profiles
         env:
           PROFILE_APP: ${{ secrets.PROVISION_PROFILE_APP }}
           PROFILE_EXT: ${{ secrets.PROVISION_PROFILE_EXTENSION }}
         run: |
           mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-          echo "$PROFILE_APP" | base64 --decode \
-              > ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile
-          echo "$PROFILE_EXT" | base64 --decode \
-              > ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarborFS.provisionprofile
+
+          # Install host app profile if secret is configured
+          if [[ -n "$PROFILE_APP" ]]; then
+            echo "$PROFILE_APP" | base64 --decode \
+                > ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile
+            echo "Installed host app provisioning profile"
+          else
+            echo "Skipping host app profile (PROVISION_PROFILE_APP secret not configured)"
+          fi
+
+          # Install extension profile if secret is configured
+          if [[ -n "$PROFILE_EXT" ]]; then
+            echo "$PROFILE_EXT" | base64 --decode \
+                > ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarborFS.provisionprofile
+            echo "Installed FSKit extension provisioning profile"
+          else
+            echo "Skipping extension profile (PROVISION_PROFILE_EXTENSION secret not configured)"
+          fi
 
       # The App Store Connect API key authenticates notarytool without
       # requiring an Apple ID password or interactive login.
@@ -348,9 +364,15 @@ jobs:
           mkdir -p ~/private_keys
           echo "$API_KEY" | base64 --decode > ~/private_keys/AuthKey.p8
 
+      # Set provisioning profile paths for the build script.
+      # The profiles were installed in the "Install Provisioning Profiles" step.
+      # If secrets are not configured, paths will point to non-existent files and
+      # the build script will gracefully skip embedding (for development builds).
       - name: Build AgentHarbor (Release)
         env:
           CODESIGN_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
+          PROVISION_PROFILE_APP: ~/Library/MobileDevice/Provisioning Profiles/AgentHarbor.provisionprofile
+          PROVISION_PROFILE_EXTENSION: ~/Library/MobileDevice/Provisioning Profiles/AgentHarborFS.provisionprofile
         run: nix develop -c just build-agent-harbor-release
 
       # Create a CLI-only tarball for Homebrew and direct downloads.
@@ -453,9 +475,10 @@ jobs:
         if: always()
         run: |
           security delete-keychain build.keychain || true
-          rm -f ~/private_keys/AuthKey.p8
-          rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile
-          rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarborFS.provisionprofile
+          rm -f ~/private_keys/AuthKey.p8 || true
+          # Remove provisioning profiles (may not exist if secrets weren't configured)
+          rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile || true
+          rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarborFS.provisionprofile || true
 
   # --------------------------------------------------------------------------
   # Verify Linux Packages in Containers

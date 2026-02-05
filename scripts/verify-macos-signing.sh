@@ -345,9 +345,14 @@ test_cli_binary_signatures() {
         signed_count=$((signed_count + 1))
 
         # Check for hardened runtime
+        # Extract flags from CodeDirectory line (format: "flags=0x10000(runtime)")
+        # Note: codesign -dvv outputs to stderr, so we redirect to stdout for parsing
+        local sig_info
+        sig_info=$(codesign -dvv "$binary" 2>&1)
         local flags
-        flags=$(codesign -dvv "$binary" 2>&1 | grep "^flags=" | cut -d= -f2-)
-        if echo "$flags" | grep -q "runtime"; then
+        flags=$(echo "$sig_info" | grep -o 'flags=[^[:space:]]*' | cut -d= -f2- || true)
+
+        if [[ -n "$flags" ]] && echo "$flags" | grep -q "runtime"; then
           pass "CLI binary signed with hardened runtime: $binary_name"
         else
           warn "CLI binary signed but missing hardened runtime: $binary_name"
@@ -574,6 +579,77 @@ test_hardened_runtime() {
   fi
 }
 
+# Test: verify_provisioning_profiles
+# Verifies that provisioning profiles are embedded (for production builds)
+# This check passes even without profiles (for development builds) but warns.
+test_provisioning_profiles() {
+  local app_path="$1"
+  blue "Checking provisioning profiles..."
+
+  local has_app_profile=false
+  local has_ext_profile=false
+
+  # Check host app provisioning profile
+  local app_profile="$app_path/Contents/embedded.provisionprofile"
+  if [[ -f "$app_profile" ]]; then
+    has_app_profile=true
+    pass "Host app provisioning profile present"
+
+    # Extract and display profile info (requires security command)
+    if command -v security &>/dev/null; then
+      local profile_name
+      profile_name=$(security cms -D -i "$app_profile" 2>/dev/null | \
+        grep -A1 '<key>Name</key>' | grep '<string>' | \
+        sed 's/.*<string>\(.*\)<\/string>.*/\1/' | head -1)
+      if [[ -n "$profile_name" ]]; then
+        info "Profile name: $profile_name"
+      fi
+
+      # Check if profile contains required entitlements
+      local profile_ents
+      profile_ents=$(security cms -D -i "$app_profile" 2>/dev/null || true)
+      if echo "$profile_ents" | grep -q "com.apple.developer.system-extension.install"; then
+        pass "Profile includes system-extension.install entitlement"
+      else
+        warn "Profile may be missing system-extension.install entitlement"
+      fi
+    fi
+  else
+    warn "No host app provisioning profile (Contents/embedded.provisionprofile)"
+    info "(Required for production distribution with restricted entitlements)"
+  fi
+
+  # Check extension provisioning profile
+  local ext_profile="$app_path/Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile"
+  if [[ -f "$ext_profile" ]]; then
+    has_ext_profile=true
+    pass "FSKit extension provisioning profile present"
+
+    # Check for FSKit entitlement in profile
+    if command -v security &>/dev/null; then
+      local ext_profile_ents
+      ext_profile_ents=$(security cms -D -i "$ext_profile" 2>/dev/null || true)
+      if echo "$ext_profile_ents" | grep -q "com.apple.developer.fskit.fsmodule"; then
+        pass "Profile includes fskit.fsmodule entitlement"
+      else
+        warn "Profile may be missing fskit.fsmodule entitlement"
+      fi
+    fi
+  else
+    if [[ -d "$app_path/Contents/Extensions/AgentFSKitExtension.appex" ]]; then
+      warn "No FSKit extension provisioning profile"
+      info "(Required for production distribution with FSKit entitlements)"
+    fi
+  fi
+
+  # Summary
+  if [[ "$has_app_profile" == true ]] && [[ "$has_ext_profile" == true ]]; then
+    info "Both provisioning profiles embedded (production-ready)"
+  elif [[ "$has_app_profile" == false ]] && [[ "$has_ext_profile" == false ]]; then
+    info "No provisioning profiles (development build)"
+  fi
+}
+
 # Test: verify_consistent_signing
 # Verifies all components are signed with the same identity (required for notarization)
 test_consistent_signing() {
@@ -722,6 +798,8 @@ main() {
   test_consistent_signing "$app_path"
   echo ""
   test_entitlements "$app_path"
+  echo ""
+  test_provisioning_profiles "$app_path"
   echo ""
 
   # If not already checked via DMG, check app directly
