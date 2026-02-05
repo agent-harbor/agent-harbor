@@ -10,6 +10,7 @@ import Store from 'electron-store';
 import guiCore from '@agent-harbor/gui-core';
 import { automationShell } from './browser-automation/automation-shell';
 import { startAutomationRpcServer } from './automation-rpc';
+import { startAhWebui, stopAhWebui, getWebuiUrl } from './ah-webui-subprocess';
 const { helloFromRust, getPlatform } = guiCore;
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
@@ -103,28 +104,67 @@ function createMainWindow(): void {
     mainWindow.maximize();
   }
 
-  // Load the WebUI from localhost
-  // In development: loads from mock server (localhost:3001)
-  // In production: will load from `ah webui` subprocess (M0.4)
-  const webuiUrl = process.env.WEBUI_URL || 'http://localhost:3001';
+  // Load the WebUI
+  // Priority: WEBUI_URL env var > ah webui subprocess > fallback error
+  const loadWebUI = async () => {
+    let webuiUrl: string;
 
-  mainWindow.loadURL(webuiUrl).catch(err => {
-    console.error('Failed to load WebUI:', err);
-    // Show error page if WebUI fails to load
-    if (mainWindow) {
-      mainWindow.loadURL(`data:text/html,
-        <html>
-          <head><title>${APP_NAME} - Error</title></head>
-          <body style="font-family: system-ui; padding: 40px; text-align: center;">
-            <h1>🚢 ${APP_NAME}</h1>
-            <p style="color: red;">Failed to load WebUI from ${webuiUrl}</p>
-            <p><em>Make sure the WebUI server is running</em></p>
-            <pre style="text-align: left; background: #f5f5f5; padding: 10px;">${err}</pre>
-          </body>
-        </html>
-      `);
+    if (process.env.WEBUI_URL) {
+      // Development override: use provided URL (e.g., mock server)
+      webuiUrl = process.env.WEBUI_URL;
+      console.log(`[main] Using WEBUI_URL override: ${webuiUrl}`);
+    } else {
+      // Production: start ah webui subprocess
+      try {
+        console.log('[main] Starting ah webui subprocess...');
+        webuiUrl = await startAhWebui();
+        console.log(`[main] WebUI ready at: ${webuiUrl}`);
+      } catch (error) {
+        console.error('[main] Failed to start ah webui:', error);
+        // Show error page
+        if (mainWindow) {
+          mainWindow.loadURL(`data:text/html,
+            <html>
+              <head><title>${APP_NAME} - Error</title></head>
+              <body style="font-family: system-ui; padding: 40px; text-align: center;">
+                <h1>${APP_NAME}</h1>
+                <p style="color: red;">Failed to start the WebUI server</p>
+                <p><em>The bundled 'ah' binary could not be started.</em></p>
+                <pre style="text-align: left; background: #f5f5f5; padding: 10px; max-width: 600px; margin: 20px auto; overflow-x: auto;">${error}</pre>
+                <p style="margin-top: 20px;">
+                  <strong>Troubleshooting:</strong><br>
+                  • Ensure the app is properly installed<br>
+                  • Check Console.app for detailed error logs<br>
+                  • Try running 'ah webui' from Terminal
+                </p>
+              </body>
+            </html>
+          `);
+        }
+        return;
+      }
     }
-  });
+
+    // Load the WebUI URL
+    mainWindow?.loadURL(webuiUrl).catch(err => {
+      console.error('Failed to load WebUI:', err);
+      if (mainWindow) {
+        mainWindow.loadURL(`data:text/html,
+          <html>
+            <head><title>${APP_NAME} - Error</title></head>
+            <body style="font-family: system-ui; padding: 40px; text-align: center;">
+              <h1>${APP_NAME}</h1>
+              <p style="color: red;">Failed to load WebUI from ${webuiUrl}</p>
+              <p><em>The server started but the page could not be loaded.</em></p>
+              <pre style="text-align: left; background: #f5f5f5; padding: 10px;">${err}</pre>
+            </body>
+          </html>
+        `);
+      }
+    });
+  };
+
+  loadWebUI();
 
   // Show window when ready to prevent visual flash
   mainWindow.once('ready-to-show', () => {
@@ -290,6 +330,17 @@ app.on('window-all-closed', () => {
   if (!isAutomationMode && process.platform !== 'darwin') {
     app.quit();
   }
+});
+
+// Clean up ah webui subprocess before quitting
+app.on('before-quit', () => {
+  console.log('[main] App quitting, stopping ah webui subprocess...');
+  stopAhWebui();
+});
+
+// Also handle will-quit for extra safety
+app.on('will-quit', () => {
+  stopAhWebui();
 });
 
 // Security: Prevent new window creation

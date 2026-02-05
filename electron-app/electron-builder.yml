@@ -33,6 +33,33 @@ mac:
   entitlementsInherit: build/entitlements.mac.plist
   # Code signing configuration (uses environment variables)
   # Set APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID for notarization
+  # Bundle CLI binaries for ah webui subprocess
+  # Built by: just build-cli-darwin-universal (or arch-specific)
+  extraResources:
+    - from: ../target/aarch64-apple-darwin/release/ah
+      to: cli/ah-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/ah
+      to: cli/ah-x64
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon
+      to: cli/ah-fs-snapshots-daemon-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon
+      to: cli/ah-fs-snapshots-daemon-x64
+      filter:
+        - '**/*'
+  # Bundle FSKit extension for macOS 15.4+ AgentFS support
+  # Built by: just build-fskit-extension
+  # Goes into Contents/Extensions/ per Apple requirements
+  extraFiles:
+    - from: ../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex
+      to: Extensions/AgentFSKitExtension.appex
+      filter:
+        - '**/*'
 
 dmg:
   title: Agent Harbor ${version}
@@ -96,6 +123,25 @@ linux:
         - arm64
   icon: assets/icons
   category: Development
+  # Bundle CLI binaries for ah webui subprocess
+  # Built by: cargo build --release -p ah-cli
+  extraResources:
+    - from: ../target/x86_64-unknown-linux-gnu/release/ah
+      to: cli/ah-x64
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-unknown-linux-gnu/release/ah
+      to: cli/ah-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
+      to: cli/ah-fs-snapshots-daemon-x64
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
+      to: cli/ah-fs-snapshots-daemon-arm64
+      filter:
+        - '**/*'
   maintainer: Agent Harbor Team <support@agentharbor.io>
   vendor: Schelling Point Labs Inc
   synopsis: AI Agent Workspace Manager
