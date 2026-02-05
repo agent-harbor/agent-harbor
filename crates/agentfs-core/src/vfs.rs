@@ -1563,7 +1563,7 @@ impl FsCore {
 
         // Emit Modified event for metadata change
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Modified {
+        self.emit_event_lazy(|| EventKind::Modified {
             path: path.to_string_lossy().to_string(),
         });
 
@@ -1786,7 +1786,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             node_id: file_node_id,
-            path: path.to_path_buf(),
+            path: self.handle_path_for_events(path),
             kind: HandleType::File {
                 options: opts.clone(),
                 deleted: false,
@@ -1795,7 +1795,7 @@ impl FsCore {
         self.handles.lock().unwrap().insert(handle_id, handle);
 
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created {
+        self.emit_event_lazy(|| EventKind::Created {
             path: path.to_string_lossy().to_string(),
         });
 
@@ -1855,7 +1855,7 @@ impl FsCore {
         self.link_child_into_parent(parent_id, internal_name.as_ref(), dir_node_id)?;
 
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created {
+        self.emit_event_lazy(|| EventKind::Created {
             path: path.to_string_lossy().to_string(),
         });
 
@@ -2119,7 +2119,7 @@ impl FsCore {
 
         // Emit event
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::SnapshotCreated {
+        self.emit_event_lazy(|| EventKind::SnapshotCreated {
             id: snapshot_id,
             name: name_owned.clone(),
         });
@@ -2486,7 +2486,7 @@ impl FsCore {
 
         // Emit event
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::BranchCreated {
+        self.emit_event_lazy(|| EventKind::BranchCreated {
             id: branch_id,
             name: name.map(|s| s.to_string()),
         });
@@ -3247,6 +3247,7 @@ impl FsCore {
         false
     }
 
+    #[cfg(feature = "events")]
     fn emit_event(&self, event: EventKind) {
         if !self.config.track_events {
             return;
@@ -3256,6 +3257,27 @@ impl FsCore {
         for sink in subscriptions.values() {
             sink.on_event(&event);
         }
+    }
+
+    #[cfg(feature = "events")]
+    fn emit_event_lazy<F>(&self, make_event: F)
+    where
+        F: FnOnce() -> EventKind,
+    {
+        if !self.config.track_events {
+            return;
+        }
+        self.emit_event(make_event());
+    }
+
+    fn handle_path_for_events(&self, path: &Path) -> PathBuf {
+        #[cfg(feature = "events")]
+        {
+            if self.config.track_events {
+                return path.to_path_buf();
+            }
+        }
+        PathBuf::new()
     }
 
     fn ensure_parent_dir_allows_creation(&self, pid: &PID, parent_id: NodeId) -> FsResult<()> {
@@ -3413,7 +3435,7 @@ impl FsCore {
         self.link_child_into_parent(parent_id, name, node_id)?;
 
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created {
+        self.emit_event_lazy(|| EventKind::Created {
             path: path.to_string_lossy().to_string(),
         });
 
@@ -3482,7 +3504,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             node_id: file_node_id,
-            path: path.to_path_buf(),
+            path: self.handle_path_for_events(path),
             kind: HandleType::File {
                 options: opts.clone(),
                 deleted: false,
@@ -3491,10 +3513,10 @@ impl FsCore {
 
         self.handles.lock().unwrap().insert(handle_id, handle);
 
-        // Emit event
-        let path_str = path.to_string_lossy().to_string();
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
 
         Ok(handle_id)
     }
@@ -3556,7 +3578,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             node_id: file_node_id,
-            path: path.to_path_buf(),
+            path: self.handle_path_for_events(path),
             kind: HandleType::File {
                 options: opts.clone(),
                 deleted: false,
@@ -3565,10 +3587,10 @@ impl FsCore {
 
         self.handles.lock().unwrap().insert(handle_id, handle);
 
-        // Emit event
-        let path_str = path.to_string_lossy().to_string();
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
 
         Ok(handle_id)
     }
@@ -3636,7 +3658,7 @@ impl FsCore {
                 let handle = Handle {
                     id: handle_id,
                     node_id,
-                    path: path.to_path_buf(),
+                    path: self.handle_path_for_events(path),
                     kind: HandleType::File {
                         options: opts.clone(),
                         deleted: false,
@@ -3722,7 +3744,7 @@ impl FsCore {
                 let handle = Handle {
                     id: handle_id,
                     node_id,
-                    path: path.to_path_buf(),
+                    path: self.handle_path_for_events(path),
                     kind: HandleType::File {
                         options: opts.clone(),
                         deleted: false,
@@ -4348,7 +4370,7 @@ impl FsCore {
 
         #[cfg(feature = "events")]
         if written > 0 {
-            self.emit_event(EventKind::Modified {
+            self.emit_event_lazy(|| EventKind::Modified {
                 path: handle_path.to_string_lossy().to_string(),
             });
         }
@@ -4451,7 +4473,7 @@ impl FsCore {
 
         #[cfg(feature = "events")]
         {
-            self.emit_event(EventKind::Modified {
+            self.emit_event_lazy(|| EventKind::Modified {
                 path: handle_path.to_string_lossy().to_string(),
             });
         }
@@ -4594,7 +4616,7 @@ impl FsCore {
 
         #[cfg(feature = "events")]
         {
-            self.emit_event(EventKind::Modified {
+            self.emit_event_lazy(|| EventKind::Modified {
                 path: dst_info.2.to_string_lossy().to_string(),
             });
         }
@@ -4938,7 +4960,7 @@ impl FsCore {
 
         // Emit Modified event for metadata change
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Modified {
+        self.emit_event_lazy(|| EventKind::Modified {
             path: path.to_string_lossy().to_string(),
         });
 
@@ -5000,10 +5022,10 @@ impl FsCore {
 
         self.link_child_into_parent(parent_id, dir_name, dir_node_id)?;
 
-        // Emit event
-        let path_str = path.to_string_lossy().to_string();
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
 
         Ok(())
     }
@@ -5070,10 +5092,10 @@ impl FsCore {
 
         self.link_child_into_parent(parent_id, dir_name, dir_node_id)?;
 
-        // Emit event
-        let path_str = path.to_string_lossy().to_string();
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
 
         Ok(())
     }
@@ -5109,10 +5131,10 @@ impl FsCore {
             nodes.remove(&node_id);
         }
 
-        // Emit event
-        let path_str = path.to_string_lossy().to_string();
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Removed { path: path_str });
+        self.emit_event_lazy(|| EventKind::Removed {
+            path: path.to_string_lossy().to_string(),
+        });
 
         Ok(())
     }
@@ -5419,7 +5441,7 @@ impl FsCore {
                     let handle = Handle {
                         id: handle_id,
                         node_id,
-                        path: path.to_path_buf(),
+                        path: self.handle_path_for_events(path),
                         kind: HandleType::Directory {
                             position: 0,
                             entries,
@@ -5473,7 +5495,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             node_id,
-            path: path.to_path_buf(),
+            path: self.handle_path_for_events(path),
             kind: HandleType::Directory {
                 position: 0,
                 entries: entries.into_iter().map(|(entry, _)| entry).collect(),
@@ -5534,10 +5556,12 @@ impl FsCore {
 
             // Emit Modified event for metadata change
             #[cfg(feature = "events")]
-            drop(nodes); // Release lock before emitting event
-            self.emit_event(EventKind::Modified {
-                path: path.to_string_lossy().to_string(),
-            });
+            if self.config.track_events {
+                drop(nodes); // Release lock before emitting event
+                self.emit_event_lazy(|| EventKind::Modified {
+                    path: path.to_string_lossy().to_string(),
+                });
+            }
 
             Ok(())
         } else {
@@ -5559,10 +5583,12 @@ impl FsCore {
             if node.xattrs.remove(name).is_some() {
                 // Emit Modified event for metadata change
                 #[cfg(feature = "events")]
-                drop(nodes); // Release lock before emitting event
-                self.emit_event(EventKind::Modified {
-                    path: path.to_string_lossy().to_string(),
-                });
+                if self.config.track_events {
+                    drop(nodes); // Release lock before emitting event
+                    self.emit_event_lazy(|| EventKind::Modified {
+                        path: path.to_string_lossy().to_string(),
+                    });
+                }
 
                 Ok(())
             } else {
@@ -6310,10 +6336,10 @@ impl FsCore {
 
         self.unlink_child_from_parent(parent_id, &name);
 
-        // Emit event
-        let path_str = path.to_string_lossy().to_string();
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Removed { path: path_str });
+        self.emit_event_lazy(|| EventKind::Removed {
+            path: path.to_string_lossy().to_string(),
+        });
 
         Ok(())
     }
@@ -6364,7 +6390,7 @@ impl FsCore {
 
         // Emit Modified event for metadata change
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Modified {
+        self.emit_event_lazy(|| EventKind::Modified {
             path: path.to_string_lossy().to_string(),
         });
 
@@ -6786,10 +6812,12 @@ impl FsCore {
         // Emit Modified event for file content change
         #[cfg(feature = "events")]
         {
-            drop(nodes); // Release lock before emitting event
-            self.emit_event(EventKind::Modified {
-                path: handle_path.to_string_lossy().to_string(),
-            });
+            if self.config.track_events {
+                drop(nodes); // Release lock before emitting event
+                self.emit_event_lazy(|| EventKind::Modified {
+                    path: handle_path.to_string_lossy().to_string(),
+                });
+            }
         }
 
         Ok(())
@@ -7307,7 +7335,7 @@ impl FsCore {
         }
 
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Renamed {
+        self.emit_event_lazy(|| EventKind::Renamed {
             from: old.to_string_lossy().to_string(),
             to: new.to_string_lossy().to_string(),
         });
@@ -7355,10 +7383,10 @@ impl FsCore {
 
         self.link_child_into_parent(parent_id, &link_name, symlink_node_id)?;
 
-        // Emit event
-        let path_str = linkpath.to_string_lossy().to_string();
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: linkpath.to_string_lossy().to_string(),
+        });
 
         Ok(())
     }
@@ -7425,10 +7453,10 @@ impl FsCore {
             }
         }
 
-        // Emit event
-        let path_str = new_path.to_string_lossy().to_string();
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: new_path.to_string_lossy().to_string(),
+        });
 
         Ok(())
     }
@@ -7580,7 +7608,7 @@ impl FsCore {
         self.nodes.lock().unwrap().remove(&node_id);
 
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Removed {
+        self.emit_event_lazy(|| EventKind::Removed {
             path: path.to_string_lossy().to_string(),
         });
 
@@ -7636,7 +7664,7 @@ impl FsCore {
         self.unlink_child_from_parent(parent_id, &name);
 
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Removed {
+        self.emit_event_lazy(|| EventKind::Removed {
             path: path.to_string_lossy().to_string(),
         });
 
@@ -7751,7 +7779,7 @@ impl FsCore {
         self.link_child_into_parent(parent_id, link_name, node_id)?;
 
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created {
+        self.emit_event_lazy(|| EventKind::Created {
             path: link.to_string_lossy().to_string(),
         });
 
@@ -7840,11 +7868,12 @@ impl FsCore {
         node.times.ctime_nsec = nsec;
 
         #[cfg(feature = "events")]
-        drop(nodes);
-        #[cfg(feature = "events")]
-        self.emit_event(EventKind::Modified {
-            path: path.to_string_lossy().to_string(),
-        });
+        if self.config.track_events {
+            drop(nodes);
+            self.emit_event_lazy(|| EventKind::Modified {
+                path: path.to_string_lossy().to_string(),
+            });
+        }
 
         Ok(())
     }
@@ -8039,7 +8068,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             node_id,
-            path: path.to_path_buf(),
+            path: self.handle_path_for_events(path),
             kind: HandleType::Directory {
                 position: 0,
                 entries: Vec::new(),

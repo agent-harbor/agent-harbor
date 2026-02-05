@@ -421,6 +421,7 @@ version = "0.1.0"
 dependencies = [
  "agentfs-core",
  "agentfs-proto",
+ "ahash",
  "anyhow",
  "clap",
  "crossbeam-queue",

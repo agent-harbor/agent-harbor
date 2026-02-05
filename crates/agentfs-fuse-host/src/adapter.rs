@@ -22,6 +22,7 @@ use fuser::{
     TimeOrNow, consts::FOPEN_DIRECT_IO, fuse_forget_one,
 };
 // Linux-only passthrough support (requires abi-7-40 feature)
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 #[cfg(target_os = "linux")]
 use fuser::{BackingId, consts::FUSE_PASSTHROUGH};
 use libc::{
@@ -29,7 +30,6 @@ use libc::{
     ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSUP, EPERM, ESTALE, O_ACCMODE, c_int,
 };
 use ssz::{Decode, Encode};
-use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
@@ -4420,7 +4420,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 ) {
                     Ok((handle_id, node_id, attr)) => {
                         self.note_target_path_dirty(&client_pid, &full_path, path);
-                        let ino = self.record_path_for_node(&client_pid, full_path, node_id);
+                        let ino = self.fuse_ino_from_node(node_id);
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
                         self.track_handle(ino, handle_id.0, &client_pid);
                         self.bump_lookup(ino, 1);
@@ -4428,38 +4428,38 @@ impl fuser::Filesystem for AgentFsFuse {
 
                         #[cfg(target_os = "linux")]
                         if self.passthrough_active() {
-                            if let Some(canonical_path) =
-                                self.inode_to_path(ino).map(|p| p.to_vec())
-                            {
-                                let user_path = self.path_from_bytes(&canonical_path);
-                                match self.try_passthrough_create(
-                                    PassthroughOpenRequest {
-                                        ino,
-                                        user_path,
-                                        handle_id,
-                                        options: &options,
+                            match self.try_passthrough_create(
+                                PassthroughOpenRequest {
+                                    ino,
+                                    user_path: path,
+                                    handle_id,
+                                    options: &options,
+                                    open_flags,
+                                },
+                                reply,
+                                &entry_ttl,
+                                &fuse_attr,
+                                0,
+                            ) {
+                                Ok(()) => {
+                                    self.record_path_for_node(&client_pid, full_path, node_id);
+                                    return;
+                                }
+                                Err(reply) => {
+                                    self.record_path_for_node(&client_pid, full_path, node_id);
+                                    reply.created(
+                                        &entry_ttl,
+                                        &fuse_attr,
+                                        0,
+                                        handle_id.0,
                                         open_flags,
-                                    },
-                                    reply,
-                                    &entry_ttl,
-                                    &fuse_attr,
-                                    0,
-                                ) {
-                                    Ok(()) => return,
-                                    Err(reply) => {
-                                        reply.created(
-                                            &entry_ttl,
-                                            &fuse_attr,
-                                            0,
-                                            handle_id.0,
-                                            open_flags,
-                                        );
-                                        return;
-                                    }
+                                    );
+                                    return;
                                 }
                             }
                         }
 
+                        self.record_path_for_node(&client_pid, full_path, node_id);
                         reply.created(&entry_ttl, &fuse_attr, 0, handle_id.0, open_flags);
                         return;
                     }
@@ -4517,7 +4517,7 @@ impl fuser::Filesystem for AgentFsFuse {
                         self.core.getattr_child_by_id_name(parent_node_id, name.as_bytes()),
                         self.core.resolve_child_id_by_id_name(parent_node_id, name.as_bytes()),
                     ) {
-                        let ino = self.record_path_for_node(&client_pid, full_path, node_id);
+                        let ino = self.fuse_ino_from_node(node_id);
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
                         self.track_handle(ino, handle_id.0, &client_pid);
                         self.bump_lookup(ino, 1);
@@ -4525,14 +4525,57 @@ impl fuser::Filesystem for AgentFsFuse {
 
                         #[cfg(target_os = "linux")]
                         if self.passthrough_active() {
-                            if let Some(canonical_path) =
-                                self.inode_to_path(ino).map(|p| p.to_vec())
-                            {
-                                let user_path = self.path_from_bytes(&canonical_path);
+                            match self.try_passthrough_create(
+                                PassthroughOpenRequest {
+                                    ino,
+                                    user_path: path,
+                                    handle_id,
+                                    options: &options,
+                                    open_flags,
+                                },
+                                reply,
+                                &entry_ttl,
+                                &fuse_attr,
+                                0,
+                            ) {
+                                Ok(()) => {
+                                    self.record_path_for_node(&client_pid, full_path, node_id);
+                                    return;
+                                }
+                                Err(reply) => {
+                                    self.record_path_for_node(&client_pid, full_path, node_id);
+                                    reply.created(
+                                        &entry_ttl,
+                                        &fuse_attr,
+                                        0,
+                                        handle_id.0,
+                                        open_flags,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+
+                        self.record_path_for_node(&client_pid, full_path, node_id);
+                        reply.created(&entry_ttl, &fuse_attr, 0, handle_id.0, open_flags);
+                        return;
+                    }
+                }
+
+                match self.core.getattr(&client_pid, path) {
+                    Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
+                        Ok(ino) => {
+                            let fuse_attr = self.attr_to_fuse(&attr, ino);
+                            self.track_handle(ino, handle_id.0, &client_pid);
+                            self.bump_lookup(ino, 1);
+                            let open_flags = self.open_flags(false);
+
+                            #[cfg(target_os = "linux")]
+                            if self.passthrough_active() {
                                 match self.try_passthrough_create(
                                     PassthroughOpenRequest {
                                         ino,
-                                        user_path,
+                                        user_path: path,
                                         handle_id,
                                         options: &options,
                                         open_flags,
@@ -4552,54 +4595,6 @@ impl fuser::Filesystem for AgentFsFuse {
                                             open_flags,
                                         );
                                         return;
-                                    }
-                                }
-                            }
-                        }
-
-                        reply.created(&entry_ttl, &fuse_attr, 0, handle_id.0, open_flags);
-                        return;
-                    }
-                }
-
-                match self.core.getattr(&client_pid, path) {
-                    Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
-                        Ok(ino) => {
-                            let fuse_attr = self.attr_to_fuse(&attr, ino);
-                            self.track_handle(ino, handle_id.0, &client_pid);
-                            self.bump_lookup(ino, 1);
-                            let open_flags = self.open_flags(false);
-
-                            #[cfg(target_os = "linux")]
-                            if self.passthrough_active() {
-                                if let Some(canonical_path) =
-                                    self.inode_to_path(ino).map(|p| p.to_vec())
-                                {
-                                    let user_path = self.path_from_bytes(&canonical_path);
-                                    match self.try_passthrough_create(
-                                        PassthroughOpenRequest {
-                                            ino,
-                                            user_path,
-                                            handle_id,
-                                            options: &options,
-                                            open_flags,
-                                        },
-                                        reply,
-                                        &entry_ttl,
-                                        &fuse_attr,
-                                        0,
-                                    ) {
-                                        Ok(()) => return,
-                                        Err(reply) => {
-                                            reply.created(
-                                                &entry_ttl,
-                                                &fuse_attr,
-                                                0,
-                                                handle_id.0,
-                                                open_flags,
-                                            );
-                                            return;
-                                        }
                                     }
                                 }
                             }
