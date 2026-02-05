@@ -5227,11 +5227,6 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        #[cfg(target_os = "linux")]
-        if self.passthrough_handles.contains_key(&fh) {
-            self.maybe_refresh_passthrough_metadata(fh);
-        }
-
         if let Err(errno) = self.wait_for_handle_writes(fh) {
             reply.error(errno);
         } else {
