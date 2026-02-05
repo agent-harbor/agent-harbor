@@ -25,6 +25,10 @@ struct Args {
     #[arg(long)]
     cors: bool,
 
+    /// Enable serving WebUI static assets (from embedded assets or AH_WEBUI_DIR)
+    #[arg(long)]
+    webui: bool,
+
     /// Log level
     #[arg(short, long, default_value = "info")]
     log_level: LogLevel,
@@ -60,6 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = ServerConfig {
         bind_addr: args.bind,
         enable_cors: args.cors,
+        enable_webui: args.webui,
         ..Default::default()
     };
 

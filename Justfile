@@ -1732,8 +1732,9 @@ manual-test-electron:
     @echo ""
     @# Start Rust mock server in background, then launch Electron directly
     @# Launch Electron via helper script that resolves binary path through PnP
+    @# --webui enables serving the embedded static assets
     @trap 'kill %1' EXIT; \
-      target/debug/mock_server --bind 127.0.0.1:3001 --cors & \
+      target/debug/mock_server --bind 127.0.0.1:3001 --cors --webui & \
       sleep 2 && \
       cd electron-app && yarn node scripts/launch-electron.mjs dist-electron/index.js
 
