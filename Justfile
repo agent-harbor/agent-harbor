@@ -2929,3 +2929,72 @@ push-docker version:
     docker push "ghcr.io/blocksense-network/agent-harbor:{{version}}"
     docker push "ghcr.io/blocksense-network/agent-harbor:latest"
     @echo "Pushed ghcr.io/blocksense-network/agent-harbor:{{version}} and :latest"
+
+# ============================================================================
+# Electron Linux Desktop Application (M14)
+# ============================================================================
+# Build Electron-based desktop application for Linux distributions.
+# Produces AppImage, .deb, and .rpm packages with proper desktop integration.
+#
+# The Electron app launches `ah webui` and displays it in a native window.
+# See electron-app/electron-builder.yml for build configuration.
+#
+# Prerequisites:
+#   - Node.js 18+ and yarn
+#   - On Linux: Build runs natively
+#   - On macOS/Windows: Cross-compilation to Linux (requires Docker for some targets)
+
+# Build Electron app for all Linux targets (AppImage, .deb, .rpm)
+# Output: electron-app/release/<version>/
+build-electron-linux: electron-build-webui
+    @echo "Building Electron app for Linux (all targets)..."
+    cd electron-app && yarn electron-builder --linux
+    @echo "Linux packages built in electron-app/release/"
+
+# Build Electron .deb package only
+build-electron-linux-deb: electron-build-webui
+    @echo "Building Electron .deb package..."
+    cd electron-app && yarn electron-builder --linux deb
+    @echo ".deb package built in electron-app/release/"
+
+# Build Electron .rpm package only
+build-electron-linux-rpm: electron-build-webui
+    @echo "Building Electron .rpm package..."
+    cd electron-app && yarn electron-builder --linux rpm
+    @echo ".rpm package built in electron-app/release/"
+
+# Build Electron AppImage only
+build-electron-linux-appimage: electron-build-webui
+    @echo "Building Electron AppImage..."
+    cd electron-app && yarn electron-builder --linux AppImage
+    @echo "AppImage built in electron-app/release/"
+
+# Build Electron for Linux x64 only (all formats)
+build-electron-linux-x64: electron-build-webui
+    @echo "Building Electron app for Linux x64..."
+    cd electron-app && yarn electron-builder --linux --x64
+    @echo "Linux x64 packages built in electron-app/release/"
+
+# Build Electron for Linux arm64 only (all formats)
+build-electron-linux-arm64: electron-build-webui
+    @echo "Building Electron app for Linux arm64..."
+    cd electron-app && yarn electron-builder --linux --arm64
+    @echo "Linux arm64 packages built in electron-app/release/"
+
+# Verify Electron Linux packages install and run correctly
+# Usage: just verify-electron-linux [path-to-package]
+# If no path is given, looks in electron-app/release/
+verify-electron-linux path="":
+    ./scripts/verify-electron-linux.sh "{{path}}"
+
+# Verify Electron .deb specifically
+verify-electron-deb path="":
+    ./scripts/verify-electron-linux.sh --deb "{{path}}"
+
+# Verify Electron .rpm specifically
+verify-electron-rpm path="":
+    ./scripts/verify-electron-linux.sh --rpm "{{path}}"
+
+# Verify Electron AppImage specifically
+verify-electron-appimage path="":
+    ./scripts/verify-electron-linux.sh --appimage "{{path}}"
