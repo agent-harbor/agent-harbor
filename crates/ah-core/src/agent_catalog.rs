@@ -654,7 +654,7 @@ fn _default_catalog() -> AgentCatalog {
         let display_name = match *model {
             "gpt-5.1" => "GPT-5.1".to_string(),
             "gpt-5.1-codex" => "GPT-5.1 Codex".to_string(),
-            "gpt-5.1-codex-mini" => "GPT-5.1Codex (Mini)".to_string(),
+            "gpt-5.1-codex-mini" => "GPT-5.1 Codex (Mini)".to_string(),
             "gpt-5.1-codex-low" => "GPT-5.1 Codex Low".to_string(),
             "gpt-5.1-codex-medium" => "GPT-5.1 Codex Medium".to_string(),
             "gpt-5.1-codex-high" => "GPT-5.1 Codex High".to_string(),

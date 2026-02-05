@@ -1102,7 +1102,7 @@ impl AgentStartArgs {
                 self.codex_model
                     .clone()
                     .or_else(|| self.model.clone())
-                    .unwrap_or_else(|| "gpt-5-codex".to_string())
+                    .unwrap_or_else(|| "gpt-5.1-codex".to_string())
             }
             AgentSoftware::Claude => {
                 // claude-model takes precedence over model
