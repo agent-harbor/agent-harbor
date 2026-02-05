@@ -1154,6 +1154,24 @@ fn render_active_task_card(
                         ),
                     ]));
                 }
+                AgentActivityRow::Plan {
+                    entries, is_update, ..
+                } => {
+                    // Show a summary of the plan in the dashboard view
+                    let completed = entries
+                        .iter()
+                        .filter(|e| {
+                            e.status == crate::view_model::task_execution::PlanStatusVM::Completed
+                        })
+                        .count();
+                    let total = entries.len();
+                    let prefix = if *is_update { "📋 Plan updated" } else { "📋 Plan" };
+                    let summary = format!("{}: {}/{} done", prefix, completed, total);
+                    all_lines.push(Line::from(vec![Span::styled(
+                        summary,
+                        Style::default().fg(theme.primary),
+                    )]));
+                }
             }
         }
         all_lines

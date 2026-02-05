@@ -93,6 +93,66 @@ pub enum AgentActivityRow {
         status: ToolStatus,
         pipeline: Option<PipelineMeta>,
     },
+    /// Agent plan/todo list
+    Plan {
+        /// List of plan entries
+        entries: Vec<PlanEntryVM>,
+        /// Whether this is an update to an existing plan
+        is_update: bool,
+        /// Timestamp when the plan was created/updated
+        timestamp: Option<std::time::SystemTime>,
+    },
+}
+
+/// A single entry in an agent's plan/todo list.
+///
+/// This is the view model representation of a plan entry, containing the
+/// content, status, and priority information needed for rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanEntryVM {
+    /// The content/description of the plan item
+    pub content: String,
+    /// Current status of the item
+    pub status: PlanStatusVM,
+    /// Priority level of the item
+    pub priority: PriorityVM,
+}
+
+/// Status of a plan entry for the view model.
+///
+/// Maps to the domain PlanEntryStatus with clear TUI-specific semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStatusVM {
+    /// Task not yet started
+    Pending,
+    /// Task currently being worked on
+    InProgress,
+    /// Task finished successfully
+    Completed,
+}
+
+impl PlanStatusVM {
+    /// Get the status icon for this plan entry status.
+    ///
+    /// - Pending: ○ (open circle)
+    /// - InProgress: ● (filled circle)
+    /// - Completed: ✓ (checkmark)
+    pub fn icon(&self) -> &'static str {
+        match self {
+            PlanStatusVM::Pending => "○",
+            PlanStatusVM::InProgress => "●",
+            PlanStatusVM::Completed => "✓",
+        }
+    }
+}
+
+/// Priority level for plan entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PriorityVM {
+    High,
+    #[default]
+    Medium,
+    Low,
 }
 
 /// Command execution state for detailed status tracking.
@@ -810,8 +870,46 @@ pub fn process_activity_event(
             activity_entries.push(activity_entry);
             modified = true;
         }
-        // Plan and turn complete events don't produce activity rows currently
-        SessionEvent::Plan { .. } | SessionEvent::TurnComplete { .. } => {
+        SessionEvent::Plan {
+            entries,
+            is_update,
+            ts,
+        } => {
+            // Convert domain PlanEntry to view model PlanEntryVM
+            let vm_entries: Vec<PlanEntryVM> = entries
+                .iter()
+                .map(|entry| {
+                    let status = match entry.status {
+                        ah_core::task_manager::PlanEntryStatus::Pending => PlanStatusVM::Pending,
+                        ah_core::task_manager::PlanEntryStatus::InProgress => PlanStatusVM::InProgress,
+                        ah_core::task_manager::PlanEntryStatus::Completed => PlanStatusVM::Completed,
+                    };
+                    // Priority is u32 where 1 = highest, so map accordingly
+                    // 1 = High, 2 = Medium, 3+ = Low, None = Medium
+                    let priority = match entry.priority {
+                        Some(1) => PriorityVM::High,
+                        Some(2) => PriorityVM::Medium,
+                        None => PriorityVM::Medium,
+                        _ => PriorityVM::Low,
+                    };
+                    PlanEntryVM {
+                        content: entry.content.clone(),
+                        status,
+                        priority,
+                    }
+                })
+                .collect();
+
+            let activity_entry = AgentActivityRow::Plan {
+                entries: vm_entries,
+                is_update: *is_update,
+                timestamp: Some(std::time::SystemTime::from(*ts)),
+            };
+            activity_entries.push(activity_entry);
+            modified = true;
+        }
+        // Turn complete events don't produce activity rows
+        SessionEvent::TurnComplete { .. } => {
             // These events could be displayed as status indicators in the future
         }
     };

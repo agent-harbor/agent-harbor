@@ -725,6 +725,15 @@ impl AgentSessionViewModel {
             AgentActivityRow::UserInput {
                 author, content, ..
             } => format!("{author}: {content}"),
+            AgentActivityRow::Plan { entries, is_update, .. } => {
+                let status_text = if *is_update { "Plan updated" } else { "Plan" };
+                let entries_summary: String = entries
+                    .iter()
+                    .map(|e| e.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{status_text}: {entries_summary}")
+            }
         }
     }
 

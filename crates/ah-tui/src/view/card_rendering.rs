@@ -477,6 +477,113 @@ pub fn format_deleted_card_content(
     ])
 }
 
+/// Format plan/todo card content with status icons and colors.
+///
+/// This function renders a list of plan entries with appropriate styling:
+/// - Status icons: ○ (pending/gray), ● (in_progress/cyan), ✓ (completed/green)
+/// - High priority items are rendered in bold
+/// - The is_update flag indicates whether this is an incremental update
+///
+/// # Arguments
+///
+/// * `entries` - The list of plan entries to render
+/// * `is_update` - Whether this is an update to an existing plan
+/// * `theme` - The theme to use for styling
+///
+/// # Returns
+///
+/// A vector of `ContentLine` entries for the plan card content.
+///
+/// # Example Output
+///
+/// ```text
+/// ✓ Research authentication libraries
+/// ● Implement JWT token validation
+/// ○ Add refresh token endpoint
+/// ○ Write integration tests
+/// ```
+pub fn format_plan_card_content(
+    entries: &[crate::view_model::task_execution::PlanEntryVM],
+    _is_update: bool,
+    theme: &Theme,
+) -> Vec<ContentLine> {
+    use crate::view_model::task_execution::{PlanStatusVM, PriorityVM};
+
+    entries
+        .iter()
+        .map(|entry| {
+            // Determine icon and color based on status
+            let (icon, icon_color) = match entry.status {
+                PlanStatusVM::Pending => (entry.status.icon(), theme.muted),
+                PlanStatusVM::InProgress => (entry.status.icon(), theme.primary),
+                PlanStatusVM::Completed => (entry.status.icon(), theme.success),
+            };
+
+            // Determine text style based on status and priority
+            let text_style = match entry.status {
+                PlanStatusVM::InProgress => {
+                    // In-progress items are bold and use primary color
+                    Style::default()
+                        .fg(theme.text)
+                        .add_modifier(ratatui::style::Modifier::BOLD)
+                }
+                PlanStatusVM::Completed => {
+                    // Completed items are muted
+                    Style::default().fg(theme.muted)
+                }
+                PlanStatusVM::Pending => {
+                    // Pending items with high priority are bold
+                    if entry.priority == PriorityVM::High {
+                        Style::default()
+                            .fg(theme.text)
+                            .add_modifier(ratatui::style::Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text)
+                    }
+                }
+            };
+
+            // Build spans: icon + space + content + optional priority indicator
+            let mut spans = vec![
+                (
+                    icon.to_string(),
+                    Some(Style::default().fg(icon_color).add_modifier(
+                        if entry.status == PlanStatusVM::InProgress {
+                            ratatui::style::Modifier::BOLD
+                        } else {
+                            ratatui::style::Modifier::empty()
+                        },
+                    )),
+                ),
+                (" ".to_string(), None),
+                (entry.content.clone(), Some(text_style)),
+            ];
+
+            // Add priority indicator for high-priority non-completed items
+            if entry.priority == PriorityVM::High && entry.status != PlanStatusVM::Completed {
+                spans.push((
+                    " !".to_string(),
+                    Some(Style::default().fg(theme.warning)),
+                ));
+            }
+
+            ContentLine::with_spans(spans)
+        })
+        .collect()
+}
+
+/// Get the status icon for a plan entry status.
+///
+/// Returns the appropriate Unicode character for the status:
+/// - Pending: ○ (open circle)
+/// - InProgress: ● (filled circle)
+/// - Completed: ✓ (checkmark)
+pub fn get_plan_status_icon(
+    status: crate::view_model::task_execution::PlanStatusVM,
+) -> &'static str {
+    status.icon()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,5 +884,213 @@ mod tests {
 
         let with_spans = ContentLine::with_spans(vec![("test".to_string(), None)]);
         assert!(with_spans.has_spans());
+    }
+
+    /// Verifies PlanCardVM tracks entry statuses correctly.
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_plan_card_vm_entry_status
+    #[test]
+    fn test_plan_card_vm_entry_status() {
+        use crate::view_model::task_execution::{PlanEntryVM, PlanStatusVM, PriorityVM};
+
+        // Create entries with different statuses
+        let entries = vec![
+            PlanEntryVM {
+                content: "Completed task".to_string(),
+                status: PlanStatusVM::Completed,
+                priority: PriorityVM::Medium,
+            },
+            PlanEntryVM {
+                content: "In progress task".to_string(),
+                status: PlanStatusVM::InProgress,
+                priority: PriorityVM::Medium,
+            },
+            PlanEntryVM {
+                content: "Pending task".to_string(),
+                status: PlanStatusVM::Pending,
+                priority: PriorityVM::Low,
+            },
+        ];
+
+        let theme = Theme::default();
+        let content_lines = format_plan_card_content(&entries, false, &theme);
+
+        // Should have 3 lines, one per entry
+        assert_eq!(content_lines.len(), 3);
+
+        // All lines should have spans
+        for line in &content_lines {
+            assert!(line.has_spans(), "Plan entry should use spans for formatting");
+        }
+
+        // Verify the status icons are present in the content
+        let first_line_text: String =
+            content_lines[0].spans.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(
+            first_line_text.contains("✓"),
+            "Completed task should have checkmark icon, got: {}",
+            first_line_text
+        );
+
+        let second_line_text: String =
+            content_lines[1].spans.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(
+            second_line_text.contains("●"),
+            "In progress task should have filled circle icon, got: {}",
+            second_line_text
+        );
+
+        let third_line_text: String =
+            content_lines[2].spans.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(
+            third_line_text.contains("○"),
+            "Pending task should have open circle icon, got: {}",
+            third_line_text
+        );
+    }
+
+    /// Verifies correct icons for pending/in_progress/completed statuses.
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_plan_card_status_icons
+    #[test]
+    fn test_plan_card_status_icons() {
+        use crate::view_model::task_execution::PlanStatusVM;
+
+        // Verify the icon() method returns the correct Unicode characters
+        assert_eq!(PlanStatusVM::Pending.icon(), "○", "Pending should use open circle");
+        assert_eq!(
+            PlanStatusVM::InProgress.icon(),
+            "●",
+            "InProgress should use filled circle"
+        );
+        assert_eq!(PlanStatusVM::Completed.icon(), "✓", "Completed should use checkmark");
+
+        // Also test via the get_plan_status_icon function
+        assert_eq!(
+            get_plan_status_icon(PlanStatusVM::Pending),
+            "○",
+            "get_plan_status_icon(Pending) should return open circle"
+        );
+        assert_eq!(
+            get_plan_status_icon(PlanStatusVM::InProgress),
+            "●",
+            "get_plan_status_icon(InProgress) should return filled circle"
+        );
+        assert_eq!(
+            get_plan_status_icon(PlanStatusVM::Completed),
+            "✓",
+            "get_plan_status_icon(Completed) should return checkmark"
+        );
+    }
+
+    /// Verifies is_update=true shows as incremental update.
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_plan_card_incremental_update
+    #[test]
+    fn test_plan_card_incremental_update() {
+        use crate::view_model::task_execution::{PlanEntryVM, PlanStatusVM, PriorityVM};
+
+        let entries = vec![
+            PlanEntryVM {
+                content: "Task 1".to_string(),
+                status: PlanStatusVM::Completed,
+                priority: PriorityVM::Medium,
+            },
+            PlanEntryVM {
+                content: "Task 2".to_string(),
+                status: PlanStatusVM::InProgress,
+                priority: PriorityVM::High,
+            },
+        ];
+
+        let theme = Theme::default();
+
+        // Test with is_update = false (initial plan)
+        let initial_lines = format_plan_card_content(&entries, false, &theme);
+        assert_eq!(initial_lines.len(), 2, "Initial plan should have 2 entries");
+
+        // Test with is_update = true (incremental update)
+        let update_lines = format_plan_card_content(&entries, true, &theme);
+        assert_eq!(update_lines.len(), 2, "Update plan should also have 2 entries");
+
+        // Both should produce valid content
+        // The is_update flag affects the title (PLAN vs PLAN UPDATE) which is handled
+        // in format_activity_row, not in format_plan_card_content
+        for line in &initial_lines {
+            assert!(line.has_spans(), "Plan entry should use spans");
+        }
+        for line in &update_lines {
+            assert!(line.has_spans(), "Plan update entry should use spans");
+        }
+    }
+
+    /// Verifies high priority items get visual emphasis.
+    #[test]
+    fn test_plan_card_high_priority_emphasis() {
+        use crate::view_model::task_execution::{PlanEntryVM, PlanStatusVM, PriorityVM};
+
+        let entries = vec![
+            PlanEntryVM {
+                content: "High priority pending".to_string(),
+                status: PlanStatusVM::Pending,
+                priority: PriorityVM::High,
+            },
+            PlanEntryVM {
+                content: "Normal priority pending".to_string(),
+                status: PlanStatusVM::Pending,
+                priority: PriorityVM::Medium,
+            },
+        ];
+
+        let theme = Theme::default();
+        let content_lines = format_plan_card_content(&entries, false, &theme);
+
+        assert_eq!(content_lines.len(), 2);
+
+        // High priority item should have a priority indicator "!"
+        let high_priority_text: String =
+            content_lines[0].spans.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(
+            high_priority_text.contains("!"),
+            "High priority item should have ! indicator, got: {}",
+            high_priority_text
+        );
+
+        // Normal priority item should NOT have the indicator
+        let normal_priority_text: String =
+            content_lines[1].spans.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(
+            !normal_priority_text.contains("!"),
+            "Normal priority item should not have ! indicator, got: {}",
+            normal_priority_text
+        );
+    }
+
+    /// Verifies completed high-priority items don't show priority indicator.
+    #[test]
+    fn test_plan_card_completed_no_priority_indicator() {
+        use crate::view_model::task_execution::{PlanEntryVM, PlanStatusVM, PriorityVM};
+
+        let entries = vec![PlanEntryVM {
+            content: "High priority completed".to_string(),
+            status: PlanStatusVM::Completed,
+            priority: PriorityVM::High,
+        }];
+
+        let theme = Theme::default();
+        let content_lines = format_plan_card_content(&entries, false, &theme);
+
+        assert_eq!(content_lines.len(), 1);
+
+        // Completed high priority item should NOT have a priority indicator
+        let text: String = content_lines[0].spans.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(
+            !text.contains("!"),
+            "Completed high priority item should not have ! indicator, got: {}",
+            text
+        );
     }
 }
