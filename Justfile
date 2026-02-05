@@ -2723,6 +2723,75 @@ verify-appimage path:
     ./scripts/verify-appimage.sh "{{path}}"
 
 # ============================================================================
+# APT/YUM Package Repositories
+# ============================================================================
+#
+# These targets generate static APT and YUM repositories from the .deb and .rpm
+# packages produced by the bundle-* targets. The repositories can be hosted on
+# any static file server (Cloudflare R2, S3, nginx, etc.).
+#
+# Workflow:
+#   1. Build packages: just bundle-deb && just bundle-rpm
+#   2. Build repos:    just build-apt-repo && just build-yum-repo
+#   3. Test locally:   just verify-apt-repo && just verify-yum-repo
+#   4. Upload:         just upload-repos
+#
+# Environment variables for production:
+#   GPG_KEY_ID                 - GPG key fingerprint for signing
+#   CLOUDFLARE_ACCOUNT_ID      - Cloudflare account ID for R2
+#   CLOUDFLARE_R2_ACCESS_KEY   - R2 access key ID
+#   CLOUDFLARE_R2_SECRET_KEY   - R2 secret access key
+
+# Build APT repository from .deb packages (requires reprepro)
+# Usage: just build-apt-repo [input-dir] [output-dir]
+# Default input: dist/packages, Default output: dist/apt-repo
+# Use --skip-signing for local testing without GPG
+build-apt-repo input="dist/packages" output="dist/apt-repo" *args="":
+    ./scripts/build-apt-repo.sh -i "{{input}}" -o "{{output}}" {{args}}
+
+# Build APT repository without GPG signing (for local testing)
+build-apt-repo-unsigned input="dist/packages" output="dist/apt-repo":
+    ./scripts/build-apt-repo.sh -i "{{input}}" -o "{{output}}" --skip-signing
+
+# Build YUM repository from .rpm packages (requires createrepo_c)
+# Usage: just build-yum-repo [input-dir] [output-dir]
+# Default input: dist/packages, Default output: dist/yum-repo
+# Use --skip-signing for local testing without GPG
+build-yum-repo input="dist/packages" output="dist/yum-repo" *args="":
+    ./scripts/build-yum-repo.sh -i "{{input}}" -o "{{output}}" {{args}}
+
+# Build YUM repository without GPG signing (for local testing)
+build-yum-repo-unsigned input="dist/packages" output="dist/yum-repo":
+    ./scripts/build-yum-repo.sh -i "{{input}}" -o "{{output}}" --skip-signing
+
+# Verify APT repository works correctly in an Ubuntu container
+# Usage: just verify-apt-repo [repo-path-or-url]
+verify-apt-repo repo="dist/apt-repo":
+    ./scripts/verify-apt-repo.sh "{{repo}}"
+
+# Verify YUM repository works correctly in a Fedora container
+# Usage: just verify-yum-repo [repo-path-or-url]
+verify-yum-repo repo="dist/yum-repo":
+    ./scripts/verify-yum-repo.sh "{{repo}}"
+
+# Upload repositories to Cloudflare R2
+# Requires: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_R2_ACCESS_KEY, CLOUDFLARE_R2_SECRET_KEY
+upload-repos *args="":
+    ./scripts/upload-repo-cloudflare.sh {{args}}
+
+# Upload APT repository only
+upload-apt-repo:
+    ./scripts/upload-repo-cloudflare.sh --apt-only
+
+# Upload YUM repository only
+upload-yum-repo:
+    ./scripts/upload-repo-cloudflare.sh --yum-only
+
+# Dry run of repository upload (show what would be uploaded)
+upload-repos-dry-run:
+    ./scripts/upload-repo-cloudflare.sh --dry-run
+
+# ============================================================================
 # Docker Image (requires Nix; Linux builder needed for full build)
 # ============================================================================
 # Build a Docker image containing the `ah` CLI and `ah-fs-snapshots-daemon`.

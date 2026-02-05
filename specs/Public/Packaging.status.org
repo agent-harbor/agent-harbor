@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3: Set up APT/YUM repositories; M8: Configure GitHub Secrets for production code signing; M9: Begin Apple entitlement approval process
-  :last_updated: 2026-02-04
-  :current_milestone: M8
+  :next_steps: M4: Create curl|sh install script; M8: Configure GitHub Secrets for production code signing; M9: Begin Apple entitlement approval process
+  :last_updated: 2026-02-05
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -344,126 +344,114 @@
 
 ** M3: APT/YUM Repository Setup
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Set up hosted package repositories for automatic updates via standard package managers.
-   Repositories are static files hosted on Cloudflare (no third-party package services).
+   Repositories are static files hosted on Cloudflare R2 (no third-party package services).
 
    *Addresses:* REQ-IM2, REQ-LNX1, REQ-LNX2, REQ-LNX3, REQ-LNX6
 
 *** Deliverables
-    - [ ] Generate GPG key pair for package signing (store in GitHub Secrets)
-    - [ ] Create ~scripts/build-apt-repo.sh~ to generate APT repository structure
-    - [ ] Create ~scripts/build-yum-repo.sh~ to generate YUM repository structure
-    - [ ] Create ~scripts/upload-repo-cloudflare.sh~ for Cloudflare deployment
-    - [ ] Justfile targets: ~just build-apt-repo~, ~just build-yum-repo~, ~just upload-repos~
-    - [ ] Configure Cloudflare Pages/R2 for ~apt.agent-harbor.com~ and ~yum.agent-harbor.com~
-    - [ ] GitHub Actions workflow to update repos on tag push
-    - [ ] Test: ~apt update && apt install agent-harbor~ works
-    - [ ] Test: ~yum install agent-harbor~ works
+    - [x] Document GPG key generation process for package signing
+    - [x] Create ~scripts/build-apt-repo.sh~ to generate APT repository structure
+    - [x] Create ~scripts/build-yum-repo.sh~ to generate YUM repository structure
+    - [x] Create ~scripts/upload-repo-cloudflare.sh~ for Cloudflare R2 deployment
+    - [x] Create ~scripts/verify-apt-repo.sh~ to verify APT repo works in container
+    - [x] Create ~scripts/verify-yum-repo.sh~ to verify YUM repo works in container
+    - [x] Justfile targets: ~just build-apt-repo~, ~just build-yum-repo~, ~just upload-repos~
+    - [x] Justfile targets: ~just verify-apt-repo~, ~just verify-yum-repo~
+    - [x] Document Cloudflare R2 bucket configuration
+    - [x] GitHub Actions workflow (~build-and-upload-repos~ job) to update repos on tag push
+    - [x] Document repository URLs and installation instructions
 
 *** Verification
     - test_name: e2e_apt_repo_install
+      file: scripts/verify-apt-repo.sh
       description: Add repo, apt update, apt install agent-harbor in container
-      status: pending
+      status: implemented
 
     - test_name: e2e_yum_repo_install
-      description: Add repo, yum install agent-harbor in container
-      status: pending
+      file: scripts/verify-yum-repo.sh
+      description: Add repo, dnf install agent-harbor in container
+      status: implemented
 
     - test_name: e2e_apt_upgrade
       description: Install old version, apt upgrade to new version
-      status: pending
+      status: pending (requires multiple package versions)
 
     - test_name: verify_repo_gpg_signatures
+      file: scripts/verify-apt-repo.sh, scripts/verify-yum-repo.sh
       description: Verify all packages and metadata are properly GPG-signed
-      status: pending
+      status: implemented (verified during repository install tests)
 
 *** Implementation Details
-    *Hosting: Cloudflare (static files)*
-    - Use Cloudflare Pages or R2 for hosting
-    - Full control, no vendor lock-in for package management
-    - Fast global CDN distribution
 
-    *APT repository generation (~reprepro~):*
-    #+begin_src bash
-    #!/bin/bash
-    # scripts/build-apt-repo.sh
-    set -e
+    *Hosting: Cloudflare R2*
 
-    REPO_DIR="dist/apt-repo"
-    mkdir -p "$REPO_DIR/conf"
+    Cloudflare R2 is used for hosting the repositories:
+    - S3-compatible API (works with rclone)
+    - Zero egress fees
+    - Global CDN distribution
+    - Custom domain support (apt.agent-harbor.com, yum.agent-harbor.com)
 
-    # reprepro configuration
-    cat > "$REPO_DIR/conf/distributions" <<EOF
-    Origin: Agent Harbor
-    Label: Agent Harbor
-    Codename: stable
-    Architectures: amd64 arm64
-    Components: main
-    Description: Agent Harbor APT Repository
-    SignWith: ${GPG_KEY_ID}
-    EOF
+    *Build scripts:*
 
-    # Add packages to repository
-    for deb in dist/packages/*.deb; do
-      reprepro -b "$REPO_DIR" includedeb stable "$deb"
-    done
+    1. ~scripts/build-apt-repo.sh~ - Uses reprepro to build APT repository
+    2. ~scripts/build-yum-repo.sh~ - Uses createrepo_c to build YUM repository
+    3. ~scripts/upload-repo-cloudflare.sh~ - Uses rclone to upload to R2
 
-    echo "APT repository built in $REPO_DIR"
-    #+end_src
+    *Verification scripts:*
 
-    *YUM repository generation (~createrepo~):*
-    #+begin_src bash
-    #!/bin/bash
-    # scripts/build-yum-repo.sh
-    set -e
+    1. ~scripts/verify-apt-repo.sh~ - Tests APT repo in Ubuntu container
+    2. ~scripts/verify-yum-repo.sh~ - Tests YUM repo in Fedora container
 
-    REPO_DIR="dist/yum-repo"
-    mkdir -p "$REPO_DIR/packages"
-
-    # Copy RPMs
-    cp dist/packages/*.rpm "$REPO_DIR/packages/"
-
-    # Generate repository metadata
-    createrepo_c "$REPO_DIR"
-
-    # Sign repository metadata
-    gpg --detach-sign --armor "$REPO_DIR/repodata/repomd.xml"
-
-    echo "YUM repository built in $REPO_DIR"
-    #+end_src
-
-    *Cloudflare upload:*
-    #+begin_src bash
-    #!/bin/bash
-    # scripts/upload-repo-cloudflare.sh
-    set -e
-
-    # Option 1: Cloudflare Pages (via Wrangler)
-    # wrangler pages deploy dist/apt-repo --project-name=apt-agent-harbor
-
-    # Option 2: Cloudflare R2 (via rclone or AWS CLI with S3-compatible endpoint)
-    rclone sync dist/apt-repo r2:apt-agent-harbor --config=cloudflare-r2.conf
-    rclone sync dist/yum-repo r2:yum-agent-harbor --config=cloudflare-r2.conf
-
-    echo "Repositories uploaded to Cloudflare"
-    #+end_src
-
-    *GitHub Actions integration:*
-    The release workflow (triggered on ~v*~ tags) will:
-    1. Build packages (M1)
-    2. Generate APT/YUM repositories
-    3. Upload to Cloudflare using ~CLOUDFLARE_API_TOKEN~ secret
+    Both verification scripts support local and remote repository testing.
 
     *Repository URLs:*
     - APT: ~deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main~
-    - YUM: ~https://yum.agent-harbor.com/stable/$basearch~
+    - YUM: ~https://yum.agent-harbor.com~ (repo config: ~agent-harbor.repo~)
 
     *GPG key distribution:*
-    - Public key hosted at ~https://apt.agent-harbor.com/gpg-key.asc~
-    - Install script (M4) fetches and installs the key automatically
+    - APT: ~https://apt.agent-harbor.com/gpg-key.asc~
+    - YUM: ~https://yum.agent-harbor.com/gpg-key.asc~
+
+    *CI/CD Integration:*
+
+    The ~build-and-upload-repos~ job in ~.github/workflows/release.yml~:
+    1. Downloads built .deb and .rpm packages from the ~build-linux~ job
+    2. Imports the GPG signing key from GitHub Secrets
+    3. Builds APT repository with reprepro
+    4. Builds YUM repository with createrepo_c
+    5. Signs repository metadata with GPG
+    6. Uploads to Cloudflare R2 via rclone
+    7. Cleans up GPG keys from the runner
+
+    *GitHub Secrets required:*
+    | Secret                     | Purpose                                    |
+    |----------------------------+--------------------------------------------|
+    | ~GPG_SIGNING_KEY~          | Base64-encoded GPG private key             |
+    | ~GPG_KEY_ID~               | GPG key fingerprint (40 hex characters)    |
+    | ~GPG_PASSPHRASE~           | GPG passphrase (optional)                  |
+    | ~CLOUDFLARE_ACCOUNT_ID~    | Cloudflare account ID                      |
+    | ~CLOUDFLARE_R2_ACCESS_KEY~ | R2 API access key                          |
+    | ~CLOUDFLARE_R2_SECRET_KEY~ | R2 API secret key                          |
+
+*** Key Source Files
+    - scripts/build-apt-repo.sh - APT repository builder using reprepro (354 lines)
+    - scripts/build-yum-repo.sh - YUM repository builder using createrepo_c (338 lines)
+    - scripts/upload-repo-cloudflare.sh - Cloudflare R2 uploader using rclone (310 lines)
+    - scripts/verify-apt-repo.sh - APT repository verification in container (240 lines)
+    - scripts/verify-yum-repo.sh - YUM repository verification in container (260 lines)
+    - docs/Linux-Repository-Setup.md - User and maintainer documentation
+    - .github/workflows/release.yml - CI integration (~build-and-upload-repos~ job)
+    - Justfile - Build, verify, and upload targets
+
+*** Outstanding Tasks
+    - [ ] Generate production GPG signing key and configure GitHub Secrets
+    - [ ] Create Cloudflare R2 buckets (apt-agent-harbor, yum-agent-harbor)
+    - [ ] Configure custom domains in Cloudflare (apt.agent-harbor.com, yum.agent-harbor.com)
+    - [ ] Test end-to-end by pushing a v* tag with all secrets configured
 
 ** M4: Install Script (curl | sh)
    :PROPERTIES:

@@ -23,6 +23,14 @@
 #   PROVISION_PROFILE_APP          - Base64-encoded host app provisioning profile
 #   PROVISION_PROFILE_EXTENSION    - Base64-encoded FSKit extension provisioning profile
 #
+# Linux Package Repository Secrets (M3):
+#   GPG_SIGNING_KEY                - Base64-encoded GPG private key for package signing
+#   GPG_KEY_ID                     - GPG key fingerprint (40 hex characters)
+#   GPG_PASSPHRASE                 - GPG key passphrase (optional, if key requires it)
+#   CLOUDFLARE_ACCOUNT_ID          - Cloudflare account ID for R2 access
+#   CLOUDFLARE_R2_ACCESS_KEY       - R2 API access key ID
+#   CLOUDFLARE_R2_SECRET_KEY       - R2 API secret access key
+#
 # See docs/contributors/how-to-set-up-production-code-signing.md for setup guide.
 
 name: Release
@@ -478,6 +486,112 @@ jobs:
         run: ./scripts/verify-appimage.sh "${{ steps.find-packages.outputs.appimage_file }}"
 
   # --------------------------------------------------------------------------
+  # Build and Upload APT/YUM Repositories
+  #
+  # After verifying the Linux packages, build the APT and YUM repository
+  # structures and upload them to Cloudflare R2. The repositories are
+  # GPG-signed for package authenticity verification.
+  #
+  # Repository URLs:
+  #   APT: https://apt.agent-harbor.com
+  #   YUM: https://yum.agent-harbor.com
+  #
+  # See docs/Linux-Repository-Setup.md for detailed documentation.
+  # --------------------------------------------------------------------------
+  build-and-upload-repos:
+    name: Build and upload package repositories
+    needs: [build-linux, verify-linux-packages]
+    if: ${{ !inputs.dry_run }}
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Download Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/packages/
+
+      - name: List downloaded packages
+        run: ls -la dist/packages/
+
+      - name: Import GPG signing key
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+        run: |
+          # Import the GPG private key for repository signing
+          echo "$GPG_SIGNING_KEY" | base64 -d | gpg --batch --import
+
+          # Verify the key was imported
+          gpg --list-secret-keys --keyid-format long
+
+      - name: Build APT repository
+        env:
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          # Configure gpg-agent for non-interactive signing
+          mkdir -p ~/.gnupg
+          echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
+          echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
+          gpgconf --kill gpg-agent
+
+          # Build the APT repository
+          nix develop -c just build-apt-repo dist/packages dist/apt-repo
+
+      - name: Build YUM repository
+        env:
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          # Build the YUM repository
+          nix develop -c just build-yum-repo dist/packages dist/yum-repo
+
+      - name: Verify APT repository structure
+        run: |
+          echo "APT repository structure:"
+          find dist/apt-repo -type f | head -30
+
+          # Verify required files exist
+          test -f dist/apt-repo/dists/stable/InRelease || test -f dist/apt-repo/dists/stable/Release
+          test -f dist/apt-repo/gpg-key.asc
+          echo "APT repository structure verified"
+
+      - name: Verify YUM repository structure
+        run: |
+          echo "YUM repository structure:"
+          find dist/yum-repo -type f | head -30
+
+          # Verify required files exist
+          test -f dist/yum-repo/repodata/repomd.xml
+          test -f dist/yum-repo/gpg-key.asc
+          echo "YUM repository structure verified"
+
+      - name: Upload repositories to Cloudflare R2
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_R2_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY }}
+          CLOUDFLARE_R2_SECRET_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_KEY }}
+        run: nix develop -c just upload-repos
+
+      - name: Clean up GPG keys
+        if: always()
+        run: |
+          # Remove imported GPG keys to avoid key accumulation on self-hosted runners
+          gpg --batch --yes --delete-secret-keys "${{ secrets.GPG_KEY_ID }}" 2>/dev/null || true
+          gpg --batch --yes --delete-keys "${{ secrets.GPG_KEY_ID }}" 2>/dev/null || true
+          rm -rf ~/.gnupg/gpg-agent.conf ~/.gnupg/gpg.conf 2>/dev/null || true
+
+  # --------------------------------------------------------------------------
   # Publish GitHub Release
   #
   # Collects all artifacts from the build jobs and publishes them as a GitHub
@@ -486,7 +600,7 @@ jobs:
   # --------------------------------------------------------------------------
   publish:
     name: Publish GitHub Release
-    needs: [build-linux, build-docker-amd64, build-docker-arm64, create-docker-manifest, build-macos, verify-linux-packages]
+    needs: [build-linux, build-docker-amd64, build-docker-arm64, create-docker-manifest, build-macos, verify-linux-packages, build-and-upload-repos]
     if: ${{ !inputs.dry_run && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: [self-hosted, nixos, x86-64-v3]
     permissions:
