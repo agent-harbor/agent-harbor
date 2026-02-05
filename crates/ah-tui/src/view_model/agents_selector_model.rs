@@ -2938,9 +2938,10 @@ impl ViewModel {
 
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         let mut repo_changed = false;
+                        let selected_repo = selected_option;
                         if let Some(card) = self.draft_cards.get_mut(idx) {
-                            if card.repository != selected_option {
-                                card.repository = selected_option;
+                            if card.repository != selected_repo {
+                                card.repository = selected_repo.clone();
                                 repo_changed = true;
                             }
                             card.focus_element = CardFocusElement::TaskDescription;
@@ -2950,6 +2951,7 @@ impl ViewModel {
                         }
                         if repo_changed {
                             self.mark_draft_dirty(idx);
+                            self.request_branches_for_repository(selected_repo);
                         }
                     }
 
@@ -3693,15 +3695,12 @@ pub struct ViewModel {
 
     // Domain state - available options
     pub available_repositories: Vec<String>,
-    /// Raw repository data loaded from the enumerator.
-    /// Used to populate the RepositorySelectorViewModel with full repository metadata.
-    pub raw_repositories: Vec<ah_domain_types::Repository>,
-    /// Maps repository display string to (actual_name, id) for setting repository fields on draft cards.
-    /// The display string may include icons and formatting, while actual_name is the real repo path.
-    pub repository_display_to_info: std::collections::HashMap<String, (String, String)>,
-    /// Rich branch data including is_current, ahead/behind, state, timestamps.
-    /// Used to populate the BranchSelectorViewModel with full metadata.
-    pub available_branches: Vec<ah_domain_types::Branch>,
+    pub available_branches: Vec<String>,
+    /// Repository identifier/path used to populate `available_branches`.
+    ///
+    /// In local mode this is typically a filesystem path; in remote mode it may be a
+    /// repository slug/ID as understood by the server.
+    branches_repository: Option<String>,
     pub available_models: Vec<AgentChoice>,
 
     // Cache for model display names (to avoid repeated allocations)
@@ -3975,6 +3974,7 @@ impl ViewModel {
             raw_repositories: Vec::new(),
             repository_display_to_info: repository_display_to_info.clone(),
             available_branches: available_branches.clone(),
+            branches_repository: None,
             available_models: available_models.clone(),
             model_display_names_cache: None,
             branch_names_cache: None,
@@ -5173,6 +5173,18 @@ impl ViewModel {
                                         self.needs_redraw = true;
                                         return true;
                                     }
+                                }
+                            }
+
+                            if matches!(modal.modal_type, ModalType::Search { .. })
+                                && self.modal_state == ModalState::BranchSearch
+                                && modal.filtered_options.is_empty()
+                            {
+                                let branch = modal.input_value.trim().to_string();
+                                if !branch.is_empty() {
+                                    let modal_type = modal.modal_type.clone();
+                                    self.apply_modal_selection(modal_type, branch);
+                                    return true;
                                 }
                             }
 
@@ -7807,6 +7819,52 @@ impl ViewModel {
         }
     }
 
+    fn request_branches_for_repository(&mut self, repository: String) {
+        let repository = repository.trim().to_string();
+        if repository.is_empty() {
+            return;
+        }
+
+        if self.loading_branches && self.branches_repository.as_deref() == Some(repository.as_str())
+        {
+            return;
+        }
+
+        if !self.loading_branches
+            && self.branches_repository.as_deref() == Some(repository.as_str())
+            && !self.available_branches.is_empty()
+        {
+            return;
+        }
+
+        // Spawn a background load only when a Tokio runtime is available. Unit tests
+        // exercise modal behaviors in sync contexts without a runtime.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+
+        self.loading_branches = true;
+        self.branches_repository = Some(repository.clone());
+        self.available_branches.clear();
+
+        // We manage branch loads dynamically; drop any one-shot sender created during
+        // initialization so we don't rely on a single-use channel for reloads.
+        self.branches_sender = None;
+
+        let branches_enumerator = Arc::clone(&self.branches_enumerator);
+        let (sender, receiver) = oneshot::channel();
+        self.branches_receiver = Some(receiver);
+
+        handle.spawn(async move {
+            let branches = branches_enumerator.list_branches(&repository).await;
+            let branch_names: Vec<String> =
+                branches.into_iter().map(|branch| branch.name).collect();
+            let _ = sender.send(branch_names);
+        });
+
+        self.needs_redraw = true;
+    }
+
     /// Start background loading of workspace files and workflows
     pub fn start_background_loading(&mut self) {
         self.workspace_terms.request_refresh();
@@ -7926,20 +7984,9 @@ impl ViewModel {
 
         // Start loading branches if not already loaded
         if !self.loading_branches {
-            self.loading_branches = true;
-            let branches_enumerator = Arc::clone(&self.branches_enumerator);
-
-            // Use the current repository path to load branches for the correct repo
-            let repo_path = self.current_repository_path.clone().unwrap_or_default();
-
-            // Take the sender to move into the async task
-            if let Some(sender) = self.branches_sender.take() {
-                tokio::spawn(async move {
-                    // Load branches for the current repository
-                    let branches = branches_enumerator.list_branches(&repo_path).await;
-                    // Send the full branch data (with rich metadata) back via the channel
-                    let _ = sender.send(branches);
-                });
+            if let Some(repository) = self.draft_cards.first().map(|card| card.repository.clone())
+            {
+                self.request_branches_for_repository(repository);
             }
         }
 
@@ -8029,109 +8076,41 @@ impl ViewModel {
                 self.branches_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
 
-                // Update draft card's branch to the actual current branch if it was showing
-                // the placeholder "-". This ensures the TUI displays the actual checked-out
-                // branch rather than a hardcoded default.
-                if let Some(current_branch) = self.available_branches.iter().find(|b| b.is_current)
-                {
-                    for card in &mut self.draft_cards {
-                        // Only update if the branch is still the placeholder "-"
-                        // Don't override if user has explicitly selected a different branch
-                        if card.branch == "-" {
-                            tracing::debug!(
-                                "Updating draft card branch from '-' placeholder to current branch: {}",
-                                current_branch.name
-                            );
-                            card.branch = current_branch.name.clone();
+                // If the branch modal is currently open, refresh its filtered options
+                // without clobbering the user's input.
+                if self.modal_state == ModalState::BranchSearch {
+                    if let Some(modal) = self.active_modal.as_mut() {
+                        if matches!(modal.modal_type, ModalType::Search { .. }) {
+                            let query = modal.input_value.to_lowercase();
+                            let mut filtered: Vec<FilteredOption> = self
+                                .available_branches
+                                .iter()
+                                .filter(|option| {
+                                    query.is_empty() || option.to_lowercase().contains(&query)
+                                })
+                                .cloned()
+                                .map(|opt| FilteredOption::Option {
+                                    text: opt,
+                                    selected: false,
+                                    original_index: None,
+                                })
+                                .collect();
 
-                            // Also update branch metadata
-                            card.branch_icon = crate::view_model::BranchSelectorViewModel::determine_icon_for_branch(current_branch);
-                            // SAFETY: BranchState::from_str is infallible (uses Infallible error type)
-                            card.branch_state = current_branch.state.parse().unwrap();
-                            card.branch_ahead_behind = if current_branch.ahead_count.is_some()
-                                || current_branch.behind_count.is_some()
-                            {
-                                let ahead = current_branch.ahead_count.unwrap_or(0);
-                                let behind = current_branch.behind_count.unwrap_or(0);
-                                if ahead > 0 || behind > 0 {
-                                    Some(format!("+{} -{}", ahead, behind))
-                                } else {
-                                    None
+                            if modal.selected_index >= filtered.len() && !filtered.is_empty() {
+                                modal.selected_index = 0;
+                            }
+
+                            if !filtered.is_empty() && modal.selected_index < filtered.len() {
+                                if let FilteredOption::Option { selected, .. } =
+                                    &mut filtered[modal.selected_index]
+                                {
+                                    *selected = true;
                                 }
-                            } else {
-                                None
-                            };
-                            card.branch_missing = false;
+                            }
+
+                            modal.filtered_options = filtered;
                         }
                     }
-                }
-
-                // If branch search modal is open, update the branch selector directly
-                // instead of re-opening the modal (which would trigger another branch load)
-                if self.modal_state == ModalState::BranchSearch {
-                    tracing::info!(
-                        "Updating branch selector with {} branches (rich metadata)",
-                        self.available_branches.len()
-                    );
-
-                    // Get repository path for modal title
-                    let repo_path = self
-                        .get_focused_draft_card()
-                        .map(|card| card.repository.clone())
-                        .unwrap_or_default();
-
-                    // Get the currently selected branch from the draft card
-                    let current_branch = self
-                        .get_focused_draft_card()
-                        .map(|card| card.branch.clone())
-                        .unwrap_or_default();
-
-                    // Get working copy mode from draft card's advanced options (or defaults).
-                    // If the card has no advanced_options, we use AdvancedLaunchOptions::default()
-                    // to stay consistent with what the user would see in the Launch Options modal.
-                    // The default is "in-place" mode.
-                    let default_mode = AdvancedLaunchOptions::default().working_copy_mode;
-                    let working_copy_mode = self
-                        .get_focused_draft_card()
-                        .map(|card| {
-                            card.advanced_options
-                                .as_ref()
-                                .map(|opts| opts.working_copy_mode.clone())
-                                .unwrap_or_else(|| default_mode.clone())
-                        })
-                        .unwrap_or_else(|| default_mode.clone());
-                    tracing::debug!("Async branch load: working_copy_mode={}", working_copy_mode);
-
-                    // Update the branch selector with rich branch data
-                    // This includes is_current (for ✓ indicator), ahead/behind, timestamps, state
-                    let mut new_selector =
-                        crate::view_model::BranchSelectorViewModel::from_domain_branches(
-                            self.available_branches.clone(),
-                            None, // repo_id not needed for display
-                            if repo_path.is_empty() {
-                                None
-                            } else {
-                                Some(repo_path.as_str())
-                            },
-                        );
-
-                    // Check if working copy mode is set to "in-place"
-                    // In-place mode works directly on the repository without isolation,
-                    // so the user can only work on the currently checked-out branch.
-                    let is_in_place_mode = working_copy_mode == "in-place";
-
-                    if is_in_place_mode {
-                        let current_branch_ref = if current_branch.is_empty() {
-                            None
-                        } else {
-                            Some(current_branch.as_str())
-                        };
-                        new_selector.set_in_place_restricted(current_branch_ref);
-                    }
-
-                    // The is_current flag is already set in the branch data, so the ✓
-                    // will appear on the correct branch (the one checked out in git)
-                    self.branch_selector = Some(new_selector);
                 }
             }
         }
@@ -8990,6 +8969,15 @@ impl ViewModel {
     /// Open a modal dialog
     pub fn open_modal(&mut self, modal_state: ModalState) {
         self.modal_state = modal_state;
+
+        if matches!(modal_state, ModalState::BranchSearch) {
+            if let Some(repository) = self
+                .get_focused_draft_card()
+                .map(|card| card.repository.clone())
+            {
+                self.request_branches_for_repository(repository);
+            }
+        }
 
         // Initialize settings dialog if opening Settings modal
         if matches!(modal_state, ModalState::Settings) {
@@ -10692,7 +10680,7 @@ fn create_modal_view_model(
                 filtered_options: options,
                 selected_index,
                 modal_type: ModalType::Search {
-                    placeholder: "Filter branches...".to_string(),
+                    placeholder: "Filter branches or type a branch name...".to_string(),
                 },
             })
         }

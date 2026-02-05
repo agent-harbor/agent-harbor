@@ -15,6 +15,7 @@ use std::time::UNIX_EPOCH;
 
 use ah_domain_types::Branch;
 use async_trait::async_trait;
+use std::path::Path;
 
 use crate::DatabaseManager;
 
@@ -39,41 +40,100 @@ impl LocalBranchesEnumerator {
 #[async_trait]
 impl super::BranchesEnumerator for LocalBranchesEnumerator {
     async fn list_branches(&self, repository_id: &str) -> Vec<Branch> {
-        // The repository_id parameter can be:
-        // 1. An integer database ID (legacy format)
-        // 2. A filesystem path to the repository root
+        let repository_id = repository_id.trim();
+        if repository_id.is_empty() {
+            return Vec::new();
+        }
+
+        // Resolve repository root path and a best-effort default branch name.
         //
-        // We first try to parse as integer ID for backward compatibility,
-        // then fall back to treating it as a path.
+        // `repository_id` can be:
+        // - a numeric DB repository ID (legacy/local mode)
+        // - a filesystem path (current TUI draft value, custom path input)
+        // - a stored remote URL (as exposed by LocalRepositoriesEnumerator)
+        let (root_path, default_branch) = match repository_id.parse::<i64>() {
+            Ok(repo_id) => {
+                let repo_record = match self.db_manager.get_repository_by_id(repo_id) {
+                    Ok(Some(record)) => record,
+                    Ok(None) => {
+                        tracing::warn!("Repository with ID {} not found", repo_id);
+                        return Vec::new();
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to get repository {}: {}", repo_id, e);
+                        return Vec::new();
+                    }
+                };
 
-        let root_path = if let Ok(repo_id) = repository_id.parse::<i64>() {
-            // Legacy: integer database ID
-            let repo_record = match self.db_manager.get_repository_by_id(repo_id).await {
-                Ok(Some(record)) => record,
-                Ok(None) => {
-                    tracing::warn!("Repository with ID {} not found", repo_id);
-                    return Vec::new();
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to get repository {}: {}", repo_id, e);
-                    return Vec::new();
-                }
-            };
+                let root_path = match repo_record.root_path {
+                    Some(path) => path,
+                    None => {
+                        tracing::warn!("Repository {} has no root path", repo_id);
+                        return Vec::new();
+                    }
+                };
 
-            match repo_record.root_path {
-                Some(path) => path,
-                None => {
-                    tracing::warn!("Repository {} has no root path", repo_id);
-                    return Vec::new();
+                let default_branch = repo_record.default_branch.unwrap_or_else(|| "main".to_string());
+                (root_path, default_branch)
+            }
+            Err(_) => {
+                // Prefer using the identifier as a path when it exists.
+                if Path::new(repository_id).exists() {
+                    match ah_repo::VcsRepo::new(repository_id) {
+                        Ok(repo) => (
+                            repo.root().to_string_lossy().to_string(),
+                            repo.default_branch().to_string(),
+                        ),
+                        Err(e) => {
+                            tracing::warn!(
+                                "Failed to open repository at {}: {}",
+                                repository_id,
+                                e
+                            );
+                            return Vec::new();
+                        }
+                    }
+                } else {
+                    // Fall back to DB lookup by root_path or remote_url so repository pickers
+                    // that display URLs still support branch selection.
+                    let repo_record = match self.db_manager.list_repositories() {
+                        Ok(records) => records.into_iter().find(|record| {
+                            record.root_path.as_deref() == Some(repository_id)
+                                || record.remote_url.as_deref() == Some(repository_id)
+                        }),
+                        Err(e) => {
+                            tracing::warn!("Failed to list repositories: {}", e);
+                            None
+                        }
+                    };
+
+                    let Some(repo_record) = repo_record else {
+                        tracing::warn!(
+                            "Could not resolve repository identifier '{}' to a local repository",
+                            repository_id
+                        );
+                        return Vec::new();
+                    };
+
+                    let root_path = match repo_record.root_path {
+                        Some(path) => path,
+                        None => {
+                            tracing::warn!(
+                                "Repository record for '{}' has no root path",
+                                repository_id
+                            );
+                            return Vec::new();
+                        }
+                    };
+
+                    let default_branch =
+                        repo_record.default_branch.unwrap_or_else(|| "main".to_string());
+                    (root_path, default_branch)
                 }
             }
-        } else {
-            // Treat as filesystem path - this is the common case when called
-            // from the TUI with a repository path from the repository catalog
-            repository_id.to_string()
         };
 
-        // Open VCS repository
+        // Open VCS repository (root_path already resolved).
         let repo = match ah_repo::VcsRepo::new(&root_path) {
             Ok(repo) => repo,
             Err(e) => {
@@ -82,37 +142,8 @@ impl super::BranchesEnumerator for LocalBranchesEnumerator {
             }
         };
 
-        // Try to get rich branch info first (Git only), fall back to simple branch names
-        match repo.list_branches_with_info() {
-            Ok(branches) => {
-                tracing::debug!(
-                    "Got {} branches with rich metadata from {}",
-                    branches.len(),
-                    root_path
-                );
-                branches
-                    .into_iter()
-                    .map(|vcs_branch| {
-                        // Convert SystemTime to Unix timestamp (seconds since epoch)
-                        let tip_commit_time = vcs_branch.tip_commit_time.and_then(|t| {
-                            t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs() as i64)
-                        });
-
-                        Branch {
-                            name: vcs_branch.name,
-                            is_default: vcs_branch.is_default,
-                            is_current: vcs_branch.is_current,
-                            is_protected: vcs_branch.is_protected,
-                            state: vcs_branch.state.to_string(),
-                            ahead_count: vcs_branch.ahead_count,
-                            behind_count: vcs_branch.behind_count,
-                            tip_commit_time,
-                            tip_commit_message: vcs_branch.tip_commit_message,
-                            last_commit: vcs_branch.tip_commit,
-                        }
-                    })
-                    .collect()
-            }
+        let branch_names = match repo.branches() {
+            Ok(names) => names,
             Err(e) => {
                 // Fall back to simple branch names (for non-Git VCS or errors)
                 tracing::debug!(
@@ -158,7 +189,16 @@ impl super::BranchesEnumerator for LocalBranchesEnumerator {
                     })
                     .collect()
             }
-        }
+        };
+
+        branch_names
+            .into_iter()
+            .map(|name| Branch {
+                name: name.clone(),
+                is_default: name == default_branch,
+                last_commit: None,
+            })
+            .collect()
     }
 
     fn description(&self) -> &str {
