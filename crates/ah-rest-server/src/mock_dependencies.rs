@@ -13,8 +13,8 @@ use crate::{
 use ah_local_db::Database;
 use ah_rest_api_contract::*;
 use ah_scenario_format::{
-    PlaybackEventKind, PlaybackIterator, PlaybackOptions, Scenario, ScenarioLoader, ScenarioRecord,
-    ScenarioSource, SymbolTable,
+    PlaybackEventKind, PlaybackIterator, PlaybackOptions, Scenario, ScenarioLoader,
+    ScenarioMatcher, ScenarioRecord, ScenarioSource, SymbolTable,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -280,11 +280,15 @@ impl SessionStore for ScenarioSessionStore {
                 }
                 self.inner.broadcasters.write().await.insert(session_id.clone(), tx);
 
-                // Kick off scenario playback for this session using a simple round-robin
-                // selection across the loaded scenarios.
+                // Select the best-matching scenario based on Levenshtein distance
+                // between the request prompt and each scenario's initial prompt.
+                // Falls back to the first loaded scenario when no prompt matches.
                 if !self.inner.scenarios.is_empty() {
-                    let scenario_idx = session_ids.len() % self.inner.scenarios.len();
-                    let scenario = self.inner.scenarios[scenario_idx].scenario.clone();
+                    let matcher = ScenarioMatcher::new(&self.inner.scenarios);
+                    let scenario = matcher
+                        .best_match(&request.prompt)
+                        .map(|m| m.scenario.clone())
+                        .unwrap_or_else(|| self.inner.scenarios[0].scenario.clone());
                     self.spawn_playback(session_id.clone(), scenario);
                 }
 
@@ -630,16 +634,15 @@ impl ScenarioSessionStore {
                 .await?;
             }
             PlaybackEventKind::UserInput { target, value } => {
+                // Emit proper user input event
+                let input_type = target.as_deref().unwrap_or("text");
                 self.push_event(
                     session_id,
-                    SessionEvent::log(
-                        SessionLogLevel::Info,
-                        format!(
-                            "user input{}: {}",
-                            target.map(|t| format!(" ({})", t)).unwrap_or_else(|| "".into()),
-                            value
-                        ),
-                        None,
+                    SessionEvent::user_input(
+                        value,
+                        input_type,
+                        None, // user_id
+                        None, // user_name
                         timestamp_ms,
                     ),
                 )
@@ -712,14 +715,20 @@ impl ScenarioSessionStore {
                 self.update_status(session_id, SessionStatus::Failed, timestamp_ms).await?;
             }
             PlaybackEventKind::PlanUpdate(plan) => {
+                // Convert scenario PlanEntry to API SessionPlanEntry
+                let entries: Vec<types::SessionPlanEntry> = plan
+                    .entries
+                    .iter()
+                    .map(|e| types::SessionPlanEntry {
+                        content: e.content.as_bytes().to_vec(),
+                        priority: e.priority.as_bytes().to_vec(),
+                        status: e.status.as_bytes().to_vec(),
+                    })
+                    .collect();
+                let is_update = plan.plan_update.unwrap_or(false);
                 self.push_event(
                     session_id,
-                    SessionEvent::log(
-                        SessionLogLevel::Info,
-                        format!("plan update: {:?}", plan),
-                        None,
-                        timestamp_ms,
-                    ),
+                    SessionEvent::plan(entries, is_update, timestamp_ms),
                 )
                 .await?;
             }
@@ -759,25 +768,18 @@ impl ScenarioSessionStore {
                 )
                 .await?;
             }
-            PlaybackEventKind::AgentFileReads { data: reads, meta } => {
-                let meta_str = meta
-                    .as_ref()
-                    .and_then(|m| serde_yaml::to_string(m).ok())
-                    .map(|s| s.replace('\n', " "));
-                self.push_event(
-                    session_id,
-                    SessionEvent::log(
-                        SessionLogLevel::Info,
-                        format!(
-                            "agent file reads: {:?}{}",
-                            reads,
-                            meta_str.map(|m| format!(" meta={}", m.trim())).unwrap_or_default()
-                        ),
-                        None,
-                        timestamp_ms,
-                    ),
-                )
-                .await?;
+            PlaybackEventKind::AgentFileReads {
+                data: reads,
+                meta: _,
+            } => {
+                // Emit file_read events for each file in the read list
+                for read in &reads.files {
+                    self.push_event(
+                        session_id,
+                        SessionEvent::file_read(read.path.clone(), timestamp_ms),
+                    )
+                    .await?;
+                }
             }
             PlaybackEventKind::AgentPermissionRequest { data: req, meta } => {
                 let meta_str = meta

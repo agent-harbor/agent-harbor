@@ -1185,6 +1185,50 @@ fn task_event_to_session_event(
         | CoreSessionEvent::FileWrite { .. } => None,
         // AgentMessage events from PTY stream processing are not forwarded to REST API
         CoreSessionEvent::AgentMessage { .. } => None,
+        // Plan and context usage events - convert to REST API format
+        CoreSessionEvent::Plan {
+            entries,
+            is_update,
+            ts,
+        } => {
+            let api_entries: Vec<ah_rest_api_contract::types::SessionPlanEntry> = entries
+                .iter()
+                .map(|e| {
+                    let status_str = match e.status {
+                        ah_core::task_manager::PlanEntryStatus::Pending => "pending",
+                        ah_core::task_manager::PlanEntryStatus::InProgress => "in_progress",
+                        ah_core::task_manager::PlanEntryStatus::Completed => "completed",
+                    };
+                    let priority_str = match e.priority {
+                        Some(1) => "high",
+                        Some(2) => "medium",
+                        Some(3) => "low",
+                        _ => "medium",
+                    };
+                    ah_rest_api_contract::types::SessionPlanEntry {
+                        content: e.content.as_bytes().to_vec(),
+                        priority: priority_str.as_bytes().to_vec(),
+                        status: status_str.as_bytes().to_vec(),
+                    }
+                })
+                .collect();
+            Some(ApiSessionEvent::plan(
+                api_entries,
+                *is_update,
+                ts.timestamp_millis() as u64,
+            ))
+        }
+        CoreSessionEvent::TurnComplete {
+            stop_reason,
+            input_tokens,
+            output_tokens,
+            ts,
+        } => Some(ApiSessionEvent::turn_complete(
+            stop_reason,
+            *input_tokens,
+            *output_tokens,
+            ts.timestamp_millis() as u64,
+        )),
     }
 }
 

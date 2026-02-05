@@ -12,7 +12,8 @@
 
 use crate::db::DatabaseManager;
 use crate::task_manager::{
-    SaveDraftResult, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager,
+    PlanEntry, PlanEntryStatus, SaveDraftResult, SessionEvent, TaskLaunchParams, TaskLaunchResult,
+    TaskManager,
 };
 use crate::task_manager_wire::{TaskManagerMessage, task_manager_socket_path};
 use ah_domain_types::{
@@ -339,6 +340,13 @@ where
                             "Thought".to_string()
                         }
                         ah_rest_api_contract::types::SessionEvent::Diff(_) => "Diff".to_string(),
+                        ah_rest_api_contract::types::SessionEvent::UserInput(_) => {
+                            "UserInput".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::Plan(_) => "Plan".to_string(),
+                        ah_rest_api_contract::types::SessionEvent::TurnComplete(_) => {
+                            "TurnComplete".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -1009,6 +1017,59 @@ fn convert_api_session_event(
                 ts: datetime_ts,
             })
         }
+        ApiSessionEvent::UserInput(event) => {
+            let content = String::from_utf8_lossy(&event.content).to_string();
+            let author = event
+                .user_name
+                .as_ref()
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .unwrap_or_else(|| "User".to_string());
+            Some(SessionEvent::UserInput {
+                author,
+                content,
+                ts: datetime_ts,
+            })
+        }
+        ApiSessionEvent::Plan(event) => {
+            let entries = event
+                .entries
+                .iter()
+                .map(|e| {
+                    let content = String::from_utf8_lossy(&e.content).to_string();
+                    // Parse status from bytes - "pending", "in_progress", "completed"
+                    let status_str = String::from_utf8_lossy(&e.status).to_lowercase();
+                    let status = match status_str.as_str() {
+                        "in_progress" => PlanEntryStatus::InProgress,
+                        "completed" => PlanEntryStatus::Completed,
+                        _ => PlanEntryStatus::Pending,
+                    };
+                    // Parse priority from bytes - "high", "medium", "low" -> 1, 2, 3
+                    let priority_str = String::from_utf8_lossy(&e.priority).to_lowercase();
+                    let priority = match priority_str.as_str() {
+                        "high" | "1" => Some(1),
+                        "medium" | "2" => Some(2),
+                        "low" | "3" => Some(3),
+                        _ => None,
+                    };
+                    PlanEntry {
+                        content,
+                        priority,
+                        status,
+                    }
+                })
+                .collect();
+            Some(SessionEvent::Plan {
+                entries,
+                is_update: event.is_update,
+                ts: datetime_ts,
+            })
+        }
+        ApiSessionEvent::TurnComplete(event) => Some(SessionEvent::TurnComplete {
+            stop_reason: String::from_utf8_lossy(&event.stop_reason).to_string(),
+            input_tokens: event.input_tokens,
+            output_tokens: event.output_tokens,
+            ts: datetime_ts,
+        }),
     }
 }
 

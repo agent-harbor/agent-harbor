@@ -395,7 +395,7 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
             };
             Some(format!("[end:{}] {}", execution_id, status))
         }
-        CoreSessionEvent::FileWrite {
+CoreSessionEvent::FileWrite {
             execution_id,
             file_path,
             bytes_written,
@@ -421,6 +421,36 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
                 Some(format!("[agent] {}", content))
             }
         }
+        CoreSessionEvent::Plan {
+            entries, is_update, ..
+        } => {
+            let entries_str = entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "  - [{}] {}",
+                        format!("{:?}", e.status).to_lowercase(),
+                        e.content
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(format!(
+                "[plan{}] {} items:\n{}",
+                if *is_update { " update" } else { "" },
+                entries.len(),
+                entries_str
+            ))
+        }
+        CoreSessionEvent::TurnComplete {
+            stop_reason,
+            input_tokens,
+            output_tokens,
+            ..
+        } => Some(format!(
+            "[turn_complete] {} ({}/{} tokens)",
+            stop_reason, input_tokens, output_tokens
+        )),
     }
 }
 
@@ -737,7 +767,7 @@ fn task_event_to_activity_row(
             // This is handled by process_activity_event
             None
         }
-        CoreSessionEvent::FileWrite { .. } => {
+CoreSessionEvent::FileWrite { .. } => {
             // FileWrite events are logged but don't create new activity rows
             // They could be accumulated into a file operations summary
             None
@@ -756,6 +786,8 @@ fn task_event_to_activity_row(
             };
             Some(AgentActivityRow::AgentThought { thought: formatted })
         }
+        // Plan and turn complete events don't map to activity rows currently
+        CoreSessionEvent::Plan { .. } | CoreSessionEvent::TurnComplete { .. } => None,
     }
 }
 
@@ -868,6 +900,50 @@ fn task_event_to_session_event(
         // AgentMessage events are captured for timeline but not converted to REST SessionEvents
         // They are internal events from PTY stream processing
         CoreSessionEvent::AgentMessage { .. } => None,
+        // Plan and context usage events - convert to REST API format
+        CoreSessionEvent::Plan {
+            entries,
+            is_update,
+            ts,
+        } => {
+            let api_entries: Vec<ah_rest_api_contract::types::SessionPlanEntry> = entries
+                .iter()
+                .map(|e| {
+                    let status_str = match e.status {
+                        ah_core::PlanEntryStatus::Pending => "pending",
+                        ah_core::PlanEntryStatus::InProgress => "in_progress",
+                        ah_core::PlanEntryStatus::Completed => "completed",
+                    };
+                    let priority_str = match e.priority {
+                        Some(1) => "high",
+                        Some(2) => "medium",
+                        Some(3) => "low",
+                        _ => "medium",
+                    };
+                    ah_rest_api_contract::types::SessionPlanEntry {
+                        content: e.content.as_bytes().to_vec(),
+                        priority: priority_str.as_bytes().to_vec(),
+                        status: status_str.as_bytes().to_vec(),
+                    }
+                })
+                .collect();
+            Some(SessionEvent::plan(
+                api_entries,
+                *is_update,
+                ts.timestamp_millis() as u64,
+            ))
+        }
+        CoreSessionEvent::TurnComplete {
+            stop_reason,
+            input_tokens,
+            output_tokens,
+            ts,
+        } => Some(SessionEvent::turn_complete(
+            stop_reason,
+            *input_tokens,
+            *output_tokens,
+            ts.timestamp_millis() as u64,
+        )),
     }
 }
 

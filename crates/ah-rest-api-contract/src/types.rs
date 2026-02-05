@@ -551,8 +551,51 @@ pub struct SessionToolResultEvent {
     pub tool_execution_id: Vec<u8>,
     /// Tool status
     pub status: SessionToolStatus,
+    /// Exit code (for shell commands, u32::MAX means not set)
+    /// Note: Shell exit codes are typically 0-255
+    pub exit_code: u32,
+    /// Output metrics as JSON bytes (deserialize to OutputMetrics)
+    #[serde(rename = "output_metrics")]
+    pub output_metrics_json: Option<Vec<u8>>,
+    /// Pipeline stages as JSON bytes (deserialize to Vec<PipelineStage>)
+    #[serde(rename = "pipeline_stages")]
+    pub pipeline_stages_json: Option<Vec<u8>>,
     /// Unix timestamp
     pub timestamp: u64,
+}
+
+/// Output metrics for tool results (bytes, lines, tokens).
+/// Note: This struct doesn't derive SSZ because it contains complex nesting.
+/// It's serialized as JSON bytes within SessionToolResultEvent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct OutputMetrics {
+    /// Output size in bytes
+    pub bytes: u64,
+    /// Number of lines in output
+    pub lines: u64,
+    /// Token count (for LLM context tracking, 0 if not tracked)
+    #[serde(default)]
+    pub tokens: u64,
+    /// Stderr bytes (subset of total bytes, 0 if not tracked)
+    #[serde(default)]
+    pub stderr_bytes: u64,
+}
+
+/// Pipeline stage information for shell command pipelines.
+/// Note: This struct doesn't derive SSZ because it's stored as JSON bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct PipelineStage {
+    /// Command name (e.g., "grep", "awk", "sort")
+    pub command: String,
+    /// Exit code for this stage (None if skipped)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+    /// Output bytes from this stage
+    pub output_bytes: u64,
+    /// Whether this stage was skipped (previous stage failed)
+    pub skipped: bool,
 }
 
 /// File modification event
@@ -581,6 +624,81 @@ pub struct SessionFileEditEvent {
 pub struct SessionFileReadEvent {
     /// File path
     pub file_path: Vec<u8>,
+    /// Starting line number (1-indexed, None means from beginning)
+    pub start_line: Option<u32>,
+    /// Ending line number (1-indexed, None means to end of file)
+    pub end_line: Option<u32>,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
+/// User input event (for "YOU WROTE" / "YOU SAID" cards)
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionUserInputEvent {
+    /// User input content
+    pub content: Vec<u8>,
+    /// Input type: "text" or "audio"
+    pub input_type: Vec<u8>,
+    /// User identifier (for collaborative sessions)
+    pub user_id: Option<Vec<u8>>,
+    /// User display name (for collaborative sessions)
+    pub user_name: Option<Vec<u8>>,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
+/// Agent plan update event
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionPlanEvent {
+    /// Plan entries
+    pub entries: Vec<SessionPlanEntry>,
+    /// Whether this is an update to an existing plan (vs initial plan)
+    pub is_update: bool,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
+/// A single entry in an agent plan
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionPlanEntry {
+    /// Entry content/description
+    pub content: Vec<u8>,
+    /// Priority: "high", "medium", "low"
+    pub priority: Vec<u8>,
+    /// Status: "pending", "in_progress", "completed"
+    pub status: Vec<u8>,
+}
+
+/// Context usage metrics event (for context window tracking)
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+/// Event marking the completion of an LLM response turn.
+///
+/// This event is emitted when the LLM finishes responding to a prompt. It carries
+/// the stop reason (why the model stopped generating) and optional token usage
+/// metrics from the LLM provider response.
+///
+/// Token usage comes directly from the LLM API response (OpenAI/Anthropic) at the
+/// end of each turn, not from internal tracking.
+pub struct SessionTurnCompleteEvent {
+    /// Why the LLM stopped generating.
+    /// Common values: "end_turn", "tool_use", "max_tokens", "stop_sequence"
+    pub stop_reason: Vec<u8>,
+    /// Input tokens consumed for this turn (from LLM API response)
+    pub input_tokens: u64,
+    /// Output tokens generated for this turn (from LLM API response)
+    pub output_tokens: u64,
     /// Unix timestamp
     pub timestamp: u64,
 }
@@ -649,6 +767,12 @@ pub enum SessionEvent {
     FileRead(SessionFileReadEvent),
     /// Diff content event (auto snapshot)
     Diff(SessionDiffEvent),
+    /// User input event ("YOU WROTE" / "YOU SAID" cards)
+    UserInput(SessionUserInputEvent),
+    /// Agent plan update event
+    Plan(SessionPlanEvent),
+    /// LLM turn completion event with stop reason and token usage
+    TurnComplete(SessionTurnCompleteEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -678,6 +802,9 @@ impl SessionEvent {
             SessionEvent::FileEdit(event) => event.timestamp,
             SessionEvent::FileRead(event) => event.timestamp,
             SessionEvent::Diff(event) => event.timestamp,
+            SessionEvent::UserInput(event) => event.timestamp,
+            SessionEvent::Plan(event) => event.timestamp,
+            SessionEvent::TurnComplete(event) => event.timestamp,
         }
     }
 
@@ -735,7 +862,7 @@ impl SessionEvent {
         })
     }
 
-    /// Create a tool result event
+    /// Create a tool result event (basic, without metrics)
     pub fn tool_result(
         tool_name: String,
         tool_output: String,
@@ -748,6 +875,33 @@ impl SessionEvent {
             tool_output: tool_output.into_bytes(),
             tool_execution_id: tool_execution_id.into_bytes(),
             status,
+            exit_code: u32::MAX, // Sentinel value meaning "not set"
+            output_metrics_json: None,
+            pipeline_stages_json: None,
+            timestamp,
+        })
+    }
+
+    /// Create a tool result event with full metrics
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_result_with_metrics(
+        tool_name: String,
+        tool_output: String,
+        tool_execution_id: String,
+        status: SessionToolStatus,
+        exit_code: Option<u32>,
+        output_metrics: Option<OutputMetrics>,
+        pipeline_stages: Option<Vec<PipelineStage>>,
+        timestamp: u64,
+    ) -> Self {
+        Self::ToolResult(SessionToolResultEvent {
+            tool_name: tool_name.into_bytes(),
+            tool_output: tool_output.into_bytes(),
+            tool_execution_id: tool_execution_id.into_bytes(),
+            status,
+            exit_code: exit_code.unwrap_or(u32::MAX),
+            output_metrics_json: output_metrics.and_then(|m| serde_json::to_vec(&m).ok()),
+            pipeline_stages_json: pipeline_stages.and_then(|p| serde_json::to_vec(&p).ok()),
             timestamp,
         })
     }
@@ -769,10 +923,27 @@ impl SessionEvent {
         })
     }
 
-    /// Create a file read event
+    /// Create a file read event (basic, no line range)
     pub fn file_read(file_path: String, timestamp: u64) -> Self {
         Self::FileRead(SessionFileReadEvent {
             file_path: file_path.into_bytes(),
+            start_line: None,
+            end_line: None,
+            timestamp,
+        })
+    }
+
+    /// Create a file read event with line range
+    pub fn file_read_with_range(
+        file_path: String,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+        timestamp: u64,
+    ) -> Self {
+        Self::FileRead(SessionFileReadEvent {
+            file_path: file_path.into_bytes(),
+            start_line,
+            end_line,
             timestamp,
         })
     }
@@ -798,6 +969,50 @@ impl SessionEvent {
             new_text_tail: new_fragments.tail.map(|s| s.into_bytes()),
             truncated,
             full_diff_url: full_diff_url.map(|s| s.into_bytes()),
+            timestamp,
+        })
+    }
+
+    /// Create a user input event
+    pub fn user_input(
+        content: String,
+        input_type: &str,
+        user_id: Option<String>,
+        user_name: Option<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::UserInput(SessionUserInputEvent {
+            content: content.into_bytes(),
+            input_type: input_type.as_bytes().to_vec(),
+            user_id: user_id.map(|s| s.into_bytes()),
+            user_name: user_name.map(|s| s.into_bytes()),
+            timestamp,
+        })
+    }
+
+    /// Create a plan event
+    pub fn plan(entries: Vec<SessionPlanEntry>, is_update: bool, timestamp: u64) -> Self {
+        Self::Plan(SessionPlanEvent {
+            entries,
+            is_update,
+            timestamp,
+        })
+    }
+
+    /// Create a turn complete event marking the end of an LLM response.
+    ///
+    /// This event should be emitted when the LLM finishes responding to a prompt,
+    /// carrying the stop reason and token usage from the LLM API response.
+    pub fn turn_complete(
+        stop_reason: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        timestamp: u64,
+    ) -> Self {
+        Self::TurnComplete(SessionTurnCompleteEvent {
+            stop_reason: stop_reason.as_bytes().to_vec(),
+            input_tokens,
+            output_tokens,
             timestamp,
         })
     }

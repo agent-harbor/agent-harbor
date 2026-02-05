@@ -52,6 +52,30 @@ pub fn session_event_to_notification(
         ApiSessionEvent::FileEdit(evt) => file_edit_update(evt),
         ApiSessionEvent::FileRead(evt) => file_read_update(evt),
         ApiSessionEvent::Diff(evt) => diff_update(evt),
+        ApiSessionEvent::UserInput(evt) => {
+            agent_chunk(&format!("USER: {}", bytes_to_string(&evt.content)))
+        }
+        ApiSessionEvent::Plan(evt) => {
+            let entries: Vec<String> = evt
+                .entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "- [{}] {}",
+                        bytes_to_string(&e.status),
+                        bytes_to_string(&e.content)
+                    )
+                })
+                .collect();
+            agent_chunk(&format!("PLAN:\n{}", entries.join("\n")))
+        }
+        ApiSessionEvent::TurnComplete(evt) => {
+            let stop_reason = String::from_utf8_lossy(&evt.stop_reason);
+            agent_chunk(&format!(
+                "TURN_COMPLETE: {} ({}/{} tokens)",
+                stop_reason, evt.input_tokens, evt.output_tokens
+            ))
+        }
     };
 
     SessionNotification {
@@ -346,7 +370,7 @@ pub fn task_event_to_notification(
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
-        CoreSessionEvent::FileWrite {
+CoreSessionEvent::FileWrite {
             execution_id,
             file_path,
             bytes_written,
@@ -392,6 +416,64 @@ pub fn task_event_to_notification(
                 "content": content,
                 "isThinking": is_thinking,
                 "ptyByteOffset": pty_byte_offset,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
+        CoreSessionEvent::Plan {
+            entries,
+            is_update,
+            ts,
+        } => {
+            let items: Vec<serde_json::Value> = entries
+                .iter()
+                .map(|e| {
+                    let status_str = match e.status {
+                        ah_core::PlanEntryStatus::Pending => "pending",
+                        ah_core::PlanEntryStatus::InProgress => "in_progress",
+                        ah_core::PlanEntryStatus::Completed => "completed",
+                    };
+                    let priority_str = match e.priority {
+                        Some(1) => "high",
+                        Some(2) => "medium",
+                        Some(3) => "low",
+                        _ => "medium",
+                    };
+                    json!({
+                        "content": e.content,
+                        "priority": priority_str,
+                        "status": status_str,
+                    })
+                })
+                .collect();
+            (
+                agent_chunk(&format!(
+                    "[plan] {} items (update={})",
+                    entries.len(),
+                    is_update
+                )),
+                json!({
+                    "type": "plan",
+                    "entries": items,
+                    "isUpdate": is_update,
+                    "timestamp": ts.timestamp_millis(),
+                }),
+            )
+        }
+        CoreSessionEvent::TurnComplete {
+            stop_reason,
+            input_tokens,
+            output_tokens,
+            ts,
+        } => (
+            agent_chunk(&format!(
+                "[turn_complete] {} ({}/{} tokens)",
+                stop_reason, input_tokens, output_tokens
+            )),
+            json!({
+                "type": "turn_complete",
+                "stopReason": stop_reason,
+                "inputTokens": input_tokens,
+                "outputTokens": output_tokens,
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
@@ -720,6 +802,40 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "newTextTail": evt.new_text_tail.as_ref().map(|t| bytes_to_string(t)),
             "truncated": evt.truncated,
             "fullDiffUrl": evt.full_diff_url.as_ref().map(|u| bytes_to_string(u)),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::UserInput(evt) => json!({
+            "type": "user_input",
+            "content": bytes_to_string(&evt.content),
+            "inputType": bytes_to_string(&evt.input_type),
+            "userId": evt.user_id.as_ref().map(|id| bytes_to_string(id)),
+            "userName": evt.user_name.as_ref().map(|name| bytes_to_string(name)),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::Plan(evt) => {
+            let entries: Vec<Value> = evt
+                .entries
+                .iter()
+                .map(|e| {
+                    json!({
+                        "content": bytes_to_string(&e.content),
+                        "priority": bytes_to_string(&e.priority),
+                        "status": bytes_to_string(&e.status),
+                    })
+                })
+                .collect();
+            json!({
+                "type": "plan",
+                "entries": entries,
+                "isUpdate": evt.is_update,
+                "timestamp": evt.timestamp,
+            })
+        }
+        ApiSessionEvent::TurnComplete(evt) => json!({
+            "type": "turn_complete",
+            "stopReason": String::from_utf8_lossy(&evt.stop_reason),
+            "inputTokens": evt.input_tokens,
+            "outputTokens": evt.output_tokens,
             "timestamp": evt.timestamp,
         }),
     }
