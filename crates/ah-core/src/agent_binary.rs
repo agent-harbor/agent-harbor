@@ -4,6 +4,7 @@
 //! Agent binary representation and utilities
 
 use ah_domain_types::AgentSoftware;
+use std::path::{Path, PathBuf};
 use which::which;
 
 /// Represents an agent binary that exists on the system PATH
@@ -21,16 +22,16 @@ impl AgentBinary {
     /// Attempts to locate and create an AgentBinary for the given agent type
     /// Returns None if the binary is not found in PATH or version detection fails
     pub fn from_agent_type(agent_type: &AgentSoftware) -> Option<Self> {
-        let binary_name = match agent_type {
-            AgentSoftware::Codex => "codex",
-            AgentSoftware::Claude => "claude",
-            AgentSoftware::Copilot => "copilot",
-            AgentSoftware::Gemini => "gemini",
-            AgentSoftware::Opencode => "opencode",
-            AgentSoftware::Qwen => "qwen",
-            AgentSoftware::CursorCli => "cursor",
-            AgentSoftware::Goose => "goose",
-            AgentSoftware::Acp => "acp-agent",
+        let (binary_name, override_env_var) = match agent_type {
+            AgentSoftware::Codex => ("codex", Some("AH_CODEX_BINARY")),
+            AgentSoftware::Claude => ("claude", Some("AH_CLAUDE_BINARY")),
+            AgentSoftware::Copilot => ("copilot", None),
+            AgentSoftware::Gemini => ("gemini", None),
+            AgentSoftware::Opencode => ("opencode", None),
+            AgentSoftware::Qwen => ("qwen", None),
+            AgentSoftware::CursorCli => ("cursor", None),
+            AgentSoftware::Goose => ("goose", None),
+            AgentSoftware::Acp => ("acp-agent", None),
             // Cloud agents don't have local binaries - they run via browser automation
             AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
@@ -38,8 +39,7 @@ impl AgentBinary {
             | AgentSoftware::CloudJules => return None,
         };
 
-        // Check if binary exists in PATH
-        let path = which(binary_name).ok()?;
+        let path = resolve_agent_binary_path(binary_name, override_env_var)?;
 
         // Get version (agent-specific logic)
         let version = match agent_type {
@@ -92,5 +92,110 @@ impl AgentBinary {
             AgentSoftware::CloudCursor => "cloud-cursor",
             AgentSoftware::CloudJules => "cloud-jules",
         }
+    }
+}
+
+fn resolve_agent_binary_path(binary_name: &str, override_env_var: Option<&str>) -> Option<PathBuf> {
+    if let Some(env_var) = override_env_var {
+        if let Some(path) = resolve_override(env_var) {
+            return Some(path);
+        }
+    }
+
+    if let Some(home) = home_dir() {
+        for candidate_dir in preferred_user_bin_dirs(&home) {
+            let candidate = candidate_dir.join(binary_name);
+            if is_executable_candidate(&candidate) {
+                return Some(candidate);
+            }
+
+            #[cfg(windows)]
+            {
+                let candidate_exe = candidate.with_extension("exe");
+                if is_executable_candidate(&candidate_exe) {
+                    return Some(candidate_exe);
+                }
+            }
+        }
+    }
+
+    which(binary_name).ok()
+}
+
+fn resolve_override(env_var: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(env_var)?;
+    let value = value.to_string_lossy();
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let expanded = expand_tilde(trimmed);
+
+    // If the override looks like a path, accept it only if it exists. Otherwise, treat it as
+    // a binary name and resolve via PATH.
+    if looks_like_path(trimmed) {
+        return is_executable_candidate(&expanded).then_some(expanded);
+    }
+
+    which(expanded).ok()
+}
+
+fn looks_like_path(value: &str) -> bool {
+    value.starts_with("./")
+        || value.starts_with("../")
+        || value.starts_with('~')
+        || value.contains(std::path::MAIN_SEPARATOR)
+}
+
+fn preferred_user_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    vec![
+        home.join(".local").join("bin"),
+        home.join(".cargo").join("bin"),
+        home.join(".npm-global").join("bin"),
+        home.join(".local").join("share").join("pnpm"),
+        home.join("bin"),
+    ]
+}
+
+fn expand_tilde(value: &str) -> PathBuf {
+    if value == "~" {
+        if let Some(home) = home_dir() {
+            return home;
+        }
+    }
+
+    if let Some(stripped) = value.strip_prefix("~/") {
+        if let Some(home) = home_dir() {
+            return home.join(stripped);
+        }
+    }
+
+    PathBuf::from(value)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+}
+
+fn is_executable_candidate(path: &Path) -> bool {
+    if !path.exists() || !path.is_file() {
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            return meta.permissions().mode() & 0o111 != 0;
+        }
+        false
+    }
+
+    #[cfg(not(unix))]
+    {
+        true
     }
 }

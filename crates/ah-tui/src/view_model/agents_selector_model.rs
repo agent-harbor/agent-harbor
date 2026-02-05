@@ -1974,8 +1974,8 @@ impl ViewModel {
             };
 
             // Default mapping: assume `task_id == session_id` until launch completes.
-            self.task_session_ids
-                .insert(task_id.clone(), vec![task_id.clone()]);
+            self.task_session_ids.insert(task_id.clone(), vec![task_id.clone()]);
+            self.task_focus_session_cursor.insert(task_id.clone(), 0);
 
             // Add the task to the UI
             let mut task_card =
@@ -2363,6 +2363,21 @@ impl ViewModel {
             .or_else(|| self.task_session_ids.get(task_id).map(|session_ids| session_ids.len()));
         let should_zoom = expected_session_count.unwrap_or(1) <= 1;
 
+        let session_ids = self
+            .task_session_ids
+            .get(task_id)
+            .cloned()
+            .filter(|ids| !ids.is_empty())
+            .unwrap_or_else(|| vec![task_id.to_string()]);
+        let focused_session_id = if session_ids.len() <= 1 {
+            session_ids.first().cloned()
+        } else {
+            let cursor = self.task_focus_session_cursor.entry(task_id.to_string()).or_insert(0);
+            let idx = *cursor % session_ids.len();
+            *cursor = cursor.saturating_add(1);
+            session_ids.get(idx).cloned()
+        };
+
         let tmux_stdout = |args: &[&str]| -> Result<String, String> {
             let output = Command::new("tmux")
                 .args(args)
@@ -2401,6 +2416,14 @@ impl ViewModel {
                 ));
             }
             Ok(())
+        };
+
+        let switch_client_to_session = |session: &str| -> Result<(), String> {
+            let session = session.trim();
+            if session.is_empty() {
+                return Ok(());
+            }
+            tmux_ok(&["switch-client", "-t", session])
         };
 
         let window_zoomed_flag = || -> Result<bool, String> {
@@ -2444,7 +2467,41 @@ impl ViewModel {
         // When tasks are launched in split-view mode, there may be no task-specific window name,
         // so we fall back to locating the pane by matching the (recorded) session IDs in the
         // pane start command.
-        let session_ids = self.task_session_ids.get(task_id).cloned();
+        let find_pane_for_session_in_window = |window_target: &str,
+                                               desired_session_id: &str|
+         -> Result<Option<String>, String> {
+            let panes = tmux_stdout(&[
+                "list-panes",
+                "-t",
+                window_target,
+                "-F",
+                "#{pane_id}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}",
+            ])?;
+
+            for line in panes.lines() {
+                let mut parts = line.splitn(5, '\t');
+                let pane_id = parts.next().unwrap_or("").trim();
+                let pane_title = parts.next().unwrap_or("");
+                let start_command = parts.next().unwrap_or("");
+                let tagged_task_id = parts.next().unwrap_or("").trim();
+                let tagged_session_id = parts.next().unwrap_or("").trim();
+
+                if pane_id.is_empty() {
+                    continue;
+                }
+
+                let matched_by_tags =
+                    tagged_session_id == desired_session_id || tagged_task_id == desired_session_id;
+                let matched_by_text = pane_title.contains(desired_session_id)
+                    || start_command.contains(desired_session_id);
+
+                if matched_by_tags || matched_by_text {
+                    return Ok(Some(pane_id.to_string()));
+                }
+            }
+
+            Ok(None)
+        };
 
         let window_prefix = format!("ah-task-{}", task_id);
         let list_output =
@@ -2476,35 +2533,85 @@ impl ViewModel {
             return true;
         }
 
-        let mut target = None;
+        let mut target: Option<(String, String)> = None;
         for line in String::from_utf8_lossy(&list_output.stdout).lines() {
             let mut parts = line.splitn(3, ':');
             let session = parts.next().unwrap_or("");
             let index = parts.next().unwrap_or("");
             let name = parts.next().unwrap_or("");
             if name.starts_with(&window_prefix) {
-                target = Some(format!("{session}:{index}"));
+                target = Some((session.to_string(), format!("{session}:{index}")));
                 break;
             }
         }
 
-        if let Some(target) = target {
+        if let Some((target_session, target_window)) = target {
+            if let Err(error) = switch_client_to_session(&target_session) {
+                self.status_bar.status_message = None;
+                self.status_bar.error_message = Some(format!(
+                    "Failed to switch tmux client to session: {}",
+                    error
+                ));
+                self.needs_redraw = true;
+                return true;
+            }
+
             let switch_output =
-                Command::new("tmux").args(["select-window", "-t", &target]).output();
+                Command::new("tmux").args(["select-window", "-t", &target_window]).output();
 
             match switch_output {
                 Ok(output) if output.status.success() => {
                     self.status_bar.error_message = None;
-                    self.status_bar.status_message = Some("Focused task window".to_string());
+                    let mut focused_pane = false;
+
+                    // Make sure the active window isn't zoomed so pane selection works reliably.
+                    if let Err(error) = ensure_unzoomed() {
+                        self.status_bar.error_message =
+                            Some(format!("Failed to prepare focused task window: {}", error));
+                    }
+
+                    if let Some(desired_session_id) = focused_session_id.as_deref() {
+                        match find_pane_for_session_in_window(&target_window, desired_session_id) {
+                            Ok(Some(pane_id)) => {
+                                let args = ["select-pane", "-t", pane_id.as_str()];
+                                if let Err(error) = tmux_ok(&args) {
+                                    self.status_bar.error_message =
+                                        Some(format!("Failed to select task pane: {}", error));
+                                } else {
+                                    focused_pane = true;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                self.status_bar.error_message = Some(format!(
+                                    "Failed to locate task panes in tmux: {}",
+                                    error
+                                ));
+                            }
+                        }
+                    }
+
                     if should_zoom {
                         if let Err(error) = ensure_zoomed_single_pane_view() {
                             self.status_bar.error_message =
-                                Some(format!("Failed to zoom focused task window: {}", error));
+                                Some(format!("Failed to zoom focused task pane: {}", error));
                         }
                     } else if let Err(error) = ensure_unzoomed() {
                         self.status_bar.error_message =
-                            Some(format!("Failed to unzoom focused task window: {}", error));
+                            Some(format!("Failed to unzoom focused task pane: {}", error));
                     }
+
+                    let mut msg = if focused_pane {
+                        "Focused task pane".to_string()
+                    } else {
+                        "Focused task window".to_string()
+                    };
+                    if session_ids.len() > 1 {
+                        if let Some(desired_session_id) = focused_session_id.as_deref() {
+                            msg.push_str(&format!(" ({})", desired_session_id));
+                        }
+                    }
+                    self.status_bar.status_message = Some(msg);
                     self.needs_redraw = true;
                     return true;
                 }
@@ -2534,11 +2641,9 @@ impl ViewModel {
 
         let mut match_terms = Vec::new();
         match_terms.push(task_id.to_string());
-        if let Some(ids) = session_ids {
-            for id in ids {
-                if !match_terms.contains(&id) {
-                    match_terms.push(id);
-                }
+        for id in &session_ids {
+            if !match_terms.contains(id) {
+                match_terms.push(id.clone());
             }
         }
 
@@ -2577,7 +2682,8 @@ impl ViewModel {
             return true;
         }
 
-        let mut pane_target: Option<(String, String)> = None;
+        let mut preferred_target: Option<(String, String)> = None;
+        let mut fallback_target: Option<(String, String)> = None;
         for line in String::from_utf8_lossy(&panes_output.stdout).lines() {
             let mut parts = line.splitn(6, '\t');
             let pane_id = parts.next().unwrap_or("").to_string();
@@ -2598,12 +2704,26 @@ impl ViewModel {
                 .iter()
                 .any(|term| pane_title.contains(term) || start_command.contains(term));
 
-            if matched_by_tags || matched_by_text {
-                pane_target = Some((window_target, pane_id));
-                break;
+            if !matched_by_tags && !matched_by_text {
+                continue;
+            }
+
+            if let Some(desired_session_id) = focused_session_id.as_deref() {
+                let matched_desired = tagged_session_id == desired_session_id
+                    || pane_title.contains(desired_session_id)
+                    || start_command.contains(desired_session_id);
+                if matched_desired {
+                    preferred_target = Some((window_target.clone(), pane_id.clone()));
+                    break;
+                }
+            }
+
+            if fallback_target.is_none() {
+                fallback_target = Some((window_target, pane_id));
             }
         }
 
+        let pane_target = preferred_target.or(fallback_target);
         let Some((window_target, pane_id)) = pane_target else {
             self.status_bar.status_message = None;
             self.status_bar.error_message = Some(
@@ -2613,6 +2733,17 @@ impl ViewModel {
             self.needs_redraw = true;
             return true;
         };
+
+        let target_session = window_target.split(':').next().unwrap_or("").trim().to_string();
+        if let Err(error) = switch_client_to_session(&target_session) {
+            self.status_bar.status_message = None;
+            self.status_bar.error_message = Some(format!(
+                "Failed to switch tmux client to session: {}",
+                error
+            ));
+            self.needs_redraw = true;
+            return true;
+        }
 
         let switch_output =
             Command::new("tmux").args(["select-window", "-t", &window_target]).output();
@@ -2731,6 +2862,7 @@ impl ViewModel {
 
         self.task_cards.remove(task_index);
         self.task_session_ids.remove(&task_id);
+        self.task_focus_session_cursor.remove(&task_id);
 
         if self.task_cards.is_empty() {
             if !self.draft_cards.is_empty() {
@@ -3355,9 +3487,9 @@ impl Default for AdvancedLaunchOptions {
             allow_containers: false,
             allow_vms: false,
             allow_web_search: false,
-            // Default to non-interactive execution so tasks complete and return control to the
-            // dashboard automatically. Users can opt into interactive sessions via Launch Options.
-            interactive_mode: false,
+            // Default to interactive execution so users can step into the agent's native UI.
+            // Non-interactive execution can be enabled via Launch Options when desired.
+            interactive_mode: true,
             non_interactive: false,
             // Default to native agent UI style (agents run with their native TUI)
             output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),
@@ -3634,6 +3766,10 @@ pub struct ViewModel {
     pub task_cards: Vec<Arc<Mutex<TaskExecutionViewModel>>>, // Regular tasks (active/completed/merged)
     // Track live session IDs per task so stop actions target the right sessions.
     task_session_ids: std::collections::HashMap<String, Vec<String>>,
+    // When a task has multiple sessions (arena, multiple instances), stepping into it should be
+    // able to focus each individual session pane. We keep a small per-task cursor so repeated
+    // activation cycles through the known session IDs.
+    task_focus_session_cursor: std::collections::HashMap<String, usize>,
 
     // UI interaction state
     pub selected_card: usize,
@@ -3809,6 +3945,7 @@ impl ViewModel {
         )];
         let task_cards = vec![]; // Start with no task cards
         let task_session_ids = std::collections::HashMap::new();
+        let task_focus_session_cursor = std::collections::HashMap::new();
 
         // Extract the initial draft task for modal initialization
         let initial_draft_task = DraftTask {
@@ -3893,6 +4030,7 @@ impl ViewModel {
             draft_cards: draft_cards.clone(),
             task_cards: task_cards.clone(),
             task_session_ids,
+            task_focus_session_cursor,
             selected_card: 0,
             last_textarea_area: None,
             active_modal: active_modal.clone(),
@@ -4046,6 +4184,7 @@ impl ViewModel {
             } => {
                 if !session_ids.is_empty() {
                     self.task_session_ids.insert(task_id.clone(), session_ids.clone());
+                    self.task_focus_session_cursor.insert(task_id.clone(), 0);
                     for task_card in &self.task_cards {
                         let Ok(mut card) = task_card.lock() else {
                             continue;

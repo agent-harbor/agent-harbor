@@ -8,6 +8,7 @@ use crate::session::{export_directory, import_directory};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
+use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::{McpTransportType, OutputFormat};
 use async_trait::async_trait;
 use regex::Regex;
@@ -89,12 +90,23 @@ pub struct CodexAgent {
 
 impl CodexAgent {
     pub fn new() -> Self {
-        let binary_path = which::which("codex")
-            .ok()
-            .and_then(|p| p.to_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "codex".to_string());
+        let resolved = binary_resolver::resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        match resolved.source {
+            ResolvedBinarySource::EnvOverride | ResolvedBinarySource::UserPreferred => {
+                info!(binary = %resolved.path, source = ?resolved.source, "Using Codex CLI binary");
+            }
+            ResolvedBinarySource::Path | ResolvedBinarySource::Fallback => {
+                debug!(
+                    binary = %resolved.path,
+                    source = ?resolved.source,
+                    "Using Codex CLI binary"
+                );
+            }
+        }
 
-        Self { binary_path }
+        Self {
+            binary_path: resolved.path,
+        }
     }
 
     /// Read the Codex auth file from a provided HOME directory.
