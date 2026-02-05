@@ -841,7 +841,8 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
             // Use the specialized card_rendering function for the summary
             // This creates colored diff summary: "file.rs +5 -3"
             // where +5 is green (accent) and -3 is red (error)
-            let summary_line = format_edited_card_summary(file_path, *lines_added, *lines_removed, theme);
+            let summary_line =
+                format_edited_card_summary(file_path, *lines_added, *lines_removed, theme);
             let mut content_lines = vec![summary_line];
 
             // Format diff content with proper colors if available
@@ -948,6 +949,8 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
             completed,
             status,
             pipeline,
+            start_time,
+            end_time,
         } => {
             let command_name = tool_name.split_whitespace().next().unwrap_or(tool_name);
             let title_label = if *completed {
@@ -967,10 +970,22 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
                     Style::default().fg(theme.dim_error),
                 ));
             }
+
+            // Compute elapsed time display:
+            // - For running commands: show live "MM:SS" elapsed since start
+            // - For completed commands: show frozen duration from start to end
+            let elapsed_display = if let Some(end) = end_time {
+                // Completed: show the frozen duration
+                crate::view_model::task_execution::format_elapsed_time(*end - *start_time)
+            } else {
+                // Running: compute live elapsed time
+                crate::view_model::task_execution::format_elapsed_time(start_time.elapsed())
+            };
+
             // Standard control segments: Copy, Expand, Timestamp
             segments.push("❐".into());
             segments.push("▼".into());
-            segments.push("00:45".into());
+            segments.push(elapsed_display.into());
 
             // Build content lines with pipeline-aware coloring
             let mut content_lines: Vec<ContentLine> = Vec::new();
@@ -1693,6 +1708,7 @@ mod tests {
             ],
         };
 
+        let now = std::time::Instant::now();
         let row = AgentActivityRow::ToolUse {
             tool_name: "cat file.txt | grep error".to_string(),
             tool_execution_id: "test-123".to_string(),
@@ -1700,6 +1716,8 @@ mod tests {
             completed: true,
             status: ToolStatus::Failed,
             pipeline: Some(pipeline),
+            start_time: now,
+            end_time: Some(now),
         };
 
         let card = format_activity_row(&row, &theme, false);
@@ -1752,6 +1770,7 @@ mod tests {
             ],
         };
 
+        let now = std::time::Instant::now();
         let row = AgentActivityRow::ToolUse {
             tool_name: "ls | wc | sort".to_string(),
             tool_execution_id: "test-456".to_string(),
@@ -1759,6 +1778,8 @@ mod tests {
             completed: true,
             status: ToolStatus::Failed,
             pipeline: Some(pipeline),
+            start_time: now,
+            end_time: Some(now),
         };
 
         let card = format_activity_row(&row, &theme, false);
@@ -1822,6 +1843,7 @@ mod tests {
             ],
         };
 
+        let now = std::time::Instant::now();
         let row = AgentActivityRow::ToolUse {
             tool_name: "cat file | grep pattern".to_string(),
             tool_execution_id: "test-789".to_string(),
@@ -1829,6 +1851,8 @@ mod tests {
             completed: true,
             status: ToolStatus::Completed,
             pipeline: Some(pipeline),
+            start_time: now,
+            end_time: Some(now),
         };
 
         let card = format_activity_row(&row, &theme, false);
@@ -1897,6 +1921,7 @@ mod tests {
             ],
         };
 
+        let now = std::time::Instant::now();
         let row = AgentActivityRow::ToolUse {
             tool_name: "find . -name '*.rs' | xargs grep TODO | head -10".to_string(),
             tool_execution_id: "test-skipped".to_string(),
@@ -1904,6 +1929,8 @@ mod tests {
             completed: true,
             status: ToolStatus::Failed,
             pipeline: Some(pipeline),
+            start_time: now,
+            end_time: Some(now),
         };
 
         let card = format_activity_row(&row, &theme, false);
@@ -2051,6 +2078,8 @@ mod tests {
             completed: false,
             status: ToolStatus::Started,
             pipeline: None,
+            start_time: std::time::Instant::now(),
+            end_time: None,
         };
 
         let running_card = format_activity_row(&running_row, &theme, false);
@@ -2088,6 +2117,7 @@ mod tests {
         let theme = Theme::default();
 
         // Completed command
+        let now = std::time::Instant::now();
         let completed_row = AgentActivityRow::ToolUse {
             tool_name: "npm run build".to_string(),
             tool_execution_id: "test-completed".to_string(),
@@ -2095,6 +2125,8 @@ mod tests {
             completed: true,
             status: ToolStatus::Completed,
             pipeline: None,
+            start_time: now,
+            end_time: Some(now),
         };
 
         let completed_card = format_activity_row(&completed_row, &theme, false);
@@ -2147,12 +2179,8 @@ mod tests {
         let card = format_activity_row(&thought_row, &theme, false);
 
         // Verify that bullet points are converted to "• "
-        let bullet_lines: Vec<_> = card
-            .content_area
-            .lines
-            .iter()
-            .filter(|l| l.text.contains("• "))
-            .collect();
+        let bullet_lines: Vec<_> =
+            card.content_area.lines.iter().filter(|l| l.text.contains("• ")).collect();
 
         assert_eq!(
             bullet_lines.len(),
@@ -2401,12 +2429,7 @@ mod tests {
             .content_area
             .lines
             .iter()
-            .filter(|l| {
-                l.style
-                    .as_ref()
-                    .map(|s| s.fg == Some(theme.primary))
-                    .unwrap_or(false)
-            })
+            .filter(|l| l.style.as_ref().map(|s| s.fg == Some(theme.primary)).unwrap_or(false))
             .collect();
 
         assert!(

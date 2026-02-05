@@ -1004,6 +1004,7 @@ fn test_pipeline_partial_failure() {
     let mut vm = vm_with_events("pipeline-partial-fail", events, 6);
 
     // Manually push a ToolUse row with pipeline metadata
+    let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat file.txt | grep nonexistent".into(),
         tool_execution_id: "exec-pipeline-partial".into(),
@@ -1011,6 +1012,8 @@ fn test_pipeline_partial_failure() {
         completed: true,
         status: ToolStatus::Failed,
         pipeline: Some(pipeline.clone()),
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Verify pipeline metadata
@@ -1050,6 +1053,7 @@ fn test_pipeline_first_fails_rest_skipped() {
 
     let mut vm = vm_with_events("pipeline-first-fail", events, 6);
 
+    let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat missing.txt | sort | uniq".into(),
         tool_execution_id: "exec-pipeline-first-fail".into(),
@@ -1057,6 +1061,8 @@ fn test_pipeline_first_fails_rest_skipped() {
         completed: true,
         status: ToolStatus::Failed,
         pipeline: Some(pipeline.clone()),
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Verify pipeline segment states
@@ -1089,6 +1095,7 @@ fn test_pipeline_all_succeed() {
 
     let mut vm = vm_with_events("pipeline-all-succeed", events, 6);
 
+    let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat server.log | grep ERROR | wc -l".into(),
         tool_execution_id: "exec-pipeline-success".into(),
@@ -1096,6 +1103,8 @@ fn test_pipeline_all_succeed() {
         completed: true,
         status: ToolStatus::Completed,
         pipeline: Some(pipeline.clone()),
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Verify all segments succeeded

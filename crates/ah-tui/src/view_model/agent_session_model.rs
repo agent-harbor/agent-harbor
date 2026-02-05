@@ -94,6 +94,12 @@ pub struct AgentSessionViewModel {
     /// Whether to show the task entry card. When false (non-interactive mode),
     /// the task entry is hidden and only agent activity rows are displayed.
     show_task_entry: bool,
+    /// Whether the hero card is "docked" at the bottom of the viewport.
+    ///
+    /// When the user scrolls up and the hero card goes out of view, it becomes
+    /// "docked" and is rendered in a fixed position immediately above the
+    /// Instructions Card. The user can "undock" to return to normal view.
+    is_hero_docked: bool,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -158,6 +164,7 @@ impl AgentSessionViewModel {
             search_cursor: None,
             output_modal: None,
             show_task_entry: true, // Default to showing task entry
+            is_hero_docked: false, // Hero card starts undocked
         }
     }
 
@@ -173,6 +180,24 @@ impl AgentSessionViewModel {
     /// Returns whether the task entry card should be shown.
     pub fn show_task_entry(&self) -> bool {
         self.show_task_entry
+    }
+
+    /// Returns whether the hero card is docked at the bottom of the viewport.
+    ///
+    /// When the hero card is docked, it appears in a fixed position above the
+    /// Instructions Card, allowing the user to see other cards while the
+    /// currently running command remains visible.
+    pub fn is_hero_docked(&self) -> bool {
+        self.is_hero_docked
+    }
+
+    /// Sets the hero card docking state.
+    ///
+    /// Call this when:
+    /// - User scrolls up and hero would go out of view: set to true (dock)
+    /// - User activates "undock" action or scrolls to end: set to false (undock)
+    pub fn set_hero_docked(&mut self, docked: bool) {
+        self.is_hero_docked = docked;
     }
 
     /// Append a new activity row, respecting auto-follow state.
@@ -206,6 +231,10 @@ impl AgentSessionViewModel {
 
     pub fn scroll_up(&mut self, delta: usize) {
         self.scroll = self.scroll.saturating_sub(delta);
+        // Dock the hero card when scrolling up and it goes out of view.
+        // The hero card is always the last activity row, so when scroll moves
+        // such that it's no longer visible in the viewport, dock it.
+        self.update_hero_dock_state();
     }
 
     pub fn scroll_down(&mut self, delta: usize) {
@@ -214,11 +243,37 @@ impl AgentSessionViewModel {
         if self.scroll == max_scroll {
             self.auto_follow = true;
         }
+        // Update dock state when scrolling down
+        self.update_hero_dock_state();
     }
 
     pub fn scroll_to_end(&mut self) {
         self.scroll = self.activity.len().saturating_sub(self.viewport_rows);
         self.auto_follow = true;
+        // Undock hero when at end of document
+        self.is_hero_docked = false;
+    }
+
+    /// Update the hero card docking state based on current scroll position.
+    ///
+    /// The hero card (last activity row) should be docked when:
+    /// 1. There is at least one activity row
+    /// 2. The hero card is not visible in the current viewport
+    /// 3. Auto-follow is disabled (user has scrolled away)
+    fn update_hero_dock_state(&mut self) {
+        if self.activity.is_empty() {
+            self.is_hero_docked = false;
+            return;
+        }
+
+        let hero_idx = self.activity.len().saturating_sub(1);
+        let viewport_end = self.scroll + self.viewport_rows;
+
+        // Hero is out of view if its index is beyond the viewport
+        let hero_out_of_view = hero_idx >= viewport_end;
+
+        // Dock the hero when it's out of view and auto-follow is off
+        self.is_hero_docked = hero_out_of_view && !self.auto_follow;
     }
 
     pub fn set_fork_index(&mut self, idx: Option<usize>) {
@@ -425,6 +480,8 @@ impl AgentSessionViewModel {
             self.scroll = new;
         }
         self.auto_follow = false;
+        // Update docking state when selection changes scroll position
+        self.update_hero_dock_state();
     }
 
     /// Move selection down by delta positions.
@@ -463,6 +520,8 @@ impl AgentSessionViewModel {
         if new == max_idx {
             self.auto_follow = true;
         }
+        // Update docking state when selection changes scroll position
+        self.update_hero_dock_state();
     }
 
     /// Move fork index by delta positions.
@@ -725,13 +784,12 @@ impl AgentSessionViewModel {
             AgentActivityRow::UserInput {
                 author, content, ..
             } => format!("{author}: {content}"),
-            AgentActivityRow::Plan { entries, is_update, .. } => {
+            AgentActivityRow::Plan {
+                entries, is_update, ..
+            } => {
                 let status_text = if *is_update { "Plan updated" } else { "Plan" };
-                let entries_summary: String = entries
-                    .iter()
-                    .map(|e| e.content.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let entries_summary: String =
+                    entries.iter().map(|e| e.content.as_str()).collect::<Vec<_>>().join(", ");
                 format!("{status_text}: {entries_summary}")
             }
         }

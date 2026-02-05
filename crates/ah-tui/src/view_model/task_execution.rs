@@ -92,6 +92,12 @@ pub enum AgentActivityRow {
         completed: bool,           // true when ToolResult received
         status: ToolStatus,
         pipeline: Option<PipelineMeta>,
+        /// Time when the tool execution started (for elapsed time display).
+        /// Used by the hero card to show "00:45" format during execution.
+        start_time: std::time::Instant,
+        /// Time when the tool execution completed (for static timestamp display).
+        /// When Some, the card shows the completion time instead of elapsed duration.
+        end_time: Option<std::time::Instant>,
     },
     /// Agent plan/todo list
     Plan {
@@ -262,6 +268,35 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Format a duration as "MM:SS" elapsed time format.
+///
+/// This format is used for hero card time indicators during execution:
+/// - "00:45" for 45 seconds
+/// - "02:30" for 2 minutes 30 seconds
+/// - "99:59" max display (clamped at 99 minutes)
+///
+/// # Arguments
+///
+/// * `duration` - The duration to format
+///
+/// # Returns
+///
+/// A string in "MM:SS" format.
+pub fn format_elapsed_time(duration: std::time::Duration) -> String {
+    let total_secs = duration.as_secs();
+    let mins = (total_secs / 60).min(99);
+    let secs = total_secs % 60;
+    format!("{:02}:{:02}", mins, secs)
+}
+
+/// Compute elapsed time from start_time to now.
+///
+/// This is a helper for the view layer to compute the current elapsed duration
+/// for display in hero cards.
+pub fn compute_elapsed(start_time: std::time::Instant) -> std::time::Duration {
+    start_time.elapsed()
+}
+
 /// Per-command metadata for pipeline-aware tool rendering.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineMeta {
@@ -417,8 +452,7 @@ impl TaskExecutionViewModel {
                 "Accumulating token usage for task {}: input={}, output={}",
                 self.id, input_tokens, output_tokens
             );
-            self.token_usage
-                .handle_turn_complete(*input_tokens, *output_tokens);
+            self.token_usage.handle_turn_complete(*input_tokens, *output_tokens);
             self.needs_redraw = true;
         }
 
@@ -581,6 +615,8 @@ pub fn process_activity_event(
                 completed: false,
                 status: *status,
                 pipeline: None,
+                start_time: std::time::Instant::now(),
+                end_time: None,
             };
             activity_entries.push(activity_entry);
             modified = true;
@@ -641,12 +677,15 @@ pub fn process_activity_event(
                 ref mut completed,
                 ref mut last_line,
                 ref mut status,
+                ref mut end_time,
                 ..
             }) = activity_entries.iter_mut().rev().find(|entry| {
                 matches!(entry, AgentActivityRow::ToolUse { tool_execution_id: exec_id, .. } if exec_id == tool_execution_id)
             }) {
                 *completed = true;
                 *status = *result_status;
+                // Record completion time for static timestamp display
+                *end_time = Some(std::time::Instant::now());
                 // Set last_line to first line of final output if not already set
                 if last_line.is_none() {
                     *last_line = Some(
@@ -738,6 +777,8 @@ pub fn process_activity_event(
                 completed: false,
                 status: ah_domain_types::ToolStatus::Started,
                 pipeline: None,
+                start_time: std::time::Instant::now(),
+                end_time: None,
             };
             activity_entries.push(activity_entry);
             modified = true;
@@ -755,6 +796,7 @@ pub fn process_activity_event(
                 ref mut status,
                 ref mut last_line,
                 ref mut pipeline,
+                ref mut end_time,
                 ..
             }) = activity_entries.iter_mut().rev().find(|entry| {
                 matches!(entry, AgentActivityRow::ToolUse { tool_execution_id: exec_id, .. } if exec_id == execution_id)
@@ -765,6 +807,8 @@ pub fn process_activity_event(
                 } else {
                     ah_domain_types::ToolStatus::Failed
                 };
+                // Record completion time for static timestamp display
+                *end_time = Some(std::time::Instant::now());
                 if last_line.is_none() {
                     *last_line = Some(format!("exit code: {:?}", exit_code));
                 }
@@ -811,6 +855,8 @@ pub fn process_activity_event(
                 completed: false,
                 status: ah_domain_types::ToolStatus::Started,
                 pipeline: None,
+                start_time: std::time::Instant::now(),
+                end_time: None,
             };
             activity_entries.push(activity_entry);
             modified = true;
@@ -847,11 +893,14 @@ pub fn process_activity_event(
                 ref mut completed,
                 ref mut status,
                 ref mut last_line,
+                ref mut end_time,
                 ..
             }) = activity_entries.iter_mut().rev().find(|entry| {
                 matches!(entry, AgentActivityRow::ToolUse { tool_execution_id: exec_id, .. } if exec_id == execution_id)
             }) {
                 *completed = true;
+                // Record completion time for static timestamp display
+                *end_time = Some(std::time::Instant::now());
                 *status = match (exit_code, signal) {
                     (Some(0), _) => ah_domain_types::ToolStatus::Completed,
                     (_, Some(sig)) => {
@@ -902,8 +951,12 @@ pub fn process_activity_event(
                 .map(|entry| {
                     let status = match entry.status {
                         ah_core::task_manager::PlanEntryStatus::Pending => PlanStatusVM::Pending,
-                        ah_core::task_manager::PlanEntryStatus::InProgress => PlanStatusVM::InProgress,
-                        ah_core::task_manager::PlanEntryStatus::Completed => PlanStatusVM::Completed,
+                        ah_core::task_manager::PlanEntryStatus::InProgress => {
+                            PlanStatusVM::InProgress
+                        }
+                        ah_core::task_manager::PlanEntryStatus::Completed => {
+                            PlanStatusVM::Completed
+                        }
                     };
                     // Priority is u32 where 1 = highest, so map accordingly
                     // 1 = High, 2 = Medium, 3+ = Low, None = Medium

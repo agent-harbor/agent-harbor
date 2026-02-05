@@ -416,6 +416,7 @@ fn test_pipeline_all_succeed() {
 
     let mut vm = vm_with_events("pipeline-all-succeed", events, 4);
 
+    let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat data.txt | grep important | sort".into(),
         tool_execution_id: "pipe-all-succeed".into(),
@@ -423,6 +424,8 @@ fn test_pipeline_all_succeed() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Completed,
         pipeline: Some(pipeline.clone()),
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Visual snapshot tests across all themes and sizes
@@ -458,6 +461,7 @@ fn test_pipeline_first_fails() {
 
     let mut vm = vm_with_events("pipeline-first-fails", events, 4);
 
+    let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat nonexistent.txt | grep important | sort".into(),
         tool_execution_id: "pipe-first-fails".into(),
@@ -465,6 +469,8 @@ fn test_pipeline_first_fails() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Failed,
         pipeline: Some(pipeline.clone()),
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Visual snapshot tests across all themes and sizes
@@ -500,6 +506,7 @@ fn test_pipeline_middle_fails() {
 
     let mut vm = vm_with_events("pipeline-middle-fails", events, 4);
 
+    let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
         tool_name: "cat data.txt | grep nonexistent | sort".into(),
         tool_execution_id: "pipe-middle-fails".into(),
@@ -507,6 +514,8 @@ fn test_pipeline_middle_fails() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Failed,
         pipeline: Some(pipeline.clone()),
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Visual snapshot tests across all themes and sizes

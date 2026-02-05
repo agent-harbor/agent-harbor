@@ -140,6 +140,8 @@ fn create_test_active_card() -> TaskExecutionViewModel {
             completed: false,
             status: ah_domain_types::task::ToolStatus::Started,
             pipeline: None,
+            start_time: std::time::Instant::now(),
+            end_time: None,
         },
         AgentActivityRow::AgentEdit {
             file_path: "src/auth/mod.rs".to_string(),

@@ -258,6 +258,8 @@ fn notifications_to_activity(
                         completed: false,
                         status: ToolStatus::Started,
                         pipeline: None,
+                        start_time: std::time::Instant::now(),
+                        end_time: None,
                     },
                     note.at_ms,
                     &mut rows,
@@ -274,14 +276,18 @@ fn notifications_to_activity(
                     .raw_output
                     .as_ref()
                     .and_then(|v| v.as_str().map(|s| s.to_string()));
+                let is_completed = matches!(status, ToolStatus::Completed);
+                let now = std::time::Instant::now();
                 push(
                     AgentActivityRow::ToolUse {
                         tool_name: update.fields.title.clone().unwrap_or_else(|| "tool".into()),
                         tool_execution_id: update.id.0.to_string(),
                         last_line,
-                        completed: matches!(status, ToolStatus::Completed),
+                        completed: is_completed,
                         status,
                         pipeline: None,
+                        start_time: now,
+                        end_time: if is_completed { Some(now) } else { None },
                     },
                     note.at_ms,
                     &mut rows,

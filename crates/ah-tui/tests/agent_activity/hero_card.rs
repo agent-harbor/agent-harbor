@@ -887,21 +887,20 @@ fn test_hero_time_indicator_elapsed_format() {
     let vm = vm_with_events("hero-elapsed-time", events, 4);
     let buffer = render_buffer(&vm, 80, 24, &Theme::default());
 
-    // The hero card should contain the elapsed time format MM:SS (e.g., "00:45")
-    // Look for a pattern that matches the elapsed time format in the control box
-    // Currently the implementation uses a hardcoded "00:45" for running tools
-    let found = find_text(&buffer, "00:45");
+    // The hero card should contain the elapsed time format MM:SS.
+    // Since events are processed immediately in tests, the elapsed time is "00:00".
+    // The implementation computes real elapsed time from Instant::now() at event processing.
+    let found = find_text(&buffer, "00:00");
     assert!(
         found.is_some(),
-        "Active hero card should display elapsed time in MM:SS format (expected '00:45')"
+        "Active hero card should display elapsed time in MM:SS format (expected '00:00')"
     );
 
-    // The format "00:45" is the expected MM:SS elapsed time format:
+    // The format "00:00" is the MM:SS elapsed time format:
     // - First two characters (00): minutes
     // - Third character (:): separator
-    // - Last two characters (45): seconds
-    // Since find_text found "00:45", we know the format is correct.
-    // The presence of the colon separator at position 2 is inherent in the search string.
+    // - Last two characters (00): seconds
+    // Since events are processed instantly in tests, elapsed time is 0.
 }
 
 /// Test that a completed hero card (ToolStatus::Completed) displays static time in HH:MM format.
@@ -988,8 +987,9 @@ fn test_hero_time_transition() {
     let vm_started = vm_with_events("hero-time-started", started_events, 4);
     let buffer_started = render_buffer(&vm_started, 80, 24, &Theme::default());
 
-    // Running tool should show elapsed format "00:45" (hardcoded in current implementation)
-    let elapsed_found = find_text(&buffer_started, "00:45");
+    // Running tool should show elapsed format "00:00" (events processed immediately in tests)
+    // The implementation computes real elapsed time from Instant::now() at event processing.
+    let elapsed_found = find_text(&buffer_started, "00:00");
     assert!(
         elapsed_found.is_some(),
         "Started tool should display elapsed time format (MM:SS)"
@@ -1064,4 +1064,277 @@ fn find_text(buffer: &Buffer, needle: &str) -> Option<(u16, u16)> {
         }
     }
     None
+}
+
+// --------------------------------------------------------------------------
+// M7: Hero Card Verification Tests
+// --------------------------------------------------------------------------
+// These tests verify the three key M7 requirements:
+// 1. test_hero_card_accent_border - Active card uses color:accent border
+// 2. test_hero_card_elapsed_time_format - Elapsed shows "00:45" format during execution
+// 3. test_hero_card_docks_on_scroll - Hero card sticks to bottom when scrolled away
+
+/// Verifies that the hero card (active card) uses accent border color.
+///
+/// M7 Verification Requirement: test_hero_card_accent_border
+/// - Active card uses color:accent for its border instead of normal border color
+/// - This makes the hero card visually distinct from other timeline cards
+///
+/// The hero card is the last activity row and gets special styling when rendered
+/// with hero=true in render_card(), which sets the border color to theme.accent.
+#[test]
+fn test_hero_card_accent_border() {
+    let events = vec![
+        ah_core::SessionEvent::UserInput {
+            author: "you".into(),
+            content: "Run the build".into(),
+            ts: chrono::Utc::now(),
+        },
+        ah_core::SessionEvent::ToolUse {
+            tool_name: "cargo build".into(),
+            tool_execution_id: "accent-border-test".into(),
+            tool_args: "{}".into(),
+            status: ah_domain_types::task::ToolStatus::Started,
+            ts: chrono::Utc::now(),
+        },
+    ];
+
+    let vm = vm_with_events("hero-accent-border", events, 4);
+    let theme = Theme::default();
+    let buffer = render_buffer(&vm, 80, 24, &theme);
+
+    // The hero card should have accent-colored border characters.
+    // In the default theme, accent is typically cyan/teal.
+    // We need to find border characters (like ╭, ─, ╮, │, ╰, ╯) that use the accent color.
+    //
+    // The hero card is rendered in a separate layout area (layout[2] in render_agent_session),
+    // and render_card is called with hero=true, which sets render_theme.border = theme.accent.
+
+    let accent_color = theme.accent;
+    let normal_border_color = theme.border;
+
+    // Find cells with border characters that have the accent color
+    let border_chars = ['╭', '─', '╮', '│', '╰', '╯', '┤', '├'];
+    let mut found_accent_border = false;
+
+    for y in 0..buffer.area().height {
+        for x in 0..buffer.area().width {
+            let cell = buffer.cell((x, y)).unwrap();
+            let symbol = cell.symbol().chars().next().unwrap_or(' ');
+
+            if border_chars.contains(&symbol) {
+                if let Some(fg) = cell.style().fg {
+                    if fg == accent_color {
+                        found_accent_border = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // The hero card should use accent color for its borders
+    assert!(
+        found_accent_border,
+        "Hero card should have accent-colored ({:?}) border characters",
+        accent_color
+    );
+
+    // Verify that the accent color is different from normal border color
+    // (this ensures the hero is visually distinct)
+    assert_ne!(
+        accent_color, normal_border_color,
+        "Accent color should differ from normal border color for visual distinction"
+    );
+}
+
+/// Verifies that elapsed time is displayed in "MM:SS" format during execution.
+///
+/// M7 Verification Requirement: test_hero_card_elapsed_time_format
+/// - Running commands show elapsed time in "00:45" format
+/// - The format is MM:SS (minutes:seconds)
+/// - This updates every second while active
+///
+/// Since the test runs quickly, we can't verify the update behavior,
+/// but we can verify the format is correct (contains a colon with digits).
+#[test]
+fn test_hero_card_elapsed_time_format() {
+    let events = vec![
+        ah_core::SessionEvent::UserInput {
+            author: "you".into(),
+            content: "Run tests".into(),
+            ts: chrono::Utc::now(),
+        },
+        ah_core::SessionEvent::ToolUse {
+            tool_name: "cargo test".into(),
+            tool_execution_id: "elapsed-format-test".into(),
+            tool_args: "{}".into(),
+            status: ah_domain_types::task::ToolStatus::Started,
+            ts: chrono::Utc::now(),
+        },
+    ];
+
+    let vm = vm_with_events("hero-elapsed-format", events, 4);
+    let theme = Theme::default();
+    let buffer = render_buffer(&vm, 80, 24, &theme);
+
+    // Search for a time pattern in MM:SS format (e.g., "00:00", "00:45", "01:30")
+    // The elapsed time should appear in the control box of the hero card.
+    let mut found_elapsed_time = false;
+    let time_pattern = regex::Regex::new(r"\d{2}:\d{2}").unwrap();
+
+    for y in 0..buffer.area().height {
+        let mut line = String::with_capacity(buffer.area().width as usize);
+        for x in 0..buffer.area().width {
+            let symbol = buffer.cell((x, y)).unwrap().symbol();
+            line.push(symbol.chars().next().unwrap_or(' '));
+        }
+
+        if time_pattern.is_match(&line) {
+            found_elapsed_time = true;
+
+            // Verify it's in the correct format by extracting the match
+            if let Some(m) = time_pattern.find(&line) {
+                let time_str = m.as_str();
+                // Verify format: two digits, colon, two digits
+                assert_eq!(
+                    time_str.len(),
+                    5,
+                    "Time format should be 5 characters (MM:SS)"
+                );
+                assert_eq!(
+                    &time_str[2..3],
+                    ":",
+                    "Time format should have colon at position 2"
+                );
+
+                // Verify digits are valid (0-9)
+                let mins: Result<u32, _> = time_str[0..2].parse();
+                let secs: Result<u32, _> = time_str[3..5].parse();
+                assert!(mins.is_ok(), "Minutes should be parseable as number");
+                assert!(secs.is_ok(), "Seconds should be parseable as number");
+
+                // Seconds should be in valid range (0-59)
+                if let Ok(s) = secs {
+                    assert!(s < 60, "Seconds should be less than 60, got {}", s);
+                }
+            }
+            break;
+        }
+    }
+
+    assert!(
+        found_elapsed_time,
+        "Hero card should display elapsed time in MM:SS format (e.g., '00:00' or '00:45')"
+    );
+}
+
+/// Verifies that the hero card docks to the bottom when user scrolls away.
+///
+/// M7 Verification Requirement: test_hero_card_docks_on_scroll
+/// - When user scrolls up and hero would go out of view
+/// - Hero card "docks" at the bottom of the viewport
+/// - Position is immediately above the Instructions Card
+/// - ViewModel tracks is_hero_docked state
+#[test]
+fn test_hero_card_docks_on_scroll() {
+    use ah_tui::view_model::agent_session_model::FocusArea;
+
+    // Create a timeline with many events to enable scrolling
+    let mut events = Vec::new();
+    for i in 0..20 {
+        events.push(ah_core::SessionEvent::Thought {
+            thought: format!("Analyzing step {} of the complex problem", i),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+    // Add a hero tool use at the end
+    events.push(ah_core::SessionEvent::ToolUse {
+        tool_name: "cargo test --release".into(),
+        tool_execution_id: "dock-test-hero".into(),
+        tool_args: "{}".into(),
+        status: ah_domain_types::task::ToolStatus::Started,
+        ts: chrono::Utc::now(),
+    });
+
+    // Use a small viewport to ensure scrolling is needed
+    let mut vm = vm_with_events("hero-dock-test", events, 4);
+
+    // Initially, hero should NOT be docked (we're at the end, auto-follow is on)
+    assert!(vm.auto_follow(), "Initially auto_follow should be true");
+    assert!(
+        !vm.is_hero_docked(),
+        "Initially hero should NOT be docked when at scroll bottom"
+    );
+
+    // Set focus to Timeline so navigation keys work on the timeline
+    vm.set_focus_area(FocusArea::Timeline);
+
+    // Scroll up several times to move the hero out of view
+    // This should trigger docking
+    for _ in 0..10 {
+        apply_keys(&mut vm, &[key(KeyCode::Up)]);
+    }
+
+    // After scrolling up significantly, auto_follow should be false
+    assert!(
+        !vm.auto_follow(),
+        "After scrolling up, auto_follow should be false"
+    );
+
+    // The hero should now be docked because it's out of view
+    assert!(
+        vm.is_hero_docked(),
+        "Hero should be docked when scrolled out of view"
+    );
+
+    // Scroll back to end - hero should undock
+    vm.scroll_to_end();
+
+    assert!(
+        vm.auto_follow(),
+        "After scroll_to_end, auto_follow should be true"
+    );
+    assert!(
+        !vm.is_hero_docked(),
+        "Hero should NOT be docked after scrolling back to end"
+    );
+
+    // Verify the visual output shows the hero card at the bottom
+    // The hero card should always be visible (either in timeline or docked position)
+    let theme = Theme::default();
+
+    // Render when NOT docked (at scroll end)
+    let buffer_undocked = render_buffer(&vm, 80, 24, &theme);
+
+    // The hero tool name should be visible in the render
+    let hero_visible_undocked = find_text(&buffer_undocked, "cargo test");
+    assert!(
+        hero_visible_undocked.is_some(),
+        "Hero card should be visible when undocked (at scroll end)"
+    );
+
+    // Scroll up again to dock
+    vm.set_focus_area(FocusArea::Timeline);
+    for _ in 0..10 {
+        apply_keys(&mut vm, &[key(KeyCode::Up)]);
+    }
+
+    // Render when docked (scrolled away)
+    let buffer_docked = render_buffer(&vm, 80, 24, &theme);
+
+    // The hero should still be visible (docked at bottom)
+    // Note: The visual rendering always shows the hero card in layout[2],
+    // which is the "hero area" above the instructions card.
+    // This test verifies the ViewModel state is correctly tracking docking.
+    let hero_visible_docked = find_text(&buffer_docked, "cargo test");
+    assert!(
+        hero_visible_docked.is_some(),
+        "Hero card should remain visible when docked (above instructions)"
+    );
+
+    // Additional verification: The hero card's Y position should be consistent
+    // (always appears in the same area regardless of docking state)
+    // This is because the render_agent_session function always renders
+    // the hero in layout[2], creating the "docked" visual effect.
 }
