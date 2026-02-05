@@ -10,10 +10,7 @@ use crate::view::title_box::TitleBox;
 use crate::view_model::agent_session_model::{
     AgentSessionMouseAction, AgentSessionViewModel, ControlFocus, FocusArea, OutputModalKind,
 };
-use crate::view_model::task_execution::AgentActivityRow;
-#[cfg(test)]
-use crate::view_model::task_execution::{PipelineMeta, PipelineStatus};
-#[cfg(test)]
+use crate::view_model::task_execution::{AgentActivityRow, PipelineMeta, PipelineStatus};
 use ah_domain_types::task::ToolStatus;
 use ratatui::{
     Frame,
@@ -542,7 +539,13 @@ fn context_color(pct: u8, theme: &Theme) -> Color {
 }
 
 /// Format a shell pipeline with semantic coloring and optional size metadata.
-#[cfg(test)]
+///
+/// This function applies per-segment coloring based on execution status:
+/// - Success (exit 0): accent/green color
+/// - Failed (non-zero exit): error/red color
+/// - Skipped (prior failure): muted/gray color
+///
+/// It also displays output size metadata next to each segment when available.
 fn format_command_line(
     cmd: &str,
     theme: &Theme,
@@ -630,6 +633,20 @@ fn format_command_line(
     }
 
     Line::from(spans)
+}
+
+/// Convert a ratatui Line to a ContentLine with spans.
+///
+/// This helper bridges the gap between `format_command_line()` which returns
+/// a ratatui `Line` for testing purposes and the `ContentLine` structure
+/// used by the card rendering system.
+fn line_to_content_line(line: Line<'static>) -> ContentLine {
+    let spans: Vec<(String, Option<Style>)> = line
+        .spans
+        .into_iter()
+        .map(|span| (span.content.to_string(), Some(span.style)))
+        .collect();
+    ContentLine::with_spans(spans)
 }
 
 fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> Card {
@@ -791,8 +808,8 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
             tool_execution_id: _,
             last_line,
             completed,
-            status: _,
-            pipeline: _,
+            status,
+            pipeline,
         } => {
             let command_name = tool_name.split_whitespace().next().unwrap_or(tool_name);
             let mut title_label = format!("RAN {}", command_name);
@@ -802,9 +819,38 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
 
             let segments = vec!["❐".into(), "▼".into(), "00:45".into()];
 
-            let mut content_lines = vec![format!("$ {}", tool_name)];
+            // Build content lines with pipeline-aware coloring
+            let mut content_lines: Vec<ContentLine> = Vec::new();
+
+            // Format the command line with per-segment coloring when pipeline metadata is available
+            // This applies semantic colors: green for success, red for failure, gray for skipped
+            if pipeline.is_some() || *completed {
+                // Compute output size from pipeline segments if available
+                let total_size: Option<String> = pipeline.as_ref().map(|p| {
+                    let total_bytes: u64 = p.segments.iter().map(|s| s.output_bytes).sum();
+                    crate::view_model::task_execution::format_bytes(total_bytes)
+                });
+
+                let formatted_line = format_command_line(
+                    tool_name, // Don't include "$ " prefix - it's added separately below
+                    theme,
+                    Some(*status),
+                    total_size.as_deref(),
+                    false, // not dimmed
+                    pipeline.as_ref(),
+                );
+                // Prepend the "$ " prompt with muted styling, then add the colored command
+                let mut spans = vec![("$ ".to_string(), Some(Style::default().fg(theme.muted)))];
+                let mut formatted_content = line_to_content_line(formatted_line);
+                spans.append(&mut formatted_content.spans);
+                content_lines.push(ContentLine::with_spans(spans));
+            } else {
+                // Fallback to plain text for incomplete commands without pipeline metadata
+                content_lines.push(ContentLine::plain(format!("$ {}", tool_name)));
+            }
+
             if let Some(line) = last_line {
-                content_lines.push(line.clone());
+                content_lines.push(ContentLine::plain(line.clone()));
             }
 
             Card {
@@ -816,7 +862,7 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
                     focused_segment: None,
                 },
                 content_area: ContentArea {
-                    lines: content_lines.into_iter().map(ContentLine::plain).collect(),
+                    lines: content_lines,
                 },
             }
         }
@@ -1258,8 +1304,7 @@ pub fn render_agent_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view_model::task_execution::{PipelineMeta, PipelineSegment, PipelineStatus};
-    use ah_domain_types::task::ToolStatus;
+    use crate::view_model::task_execution::PipelineSegment;
 
     /// Verifies pipeline commands are colored based on their execution status.
     #[test]
@@ -1397,5 +1442,185 @@ mod tests {
             }
         }
         assert!(found, "expected to render dimmed content text");
+    }
+
+    /// Verifies that format_activity_row() produces colored pipeline output in production.
+    ///
+    /// This test ensures that the production rendering path (not just tests) uses
+    /// the pipeline metadata to apply semantic coloring to command segments.
+    #[test]
+    fn test_production_pipeline_coloring() {
+        let theme = Theme::default();
+        let pipeline = PipelineMeta {
+            segments: vec![
+                PipelineSegment::new(Some(PipelineStatus::Success), Some("512B".into())),
+                PipelineSegment::new(Some(PipelineStatus::Failed), Some("0B".into())),
+            ],
+        };
+
+        let row = AgentActivityRow::ToolUse {
+            tool_name: "cat file.txt | grep error".to_string(),
+            tool_execution_id: "test-123".to_string(),
+            last_line: Some("no matches found".to_string()),
+            completed: true,
+            status: ToolStatus::Failed,
+            pipeline: Some(pipeline),
+        };
+
+        let card = format_activity_row(&row, &theme, false);
+
+        // The first content line should be a command line with colored spans
+        let first_line = &card.content_area.lines[0];
+        assert!(
+            first_line.has_spans(),
+            "Production format_activity_row should produce a ContentLine with spans for pipeline coloring"
+        );
+
+        // Verify that we have multiple spans (indicating colored output)
+        assert!(
+            first_line.spans.len() > 1,
+            "Pipeline command line should have multiple styled spans"
+        );
+
+        // Find the 'cat' span and verify it's green (success/accent color)
+        let cat_span = first_line.spans.iter().find(|(text, _)| text.contains("cat"));
+        assert!(cat_span.is_some(), "Should find 'cat' command in spans");
+        if let Some((_, style)) = cat_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.accent),
+                "Successful pipeline segment 'cat' should be green/accent colored"
+            );
+        }
+
+        // Find the 'grep' span and verify it's red (error color)
+        let grep_span = first_line.spans.iter().find(|(text, _)| text.contains("grep"));
+        assert!(grep_span.is_some(), "Should find 'grep' command in spans");
+        if let Some((_, style)) = grep_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.error),
+                "Failed pipeline segment 'grep' should be red/error colored"
+            );
+        }
+    }
+
+    /// Verifies green for exit 0, red for non-zero, gray for skipped in production.
+    #[test]
+    fn test_pipeline_success_failure_colors() {
+        let theme = Theme::default();
+        let pipeline = PipelineMeta {
+            segments: vec![
+                PipelineSegment::new(Some(PipelineStatus::Success), None),
+                PipelineSegment::new(Some(PipelineStatus::Failed), None),
+                PipelineSegment::new(Some(PipelineStatus::Skipped), None),
+            ],
+        };
+
+        let row = AgentActivityRow::ToolUse {
+            tool_name: "ls | wc | sort".to_string(),
+            tool_execution_id: "test-456".to_string(),
+            last_line: None,
+            completed: true,
+            status: ToolStatus::Failed,
+            pipeline: Some(pipeline),
+        };
+
+        let card = format_activity_row(&row, &theme, false);
+        let first_line = &card.content_area.lines[0];
+
+        // Verify colors for each segment
+        let ls_span = first_line.spans.iter().find(|(text, _)| text.contains("ls"));
+        let wc_span = first_line.spans.iter().find(|(text, _)| text.contains("wc"));
+        let sort_span = first_line.spans.iter().find(|(text, _)| text.contains("sort"));
+
+        // Success segment (ls) should be green/accent
+        if let Some((_, style)) = ls_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.accent),
+                "Success segment should be accent/green"
+            );
+        }
+
+        // Failed segment (wc) should be red/error
+        if let Some((_, style)) = wc_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.error),
+                "Failed segment should be error/red"
+            );
+        }
+
+        // Skipped segment (sort) should be gray/muted
+        if let Some((_, style)) = sort_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.muted),
+                "Skipped segment should be muted/gray"
+            );
+        }
+    }
+
+    /// Verifies output size (e.g., "12K") appears next to pipeline segments.
+    #[test]
+    fn test_output_size_displayed() {
+        let theme = Theme::default();
+        let pipeline = PipelineMeta {
+            segments: vec![
+                PipelineSegment {
+                    command: "cat".to_string(),
+                    exit_code: Some(0),
+                    output_bytes: 12288, // 12K
+                    output_size: Some("12K".to_string()),
+                    status: Some(PipelineStatus::Success),
+                    is_skipped: false,
+                },
+                PipelineSegment {
+                    command: "grep".to_string(),
+                    exit_code: Some(0),
+                    output_bytes: 1536, // 1.5K
+                    output_size: Some("1.5K".to_string()),
+                    status: Some(PipelineStatus::Success),
+                    is_skipped: false,
+                },
+            ],
+        };
+
+        let row = AgentActivityRow::ToolUse {
+            tool_name: "cat file | grep pattern".to_string(),
+            tool_execution_id: "test-789".to_string(),
+            last_line: None,
+            completed: true,
+            status: ToolStatus::Completed,
+            pipeline: Some(pipeline),
+        };
+
+        let card = format_activity_row(&row, &theme, false);
+        let first_line = &card.content_area.lines[0];
+
+        // Verify output size is displayed
+        let all_text: String = first_line.spans.iter().map(|(text, _)| text.as_str()).collect();
+
+        assert!(
+            all_text.contains("12K"),
+            "Output size '12K' should appear in the command line, got: {}",
+            all_text
+        );
+        assert!(
+            all_text.contains("1.5K"),
+            "Output size '1.5K' should appear in the command line, got: {}",
+            all_text
+        );
+
+        // Verify size spans are styled with muted color
+        let size_12k_span = first_line.spans.iter().find(|(text, _)| text.contains("12K"));
+        if let Some((_, style)) = size_12k_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.muted),
+                "Output size should be styled with muted color"
+            );
+        }
     }
 }
