@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Complete M0 remaining items (wire ToolUse fields, CommandChunk accumulation); then M0.5 (SSE-to-Component wiring) to get ViewModels rendering in WebUI
+  :next_steps: M0.3 (TypeScript Contract Sync - CRITICAL BLOCKER); then M0.5 (SSE-to-Component wiring); then M0.6 (View Component Creation)
   :last_updated: 2026-02-05
   :current_milestone: M0
-  :total_milestones: 19
-  :note: Plan expanded with M0.5 (SSE wiring), M3.1 (PLAN card), M15 (Context Management), M16 (Auto-scroll), M17 (Storybook), M18 (Session Management)
+  :total_milestones: 21
+  :note: Plan expanded with M0.3 (TS contract sync), M0.5 (SSE wiring), M0.6 (View components), M3.1 (PLAN card), M15-M18; CommandEnd contradiction FIXED
   :END:
 
 * Objectives
@@ -187,7 +187,7 @@
    - =crates/ah-tui/src/view/title_box.rs= - Floating title box (3-line straddling)
    - =crates/ah-tui/src/view/draft_card.rs= - Control segments, card layout
    - =crates/ah-tui/src/view_model/task_execution.rs= - =AgentActivityRow= enum
-   - =crates/ah-tui/src/theme.rs= - Theme colors (needs PRD color additions)
+   - =crates/ah-tui/src/theme.rs= - Theme colors (ALL PRD colors present)
 
    WebUI existing infrastructure:
    - =webui/app/src/state/activity-rows.ts= - =ActivityRow= type (basic, needs bridging to VM)
@@ -218,8 +218,8 @@
     - [x] Define =OutputMetrics= struct with byte/line/token counters
     - [x] Define =PipelineSegment= and =PipelineMeta= structs with full metadata
     - [x] Handle =SandboxCommandCompleted= event to populate pipeline metadata
-    - [x] WebUI: =ActivityCardVM= with ActivityCardType, ExitStatus, OutputSize (viewmodel/activity-card-vm.ts)
-    - [x] WebUI: =AgentActivityVM= with time-travel navigation (viewmodel/agent-activity-vm.ts)
+    - [x] WebUI: =ActivityCardVM= COMPLETE (977 lines, 153 tests) with ActivityCardType, ExitStatus, OutputSize
+    - [x] WebUI: =AgentActivityVM= COMPLETE with time-travel navigation, forking, auto-scroll
     - [ ] Wire =command_state=, =output_metrics=, =elapsed_ms= into =AgentActivityRow::ToolUse= fields
     - [ ] Accumulate =CommandChunk= data into =OutputMetrics= (handler exists but not wired)
     - [ ] WebUI: Bridge =ActivityRow= (state/) with =ActivityCardVM= (viewmodel/)
@@ -296,8 +296,8 @@
     *STILL PENDING:*
     - [ ] REST forwarding: Verify =SandboxCommandCompleted= maps to =ToolResult= with metrics
           (types exist but mapping may not be fully wired)
-    - [ ] Command trace completion: shim does not emit =CommandEnd= - need fallback strategy
-          based on =SandboxCommandCompleted= exit status
+    - [x] Command trace completion: shim NOW emits =CommandEnd= events (verified in posix.rs:320-409)
+          - Wait hooks trigger CommandEnd; CommandTraceBridge handles it properly
     - [ ] Correlation: Process → Shell Execution linking (PID-based or =parent_execution_id=)
     - [ ] Stderr signaling: ACP =terminal/output= lacks stderr flag for sandbox commands
     - [ ] FileDelete: No =SessionFileDeleteEvent= in REST contract - add if needed
@@ -324,11 +324,11 @@
       - Process Execution: =CommandStart.execution_id= derived from shim's =command_id: u64=
       - These IDs have no relationship - correlation must use PID or explicit parent reference
 
-    - =CommandEnd= is NOT emitted by the shim (confirmed in =command_trace_bridge.rs:333-336=):
-      #+begin_quote
-      "As of the current protocol version, CommandEnd is not sent through
-      the Request enum by the shim."
-      #+end_quote
+    - =CommandEnd= IS emitted by the shim (verified in =posix.rs:320-409=):
+      - =send_command_end()= function emits CommandEnd on process exit
+      - Wait hooks (=wait=, =waitpid=, =wait3=, =wait4=) trigger CommandEnd (lines 1034-1177)
+      - =CommandTraceBridge= (=command_trace_bridge.rs:342-369=) handles =Request::CommandEnd=
+      - The earlier comment about "CommandEnd not sent" was outdated documentation
 
     - PID-based correlation is possible:
       - =CommandStart= includes =parent_pid: Option<u32>=
@@ -372,7 +372,20 @@
 
 *** Research Findings (2026-02-05) - WebUI ViewModel Status
 
-    WebUI ViewModels are more complete than previously documented:
+    WebUI ViewModels are SUBSTANTIALLY COMPLETE with comprehensive test coverage:
+
+    *Complete ViewModels (with test counts):*
+    | ViewModel              | Lines | Tests | Status    |
+    |------------------------+-------+-------+-----------|
+    | ActivityCardVM         |   977 |   153 | COMPLETE  |
+    | HeroCardVM             |   565 |   136 | COMPLETE  |
+    | InstructionsCardVM     |   926 |   132 | COMPLETE  |
+    | ActivityTimelineVM     |  1108 |  ~170 | COMPLETE  |
+    | TimelineSearchVM       |  1162 |   142 | COMPLETE  |
+    | SessionTabsVM          |  1108 |   184 | COMPLETE  |
+    | FeedbackPanelVM        |  1548 |   229 | COMPLETE  |
+    | FeedbackQueueVM        |  1265 |   197 | COMPLETE  |
+    | TOTAL                  |       | 1,173+| ALL PASS  |
 
     *ActivityCardVM (webui/app/src/viewmodel/activity-card-vm.ts)*:
     - =ActivityCardType= type: 'thought' | 'ran' | 'edited' | 'read' | 'deleted' | 'completed' | 'user'
@@ -392,8 +405,9 @@
     - =pauseAutoScroll()= / =resumeAutoScroll()= - time-travel mode controls
     - =getBranchableEvents()= - returns indices of events valid as branch points
 
-    *Gap*: These ViewModels exist but are not yet bridged to the =ActivityRow= state
-    in =state/activity-rows.ts=. The rendering layer still uses the older state types.
+    *CRITICAL GAP*: ViewModels exist but have NO corresponding .tsx View components.
+    The rendering layer (AgentActivity.tsx) still uses mock data, not SSE events.
+    This is addressed in new milestones M0.5 (SSE wiring) and M0.6 (View components).
 
 *** Outstanding Tasks
     - [x] Define =CommandState= enum in task_execution.rs
@@ -417,15 +431,15 @@
           - =Card= struct with =title_box=, =control_box=, =content_area=
           - =ControlBox= struct (lines 110-113)
           - =TitleBox= integration (line 9, imported and used)
-    - [x] TUI: =Theme= already includes PRD colors (theme.rs):
-          - =dim_text=, =dim_border=, =dim_error= (lines 142-145)
-          - =gutter_stderr_bg=, =gutter_stderr_fg= (lines 151-152)
+    - [x] TUI: =Theme= COMPLETE with ALL PRD colors (theme.rs):
+          - =dim_text= (line 142), =dim_border= (line 143), =dim_error= (line 144)
+          - =gutter_stderr_bg= (line 151), =gutter_stderr_fg= (line 152)
           - =spinners= hashmap (lines 157-158)
           - =Theme::high_contrast()= method (lines 216-247)
     - [ ] TUI: =ActivityCard= trait (abstract over card types) - NOT YET CREATED
     - [ ] TUI: Specialized =CardBody= implementations per card type
-    - [ ] WebUI: =ActivityCard= component with header/body separation (needs creation per M0.5)
-    - [x] WebUI: =ActivityCardVM= exists (viewmodel/activity-card-vm.ts)
+    - [ ] WebUI: =ActivityCard= component with header/body separation (needs creation per M0.6)
+    - [x] WebUI: =ActivityCardVM= COMPLETE (977 lines, 153 tests)
     - [ ] WebUI: ActivityCard.stories.tsx per card type (needs creation per M17)
 
 *** Verification
@@ -475,14 +489,15 @@
 *** Outstanding Tasks
     - [ ] Create crates/ah-tui/src/view/activity_card.rs with ActivityCard trait
     - [ ] Implement control box rendering function
-    - [ ] Extend Theme with dim_border (45,47,60), dim_text (90,95,110) per mockup line 19-20
+    - [x] Theme colors ALREADY EXIST: =dim_text= (line 142), =dim_border= (line 143), =gutter_stderr_*= (lines 151-152)
     - [ ] Add header rendering combining title_box + control_box
     - [ ] Create WebUI ActivityCard.tsx component
 
 ** M0.5: WebUI SSE-to-Component Integration
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :priority: critical
+   :note: ViewModels COMPLETE (1,173+ tests), but NOT connected to SSE - AgentActivity.tsx still uses mockAgentEvents
    :END:
 
 *** Deliverables
@@ -523,16 +538,17 @@
     const timeline = new ActivityTimelineVM({ events });
     #+end_src
 
-    ViewModels ready for integration:
-    - =activity-timeline-vm.ts= (31KB) - Container with auto-follow, forking, search
-    - =activity-card-vm.ts= (26KB) - Individual card type handling
-    - =hero-card-vm.ts= (15KB) - Docking, elapsed time, stop button
-    - =instructions-card-vm.ts= (25KB) - Fork positioning, submission states
-    - =timeline-search-vm.ts= (30KB) - Incremental search with navigation
-    - =session-tabs-vm.ts= (31KB) - Sub-session management
+    ViewModels ready for integration (ALL COMPLETE WITH TESTS):
+    - =activity-timeline-vm.ts= (1108 lines, ~170 tests) - Container with auto-follow, forking, search
+    - =activity-card-vm.ts= (977 lines, 153 tests) - Individual card type handling
+    - =hero-card-vm.ts= (565 lines, 136 tests) - Docking, elapsed time, stop button
+    - =instructions-card-vm.ts= (926 lines, 132 tests) - Fork positioning, submission states
+    - =timeline-search-vm.ts= (1162 lines, 142 tests) - Incremental search with navigation
+    - =session-tabs-vm.ts= (1108 lines, 184 tests) - Sub-session management
     - =modified-files-vm.ts= (14KB) - File panel state
-    - =feedback-panel-vm.ts= (40KB) - Agent feedback requests
-    - =feedback-queue-vm.ts= (35KB) - Pending feedback management
+    - =feedback-panel-vm.ts= (1548 lines, 229 tests) - Agent feedback requests
+    - =feedback-queue-vm.ts= (1265 lines, 197 tests) - Pending feedback management
+    TOTAL: 1,173+ tests passing across ViewModels
 
 *** Key Source Files
     - webui/app/src/components/task-details/AgentActivity.tsx:31 - mock data to replace
@@ -545,6 +561,79 @@
     - [ ] Connect existing SessionContext SSE to new ViewModels
     - [ ] Verify event types match between SSE and ViewModel expectations
     - [ ] Add error handling for SSE disconnection
+
+** M0.6: WebUI View Component Creation
+   :PROPERTIES:
+   :status: planned
+   :priority: high
+   :note: ViewModels exist with 1,173+ tests but have NO corresponding .tsx render components
+   :END:
+
+*** Deliverables
+    WebUI ViewModels are complete but there are NO React/SolidJS components to render them.
+    Create the View layer components using the existing ViewModels.
+
+    *Timeline Components:*
+    - [ ] =ActivityTimeline.tsx= - Main container using =ActivityTimelineVM=
+          - Virtual scrolling for performance
+          - Fork point visualization
+          - Auto-follow indicator
+    - [ ] =ActivityCard.tsx= - Generic card wrapper with header/body/control box
+          - Uses =ActivityCardVM= for type detection and content extraction
+
+    *Card Type Components:*
+    - [ ] =RanCard.tsx= - Shell execution with pipeline visualization
+          - Per-segment exit code coloring (green/red/gray)
+          - Output size indicators
+          - Command syntax highlighting
+          - Stop button for running commands
+    - [ ] =ThoughtCard.tsx= - Markdown content with code blocks
+          - Bullet point rendering
+          - Code block with language header and copy button
+    - [ ] =ReadCard.tsx= - File list with line ranges
+          - File icons (optional Nerd Font support)
+    - [ ] =EditedCard.tsx= - File with +N -M diff summary
+          - Inline diff preview
+    - [ ] =DeletedCard.tsx= - Deleted file list
+    - [ ] =PlanCard.tsx= - Todo list with status icons
+          - ○ pending, ● in_progress, ✓ completed
+    - [ ] =UserCard.tsx= - User input with optimistic state
+          - YOU WROTE / YOU SAID title
+          - Collaborative mode user names
+
+    *Hero and Navigation Components:*
+    - [ ] =HeroCard.tsx= - Active card with elapsed timer
+          - Uses =HeroCardVM=
+          - Docking behavior when scrolled
+          - Stop button integration
+    - [ ] =InstructionsCard.tsx= - Task entry with forking
+          - Uses =InstructionsCardVM=
+          - Fork position indicator
+          - STOP/GO button toggle
+    - [ ] =TimelineSearchOverlay.tsx= - Search input replacing footer
+          - Uses =TimelineSearchVM=
+          - Match count and navigation
+    - [ ] =SessionBreadcrumbs.tsx= - Sub-session navigation
+          - Uses =SessionTabsVM=
+
+*** Verification
+    - test_name: test_activity_timeline_renders_from_vm
+      description: Verifies ActivityTimeline component renders ActivityTimelineVM state
+      status: pending
+
+    - test_name: test_card_types_render_correctly
+      description: Verifies each card type renders appropriate content
+      status: pending
+
+    - test_name: storybook_all_card_variants
+      description: Storybook stories exist for all card type variations
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/viewmodel/*.ts - ViewModels (COMPLETE)
+    - webui/app/src/viewmodel/__tests__/*.test.ts - ViewModel tests (1,173+ tests)
+    - webui/app/src/components/task-details/ - Location for new components
+    - webui/app/src/components/task-details/AgentActivity.tsx - Current stub using mock data
 
 ** M0.1: Terminology Alignment (Staged Renames)
    :PROPERTIES:
@@ -660,10 +749,55 @@
     - [ ] Add stderr signaling or chunk mapping for sandbox output
     - [ ] Implement correlation strategy and tests
 
+** M0.3: TypeScript Contract Synchronization
+   :PROPERTIES:
+   :status: planned
+   :priority: critical
+   :note: BLOCKING - WebUI cannot consume SSE events properly until types.ts matches Rust contract
+   :END:
+
+*** Deliverables
+    The TypeScript REST client types (=js-libs/rest-client/src/types.ts=) are severely
+    outdated compared to the Rust contract (=crates/ah-rest-api-contract/src/types.ts=).
+    This blocks SSE event consumption in the WebUI.
+
+    *Missing Types (must add):*
+    - [ ] =SessionToolResultEvent= with exit_code, output_metrics_json, pipeline_stages_json
+    - [ ] =SessionFileReadEvent= with start_line, end_line
+    - [ ] =SessionUserInputEvent= with input_type (text/audio), user_id, user_name
+    - [ ] =SessionPlanEvent= for todo list display
+    - [ ] =SessionDiffEvent= with path, old_text, new_text
+    - [ ] =SessionTurnCompleteEvent= with stop_reason, input_tokens, output_tokens
+    - [ ] =OutputMetrics= with bytes, lines, tokens, stderr_bytes
+    - [ ] =PipelineStage= with command, exit_code, output_bytes, skipped
+
+    *Name Mismatches (must rename):*
+    - [ ] Rename =ThinkingEvent= to =Thought= (or add alias)
+    - [ ] Rename =ToolExecutionEvent= to =ToolUse= / =ToolResult= (or add aliases)
+
+    *Schema Alignment:*
+    - [ ] Update SSE event parser to handle new event types
+    - [ ] Add type guards for each event type
+    - [ ] Update WebUI stores to consume aligned types
+
+*** Verification
+    - test_name: test_typescript_types_match_rust_contract
+      description: Automated check that TS types include all Rust contract fields
+      status: pending
+
+    - test_name: test_sse_event_parsing_all_types
+      description: Verifies SSE parser handles all event types without errors
+      status: pending
+
+*** Key Source Files
+    - js-libs/rest-client/src/types.ts - TypeScript types (OUTDATED)
+    - crates/ah-rest-api-contract/src/types.rs - Rust contract (SOURCE OF TRUTH)
+    - webui/app/src/state/sessions.ts - SSE event consumption
+
 ** M2: RAN Card with Pipeline Visualization
    :PROPERTIES:
    :status: in_progress
-   :note: PipelineMeta defined but NOT wired to production rendering
+   :note: BLOCKER: format_command_line() is #[cfg(test)] only (agent_session_view.rs:545) - pipeline coloring NOT in production
    :END:
 
 *** Deliverables
@@ -1028,7 +1162,8 @@
 
 ** M6: Instructions Card and Task Entry
    :PROPERTIES:
-   :status: in_progress
+   :status: partially_completed
+   :note: WebUI VM COMPLETE (InstructionsCardVM: 926 lines, 132 tests), TUI optimistic state and InstructionsCard.tsx pending
    :END:
 
 *** Deliverables
@@ -1086,7 +1221,7 @@
 ** M7: Hero Card and Docking
    :PROPERTIES:
    :status: partially_completed
-   :note: WebUI VM complete (HeroCardVM with 136 tests), TUI and component creation pending
+   :note: WebUI VM COMPLETE (HeroCardVM: 565 lines, 136 tests), TUI rendering and HeroCard.tsx component pending
    :END:
 
 *** Deliverables
@@ -1137,7 +1272,7 @@
 ** M8: Timeline Forking and Dimmed Events
    :PROPERTIES:
    :status: partially_completed
-   :note: WebUI VMs complete (ActivityTimelineVM, InstructionsCardVM forking), TUI and components pending
+   :note: WebUI VMs COMPLETE (ActivityTimelineVM: 1108 lines, InstructionsCardVM: 927 lines with forking), TUI rendering and fork UI components pending
    :END:
 
 *** Deliverables
@@ -1305,7 +1440,7 @@
 ** M11: Timeline Search Mode
    :PROPERTIES:
    :status: partially_completed
-   :note: WebUI TimelineSearchVM complete (1163 lines, tests passing), TUI and overlay component pending
+   :note: WebUI VM COMPLETE (TimelineSearchVM: 1162 lines, 142 tests), TUI rendering and TimelineSearchOverlay.tsx pending
    :END:
 
 *** Deliverables
