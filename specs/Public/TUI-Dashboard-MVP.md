@@ -4,8 +4,6 @@ status: draft
 last_updated: 2026-02-05
 ---
 
-<!-- cspell:ignore xhigh -->
-
 # TUI Dashboard MVP
 
 ## Summary
@@ -16,7 +14,7 @@ This document defines the minimum UX and default behaviors required for the
 - A larger 2x2 task grid for readability and click targets
 - A clear “needs follow-up prompt” (Ready) visual cue for paused tasks
 - Human-meaningful task names on cards (no task-id in compact view)
-- A strong default arena pairing: Codex GPT-5.2 (xhigh thinking) vs Claude Opus 4.5
+- A safe default Codex model selection that works with ChatGPT-account Codex sessions
 
 Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 
@@ -54,13 +52,13 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 - The card title SHOULD derive from the first non-empty line of the task’s activity/prompt.
 - Arena and multi-agent tasks MAY add a lightweight prefix to the title to aid scanning.
 
-### R4: Default arena model pairing
+### R4: Default model selection (non-arena by default)
 
-- The new draft card defaults to arena mode enabled.
-- Default primary model (Codex):
-  - model id: `gpt-5.2-codex/xhigh`
-  - display name: “GPT-5.2 Codex (xhigh thinking)”
-- Default opponent model (Claude):
+- The new draft card defaults to arena mode disabled.
+- Default model (Codex):
+  - model id: `gpt-5.2-codex`
+  - display name: “GPT-5.2 Codex”
+- When arena mode is enabled, the UI SHOULD pick a default opponent model (Claude):
   - model id: `opus`
   - display name: “Claude Opus 4.5”
 - If the exact default models are unavailable in the local catalog, the UI SHOULD fall back
