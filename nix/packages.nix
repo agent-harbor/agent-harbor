@@ -370,24 +370,26 @@
       };
 
       packages = {
-        # Individual binaries
+        # Cross-platform binaries (available on Linux and macOS)
         ah = ah-binary;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
         ah-followerd = ah-followerd-binary;
-        agentfs-fuse = agentfs-fuse-binary;
 
-        # M13: Split packages for modular Linux installation
-        # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
-        agent-harbor-fs = agent-harbor-fs;
-        agent-harbor-cli = agent-harbor-cli;
-        agent-harbor = agent-harbor;
-
-        # Supporting packages
+        # Supporting packages (cross-platform)
         sandbox-tools = sandbox-tools;
-        docker-image = docker-image;
         pjdfstest = pjdfstest;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
         default = ah-binary;
+      }
+      # M13: Linux-only split packages for modular installation
+      # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
+      // lib.optionalAttrs isLinux {
+        agentfs-fuse = agentfs-fuse-binary;
+        agent-harbor-fs = agent-harbor-fs;
+        agent-harbor-cli = agent-harbor-cli;
+        agent-harbor = agent-harbor;
+        docker-image = docker-image;
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;
