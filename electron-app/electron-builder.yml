@@ -29,8 +29,15 @@ mac:
         - universal
   hardenedRuntime: true
   gatekeeperAssess: false
-  entitlements: build/entitlements.mac.plist
-  entitlementsInherit: build/entitlements.mac.plist
+  entitlements: build-resources/entitlements.mac.plist
+  entitlementsInherit: build-resources/entitlements.mac.plist
+  # For universal builds: pattern for files that are identical in both arch builds.
+  # These files won't be lipo-merged - the x64 version will be used as-is.
+  # This includes:
+  # - Already universal binaries (FSKit extension built by: just build-agentfs-extension-universal)
+  # - Separate arch-specific binaries we want to keep as-is (CLI binaries for arm64/x64)
+  # Pattern uses minimatch syntax with matchBase:true (basename matching for simple patterns)
+  x64ArchFiles: '**/{AgentFSKitExtension,ah-*,ah}'
   # Code signing configuration (uses environment variables)
   # Set APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID for notarization
   # Bundle CLI binaries for ah webui subprocess
@@ -169,9 +176,8 @@ appImage:
 deb:
   # Package name for apt/dpkg
   packageName: agent-harbor-gui
-  # Priority and section for Debian package metadata
+  # Priority for Debian package metadata
   priority: optional
-  section: devel
   depends:
     - libgtk-3-0
     - libnotify4
