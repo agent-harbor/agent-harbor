@@ -548,20 +548,52 @@ step_code_sign() {
     echo "  (Skipping timestamps for development build)"
   fi
 
+  # Helper function to sign with retry for timestamp server failures.
+  # Apple's timestamp server can be intermittently slow or unreachable.
+  # Retries up to 3 times with 2-second delays between attempts.
+  sign_with_retry() {
+    local target="$1"
+    local entitlements="${2:-}"
+    local max_retries=3
+    local retry_delay=2
+
+    local entitlements_flag=""
+    if [[ -n "$entitlements" ]]; then
+      entitlements_flag="--entitlements $entitlements"
+    fi
+
+    for ((attempt = 1; attempt <= max_retries; attempt++)); do
+      if codesign --force --sign "$SIGN_IDENTITY" \
+        $entitlements_flag \
+        $timestamp_flag \
+        --options runtime \
+        "$target" 2>&1; then
+        return 0
+      fi
+
+      if [[ $attempt -lt $max_retries ]]; then
+        yellow "    Signing failed (attempt $attempt/$max_retries), retrying in ${retry_delay}s..."
+        sleep $retry_delay
+      fi
+    done
+
+    red "Error: Failed to sign after $max_retries attempts: $target"
+    return 1
+  }
+
   # Step 1: Sign CLI binaries in Resources/cli/
   # These are standalone executables that need hardened runtime for notarization.
   echo "Signing CLI binaries..."
   for binary in "$APP_BUNDLE/Contents/Resources/cli/"*; do
     if [[ -f "$binary" && -x "$binary" ]]; then
       echo "  Signing: $(basename "$binary")"
-      codesign --force --sign "$SIGN_IDENTITY" \
-        $timestamp_flag \
-        --options runtime \
-        "$binary"
+      if ! sign_with_retry "$binary"; then
+        exit 1
+      fi
 
       # Verify immediately after signing
       if ! codesign --verify --strict "$binary" 2>&1; then
-        red "Error: Failed to sign $(basename "$binary")"
+        red "Error: Failed to verify $(basename "$binary")"
         exit 1
       fi
     fi
@@ -573,21 +605,18 @@ step_code_sign() {
     echo "Signing frameworks..."
     find "$APP_BUNDLE/Contents/Frameworks" -type f \( -name "*.dylib" -o -name "*.framework" \) | while read -r framework; do
       echo "  Signing: $(basename "$framework")"
-      codesign --force --sign "$SIGN_IDENTITY" \
-        $timestamp_flag \
-        --options runtime \
-        "$framework"
+      if ! sign_with_retry "$framework"; then
+        exit 1
+      fi
     done
   fi
 
   # Step 3: Sign the FSKit extension (MUST be signed before host app)
   # The extension has its own entitlements file that includes FSKit capabilities.
   echo "Signing FSKit extension..."
-  codesign --force --sign "$SIGN_IDENTITY" \
-    --entitlements "$FSKIT_ENTITLEMENTS" \
-    $timestamp_flag \
-    --options runtime \
-    "$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex"
+  if ! sign_with_retry "$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex" "$FSKIT_ENTITLEMENTS"; then
+    exit 1
+  fi
 
   # Verify extension signature with strict validation
   echo "  Verifying extension signature..."
@@ -599,11 +628,9 @@ step_code_sign() {
   # Step 4: Sign the host app bundle (last, contains everything else)
   # The host app entitlements include system-extension.install capability.
   echo "Signing host application..."
-  codesign --force --sign "$SIGN_IDENTITY" \
-    --entitlements "$HOST_ENTITLEMENTS" \
-    $timestamp_flag \
-    --options runtime \
-    "$APP_BUNDLE"
+  if ! sign_with_retry "$APP_BUNDLE" "$HOST_ENTITLEMENTS"; then
+    exit 1
+  fi
 
   # Verify final bundle signature with deep validation
   echo "  Verifying app bundle signature..."
