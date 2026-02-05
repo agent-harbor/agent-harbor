@@ -4,6 +4,10 @@
 //! Agent Activity TUI view (mock mode).
 
 use crate::view::Theme;
+use crate::view::card_rendering::{
+    format_deleted_card_content, format_diff_lines, format_edited_card_summary,
+    format_read_card_content, markdown_to_content_lines, parse_markdown,
+};
 use crate::view::draft_card::{self, DraftCardLayout};
 use crate::view::hit_test::HitTestRegistry;
 use crate::view::title_box::TitleBox;
@@ -231,7 +235,7 @@ impl ContentLine {
     }
 
     /// Returns true if this line uses multi-span mode.
-    fn has_spans(&self) -> bool {
+    pub fn has_spans(&self) -> bool {
         !self.spans.is_empty()
     }
 }
@@ -805,66 +809,45 @@ fn line_to_content_line(line: Line<'static>) -> ContentLine {
 
 fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> Card {
     match row {
-        AgentActivityRow::AgentThought { thought } => Card {
-            title_box: Some(TitleBox {
-                label: "THOUGHT".into(),
-            }),
-            control_box: ControlBox {
-                segments: vec!["❐".into(), "▼".into(), "14:22".into()],
-                focused_segment: None,
-            },
-            content_area: ContentArea {
-                lines: vec![ContentLine::plain(thought.clone())],
-            },
-        },
+        AgentActivityRow::AgentThought { thought } => {
+            // Parse markdown content for thought cards
+            // This handles headers, bullet points, and code blocks
+            let parsed = parse_markdown(thought);
+            let content_lines = markdown_to_content_lines(&parsed, theme);
+
+            Card {
+                title_box: Some(TitleBox {
+                    label: "THOUGHT".into(),
+                }),
+                control_box: ControlBox {
+                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    focused_segment: None,
+                },
+                content_area: ContentArea {
+                    lines: if content_lines.is_empty() {
+                        vec![ContentLine::plain(thought.clone())]
+                    } else {
+                        content_lines
+                    },
+                },
+            }
+        }
         AgentActivityRow::AgentEdit {
             file_path,
             lines_added,
             lines_removed,
             description,
         } => {
-            // Create the summary header line with semantic colors:
-            // - File path: default text color
-            // - "+N": accent color (green) for added lines
-            // - "-N": error color (red) for removed lines
-            let summary_line = ContentLine::with_spans(vec![
-                (format!("{} ", file_path), None),
-                (
-                    format!("+{}", lines_added),
-                    Some(Style::default().fg(theme.accent)),
-                ),
-                (" ".to_string(), None),
-                (
-                    format!("-{}", lines_removed),
-                    Some(Style::default().fg(theme.error)),
-                ),
-            ]);
+            // Use the specialized card_rendering function for the summary
+            // This creates colored diff summary: "file.rs +5 -3"
+            // where +5 is green (accent) and -3 is red (error)
+            let summary_line = format_edited_card_summary(file_path, *lines_added, *lines_removed, theme);
             let mut content_lines = vec![summary_line];
 
+            // Format diff content with proper colors if available
             if let Some(desc) = description {
-                for line in desc.lines() {
-                    // Determine the style based on the line prefix:
-                    // - Lines starting with '+': accent color (added lines)
-                    // - Lines starting with '-': error color (removed lines)
-                    // - Lines starting with '@@': muted color (hunk headers)
-                    // - Other lines: no special styling (context lines)
-                    let trimmed = line.trim_start();
-                    let style = if trimmed.starts_with("@@") {
-                        Some(Style::default().fg(theme.muted))
-                    } else if trimmed.starts_with('+') {
-                        Some(Style::default().fg(theme.accent))
-                    } else if trimmed.starts_with('-') {
-                        Some(Style::default().fg(theme.error))
-                    } else {
-                        None
-                    };
-                    content_lines.push(ContentLine {
-                        text: line.to_string(),
-                        style,
-                        spans: Vec::new(),
-                        is_stderr: false,
-                    });
-                }
+                let diff_lines = format_diff_lines(desc, theme);
+                content_lines.extend(diff_lines);
             }
 
             Card {
@@ -881,12 +864,9 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
             }
         }
         AgentActivityRow::AgentRead { file_path, range } => {
-            let mut content_lines = vec![ContentLine::plain(file_path.clone())];
-            if let Some(r) = range {
-                let dim_style = Style::default().fg(theme.dim_text);
-                content_lines.push(ContentLine::styled(format!("({})", r), dim_style));
-                content_lines.push(ContentLine::styled(format!("lines {}", r), dim_style));
-            }
+            // Use the specialized card_rendering function for read cards
+            // This formats as: "file.rs (lines 40-50)" with proper styling
+            let content_lines = format_read_card_content(file_path, range.as_deref(), theme);
 
             Card {
                 title_box: Some(TitleBox {
@@ -904,21 +884,24 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
         AgentActivityRow::AgentDeleted {
             file_path,
             lines_removed,
-        } => Card {
-            title_box: Some(TitleBox {
-                label: "DELETED".into(),
-            }),
-            control_box: ControlBox {
-                segments: vec!["❐".into(), "▼".into(), "14:22".into()],
-                focused_segment: None,
-            },
-            content_area: ContentArea {
-                lines: vec![ContentLine::plain(format!(
-                    "{} -{}",
-                    file_path, lines_removed
-                ))],
-            },
-        },
+        } => {
+            // Use the specialized card_rendering function for deleted cards
+            // This displays the file path and line count in error (red) color
+            let content_line = format_deleted_card_content(file_path, *lines_removed, theme);
+
+            Card {
+                title_box: Some(TitleBox {
+                    label: "DELETED".into(),
+                }),
+                control_box: ControlBox {
+                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    focused_segment: None,
+                },
+                content_area: ContentArea {
+                    lines: vec![content_line],
+                },
+            }
+        }
         AgentActivityRow::UserInput {
             author,
             content,
@@ -1547,7 +1530,10 @@ mod tests {
         assert!(line.spans.iter().any(|s| s.content.contains("2KB")));
     }
 
-    /// Verifies file read range lines are styled with dim text.
+    /// Verifies read cards show "file.rs (lines 40-50)" format with dim text for range.
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_read_card_line_range_format
     #[test]
     fn read_range_lines_are_dimmed() {
         let theme = Theme::default();
@@ -1560,15 +1546,46 @@ mod tests {
             false,
         );
 
-        // Expect range lines (indices 1 and 2) to use dim_text foreground.
+        // With the new card_rendering integration, we now have a single line
+        // with spans: "file.rs (lines 10-20)"
         assert!(
-            card.content_area.lines.iter().skip(1).take(2).all(|l| l
-                .style
-                .as_ref()
-                .map(|s| s.fg == Some(theme.dim_text))
-                .unwrap_or(false)),
-            "range lines should carry dim_text styling"
+            !card.content_area.lines.is_empty(),
+            "Should have at least one content line"
         );
+
+        let first_line = &card.content_area.lines[0];
+
+        // The line should use spans for formatting
+        assert!(
+            first_line.has_spans(),
+            "Read card should use spans for formatting"
+        );
+
+        // Collect all text from spans
+        let full_text: String = first_line.spans.iter().map(|(text, _)| text.as_str()).collect();
+
+        // Verify format: "file.rs (lines 10-20)"
+        assert!(
+            full_text.contains("src/lib.rs"),
+            "Should contain file path, got: {}",
+            full_text
+        );
+        assert!(
+            full_text.contains("(lines 10-20)"),
+            "Should contain line range in format '(lines 10-20)', got: {}",
+            full_text
+        );
+
+        // Verify the range part uses dim_text color
+        let range_span = first_line.spans.iter().find(|(text, _)| text.contains("(lines"));
+        assert!(range_span.is_some(), "Should find range span");
+        if let Some((_, style)) = range_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.dim_text),
+                "Range should use dim_text color"
+            );
+        }
     }
 
     /// Verifies dimmed activity cards render content with dim text color.
@@ -2075,6 +2092,304 @@ mod tests {
         assert_eq!(
             completed_card.control_box.segments[0].content, "❐",
             "First segment should be copy button for completed command"
+        );
+    }
+
+    // ========================================================================
+    // M3 Verification Requirement Tests
+    // ========================================================================
+
+    /// Verifies thought cards render "- " as "• " (bullet conversion).
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_thought_card_markdown_bullet_points
+    #[test]
+    fn test_thought_card_markdown_bullet_points() {
+        let theme = Theme::default();
+
+        // Create a thought with markdown bullet points
+        let thought_row = AgentActivityRow::AgentThought {
+            thought: "Tasks to complete:\n- First task\n- Second task\n* Third task".to_string(),
+        };
+
+        let card = format_activity_row(&thought_row, &theme, false);
+
+        // Verify that bullet points are converted to "• "
+        let bullet_lines: Vec<_> = card
+            .content_area
+            .lines
+            .iter()
+            .filter(|l| l.text.contains("• "))
+            .collect();
+
+        assert_eq!(
+            bullet_lines.len(),
+            3,
+            "Should have 3 bullet point lines, got: {}",
+            bullet_lines.len()
+        );
+
+        // Verify bullet content
+        assert!(
+            bullet_lines.iter().any(|l| l.text.contains("• First task")),
+            "Should contain '• First task'"
+        );
+        assert!(
+            bullet_lines.iter().any(|l| l.text.contains("• Second task")),
+            "Should contain '• Second task'"
+        );
+        assert!(
+            bullet_lines.iter().any(|l| l.text.contains("• Third task")),
+            "Should contain '• Third task'"
+        );
+    }
+
+    /// Verifies code blocks have language header with copy button.
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_thought_card_code_block_header
+    #[test]
+    fn test_thought_card_code_block_header() {
+        let theme = Theme::default();
+
+        // Create a thought with a code block
+        let thought_row = AgentActivityRow::AgentThought {
+            thought: "Here's some code:\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```"
+                .to_string(),
+        };
+
+        let card = format_activity_row(&thought_row, &theme, false);
+
+        // Find the code block header line (should have spans with language and copy button)
+        let header_line = card.content_area.lines.iter().find(|l| {
+            l.has_spans() && {
+                let text: String = l.spans.iter().map(|(t, _)| t.as_str()).collect();
+                text.contains("rust") && text.contains("❐")
+            }
+        });
+
+        assert!(
+            header_line.is_some(),
+            "Should find a code block header with language 'rust' and copy button '❐'"
+        );
+
+        // Verify the header has the expected structure
+        if let Some(line) = header_line {
+            let full_text: String = line.spans.iter().map(|(t, _)| t.as_str()).collect();
+            assert!(
+                full_text.contains("rust"),
+                "Header should contain language 'rust', got: {}",
+                full_text
+            );
+            assert!(
+                full_text.contains("❐"),
+                "Header should contain copy button '❐', got: {}",
+                full_text
+            );
+
+            // Verify copy button has primary color
+            let copy_span = line.spans.iter().find(|(t, _)| t.contains("❐"));
+            if let Some((_, style)) = copy_span {
+                assert_eq!(
+                    style.and_then(|s| s.fg),
+                    Some(theme.primary),
+                    "Copy button should have primary color"
+                );
+            }
+
+            // Verify the header has code_header_bg background
+            let lang_span = line.spans.iter().find(|(t, _)| t.contains("rust"));
+            if let Some((_, style)) = lang_span {
+                assert_eq!(
+                    style.and_then(|s| s.bg),
+                    Some(theme.code_header_bg),
+                    "Language header should have code_header_bg background"
+                );
+            }
+        }
+    }
+
+    /// Verifies read cards show "file.rs (lines 40-50)" format.
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_read_card_line_range_format
+    #[test]
+    fn test_read_card_line_range_format() {
+        let theme = Theme::default();
+
+        let read_row = AgentActivityRow::AgentRead {
+            file_path: "src/config.rs".into(),
+            range: Some("40-50".into()),
+        };
+
+        let card = format_activity_row(&read_row, &theme, false);
+
+        assert!(
+            !card.content_area.lines.is_empty(),
+            "Read card should have content"
+        );
+
+        let first_line = &card.content_area.lines[0];
+
+        // Should use spans for formatting
+        assert!(
+            first_line.has_spans(),
+            "Read card should use spans for formatting"
+        );
+
+        // Collect text from spans
+        let full_text: String = first_line.spans.iter().map(|(t, _)| t.as_str()).collect();
+
+        // Verify the exact format: "file.rs (lines 40-50)"
+        assert!(
+            full_text.contains("src/config.rs"),
+            "Should contain file path"
+        );
+        assert!(
+            full_text.contains("(lines 40-50)"),
+            "Should contain '(lines 40-50)', got: {}",
+            full_text
+        );
+    }
+
+    /// Verifies edited cards show "+5 -3" summary in green/red.
+    ///
+    /// This is a verification requirement from the M3 spec:
+    /// test_edited_card_diff_summary
+    #[test]
+    fn test_edited_card_diff_summary() {
+        let theme = Theme::default();
+
+        let edit_row = AgentActivityRow::AgentEdit {
+            file_path: "src/main.rs".into(),
+            lines_added: 5,
+            lines_removed: 3,
+            description: None,
+        };
+
+        let card = format_activity_row(&edit_row, &theme, false);
+
+        assert!(
+            !card.content_area.lines.is_empty(),
+            "Edit card should have content"
+        );
+
+        let summary_line = &card.content_area.lines[0];
+
+        // Should use spans for coloring
+        assert!(
+            summary_line.has_spans(),
+            "Edit summary should use spans for coloring"
+        );
+
+        // Find the +5 span and verify it's green (accent)
+        let plus_span = summary_line.spans.iter().find(|(t, _)| t.contains("+5"));
+        assert!(plus_span.is_some(), "Should have +5 span");
+        if let Some((_, style)) = plus_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.accent),
+                "+5 should be accent (green) color"
+            );
+        }
+
+        // Find the -3 span and verify it's red (error)
+        let minus_span = summary_line.spans.iter().find(|(t, _)| t.contains("-3"));
+        assert!(minus_span.is_some(), "Should have -3 span");
+        if let Some((_, style)) = minus_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.error),
+                "-3 should be error (red) color"
+            );
+        }
+    }
+
+    /// Verifies deleted cards use error (red) color scheme.
+    #[test]
+    fn test_deleted_card_error_color() {
+        let theme = Theme::default();
+
+        let delete_row = AgentActivityRow::AgentDeleted {
+            file_path: "old_file.rs".into(),
+            lines_removed: 150,
+        };
+
+        let card = format_activity_row(&delete_row, &theme, false);
+
+        assert!(
+            !card.content_area.lines.is_empty(),
+            "Delete card should have content"
+        );
+
+        let content_line = &card.content_area.lines[0];
+
+        // Should use spans for coloring
+        assert!(
+            content_line.has_spans(),
+            "Delete card should use spans for coloring"
+        );
+
+        // Verify file path is in error color
+        let file_span = content_line.spans.iter().find(|(t, _)| t.contains("old_file.rs"));
+        assert!(file_span.is_some(), "Should have file path span");
+        if let Some((_, style)) = file_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.error),
+                "File path should be error (red) color"
+            );
+        }
+
+        // Verify line count is also in error color
+        let count_span = content_line.spans.iter().find(|(t, _)| t.contains("-150"));
+        assert!(count_span.is_some(), "Should have -150 span");
+        if let Some((_, style)) = count_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.error),
+                "-150 should be error (red) color"
+            );
+        }
+    }
+
+    /// Verifies thought cards parse markdown headers with proper styling.
+    #[test]
+    fn test_thought_card_markdown_headers() {
+        let theme = Theme::default();
+
+        let thought_row = AgentActivityRow::AgentThought {
+            thought: "# Main Header\n## Sub Header\nRegular text".to_string(),
+        };
+
+        let card = format_activity_row(&thought_row, &theme, false);
+
+        // Find header lines (they should have primary color with bold)
+        let header_lines: Vec<_> = card
+            .content_area
+            .lines
+            .iter()
+            .filter(|l| {
+                l.style
+                    .as_ref()
+                    .map(|s| s.fg == Some(theme.primary))
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        assert!(
+            header_lines.len() >= 2,
+            "Should have at least 2 header lines with primary color"
+        );
+
+        // Verify header content (should not include # prefixes)
+        assert!(
+            header_lines.iter().any(|l| l.text.contains("Main Header")),
+            "Should contain 'Main Header'"
+        );
+        assert!(
+            header_lines.iter().any(|l| l.text.contains("Sub Header")),
+            "Should contain 'Sub Header'"
         );
     }
 }
