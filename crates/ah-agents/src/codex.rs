@@ -109,6 +109,28 @@ impl CodexAgent {
         }
     }
 
+    async fn auth_uses_chatgpt_oauth(home_dir: &Path) -> bool {
+        let auth_json = match Self::read_auth_from_home(home_dir).await {
+            Ok(content) => content,
+            Err(_) => {
+                // Fall back to the user's real HOME. This covers cases where the session
+                // home does not have auth copied yet (e.g. copy_credentials=false).
+                if let Some(system_home) = dirs::home_dir() {
+                    Self::read_auth_from_home(&system_home).await.ok().unwrap_or_default()
+                } else {
+                    return false;
+                }
+            }
+        };
+
+        let parsed = match serde_json::from_str::<serde_json::Value>(&auth_json) {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+
+        parsed.get("oauth").is_some()
+    }
+
     /// Read the Codex auth file from a provided HOME directory.
     ///
     /// This centralizes the path and error handling so both runtime status checks
@@ -586,13 +608,36 @@ impl AgentExecutor for CodexAgent {
         }
 
         // Add model specification
-        let model = config.model.as_deref().unwrap_or("gpt-5.1-codex");
-        let model = match model {
+        let mut model = config.model.as_deref().unwrap_or("gpt-5.1-codex");
+        model = model.strip_prefix("openai/").unwrap_or(model);
+        model = match model {
             // Back-compat: older Agent Harbor versions used this alias. Newer Codex
             // backends may resolve it to unsupported variants for ChatGPT auth.
             "gpt-5-codex" => "gpt-5.1-codex",
             other => other,
         };
+
+        // Codex ACP probing returns model ids with an effort suffix (e.g. `.../high`).
+        // Those model ids are rejected when using Codex via a ChatGPT OAuth login.
+        let has_api_key_env_override = config.env_vars.iter().any(|(key, value)| {
+            matches!(key.as_str(), "OPENAI_API_KEY" | "CODEX_API_KEY" | "OPENAI_API_KEY_FILE")
+                && !value.trim().is_empty()
+        });
+
+        if config.api_key.is_none()
+            && !has_api_key_env_override
+            && Self::auth_uses_chatgpt_oauth(&config.home_dir).await
+        {
+            if let Some((base, effort)) = model.split_once('/') {
+                warn!(
+                    requested_model = model,
+                    normalized_model = base,
+                    effort = effort,
+                    "ChatGPT OAuth does not support effort-suffixed Codex model ids; stripping suffix"
+                );
+                model = base;
+            }
+        }
         cmd.arg("--model");
         cmd.arg(model);
 
@@ -816,6 +861,61 @@ mod tests {
         let home = PathBuf::from("/home/user");
         let config = agent.config_dir(&home);
         assert_eq!(config, PathBuf::from("/home/user/.config/codex"));
+    }
+
+    /// Verifies effort-suffixed model ids are stripped when using ChatGPT OAuth auth.
+    #[tokio::test]
+    async fn test_prepare_launch_strips_effort_suffix_for_chatgpt_oauth() {
+        use tempfile::TempDir;
+
+        let _openai_guard = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_guard = EnvVarGuard::remove("CODEX_API_KEY");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        // Minimal auth.json containing an oauth stanza to simulate ChatGPT login.
+        let codex_dir = temp_home.path().join(".codex");
+        tokio::fs::create_dir_all(&codex_dir).await.unwrap();
+        tokio::fs::write(codex_dir.join("auth.json"), r#"{"oauth":{"id_token":"test"}}"#)
+            .await
+            .unwrap();
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: None,
+            api_server: None,
+            model: Some("gpt-5.2-codex/high".to_string()),
+            interactive: false,
+            output_config: AgentOutputConfig::default(),
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers: vec![],
+            acp_binary: None,
+            acp_stdio_command: None,
+            task_manager_socket: None,
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+
+        let model_flag_idx = args
+            .iter()
+            .position(|arg| arg == "--model")
+            .expect("--model should be present");
+        assert_eq!(args[model_flag_idx + 1], "gpt-5.2-codex");
     }
 
     /// Verifies MCP server TOML config generated with env vars and features.
