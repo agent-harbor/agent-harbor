@@ -3,7 +3,7 @@
 
 //! Virtual filesystem implementation for AgentFS Core
 
-use std::collections::HashMap;
+use ahash::AHashMap as HashMap;
 use std::fs::OpenOptions as StdOpenOptions;
 use std::fs::{self, File};
 use std::io::Write;
@@ -5208,7 +5208,7 @@ impl FsCore {
     fn readdir_plus_upper_only(
         &self,
         children: &HashMap<String, NodeId>,
-        nodes: &std::collections::HashMap<NodeId, Node>,
+        nodes: &HashMap<NodeId, Node>,
     ) -> FsResult<Vec<(DirEntry, Attributes)>> {
         // Collect and sort child names for stable ordering
         let mut names: Vec<_> = children.keys().cloned().collect();
@@ -5273,9 +5273,9 @@ impl FsCore {
         _pid: &PID,
         path: &Path,
         upper_children: &HashMap<String, NodeId>,
-        nodes: &std::collections::HashMap<NodeId, Node>,
+        nodes: &HashMap<NodeId, Node>,
     ) -> FsResult<Vec<(DirEntry, Attributes)>> {
-        let mut entries = std::collections::HashMap::new();
+        let mut entries = HashMap::new();
 
         // Add lower entries first (if any)
         if let Some(lower_fs) = &self.lower_fs {
