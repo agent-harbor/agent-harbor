@@ -2937,37 +2937,19 @@ impl ViewModel {
                     let mut new_repo_for_branch_load: Option<String> = None;
 
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+                        let mut repo_changed = false;
                         if let Some(card) = self.draft_cards.get_mut(idx) {
-                            // Look up the repository info from our mapping
-                            // The mapping stores (path, id) for each display string
-                            // We use the path (not display name) because task manager requires a valid filesystem path
-                            let new_repo_path = if let Some((path, id)) =
-                                self.repository_display_to_info.get(&selected_option)
-                            {
-                                card.repository = path.clone();
-                                card.repository_id = Some(id.clone());
-                                Some(path.clone())
-                            } else {
-                                // Fallback: use display string as-is (shouldn't happen normally)
-                                card.repository = selected_option.clone();
-                                card.repository_id = None;
-                                Some(selected_option)
-                            };
-                            // Clear the missing flag since user just selected a valid repo
-                            card.repository_catalog_missing = false;
-
-                            // Reset branch to placeholder - branch loading will be triggered after
-                            // the card borrow is dropped to satisfy the borrow checker.
-                            card.branch = "-".to_string();
-                            card.branch_icon = crate::view_model::BranchIcon::default();
-                            card.branch_state = crate::view_model::BranchState::default();
-                            card.branch_ahead_behind = None;
-                            card.branch_missing = false;
-
+                            if card.repository != selected_option {
+                                card.repository = selected_option;
+                                repo_changed = true;
+                            }
                             card.focus_element = CardFocusElement::TaskDescription;
 
                             // Store the repo path for branch loading after we drop the card borrow
                             new_repo_for_branch_load = new_repo_path;
+                        }
+                        if repo_changed {
+                            self.mark_draft_dirty(idx);
                         }
                     }
 
@@ -2980,40 +2962,25 @@ impl ViewModel {
                     // Apply selected branch to the current draft card
                     // Phase 4.5.7: Also update branch metadata (icon, state, ahead/behind)
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+                        let mut branch_changed = false;
                         if let Some(card) = self.draft_cards.get_mut(idx) {
-                            card.branch = selected_option.clone();
-
-                            // Update branch metadata from the branch selector if available
-                            if let Some(ref branch_selector) = self.branch_selector {
-                                if let Some(branch_item) = branch_selector
-                                    .filtered_branches
-                                    .iter()
-                                    .find(|b| b.name == selected_option)
-                                {
-                                    // Copy metadata from the selected branch item
-                                    card.branch_icon = branch_item.icon;
-                                    card.branch_state = branch_item.state;
-                                    card.branch_ahead_behind = branch_item.ahead_behind.clone();
-                                    card.branch_missing = false;
-                                    // Note: working_tree_dirty is not part of branch info,
-                                    // it would need to be fetched separately from repo status
-                                }
-                            } else {
-                                // Reset to defaults if no branch selector available
-                                card.branch_icon = crate::view_model::BranchIcon::default();
-                                card.branch_state = crate::view_model::BranchState::default();
-                                card.branch_ahead_behind = None;
-                                card.branch_missing = false;
+                            if card.branch != selected_option {
+                                card.branch = selected_option;
+                                branch_changed = true;
                             }
-
                             card.focus_element = CardFocusElement::TaskDescription;
+                        }
+                        if branch_changed {
+                            self.mark_draft_dirty(idx);
                         }
                     }
                 }
                 ModalState::ModelSearch => {
                     // Apply selected model to the current draft card
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+                        let mut models_changed = false;
                         if let Some(card) = self.draft_cards.get_mut(idx) {
+                            let before = card.selected_agents.clone();
                             // Find the AgentChoice that matches this display name
                             if let Some(model) = self
                                 .available_models
@@ -3060,7 +3027,11 @@ impl ViewModel {
                                     &self.available_models,
                                 );
                                 card.focus_element = CardFocusElement::TaskDescription;
+                                models_changed = before != card.selected_agents;
                             }
+                        }
+                        if models_changed {
+                            self.mark_draft_dirty(idx);
                         }
                     }
                 }
@@ -3069,7 +3040,9 @@ impl ViewModel {
             ModalType::AgentSelection { options, .. } => {
                 // Apply all selected models with their counts to the current draft card
                 if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+                    let mut models_changed = false;
                     if let Some(card) = self.draft_cards.get_mut(idx) {
+                        let before = card.selected_agents.clone();
                         // Convert AgentSelectionViewModel to AgentChoice, filtering out models with count 0
                         // Use original_index for reliable lookup instead of display name string comparison
                         let selected_agents: Vec<AgentChoice> = options
@@ -3146,6 +3119,10 @@ impl ViewModel {
 
                         crate::view_model::arena::refresh_arena_state(card, &self.available_models);
                         card.focus_element = CardFocusElement::TaskDescription;
+                        models_changed = before != card.selected_agents;
+                    }
+                    if models_changed {
+                        self.mark_draft_dirty(idx);
                     }
                 }
             }
@@ -5180,6 +5157,25 @@ impl ViewModel {
                             }
                         }
                         _ => {
+                            if matches!(modal.modal_type, ModalType::Search { .. })
+                                && self.modal_state == ModalState::RepositorySearch
+                            {
+                                match resolve_existing_directory_from_modal_input(&modal.input_value)
+                                {
+                                    Ok(Some(path)) => {
+                                        let modal_type = modal.modal_type.clone();
+                                        self.apply_modal_selection(modal_type, path);
+                                        return true;
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        self.status_bar.error_message = Some(err);
+                                        self.needs_redraw = true;
+                                        return true;
+                                    }
+                                }
+                            }
+
                             // For other modals, use the selected option from filtered_options
                             let selection = modal
                                 .filtered_options
@@ -10682,7 +10678,7 @@ fn create_modal_view_model(
                 filtered_options: options,
                 selected_index,
                 modal_type: ModalType::Search {
-                    placeholder: "Filter repositories...".to_string(),
+                    placeholder: "Filter repositories or type a directory path...".to_string(),
                 },
             })
         }
@@ -10876,8 +10872,65 @@ fn build_modal_options(
     (filtered_options, selected_index)
 }
 
-/// Copy a string to the system clipboard on supported platforms
-/// without introducing additional compile-time dependencies.
+fn resolve_existing_directory_from_modal_input(input: &str) -> Result<Option<String>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    if !looks_like_path(trimmed) {
+        return Ok(None);
+    }
+
+    let expanded = expand_tilde(trimmed);
+    if expanded.is_dir() {
+        return Ok(Some(expanded.to_string_lossy().to_string()));
+    }
+
+    Err(format!(
+        "Directory does not exist: {}",
+        expanded.to_string_lossy()
+    ))
+}
+
+fn looks_like_path(value: &str) -> bool {
+    value.starts_with("./")
+        || value.starts_with("../")
+        || value.starts_with('~')
+        || value.contains('/')
+        || value.contains('\\')
+}
+
+fn expand_tilde(value: &str) -> std::path::PathBuf {
+    if value == "~" {
+        if let Some(home) = home_dir() {
+            return home;
+        }
+    }
+
+    if let Some(stripped) = value.strip_prefix("~/") {
+        if let Some(home) = home_dir() {
+            return home.join(stripped);
+        }
+    }
+
+    if let Some(stripped) = value.strip_prefix("~\\") {
+        if let Some(home) = home_dir() {
+            return home.join(stripped);
+        }
+    }
+
+    std::path::PathBuf::from(value)
+}
+
+fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
+}
+
+/// Copy a string to the system clipboard on platforms where this is
+/// supported without introducing additional dependencies.
 ///
 /// Behavior by platform:
 /// - **macOS**: shell out to `pbcopy`.
