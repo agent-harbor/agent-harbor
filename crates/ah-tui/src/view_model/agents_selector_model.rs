@@ -2736,15 +2736,17 @@ impl ViewModel {
                     // Apply selected repository to the current draft card
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         let mut repo_changed = false;
+                        let selected_repo = selected_option;
                         if let Some(card) = self.draft_cards.get_mut(idx) {
-                            if card.repository != selected_option {
-                                card.repository = selected_option;
+                            if card.repository != selected_repo {
+                                card.repository = selected_repo.clone();
                                 repo_changed = true;
                             }
                             card.focus_element = CardFocusElement::TaskDescription;
                         }
                         if repo_changed {
                             self.mark_draft_dirty(idx);
+                            self.request_branches_for_repository(selected_repo);
                         }
                     }
                 }
@@ -3456,6 +3458,11 @@ pub struct ViewModel {
     // Domain state - available options
     pub available_repositories: Vec<String>,
     pub available_branches: Vec<String>,
+    /// Repository identifier/path used to populate `available_branches`.
+    ///
+    /// In local mode this is typically a filesystem path; in remote mode it may be a
+    /// repository slug/ID as understood by the server.
+    branches_repository: Option<String>,
     pub available_models: Vec<AgentChoice>,
 
     // Cache for model display names (to avoid repeated allocations)
@@ -3712,6 +3719,7 @@ impl ViewModel {
             // Domain state
             available_repositories: available_repositories.clone(),
             available_branches: available_branches.clone(),
+            branches_repository: None,
             available_models: available_models.clone(),
             model_display_names_cache: None,
 
@@ -4715,6 +4723,18 @@ impl ViewModel {
                                         self.needs_redraw = true;
                                         return true;
                                     }
+                                }
+                            }
+
+                            if matches!(modal.modal_type, ModalType::Search { .. })
+                                && self.modal_state == ModalState::BranchSearch
+                                && modal.filtered_options.is_empty()
+                            {
+                                let branch = modal.input_value.trim().to_string();
+                                if !branch.is_empty() {
+                                    let modal_type = modal.modal_type.clone();
+                                    self.apply_modal_selection(modal_type, branch);
+                                    return true;
                                 }
                             }
 
@@ -7067,6 +7087,52 @@ impl ViewModel {
         }
     }
 
+    fn request_branches_for_repository(&mut self, repository: String) {
+        let repository = repository.trim().to_string();
+        if repository.is_empty() {
+            return;
+        }
+
+        if self.loading_branches && self.branches_repository.as_deref() == Some(repository.as_str())
+        {
+            return;
+        }
+
+        if !self.loading_branches
+            && self.branches_repository.as_deref() == Some(repository.as_str())
+            && !self.available_branches.is_empty()
+        {
+            return;
+        }
+
+        // Spawn a background load only when a Tokio runtime is available. Unit tests
+        // exercise modal behaviors in sync contexts without a runtime.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+
+        self.loading_branches = true;
+        self.branches_repository = Some(repository.clone());
+        self.available_branches.clear();
+
+        // We manage branch loads dynamically; drop any one-shot sender created during
+        // initialization so we don't rely on a single-use channel for reloads.
+        self.branches_sender = None;
+
+        let branches_enumerator = Arc::clone(&self.branches_enumerator);
+        let (sender, receiver) = oneshot::channel();
+        self.branches_receiver = Some(receiver);
+
+        handle.spawn(async move {
+            let branches = branches_enumerator.list_branches(&repository).await;
+            let branch_names: Vec<String> =
+                branches.into_iter().map(|branch| branch.name).collect();
+            let _ = sender.send(branch_names);
+        });
+
+        self.needs_redraw = true;
+    }
+
     /// Start background loading of workspace files and workflows
     pub fn start_background_loading(&mut self) {
         self.workspace_terms.request_refresh();
@@ -7141,20 +7207,9 @@ impl ViewModel {
 
         // Start loading branches if not already loaded
         if !self.loading_branches {
-            self.loading_branches = true;
-            let branches_enumerator = Arc::clone(&self.branches_enumerator);
-
-            // Take the sender to move into the async task
-            if let Some(sender) = self.branches_sender.take() {
-                tokio::spawn(async move {
-                    // For now, load branches for a default repository or empty list
-                    // TODO: This should be context-aware based on selected repository
-                    let branches = branches_enumerator.list_branches("").await;
-                    let branch_names: Vec<String> =
-                        branches.into_iter().map(|branch| branch.name).collect();
-                    // Send the loaded branches back via the channel
-                    let _ = sender.send(branch_names);
-                });
+            if let Some(repository) = self.draft_cards.first().map(|card| card.repository.clone())
+            {
+                self.request_branches_for_repository(repository);
             }
         }
 
@@ -7231,6 +7286,43 @@ impl ViewModel {
                 self.loading_branches = false;
                 self.branches_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
+
+                // If the branch modal is currently open, refresh its filtered options
+                // without clobbering the user's input.
+                if self.modal_state == ModalState::BranchSearch {
+                    if let Some(modal) = self.active_modal.as_mut() {
+                        if matches!(modal.modal_type, ModalType::Search { .. }) {
+                            let query = modal.input_value.to_lowercase();
+                            let mut filtered: Vec<FilteredOption> = self
+                                .available_branches
+                                .iter()
+                                .filter(|option| {
+                                    query.is_empty() || option.to_lowercase().contains(&query)
+                                })
+                                .cloned()
+                                .map(|opt| FilteredOption::Option {
+                                    text: opt,
+                                    selected: false,
+                                    original_index: None,
+                                })
+                                .collect();
+
+                            if modal.selected_index >= filtered.len() && !filtered.is_empty() {
+                                modal.selected_index = 0;
+                            }
+
+                            if !filtered.is_empty() && modal.selected_index < filtered.len() {
+                                if let FilteredOption::Option { selected, .. } =
+                                    &mut filtered[modal.selected_index]
+                                {
+                                    *selected = true;
+                                }
+                            }
+
+                            modal.filtered_options = filtered;
+                        }
+                    }
+                }
             }
         }
 
@@ -8083,6 +8175,15 @@ impl ViewModel {
     /// Open a modal dialog
     pub fn open_modal(&mut self, modal_state: ModalState) {
         self.modal_state = modal_state;
+
+        if matches!(modal_state, ModalState::BranchSearch) {
+            if let Some(repository) = self
+                .get_focused_draft_card()
+                .map(|card| card.repository.clone())
+            {
+                self.request_branches_for_repository(repository);
+            }
+        }
 
         // Initialize settings dialog if opening Settings modal
         if matches!(modal_state, ModalState::Settings) {
@@ -9471,7 +9572,7 @@ fn create_modal_view_model(
                 filtered_options: options,
                 selected_index,
                 modal_type: ModalType::Search {
-                    placeholder: "Filter branches...".to_string(),
+                    placeholder: "Filter branches or type a branch name...".to_string(),
                 },
             })
         }
