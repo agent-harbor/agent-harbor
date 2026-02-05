@@ -28,6 +28,23 @@ pub trait StorageBackend: Send + Sync {
     fn truncate(&self, id: ContentId, new_len: u64) -> FsResult<()>;
     fn allocate(&self, initial: &[u8]) -> FsResult<ContentId>;
     fn clone_cow(&self, base: ContentId) -> FsResult<ContentId>;
+    fn open_backing_file_for_passthrough(
+        &self,
+        id: ContentId,
+        write_intent: bool,
+        append: bool,
+    ) -> FsResult<File> {
+        let path = self.get_content_path(id).ok_or(FsError::Unsupported)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if write_intent {
+            opts.write(true);
+        }
+        if append {
+            opts.append(true);
+        }
+        opts.open(&path).map_err(io_to_fs_error)
+    }
     fn sync(&self, _id: ContentId, _data_only: bool) -> FsResult<()> {
         Ok(())
     }
@@ -606,6 +623,31 @@ impl StorageBackend for HostFsBackend {
     fn get_content_path(&self, id: ContentId) -> Option<std::path::PathBuf> {
         Some(self.content_path(id))
     }
+
+    fn open_backing_file_for_passthrough(
+        &self,
+        id: ContentId,
+        write_intent: bool,
+        append: bool,
+    ) -> FsResult<File> {
+        if write_intent && !append {
+            let handle = self.get_or_open_handle(id)?;
+            let file = handle.lock().unwrap();
+            return file.try_clone().map_err(io_to_fs_error);
+        }
+
+        let path = self.content_path(id);
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if write_intent {
+            opts.write(true);
+        }
+        if append {
+            opts.append(true);
+        }
+        opts.open(&path).map_err(io_to_fs_error)
+    }
+
     fn read(&self, id: ContentId, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
         let handle = self.get_or_open_handle(id)?;
         #[cfg(unix)]
