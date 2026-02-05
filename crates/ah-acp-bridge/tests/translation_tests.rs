@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use agent_client_protocol::{
-    ContentBlock, SessionId, SessionNotification, SessionUpdate, TextContent,
+    ContentBlock, PromptResponse, SessionId, SessionNotification, SessionUpdate, StopReason,
+    TextContent,
 };
 use ah_acp_bridge::{AcpMessage, acp_message_to_session_events, task_event_to_notification};
 use ah_core::task_manager::{OutputStats, PipelineSegmentStatus, SessionEvent};
+use ah_domain_types::TaskState;
 use ah_domain_types::task::LogLevel;
 use chrono::Utc;
 use std::path::PathBuf;
@@ -28,15 +30,21 @@ fn test_translate_thought_chunk() {
     let msg = AcpMessage::SessionUpdate(notification);
     let events = acp_message_to_session_events(&msg);
 
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2);
     match &events[0] {
+        SessionEvent::Status { status, .. } => {
+            assert_eq!(status, &TaskState::Running);
+        }
+        _ => panic!("Expected Status event, got {:?}", events[0]),
+    }
+    match &events[1] {
         SessionEvent::Thought {
             thought, reasoning, ..
         } => {
             assert_eq!(thought, "Analyzing the problem...");
             assert_eq!(reasoning, &None);
         }
-        _ => panic!("Expected Thought event, got {:?}", events[0]),
+        _ => panic!("Expected Thought event, got {:?}", events[1]),
     }
 }
 
@@ -58,13 +66,41 @@ fn test_translate_message_chunk() {
     let msg = AcpMessage::SessionUpdate(notification);
     let events = acp_message_to_session_events(&msg);
 
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2);
     match &events[0] {
+        SessionEvent::Status { status, .. } => {
+            assert_eq!(status, &TaskState::Running);
+        }
+        _ => panic!("Expected Status event, got {:?}", events[0]),
+    }
+    match &events[1] {
         SessionEvent::Log { level, message, .. } => {
             assert_eq!(level, &LogLevel::Info);
             assert_eq!(message, "Processing your request...");
         }
-        _ => panic!("Expected Log event, got {:?}", events[0]),
+        _ => panic!("Expected Log event, got {:?}", events[1]),
+    }
+}
+
+/// Verifies that PromptResponse marks the session as paused (ready for next prompt).
+#[test]
+fn test_translate_prompt_response_marks_paused() {
+    let msg = AcpMessage::PromptResponse {
+        id: serde_json::json!(3),
+        response: PromptResponse {
+            stop_reason: StopReason::EndTurn,
+            meta: None,
+        },
+    };
+
+    let events = acp_message_to_session_events(&msg);
+
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        SessionEvent::Status { status, .. } => {
+            assert_eq!(status, &TaskState::Paused);
+        }
+        _ => panic!("Expected Status event, got {:?}", events[0]),
     }
 }
 

@@ -590,6 +590,10 @@ fn render_tasks_grid(
             hit_registry.register(stop_rect, action);
         }
 
+        if let Some(info_rect) = hit_zones.info_rect {
+            hit_registry.register(info_rect, MouseAction::OpenTaskInfo(task_idx));
+        }
+
         if let Some(keep_left) = hit_zones.arena_keep_left {
             hit_registry.register(keep_left, MouseAction::ArenaKeepLeft(task_idx));
         }
@@ -619,6 +623,7 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct TaskCardHitZones {
+    info_rect: Option<Rect>,
     stop_rect: Option<Rect>,
     arena_keep_left: Option<Rect>,
     arena_keep_right: Option<Rect>,
@@ -676,9 +681,8 @@ fn render_compact_task_card(
 
     let (state_icon, state_color, state_label) = match state {
         TaskState::Queued | TaskState::Provisioning => ("◌", theme.warning, "Queued"),
-        TaskState::Running | TaskState::Pausing | TaskState::Paused | TaskState::Resuming => {
-            ("●", theme.warning, "Running")
-        }
+        TaskState::Paused => ("⏎", theme.primary, "Ready"),
+        TaskState::Running | TaskState::Pausing | TaskState::Resuming => ("●", theme.warning, "Running"),
         TaskState::Stopping => ("●", theme.warning, "Stopping"),
         TaskState::Stopped => ("■", theme.muted, "Stopped"),
         TaskState::Completed => ("✓", theme.success, "Completed"),
@@ -692,6 +696,14 @@ fn render_compact_task_card(
         "{} {} • {}",
         state_icon, state_label, card.metadata.timestamp
     );
+
+    let status_style = if state == TaskState::Paused {
+        Style::default()
+            .fg(state_color)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(state_color).add_modifier(Modifier::DIM)
+    };
 
     let action_label = if matches!(
         state,
@@ -751,11 +763,59 @@ fn render_compact_task_card(
         height: 1,
     };
 
+    let info_label = "Info";
+    let info_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
+
+    let mut info_rect = None;
     let mut stop_rect = None;
     if inner.height >= 2 {
+        let info_width = info_label.chars().count() as u16;
+
         if let Some(action) = action_label {
             let action_width = action.chars().count() as u16;
-            if action_width > 0 && status_row.width > action_width.saturating_add(1) {
+            let buttons_width = info_width.saturating_add(1).saturating_add(action_width);
+            if action_width > 0
+                && status_row.width > action_width.saturating_add(1)
+                && status_row.width > buttons_width.saturating_add(1)
+            {
+                let left_width = status_row.width - buttons_width - 1;
+                let left_area = Rect {
+                    x: status_row.x,
+                    y: status_row.y,
+                    width: left_width,
+                    height: 1,
+                };
+                let buttons_area = Rect {
+                    x: status_row.x + status_row.width - buttons_width,
+                    y: status_row.y,
+                    width: buttons_width,
+                    height: 1,
+                };
+                let info_area = Rect {
+                    x: buttons_area.x,
+                    y: buttons_area.y,
+                    width: info_width,
+                    height: 1,
+                };
+                let action_area = Rect {
+                    x: buttons_area.x + buttons_area.width - action_width,
+                    y: buttons_area.y,
+                    width: action_width,
+                    height: 1,
+                };
+
+                frame.render_widget(
+                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
+                        .style(status_style),
+                    left_area,
+                );
+                frame.render_widget(Paragraph::new(info_label).style(info_style), info_area);
+                frame.render_widget(Paragraph::new(action).style(action_style), action_area);
+
+                info_rect = Some(info_area);
+                stop_rect = Some(action_area);
+            } else if action_width > 0 && status_row.width > action_width.saturating_add(1) {
+                // Not enough room for both Info + action; prefer action.
                 let left_width = status_row.width - action_width - 1;
                 let left_area = Rect {
                     x: status_row.x,
@@ -771,7 +831,7 @@ fn render_compact_task_card(
                 };
                 frame.render_widget(
                     Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(Style::default().fg(state_color).add_modifier(Modifier::DIM)),
+                        .style(status_style),
                     left_area,
                 );
                 frame.render_widget(Paragraph::new(action).style(action_style), right_area);
@@ -779,14 +839,35 @@ fn render_compact_task_card(
             } else {
                 frame.render_widget(
                     Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
-                        .style(Style::default().fg(state_color).add_modifier(Modifier::DIM)),
+                        .style(status_style),
                     status_row,
                 );
             }
+        } else if info_width > 0 && status_row.width > info_width.saturating_add(1) {
+            let left_width = status_row.width - info_width - 1;
+            let left_area = Rect {
+                x: status_row.x,
+                y: status_row.y,
+                width: left_width,
+                height: 1,
+            };
+            let right_area = Rect {
+                x: status_row.x + status_row.width - info_width,
+                y: status_row.y,
+                width: info_width,
+                height: 1,
+            };
+            frame.render_widget(
+                Paragraph::new(truncate_to_width(&status_left, left_width as usize))
+                    .style(status_style),
+                left_area,
+            );
+            frame.render_widget(Paragraph::new(info_label).style(info_style), right_area);
+            info_rect = Some(right_area);
         } else {
             frame.render_widget(
                 Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
-                    .style(Style::default().fg(state_color).add_modifier(Modifier::DIM)),
+                    .style(status_style),
                 status_row,
             );
         }
@@ -854,6 +935,7 @@ fn render_compact_task_card(
         }
     }
 
+    hit_zones.info_rect = info_rect;
     hit_zones.stop_rect = stop_rect;
     (hit_zones, state)
 }
