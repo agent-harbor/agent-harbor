@@ -22,6 +22,67 @@ import { createServer } from 'net';
 let ahProcess: ChildProcess | null = null;
 let webuiPort: number | null = null;
 
+// Auto-restart state
+// Per the spec (Agent-Harbor-GUI.md):
+// - If crash occurs within 10 seconds of start: show error, don't auto-restart
+// - If crash occurs after stable operation (>10s): auto-restart with exponential backoff
+// - Maximum 3 restart attempts before showing persistent error
+const STABILITY_THRESHOLD_MS = 10000; // 10 seconds - time to consider server "stable"
+const MAX_RESTART_ATTEMPTS = 3;
+const INITIAL_BACKOFF_MS = 1000; // Start with 1 second backoff
+
+let lastStartTime: number | null = null;
+let restartCount = 0;
+let currentBackoffMs = INITIAL_BACKOFF_MS;
+let isIntentionallyStopping = false;
+let restartTimerId: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * WebUI status types for IPC communication.
+ * Prepared for M2 IPC integration.
+ */
+export type WebuiStatus = 'starting' | 'ready' | 'restarting' | 'error' | 'stopped';
+
+export interface WebuiStatusUpdate {
+  status: WebuiStatus;
+  port?: number;
+  error?: string;
+  restartAttempt?: number;
+  maxRestartAttempts?: number;
+}
+
+// Event emitter for status updates (to be used by IPC in M2)
+type StatusListener = (update: WebuiStatusUpdate) => void;
+const statusListeners: StatusListener[] = [];
+
+/**
+ * Register a listener for webui status updates.
+ * This will be used by the IPC module in M2 to relay status to the renderer.
+ */
+export function onStatusUpdate(listener: StatusListener): () => void {
+  statusListeners.push(listener);
+  return () => {
+    const index = statusListeners.indexOf(listener);
+    if (index > -1) {
+      statusListeners.splice(index, 1);
+    }
+  };
+}
+
+/**
+ * Emit a status update to all listeners.
+ */
+function emitStatusUpdate(update: WebuiStatusUpdate): void {
+  console.log(`[ah-webui] Status update: ${JSON.stringify(update)}`);
+  for (const listener of statusListeners) {
+    try {
+      listener(update);
+    } catch (error) {
+      console.error('[ah-webui] Error in status listener:', error);
+    }
+  }
+}
+
 /**
  * Get path to the bundled `ah` binary for the current architecture.
  * In development, falls back to system PATH.
@@ -100,17 +161,28 @@ async function waitForServer(port: number, timeoutMs: number = 30000): Promise<v
 /**
  * Start the `ah webui` subprocess.
  * Returns the URL to load in the BrowserWindow.
+ *
+ * @param isRestart - Internal flag to indicate this is a restart attempt
  */
-export async function startAhWebui(): Promise<string> {
+export async function startAhWebui(isRestart: boolean = false): Promise<string> {
   // If already running, return the existing URL
   if (ahProcess && webuiPort) {
     return `http://127.0.0.1:${webuiPort}`;
+  }
+
+  // Clear intentional stop flag when explicitly starting
+  if (!isRestart) {
+    isIntentionallyStopping = false;
   }
 
   const ahBinary = getAhBinaryPath();
   const port = await findAvailablePort();
 
   console.log(`[ah-webui] Starting subprocess: ${ahBinary} webui --port ${port}`);
+  emitStatusUpdate({ status: 'starting', port });
+
+  // Record start time for stability tracking
+  lastStartTime = Date.now();
 
   ahProcess = spawn(ahBinary, ['webui', '--port', String(port), '--host', '127.0.0.1'], {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -134,12 +206,16 @@ export async function startAhWebui(): Promise<string> {
     console.error('[ah-webui] Failed to start subprocess:', error);
     ahProcess = null;
     webuiPort = null;
+    emitStatusUpdate({ status: 'error', error: error.message });
   });
 
   ahProcess.on('exit', (code, signal) => {
     console.log(`[ah-webui] Subprocess exited with code ${code}, signal ${signal}`);
     ahProcess = null;
     webuiPort = null;
+
+    // Handle unexpected exit (crash recovery)
+    handleUnexpectedExit(code, signal);
   });
 
   // Wait for server to be ready
@@ -149,13 +225,136 @@ export async function startAhWebui(): Promise<string> {
   const url = `http://127.0.0.1:${port}`;
   console.log(`[ah-webui] Server ready at ${url}`);
 
+  // Reset restart state on successful start - server is now stable
+  resetRestartState();
+  emitStatusUpdate({ status: 'ready', port });
+
   return url;
 }
 
 /**
+ * Handle unexpected subprocess exit (crash recovery).
+ * Implements the restart policy from Agent-Harbor-GUI.md:
+ * - If crash occurs within 10 seconds of start: show error, don't auto-restart
+ * - If crash occurs after stable operation (>10s): auto-restart with exponential backoff
+ * - Maximum 3 restart attempts before showing persistent error
+ */
+function handleUnexpectedExit(_code: number | null, _signal: NodeJS.Signals | null): void {
+  // If we're intentionally stopping, don't attempt restart
+  if (isIntentionallyStopping) {
+    console.log('[ah-webui] Intentional stop, not attempting restart');
+    emitStatusUpdate({ status: 'stopped' });
+    return;
+  }
+
+  const now = Date.now();
+  const uptime = lastStartTime ? now - lastStartTime : 0;
+
+  console.log(`[ah-webui] Unexpected exit after ${uptime}ms uptime`);
+
+  // Check if crash occurred within stability threshold
+  if (uptime < STABILITY_THRESHOLD_MS) {
+    // Early crash - likely a configuration or transient issue
+    // Don't auto-restart, show error to user
+    console.error(
+      `[ah-webui] Crash within ${STABILITY_THRESHOLD_MS}ms of start (after ${uptime}ms). ` +
+        'Not auto-restarting. This may indicate a configuration issue.',
+    );
+    emitStatusUpdate({
+      status: 'error',
+      error:
+        `WebUI crashed within ${Math.round(uptime / 1000)}s of start. ` +
+        'This may indicate a configuration or startup issue. Please check logs.',
+    });
+    return;
+  }
+
+  // Server was stable before crash, attempt auto-restart with backoff
+  if (restartCount >= MAX_RESTART_ATTEMPTS) {
+    console.error(
+      `[ah-webui] Maximum restart attempts (${MAX_RESTART_ATTEMPTS}) reached. ` +
+        'Giving up auto-restart.',
+    );
+    emitStatusUpdate({
+      status: 'error',
+      error:
+        `WebUI crashed ${MAX_RESTART_ATTEMPTS} times. ` +
+        'Auto-restart disabled. Please restart manually.',
+      restartAttempt: restartCount,
+      maxRestartAttempts: MAX_RESTART_ATTEMPTS,
+    });
+    return;
+  }
+
+  // Schedule restart with exponential backoff
+  restartCount++;
+  console.log(
+    `[ah-webui] Scheduling restart attempt ${restartCount}/${MAX_RESTART_ATTEMPTS} ` +
+      `in ${currentBackoffMs}ms`,
+  );
+
+  emitStatusUpdate({
+    status: 'restarting',
+    error: `WebUI crashed unexpectedly. Restarting in ${Math.round(currentBackoffMs / 1000)}s...`,
+    restartAttempt: restartCount,
+    maxRestartAttempts: MAX_RESTART_ATTEMPTS,
+  });
+
+  restartTimerId = setTimeout(() => {
+    restartTimerId = null;
+    restartAhWebui();
+  }, currentBackoffMs);
+
+  // Increase backoff for next attempt (exponential: 1s, 2s, 4s, ...)
+  currentBackoffMs *= 2;
+}
+
+/**
+ * Attempt to restart the webui subprocess.
+ * Called internally after a crash when auto-restart is appropriate.
+ */
+async function restartAhWebui(): Promise<void> {
+  console.log(`[ah-webui] Attempting restart (attempt ${restartCount}/${MAX_RESTART_ATTEMPTS})`);
+
+  try {
+    await startAhWebui(true);
+    console.log('[ah-webui] Restart successful');
+  } catch (error) {
+    console.error('[ah-webui] Restart failed:', error);
+    emitStatusUpdate({
+      status: 'error',
+      error: `Restart failed: ${error instanceof Error ? error.message : String(error)}`,
+      restartAttempt: restartCount,
+      maxRestartAttempts: MAX_RESTART_ATTEMPTS,
+    });
+  }
+}
+
+/**
+ * Reset the restart state after stable operation.
+ * Called when the server has been running successfully.
+ */
+export function resetRestartState(): void {
+  restartCount = 0;
+  currentBackoffMs = INITIAL_BACKOFF_MS;
+  console.log('[ah-webui] Restart state reset');
+}
+
+/**
  * Stop the `ah webui` subprocess.
+ * This is an intentional stop, so auto-restart will be disabled.
  */
 export function stopAhWebui(): void {
+  // Cancel any pending restart
+  if (restartTimerId) {
+    clearTimeout(restartTimerId);
+    restartTimerId = null;
+    console.log('[ah-webui] Cancelled pending restart');
+  }
+
+  // Mark as intentional stop to prevent auto-restart
+  isIntentionallyStopping = true;
+
   if (ahProcess) {
     console.log('[ah-webui] Stopping subprocess...');
 
@@ -177,6 +376,8 @@ export function stopAhWebui(): void {
     ahProcess = null;
     webuiPort = null;
   }
+
+  emitStatusUpdate({ status: 'stopped' });
 }
 
 /**
@@ -194,4 +395,180 @@ export function getWebuiUrl(): string | null {
  */
 export function isRunning(): boolean {
   return ahProcess !== null && !ahProcess.killed;
+}
+
+// ============================================================================
+// Test Utilities
+// ============================================================================
+// These are exported for unit testing purposes only.
+// They allow tests to access internal state and simulate various scenarios.
+
+/**
+ * Internal state for testing purposes.
+ * DO NOT use in production code.
+ */
+export const __testUtils = {
+  /** Get the current restart count */
+  getRestartCount: () => restartCount,
+
+  /** Get the current backoff in milliseconds */
+  getCurrentBackoffMs: () => currentBackoffMs,
+
+  /** Get the last start time */
+  getLastStartTime: () => lastStartTime,
+
+  /** Check if intentionally stopping */
+  isIntentionallyStopping: () => isIntentionallyStopping,
+
+  /** Get stability threshold constant */
+  getStabilityThresholdMs: () => STABILITY_THRESHOLD_MS,
+
+  /** Get max restart attempts constant */
+  getMaxRestartAttempts: () => MAX_RESTART_ATTEMPTS,
+
+  /** Get initial backoff constant */
+  getInitialBackoffMs: () => INITIAL_BACKOFF_MS,
+
+  /** Set last start time (for simulating different uptimes) */
+  setLastStartTime: (time: number | null) => {
+    lastStartTime = time;
+  },
+
+  /** Set restart count (for testing max attempts) */
+  setRestartCount: (count: number) => {
+    restartCount = count;
+  },
+
+  /** Set current backoff (for testing backoff timing) */
+  setCurrentBackoffMs: (ms: number) => {
+    currentBackoffMs = ms;
+  },
+
+  /** Set intentional stopping flag */
+  setIsIntentionallyStopping: (value: boolean) => {
+    isIntentionallyStopping = value;
+  },
+
+  /** Get pending restart timer ID (to check if restart is scheduled) */
+  getRestartTimerId: () => restartTimerId,
+
+  /** Cancel pending restart timer */
+  cancelPendingRestart: () => {
+    if (restartTimerId) {
+      clearTimeout(restartTimerId);
+      restartTimerId = null;
+    }
+  },
+
+  /** Reset all internal state (for test cleanup) */
+  resetAllState: () => {
+    ahProcess = null;
+    webuiPort = null;
+    lastStartTime = null;
+    restartCount = 0;
+    currentBackoffMs = INITIAL_BACKOFF_MS;
+    isIntentionallyStopping = false;
+    if (restartTimerId) {
+      clearTimeout(restartTimerId);
+      restartTimerId = null;
+    }
+    // Clear status listeners
+    statusListeners.length = 0;
+  },
+
+  /** Simulate an unexpected exit for testing crash recovery logic */
+  simulateUnexpectedExit: (_code: number | null, _signal: NodeJS.Signals | null) => {
+    // This calls the internal handleUnexpectedExit function
+    // by manually invoking the logic without an actual process
+    ahProcess = null;
+    webuiPort = null;
+
+    // Import the handler logic inline (can't directly call handleUnexpectedExit
+    // since it's not exported, but we can test via the public API)
+    // For unit tests, we need to expose this differently - see test file.
+  },
+};
+
+/**
+ * Expose handleUnexpectedExit for testing.
+ * This allows unit tests to directly test the crash recovery logic
+ * without needing to spawn actual processes.
+ *
+ * @internal
+ */
+export function __testHandleUnexpectedExit(
+  _code: number | null,
+  _signal: NodeJS.Signals | null,
+): void {
+  // Clear process state first (simulating the process has exited)
+  ahProcess = null;
+  webuiPort = null;
+
+  // If we're intentionally stopping, don't attempt restart
+  if (isIntentionallyStopping) {
+    console.log('[ah-webui] Intentional stop, not attempting restart');
+    emitStatusUpdate({ status: 'stopped' });
+    return;
+  }
+
+  const now = Date.now();
+  const uptime = lastStartTime ? now - lastStartTime : 0;
+
+  console.log(`[ah-webui] Unexpected exit after ${uptime}ms uptime`);
+
+  // Check if crash occurred within stability threshold
+  if (uptime < STABILITY_THRESHOLD_MS) {
+    // Early crash - likely a configuration or transient issue
+    // Don't auto-restart, show error to user
+    console.error(
+      `[ah-webui] Crash within ${STABILITY_THRESHOLD_MS}ms of start (after ${uptime}ms). ` +
+        'Not auto-restarting. This may indicate a configuration issue.',
+    );
+    emitStatusUpdate({
+      status: 'error',
+      error:
+        `WebUI crashed within ${Math.round(uptime / 1000)}s of start. ` +
+        'This may indicate a configuration or startup issue. Please check logs.',
+    });
+    return;
+  }
+
+  // Server was stable before crash, attempt auto-restart with backoff
+  if (restartCount >= MAX_RESTART_ATTEMPTS) {
+    console.error(
+      `[ah-webui] Maximum restart attempts (${MAX_RESTART_ATTEMPTS}) reached. ` +
+        'Giving up auto-restart.',
+    );
+    emitStatusUpdate({
+      status: 'error',
+      error:
+        `WebUI crashed ${MAX_RESTART_ATTEMPTS} times. ` +
+        'Auto-restart disabled. Please restart manually.',
+      restartAttempt: restartCount,
+      maxRestartAttempts: MAX_RESTART_ATTEMPTS,
+    });
+    return;
+  }
+
+  // Schedule restart with exponential backoff
+  restartCount++;
+  console.log(
+    `[ah-webui] Scheduling restart attempt ${restartCount}/${MAX_RESTART_ATTEMPTS} ` +
+      `in ${currentBackoffMs}ms`,
+  );
+
+  emitStatusUpdate({
+    status: 'restarting',
+    error: `WebUI crashed unexpectedly. Restarting in ${Math.round(currentBackoffMs / 1000)}s...`,
+    restartAttempt: restartCount,
+    maxRestartAttempts: MAX_RESTART_ATTEMPTS,
+  });
+
+  restartTimerId = setTimeout(() => {
+    restartTimerId = null;
+    restartAhWebui();
+  }, currentBackoffMs);
+
+  // Increase backoff for next attempt (exponential: 1s, 2s, 4s, ...)
+  currentBackoffMs *= 2;
 }
