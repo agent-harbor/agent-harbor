@@ -103,10 +103,10 @@ mod tests {
                 software: AgentSoftware::Codex,
                 version: "latest".to_string(),
             },
-            model: "gpt-5.2-codex/xhigh".to_string(),
+            model: "gpt-5.2-codex".to_string(),
             count: 1,
             settings: std::collections::HashMap::new(),
-            display_name: Some("GPT-5.2 Codex (xhigh thinking)".to_string()),
+            display_name: Some("GPT-5.2 Codex".to_string()),
             acp_stdio_launch_command: None,
         }
     }

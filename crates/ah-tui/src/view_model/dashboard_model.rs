@@ -2369,30 +2369,17 @@ impl ViewModel {
 
         // Create initial draft card
         let default_agents = settings.default_agents.clone().unwrap_or_else(|| {
-            vec![
-                AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Codex,
-                        version: "latest".to_string(),
-                    },
-                    model: "gpt-5.2-codex/xhigh".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: Some("GPT-5.2 Codex (xhigh thinking)".to_string()),
-                    acp_stdio_launch_command: None,
+            vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
                 },
-                AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Claude,
-                        version: "latest".to_string(),
-                    },
-                    model: "opus".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: Some("Claude Opus 4.5".to_string()),
-                    acp_stdio_launch_command: None,
-                },
-            ]
+                model: "gpt-5.2-codex".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: Some("GPT-5.2 Codex".to_string()),
+                acp_stdio_launch_command: None,
+            }]
         });
         let draft_cards = vec![Self::create_draft_task_internal(
             Arc::clone(&workspace_files),
