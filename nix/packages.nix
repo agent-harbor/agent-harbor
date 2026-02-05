@@ -135,14 +135,99 @@
         };
       };
 
-      # Combine both binaries into the agent-harbor package
-      agent-harbor = pkgs.symlinkJoin {
-        name = "agent-harbor";
+      # ==========================================================================
+      # M13: Linux Package Split
+      # ==========================================================================
+      # These packages enable modular installation of Agent Harbor components:
+      # - agent-harbor-fs: FUSE filesystem host (agentfs-fuse binary)
+      # - agent-harbor-cli: CLI tools (ah, ah-fs-snapshots-daemon)
+      # - agent-harbor: Meta package combining all components
+      #
+      # Dependency chain:
+      #   agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # ==========================================================================
+
+      # Build the agentfs-fuse binary from the workspace (Linux-only)
+      # This is the standalone FUSE filesystem host for mounting agent workspaces.
+      agentfs-fuse-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "agentfs-fuse";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = {
+            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+          };
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "--bin"
+          "agentfs-fuse"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        meta = with pkgs.lib; {
+          description = "AgentFS FUSE filesystem host for mounting agent workspaces";
+          license = licenses.agpl3Only;
+          mainProgram = "agentfs-fuse";
+          # Only available on Linux (FUSE) and potentially macOS (macFUSE)
+          platforms = platforms.linux ++ platforms.darwin;
+        };
+      };
+
+      # agent-harbor-fs: Minimal package containing just the FUSE filesystem host.
+      # This is the base layer that agent-harbor-cli depends on.
+      # Runtime dependency: fuse3 (Linux) or macFUSE (macOS)
+      agent-harbor-fs = pkgs.symlinkJoin {
+        name = "agent-harbor-fs";
+        paths = [ agentfs-fuse-binary ];
+        # Note: The fuse3 runtime dependency is declared at the .deb/.rpm level
+        # via the bundler configuration, not here in the Nix derivation.
+        # This derivation just contains the binary; the system package manager
+        # handles the fuse3 dependency installation.
+        meta = with pkgs.lib; {
+          description = "Agent Harbor FUSE filesystem host (agentfs-fuse)";
+          license = licenses.agpl3Only;
+          mainProgram = "agentfs-fuse";
+        };
+      };
+
+      # agent-harbor-cli: Package containing CLI tools (ah, ah-fs-snapshots-daemon).
+      # Depends on agent-harbor-fs for FUSE mount support.
+      agent-harbor-cli = pkgs.symlinkJoin {
+        name = "agent-harbor-cli";
         paths = [
           ah-binary
           ah-fs-snapshot-daemon-binary
           sandbox-tools
         ];
+        meta = with pkgs.lib; {
+          description = "Agent Harbor CLI tools (ah, ah-fs-snapshots-daemon)";
+          license = licenses.agpl3Only;
+          mainProgram = "ah";
+        };
+      };
+
+      # Combine all binaries into the agent-harbor meta package.
+      # This is the "full" installation that includes all components.
+      agent-harbor = pkgs.symlinkJoin {
+        name = "agent-harbor";
+        paths = [
+          agent-harbor-fs
+          agent-harbor-cli
+        ];
+        meta = with pkgs.lib; {
+          description = "Agent Harbor - Complete AI agent runtime suite";
+          license = licenses.agpl3Only;
+          mainProgram = "ah";
+        };
       };
 
       # POSIX filesystem test suite
@@ -285,10 +370,19 @@
       };
 
       packages = {
+        # Individual binaries
         ah = ah-binary;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
         ah-followerd = ah-followerd-binary;
+        agentfs-fuse = agentfs-fuse-binary;
+
+        # M13: Split packages for modular Linux installation
+        # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+        agent-harbor-fs = agent-harbor-fs;
+        agent-harbor-cli = agent-harbor-cli;
         agent-harbor = agent-harbor;
+
+        # Supporting packages
         sandbox-tools = sandbox-tools;
         docker-image = docker-image;
         pjdfstest = pjdfstest;

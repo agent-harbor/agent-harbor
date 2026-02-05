@@ -19,6 +19,7 @@ members = [
   "crates/agentfs-fskit-host",
   "crates/agentfs-fskit-sys",
   "crates/agentfs-fskit-unified",
+  "crates/agentfs-fuse",
   "crates/agentfs-fuse-host",
   "crates/agentfs-fuse-stress",
   "crates/agentfs-interpose-shim",
@@ -157,6 +158,7 @@ agentfs-ffi = { path = "./crates/agentfs-ffi" }
 agentfs-fskit-bridge = { path = "./crates/agentfs-fskit-bridge" }
 agentfs-fskit-host = { path = "./crates/agentfs-fskit-host" }
 agentfs-fskit-sys = { path = "./crates/agentfs-fskit-sys" }
+agentfs-fuse = { path = "./crates/agentfs-fuse" }
 agentfs-fuse-host = { path = "./crates/agentfs-fuse-host" }
 agentfs-fuse-stress = { path = "./crates/agentfs-fuse-stress" }
 agentfs-interpose-shim = { path = "./crates/agentfs-interpose-shim" }

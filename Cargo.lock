@@ -397,6 +397,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentfs-fuse"
+version = "0.1.0"
+dependencies = [
+ "agentfs-core",
+ "agentfs-fuse-host",
+ "anyhow",
+ "clap",
+ "fuser",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "agentfs-fuse-host"
 version = "0.1.0"
 dependencies = [
