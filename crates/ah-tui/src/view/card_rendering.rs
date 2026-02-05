@@ -399,7 +399,100 @@ pub fn format_edited_card_summary(
     ])
 }
 
-/// Format diff content lines with appropriate colors.
+/// A range of byte positions within a string for highlighting.
+/// The tuple contains (start_byte, end_byte) positions.
+pub type HighlightRange = (usize, usize);
+
+/// A collection of highlight ranges for a line.
+pub type HighlightRanges = Vec<HighlightRange>;
+
+/// Compute intra-line diff between two strings.
+///
+/// Returns a vector of (start, end) ranges indicating which character
+/// positions differ between the two strings. Uses a simple longest common
+/// subsequence (LCS) based approach to find changed portions.
+///
+/// # Arguments
+///
+/// * `old_line` - The original line (without the leading '-')
+/// * `new_line` - The new line (without the leading '+')
+///
+/// # Returns
+///
+/// A tuple of two vectors:
+/// - First: ranges of changed characters in old_line
+/// - Second: ranges of changed characters in new_line
+///
+/// # Algorithm
+///
+/// This uses a simple diff algorithm:
+/// 1. Find the longest common prefix
+/// 2. Find the longest common suffix (after the prefix)
+/// 3. Everything in the middle is considered changed
+pub fn compute_intraline_diff(old_line: &str, new_line: &str) -> (HighlightRanges, HighlightRanges) {
+    let old_chars: Vec<char> = old_line.chars().collect();
+    let new_chars: Vec<char> = new_line.chars().collect();
+
+    // Find common prefix length
+    let prefix_len = old_chars
+        .iter()
+        .zip(new_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    // If one string is a prefix of the other
+    if prefix_len == old_chars.len() && prefix_len == new_chars.len() {
+        // Strings are identical
+        return (vec![], vec![]);
+    }
+
+    // Find common suffix length (starting after the prefix)
+    let old_remaining = old_chars.len() - prefix_len;
+    let new_remaining = new_chars.len() - prefix_len;
+
+    let suffix_len = old_chars[prefix_len..]
+        .iter()
+        .rev()
+        .zip(new_chars[prefix_len..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    // Ensure suffix doesn't overlap with prefix
+    let suffix_len = suffix_len.min(old_remaining).min(new_remaining);
+
+    // Calculate byte positions from character positions
+    let old_prefix_bytes: usize = old_chars[..prefix_len].iter().map(|c| c.len_utf8()).sum();
+    let old_suffix_bytes: usize = old_chars[old_chars.len() - suffix_len..]
+        .iter()
+        .map(|c| c.len_utf8())
+        .sum();
+    let new_prefix_bytes: usize = new_chars[..prefix_len].iter().map(|c| c.len_utf8()).sum();
+    let new_suffix_bytes: usize = new_chars[new_chars.len() - suffix_len..]
+        .iter()
+        .map(|c| c.len_utf8())
+        .sum();
+
+    let old_change_start = old_prefix_bytes;
+    let old_change_end = old_line.len() - old_suffix_bytes;
+    let new_change_start = new_prefix_bytes;
+    let new_change_end = new_line.len() - new_suffix_bytes;
+
+    let old_ranges = if old_change_end > old_change_start {
+        vec![(old_change_start, old_change_end)]
+    } else {
+        vec![]
+    };
+
+    let new_ranges = if new_change_end > new_change_start {
+        vec![(new_change_start, new_change_end)]
+    } else {
+        vec![]
+    };
+
+    (old_ranges, new_ranges)
+}
+
+/// Format diff content lines with appropriate colors and intra-line highlighting.
 ///
 /// # Arguments
 ///
@@ -410,35 +503,194 @@ pub fn format_edited_card_summary(
 ///
 /// A vector of `ContentLine` entries with colored diff lines.
 ///
-/// Colors:
-/// - Lines starting with '+': accent (green)
-/// - Lines starting with '-': error (red)
-/// - Lines starting with '@@': muted (hunk headers)
-/// - Other lines: default text (context)
+/// # Styling
+///
+/// - **Hunk headers (@@)**: Muted foreground color (cyan/gray)
+/// - **Added lines (+)**: Green background (theme.diff_add_bg) with text color
+/// - **Removed lines (-)**: Red background (theme.diff_remove_bg) with text color
+/// - **Context lines**: Default text styling
+///
+/// # Intra-line Highlighting
+///
+/// When consecutive removed (-) and added (+) lines are found (a "changed" pair),
+/// the specific characters that differ are highlighted with brighter backgrounds:
+/// - Changed chars in removed lines: theme.diff_remove_hl
+/// - Changed chars in added lines: theme.diff_add_hl
 pub fn format_diff_lines(diff_content: &str, theme: &Theme) -> Vec<ContentLine> {
-    let mut lines = Vec::new();
+    let raw_lines: Vec<&str> = diff_content.lines().collect();
+    let mut result = Vec::with_capacity(raw_lines.len());
 
-    for line in diff_content.lines() {
+    let mut i = 0;
+    while i < raw_lines.len() {
+        let line = raw_lines[i];
         let trimmed = line.trim_start();
-        let style = if trimmed.starts_with("@@") {
-            Some(Style::default().fg(theme.muted))
-        } else if trimmed.starts_with('+') {
-            Some(Style::default().fg(theme.accent))
-        } else if trimmed.starts_with('-') {
-            Some(Style::default().fg(theme.error))
-        } else {
-            None
-        };
 
-        lines.push(ContentLine {
-            text: line.to_string(),
-            style,
-            spans: Vec::new(),
-            is_stderr: false,
-        });
+        if trimmed.starts_with("@@") {
+            // Hunk header: muted foreground, no background
+            result.push(ContentLine {
+                text: line.to_string(),
+                style: Some(Style::default().fg(theme.muted)),
+                spans: Vec::new(),
+                is_stderr: false,
+            });
+            i += 1;
+        } else if trimmed.starts_with('-') && !trimmed.starts_with("---") {
+            // Check if this is part of a change pair (- followed by +)
+            // Look ahead for a matching + line
+            let next_idx = i + 1;
+            let has_matching_add = next_idx < raw_lines.len() && {
+                let next_trimmed = raw_lines[next_idx].trim_start();
+                next_trimmed.starts_with('+') && !next_trimmed.starts_with("+++")
+            };
+
+            if has_matching_add {
+                // This is a change pair - compute intra-line diff
+                let old_content = trimmed.strip_prefix('-').unwrap_or(trimmed);
+                let next_line = raw_lines[next_idx];
+                let new_content = next_line
+                    .trim_start()
+                    .strip_prefix('+')
+                    .unwrap_or(next_line.trim_start());
+
+                let (old_ranges, new_ranges) = compute_intraline_diff(old_content, new_content);
+
+                // Format the removed line with intra-line highlighting
+                // Use error foreground color AND diff_remove_bg background
+                result.push(format_diff_line_with_highlights(
+                    line,
+                    theme.error, // Semantic foreground color for removed lines
+                    theme.diff_remove_bg,
+                    theme.diff_remove_hl,
+                    &old_ranges,
+                    1, // offset for the '-' character
+                ));
+
+                // Format the added line with intra-line highlighting
+                // Use accent foreground color AND diff_add_bg background
+                result.push(format_diff_line_with_highlights(
+                    next_line,
+                    theme.accent, // Semantic foreground color for added lines
+                    theme.diff_add_bg,
+                    theme.diff_add_hl,
+                    &new_ranges,
+                    1, // offset for the '+' character
+                ));
+
+                i += 2; // Skip both lines
+            } else {
+                // Standalone removed line - use error foreground and diff_remove_bg background
+                result.push(ContentLine {
+                    text: line.to_string(),
+                    style: Some(Style::default().fg(theme.error).bg(theme.diff_remove_bg)),
+                    spans: Vec::new(),
+                    is_stderr: false,
+                });
+                i += 1;
+            }
+        } else if trimmed.starts_with('+') && !trimmed.starts_with("+++") {
+            // Standalone added line - use accent foreground and diff_add_bg background
+            result.push(ContentLine {
+                text: line.to_string(),
+                style: Some(Style::default().fg(theme.accent).bg(theme.diff_add_bg)),
+                spans: Vec::new(),
+                is_stderr: false,
+            });
+            i += 1;
+        } else {
+            // Context line or other (---, +++, etc.)
+            result.push(ContentLine {
+                text: line.to_string(),
+                style: None,
+                spans: Vec::new(),
+                is_stderr: false,
+            });
+            i += 1;
+        }
     }
 
-    lines
+    result
+}
+
+/// Format a diff line with intra-line character highlighting.
+///
+/// Creates a ContentLine with spans that apply different background colors
+/// to the changed portions of the line.
+///
+/// # Arguments
+///
+/// * `line` - The full line text (including the +/- prefix)
+/// * `fg_color` - The foreground text color
+/// * `bg_color` - The base background color for the line
+/// * `hl_color` - The highlight background color for changed characters
+/// * `highlight_ranges` - Byte ranges of characters to highlight (relative to content after prefix)
+/// * `prefix_offset` - Number of characters to skip (the +/- prefix)
+fn format_diff_line_with_highlights(
+    line: &str,
+    fg_color: ratatui::style::Color,
+    bg_color: ratatui::style::Color,
+    hl_color: ratatui::style::Color,
+    highlight_ranges: &[HighlightRange],
+    prefix_offset: usize,
+) -> ContentLine {
+    // Always use spans for paired change lines to maintain consistent rendering.
+    // Even if there are no highlights, we want the line structure to be the same.
+    // Build spans with highlights
+    let mut spans = Vec::new();
+    let base_style = Style::default().fg(fg_color).bg(bg_color);
+    let highlight_style = Style::default().fg(fg_color).bg(hl_color);
+
+    // Get the leading whitespace and prefix
+    let trimmed = line.trim_start();
+    let leading_ws = &line[..line.len() - trimmed.len()];
+
+    // Add leading whitespace with base style
+    if !leading_ws.is_empty() {
+        spans.push((leading_ws.to_string(), Some(base_style)));
+    }
+
+    // Add the +/- prefix with base style
+    if trimmed.len() >= prefix_offset {
+        let prefix = &trimmed[..prefix_offset];
+        spans.push((prefix.to_string(), Some(base_style)));
+
+        // Now handle the content after the prefix
+        let content = &trimmed[prefix_offset..];
+
+        // Adjust highlight ranges - they're relative to content after prefix
+        let mut last_end = 0;
+        for &(start, end) in highlight_ranges {
+            // Ensure ranges are within bounds
+            let start = start.min(content.len());
+            let end = end.min(content.len());
+
+            if start > last_end {
+                // Add unhighlighted portion
+                spans.push((content[last_end..start].to_string(), Some(base_style)));
+            }
+
+            if end > start {
+                // Add highlighted portion
+                spans.push((content[start..end].to_string(), Some(highlight_style)));
+            }
+
+            last_end = end;
+        }
+
+        // Add remaining unhighlighted content
+        if last_end < content.len() {
+            spans.push((content[last_end..].to_string(), Some(base_style)));
+        }
+    } else {
+        // Fallback: just add the trimmed content
+        spans.push((trimmed.to_string(), Some(base_style)));
+    }
+
+    ContentLine {
+        text: String::new(), // We use spans instead
+        style: None,
+        spans,
+        is_stderr: false,
+    }
 }
 
 /// Format a deleted card content.
@@ -824,24 +1076,248 @@ mod tests {
     }
 
     #[test]
-    fn test_format_diff_lines() {
-        let diff = "@@ -1,3 +1,4 @@\n context\n-removed\n+added";
+    fn test_format_diff_lines_basic() {
+        // Test basic diff formatting without paired lines (no intra-line highlighting)
+        let diff = "@@ -1,3 +1,4 @@\n context\n-removed\n context2\n+added";
         let theme = Theme::default();
         let lines = format_diff_lines(diff, &theme);
 
-        assert_eq!(lines.len(), 4);
+        assert_eq!(lines.len(), 5);
 
-        // Hunk header should be muted
+        // Hunk header should be muted foreground
         assert_eq!(lines[0].style.and_then(|s| s.fg), Some(theme.muted));
 
-        // Context line should have no special style
+        // Context lines should have no special style
         assert!(lines[1].style.is_none());
+        assert!(lines[3].style.is_none());
 
-        // Removed line should be error (red)
-        assert_eq!(lines[2].style.and_then(|s| s.fg), Some(theme.error));
+        // Removed line (standalone) should have error foreground AND red background
+        assert_eq!(
+            lines[2].style.and_then(|s| s.fg),
+            Some(theme.error),
+            "Removed line should have error (red) foreground"
+        );
+        assert_eq!(
+            lines[2].style.and_then(|s| s.bg),
+            Some(theme.diff_remove_bg),
+            "Removed line should have diff_remove_bg background"
+        );
 
-        // Added line should be accent (green)
-        assert_eq!(lines[3].style.and_then(|s| s.fg), Some(theme.accent));
+        // Added line (standalone) should have accent foreground AND green background
+        assert_eq!(
+            lines[4].style.and_then(|s| s.fg),
+            Some(theme.accent),
+            "Added line should have accent (green) foreground"
+        );
+        assert_eq!(
+            lines[4].style.and_then(|s| s.bg),
+            Some(theme.diff_add_bg),
+            "Added line should have diff_add_bg background"
+        );
+    }
+
+    /// Verifies diff shows "@@ -15,7 +15,10 @@" header with muted styling.
+    ///
+    /// This is a verification requirement from the M4 spec:
+    /// test_diff_hunk_header_format
+    #[test]
+    fn test_diff_hunk_header_format() {
+        let diff = "@@ -15,7 +15,10 @@\n fn main() {\n-    old_code();\n+    new_code();";
+        let theme = Theme::default();
+        let lines = format_diff_lines(diff, &theme);
+
+        // First line should be the hunk header
+        assert!(!lines.is_empty(), "Should have at least one line");
+        assert!(
+            lines[0].text.contains("@@ -15,7 +15,10 @@"),
+            "First line should contain the hunk header, got: {}",
+            lines[0].text
+        );
+
+        // Hunk header should have muted foreground color (cyan/gray)
+        let hunk_style = lines[0].style;
+        assert!(hunk_style.is_some(), "Hunk header should have a style");
+        assert_eq!(
+            hunk_style.and_then(|s| s.fg),
+            Some(theme.muted),
+            "Hunk header should use muted foreground color"
+        );
+
+        // Hunk header should NOT have a background color
+        assert!(
+            hunk_style.and_then(|s| s.bg).is_none(),
+            "Hunk header should not have a background color"
+        );
+    }
+
+    /// Verifies added lines have green bg and accent fg, removed have red bg and error fg.
+    ///
+    /// This is a verification requirement from the M4 spec:
+    /// test_diff_line_background_colors
+    #[test]
+    fn test_diff_line_background_colors() {
+        // Use non-paired lines to test simple background coloring
+        let diff = "@@ -1,2 +1,2 @@\n context\n-removed line\n context2\n+added line";
+        let theme = Theme::default();
+        let lines = format_diff_lines(diff, &theme);
+
+        // Find the removed line
+        let removed_line = lines
+            .iter()
+            .find(|l| l.text.contains("removed"))
+            .expect("Should find removed line");
+
+        // Removed line should have error foreground AND diff_remove_bg background
+        assert_eq!(
+            removed_line.style.and_then(|s| s.fg),
+            Some(theme.error),
+            "Removed line should have error (red) foreground"
+        );
+        assert_eq!(
+            removed_line.style.and_then(|s| s.bg),
+            Some(theme.diff_remove_bg),
+            "Removed line should have diff_remove_bg (red) background: rgb(60, 25, 35)"
+        );
+
+        // Find the added line
+        let added_line = lines
+            .iter()
+            .find(|l| l.text.contains("added"))
+            .expect("Should find added line");
+
+        // Added line should have accent foreground AND diff_add_bg background
+        assert_eq!(
+            added_line.style.and_then(|s| s.fg),
+            Some(theme.accent),
+            "Added line should have accent (green) foreground"
+        );
+        assert_eq!(
+            added_line.style.and_then(|s| s.bg),
+            Some(theme.diff_add_bg),
+            "Added line should have diff_add_bg (green) background: rgb(25, 50, 35)"
+        );
+
+        // Context lines should have no background
+        let context_line = lines.iter().find(|l| l.text.contains("context")).unwrap();
+        assert!(
+            context_line.style.is_none() || context_line.style.and_then(|s| s.bg).is_none(),
+            "Context line should not have a background color"
+        );
+    }
+
+    /// Verifies changed characters have brighter background in paired +/- lines.
+    ///
+    /// This is a verification requirement from the M4 spec:
+    /// test_diff_intraline_highlight_ranges
+    #[test]
+    fn test_diff_intraline_highlight_ranges() {
+        // Create a diff with a change pair (- followed immediately by +)
+        let diff = "@@ -1,2 +1,2 @@\n-    println!(\"Hello\");\n+    println!(\"Hello, World!\");";
+        let theme = Theme::default();
+        let lines = format_diff_lines(diff, &theme);
+
+        assert_eq!(lines.len(), 3, "Should have hunk header + 2 changed lines");
+
+        // The removed and added lines should use spans for intra-line highlighting
+        let removed_line = &lines[1];
+        let added_line = &lines[2];
+
+        // Both should have spans (because they form a change pair)
+        assert!(
+            removed_line.has_spans(),
+            "Removed line in change pair should have spans for intra-line highlighting"
+        );
+        assert!(
+            added_line.has_spans(),
+            "Added line in change pair should have spans for intra-line highlighting"
+        );
+
+        // Check that the added line has a span with the brighter highlight color
+        // The changed part is ", World!" which should be highlighted
+        let has_add_highlight = added_line.spans.iter().any(|(_, style)| {
+            style.map_or(false, |s| s.bg == Some(theme.diff_add_hl))
+        });
+        assert!(
+            has_add_highlight,
+            "Added line should have spans with diff_add_hl (brighter green) background: rgb(40, 80, 55)"
+        );
+
+        // Check that the added line uses accent foreground color
+        let has_add_fg = added_line.spans.iter().any(|(_, style)| {
+            style.map_or(false, |s| s.fg == Some(theme.accent))
+        });
+        assert!(
+            has_add_fg,
+            "Added line should have spans with accent (green) foreground color"
+        );
+
+        // Check that the removed line has base background (no highlight since "Hello" wasn't changed)
+        let has_remove_base = removed_line.spans.iter().any(|(_, style)| {
+            style.map_or(false, |s| s.bg == Some(theme.diff_remove_bg))
+        });
+        assert!(
+            has_remove_base,
+            "Removed line should have spans with diff_remove_bg (red) background"
+        );
+
+        // Check that the removed line uses error foreground color
+        let has_remove_fg = removed_line.spans.iter().any(|(_, style)| {
+            style.map_or(false, |s| s.fg == Some(theme.error))
+        });
+        assert!(
+            has_remove_fg,
+            "Removed line should have spans with error (red) foreground color"
+        );
+    }
+
+    /// Test the compute_intraline_diff function directly.
+    #[test]
+    fn test_compute_intraline_diff() {
+        // Test case 1: Simple suffix addition
+        let (old_ranges, new_ranges) = compute_intraline_diff("Hello", "Hello, World!");
+        assert!(
+            old_ranges.is_empty(),
+            "Old line 'Hello' should have no changed ranges"
+        );
+        assert_eq!(
+            new_ranges,
+            vec![(5, 13)],
+            "New line 'Hello, World!' should highlight ', World!'"
+        );
+
+        // Test case 2: Middle change
+        let (old_ranges, new_ranges) = compute_intraline_diff("foo bar baz", "foo qux baz");
+        assert_eq!(old_ranges, vec![(4, 7)], "Should highlight 'bar' in old");
+        assert_eq!(new_ranges, vec![(4, 7)], "Should highlight 'qux' in new");
+
+        // Test case 3: Identical strings
+        let (old_ranges, new_ranges) = compute_intraline_diff("same", "same");
+        assert!(old_ranges.is_empty(), "Identical strings should have no ranges");
+        assert!(new_ranges.is_empty(), "Identical strings should have no ranges");
+
+        // Test case 4: Complete replacement
+        let (old_ranges, new_ranges) = compute_intraline_diff("old", "new");
+        assert_eq!(old_ranges, vec![(0, 3)], "Should highlight entire old string");
+        assert_eq!(new_ranges, vec![(0, 3)], "Should highlight entire new string");
+
+        // Test case 5: Prefix change
+        let (old_ranges, new_ranges) = compute_intraline_diff("abc_suffix", "xyz_suffix");
+        assert_eq!(old_ranges, vec![(0, 3)], "Should highlight 'abc' prefix");
+        assert_eq!(new_ranges, vec![(0, 3)], "Should highlight 'xyz' prefix");
+    }
+
+    /// Test that Unicode characters are handled correctly in intra-line diff.
+    #[test]
+    fn test_compute_intraline_diff_unicode() {
+        // Test with Unicode characters
+        let (old_ranges, new_ranges) = compute_intraline_diff("Hello 世界", "Hello 世界!");
+        assert!(old_ranges.is_empty(), "Old line should have no changes");
+        // "!" is added at the end, after "世界" which is 6 bytes (2 chars × 3 bytes each)
+        assert_eq!(
+            new_ranges,
+            vec![(12, 13)], // "Hello " (6) + "世界" (6) = 12, then "!" (1)
+            "Should highlight the added '!' character"
+        );
     }
 
     #[test]
