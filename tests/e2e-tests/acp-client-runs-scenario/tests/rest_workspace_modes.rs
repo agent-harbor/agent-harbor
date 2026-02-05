@@ -102,6 +102,13 @@ fn init_git_repo(path: &Path) -> Result<()> {
         .output()
         .context("Failed to configure git name")?;
 
+    // Disable GPG signing to avoid failures when global config has commit.gpgsign=true
+    Command::new("git")
+        .args(["config", "commit.gpgsign", "false"])
+        .current_dir(path)
+        .output()
+        .context("Failed to disable GPG signing")?;
+
     // Create initial commit
     std::fs::write(path.join("README.md"), "# Test Repository\n")?;
     Command::new("git")
