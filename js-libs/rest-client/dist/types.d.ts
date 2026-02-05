@@ -217,7 +217,7 @@ export interface SessionsListResponse {
  *
  * Events are emitted via SSE as the session progresses.
  */
-export type SessionEvent = StatusEvent | LogEvent | ProgressEvent | ThinkingEvent | ToolExecutionEvent | FileEditEvent;
+export type SessionEvent = StatusEvent | LogEvent | ProgressEvent | ThinkingEvent | ToolExecutionEvent | FileEditEvent | SessionFileReadEvent | SessionUserInputEvent | SessionPlanEvent | SessionTurnCompleteEvent | SessionDiffEvent;
 /**
  * Event indicating a session status change.
  */
@@ -289,6 +289,12 @@ export interface ToolExecutionEvent {
     tool_status?: string;
     /** Last line of output (for streaming) */
     last_line?: string;
+    /** Exit code (for shell commands, typically 0-255) */
+    exit_code?: number;
+    /** Output metrics (bytes, lines, tokens, stderr_bytes) */
+    output_metrics?: OutputMetrics;
+    /** Pipeline stages for shell command pipelines */
+    pipeline_stages?: PipelineStage[];
     /** ISO 8601 timestamp */
     ts: string;
 }
@@ -313,9 +319,211 @@ export interface FileEditEvent {
     ts: string;
 }
 /**
+ * File read event.
+ *
+ * Emitted when the agent reads a file.
+ */
+export interface SessionFileReadEvent {
+    type: 'file_read';
+    /** Session ID this event belongs to */
+    sessionId: string;
+    /** Path to the file being read */
+    file_path: string;
+    /** Starting line number (1-indexed, optional) */
+    start_line?: number;
+    /** Ending line number (1-indexed, optional) */
+    end_line?: number;
+    /** ISO 8601 timestamp */
+    ts: string;
+}
+/**
+ * User input event.
+ *
+ * Emitted when a user provides input during a session ("YOU WROTE" / "YOU SAID" cards).
+ */
+export interface SessionUserInputEvent {
+    type: 'user_input';
+    /** Session ID this event belongs to */
+    sessionId: string;
+    /** User input content */
+    content: string;
+    /** Input type: 'text' or 'audio' */
+    input_type: 'text' | 'audio';
+    /** User identifier (for collaborative sessions) */
+    user_id?: string;
+    /** User display name (for collaborative sessions) */
+    user_name?: string;
+    /** ISO 8601 timestamp */
+    ts: string;
+}
+/**
+ * Priority level for plan entries.
+ */
+export type PlanPriority = 'high' | 'medium' | 'low';
+/**
+ * Status for plan entries.
+ */
+export type PlanStatus = 'pending' | 'in_progress' | 'completed';
+/**
+ * A single entry in an agent plan.
+ */
+export interface SessionPlanEntry {
+    /** Entry content/description */
+    content: string;
+    /** Priority: 'high', 'medium', 'low' */
+    priority: PlanPriority;
+    /** Status: 'pending', 'in_progress', 'completed' */
+    status: PlanStatus;
+}
+/**
+ * Agent plan update event.
+ *
+ * Emitted when the agent creates or updates a plan.
+ */
+export interface SessionPlanEvent {
+    type: 'plan';
+    /** Session ID this event belongs to */
+    sessionId: string;
+    /** Plan entries */
+    entries: SessionPlanEntry[];
+    /** Whether this is an update to an existing plan (vs initial plan) */
+    is_update: boolean;
+    /** ISO 8601 timestamp */
+    ts: string;
+}
+/**
+ * LLM turn completion event.
+ *
+ * Emitted when the LLM finishes responding to a prompt. Carries the stop reason
+ * and token usage metrics from the LLM API response.
+ */
+export interface SessionTurnCompleteEvent {
+    type: 'turn_complete';
+    /** Session ID this event belongs to */
+    sessionId: string;
+    /**
+     * Why the LLM stopped generating.
+     * Common values: 'end_turn', 'tool_use', 'max_tokens', 'stop_sequence'
+     */
+    stop_reason: string;
+    /** Input tokens consumed for this turn (from LLM API response) */
+    input_tokens: number;
+    /** Output tokens generated for this turn (from LLM API response) */
+    output_tokens: number;
+    /** ISO 8601 timestamp */
+    ts: string;
+}
+/**
+ * Diff event emitted after automatic snapshotting.
+ *
+ * Contains the old and new text of a file that was modified.
+ * Large diffs may be truncated with head/tail fragments.
+ */
+export interface SessionDiffEvent {
+    type: 'diff';
+    /** Session ID this event belongs to */
+    sessionId: string;
+    /** Absolute or workspace-relative path to the file */
+    path: string;
+    /** Optional tool execution identifier associated with the diff */
+    tool_execution_id?: string;
+    /** Full previous text when payload is small enough */
+    old_text?: string;
+    /** Full new text when payload is small enough */
+    new_text?: string;
+    /** Leading context when diff is truncated */
+    old_text_head?: string;
+    /** Trailing context when diff is truncated */
+    old_text_tail?: string;
+    /** Leading context for new text when truncated */
+    new_text_head?: string;
+    /** Trailing context for new text when truncated */
+    new_text_tail?: string;
+    /** Whether the diff payload was truncated */
+    truncated?: boolean;
+    /** URL where the complete diff can be fetched */
+    full_diff_url?: string;
+    /** ISO 8601 timestamp */
+    ts: string;
+}
+/**
+ * Output metrics for tool results.
+ *
+ * Contains metrics about the output produced by a tool execution.
+ */
+export interface OutputMetrics {
+    /** Output size in bytes */
+    bytes: number;
+    /** Number of lines in output */
+    lines: number;
+    /** Token count (for LLM context tracking, 0 if not tracked) */
+    tokens: number;
+    /** Stderr bytes (subset of total bytes, 0 if not tracked) */
+    stderr_bytes: number;
+}
+/**
+ * Pipeline stage information for shell command pipelines.
+ *
+ * Each stage represents a command in a piped shell command (e.g., grep | awk | sort).
+ */
+export interface PipelineStage {
+    /** Command name (e.g., 'grep', 'awk', 'sort') */
+    command: string;
+    /** Exit code for this stage (null if skipped) */
+    exit_code: number | null;
+    /** Output bytes from this stage */
+    output_bytes: number;
+    /** Whether this stage was skipped (previous stage failed) */
+    skipped: boolean;
+}
+/**
  * Handler function for session events.
  */
 export type SessionEventHandler = (event: SessionEvent) => void;
+/**
+ * Type guard for StatusEvent.
+ */
+export declare const isStatusEvent: (e: SessionEvent) => e is StatusEvent;
+/**
+ * Type guard for LogEvent.
+ */
+export declare const isLogEvent: (e: SessionEvent) => e is LogEvent;
+/**
+ * Type guard for ProgressEvent.
+ */
+export declare const isProgressEvent: (e: SessionEvent) => e is ProgressEvent;
+/**
+ * Type guard for ThinkingEvent.
+ */
+export declare const isThinkingEvent: (e: SessionEvent) => e is ThinkingEvent;
+/**
+ * Type guard for ToolExecutionEvent.
+ */
+export declare const isToolExecutionEvent: (e: SessionEvent) => e is ToolExecutionEvent;
+/**
+ * Type guard for FileEditEvent.
+ */
+export declare const isFileEditEvent: (e: SessionEvent) => e is FileEditEvent;
+/**
+ * Type guard for SessionFileReadEvent.
+ */
+export declare const isFileReadEvent: (e: SessionEvent) => e is SessionFileReadEvent;
+/**
+ * Type guard for SessionUserInputEvent.
+ */
+export declare const isUserInputEvent: (e: SessionEvent) => e is SessionUserInputEvent;
+/**
+ * Type guard for SessionPlanEvent.
+ */
+export declare const isPlanEvent: (e: SessionEvent) => e is SessionPlanEvent;
+/**
+ * Type guard for SessionTurnCompleteEvent.
+ */
+export declare const isTurnCompleteEvent: (e: SessionEvent) => e is SessionTurnCompleteEvent;
+/**
+ * Type guard for SessionDiffEvent.
+ */
+export declare const isDiffEvent: (e: SessionEvent) => e is SessionDiffEvent;
 /**
  * A single log entry.
  */
