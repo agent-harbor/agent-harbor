@@ -537,6 +537,17 @@ step_code_sign() {
   # Sign nested bundles and executables first, then the containing bundle.
   # Reference: https://developer.apple.com/library/archive/technotes/tn2206/_index.html
 
+  # Determine timestamp flag based on signing mode.
+  # Timestamps are required for notarization (Developer ID) but optional for development.
+  # Skipping timestamps for dev builds avoids intermittent failures when Apple's
+  # timestamp server is slow or unreachable.
+  local timestamp_flag=""
+  if [[ "$IS_DEVELOPER_ID" == true ]]; then
+    timestamp_flag="--timestamp"
+  else
+    echo "  (Skipping timestamps for development build)"
+  fi
+
   # Step 1: Sign CLI binaries in Resources/cli/
   # These are standalone executables that need hardened runtime for notarization.
   echo "Signing CLI binaries..."
@@ -544,7 +555,7 @@ step_code_sign() {
     if [[ -f "$binary" && -x "$binary" ]]; then
       echo "  Signing: $(basename "$binary")"
       codesign --force --sign "$SIGN_IDENTITY" \
-        --timestamp \
+        $timestamp_flag \
         --options runtime \
         "$binary"
 
@@ -563,7 +574,7 @@ step_code_sign() {
     find "$APP_BUNDLE/Contents/Frameworks" -type f \( -name "*.dylib" -o -name "*.framework" \) | while read -r framework; do
       echo "  Signing: $(basename "$framework")"
       codesign --force --sign "$SIGN_IDENTITY" \
-        --timestamp \
+        $timestamp_flag \
         --options runtime \
         "$framework"
     done
@@ -574,7 +585,7 @@ step_code_sign() {
   echo "Signing FSKit extension..."
   codesign --force --sign "$SIGN_IDENTITY" \
     --entitlements "$FSKIT_ENTITLEMENTS" \
-    --timestamp \
+    $timestamp_flag \
     --options runtime \
     "$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex"
 
@@ -590,7 +601,7 @@ step_code_sign() {
   echo "Signing host application..."
   codesign --force --sign "$SIGN_IDENTITY" \
     --entitlements "$HOST_ENTITLEMENTS" \
-    --timestamp \
+    $timestamp_flag \
     --options runtime \
     "$APP_BUNDLE"
 
