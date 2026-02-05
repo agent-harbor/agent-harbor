@@ -36,6 +36,10 @@
 #                               For CI/prod: "Developer ID Application: Company (TEAMID)"
 #   APPLE_DEVELOPMENT_TEAM      Apple Developer Team ID (default: 22N368X833)
 #   WEBUI_EMBED_DIR             Override webui assets directory
+#   PROVISION_PROFILE_APP       Path to host app provisioning profile (.provisionprofile)
+#                               If set, embeds at Contents/embedded.provisionprofile
+#   PROVISION_PROFILE_EXTENSION Path to FSKit extension provisioning profile (.provisionprofile)
+#                               If set, embeds at Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile
 #
 # Signing Modes:
 #   - Apple Development: Used for local development (requires SIP disabled for FSKit)
@@ -67,6 +71,10 @@ OUTPUT_DIR=""
 
 # Apple team configuration (from Justfile)
 APPLE_DEVELOPMENT_TEAM="${APPLE_DEVELOPMENT_TEAM:-22N368X833}"
+
+# Provisioning profile paths (optional - for production builds)
+PROVISION_PROFILE_APP="${PROVISION_PROFILE_APP:-}"
+PROVISION_PROFILE_EXTENSION="${PROVISION_PROFILE_EXTENSION:-}"
 
 # Color output helpers
 red() { printf "\033[0;31m%s\033[0m\n" "$*"; }
@@ -456,7 +464,70 @@ step_assemble_bundle() {
     -e 's/\$(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
     "$INFO_PLIST_TEMPLATE" >"$APP_BUNDLE/Contents/Info.plist"
 
+  # Embed provisioning profiles if provided
+  # For production distribution, provisioning profiles must be embedded at specific
+  # locations within the bundle. These profiles link the code signing identity to
+  # the entitlements approved by Apple.
+  # Reference: https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles
+  embed_provisioning_profiles
+
   green "  App bundle assembled successfully"
+}
+
+# -----------------------------------------------------------------------------
+# Provisioning Profile Embedding
+# -----------------------------------------------------------------------------
+
+# Embed provisioning profiles into the app bundle if provided via environment variables.
+# This is required for production distribution with Developer ID when using restricted
+# entitlements like system-extension.install or fskit.fsmodule.
+#
+# The profiles must be placed at:
+#   - Host app: Contents/embedded.provisionprofile
+#   - Extension: Contents/Extensions/<name>.appex/Contents/embedded.provisionprofile
+#
+# If profiles are not provided, this function does nothing (for development builds).
+embed_provisioning_profiles() {
+  local embedded_any=false
+
+  # Embed host app provisioning profile
+  if [[ -n "$PROVISION_PROFILE_APP" ]]; then
+    if [[ -f "$PROVISION_PROFILE_APP" ]]; then
+      echo "Embedding host app provisioning profile..."
+      cp "$PROVISION_PROFILE_APP" "$APP_BUNDLE/Contents/embedded.provisionprofile"
+      embedded_any=true
+      green "  Embedded: Contents/embedded.provisionprofile"
+    else
+      yellow "Warning: PROVISION_PROFILE_APP set but file not found: $PROVISION_PROFILE_APP"
+    fi
+  fi
+
+  # Embed extension provisioning profile
+  if [[ -n "$PROVISION_PROFILE_EXTENSION" ]]; then
+    if [[ -f "$PROVISION_PROFILE_EXTENSION" ]]; then
+      echo "Embedding FSKit extension provisioning profile..."
+      local ext_contents="$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex/Contents"
+      if [[ -d "$ext_contents" ]]; then
+        cp "$PROVISION_PROFILE_EXTENSION" "$ext_contents/embedded.provisionprofile"
+        embedded_any=true
+        green "  Embedded: Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile"
+      else
+        yellow "Warning: Extension Contents directory not found: $ext_contents"
+      fi
+    else
+      yellow "Warning: PROVISION_PROFILE_EXTENSION set but file not found: $PROVISION_PROFILE_EXTENSION"
+    fi
+  fi
+
+  # Informational message for development builds
+  if [[ "$embedded_any" == false ]]; then
+    if [[ "$IS_DEVELOPER_ID" == true ]]; then
+      yellow "  Note: No provisioning profiles embedded."
+      yellow "        For production distribution, set PROVISION_PROFILE_APP and PROVISION_PROFILE_EXTENSION."
+    else
+      echo "  Skipping provisioning profiles (development build)"
+    fi
+  fi
 }
 
 step_code_sign() {
@@ -572,11 +643,20 @@ print_summary() {
   echo "  Contents/Extensions/AgentFSKitExtension.appex"
   echo "  Contents/Resources/cli/ah"
   echo "  Contents/Resources/cli/ah-fs-snapshots-daemon"
+
+  # Show provisioning profile status
+  if [[ -f "$APP_BUNDLE/Contents/embedded.provisionprofile" ]]; then
+    echo "  Contents/embedded.provisionprofile"
+  fi
+  if [[ -f "$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile" ]]; then
+    echo "  Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile"
+  fi
+
   echo ""
   echo "Next steps:"
   echo "  - Test locally:  open '$APP_BUNDLE'"
   echo "  - Install:       cp -R '$APP_BUNDLE' /Applications/"
-  echo "  - Verify:        ./scripts/verify-macos-bundle.sh '$APP_BUNDLE'"
+  echo "  - Verify:        ./scripts/verify-macos-signing.sh '$APP_BUNDLE'"
   echo ""
 }
 
