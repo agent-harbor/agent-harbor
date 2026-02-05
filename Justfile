@@ -1684,6 +1684,30 @@ electron-test-headed: electron-build-webui
     @echo "Running Playwright tests in headed mode..."
     yarn workspace agent-harbor-gui run test:headed
 
+# Test Electron GUI unit tests only (fast, no WebUI build needed)
+# This runs adapter tests, RPC tests, and other unit tests without launching Electron
+electron-test-unit:
+    @echo "Building Electron app for unit testing..."
+    yarn workspace agent-harbor-gui run build:dev
+    @echo "Running unit tests..."
+    yarn workspace agent-harbor-gui playwright test --project=unit
+
+# Test Electron GUI integration tests only (requires WebUI mock server)
+# This launches the full Electron app with a mock WebUI server
+electron-test-integration: electron-build-webui
+    @echo "Building Electron app for integration testing..."
+    yarn workspace agent-harbor-gui run build:dev
+    @echo "Running integration tests (Electron + mock server)..."
+    yarn workspace agent-harbor-gui playwright test --project=electron
+
+# Run all Electron GUI tests (unit + integration)
+# Use this in CI or for complete test coverage
+electron-test-all: electron-build-webui
+    @echo "Building Electron app for testing..."
+    yarn workspace agent-harbor-gui run build:dev
+    @echo "Running all Electron tests (unit + integration)..."
+    yarn workspace agent-harbor-gui playwright test --project=unit --project=electron
+
 # Run all Electron GUI checks (lint, type-check)
 electron-check:
     just electron-lint
@@ -1710,6 +1734,30 @@ manual-test-electron:
     @# Launch Electron via helper script that resolves binary path through PnP
     @trap 'kill %1' EXIT; \
       target/debug/mock_server --bind 127.0.0.1:3001 --cors & \
+      sleep 2 && \
+      cd electron-app && yarn node scripts/launch-electron.mjs dist-electron/index.js
+
+# Production-like test: Build full stack and launch Electron with `ah webui`
+# This is the intended production architecture:
+#   1. Build WebUI CSR (static files embedded into `ah` binary)
+#   2. Build `ah` CLI with embedded webui assets
+#   3. Build Electron app
+#   4. Launch `ah webui` (real REST API + embedded webui) as backend
+#   5. Launch Electron pointing to `ah webui`
+manual-test-electron-production:
+    @echo "🔨 Building WebUI CSR static files..."
+    just webui-build-csr
+    @echo "🏗️  Building ah CLI with embedded webui..."
+    cargo build -p ah-cli --release
+    @echo "🔨 Building Electron app..."
+    cd electron-app && yarn build:dev
+    @echo "🚀 Starting ah webui and Electron..."
+    @echo "   Backend: ah webui (real REST API + embedded webui)"
+    @echo "   URL: http://localhost:3001"
+    @echo "   Press Ctrl+C to stop"
+    @echo ""
+    @trap 'kill %1' EXIT; \
+      target/release/ah webui --host 127.0.0.1 --port 3001 & \
       sleep 2 && \
       cd electron-app && yarn node scripts/launch-electron.mjs dist-electron/index.js
 

@@ -99,11 +99,15 @@ export class ApiClient {
       // Legacy constructor: just baseUrl
       this.baseUrl = options.replace(/\/$/, '');
       this.headers = {};
-      this.fetchFn = fetch;
+      // Use arrow function wrapper to avoid "Illegal invocation" errors
+      // that occur when fetch loses its window context
+      this.fetchFn = (...args: Parameters<typeof fetch>) => fetch(...args);
     } else {
       this.baseUrl = options.baseUrl.replace(/\/$/, '');
       this.headers = options.headers ?? {};
-      this.fetchFn = options.fetch ?? fetch;
+      // Wrap custom fetch or default fetch to preserve context
+      const baseFetch = options.fetch ?? fetch;
+      this.fetchFn = (...args: Parameters<typeof fetch>) => baseFetch(...args);
     }
   }
 

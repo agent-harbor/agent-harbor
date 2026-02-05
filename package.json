@@ -3,6 +3,7 @@
   "private": true,
   "workspaces": {
     "packages": [
+      "electron-app",
       "webui/app",
       "webui/shared",
       "webui/mock-server",

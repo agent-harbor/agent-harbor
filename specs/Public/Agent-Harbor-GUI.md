@@ -13,6 +13,154 @@ The Agent Harbor GUI (AH GUI) is a cross-platform Electron application that prov
 - Manages port conflicts and service discovery
 - Provides graceful error handling for WebUI failures
 
+#### Implementation Details
+
+##### Port Allocation Strategy
+
+The GUI uses dynamic port allocation to avoid conflicts with other services:
+
+1. **Port Selection**: On startup, allocate a random port in the ephemeral range (49152-65535)
+2. **Port Persistence**: Store the allocated port in memory for the session duration
+3. **Conflict Handling**: If port allocation fails, retry with a different random port (max 5 attempts)
+4. **Environment Override**: Support `AH_WEBUI_PORT` environment variable for development/testing
+
+```typescript
+// Port allocation pseudocode
+const MIN_PORT = 49152;
+const MAX_PORT = 65535;
+
+function allocatePort(): number {
+  return MIN_PORT + Math.floor(Math.random() * (MAX_PORT - MIN_PORT));
+}
+```
+
+##### Process Spawning
+
+The main Electron process spawns `ah webui` as a child process:
+
+1. **Binary Resolution**:
+   - **Bundled**: Look for `ah` in `Contents/Resources/cli/` (macOS), `resources/cli/` (Windows/Linux)
+   - **PATH Fallback**: If bundled binary not found, try `ah` from system PATH
+   - **Development**: Use `AH_CLI_PATH` environment variable if set
+
+2. **Spawn Arguments**:
+
+   ```bash
+   ah webui --port <allocated-port> --host 127.0.0.1
+   ```
+
+3. **Environment Variables**:
+   - Inherit parent environment
+   - Set `AH_GUI_PARENT_PID` to allow CLI to detect GUI context
+   - Set `AH_LOG_FORMAT=json` for structured log parsing
+
+4. **Output Handling**:
+   - Capture stdout/stderr for logging
+   - Parse JSON log lines for status updates
+   - Buffer output for crash diagnostics
+
+##### Health Checking and Readiness Detection
+
+The GUI must wait for `ah webui` to be ready before loading the BrowserWindow:
+
+1. **Readiness Signal** (preferred): The `ah webui` process outputs a JSON log line when ready:
+
+   ```json
+   { "level": "info", "msg": "Server ready", "port": 54321, "url": "http://127.0.0.1:54321" }
+   ```
+
+2. **HTTP Health Check** (fallback): Poll the health endpoint until ready:
+
+   ```
+   GET http://127.0.0.1:<port>/api/health
+   ```
+
+   - Poll interval: 100ms
+   - Timeout: 10 seconds
+   - Expected response: HTTP 200
+
+3. **Startup Sequence**:
+   ```
+   [Main Process]                    [ah webui subprocess]
+        |                                    |
+        |--spawn("ah webui --port X")------->|
+        |                                    |
+        |<---stdout: "Server ready"----------|
+        |                                    |
+        |--BrowserWindow.loadURL()---------->|
+        |                                    |
+   ```
+
+##### Graceful Shutdown Sequence
+
+When the Electron app closes, it must cleanly terminate the webui subprocess:
+
+1. **Normal Shutdown** (user closes window):
+   - Send SIGTERM to subprocess
+   - Wait up to 5 seconds for graceful exit
+   - If still running, send SIGKILL
+
+2. **Crash Recovery** (subprocess dies unexpectedly):
+   - Detect via `exit` event on ChildProcess
+   - Show error UI with restart option
+   - Log crash details for diagnostics
+
+3. **App Quit Coordination**:
+   ```typescript
+   app.on('before-quit', async () => {
+     if (webuiProcess) {
+       webuiProcess.kill('SIGTERM');
+       await waitForExit(webuiProcess, 5000);
+     }
+   });
+   ```
+
+##### Error Recovery and Restart
+
+The GUI implements automatic recovery for transient failures:
+
+1. **Subprocess Crash**:
+   - If crash occurs within 10 seconds of start: show error, don't auto-restart
+   - If crash occurs after stable operation: auto-restart with exponential backoff
+   - Maximum 3 restart attempts before showing persistent error
+
+2. **Health Check Failure**:
+   - If subprocess is running but not responding: restart subprocess
+   - If subprocess exits during health check: treat as crash
+
+3. **User Recovery Options**:
+   - "Restart WebUI" button in error UI
+   - "Open in Browser" fallback (launches system browser to localhost URL)
+   - "Show Logs" to display subprocess output
+
+##### IPC Communication
+
+The main process tracks webui status and exposes it to the renderer:
+
+**Main → Renderer Events**:
+
+- `webui-status-update`: Emitted when webui state changes
+  ```typescript
+  { status: 'starting' | 'ready' | 'error' | 'stopped', port?: number, error?: string }
+  ```
+
+**Renderer → Main Requests**:
+
+- `webui-restart`: Request webui subprocess restart
+- `webui-status-request`: Request current webui status
+
+##### Configuration Options
+
+GUI-specific webui settings (stored in electron-store):
+
+| Setting                    | Type    | Default | Description                             |
+| -------------------------- | ------- | ------- | --------------------------------------- |
+| `webui.autoStart`          | boolean | true    | Start webui automatically on app launch |
+| `webui.port`               | number  | null    | Fixed port (null = random)              |
+| `webui.startupTimeout`     | number  | 10000   | Max ms to wait for webui ready          |
+| `webui.restartOnCrash`     | boolean | true    | Auto-restart on unexpected exit         |
+| `webui.maxRestartAttempts` | number  | 3       | Max restart attempts before giving up   |
+
 ### Window Management
 
 - **Single Window Mode**: Embeds WebUI in a single Electron window with native window controls
@@ -172,6 +320,61 @@ The GUI integrates with the layered configuration system defined in [Configurati
 - Installation troubleshooting guides
 - Configuration validation with helpful error messages
 - Links to documentation for common issues
+
+## Testing Infrastructure
+
+### Mock Server for Integration Tests
+
+Integration tests require a mock server that simulates the `ah webui` backend without needing the full Rust toolchain.
+
+**Mock Server Requirements**:
+
+- Serves static files from the WebUI CSR build (`webui/app/dist/client/`)
+- Provides `/api/health` endpoint returning `{ "status": "ok" }`
+- Runs on configurable port (default: 3001)
+- Supports `QUIET_MODE` environment variable to suppress output
+
+**Location**: `webui/mock-server/`
+
+**Test Modes**:
+
+1. **Unit Tests** (`src/**/__tests__/*.test.ts`):
+   - Test individual modules in isolation
+   - No Electron runtime required
+   - Run with `yarn test --project=unit`
+
+2. **Integration Tests** (`tests/*.spec.ts`):
+   - Test full Electron app with mock webui
+   - Require mock server running
+   - Run with `yarn test --project=electron`
+
+3. **Live Tests** (`**/live-*.test.ts`):
+   - Test against real external services
+   - Require manual setup (API keys, logins)
+   - Run with `yarn test:live`
+
+### Test Lifecycle
+
+```
+[pretest]
+    |
+    v
+Build Electron app (vite build, copy native addon)
+    |
+    v
+[test:electron]
+    |
+    v
+Start mock server --> Wait for /health --> Launch Electron --> Run specs --> Kill mock server
+```
+
+### CI Integration
+
+Tests run in GitHub Actions with:
+
+- Xvfb for headless display (Linux)
+- Node.js 22.x
+- Playwright browsers installed via Nix
 
 ## Integration with Existing Specs
 
