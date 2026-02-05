@@ -6,9 +6,29 @@
 use crate::ServerResult;
 use ah_rest_api_contract::{AgentCapability, Executor, RuntimeCapability, RuntimeType};
 use axum::Json;
+use serde::Serialize;
+
+/// Response wrapper for list endpoints to match client expectations.
+/// The TypeScript client expects all list endpoints to return `{ items: [...] }` structure.
+#[derive(Serialize)]
+pub struct AgentsListResponse {
+    pub items: Vec<AgentCapability>,
+}
+
+/// Response wrapper for runtimes list endpoint
+#[derive(Serialize)]
+pub struct RuntimesListResponse {
+    pub items: Vec<RuntimeCapability>,
+}
+
+/// Response wrapper for executors list endpoint
+#[derive(Serialize)]
+pub struct ExecutorsListResponse {
+    pub items: Vec<Executor>,
+}
 
 /// List available agents
-pub async fn list_agents() -> ServerResult<Json<Vec<AgentCapability>>> {
+pub async fn list_agents() -> ServerResult<Json<AgentsListResponse>> {
     let agents = vec![
         AgentCapability {
             agent_type: "claude-code".to_string(),
@@ -20,11 +40,11 @@ pub async fn list_agents() -> ServerResult<Json<Vec<AgentCapability>>> {
         },
     ];
 
-    Ok(Json(agents))
+    Ok(Json(AgentsListResponse { items: agents }))
 }
 
 /// List available runtimes
-pub async fn list_runtimes() -> ServerResult<Json<Vec<RuntimeCapability>>> {
+pub async fn list_runtimes() -> ServerResult<Json<RuntimesListResponse>> {
     let runtimes = vec![
         RuntimeCapability {
             runtime_type: RuntimeType::Devcontainer,
@@ -40,11 +60,11 @@ pub async fn list_runtimes() -> ServerResult<Json<Vec<RuntimeCapability>>> {
         },
     ];
 
-    Ok(Json(runtimes))
+    Ok(Json(RuntimesListResponse { items: runtimes }))
 }
 
 /// List available executors
-pub async fn list_executors() -> ServerResult<Json<Vec<Executor>>> {
+pub async fn list_executors() -> ServerResult<Json<ExecutorsListResponse>> {
     let executors = vec![Executor {
         id: "local-linux".to_string(),
         os: "linux".to_string(),
@@ -54,5 +74,5 @@ pub async fn list_executors() -> ServerResult<Json<Vec<Executor>>> {
         overlay: None,
     }];
 
-    Ok(Json(executors))
+    Ok(Json(ExecutorsListResponse { items: executors }))
 }
