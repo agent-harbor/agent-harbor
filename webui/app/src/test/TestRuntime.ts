@@ -87,7 +87,9 @@ export async function createTestRuntime(
   // Create services directly without using Effect Runtime
   // This avoids the FiberRef issues that occur with Layer.toRuntime()
   const clock = TestClockImpl as Clock;
-  const apiClient = createApiClientService(fullClient as unknown as Parameters<typeof createApiClientService>[0]) as unknown as ApiClient;
+  const apiClient = createApiClientService(
+    fullClient as unknown as Parameters<typeof createApiClientService>[0],
+  ) as unknown as ApiClient;
 
   return { clock, apiClient };
 }

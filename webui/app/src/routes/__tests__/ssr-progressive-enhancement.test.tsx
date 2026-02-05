@@ -63,7 +63,11 @@ const createMockSession = (overrides: Partial<Session> = {}): Session => ({
   vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
   runtime: { type: 'local' },
   agent: { type: 'claude-code', version: 'latest' },
-  links: { self: '/api/v1/sessions/session-1', events: '/api/v1/sessions/session-1/events', logs: '/api/v1/sessions/session-1/logs' },
+  links: {
+    self: '/api/v1/sessions/session-1',
+    events: '/api/v1/sessions/session-1/events',
+    logs: '/api/v1/sessions/session-1/logs',
+  },
   recent_events: [
     {
       id: 'event-1',
@@ -289,10 +293,7 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
           <div data-testid="session-card">
             <div data-testid="activity-rows">
               {events.slice(0, 3).map((event: MockRecentEvent) => (
-                <div
-                  data-testid={`activity-${event.id}`}
-                  data-event-type={event.type}
-                >
+                <div data-testid={`activity-${event.id}`} data-event-type={event.type}>
                   {event.type === 'thinking' && `Thinking: ${event.data['text']}`}
                   {event.type === 'tool_execution' && `Tool: ${event.data['tool_name']}`}
                   {event.type === 'file_edit' && `File: ${event.data['path']}`}
