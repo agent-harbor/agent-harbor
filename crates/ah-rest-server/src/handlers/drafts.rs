@@ -7,11 +7,18 @@ use crate::ServerResult;
 use crate::error::ServerError;
 use ah_rest_api_contract::CreateTaskRequest;
 use axum::{Json, extract::Path};
+use serde::Serialize;
+
+/// Response wrapper for list endpoints to match client expectations
+#[derive(Serialize)]
+pub struct DraftsListResponse {
+    pub items: Vec<CreateTaskRequest>,
+}
 
 /// List draft tasks
-pub async fn list_drafts() -> ServerResult<Json<Vec<CreateTaskRequest>>> {
-    // Placeholder - return empty list
-    Ok(Json(vec![]))
+pub async fn list_drafts() -> ServerResult<Json<DraftsListResponse>> {
+    // Placeholder - return empty list wrapped in expected structure
+    Ok(Json(DraftsListResponse { items: vec![] }))
 }
 
 /// Create a new draft task
