@@ -892,7 +892,10 @@ fn test_running_tool_shows_indicator() {
     // The running tool card should show "RUNNING cargo" with stop button
     // Look for "RUNNING" which indicates an incomplete (still running) tool use card
     let running_pos = find_text(&buffer, "RUNNING");
-    assert!(running_pos.is_some(), "Running tool should show RUNNING label");
+    assert!(
+        running_pos.is_some(),
+        "Running tool should show RUNNING label"
+    );
 
     // The running indicator (black square) should be present
     // Unicode character for black square: \u{25A0}
@@ -1237,7 +1240,10 @@ fn test_instructions_card_button_layout() {
 
     // Find the GO button position
     let go_pos = find_text(&buffer, "GO");
-    assert!(go_pos.is_some(), "GO button should be visible in idle state");
+    assert!(
+        go_pos.is_some(),
+        "GO button should be visible in idle state"
+    );
 
     // Find the OPTIONS button position
     let options_pos = find_text(&buffer, "OPTIONS");

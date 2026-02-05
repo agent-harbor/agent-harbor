@@ -603,6 +603,8 @@ fn task_event_to_activity_row(
                 completed: false,
                 status: *status,
                 pipeline: None,
+                start_time: std::time::Instant::now(),
+                end_time: None,
             };
             tool_registry.insert(tool_execution_id.clone(), row.clone());
             Some(row)
@@ -621,17 +623,20 @@ fn task_event_to_activity_row(
                     last_line,
                     completed,
                     status: existing_status,
+                    end_time,
                     ..
                 } = existing
                 {
                     *last_line = Some(tool_output.clone());
                     *completed = true;
                     *existing_status = *status;
+                    *end_time = Some(std::time::Instant::now());
                     return Some(existing.clone());
                 }
             }
 
             // Fallback: create a new row if we didn't see the ToolUse event
+            let now = std::time::Instant::now();
             Some(AgentActivityRow::ToolUse {
                 tool_name: tool_name.clone(),
                 tool_execution_id: tool_execution_id.clone(),
@@ -639,6 +644,8 @@ fn task_event_to_activity_row(
                 completed: true,
                 status: *status,
                 pipeline: None,
+                start_time: now,
+                end_time: Some(now),
             })
         }
 
@@ -655,6 +662,8 @@ fn task_event_to_activity_row(
                 completed: false,
                 status: ToolStatus::Started,
                 pipeline: None,
+                start_time: std::time::Instant::now(),
+                end_time: None,
             };
             tool_registry.insert(execution_id.clone(), row.clone());
             Some(row)
@@ -719,6 +728,7 @@ fn task_event_to_activity_row(
             } else {
                 ToolStatus::Failed
             };
+            let now = std::time::Instant::now();
             Some(AgentActivityRow::ToolUse {
                 tool_name: "sandbox".to_string(),
                 tool_execution_id: execution_id.clone(),
@@ -726,6 +736,8 @@ fn task_event_to_activity_row(
                 completed: true,
                 status,
                 pipeline: None,
+                start_time: now,
+                end_time: Some(now),
             })
         }
 
@@ -755,6 +767,8 @@ fn task_event_to_activity_row(
                 completed: false,
                 status: ToolStatus::Started,
                 pipeline: None,
+                start_time: std::time::Instant::now(),
+                end_time: None,
             })
         }
         CoreSessionEvent::CommandChunk { .. } => {

@@ -534,6 +534,7 @@ fn test_s4_large_output_size_indicator() {
     };
 
     // Push a ToolUse row with the pipeline metadata
+    let now = std::time::Instant::now();
     harness2.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-output --stdout-bytes 15360".into(),
         tool_execution_id: "large-output-exec".into(),
@@ -541,6 +542,8 @@ fn test_s4_large_output_size_indicator() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Completed,
         pipeline: Some(pipeline),
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Capture screenshot showing size indicator
@@ -743,6 +746,7 @@ fn test_s6_command_syntax_highlighting_simple() {
     let mut harness = ScreenshotTestHarness::new("s6_syntax_simple");
 
     // Test simple command: test-output --stdout "hello"
+    let now = std::time::Instant::now();
     harness.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-output --stdout \"hello\"".into(),
         tool_execution_id: "simple-cmd".into(),
@@ -750,6 +754,8 @@ fn test_s6_command_syntax_highlighting_simple() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Completed,
         pipeline: None,
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Capture screenshot showing syntax highlighting
@@ -773,6 +779,7 @@ fn test_s6_command_syntax_highlighting_pipeline() {
         ],
     };
 
+    let now = std::time::Instant::now();
     harness.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-output | test-pipeline-filter | test-pipeline-filter".into(),
         tool_execution_id: "pipeline-cmd".into(),
@@ -780,6 +787,8 @@ fn test_s6_command_syntax_highlighting_pipeline() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Completed,
         pipeline: Some(pipeline),
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Capture screenshot showing pipeline with operators highlighted
@@ -793,6 +802,7 @@ fn test_s6_command_syntax_highlighting_chained() {
     let mut harness = ScreenshotTestHarness::new("s6_syntax_chained");
 
     // Test chained commands: test-exit --code 0 && test-output --stdout "second"
+    let now = std::time::Instant::now();
     harness.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-exit --code 0 && test-output --stdout \"second\"".into(),
         tool_execution_id: "chained-cmd".into(),
@@ -800,6 +810,8 @@ fn test_s6_command_syntax_highlighting_chained() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Completed,
         pipeline: None,
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Capture screenshot showing chained commands with && highlighted
@@ -817,6 +829,7 @@ fn test_s6_command_syntax_highlighting_all_patterns() {
     // Add multiple command patterns to verify all syntax highlighting works together
 
     // 1. Simple command with flags
+    let now = std::time::Instant::now();
     harness.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-output --stdout \"hello\" --exit-code 0".into(),
         tool_execution_id: "all-simple".into(),
@@ -824,6 +837,8 @@ fn test_s6_command_syntax_highlighting_all_patterns() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Completed,
         pipeline: None,
+        start_time: now,
+        end_time: Some(now),
     });
 
     // 2. Pipeline with operators
@@ -840,6 +855,8 @@ fn test_s6_command_syntax_highlighting_all_patterns() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Completed,
         pipeline: Some(pipeline),
+        start_time: now,
+        end_time: Some(now),
     });
 
     // 3. Chained commands with &&
@@ -850,6 +867,8 @@ fn test_s6_command_syntax_highlighting_all_patterns() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Completed,
         pipeline: None,
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Capture screenshot showing all patterns together
@@ -1293,6 +1312,7 @@ fn test_s8_binary_mixed_output_visual() {
     let mut harness = ScreenshotTestHarness::new("s8_binary_activity_row");
 
     // Add a ToolUse row that shows binary output summary
+    let now = std::time::Instant::now();
     harness.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-binary --bytes 64 --stderr-range 16-32".into(),
         tool_execution_id: "binary-exec".into(),
@@ -1300,6 +1320,8 @@ fn test_s8_binary_mixed_output_visual() {
         completed: true,
         status: ah_domain_types::task::ToolStatus::Completed,
         pipeline: None,
+        start_time: now,
+        end_time: Some(now),
     });
 
     // Capture screenshot showing binary output in activity list
