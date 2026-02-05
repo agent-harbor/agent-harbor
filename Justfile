@@ -1628,6 +1628,11 @@ webui-check:
 electron-install:
     yarn workspace agent-harbor-gui install
 
+# Generate Electron app icons from source assets
+electron-generate-icons:
+    @echo "Generating Electron app icons..."
+    nix-shell -p imagemagick librsvg --run "./scripts/generate-electron-icons.sh"
+
 # Build WebUI in static mode and copy to Electron resources
 electron-build-webui:
     @echo "Building WebUI in static mode for Electron..."
