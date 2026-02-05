@@ -4787,13 +4787,35 @@ impl FsCore {
         self.storage.get_content_path(content_id)
     }
 
-    /// Refresh the stored length metadata for a file handle from the backing storage.
-    pub fn refresh_backing_len(&self, handle_id: HandleId) -> FsResult<()> {
-        let (node_id, stream_name, content_id) = self.handle_stream_info(handle_id)?;
-        let path = self.storage.get_content_path(content_id).ok_or(FsError::Unsupported)?;
-        let metadata = fs::metadata(&path)?;
-        let len = metadata.len();
+    /// Open a backing file handle suitable for kernel passthrough (`FOPEN_PASSTHROUGH`).
+    pub fn open_passthrough_backing_file(
+        &self,
+        handle_id: HandleId,
+        options: &OpenOptions,
+    ) -> FsResult<File> {
+        let (_, _, content_id) = self.handle_stream_info(handle_id)?;
+        let write_intent = options.write || options.append || options.truncate;
+        self.storage
+            .open_backing_file_for_passthrough(content_id, write_intent, options.append)
+    }
 
+    /// Check whether a handle is currently backed by clean (shared) streams.
+    pub fn is_handle_clean(&self, handle_id: HandleId) -> FsResult<bool> {
+        let (node_id, _, _) = self.handle_stream_info(handle_id)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        match &node.kind {
+            NodeKind::File { streams } => Ok(streams.values().all(|stream| stream.is_clean())),
+            NodeKind::Directory { .. } | NodeKind::Symlink { .. } => Ok(true),
+        }
+    }
+
+    fn apply_refreshed_backing_len(
+        &self,
+        node_id: NodeId,
+        stream_name: String,
+        len: u64,
+    ) -> FsResult<()> {
         let (sec, nsec) = Self::current_time_components();
 
         let mut nodes = self.nodes.lock().unwrap();
@@ -4816,6 +4838,22 @@ impl FsCore {
         node.times.ctime_nsec = nsec;
 
         Ok(())
+    }
+
+    /// Refresh the stored length metadata for a file handle from an already-open backing file.
+    pub fn refresh_backing_len_from_file(&self, handle_id: HandleId, file: &File) -> FsResult<()> {
+        let (node_id, stream_name, _) = self.handle_stream_info(handle_id)?;
+        let len = file.metadata()?.len();
+        self.apply_refreshed_backing_len(node_id, stream_name, len)
+    }
+
+    /// Refresh the stored length metadata for a file handle from the backing storage.
+    pub fn refresh_backing_len(&self, handle_id: HandleId) -> FsResult<()> {
+        let (node_id, stream_name, content_id) = self.handle_stream_info(handle_id)?;
+        let path = self.storage.get_content_path(content_id).ok_or(FsError::Unsupported)?;
+        let metadata = fs::metadata(&path)?;
+        let len = metadata.len();
+        self.apply_refreshed_backing_len(node_id, stream_name, len)
     }
 
     pub fn close(&self, _pid: &PID, handle_id: HandleId) -> FsResult<()> {

@@ -32,8 +32,6 @@ use ssz::{Decode, Encode};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-#[cfg(target_os = "linux")]
-use std::fs::OpenOptions as StdOpenOptions;
 use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
@@ -365,12 +363,12 @@ struct CachedProcessRegistration {
 #[cfg(target_os = "linux")]
 struct PassthroughHandle {
     backing: BackingId,
+    backing_file: Option<File>,
     writable: bool,
 }
 
 #[cfg(target_os = "linux")]
 struct PassthroughOpenRequest<'a> {
-    pid: &'a PID,
     ino: u64,
     user_path: &'a Path,
     handle_id: HandleId,
@@ -2117,16 +2115,6 @@ impl AgentFsFuse {
     }
 
     #[cfg(target_os = "linux")]
-    fn passthrough_writable(&self, fh: u64) -> bool {
-        self.passthrough_handles.get(&fh).map(|state| state.writable).unwrap_or(false)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    #[allow(dead_code)] // Stub to maintain API parity with Linux
-    fn passthrough_writable(&self, _fh: u64) -> bool {
-        false
-    }
-
     #[cfg(target_os = "linux")]
     fn log_passthrough_stats(&self) {
         if !self.enable_passthrough {
@@ -2152,10 +2140,20 @@ impl AgentFsFuse {
 
     #[cfg(target_os = "linux")]
     fn maybe_refresh_passthrough_metadata(&self, fh: u64) {
-        if !self.passthrough_writable(fh) {
+        let Some(state) = self.passthrough_handles.get(&fh) else {
+            return;
+        };
+        if !state.writable {
             return;
         }
-        if let Err(err) = self.core.refresh_backing_len(HandleId(fh)) {
+
+        let result = if let Some(file) = state.backing_file.as_ref() {
+            self.core.refresh_backing_len_from_file(HandleId(fh), file)
+        } else {
+            self.core.refresh_backing_len(HandleId(fh))
+        };
+
+        if let Err(err) = result {
             warn!(
                 target: "agentfs::fuse",
                 fh,
@@ -2178,7 +2176,6 @@ impl AgentFsFuse {
         reply: ReplyOpen,
     ) -> Result<(), ReplyOpen> {
         let PassthroughOpenRequest {
-            pid,
             ino,
             user_path,
             handle_id,
@@ -2212,7 +2209,7 @@ impl AgentFsFuse {
             return Err(reply);
         }
 
-        match self.core.is_path_clean(pid, user_path) {
+        match self.core.is_handle_clean(handle_id) {
             Ok(is_clean) => {
                 if write_intent {
                     if is_clean {
@@ -2265,31 +2262,22 @@ impl AgentFsFuse {
             return Err(reply);
         }
 
-        let Some(path) = self.core.handle_backing_path(handle_id) else {
-            debug!(
-                target: "agentfs::fuse",
-                ino,
-                fh = handle_id.0,
-                path = %user_path.display(),
-                reason = "missing_content",
-                "passthrough skipped (no backing file path)"
-            );
-            self.passthrough_metrics.record_missing_path();
-            return Err(reply);
-        };
-
-        let mut opts = StdOpenOptions::new();
-        opts.read(true);
-        if write_intent {
-            opts.write(true);
-        }
-        if options.append {
-            opts.append(true);
-        }
-
-        let file = match opts.open(&path) {
-            Ok(f) => f,
+        let file = match self.core.open_passthrough_backing_file(handle_id, options) {
+            Ok(file) => file,
             Err(err) => {
+                let Some(path) = self.core.handle_backing_path(handle_id) else {
+                    debug!(
+                        target: "agentfs::fuse",
+                        ino,
+                        fh = handle_id.0,
+                        path = %user_path.display(),
+                        reason = "missing_content",
+                        "passthrough skipped (no backing file path)"
+                    );
+                    self.passthrough_metrics.record_missing_path();
+                    return Err(reply);
+                };
+
                 debug!(
                     target: "agentfs::fuse",
                     ino,
@@ -2315,12 +2303,13 @@ impl AgentFsFuse {
         let backing_id = match reply.open_backing(&file) {
             Ok(id) => id,
             Err(err) => {
+                let backing = self.core.handle_backing_path(handle_id);
                 debug!(
                     target: "agentfs::fuse",
                     ino,
                     fh = handle_id.0,
                     path = %user_path.display(),
-                    backing = %path.display(),
+                    backing = ?backing,
                     %err,
                     reason = "ioctl_failed",
                     "open_backing ioctl failed"
@@ -2346,10 +2335,12 @@ impl AgentFsFuse {
 
         let fh = handle_id.0;
         let writable = options.write || options.append || options.truncate;
+        let backing_file = if writable { Some(file) } else { None };
         self.passthrough_handles.insert(
             fh,
             PassthroughHandle {
                 backing: backing_id,
+                backing_file,
                 writable,
             },
         );
@@ -2360,7 +2351,6 @@ impl AgentFsFuse {
                 ino,
                 fh,
                 path = %user_path.display(),
-                backing = %path.display(),
                 writable,
                 "passthrough enabled"
             );
@@ -2382,7 +2372,6 @@ impl AgentFsFuse {
         generation: u64,
     ) -> Result<(), ReplyCreate> {
         let PassthroughOpenRequest {
-            pid,
             ino,
             user_path,
             handle_id,
@@ -2401,7 +2390,7 @@ impl AgentFsFuse {
             return Err(reply);
         }
 
-        match self.core.is_path_clean(pid, user_path) {
+        match self.core.is_handle_clean(handle_id) {
             Ok(is_clean) => {
                 if write_intent {
                     if is_clean {
@@ -2419,23 +2408,14 @@ impl AgentFsFuse {
             return Err(reply);
         }
 
-        let Some(path) = self.core.handle_backing_path(handle_id) else {
-            self.passthrough_metrics.record_missing_path();
-            return Err(reply);
-        };
-
-        let mut opts = StdOpenOptions::new();
-        opts.read(true);
-        if write_intent {
-            opts.write(true);
-        }
-        if options.append {
-            opts.append(true);
-        }
-
-        let file = match opts.open(&path) {
-            Ok(f) => f,
+        let file = match self.core.open_passthrough_backing_file(handle_id, options) {
+            Ok(file) => file,
             Err(err) => {
+                let Some(path) = self.core.handle_backing_path(handle_id) else {
+                    self.passthrough_metrics.record_missing_path();
+                    return Err(reply);
+                };
+
                 debug!(
                     target: "agentfs::fuse",
                     ino,
@@ -2454,12 +2434,13 @@ impl AgentFsFuse {
         let backing_id = match reply.open_backing(&file) {
             Ok(id) => id,
             Err(err) => {
+                let backing = self.core.handle_backing_path(handle_id);
                 debug!(
                     target: "agentfs::fuse",
                     ino,
                     fh = handle_id.0,
                     path = %user_path.display(),
-                    backing = %path.display(),
+                    backing = ?backing,
                     %err,
                     reason = "ioctl_failed",
                     "open_backing ioctl failed"
@@ -2478,10 +2459,12 @@ impl AgentFsFuse {
         };
 
         let fh = handle_id.0;
+        let backing_file = if write_intent { Some(file) } else { None };
         self.passthrough_handles.insert(
             fh,
             PassthroughHandle {
                 backing: backing_id,
+                backing_file,
                 writable: write_intent,
             },
         );
@@ -3622,7 +3605,6 @@ impl fuser::Filesystem for AgentFsFuse {
                 let reply = if self.passthrough_active() {
                     match self.try_passthrough_open(
                         PassthroughOpenRequest {
-                            pid: &client_pid,
                             ino,
                             user_path: self.path_from_bytes(&canonical_path),
                             handle_id,
@@ -4452,7 +4434,6 @@ impl fuser::Filesystem for AgentFsFuse {
                                 let user_path = self.path_from_bytes(&canonical_path);
                                 match self.try_passthrough_create(
                                     PassthroughOpenRequest {
-                                        pid: &client_pid,
                                         ino,
                                         user_path,
                                         handle_id,
@@ -4550,7 +4531,6 @@ impl fuser::Filesystem for AgentFsFuse {
                                 let user_path = self.path_from_bytes(&canonical_path);
                                 match self.try_passthrough_create(
                                     PassthroughOpenRequest {
-                                        pid: &client_pid,
                                         ino,
                                         user_path,
                                         handle_id,
@@ -4598,7 +4578,6 @@ impl fuser::Filesystem for AgentFsFuse {
                                     let user_path = self.path_from_bytes(&canonical_path);
                                     match self.try_passthrough_create(
                                         PassthroughOpenRequest {
-                                            pid: &client_pid,
                                             ino,
                                             user_path,
                                             handle_id,
