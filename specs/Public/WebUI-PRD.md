@@ -268,11 +268,6 @@ Clicking on any task card navigates to a task-specific details page (route-linke
             - **Status Indicators**: Pending (○), In Progress (●), Completed (✓) for each entry
             - **Priority Display**: High priority items may have visual emphasis
             - **Update Mode**: When `is_update=true`, shows as incremental update rather than full replacement
-          - **CONTEXT Card**: Displays context window usage metrics
-            - **Visual Progress**: Circular or linear progress indicator showing percentage used
-            - **Token Breakdown**: Shows input tokens, output tokens, and total used vs limit
-            - **Warning States**: Yellow at 60-80% usage, red at 80%+ usage
-            - **Hover Detail**: Tooltip with full breakdown and cost estimates
         - **Hero Card (Active State)**: The currently executing action displayed prominently
           - **Position**: Chronologically in timeline; docks to bottom when scrolled out of view
           - **Style**: Bold border, accent color, prominent
@@ -299,6 +294,11 @@ Clicking on any task card navigates to a task-specific details page (route-linke
         - **Position**: Below the Hero Card, or movable for forking
         - **Components**: Text area for instructions, Agents selector (inherited from task, can override), Send button, Options button
         - **Forking behavior**: Dragging/positioning the card between events sets the fork point; events below fork point become "dimmed" (discarded timeline)
+        - **CONTEXT indicator displayed within the instructions card**: Displays context window usage metrics
+          - **Visual Progress**: Circular progress indicator showing percentage used
+          - **Token Breakdown**: Shows input tokens, output tokens, and total used vs limit
+          - **Warning States**: Yellow at 60-80% usage, red at 80%+ usage
+          - **Hover Detail**: Tooltip with full breakdown and cost estimates
       - **Chat box** (bottom 20% of panel): Chat box for sending agent instructions/prompts
         - **Context Window Indicator** (upper right corner): Advanced token usage tracking
           - **Visual Indicator**: Circular progress indicator with percentage display

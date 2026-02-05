@@ -2,9 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Define staged terminology alignment + event-translation milestones; add verification tests for Shell Execution → REST ToolResult mapping and Process Execution correlation; update M0 scope to separate renames from behavior changes
+  :next_steps: Complete M0 remaining items (wire ToolUse fields, CommandChunk accumulation); then M0.5 (SSE-to-Component wiring) to get ViewModels rendering in WebUI
   :last_updated: 2026-02-05
   :current_milestone: M0
+  :total_milestones: 19
+  :note: Plan expanded with M0.5 (SSE wiring), M3.1 (PLAN card), M15 (Context Management), M16 (Auto-scroll), M17 (Storybook), M18 (Session Management)
   :END:
 
 * Objectives
@@ -16,10 +18,20 @@
      (green=success, red=failure, gray=skipped) and output size indicators
   2. *THOUGHT cards* with markdown rendering (headers, bullets, code blocks)
   3. *READ/EDITED/DELETED cards* with file paths, line ranges, and inline diffs
-  4. *Hero card docking* when the active card scrolls out of view
-  5. *Timeline forking* with dimmed events below the fork point
-  6. *Token usage display* in the footer from =TurnComplete= events
-  7. *Consistent ViewModel/View separation* enabling reuse across WebUI, VS Code extension, and other clients
+  4. *PLAN cards* (todo list) with status indicators (pending/in-progress/completed)
+  5. *Hero card docking* when the active card scrolls out of view
+  6. *Timeline forking* with dimmed events below the fork point
+  7. *Auto-scroll with pause/resume* - tracks newest events, pauses on scroll up
+  8. *Token usage display* in the footer from =TurnComplete= events
+  9. *Incremental search* (Ctrl+F) with match highlighting and navigation
+  10. *Consistent ViewModel/View separation* enabling reuse across WebUI, VS Code extension, and other clients
+
+  *WebUI-Specific Goals* (per WebUI-PRD.md):
+  11. *Session breadcrumbs/sub-sessions* for branching navigation (lines 229-234)
+  12. *Model performance metrics* (TPS, response time, success rate, cost) in context indicator (lines 307-312)
+  13. *File context selector* with fuzzy search, preview, line range selection (lines 315-320)
+  14. *Tool configuration panel* with toggle grid and categories (lines 321-325)
+  15. *Attachment manager* with drag-drop, paste, thumbnails (lines 326-330)
 
   *Scope*: This must work for TWO execution paths:
   - *ACP agents* (opencode, goose): Events via ACP protocol (=terminal/create= → =SandboxCommandStarted/Completed=)
@@ -40,6 +52,9 @@
   - Command output metrics (bytes, lines) are tracked and displayed
   - Process Execution events correlate with parent Shell Execution
   - Both ACP and passthrough-recorder execution paths produce consistent UI
+  - WebUI ViewModels are connected to SSE events (not mock data)
+  - All card types have Storybook visual coverage
+  - Auto-scroll behavior works correctly (pause on scroll up, resume at bottom)
 
 ** Related Specifications (Required Reading for Reviewers)
 
@@ -60,21 +75,28 @@
 ** Key Risks and Open Questions
 
    *Event Correlation & Emission:*
-   1. *Process → Shell Execution correlation*: =execution_id= namespaces are separate.
+   1. *Process → Shell Execution correlation*: [OPEN] =execution_id= namespaces are separate.
       Need PID-based correlation or explicit =parent_execution_id= field.
-   2. *CommandEnd not emitted*: The shim does not currently emit =CommandEnd= events.
-      Must rely on =SandboxCommandCompleted= for exit status or extend shim.
+   2. *CommandEnd not emitted*: [RESOLVED] The shim NOW emits =CommandEnd= events.
+      See =crates/ah-command-trace-shim/src/posix.rs= lines 320-409 (=send_command_end()=)
+      and lines 1075-1134 (wait hooks triggering CommandEnd).
 
    *Event Translation Gaps (REST/WebUI parity):*
-   3. *REST forwarding*: =SandboxCommandStarted/Completed= not mapped to =ToolUse/ToolResult=
-      with metrics; WebUI won't see Shell Execution events without explicit mapping.
-   4. *Stderr signaling*: ACP =terminal/output= lacks stderr flag; need explicit signaling
-      or =CommandChunk= equivalents for sandbox output.
-   5. *FileRead ranges*: Core =FileRead= event lacks line ranges; extend or derive from tool args.
-   6. *FileDelete*: No core event; add =FileDelete= or map from tool args for delete tools.
-   7. *Diff content*: Prefer =SessionDiffEvent= (REST) and add core Diff event or mapping.
-   8. *UserInput*: Forward to REST with =input_type= (text/audio) and user identity.
-   9. *Passthrough recorder*: Native UI output needs mapping into =SessionEvent= pipeline.
+   3. *REST forwarding*: [CRITICAL] Types exist but =convert_core_event_to_api_event=
+      (executor.rs:1561-1644) only creates log events from CommandStart/Chunk/End.
+      No metrics are forwarded. Shell Execution events need proper mapping.
+   4. *Output stats not populated*: [CRITICAL] =TerminalCommandExecutor= (terminal_executor.rs:547)
+      returns =None= for output_stats. =TerminalInterceptor= (line 217) hardcodes
+      =pipeline_status: null=. These must be populated for WebUI metrics to work.
+   5. *TypeScript schema mismatch*: [CRITICAL] =js-libs/rest-client/src/types.ts= uses legacy
+      types (=ToolExecutionEvent=, =ThinkingEvent=) but Rust contract (types.rs:751-776)
+      uses =ToolUse=, =ToolResult=, =Thought=. Need schema alignment.
+   6. *Stderr signaling*: [OPEN] ACP =terminal/output= lacks stderr flag.
+   7. *FileRead ranges*: [RESOLVED] =SessionFileReadEvent= has =start_line=, =end_line=.
+   8. *FileDelete*: [OPEN] No =SessionFileDeleteEvent= in contract - add if needed.
+   9. *Diff content*: [RESOLVED] =SessionDiffEvent= exists and is emitted (auto_snapshot.rs:111-127).
+   10. *UserInput*: [RESOLVED] =SessionUserInputEvent= has =input_type= field.
+   11. *Passthrough recorder*: [OPEN] Native UI output needs SessionEvent pipeline mapping.
 
 * Introduction
   :PROPERTIES:
@@ -115,9 +137,17 @@
    TaskManager (crates/ah-core/src/task_manager.rs lines 1010-1050)
      ↓
    ViewModel (crates/ah-tui/src/view_model/task_execution.rs lines 518-580)
-     ↓ Currently maps to basic AgentActivityRow::ToolUse
-   View (NOT YET IMPLEMENTED - needs card rendering)
+     ↓ Maps to AgentActivityRow::ToolUse (PipelineMeta populated but IGNORED in view)
+   View (crates/ah-tui/src/view/agent_session_view.rs)
+     ↓ Card scaffolding EXISTS (lines 299-528) but pipeline coloring NOT WIRED
    #+end_example
+
+   *Critical Gaps in Event Flow:*
+   - TUI: PipelineMeta defined but only used in tests (cfg(test) import at line 14-17)
+   - REST: =convert_core_event_to_api_event= (executor.rs:1561) creates log events only
+   - REST: Output stats return None (terminal_executor.rs:547), pipeline_status is null
+   - WebUI: TypeScript types.ts uses legacy schema (=ToolExecutionEvent=, =ThinkingEvent=)
+   - WebUI: ViewModels ready but not connected to SSE events (mock data only)
 
    Native UI (third-party agent) command execution path also feeds UI:
 
@@ -159,9 +189,18 @@
    - =crates/ah-tui/src/view_model/task_execution.rs= - =AgentActivityRow= enum
    - =crates/ah-tui/src/theme.rs= - Theme colors (needs PRD color additions)
 
-   WebUI existing components:
-   - =webui/app/src/state/activity-rows.ts= - =ActivityRow= type
-   - =webui/app/src/components/task-details/AgentActivity.tsx= - Activity display
+   WebUI existing infrastructure:
+   - =webui/app/src/state/activity-rows.ts= - =ActivityRow= type (basic, needs bridging to VM)
+   - =webui/app/src/viewmodel/activity-card-vm.ts= - *IMPLEMENTED*: =ActivityCardVM= with:
+     - =ActivityCardType= type ('thought' | 'ran' | 'edited' | 'read' | 'deleted' | 'completed' | 'user')
+     - =ExitStatus= type ('success' | 'failure' | null)
+     - =OutputSize= interface with bytes, lines, formatted display
+     - =calculateOutputSize()=, =determineExitStatus()=, =extractCopyableText()= helpers
+   - =webui/app/src/viewmodel/agent-activity-vm.ts= - *IMPLEMENTED*: =AgentActivityVM= with:
+     - =ScrollPosition= type ('top' | 'middle' | 'bottom' | 'custom')
+     - Forking support: =branchPoint=, =canBranch=, =selectEventForBranch()=
+     - Time-travel methods: =navigateToEvent()=, =pauseAutoScroll()=, =resumeAutoScroll()=
+   - =webui/app/src/components/task-details/AgentActivity.tsx= - Activity display (uses state/)
    - =webui/app/src/components/task-details/DiffViewer.tsx= - Existing diff viewer
    - =webui/app/src/components/task-details/ContextWindowIndicator.tsx= - Token display
 
@@ -175,14 +214,18 @@
 *** Deliverables
     - [x] TurnComplete event with per-turn token counts (replacing ContextUsage)
     - [x] Enhanced SessionToolResultEvent with exit_code, output_metrics, pipeline_stages
-    - [ ] Extend =AgentActivityRow::ToolUse= with pipeline metadata from =SandboxCommandCompleted=
-    - [ ] Add =CommandState= enum (Running, Succeeded, Failed, Killed) to ToolUse variant
-    - [ ] Track =OutputMetrics= (bytes_written, lines_count, stderr_bytes) per command
-    - [ ] Create =ActivityCardViewModel= wrapping =AgentActivityRow= with card-specific state
-    - [ ] WebUI: Extend =ActivityRow= type with pipeline and metrics fields
+    - [x] Define =CommandState= enum (Running, Succeeded, Failed, Killed) in TUI ViewModel
+    - [x] Define =OutputMetrics= struct with byte/line/token counters
+    - [x] Define =PipelineSegment= and =PipelineMeta= structs with full metadata
+    - [x] Handle =SandboxCommandCompleted= event to populate pipeline metadata
+    - [x] WebUI: =ActivityCardVM= with ActivityCardType, ExitStatus, OutputSize (viewmodel/activity-card-vm.ts)
+    - [x] WebUI: =AgentActivityVM= with time-travel navigation (viewmodel/agent-activity-vm.ts)
+    - [ ] Wire =command_state=, =output_metrics=, =elapsed_ms= into =AgentActivityRow::ToolUse= fields
+    - [ ] Accumulate =CommandChunk= data into =OutputMetrics= (handler exists but not wired)
+    - [ ] WebUI: Bridge =ActivityRow= (state/) with =ActivityCardVM= (viewmodel/)
     - [ ] Add canonical terminology references in docstrings and ViewModel names
     - [ ] Define ShellExecutionViewModel / ProcessExecutionViewModel in WebUI (pure state)
-    - [ ] Add event translation for Shell Execution → REST ToolResult with metrics
+    - [ ] Verify event translation for Shell Execution → REST ToolResult with metrics is wired
     - [ ] Add passthrough-recorder event ingestion path for native UI agents
 
 *** Verification
@@ -240,27 +283,38 @@
     - Line 564: Map =CommandEnd.exit_code= to =CommandState=
     - Track OutputMetrics from CommandChunk (stderr flag required)
 
-*** Event Translation Gaps (Must Fix)
-    - REST forwarding: map =SandboxCommandStarted/Completed= to =SessionToolUse/ToolResult=
-      with =output_metrics= and =pipeline_stages= (use =tool_result_with_metrics=).
-      Current forwarding collapses these into =SessionEvent::Log= only.
-    - Command trace completion: shim currently does not emit =CommandEnd=.
-      Add shim support OR add fallback status logic based on SandboxCommandCompleted.
-    - Correlation: define how Process Execution events attach to Shell Execution cards.
-      Add =parent_execution_id= or maintain PID-based correlation to avoid duplicate cards.
-    - Stderr signaling: ACP output currently lacks stderr flag; add explicit stderr signal
-      in events or emit CommandChunk equivalents for sandbox output.
-    - FileRead ranges: core FileRead lacks line ranges; extend core or derive from tool args.
-    - FileDelete: no core event; add =FileDelete= or map tool args for delete tools.
-    - Diff: prefer =SessionDiffEvent= (REST) and add core Diff event or mapping.
-    - UserInput: forward to REST and add input_type (text/audio) in core event.
+*** Event Translation Gaps (Status Update)
+
+    *RESOLVED in REST API Contract (crates/ah-rest-api-contract/src/types.rs):*
+    - [x] FileRead ranges: =SessionFileReadEvent= has =start_line=, =end_line= fields (lines 624-633)
+    - [x] Diff content: =SessionDiffEvent= exists with =path=, =old_text=, =new_text= (lines 711+)
+    - [x] UserInput: =SessionUserInputEvent= has =input_type= (text/audio) (lines 640-651)
+    - [x] OutputMetrics: Struct defined with bytes, lines, tokens, stderr_bytes (lines 572-583)
+    - [x] PipelineStage: Struct defined with command, exit_code, output_bytes, skipped (lines 589-599)
+    - [x] TurnComplete: =SessionTurnCompleteEvent= has stop_reason, input_tokens, output_tokens (lines 694-704)
+
+    *STILL PENDING:*
+    - [ ] REST forwarding: Verify =SandboxCommandCompleted= maps to =ToolResult= with metrics
+          (types exist but mapping may not be fully wired)
+    - [ ] Command trace completion: shim does not emit =CommandEnd= - need fallback strategy
+          based on =SandboxCommandCompleted= exit status
+    - [ ] Correlation: Process → Shell Execution linking (PID-based or =parent_execution_id=)
+    - [ ] Stderr signaling: ACP =terminal/output= lacks stderr flag for sandbox commands
+    - [ ] FileDelete: No =SessionFileDeleteEvent= in REST contract - add if needed
+    - [ ] Passthrough recorder integration: Native UI output → SessionEvent pipeline
 
 *** Key Source Files
-    - crates/ah-tui/src/view_model/task_execution.rs lines 84-98 - ToolUse and PipelineMeta
-    - crates/ah-tui/src/view_model/task_execution.rs lines 467-580 - Event processing
-    - crates/ah-core/src/task_manager.rs lines 959-1050 - Command event definitions
-    - crates/ah-agents/src/command_trace_bridge.rs - Event emission
-    - webui/app/src/state/activity-rows.ts lines 8-14 - ActivityRow type
+    - crates/ah-tui/src/view_model/task_execution.rs:
+      - lines 60-96 - =AgentActivityRow= enum (=ToolUse= variant at lines 88-95)
+      - lines 104-122 - =CommandState= enum
+      - lines 143-205 - =OutputMetrics= struct
+      - lines 207-260 - =PipelineMeta= struct with =from_pipeline_status()=
+      - lines 262-305 - =PipelineSegment= struct
+      - lines 437-809 - Event processing in =process_activity_event()=
+    - crates/ah-agents/src/command_trace_bridge.rs - Command trace event emission
+    - webui/app/src/state/activity-rows.ts - =ActivityRow= type (basic 3-row display)
+    - webui/app/src/viewmodel/activity-card-vm.ts - =ActivityCardVM= class
+    - webui/app/src/viewmodel/agent-activity-vm.ts - =AgentActivityVM= class
 
 *** Research Findings (2026-02-05)
     Event flow research confirmed the following:
@@ -282,29 +336,97 @@
       - Requires extending =SandboxCommandStarted= to include shell PID or
         maintaining a PID → execution_id map in the ViewModel
 
+*** Research Findings (2026-02-05) - REST API Contract Status
+
+    REST API contract (=crates/ah-rest-api-contract/src/types.rs=) is more complete
+    than previously documented:
+
+    *SessionToolResultEvent (lines 545-565)*:
+    - Has =exit_code: u32= (u32::MAX means not set)
+    - Has =output_metrics_json: Option<Vec<u8>>= (serialized OutputMetrics)
+    - Has =pipeline_stages_json: Option<Vec<u8>>= (serialized Vec<PipelineStage>)
+
+    *OutputMetrics (lines 572-583)*:
+    - =bytes: u64= - total output bytes
+    - =lines: u64= - total line count
+    - =tokens: u64= - estimated token count (0 if not tracked)
+    - =stderr_bytes: u64= - stderr-specific byte count (0 if not tracked)
+
+    *PipelineStage (lines 589-599)*:
+    - =command: String= - the command string
+    - =exit_code: Option<u32>= - per-segment exit code (None if skipped)
+    - =output_bytes: u64= - per-segment output size
+    - =skipped: bool= - whether segment was skipped
+
+    *SessionFileReadEvent (lines 624-633)*:
+    - Has =start_line: Option<u32>= and =end_line: Option<u32>= (1-indexed)
+
+    *SessionUserInputEvent (lines 640-651)*:
+    - Has =content=, =input_type= ("text" or "audio"), =user_id=, =user_name=
+
+    *SessionDiffEvent (lines 711+)*:
+    - Has =path=, =tool_execution_id=, =old_text=, =new_text= for full diff content
+
+    *SessionTurnCompleteEvent (lines 694-704)*:
+    - Has =stop_reason=, =input_tokens: u64=, =output_tokens: u64=
+
+*** Research Findings (2026-02-05) - WebUI ViewModel Status
+
+    WebUI ViewModels are more complete than previously documented:
+
+    *ActivityCardVM (webui/app/src/viewmodel/activity-card-vm.ts)*:
+    - =ActivityCardType= type: 'thought' | 'ran' | 'edited' | 'read' | 'deleted' | 'completed' | 'user'
+    - =ExitStatus= type: 'success' | 'failure' | null
+    - =OutputSize= interface with =bytes=, =lines=, =formattedBytes=, =formattedLines=
+    - =calculateOutputSize()= - computes OutputSize from output string
+    - =determineExitStatus()= - maps exit code to ExitStatus
+    - =extractCopyableText()= - extracts text for clipboard per card type
+    - Content type guards: =isThoughtContent()=, =isRanContent()=, =isEditedContent()=, etc.
+
+    *AgentActivityVM (webui/app/src/viewmodel/agent-activity-vm.ts)*:
+    - =ScrollPosition= type: 'top' | 'middle' | 'bottom' | 'custom'
+    - =branchPoint= getter - returns selected event index for forking
+    - =canBranch= getter - whether branching is possible from current selection
+    - =selectEventForBranch(index)= - selects event as potential branch point
+    - =navigateToEvent(index)= - time-travel to specific event
+    - =pauseAutoScroll()= / =resumeAutoScroll()= - time-travel mode controls
+    - =getBranchableEvents()= - returns indices of events valid as branch points
+
+    *Gap*: These ViewModels exist but are not yet bridged to the =ActivityRow= state
+    in =state/activity-rows.ts=. The rendering layer still uses the older state types.
+
 *** Outstanding Tasks
     - [x] Define =CommandState= enum in task_execution.rs
     - [x] Define =OutputMetrics= struct with byte/line counters
     - [x] Update =PipelineSegment= with command, exit_code, output_bytes, is_skipped fields
     - [x] Add =PipelineMeta::from_pipeline_status()= to convert from =PipelineSegmentStatus=
     - [x] Handle =SandboxCommandCompleted= event to populate pipeline metadata
-    - [ ] Accumulate =CommandChunk= data into =OutputMetrics=
-    - [ ] Add WebUI type definitions matching Rust structures
+    - [x] WebUI: ActivityCardVM and AgentActivityVM implemented (viewmodel/*.ts)
+    - [ ] Wire =command_state=, =output_metrics=, =elapsed_ms= into =AgentActivityRow::ToolUse= fields
+    - [ ] Accumulate =CommandChunk= data into =OutputMetrics= (handler exists but not wired)
+    - [ ] Bridge WebUI =ActivityRow= (state/) with =ActivityCardVM= (viewmodel/)
     - [ ] Implement PID-based correlation for Process → Shell Execution linking
 
 ** M1: Card Rendering Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
 
 *** Deliverables
-    - [ ] TUI: =ActivityCard= trait with =render()= method
-    - [ ] TUI: =CardHeader= struct using existing =title_box.rs= + control box
-    - [ ] TUI: =CardBody= trait for specialized content rendering
-    - [ ] TUI: Extend =Theme= with PRD colors (color:dim-border, color:dim-text, etc.)
-    - [ ] WebUI: =ActivityCard= component with header/body separation
-    - [ ] WebUI: ActivityCardViewModel, CardHeaderViewModel, CardBodyViewModel types
-    - [ ] WebUI: ActivityCard renderer + storybook stories per card type
+    - [x] TUI: Card scaffolding exists in =agent_session_view.rs= (lines 299-303, 340-528)
+          - =Card= struct with =title_box=, =control_box=, =content_area=
+          - =ControlBox= struct (lines 110-113)
+          - =TitleBox= integration (line 9, imported and used)
+    - [x] TUI: =Theme= already includes PRD colors (theme.rs):
+          - =dim_text=, =dim_border=, =dim_error= (lines 142-145)
+          - =gutter_stderr_bg=, =gutter_stderr_fg= (lines 151-152)
+          - =spinners= hashmap (lines 157-158)
+          - =Theme::high_contrast()= method (lines 216-247)
+    - [ ] TUI: =ActivityCard= trait (abstract over card types) - NOT YET CREATED
+    - [ ] TUI: Specialized =CardBody= implementations per card type
+    - [ ] WebUI: =ActivityCard= component with header/body separation (needs creation per M0.5)
+    - [x] WebUI: =ActivityCardVM= exists (viewmodel/activity-card-vm.ts)
+    - [ ] WebUI: ActivityCard.stories.tsx per card type (needs creation per M17)
 
 *** Verification
     - test_name: test_card_header_renders_floating_box
@@ -357,6 +479,73 @@
     - [ ] Add header rendering combining title_box + control_box
     - [ ] Create WebUI ActivityCard.tsx component
 
+** M0.5: WebUI SSE-to-Component Integration
+   :PROPERTIES:
+   :status: planned
+   :priority: critical
+   :END:
+
+*** Deliverables
+    WebUI ViewModels exist (3372+ tests passing) but are NOT connected to real SSE
+    events or rendered in actual components. Bridge the gap:
+    - [ ] Replace =mockAgentEvents= in AgentActivity.tsx with SSE subscription
+    - [ ] Create =ActivityTimeline.tsx= component using =ActivityTimelineVM=
+    - [ ] Create =HeroCard.tsx= component using =HeroCardVM=
+    - [ ] Create =InstructionsCard.tsx= component using =InstructionsCardVM=
+    - [ ] Create =ActivityCard.tsx= component family using =ActivityCardVM=
+    - [ ] Connect =TimelineSearchVM= to search overlay component
+    - [ ] Wire =SessionTabsVM= to breadcrumb navigation component
+    - [ ] Wire =ModifiedFilesVM= to modified files panel component
+    - [ ] Wire =FeedbackPanelVM= and =FeedbackQueueVM= to feedback UI
+
+*** Verification
+    - test_name: test_sse_events_flow_to_viewmodel
+      description: Verifies SSE events update ActivityTimelineVM state
+      status: pending
+
+    - test_name: test_activity_card_renders_from_sse
+      description: Verifies activity cards appear when SSE events arrive
+      status: pending
+
+    - test_name: e2e_live_session_activity_display
+      description: E2E test with mock server verifying live activity stream
+      status: pending
+
+*** Implementation Details
+    Current state (AgentActivity.tsx line 31):
+    #+begin_src typescript
+    const events = mockAgentEvents as AgentEvent[];
+    #+end_src
+
+    Target state:
+    #+begin_src typescript
+    const { events } = useSessionSSE(sessionId);
+    const timeline = new ActivityTimelineVM({ events });
+    #+end_src
+
+    ViewModels ready for integration:
+    - =activity-timeline-vm.ts= (31KB) - Container with auto-follow, forking, search
+    - =activity-card-vm.ts= (26KB) - Individual card type handling
+    - =hero-card-vm.ts= (15KB) - Docking, elapsed time, stop button
+    - =instructions-card-vm.ts= (25KB) - Fork positioning, submission states
+    - =timeline-search-vm.ts= (30KB) - Incremental search with navigation
+    - =session-tabs-vm.ts= (31KB) - Sub-session management
+    - =modified-files-vm.ts= (14KB) - File panel state
+    - =feedback-panel-vm.ts= (40KB) - Agent feedback requests
+    - =feedback-queue-vm.ts= (35KB) - Pending feedback management
+
+*** Key Source Files
+    - webui/app/src/components/task-details/AgentActivity.tsx:31 - mock data to replace
+    - webui/app/src/viewmodel/*.ts - ViewModels ready for connection
+    - webui/app/src/state/sessions.ts - SSE subscription (existing)
+
+*** Outstanding Tasks
+    - [ ] Create SSE-to-ViewModel adapter hook (useActivityTimeline)
+    - [ ] Create component files for each card type
+    - [ ] Connect existing SessionContext SSE to new ViewModels
+    - [ ] Verify event types match between SSE and ViewModel expectations
+    - [ ] Add error handling for SSE disconnection
+
 ** M0.1: Terminology Alignment (Staged Renames)
    :PROPERTIES:
    :status: planned
@@ -394,18 +583,37 @@
 
 ** M0.2: Event Translation Parity (REST/TUI/WebUI)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
+   :note: CRITICAL - Blocking WebUI metrics display - schema mismatch and missing data
    :END:
 
 *** Deliverables
-    - [ ] Map Shell Execution events to REST ToolUse/ToolResult with metrics
-    - [ ] Forward UserInput to REST with input_type and user identity
-    - [ ] Add Diff propagation to core SessionEvent or map to REST SessionDiffEvent
-    - [ ] Add FileRead line range support in core or derive from Tool args
-    - [ ] Add FileDelete event or tool-arg mapping for Deleted cards
-    - [ ] Define correlation strategy between Shell Execution and Process Execution
-    - [ ] Add stderr signaling for sandbox output (Log or CommandChunk equivalent)
-    - [ ] Add native UI (passthrough recorder) output mapping into SessionEvent pipeline
+
+**** Schema Alignment (Critical Path)
+     - [ ] Update =js-libs/rest-client/src/types.ts= to match Rust contract:
+           - Replace =ToolExecutionEvent= with =ToolUse= / =ToolResult=
+           - Replace =ThinkingEvent= with =Thought=
+           - Add =TurnComplete=, =Plan=, =UserInput=, =Diff= event types
+     - [ ] Update =convert_core_event_to_api_event= (executor.rs:1561-1644) to:
+           - Forward Shell Execution events as proper =ToolUse/ToolResult= (not just logs)
+           - Include metrics in =ToolResult= events
+     - [ ] Update WebUI LiveStore to consume new event schema
+
+**** Output Metrics Population (Critical Path)
+     - [ ] Implement =OutputStats= tracking in =TerminalCommandExecutor=
+           (currently returns None at terminal_executor.rs:547)
+     - [ ] Populate =pipeline_status= in =TerminalInterceptor=
+           (currently hardcoded null at terminal_interceptor.rs:217)
+     - [ ] Wire =SandboxCommandCompleted= metrics through REST SSE
+
+**** Other Event Mappings
+     - [x] Diff propagation: =SessionDiffEvent= exists and is emitted (auto_snapshot.rs:111-127)
+     - [x] FileRead line range: =SessionFileReadEvent= has =start_line=, =end_line=
+     - [x] UserInput: =SessionUserInputEvent= has =input_type= field
+     - [ ] Add FileDelete event or tool-arg mapping for Deleted cards
+     - [ ] Define correlation strategy between Shell Execution and Process Execution
+     - [ ] Add stderr signaling for sandbox output (Log or CommandChunk equivalent)
+     - [ ] Add native UI (passthrough recorder) output mapping into SessionEvent pipeline
 
 *** Verification
     - test_name: test_user_input_forwarded_with_type
@@ -454,17 +662,33 @@
 
 ** M2: RAN Card with Pipeline Visualization
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
+   :note: PipelineMeta defined but NOT wired to production rendering
    :END:
 
 *** Deliverables
-    - [ ] TUI: =RanCard= implementing =ActivityCard= with pipeline coloring
-    - [ ] TUI: Per-command exit code coloring (green=0, red=non-zero, gray=skipped)
+    - [x] TUI: =PipelineMeta= and =PipelineSegment= structs defined (task_execution.rs)
+    - [x] TUI: =PipelineMeta::from_pipeline_status()= converter implemented
+    - [x] TUI: =format_command_line()= with pipeline coloring EXISTS but only in tests
+          (agent_session_view.rs:552, test at lines 1266-1294)
+    - [ ] TUI: *CRITICAL*: Wire =PipelineMeta= to production rendering
+          Currently =pipeline: _= is IGNORED in =format_activity_row()= (line 795)
+          The #[cfg(test)] import at lines 14-17 prevents production use
+    - [ ] TUI: Per-command exit code coloring in production (not just tests)
     - [ ] TUI: Output size indicator next to each command (e.g., "12K")
     - [ ] TUI: Command syntax highlighting (operators, flags, arguments)
     - [ ] TUI: Stderr gutter indicator for error lines
-    - [ ] WebUI: RanCard component with matching visualization
-    - [ ] WebUI: PipelineTitleViewModel with per-segment colors and sizes
+    - [ ] WebUI: =RanCard= component with pipeline visualization (needs creation per M0.5)
+    - [ ] WebUI: Per-segment exit code coloring (green/red/gray)
+    - [ ] WebUI: Output size indicators per pipeline segment
+    - [ ] WebUI: Command syntax highlighting (PRD lines 146-150):
+          - Commands: =color:primary=
+          - Operators (|, &&, ;): =color:warning= (bold)
+          - Flags (-help): =color:accent=
+          - Arguments: =color:text=
+    - [ ] WebUI: Stderr output visual differentiation (red prefix or gutter)
+    - [ ] WebUI: Stop button for running commands
+    - [x] WebUI: =ActivityCardVM= handles 'ran' type with exit status
 
 *** Verification
     - test_name: test_ran_card_pipeline_segment_colors
@@ -541,7 +765,13 @@
     - [ ] TUI: =EditedCard= with +N -M summary and diff preview
     - [ ] TUI: =DeletedCard= with file list
     - [ ] TUI: Code block rendering with language header and copy button
-    - [ ] WebUI: Matching card components + ViewModels with shared rendering helpers
+    - [ ] WebUI: =ThoughtCard= component with markdown rendering
+    - [ ] WebUI: =ReadCard= component with file list and line ranges
+    - [ ] WebUI: =EditedCard= component with +N -M summary
+    - [ ] WebUI: =DeletedCard= component with file list
+    - [ ] WebUI: Code block rendering with language header, copy button, syntax highlighting
+    - [ ] WebUI: =PlanCard= component for todo list display (PRD lines 266-270)
+    - [ ] WebUI: Shared rendering helpers (markdown, code blocks) across card types
 
 *** Verification
     - test_name: test_thought_card_markdown_bullet_points
@@ -596,6 +826,77 @@
     - [ ] Create crates/ah-tui/src/view/cards/read_card.rs
     - [ ] Create crates/ah-tui/src/view/cards/edited_card.rs
     - [ ] Create crates/ah-tui/src/view/cards/deleted_card.rs
+
+** M3.1: PLAN Card (Todo List)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    Per WebUI-PRD.md lines 266-270:
+    - [ ] WebUI: =PlanCardVM= with:
+          - =entries: PlanEntry[]= with content, status (pending/in_progress/completed)
+          - =isUpdate: boolean= for incremental vs full replacement mode
+          - =updateEntries()= method for incremental updates
+    - [ ] WebUI: =PlanCard.tsx= component with:
+          - Status icons: ○ (pending), ● (in_progress), ✓ (completed)
+          - Priority emphasis for high-priority items
+          - Visual distinction for update mode
+    - [ ] TUI: =PlanCard= implementing =ActivityCard= trait
+    - [ ] TUI: Status icon rendering using Unicode symbols
+    - [ ] REST: =SessionPlanEvent= type (if not already present)
+    - [ ] Ensure Plan events flow through SSE to WebUI
+
+*** Verification
+    - test_name: test_plan_card_vm_entry_status
+      description: Verifies PlanCardVM tracks entry statuses correctly
+      status: pending
+
+    - test_name: test_plan_card_status_icons
+      description: Verifies correct icons for pending/in_progress/completed
+      status: pending
+
+    - test_name: test_plan_card_incremental_update
+      description: Verifies is_update=true shows as incremental update
+      status: pending
+
+    - test_name: storybook_plan_card_variants
+      description: Storybook stories for all plan card states
+      status: pending
+
+*** Implementation Details
+    Plan card layout (per WebUI-PRD):
+
+    #+begin_example
+    ╭────────╮                                    ╭───┬───┬───────╮
+  ╭─┤  PLAN  ├────────────────────────────────────┤ ❐ │ ▼ │ 14:30 ├─╮
+  │ ╰────────╯                                    ╰───┴───┴───────╯ │
+  │                                                                 │
+  │  ✓ Research authentication libraries                           │
+  │  ● Implement JWT token validation                               │
+  │  ○ Add refresh token endpoint                                   │
+  │  ○ Write integration tests                                      │
+  │                                                                 │
+  ╰─────────────────────────────────────────────────────────────────╯
+    #+end_example
+
+    Status icons and colors:
+    - ○ Pending: =color:muted=
+    - ● In Progress: =color:primary= (bold)
+    - ✓ Completed: =color:success=
+
+*** Key Source Files
+    - specs/Public/WebUI-PRD.md lines 266-270 - PLAN card specification
+    - webui/app/src/viewmodel/ - Location for new PlanCardVM
+    - crates/ah-tui/src/view/cards/ - Location for TUI PlanCard
+
+*** Outstanding Tasks
+    - [ ] Create webui/app/src/viewmodel/plan-card-vm.ts
+    - [ ] Create webui/app/src/viewmodel/__tests__/plan-card-vm.test.ts
+    - [ ] Create PlanCard.tsx component
+    - [ ] Add PlanCard.stories.tsx
+    - [ ] Create crates/ah-tui/src/view/cards/plan_card.rs
+    - [ ] Add Plan event handling to activity timeline
 
 ** M4: Diff Visualization
    :PROPERTIES:
@@ -663,8 +964,15 @@
     - [ ] TUI: Warning/error coloring at >80% usage
     - [ ] TUI: Target branch display in footer
     - [ ] TUI: Context-sensitive keyboard shortcuts
-    - [ ] WebUI: Footer component with token display
-    - [ ] WebUI: TokenUsageViewModel with thresholds and computed percentage
+    - [ ] TUI: Context indicator in Instructions Card (circular, shows usage up to insertion point)
+    - [ ] WebUI: Footer component with token display and context-sensitive shortcuts
+    - [ ] WebUI: =TokenUsageViewModel= with thresholds and computed percentage
+    - [ ] WebUI: Context indicator in Instructions Card:
+          - Small circular progress indicator
+          - Shows context consumed up to current position (important when forking)
+          - Color coding: Green (0-60%), Yellow (60-80%), Red (80-100%)
+          - Hover tooltip with input/output breakdown and cost estimate
+    - [ ] WebUI: Recalculate context indicator when Instructions Card is repositioned for forking
 
 *** Verification
     - test_name: test_token_accumulator_from_turn_complete
@@ -720,15 +1028,20 @@
 
 ** M6: Instructions Card and Task Entry
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
 
 *** Deliverables
-    - [ ] TUI: Instructions card with textarea using tui-textarea
-    - [ ] TUI: Action bar with Models/GO/Options buttons
-    - [ ] TUI: Optimistic submission state with spinner
-    - [ ] TUI: STOP button during agent processing
-    - [ ] WebUI: Instructions card component + ViewModel
+    - [x] TUI: Instructions card rendering wired via =draft_card::render_draft_card=
+          (agent_session_view.rs:7 import, lines 912-920 =render_task_entry_card()=)
+    - [x] TUI: Action bar with buttons (draft_card.rs implementation)
+    - [ ] TUI: Optimistic submission state with spinner (not yet implemented)
+    - [ ] TUI: STOP button toggle during agent processing
+    - [x] WebUI: =InstructionsCardVM= (viewmodel/instructions-card-vm.ts, 927 lines, 132 tests)
+          - Forking support: =moveToFork()=, =moveToBottom()=
+          - Submission states: idle → submitting → unconfirmed → confirmed
+          - Agent selection override
+    - [ ] WebUI: =InstructionsCard.tsx= component (needs creation per M0.5)
 
 *** Verification
     - test_name: test_instructions_card_button_layout
@@ -772,14 +1085,19 @@
 
 ** M7: Hero Card and Docking
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
+   :note: WebUI VM complete (HeroCardVM with 136 tests), TUI and component creation pending
    :END:
 
 *** Deliverables
     - [ ] TUI: Hero card styling (accent border, bold content)
     - [ ] TUI: Elapsed time display updating every second
     - [ ] TUI: Docking behavior when scrolled out of view
-    - [ ] WebUI: Hero card with sticky positioning + ViewModel state
+    - [x] WebUI: =HeroCardVM= (viewmodel/hero-card-vm.ts, 565 lines, 136 tests)
+          - Elapsed time tracking: =formatElapsedTime()=, =startTimer()=, =stopTimer()=
+          - Docking state: =isDocked=, =dock()=, =undock()=
+          - Stop button: =canStop=, =requestStop()=
+    - [ ] WebUI: =HeroCard.tsx= component with sticky positioning (needs creation per M0.5)
 
 *** Verification
     - test_name: test_hero_card_accent_border
@@ -818,14 +1136,22 @@
 
 ** M8: Timeline Forking and Dimmed Events
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
+   :note: WebUI VMs complete (ActivityTimelineVM, InstructionsCardVM forking), TUI and components pending
    :END:
 
 *** Deliverables
     - [ ] TUI: Fork point keyboard navigation (Ctrl+Up/Down)
     - [ ] TUI: Dimmed rendering for discarded events (below fork)
     - [ ] TUI: Fork tooltip on hover between cards
-    - [ ] WebUI: Fork UI with dimmed events + ViewModel state
+    - [x] WebUI: =ActivityTimelineVM= forking support (viewmodel/activity-timeline-vm.ts)
+          - =forkPosition: number | null= - Current fork point
+          - =setForkPosition()= - Set fork point between cards
+          - =clearForkPosition()= - Return to normal mode
+          - =isDimmed(cardIndex)= - Check if card is below fork
+    - [x] WebUI: =InstructionsCardVM= fork positioning
+          - =moveToFork(position)= - Position card at fork point
+    - [ ] WebUI: Fork UI components (tooltip, dimmed styling) (needs creation per M0.5)
 
 *** Verification
     - test_name: test_fork_keyboard_moves_instructions
@@ -869,7 +1195,8 @@
 
 ** M9: User Input Cards (YOU WROTE / YOU SAID)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
+   :note: WebUI ActivityCardVM has 'user' type, inputType and collaborative mode pending
    :END:
 
 *** Deliverables
@@ -877,7 +1204,10 @@
     - [ ] TUI: Collaborative mode with user names
     - [ ] TUI: Optimistic state with spinner
     - [ ] TUI: Confirmation on server acknowledgment
-    - [ ] WebUI: UserInputCard component + ViewModel state
+    - [x] WebUI: =ActivityCardVM= includes 'user' card type with optimistic state handling
+    - [ ] WebUI: Add =inputType= ('text' | 'audio') to user card props
+    - [ ] WebUI: Add collaborative mode user name display
+    - [ ] WebUI: UserInputCard rendering component (needs creation per M0.5)
 
 *** Verification
     - test_name: test_user_input_card_text_title
@@ -918,14 +1248,16 @@
 
 ** M10: Scenario-Driven Testing
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
 
 *** Deliverables
-    - [ ] Scenario test runner using TestBackend and fake time
-    - [ ] WebUI: Scenario runner that drives ViewModels with SSE events (YAML/JSON)
-    - [ ] WebUI: Storybook snapshot coverage for each card variant
-    - [ ] Scenario format with SSE events and assertions
+    - [ ] TUI: Scenario test runner using TestBackend and fake time
+    - [x] WebUI: Scenario runner exists (=webui/app/src/test/scenario-runner.ts=)
+          - Defines =ScenarioRunResult= interface
+          - Event type unions for scenario steps
+    - [ ] WebUI: Storybook snapshot coverage for each card variant (see M17)
+    - [ ] Scenario format alignment with SSE events and assertions
     - [ ] Golden file generation and comparison
     - [ ] Interactive scenario player
     - [ ] CI integration for golden file tests
@@ -969,6 +1301,343 @@
     - [ ] Implement ViewModel assertion DSL
     - [ ] Set up golden file storage in crates/ah-tui/tests/__goldens__/
     - [ ] Create initial scenarios for each card type
+
+** M11: Timeline Search Mode
+   :PROPERTIES:
+   :status: partially_completed
+   :note: WebUI TimelineSearchVM complete (1163 lines, tests passing), TUI and overlay component pending
+   :END:
+
+*** Deliverables
+    - [ ] TUI: Incremental search overlay replacing footer (PRD lines 317-324)
+    - [ ] TUI: Forward/backward search navigation (Ctrl+G / Ctrl+Shift+G)
+    - [ ] TUI: Search result highlighting in cards
+    - [ ] TUI: Search mode keybindings (Enter select, Esc cancel)
+    - [x] WebUI: =TimelineSearchVM= (viewmodel/timeline-search-vm.ts, 1163 lines, tests passing)
+          - Incremental search: =setQuery()=, =performSearch()=
+          - Match navigation: =nextMatch()=, =previousMatch()=, =goToMatch()=
+          - Search options: case sensitive, whole word, regex
+          - Scroll restoration: =cancel()= restores original position
+    - [ ] WebUI: Search input overlay component (needs creation per M0.5)
+    - [ ] WebUI: Search result highlighting in activity cards
+    - [ ] WebUI: Keyboard shortcut integration (Ctrl+F, Ctrl+G)
+
+*** Verification
+    - test_name: test_search_mode_activation
+      description: Verifies Ctrl+F activates search mode and shows overlay
+      status: pending
+
+    - test_name: test_search_navigation_forward_backward
+      description: Verifies Enter/Shift+Enter navigate between matches
+      status: pending
+
+*** Key Source Files
+    - specs/Public/Agent-Activity-TUI-PRD.md lines 317-324 - Search mode specification
+    - specs/Public/WebUI-PRD.md lines 289-293 - WebUI search specification
+
+** M12: Output Inspection Modal
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] TUI: Output inspection modal using read-only =tui-textarea= (PRD lines 271-281)
+    - [ ] TUI: Stderr gutter indicator (=color:gutter:stderr:background=)
+    - [ ] TUI: Binary hex viewer mode (two-column hex + ASCII)
+    - [ ] WebUI: Output inspection modal component
+    - [ ] WebUI: Stderr line highlighting
+    - [ ] WebUI: Binary content hex viewer
+
+*** Verification
+    - test_name: test_output_modal_opens_on_indicator_click
+      description: Verifies clicking output size indicator opens modal
+      status: pending
+
+    - test_name: test_output_modal_stderr_gutter
+      description: Verifies stderr lines have colored gutter indicator
+      status: pending
+
+*** Key Source Files
+    - specs/Public/Agent-Activity-TUI-PRD.md lines 271-281 - Output Inspection Modal spec
+
+** M13: Accessibility and Performance
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] WebUI: Full keyboard navigation of timeline (WebUI-PRD lines 729-737)
+    - [ ] WebUI: ARIA labels for activity cards and controls
+    - [ ] WebUI: Screen reader announcements for live updates
+    - [ ] WebUI: High contrast mode support
+    - [ ] WebUI: Reduced motion option for animations
+    - [ ] WebUI: Virtual scrolling for large activity lists (WebUI-PRD lines 393-395)
+    - [ ] WebUI: Lazy loading of diff sections
+    - [ ] TUI: Smooth scroll animations with configurable speed
+    - [ ] TUI: Auto-follow behavior (scroll to newest, pause on scroll up)
+
+*** Verification
+    - test_name: test_keyboard_navigation_timeline
+      description: Verifies arrow keys navigate between activity cards
+      status: pending
+
+    - test_name: test_virtual_scrolling_performance
+      description: Verifies 1000+ events render without performance degradation
+      status: pending
+
+*** Key Source Files
+    - specs/Public/WebUI-PRD.md lines 729-737 - Accessibility requirements
+    - specs/Public/WebUI-PRD.md lines 393-395, 770-772 - Performance requirements
+    - specs/Public/Agent-Activity-TUI-PRD.md lines 444-450 - TUI performance
+
+** M14: WebUI Advanced Interactions
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] WebUI: Click-to-branch hover indicators (WebUI-PRD lines 248-250)
+    - [ ] WebUI: Edit-to-branch for previous prompts (WebUI-PRD lines 250-251)
+    - [ ] WebUI: Command syntax highlighting (commands, operators, flags, arguments)
+    - [ ] WebUI: File icons (optional Nerd Font support or fallback icons)
+    - [ ] WebUI: Tooltip system for output size details (bytes/tokens/lines)
+
+*** Verification
+    - test_name: test_click_to_branch_hover
+      description: Verifies hover between cards shows "click to branch here" indicator
+      status: pending
+
+    - test_name: test_edit_previous_prompt
+      description: Verifies edit button on previous instructions enables editing
+      status: pending
+
+    - test_name: test_context_indicator_updates_on_fork
+      description: Verifies Instructions Card context indicator recalculates when repositioned
+      status: pending
+
+*** Key Source Files
+    - specs/Public/WebUI-PRD.md lines 248-251 - Branch interaction
+    - specs/Public/WebUI-PRD.md lines 271-275 - Context card
+    - specs/Public/Agent-Activity-TUI-PRD.md lines 146-150 - Command syntax colors
+
+** M15: WebUI Context Management Features
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    Per WebUI-PRD.md lines 307-330:
+
+**** Model Performance Metrics (lines 307-312)
+     - [ ] Extend =ContextWindowIndicatorVM= with:
+           - =responseTimeMs: number= - Average response time for current model
+           - =tokensPerSecond: number= - Running average TPS
+           - =successRate: number= - Success vs failed responses percentage
+           - =costAccumulated: number= - Real-time cost with budget warnings
+     - [ ] Add model comparison view (side-by-side metrics)
+     - [ ] Add performance history tracking
+
+**** File Context Selector (lines 315-320)
+     - [ ] Extend =FileContextSelectorVM= with:
+           - =lineRangeSelection: boolean= - Enable line range picker
+           - =filePreview: string | null= - Preview content on hover
+           - =markdownSectionMode: boolean= - Select by heading
+           - =tokenImpact: number= - Show token count before adding
+     - [ ] Create =FileContextSelectorPanel.tsx= with fuzzy search
+
+**** Tool Configuration Panel (lines 321-325)
+     - [ ] Extend =ToolConfigurationVM= with:
+           - =categories: ToolCategory[]= - Grouped by function
+           - =dependencies: Map<string, string[]>= - Tool dependency indicators
+           - =presets: ToolPreset[]= - Saved configurations
+     - [ ] Create =ToolConfigurationPanel.tsx= with toggle grid
+
+**** Attachment Manager (lines 326-330)
+     - [ ] Create =AttachmentManagerVM= with:
+           - =attachments: Attachment[]= with type, size, preview
+           - =dragActive: boolean= - Drag-drop state
+           - =sizeWarning: boolean= - Size/token limit indicator
+           - =batchSelect: boolean= - Multi-file selection mode
+     - [ ] Create =AttachmentManager.tsx= with drag-drop zone
+     - [ ] Support image paste and screenshot capture
+
+*** Verification
+    - test_name: test_model_performance_tps_calculation
+      description: Verifies TPS calculated from response stream timing
+      status: pending
+
+    - test_name: test_file_context_line_range_selection
+      description: Verifies line range picker returns correct ranges
+      status: pending
+
+    - test_name: test_tool_config_preset_save_load
+      description: Verifies tool presets save and restore correctly
+      status: pending
+
+    - test_name: test_attachment_drag_drop_state
+      description: Verifies drag state updates correctly during drag
+      status: pending
+
+*** Key Source Files
+    - specs/Public/WebUI-PRD.md lines 307-330 - Full specification
+    - webui/app/src/viewmodel/context-window-indicator-vm.ts - Existing VM to extend
+    - webui/app/src/viewmodel/file-context-selector-vm.ts - Existing VM to extend
+    - webui/app/src/viewmodel/tool-configuration-vm.ts - Existing VM to extend
+
+** M16: Auto-scroll and Auto-follow Behavior
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    Per Agent-Activity-TUI-PRD.md lines 199-204:
+    - [ ] TUI: Add =is_auto_following: bool= to activity timeline ViewModel
+    - [ ] TUI: Pause auto-follow when user scrolls up (scroll offset > 0)
+    - [ ] TUI: Resume auto-follow when scrolled to bottom
+    - [ ] TUI: Visual indicator for paused state (e.g., "↓ New events" button)
+    - [ ] WebUI: Add =isAutoFollowing: boolean= to =ActivityTimelineVM=
+    - [ ] WebUI: Implement scroll position detection
+    - [ ] WebUI: "Jump to latest" button when paused
+    - [ ] WebUI: Smooth scroll animation for new events
+
+*** Verification
+    - test_name: test_auto_follow_pauses_on_scroll_up
+      description: Verifies isAutoFollowing becomes false when scrolled up
+      status: pending
+
+    - test_name: test_auto_follow_resumes_at_bottom
+      description: Verifies isAutoFollowing becomes true when at scroll bottom
+      status: pending
+
+    - test_name: test_new_events_indicator_when_paused
+      description: Verifies "New events" indicator shows when paused with new events
+      status: pending
+
+*** Implementation Details
+    Auto-follow state machine:
+
+    #+begin_example
+    [Following] --user scrolls up--> [Paused]
+        ↑                                │
+        │                                │
+        └──user scrolls to bottom────────┘
+    #+end_example
+
+    ViewModel additions:
+    #+begin_src typescript
+    interface ActivityTimelineState {
+      isAutoFollowing: boolean;
+      scrollOffset: number;
+      hasUnseenEvents: boolean;  // True when paused with new events
+      latestEventId: string | null;
+    }
+    #+end_src
+
+*** Key Source Files
+    - specs/Public/Agent-Activity-TUI-PRD.md lines 199-204 - Auto-follow specification
+    - webui/app/src/viewmodel/activity-timeline-vm.ts - Existing VM (check if has this)
+    - crates/ah-tui/src/view_model/task_execution.rs - TUI ViewModel
+
+** M17: Storybook Visual Coverage
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    Per WebUI-Testing-Architecture.md, ensure comprehensive Storybook visual coverage
+    (currently only 9 story files exist vs 26+ ViewModels):
+    - [ ] Stories for =ActivityCard= variants:
+          - RAN card (success, failure, pipeline, running)
+          - THOUGHT card (markdown, code blocks)
+          - READ card (single file, multiple files, with ranges)
+          - EDITED card (with diff summary)
+          - DELETED card
+          - PLAN card (all status combinations)
+          - USER card (confirmed, unconfirmed/optimistic)
+    - [ ] Stories for =HeroCard=:
+          - Running state with elapsed timer
+          - Docked state
+          - Completed state
+    - [ ] Stories for =InstructionsCard=:
+          - Normal position
+          - Fork position (with dimmed events)
+          - Optimistic submission state
+    - [ ] Stories for =TimelineSearch=:
+          - Active with matches
+          - Active with no matches
+          - Navigation state
+    - [ ] Stories for =ContextWindowIndicator=:
+          - Low usage (green)
+          - Medium usage (yellow)
+          - High usage (red)
+          - Critical usage with warning
+    - [ ] Stories for =FeedbackPanel=:
+          - Question type
+          - Options type
+          - Confirmation type
+          - Expiration timer
+
+*** Verification
+    - test_name: storybook_build_succeeds
+      description: Verifies Storybook builds without errors
+      status: pending
+
+    - test_name: storybook_visual_snapshots
+      description: Visual regression tests for all stories
+      status: pending
+
+*** Implementation Details
+    Story file naming convention:
+    - =ComponentName.stories.tsx= in same directory as component
+    - Stories should use hardcoded ViewModel state (no mock APIs)
+    - Each story documents one visual state
+
+    Priority order (by user-facing importance):
+    1. ActivityCard variants (most visible)
+    2. HeroCard and InstructionsCard (key interactions)
+    3. Timeline features (search, feedback)
+    4. Context indicators
+
+*** Key Source Files
+    - specs/Public/WebUI-Testing-Architecture.md - Testing architecture
+    - webui/app/.storybook/ - Storybook configuration
+    - webui/app/src/components/**/*.stories.tsx - Existing stories
+
+** M18: Session Management and Sub-sessions
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    Per WebUI-PRD.md lines 229-234 (SessionTabsVM exists but components needed):
+    - [ ] =SessionBreadcrumbs.tsx= component showing:
+          - "workspace → session-name" path
+          - "workspace → parent-session → sub-session" for branches
+          - Clickable workspace link to task list
+    - [ ] Sub-session popup menu:
+          - List of sibling sub-sessions
+          - Auto-generated names from branching prompt
+          - Visual tree hierarchy indicator
+    - [ ] Connect =SessionTabsVM= to breadcrumb component
+    - [ ] Create sub-session when forking with new instructions
+    - [ ] Preserve parent session state when branching
+
+*** Verification
+    - test_name: test_breadcrumb_path_display
+      description: Verifies breadcrumb shows correct path hierarchy
+      status: pending
+
+    - test_name: test_sub_session_creation_on_fork
+      description: Verifies forking creates new sub-session
+      status: pending
+
+    - test_name: test_sub_session_name_generation
+      description: Verifies sub-session names summarize branching prompt
+      status: pending
+
+*** Key Source Files
+    - specs/Public/WebUI-PRD.md lines 229-234 - Breadcrumb specification
+    - webui/app/src/viewmodel/session-tabs-vm.ts - Existing VM (31KB)
 
 * References
   - [[file:Agent-Activity-TUI-PRD.md][Agent Activity TUI PRD]] - Complete UI specification
