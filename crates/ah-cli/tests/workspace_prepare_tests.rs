@@ -52,6 +52,13 @@ fn create_temp_git_repo() -> TempDir {
         .output()
         .expect("Failed to configure git name");
 
+    // Disable GPG signing to avoid failures when global config has commit.gpgsign=true
+    Command::new("git")
+        .args(["config", "commit.gpgsign", "false"])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to disable GPG signing");
+
     // Create initial commit so we have a branch to work with
     let readme_path = temp_dir.path().join("README.md");
     std::fs::write(&readme_path, "# Test Repository\n").expect("Failed to write README");
