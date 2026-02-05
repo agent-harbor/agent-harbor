@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make the TUI dashboard more usable by default (2x2 larger task grid, clear reprompt cues, meaningful task names, and a strong default arena model combo).
-  :related_specs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Task-Entry-TUI-PRD.md][Task-Entry-TUI-PRD.md]], [[file:TUI-Keyboard-Shortcuts.md][TUI-Keyboard-Shortcuts.md]], [[file:Testing-TUI-with-Ratatui-TestBackend.md][Testing-TUI-with-Ratatui-TestBackend.md]]
+  :related_specs: [[file:TUI-Dashboard-MVP.md][TUI-Dashboard-MVP.md]], [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Task-Entry-TUI-PRD.md][Task-Entry-TUI-PRD.md]], [[file:TUI-Keyboard-Shortcuts.md][TUI-Keyboard-Shortcuts.md]], [[file:Testing-TUI-with-Ratatui-TestBackend.md][Testing-TUI-with-Ratatui-TestBackend.md]]
   :END:
 
   This status file tracks incremental UX improvements to the =ah-tui= dashboard view.
