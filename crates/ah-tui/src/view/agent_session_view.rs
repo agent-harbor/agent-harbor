@@ -160,6 +160,10 @@ impl Renderable for ControlBox {
 // 1. Single-style mode: entire line has one optional style (default behavior)
 // 2. Multi-span mode: line contains multiple styled segments for complex formatting
 //    (e.g., diff summary with "+N" in green and "-N" in red)
+//
+// Stderr indicator:
+// When `is_stderr` is true, a red gutter indicator is rendered on the left side
+// of the line using `theme.gutter_stderr_bg` and `theme.gutter_stderr_fg`.
 #[derive(Debug, Clone)]
 pub struct ContentLine {
     /// Plain text content (used when spans is empty)
@@ -169,6 +173,9 @@ pub struct ContentLine {
     /// Multiple styled segments for complex line formatting.
     /// When non-empty, `text` and `style` are ignored in favor of spans.
     pub spans: Vec<(String, Option<Style>)>,
+    /// Whether this line is from stderr output.
+    /// When true, a red gutter indicator is displayed on the left.
+    pub is_stderr: bool,
 }
 
 impl ContentLine {
@@ -177,6 +184,7 @@ impl ContentLine {
             text: text.into(),
             style: None,
             spans: Vec::new(),
+            is_stderr: false,
         }
     }
 
@@ -185,6 +193,7 @@ impl ContentLine {
             text: text.into(),
             style: Some(style),
             spans: Vec::new(),
+            is_stderr: false,
         }
     }
 
@@ -197,7 +206,28 @@ impl ContentLine {
             text: String::new(),
             style: None,
             spans,
+            is_stderr: false,
         }
+    }
+
+    /// Create a stderr output line with a gutter indicator.
+    ///
+    /// Stderr lines display a red gutter indicator using theme.gutter_stderr_bg/fg.
+    pub fn stderr<S: Into<String>>(text: S) -> Self {
+        Self {
+            text: text.into(),
+            style: None,
+            spans: Vec::new(),
+            is_stderr: true,
+        }
+    }
+
+    /// Mark this line as coming from stderr output.
+    ///
+    /// This will cause a red gutter indicator to be rendered.
+    pub fn with_stderr(mut self, is_stderr: bool) -> Self {
+        self.is_stderr = is_stderr;
+        self
     }
 
     /// Returns true if this line uses multi-span mode.
@@ -229,9 +259,24 @@ impl Renderable for ContentArea {
                 break;
             }
 
-            // Left border
-            draw_char_at(frame, area.x, y, '│', theme.border);
-            draw_char_at(frame, area.x + 1, y, ' ', theme.bg);
+            // Left border with optional stderr gutter indicator
+            // When is_stderr is true, render a red gutter indicator instead of the normal border
+            if line.is_stderr {
+                // Stderr gutter: render a red indicator character with theme colors
+                // Use "!" as the indicator character with gutter_stderr colors
+                if let Some(cell) = frame.buffer_mut().cell_mut((area.x, y)) {
+                    cell.set_char('│');
+                    cell.set_fg(theme.border);
+                }
+                if let Some(cell) = frame.buffer_mut().cell_mut((area.x + 1, y)) {
+                    cell.set_char('!');
+                    cell.set_fg(theme.gutter_stderr_fg);
+                    cell.set_bg(theme.gutter_stderr_bg);
+                }
+            } else {
+                draw_char_at(frame, area.x, y, '│', theme.border);
+                draw_char_at(frame, area.x + 1, y, ' ', theme.bg);
+            }
 
             // Content
             let content_x = area.x + 2;
@@ -442,6 +487,10 @@ impl Renderable for Card {
         draw_string_at(frame, x, bottom_y, "╰", border_color);
         x += 1;
 
+        // Detect if the first segment is a stop button (content is "■")
+        let has_stop_button =
+            self.control_box.segments.first().map(|s| s.content == "■").unwrap_or(false);
+
         for (i, segment) in self.control_box.segments.iter().enumerate() {
             if i > 0 {
                 // Separator: Top "┬", Mid "│", Bot "┴"
@@ -452,8 +501,32 @@ impl Renderable for Card {
             }
 
             let seg_width = segment.width;
-            let color = if Some(ControlFocus::from_index(i)) == self.control_box.focused_segment {
-                theme.primary
+
+            // Determine if this segment is focused
+            // When stop button is present: 0=Stop, 1=Copy, 2=Expand
+            // When stop button is absent:  0=Copy, 1=Expand
+            let segment_focus = if has_stop_button {
+                match i {
+                    0 => Some(ControlFocus::Stop),
+                    1 => Some(ControlFocus::Copy),
+                    2 => Some(ControlFocus::Expand),
+                    _ => None,
+                }
+            } else {
+                match i {
+                    0 => Some(ControlFocus::Copy),
+                    1 => Some(ControlFocus::Expand),
+                    _ => None,
+                }
+            };
+
+            // Determine color: use error for focused stop button, primary for other focused segments
+            let color = if segment_focus == self.control_box.focused_segment {
+                if segment_focus == Some(ControlFocus::Stop) {
+                    theme.error // Use bright error color for focused stop button
+                } else {
+                    theme.primary
+                }
             } else {
                 segment.style.fg.unwrap_or(theme.muted)
             };
@@ -536,6 +609,87 @@ fn context_color(pct: u8, theme: &Theme) -> Color {
     } else {
         theme.text
     }
+}
+
+/// Shell operators that separate commands in a pipeline or compound statement.
+///
+/// These operators are rendered with warning color (bold) and trigger the next
+/// word to be treated as a command (rendered with primary color, bold).
+const SHELL_OPERATORS: &[&str] = &["|", "&&", ";", ">", ">>", "||", "2>", "2>>", "&"];
+
+/// Apply syntax highlighting to a shell command string.
+///
+/// This function provides syntax highlighting for shell commands according to the spec:
+/// - **Commands**: primary color, bold (executable names after operators)
+/// - **Operators** (`|`, `&&`, `;`, `>`, `>>`): warning color, bold
+/// - **Flags** (`-help`, `--verbose`): accent color
+/// - **Arguments**: text color
+///
+/// Reference: tui_mockup.py lines 173-195
+pub fn highlight_command_syntax(cmd: &str, theme: &Theme, dimmed: bool) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let parts: Vec<&str> = cmd.split(' ').collect();
+    let mut expect_command = true;
+
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            // Handle multiple spaces - preserve whitespace
+            if i > 0 {
+                spans.push(Span::raw(" "));
+            }
+            continue;
+        }
+
+        // Check if this part is a shell operator
+        if SHELL_OPERATORS.contains(part) {
+            spans.push(Span::styled(
+                (*part).to_string(),
+                Style::default()
+                    .fg(if dimmed {
+                        theme.dim_text
+                    } else {
+                        theme.warning
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ));
+            expect_command = true;
+        } else if expect_command {
+            // This is a command (executable name)
+            spans.push(Span::styled(
+                (*part).to_string(),
+                Style::default()
+                    .fg(if dimmed {
+                        theme.dim_text
+                    } else {
+                        theme.primary
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ));
+            expect_command = false;
+        } else if part.starts_with('-') {
+            // This is a flag
+            spans.push(Span::styled(
+                (*part).to_string(),
+                Style::default().fg(if dimmed { theme.dim_text } else { theme.accent }),
+            ));
+        } else {
+            // This is an argument
+            spans.push(Span::styled(
+                (*part).to_string(),
+                Style::default().fg(if dimmed { theme.dim_text } else { theme.text }),
+            ));
+        }
+
+        // Add space between parts
+        spans.push(Span::raw(" "));
+    }
+
+    // Remove trailing space if present
+    if !spans.is_empty() && spans.last().map(|s| s.content.as_ref()) == Some(" ") {
+        spans.pop();
+    }
+
+    spans
 }
 
 /// Format a shell pipeline with semantic coloring and optional size metadata.
@@ -708,6 +862,7 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
                         text: line.to_string(),
                         style,
                         spans: Vec::new(),
+                        is_stderr: false,
                     });
                 }
             }
@@ -812,12 +967,27 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
             pipeline,
         } => {
             let command_name = tool_name.split_whitespace().next().unwrap_or(tool_name);
-            let mut title_label = format!("RAN {}", command_name);
-            if !*completed {
-                title_label.push_str(" ■");
-            }
+            let title_label = if *completed {
+                format!("RAN {}", command_name)
+            } else {
+                format!("RUNNING {}", command_name)
+            };
 
-            let segments = vec!["❐".into(), "▼".into(), "00:45".into()];
+            // Build control segments with optional stop button for running commands.
+            // Stop button uses dim-error color when idle, error color when focused/hover.
+            // The stop button is rendered as "■" (filled square) per the PRD spec.
+            let mut segments: Vec<ControlSegment> = Vec::new();
+            if !*completed {
+                // Add stop button for running commands (index 0)
+                segments.push(ControlSegment::new(
+                    "■",
+                    Style::default().fg(theme.dim_error),
+                ));
+            }
+            // Standard control segments: Copy, Expand, Timestamp
+            segments.push("❐".into());
+            segments.push("▼".into());
+            segments.push("00:45".into());
 
             // Build content lines with pipeline-aware coloring
             let mut content_lines: Vec<ContentLine> = Vec::new();
@@ -930,6 +1100,10 @@ fn render_card(
         let control_width = card.control_box.measure(area.width).width as usize;
         let control_start_x = area.x + (area.width as usize - control_width) as u16;
 
+        // Detect if the first segment is a stop button (running commands have "■" as first segment)
+        let has_stop_button =
+            card.control_box.segments.first().map(|s| s.content == "■").unwrap_or(false);
+
         let mut seg_x = control_start_x + 1; // Skip the opening ┤
         for (i, segment) in card.control_box.segments.iter().enumerate() {
             if i > 0 {
@@ -944,10 +1118,22 @@ fn render_card(
                 height: 1,
             };
 
-            let action = match i {
-                0 => AgentSessionMouseAction::Copy(index),
-                1 => AgentSessionMouseAction::Expand(index),
-                _ => continue, // Skip timestamp segment
+            // Map segment index to action, accounting for optional stop button
+            // When stop button is present: 0=Stop, 1=Copy, 2=Expand, 3=Timestamp
+            // When stop button is absent:  0=Copy, 1=Expand, 2=Timestamp
+            let action = if has_stop_button {
+                match i {
+                    0 => AgentSessionMouseAction::Stop(index),
+                    1 => AgentSessionMouseAction::Copy(index),
+                    2 => AgentSessionMouseAction::Expand(index),
+                    _ => continue, // Skip timestamp segment
+                }
+            } else {
+                match i {
+                    0 => AgentSessionMouseAction::Copy(index),
+                    1 => AgentSessionMouseAction::Expand(index),
+                    _ => continue, // Skip timestamp segment
+                }
             };
 
             hits.register(hit_area, action);
@@ -1622,5 +1808,273 @@ mod tests {
                 "Output size should be styled with muted color"
             );
         }
+    }
+
+    /// Verifies commands after failure are grayed (muted color).
+    ///
+    /// Verification requirement: test_ran_card_skipped_command_gray
+    /// When a pipeline command fails, subsequent commands are skipped and should
+    /// be displayed in muted/gray color to indicate they were not executed.
+    #[test]
+    fn test_ran_card_skipped_command_gray() {
+        let theme = Theme::default();
+        // Pipeline: first command succeeds, second fails, third is skipped
+        let pipeline = PipelineMeta {
+            segments: vec![
+                PipelineSegment {
+                    command: "find".to_string(),
+                    exit_code: Some(0),
+                    output_bytes: 4096,
+                    output_size: Some("4K".to_string()),
+                    status: Some(PipelineStatus::Success),
+                    is_skipped: false,
+                },
+                PipelineSegment {
+                    command: "xargs".to_string(),
+                    exit_code: Some(1),
+                    output_bytes: 0,
+                    output_size: Some("0B".to_string()),
+                    status: Some(PipelineStatus::Failed),
+                    is_skipped: false,
+                },
+                PipelineSegment {
+                    command: "head".to_string(),
+                    exit_code: None, // Not executed
+                    output_bytes: 0,
+                    output_size: None,
+                    status: Some(PipelineStatus::Skipped),
+                    is_skipped: true,
+                },
+            ],
+        };
+
+        let row = AgentActivityRow::ToolUse {
+            tool_name: "find . -name '*.rs' | xargs grep TODO | head -10".to_string(),
+            tool_execution_id: "test-skipped".to_string(),
+            last_line: None,
+            completed: true,
+            status: ToolStatus::Failed,
+            pipeline: Some(pipeline),
+        };
+
+        let card = format_activity_row(&row, &theme, false);
+        let first_line = &card.content_area.lines[0];
+
+        // Find the 'head' command span (skipped command)
+        let head_span = first_line.spans.iter().find(|(text, _)| text.contains("head"));
+        assert!(head_span.is_some(), "Should find 'head' command in spans");
+
+        if let Some((_, style)) = head_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.muted),
+                "Skipped command 'head' should be grayed out with muted color, but got {:?}",
+                style.and_then(|s| s.fg)
+            );
+        }
+
+        // Also verify the failed command is red
+        let xargs_span = first_line.spans.iter().find(|(text, _)| text.contains("xargs"));
+        if let Some((_, style)) = xargs_span {
+            assert_eq!(
+                style.and_then(|s| s.fg),
+                Some(theme.error),
+                "Failed command 'xargs' should be red/error colored"
+            );
+        }
+    }
+
+    /// Verifies command syntax highlighting for shell operators.
+    ///
+    /// Tests the highlight_command_syntax() function which provides syntax
+    /// coloring for shell commands:
+    /// - Commands: primary color, bold
+    /// - Operators: warning color, bold
+    /// - Flags: accent color
+    /// - Arguments: text color
+    #[test]
+    fn test_command_syntax_highlighting() {
+        let theme = Theme::default();
+
+        // Test command with pipe operator
+        let spans = highlight_command_syntax("cat file.txt | grep pattern", &theme, false);
+
+        // Find and verify 'cat' is primary/bold (first command)
+        let cat_span = spans.iter().find(|s| s.content.contains("cat"));
+        assert!(cat_span.is_some(), "Should find 'cat' command");
+        if let Some(span) = cat_span {
+            assert_eq!(
+                span.style.fg,
+                Some(theme.primary),
+                "Command 'cat' should be primary color"
+            );
+        }
+
+        // Find and verify '|' is warning/bold (operator)
+        let pipe_span = spans.iter().find(|s| s.content.as_ref() == "|");
+        assert!(pipe_span.is_some(), "Should find '|' operator");
+        if let Some(span) = pipe_span {
+            assert_eq!(
+                span.style.fg,
+                Some(theme.warning),
+                "Operator '|' should be warning color"
+            );
+        }
+
+        // Find and verify 'grep' is primary/bold (command after operator)
+        let grep_span = spans.iter().find(|s| s.content.contains("grep"));
+        assert!(grep_span.is_some(), "Should find 'grep' command");
+        if let Some(span) = grep_span {
+            assert_eq!(
+                span.style.fg,
+                Some(theme.primary),
+                "Command 'grep' after operator should be primary color"
+            );
+        }
+    }
+
+    /// Verifies command syntax highlighting for flags.
+    #[test]
+    fn test_command_syntax_highlighting_flags() {
+        let theme = Theme::default();
+
+        let spans = highlight_command_syntax("ls -la --color=auto /tmp", &theme, false);
+
+        // Find and verify '-la' is accent color (flag)
+        let la_span = spans.iter().find(|s| s.content.contains("-la"));
+        assert!(la_span.is_some(), "Should find '-la' flag");
+        if let Some(span) = la_span {
+            assert_eq!(
+                span.style.fg,
+                Some(theme.accent),
+                "Flag '-la' should be accent color"
+            );
+        }
+
+        // Find and verify '--color=auto' is accent color (long flag)
+        let color_span = spans.iter().find(|s| s.content.contains("--color"));
+        assert!(color_span.is_some(), "Should find '--color=auto' flag");
+        if let Some(span) = color_span {
+            assert_eq!(
+                span.style.fg,
+                Some(theme.accent),
+                "Flag '--color=auto' should be accent color"
+            );
+        }
+    }
+
+    /// Verifies stderr gutter indicator is properly set on ContentLine.
+    #[test]
+    fn test_stderr_content_line() {
+        // Test that stderr() constructor sets is_stderr to true
+        let stderr_line = ContentLine::stderr("Error: command not found");
+        assert!(
+            stderr_line.is_stderr,
+            "stderr() should set is_stderr to true"
+        );
+        assert_eq!(stderr_line.text, "Error: command not found");
+
+        // Test that with_stderr() builder method works
+        let line = ContentLine::plain("some output").with_stderr(true);
+        assert!(
+            line.is_stderr,
+            "with_stderr(true) should set is_stderr to true"
+        );
+
+        // Test that normal lines have is_stderr false
+        let normal_line = ContentLine::plain("normal output");
+        assert!(
+            !normal_line.is_stderr,
+            "plain() should set is_stderr to false"
+        );
+    }
+
+    /// Verifies stop button is rendered for running commands.
+    #[test]
+    fn test_stop_button_for_running_commands() {
+        let theme = Theme::default();
+
+        // Running command (not completed)
+        let running_row = AgentActivityRow::ToolUse {
+            tool_name: "npm run build".to_string(),
+            tool_execution_id: "test-running".to_string(),
+            last_line: Some("Building...".to_string()),
+            completed: false,
+            status: ToolStatus::Started,
+            pipeline: None,
+        };
+
+        let running_card = format_activity_row(&running_row, &theme, false);
+
+        // Verify title says "RUNNING" not "RAN"
+        if let Some(ref title_box) = running_card.title_box {
+            assert!(
+                title_box.label.contains("RUNNING"),
+                "Running command should have 'RUNNING' in title, got: {}",
+                title_box.label
+            );
+        }
+
+        // Verify stop button is present (first segment is "■")
+        assert!(
+            !running_card.control_box.segments.is_empty(),
+            "Control box should have segments"
+        );
+        assert_eq!(
+            running_card.control_box.segments[0].content, "■",
+            "First segment should be stop button '■' for running command"
+        );
+
+        // Verify stop button uses dim_error color when not focused
+        assert_eq!(
+            running_card.control_box.segments[0].style.fg,
+            Some(theme.dim_error),
+            "Stop button should use dim_error color when not focused"
+        );
+    }
+
+    /// Verifies stop button is NOT rendered for completed commands.
+    #[test]
+    fn test_no_stop_button_for_completed_commands() {
+        let theme = Theme::default();
+
+        // Completed command
+        let completed_row = AgentActivityRow::ToolUse {
+            tool_name: "npm run build".to_string(),
+            tool_execution_id: "test-completed".to_string(),
+            last_line: Some("Build successful".to_string()),
+            completed: true,
+            status: ToolStatus::Completed,
+            pipeline: None,
+        };
+
+        let completed_card = format_activity_row(&completed_row, &theme, false);
+
+        // Verify title says "RAN" not "RUNNING"
+        if let Some(ref title_box) = completed_card.title_box {
+            assert!(
+                title_box.label.contains("RAN"),
+                "Completed command should have 'RAN' in title, got: {}",
+                title_box.label
+            );
+            assert!(
+                !title_box.label.contains("RUNNING"),
+                "Completed command should NOT have 'RUNNING' in title"
+            );
+        }
+
+        // Verify first segment is NOT a stop button (should be copy button "❐")
+        assert!(
+            !completed_card.control_box.segments.is_empty(),
+            "Control box should have segments"
+        );
+        assert_ne!(
+            completed_card.control_box.segments[0].content, "■",
+            "First segment should NOT be stop button for completed command"
+        );
+        assert_eq!(
+            completed_card.control_box.segments[0].content, "❐",
+            "First segment should be copy button for completed command"
+        );
     }
 }
