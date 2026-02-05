@@ -889,10 +889,10 @@ fn test_running_tool_shows_indicator() {
 
     let buffer = render_buffer(&vm, 100, 28, &theme);
 
-    // The running tool card should show "RAN cargo ■" (black square indicator)
-    // Look for "RAN" which indicates a tool use card
-    let ran_pos = find_text(&buffer, "RAN");
-    assert!(ran_pos.is_some(), "Running tool should show RAN label");
+    // The running tool card should show "RUNNING cargo" with stop button
+    // Look for "RUNNING" which indicates an incomplete (still running) tool use card
+    let running_pos = find_text(&buffer, "RUNNING");
+    assert!(running_pos.is_some(), "Running tool should show RUNNING label");
 
     // The running indicator (black square) should be present
     // Unicode character for black square: \u{25A0}
