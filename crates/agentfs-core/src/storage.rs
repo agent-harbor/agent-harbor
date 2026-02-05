@@ -5,13 +5,15 @@
 
 #[cfg(unix)]
 use libc;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 #[cfg(not(target_os = "linux"))]
 use tracing::debug;
 use tracing::error;
@@ -338,18 +340,68 @@ pub struct HostFsBackend {
     next_id: Mutex<u64>,
     refcounts: Mutex<HashMap<ContentId, usize>>,
     sealed: Mutex<HashMap<ContentId, bool>>,
-    file_handles: Mutex<HashMap<ContentId, Weak<Mutex<File>>>>,
+    file_handles: Mutex<HostFsFileHandleCache>,
+    file_handle_cache_max: usize,
+}
+
+struct HostFsFileHandleCache {
+    handles: HashMap<ContentId, Arc<Mutex<File>>>,
+    lru: VecDeque<ContentId>,
+}
+
+impl HostFsFileHandleCache {
+    fn new() -> Self {
+        Self {
+            handles: HashMap::new(),
+            lru: VecDeque::new(),
+        }
+    }
+
+    fn touch(&mut self, id: ContentId) {
+        if let Some(pos) = self.lru.iter().position(|entry| *entry == id) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(id);
+    }
+
+    fn get(&mut self, id: ContentId) -> Option<Arc<Mutex<File>>> {
+        let handle = self.handles.get(&id).cloned();
+        if handle.is_some() {
+            self.touch(id);
+        }
+        handle
+    }
+
+    fn insert(&mut self, id: ContentId, handle: Arc<Mutex<File>>, max: usize) {
+        if max == 0 {
+            return;
+        }
+        self.handles.insert(id, handle);
+        self.touch(id);
+        while self.handles.len() > max {
+            if let Some(evicted) = self.lru.pop_front() {
+                self.handles.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 impl HostFsBackend {
     pub fn new(root: std::path::PathBuf) -> FsResult<Self> {
         fs::create_dir_all(&root)?;
+        let file_handle_cache_max = std::env::var("AGENTFS_HOSTFS_HANDLE_CACHE_MAX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(256);
         Ok(Self {
             root,
             next_id: Mutex::new(1),
             refcounts: Mutex::new(HashMap::new()),
             sealed: Mutex::new(HashMap::new()),
-            file_handles: Mutex::new(HashMap::new()),
+            file_handles: Mutex::new(HostFsFileHandleCache::new()),
+            file_handle_cache_max,
         })
     }
 
@@ -365,18 +417,19 @@ impl HostFsBackend {
     }
 
     fn insert_handle(&self, id: ContentId, file: File) -> Arc<Mutex<File>> {
-        let mut handles = self.file_handles.lock().unwrap();
         let arc = Arc::new(Mutex::new(file));
-        handles.insert(id, Arc::downgrade(&arc));
+        let mut cache = self.file_handles.lock().unwrap();
+        cache.insert(id, Arc::clone(&arc), self.file_handle_cache_max);
         arc
     }
 
     fn get_or_open_handle(&self, id: ContentId) -> FsResult<Arc<Mutex<File>>> {
-        let mut handles = self.file_handles.lock().unwrap();
-        if let Some(handle) = handles.get(&id).and_then(|weak| weak.upgrade()) {
-            return Ok(handle);
+        {
+            let mut cache = self.file_handles.lock().unwrap();
+            if let Some(handle) = cache.get(id) {
+                return Ok(handle);
+            }
         }
-        handles.remove(&id);
 
         let path = self.content_path(id);
         let file = OpenOptions::new()
@@ -385,9 +438,7 @@ impl HostFsBackend {
             .create(false)
             .open(&path)
             .map_err(io_to_fs_error)?;
-        let arc = Arc::new(Mutex::new(file));
-        handles.insert(id, Arc::downgrade(&arc));
-        Ok(arc)
+        Ok(self.insert_handle(id, file))
     }
 
     fn punch_hole(&self, file: &mut File, offset: u64, len: u64) -> FsResult<()> {
@@ -557,28 +608,60 @@ impl StorageBackend for HostFsBackend {
     }
     fn read(&self, id: ContentId, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
         let handle = self.get_or_open_handle(id)?;
-        let mut file = handle.lock().unwrap();
-        file.seek(SeekFrom::Start(offset))?;
-        let n = file.read(buf)?;
-        Ok(n)
+        #[cfg(unix)]
+        {
+            let file = handle.lock().unwrap();
+            Ok(file.read_at(buf, offset)?)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = handle.lock().unwrap();
+            file.seek(SeekFrom::Start(offset))?;
+            Ok(file.read(buf)?)
+        }
     }
 
     fn write(&self, id: ContentId, offset: u64, data: &[u8]) -> FsResult<usize> {
         let handle = self.get_or_open_handle(id)?;
-        let mut file = handle.lock().unwrap();
-        file.seek(SeekFrom::Start(offset))?;
-        if let Err(err) = file.write_all(data) {
-            error!(
-                target: "agentfs::storage",
-                ?id,
-                offset,
-                size = data.len(),
-                %err,
-                "HostFsBackend write failed"
-            );
-            return Err(err.into());
+        #[cfg(unix)]
+        {
+            let file = handle.lock().unwrap();
+            let mut written = 0usize;
+            while written < data.len() {
+                let n = file.write_at(&data[written..], offset.saturating_add(written as u64))?;
+                if n == 0 {
+                    let err = io::Error::new(io::ErrorKind::WriteZero, "pwrite returned 0 bytes");
+                    error!(
+                        target: "agentfs::storage",
+                        ?id,
+                        offset,
+                        size = data.len(),
+                        %err,
+                        "HostFsBackend write failed"
+                    );
+                    return Err(err.into());
+                }
+                written += n;
+            }
+            Ok(written)
         }
-        Ok(data.len())
+        #[cfg(not(unix))]
+        {
+            let mut file = handle.lock().unwrap();
+            file.seek(SeekFrom::Start(offset))?;
+            if let Err(err) = file.write_all(data) {
+                error!(
+                    target: "agentfs::storage",
+                    ?id,
+                    offset,
+                    size = data.len(),
+                    %err,
+                    "HostFsBackend write failed"
+                );
+                return Err(err.into());
+            }
+            Ok(data.len())
+        }
     }
 
     fn sync(&self, id: ContentId, data_only: bool) -> FsResult<()> {
