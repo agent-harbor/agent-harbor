@@ -152,9 +152,7 @@ fn parse_bullet_point(line: &str) -> Option<MarkdownLine> {
     let trimmed = line.trim_start();
 
     // Check for "- " or "* " at the start
-    if (trimmed.starts_with("- ") || trimmed.starts_with("* "))
-        && trimmed.len() > 2
-    {
+    if (trimmed.starts_with("- ") || trimmed.starts_with("* ")) && trimmed.len() > 2 {
         let content = trimmed[2..].to_string();
         return Some(MarkdownLine::BulletPoint(content));
     }
@@ -212,9 +210,8 @@ pub fn markdown_to_content_lines(lines: &[MarkdownLine], theme: &Theme) -> Vec<C
             MarkdownLine::Header { level, content } => {
                 // Headers use primary color with bold
                 // Level 1 is largest/most prominent
-                let style = Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(ratatui::style::Modifier::BOLD);
+                let style =
+                    Style::default().fg(theme.primary).add_modifier(ratatui::style::Modifier::BOLD);
                 // For level 2+, we could use slightly dimmer colors, but for now
                 // we'll use the same style for all header levels
                 let prefix = match level {
@@ -222,10 +219,7 @@ pub fn markdown_to_content_lines(lines: &[MarkdownLine], theme: &Theme) -> Vec<C
                     2 => "  ",
                     _ => "    ",
                 };
-                result.push(ContentLine::styled(
-                    format!("{}{}", prefix, content),
-                    style,
-                ));
+                result.push(ContentLine::styled(format!("{}{}", prefix, content), style));
             }
             MarkdownLine::BulletPoint(content) => {
                 // Convert "- " to "• " as per spec
@@ -246,9 +240,7 @@ pub fn markdown_to_content_lines(lines: &[MarkdownLine], theme: &Theme) -> Vec<C
             MarkdownLine::CodeLine(code) => {
                 if in_code_block {
                     // Code lines get code_bg background
-                    let style = Style::default()
-                        .fg(theme.text)
-                        .bg(theme.code_bg);
+                    let style = Style::default().fg(theme.text).bg(theme.code_bg);
                     result.push(ContentLine::styled(format!("  {}", code), style));
                 } else {
                     result.push(ContentLine::plain(code.clone()));
@@ -337,10 +329,7 @@ pub fn format_read_card_content(
                 Some(Style::default().fg(theme.muted)),
             ),
             (" ".to_string(), None),
-            (
-                range_text,
-                Some(Style::default().fg(theme.dim_text)),
-            ),
+            (range_text, Some(Style::default().fg(theme.dim_text))),
         ]));
     } else {
         // Format: "file.rs (all)"
@@ -429,16 +418,15 @@ pub type HighlightRanges = Vec<HighlightRange>;
 /// 1. Find the longest common prefix
 /// 2. Find the longest common suffix (after the prefix)
 /// 3. Everything in the middle is considered changed
-pub fn compute_intraline_diff(old_line: &str, new_line: &str) -> (HighlightRanges, HighlightRanges) {
+pub fn compute_intraline_diff(
+    old_line: &str,
+    new_line: &str,
+) -> (HighlightRanges, HighlightRanges) {
     let old_chars: Vec<char> = old_line.chars().collect();
     let new_chars: Vec<char> = new_line.chars().collect();
 
     // Find common prefix length
-    let prefix_len = old_chars
-        .iter()
-        .zip(new_chars.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
+    let prefix_len = old_chars.iter().zip(new_chars.iter()).take_while(|(a, b)| a == b).count();
 
     // If one string is a prefix of the other
     if prefix_len == old_chars.len() && prefix_len == new_chars.len() {
@@ -462,15 +450,11 @@ pub fn compute_intraline_diff(old_line: &str, new_line: &str) -> (HighlightRange
 
     // Calculate byte positions from character positions
     let old_prefix_bytes: usize = old_chars[..prefix_len].iter().map(|c| c.len_utf8()).sum();
-    let old_suffix_bytes: usize = old_chars[old_chars.len() - suffix_len..]
-        .iter()
-        .map(|c| c.len_utf8())
-        .sum();
+    let old_suffix_bytes: usize =
+        old_chars[old_chars.len() - suffix_len..].iter().map(|c| c.len_utf8()).sum();
     let new_prefix_bytes: usize = new_chars[..prefix_len].iter().map(|c| c.len_utf8()).sum();
-    let new_suffix_bytes: usize = new_chars[new_chars.len() - suffix_len..]
-        .iter()
-        .map(|c| c.len_utf8())
-        .sum();
+    let new_suffix_bytes: usize =
+        new_chars[new_chars.len() - suffix_len..].iter().map(|c| c.len_utf8()).sum();
 
     let old_change_start = old_prefix_bytes;
     let old_change_end = old_line.len() - old_suffix_bytes;
@@ -547,10 +531,8 @@ pub fn format_diff_lines(diff_content: &str, theme: &Theme) -> Vec<ContentLine> 
                 // This is a change pair - compute intra-line diff
                 let old_content = trimmed.strip_prefix('-').unwrap_or(trimmed);
                 let next_line = raw_lines[next_idx];
-                let new_content = next_line
-                    .trim_start()
-                    .strip_prefix('+')
-                    .unwrap_or(next_line.trim_start());
+                let new_content =
+                    next_line.trim_start().strip_prefix('+').unwrap_or(next_line.trim_start());
 
                 let (old_ranges, new_ranges) = compute_intraline_diff(old_content, new_content);
 
@@ -775,9 +757,7 @@ pub fn format_plan_card_content(
             let text_style = match entry.status {
                 PlanStatusVM::InProgress => {
                     // In-progress items are bold and use primary color
-                    Style::default()
-                        .fg(theme.text)
-                        .add_modifier(ratatui::style::Modifier::BOLD)
+                    Style::default().fg(theme.text).add_modifier(ratatui::style::Modifier::BOLD)
                 }
                 PlanStatusVM::Completed => {
                     // Completed items are muted
@@ -786,9 +766,7 @@ pub fn format_plan_card_content(
                 PlanStatusVM::Pending => {
                     // Pending items with high priority are bold
                     if entry.priority == PriorityVM::High {
-                        Style::default()
-                            .fg(theme.text)
-                            .add_modifier(ratatui::style::Modifier::BOLD)
+                        Style::default().fg(theme.text).add_modifier(ratatui::style::Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.text)
                     }
@@ -813,10 +791,7 @@ pub fn format_plan_card_content(
 
             // Add priority indicator for high-priority non-completed items
             if entry.priority == PriorityVM::High && entry.status != PlanStatusVM::Completed {
-                spans.push((
-                    " !".to_string(),
-                    Some(Style::default().fg(theme.warning)),
-                ));
+                spans.push((" !".to_string(), Some(Style::default().fg(theme.warning))));
             }
 
             ContentLine::with_spans(spans)
@@ -834,6 +809,117 @@ pub fn get_plan_status_icon(
     status: crate::view_model::task_execution::PlanStatusVM,
 ) -> &'static str {
     status.icon()
+}
+
+/// Generate the title for a user input card based on input type and author.
+///
+/// # Arguments
+///
+/// * `input_type` - The type of input (text or audio)
+/// * `author` - The author of the input (e.g., "YOU" or collaborator name)
+///
+/// # Returns
+///
+/// A string with the appropriate title:
+/// - Text input from current user: "YOU WROTE"
+/// - Audio input from current user: "YOU SAID"
+/// - Text input from collaborator: "JOHN WROTE"
+/// - Audio input from collaborator: "JOHN SAID"
+///
+/// # Example
+///
+/// ```ignore
+/// let title = format_user_input_title(InputType::Text, "YOU");
+/// assert_eq!(title, "YOU WROTE");
+///
+/// let title = format_user_input_title(InputType::Audio, "JOHN");
+/// assert_eq!(title, "JOHN SAID");
+/// ```
+pub fn format_user_input_title(
+    input_type: crate::view_model::task_execution::InputType,
+    author: &str,
+) -> String {
+    let verb = input_type.verb();
+    if author.eq_ignore_ascii_case("you") {
+        format!("YOU {}", verb)
+    } else {
+        format!("{} {}", author.to_ascii_uppercase(), verb)
+    }
+}
+
+/// Format user input card content with appropriate styling.
+///
+/// This function formats the user input content for display in a card.
+/// When the input is unconfirmed (optimistic UI state), a spinner indicator
+/// is appended to the content.
+///
+/// # Arguments
+///
+/// * `content` - The user input content
+/// * `confirmed` - Whether the input has been confirmed by the server
+/// * `theme` - The theme to use for styling
+///
+/// # Returns
+///
+/// A vector of `ContentLine` entries for the user input card content.
+///
+/// # Example Output
+///
+/// Confirmed input:
+/// ```text
+/// Help me fix the authentication bug
+/// ```
+///
+/// Unconfirmed input (optimistic state):
+/// ```text
+/// Help me fix the authentication bug  ...
+/// ```
+pub fn format_user_input_card_content(
+    content: &str,
+    confirmed: bool,
+    theme: &Theme,
+) -> Vec<ContentLine> {
+    // For unconfirmed inputs, we append a spinner indicator to show optimistic state
+    let display_content = if !confirmed {
+        // Use a simple "..." indicator for unconfirmed state
+        // The actual spinner animation is handled by the spinner system in the theme
+        format!("{}  ...", content)
+    } else {
+        content.to_string()
+    };
+
+    // Use the theme's user color (primary) for the user input
+    let style = Style::default().fg(theme.primary);
+
+    vec![ContentLine::styled(display_content, style)]
+}
+
+/// Format user input card with title, content, and optimistic state.
+///
+/// This is a convenience function that combines title generation and content
+/// formatting for user input cards.
+///
+/// # Arguments
+///
+/// * `author` - The author of the input
+/// * `content` - The user input content
+/// * `input_type` - The type of input (text or audio)
+/// * `confirmed` - Whether the input has been confirmed by the server
+/// * `theme` - The theme to use for styling
+///
+/// # Returns
+///
+/// A tuple of (title, content_lines) for the user input card.
+pub fn format_user_input_card(
+    author: &str,
+    content: &str,
+    input_type: crate::view_model::task_execution::InputType,
+    confirmed: bool,
+    theme: &Theme,
+) -> (String, Vec<ContentLine>) {
+    let title = format_user_input_title(input_type, author);
+    let content_lines = format_user_input_card_content(content, confirmed, theme);
+    (title, content_lines)
 }
 
 #[cfg(test)]
@@ -868,10 +954,8 @@ mod tests {
         let content_lines = markdown_to_content_lines(&parsed, &theme);
 
         // Find the bullet lines and verify they use "• "
-        let bullet_lines: Vec<_> = content_lines
-            .iter()
-            .filter(|l| l.text.starts_with("• "))
-            .collect();
+        let bullet_lines: Vec<_> =
+            content_lines.iter().filter(|l| l.text.starts_with("• ")).collect();
 
         assert_eq!(bullet_lines.len(), 3);
         assert_eq!(bullet_lines[0].text, "• First item");
@@ -910,11 +994,7 @@ mod tests {
         );
 
         // Verify the header contains the language
-        let header_text: String = header_line
-            .spans
-            .iter()
-            .map(|(text, _)| text.as_str())
-            .collect();
+        let header_text: String = header_line.spans.iter().map(|(text, _)| text.as_str()).collect();
         assert!(
             header_text.contains("rust"),
             "Header should contain language 'rust', got: {}",
@@ -942,7 +1022,10 @@ mod tests {
         let line = &content[0];
 
         // Verify the line has spans
-        assert!(line.has_spans(), "Read card should use spans for formatting");
+        assert!(
+            line.has_spans(),
+            "Read card should use spans for formatting"
+        );
 
         // Collect all text from spans
         let full_text: String = line.spans.iter().map(|(text, _)| text.as_str()).collect();
@@ -976,10 +1059,7 @@ mod tests {
         );
 
         // Find the +5 span and verify it's green (accent)
-        let plus_span = summary
-            .spans
-            .iter()
-            .find(|(text, _)| text.contains("+5"));
+        let plus_span = summary.spans.iter().find(|(text, _)| text.contains("+5"));
         assert!(plus_span.is_some(), "Should have +5 span");
         if let Some((_, style)) = plus_span {
             assert_eq!(
@@ -990,10 +1070,7 @@ mod tests {
         }
 
         // Find the -3 span and verify it's red (error)
-        let minus_span = summary
-            .spans
-            .iter()
-            .find(|(text, _)| text.contains("-3"));
+        let minus_span = summary.spans.iter().find(|(text, _)| text.contains("-3"));
         assert!(minus_span.is_some(), "Should have -3 span");
         if let Some((_, style)) = minus_span {
             assert_eq!(
@@ -1180,10 +1257,8 @@ mod tests {
         );
 
         // Find the added line
-        let added_line = lines
-            .iter()
-            .find(|l| l.text.contains("added"))
-            .expect("Should find added line");
+        let added_line =
+            lines.iter().find(|l| l.text.contains("added")).expect("Should find added line");
 
         // Added line should have accent foreground AND diff_add_bg background
         assert_eq!(
@@ -1234,36 +1309,40 @@ mod tests {
 
         // Check that the added line has a span with the brighter highlight color
         // The changed part is ", World!" which should be highlighted
-        let has_add_highlight = added_line.spans.iter().any(|(_, style)| {
-            style.map_or(false, |s| s.bg == Some(theme.diff_add_hl))
-        });
+        let has_add_highlight = added_line
+            .spans
+            .iter()
+            .any(|(_, style)| style.map_or(false, |s| s.bg == Some(theme.diff_add_hl)));
         assert!(
             has_add_highlight,
             "Added line should have spans with diff_add_hl (brighter green) background: rgb(40, 80, 55)"
         );
 
         // Check that the added line uses accent foreground color
-        let has_add_fg = added_line.spans.iter().any(|(_, style)| {
-            style.map_or(false, |s| s.fg == Some(theme.accent))
-        });
+        let has_add_fg = added_line
+            .spans
+            .iter()
+            .any(|(_, style)| style.map_or(false, |s| s.fg == Some(theme.accent)));
         assert!(
             has_add_fg,
             "Added line should have spans with accent (green) foreground color"
         );
 
         // Check that the removed line has base background (no highlight since "Hello" wasn't changed)
-        let has_remove_base = removed_line.spans.iter().any(|(_, style)| {
-            style.map_or(false, |s| s.bg == Some(theme.diff_remove_bg))
-        });
+        let has_remove_base = removed_line
+            .spans
+            .iter()
+            .any(|(_, style)| style.map_or(false, |s| s.bg == Some(theme.diff_remove_bg)));
         assert!(
             has_remove_base,
             "Removed line should have spans with diff_remove_bg (red) background"
         );
 
         // Check that the removed line uses error foreground color
-        let has_remove_fg = removed_line.spans.iter().any(|(_, style)| {
-            style.map_or(false, |s| s.fg == Some(theme.error))
-        });
+        let has_remove_fg = removed_line
+            .spans
+            .iter()
+            .any(|(_, style)| style.map_or(false, |s| s.fg == Some(theme.error)));
         assert!(
             has_remove_fg,
             "Removed line should have spans with error (red) foreground color"
@@ -1292,13 +1371,27 @@ mod tests {
 
         // Test case 3: Identical strings
         let (old_ranges, new_ranges) = compute_intraline_diff("same", "same");
-        assert!(old_ranges.is_empty(), "Identical strings should have no ranges");
-        assert!(new_ranges.is_empty(), "Identical strings should have no ranges");
+        assert!(
+            old_ranges.is_empty(),
+            "Identical strings should have no ranges"
+        );
+        assert!(
+            new_ranges.is_empty(),
+            "Identical strings should have no ranges"
+        );
 
         // Test case 4: Complete replacement
         let (old_ranges, new_ranges) = compute_intraline_diff("old", "new");
-        assert_eq!(old_ranges, vec![(0, 3)], "Should highlight entire old string");
-        assert_eq!(new_ranges, vec![(0, 3)], "Should highlight entire new string");
+        assert_eq!(
+            old_ranges,
+            vec![(0, 3)],
+            "Should highlight entire old string"
+        );
+        assert_eq!(
+            new_ranges,
+            vec![(0, 3)],
+            "Should highlight entire new string"
+        );
 
         // Test case 5: Prefix change
         let (old_ranges, new_ranges) = compute_intraline_diff("abc_suffix", "xyz_suffix");
@@ -1343,11 +1436,7 @@ mod tests {
         let content = format_read_card_content("src/lib.rs", None, &theme);
 
         assert_eq!(content.len(), 1);
-        let full_text: String = content[0]
-            .spans
-            .iter()
-            .map(|(text, _)| text.as_str())
-            .collect();
+        let full_text: String = content[0].spans.iter().map(|(text, _)| text.as_str()).collect();
 
         assert!(full_text.contains("src/lib.rs"));
         assert!(full_text.contains("(all)"));
@@ -1397,7 +1486,10 @@ mod tests {
 
         // All lines should have spans
         for line in &content_lines {
-            assert!(line.has_spans(), "Plan entry should use spans for formatting");
+            assert!(
+                line.has_spans(),
+                "Plan entry should use spans for formatting"
+            );
         }
 
         // Verify the status icons are present in the content
@@ -1435,13 +1527,21 @@ mod tests {
         use crate::view_model::task_execution::PlanStatusVM;
 
         // Verify the icon() method returns the correct Unicode characters
-        assert_eq!(PlanStatusVM::Pending.icon(), "○", "Pending should use open circle");
+        assert_eq!(
+            PlanStatusVM::Pending.icon(),
+            "○",
+            "Pending should use open circle"
+        );
         assert_eq!(
             PlanStatusVM::InProgress.icon(),
             "●",
             "InProgress should use filled circle"
         );
-        assert_eq!(PlanStatusVM::Completed.icon(), "✓", "Completed should use checkmark");
+        assert_eq!(
+            PlanStatusVM::Completed.icon(),
+            "✓",
+            "Completed should use checkmark"
+        );
 
         // Also test via the get_plan_status_icon function
         assert_eq!(
@@ -1490,7 +1590,11 @@ mod tests {
 
         // Test with is_update = true (incremental update)
         let update_lines = format_plan_card_content(&entries, true, &theme);
-        assert_eq!(update_lines.len(), 2, "Update plan should also have 2 entries");
+        assert_eq!(
+            update_lines.len(),
+            2,
+            "Update plan should also have 2 entries"
+        );
 
         // Both should produce valid content
         // The is_update flag affects the title (PLAN vs PLAN UPDATE) which is handled
@@ -1567,6 +1671,166 @@ mod tests {
             !text.contains("!"),
             "Completed high priority item should not have ! indicator, got: {}",
             text
+        );
+    }
+
+    // =========================================================================
+    // User Input Card Tests (M9)
+    // =========================================================================
+
+    /// Verifies text prompts show "YOU WROTE" title.
+    ///
+    /// This is a verification requirement from the M9 spec:
+    /// test_user_input_card_text_title
+    #[test]
+    fn test_user_input_card_text_title() {
+        use crate::view_model::task_execution::InputType;
+
+        // Text input from current user should show "YOU WROTE"
+        let title = format_user_input_title(InputType::Text, "YOU");
+        assert_eq!(
+            title, "YOU WROTE",
+            "Text input from current user should show 'YOU WROTE'"
+        );
+
+        // Text input with lowercase "you" should normalize to "YOU WROTE"
+        let title_lowercase = format_user_input_title(InputType::Text, "you");
+        assert_eq!(
+            title_lowercase, "YOU WROTE",
+            "Text input with lowercase 'you' should normalize to 'YOU WROTE'"
+        );
+    }
+
+    /// Verifies audio prompts show "YOU SAID" title.
+    ///
+    /// This is a verification requirement from the M9 spec:
+    /// test_user_input_card_audio_title
+    #[test]
+    fn test_user_input_card_audio_title() {
+        use crate::view_model::task_execution::InputType;
+
+        // Audio input from current user should show "YOU SAID"
+        let title = format_user_input_title(InputType::Audio, "YOU");
+        assert_eq!(
+            title, "YOU SAID",
+            "Audio input from current user should show 'YOU SAID'"
+        );
+
+        // Audio input with lowercase "you" should normalize to "YOU SAID"
+        let title_lowercase = format_user_input_title(InputType::Audio, "you");
+        assert_eq!(
+            title_lowercase, "YOU SAID",
+            "Audio input with lowercase 'you' should normalize to 'YOU SAID'"
+        );
+    }
+
+    /// Verifies collaborative mode shows "{NAME} WROTE" or "{NAME} SAID".
+    ///
+    /// This is a verification requirement from the M9 spec:
+    /// test_user_input_card_collaborative_name
+    #[test]
+    fn test_user_input_card_collaborative_name() {
+        use crate::view_model::task_execution::InputType;
+
+        // Text input from collaborator "John" should show "JOHN WROTE"
+        let title_text = format_user_input_title(InputType::Text, "John");
+        assert_eq!(
+            title_text, "JOHN WROTE",
+            "Text input from collaborator should show 'JOHN WROTE'"
+        );
+
+        // Audio input from collaborator "John" should show "JOHN SAID"
+        let title_audio = format_user_input_title(InputType::Audio, "John");
+        assert_eq!(
+            title_audio, "JOHN SAID",
+            "Audio input from collaborator should show 'JOHN SAID'"
+        );
+
+        // Name should be uppercased
+        let title_lowercase = format_user_input_title(InputType::Text, "alice");
+        assert_eq!(
+            title_lowercase, "ALICE WROTE",
+            "Collaborator name should be uppercased"
+        );
+    }
+
+    /// Verifies unconfirmed input shows spinner indicator.
+    ///
+    /// This is a verification requirement from the M9 spec:
+    /// test_user_input_card_optimistic_spinner
+    #[test]
+    fn test_user_input_card_optimistic_spinner() {
+        let theme = Theme::default();
+
+        // Unconfirmed input should show spinner/pending indicator
+        let content_unconfirmed = format_user_input_card_content("Test input", false, &theme);
+        assert_eq!(content_unconfirmed.len(), 1);
+        assert!(
+            content_unconfirmed[0].text.contains("..."),
+            "Unconfirmed input should show '...' spinner indicator, got: {}",
+            content_unconfirmed[0].text
+        );
+
+        // Confirmed input should NOT show spinner indicator
+        let content_confirmed = format_user_input_card_content("Test input", true, &theme);
+        assert_eq!(content_confirmed.len(), 1);
+        assert!(
+            !content_confirmed[0].text.contains("..."),
+            "Confirmed input should NOT show '...' spinner indicator, got: {}",
+            content_confirmed[0].text
+        );
+        assert_eq!(
+            content_confirmed[0].text, "Test input",
+            "Confirmed input should show exact content"
+        );
+    }
+
+    /// Verifies the full format_user_input_card function.
+    #[test]
+    fn test_user_input_card_full() {
+        use crate::view_model::task_execution::InputType;
+
+        let theme = Theme::default();
+
+        // Test text input from current user, confirmed
+        let (title, content) =
+            format_user_input_card("YOU", "Help me with this", InputType::Text, true, &theme);
+        assert_eq!(title, "YOU WROTE");
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0].text, "Help me with this");
+
+        // Test audio input from collaborator, unconfirmed
+        let (title, content) =
+            format_user_input_card("John", "Voice message content", InputType::Audio, false, &theme);
+        assert_eq!(title, "JOHN SAID");
+        assert_eq!(content.len(), 1);
+        assert!(content[0].text.contains("..."));
+    }
+
+    /// Verifies InputType::verb() returns correct verb for each type.
+    #[test]
+    fn test_input_type_verb() {
+        use crate::view_model::task_execution::InputType;
+
+        assert_eq!(InputType::Text.verb(), "WROTE");
+        assert_eq!(InputType::Audio.verb(), "SAID");
+    }
+
+    /// Verifies user input content uses primary color from theme.
+    #[test]
+    fn test_user_input_card_uses_primary_color() {
+        let theme = Theme::default();
+        let content = format_user_input_card_content("Test", true, &theme);
+
+        assert_eq!(content.len(), 1);
+        assert!(
+            content[0].style.is_some(),
+            "User input content should have a style"
+        );
+        assert_eq!(
+            content[0].style.unwrap().fg,
+            Some(theme.primary),
+            "User input content should use theme.primary color"
         );
     }
 }

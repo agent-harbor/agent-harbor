@@ -585,6 +585,7 @@ fn task_event_to_activity_row(
         } => Some(AgentActivityRow::UserInput {
             author: author.clone(),
             content: content.clone(),
+            input_type: crate::view_model::task_execution::InputType::Text,
             confirmed: true,
             timestamp: Instant::now(),
         }),

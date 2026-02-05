@@ -55,6 +55,33 @@ pub struct TaskExecutionInfoViewModel {
     pub model: Option<String>,
 }
 
+/// Type of user input for distinguishing between text and audio input.
+///
+/// This enum is used to generate the appropriate title for user input cards:
+/// - `Text`: Shows "YOU WROTE" or "{NAME} WROTE"
+/// - `Audio`: Shows "YOU SAID" or "{NAME} SAID"
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputType {
+    /// Text input (keyboard, paste, etc.)
+    #[default]
+    Text,
+    /// Audio/voice input (transcribed speech)
+    Audio,
+}
+
+impl InputType {
+    /// Get the verb for this input type.
+    ///
+    /// - Text: "WROTE"
+    /// - Audio: "SAID"
+    pub fn verb(&self) -> &'static str {
+        match self {
+            InputType::Text => "WROTE",
+            InputType::Audio => "SAID",
+        }
+    }
+}
+
 /// Activity entries for active task cards
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentActivityRow {
@@ -78,10 +105,26 @@ pub enum AgentActivityRow {
         lines_removed: usize,
     },
     /// User (or collaborator) input
+    ///
+    /// Displays user input with appropriate title based on input type and author:
+    /// - Text input from current user: "YOU WROTE"
+    /// - Audio input from current user: "YOU SAID"
+    /// - Text input from collaborator: "{NAME} WROTE"
+    /// - Audio input from collaborator: "{NAME} SAID"
+    ///
+    /// When `confirmed` is false, a spinner is shown in the lower-right corner
+    /// to indicate optimistic UI state while awaiting server confirmation.
     UserInput {
+        /// The author of the input (e.g., "YOU" or collaborator name like "JOHN")
         author: String,
+        /// The content of the user input
         content: String,
+        /// Type of input (text or audio)
+        input_type: InputType,
+        /// Whether the input has been confirmed by the server.
+        /// When false, an optimistic spinner indicator is shown.
         confirmed: bool,
+        /// Timestamp when the input was created
         timestamp: std::time::Instant,
     },
     /// Tool usage with execution state
@@ -757,6 +800,7 @@ pub fn process_activity_event(
                 let activity_entry = AgentActivityRow::UserInput {
                     author: author.clone(),
                     content: content.clone(),
+                    input_type: InputType::default(), // Default to Text; audio detection TODO
                     confirmed: true,
                     timestamp: std::time::Instant::now(),
                 };

@@ -15,7 +15,7 @@ use crate::view::agent_session_view::render_agent_session;
 use crate::view::hit_test::HitTestRegistry;
 use crate::view_model::agent_session_model::AgentSessionMouseAction;
 use crate::view_model::agent_session_model::{AgentSessionMsg, AgentSessionViewModel};
-use crate::view_model::task_execution::AgentActivityRow;
+use crate::view_model::task_execution::{AgentActivityRow, InputType};
 use crate::viewer::{ViewerConfig, ViewerEventLoop, build_session_viewer_view_model};
 use ah_core::TaskManager;
 use crossbeam_channel as chan;
@@ -285,6 +285,7 @@ fn run_agent_activity_loop_sync(
                                             view_model.push_row(AgentActivityRow::UserInput {
                                                 author: "YOU".to_string(),
                                                 content: text.to_string(),
+                                                input_type: InputType::Text,
                                                 confirmed: false,
                                                 timestamp: std::time::Instant::now(),
                                             });

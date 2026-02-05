@@ -28,7 +28,7 @@ use agent_activity_integration::harness::ScreenshotTestHarness;
 use ah_core::SessionEvent;
 use ah_domain_types::task::ToolStatus;
 use ah_tui::view_model::agent_session_model::FocusArea;
-use ah_tui::view_model::task_execution::AgentActivityRow;
+use ah_tui::view_model::task_execution::{AgentActivityRow, InputType};
 use chrono::Utc;
 
 // ============================================================================
@@ -310,6 +310,7 @@ fn test_s12_unconfirmed_user_input_shows_spinner() {
     harness.vm().push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Help me fix the authentication bug in the login module".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -350,6 +351,7 @@ fn test_s12_confirmed_user_input_no_spinner() {
     harness.vm().push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Run the test suite and fix any failures".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -404,6 +406,7 @@ fn test_s12_optimistic_submission_lifecycle() {
     harness.vm().push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: instruction_content.into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -441,6 +444,7 @@ fn test_s12_multiple_optimistic_submissions() {
     harness.vm().push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "First instruction: analyze the code".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -461,6 +465,7 @@ fn test_s12_multiple_optimistic_submissions() {
     harness.vm().push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Second instruction: fix the bug".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -510,6 +515,7 @@ fn test_s12_unconfirmed_with_running_tool() {
     harness.vm().push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Also run the tests after build completes".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -544,6 +550,7 @@ fn test_s12_fuzzy_matching_confirmation() {
     harness.vm().push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Fix the authentication bug".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -588,6 +595,7 @@ fn test_s12_unconfirmed_card_visual_details() {
     harness.vm().push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "This is a longer instruction to test how the spinner appears when there is more content in the user input card body area".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -630,6 +638,7 @@ fn test_s11_s12_context_with_optimistic_submission() {
     harness.vm().push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Now refactor the authentication module".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -659,6 +668,7 @@ fn test_s11_s12_realistic_conversation_flow() {
     harness.vm().push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "Help me debug the failing test".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
@@ -682,6 +692,7 @@ fn test_s11_s12_realistic_conversation_flow() {
     harness.vm().push_row(AgentActivityRow::UserInput {
         author: "You".into(),
         content: "The error occurs when the token expires".into(),
+        input_type: InputType::Text,
         confirmed: false,
         timestamp: std::time::Instant::now(),
     });
