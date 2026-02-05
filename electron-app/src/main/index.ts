@@ -4,7 +4,7 @@
  */
 
 import { app, BrowserWindow, ipcMain } from 'electron';
-import { join, dirname } from 'path';
+import { join, dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import Store from 'electron-store';
 import guiCore from '@agent-harbor/gui-core';
@@ -24,6 +24,12 @@ import {
   resetWebuiConfig,
   type WebuiConfig,
 } from './config';
+import {
+  parseAgentHarborUrl,
+  getWebuiRoute,
+  PROTOCOL_SCHEME,
+  type TaskUrlAction,
+} from './protocol-handler';
 const { helloFromRust, getPlatform } = guiCore;
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
@@ -36,6 +42,94 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // When --automation-mode is present, the app runs as an RPC server over stdio
 // and does not create the normal GUI window.
 const isAutomationMode = process.argv.includes('--automation-mode');
+
+// ============================================================================
+// Protocol Handler Registration (M4)
+// ============================================================================
+// Register the app as the default handler for agent-harbor:// URLs.
+// This must be done early, before the app is ready, and is skipped in automation mode.
+// @see https://www.electronjs.org/docs/latest/tutorial/launch-app-from-url-in-another-app
+
+if (!isAutomationMode) {
+  // In development mode (process.defaultApp is true), we need to pass the script path
+  // to Electron so that when the protocol is invoked, it runs the correct entry point.
+  // In production (packaged app), we can register without extra arguments.
+  if (process.defaultApp) {
+    // Dev mode on Windows requires passing the script path as an argument
+    if (process.argv.length >= 2) {
+      app.setAsDefaultProtocolClient(PROTOCOL_SCHEME, process.execPath, [resolve(process.argv[1])]);
+    }
+  } else {
+    // Production: simple registration
+    app.setAsDefaultProtocolClient(PROTOCOL_SCHEME);
+  }
+
+  console.log(`[main] Registered as default protocol handler for ${PROTOCOL_SCHEME}://`);
+}
+
+// ============================================================================
+// Single Instance Lock (M4)
+// ============================================================================
+// Request single instance lock to ensure only one instance of the app runs.
+// When a second instance is launched (e.g., via protocol URL), we receive
+// the 'second-instance' event and can handle the deep link in the existing instance.
+// This is required for proper protocol handling on Windows and Linux.
+
+if (!isAutomationMode) {
+  const gotLock = app.requestSingleInstanceLock();
+
+  if (!gotLock) {
+    // Another instance is already running; it will handle the deep link.
+    // Exit this instance gracefully.
+    console.log('[main] Another instance is running, quitting...');
+    app.quit();
+  } else {
+    // We got the lock, so set up the second-instance handler for Windows/Linux deep links.
+    // On these platforms, when a second instance is launched with a protocol URL,
+    // the existing instance receives this event with the command line arguments.
+    app.on('second-instance', (_event, argv) => {
+      console.log('[main] Second instance detected, argv:', argv);
+
+      // Find the agent-harbor:// URL in the command line arguments
+      const urlArg = argv.find(arg => arg.startsWith(`${PROTOCOL_SCHEME}://`));
+
+      if (urlArg) {
+        // Note: handleDeepLink is defined later in the file but will be available
+        // at runtime since this callback is only invoked after the app is ready
+        handleDeepLink(urlArg);
+      }
+
+      // Restore and focus the main window if it exists
+      if (mainWindow) {
+        if (mainWindow.isMinimized()) {
+          mainWindow.restore();
+        }
+        mainWindow.focus();
+      }
+    });
+  }
+}
+
+// ============================================================================
+// macOS Deep Link Handler (M4)
+// ============================================================================
+// On macOS, protocol URLs are delivered via the 'open-url' event.
+// This must be registered before app.whenReady() to catch URLs that launch the app.
+// Note: handleDeepLink is defined later but will be available at runtime.
+
+if (!isAutomationMode) {
+  app.on('open-url', (event, url) => {
+    // Prevent default handling
+    event.preventDefault();
+
+    console.log(`[main] Received open-url event: ${url}`);
+
+    // Handle the deep link
+    // Note: If the app was just launched, the window may not exist yet.
+    // handleDeepLink will queue the navigation in that case.
+    handleDeepLink(url);
+  });
+}
 
 // Parse profile path from command line for automation mode
 // Format: --profile-path=/path/to/profile
@@ -184,10 +278,16 @@ function createMainWindow(): void {
 
     // Load the WebUI URL
     if (webuiUrl) {
-      mainWindow?.loadURL(webuiUrl).catch(err => {
-        console.error('Failed to load WebUI:', err);
-        if (mainWindow) {
-          mainWindow.loadURL(`data:text/html,
+      mainWindow
+        ?.loadURL(webuiUrl)
+        .then(() => {
+          // WebUI loaded successfully, process any pending deep links
+          processPendingDeepLink();
+        })
+        .catch(err => {
+          console.error('Failed to load WebUI:', err);
+          if (mainWindow) {
+            mainWindow.loadURL(`data:text/html,
             <html>
               <head><title>${APP_NAME} - Error</title></head>
               <body style="font-family: system-ui; padding: 40px; text-align: center;">
@@ -198,8 +298,8 @@ function createMainWindow(): void {
               </body>
             </html>
           `);
-        }
-      });
+          }
+        });
     }
   };
 
@@ -245,6 +345,123 @@ function createMainWindow(): void {
   // Open DevTools in development
   if (process.env.NODE_ENV === 'development') {
     mainWindow.webContents.openDevTools();
+  }
+}
+
+// ============================================================================
+// Deep Link Handling (M4)
+// ============================================================================
+
+/**
+ * Pending deep link URL that was received before the window was ready.
+ * This can happen when the app is launched via a protocol URL.
+ */
+let pendingDeepLinkUrl: string | null = null;
+
+/**
+ * Navigate the main window to a specific WebUI route.
+ *
+ * This function constructs the full URL by combining the current WebUI base URL
+ * with the route path. If the window is not ready yet, the navigation is deferred.
+ *
+ * @param route - The route path to navigate to (e.g., '/tasks/abc123')
+ */
+function navigateToRoute(route: string): void {
+  if (!mainWindow) {
+    console.log(`[main] Window not ready, cannot navigate to route: ${route}`);
+    return;
+  }
+
+  // Get the current URL of the window to determine the WebUI base URL
+  const currentUrl = mainWindow.webContents.getURL();
+
+  let baseUrl: string;
+
+  if (process.env.WEBUI_URL) {
+    // Development override
+    baseUrl = process.env.WEBUI_URL.replace(/\/$/, '');
+  } else if (currentUrl && currentUrl.startsWith('http')) {
+    // Extract base URL from current page (e.g., http://127.0.0.1:8080/some/page -> http://127.0.0.1:8080)
+    try {
+      const url = new URL(currentUrl);
+      baseUrl = `${url.protocol}//${url.host}`;
+    } catch {
+      console.error('[main] Failed to parse current URL:', currentUrl);
+      return;
+    }
+  } else {
+    // Fallback: WebUI might not be loaded yet, use default
+    console.log('[main] WebUI not loaded yet, deferring navigation');
+    // Store as pending and navigate when window is ready
+    pendingDeepLinkUrl = route;
+    return;
+  }
+
+  const fullUrl = `${baseUrl}${route}`;
+  console.log(`[main] Navigating to: ${fullUrl}`);
+
+  mainWindow.loadURL(fullUrl).catch(err => {
+    console.error('[main] Failed to navigate to route:', err);
+  });
+}
+
+/**
+ * Handle an incoming deep link URL.
+ *
+ * This function parses the agent-harbor:// URL, validates it, and navigates
+ * the main window to the appropriate WebUI route.
+ *
+ * @param url - The full deep link URL (e.g., 'agent-harbor://task/abc123')
+ */
+function handleDeepLink(url: string): void {
+  console.log(`[main] Handling deep link: ${url}`);
+
+  const result = parseAgentHarborUrl(url);
+
+  if (!result.success) {
+    console.error(`[main] Invalid deep link URL: ${result.error}`);
+    // TODO: Consider showing a notification to the user about the invalid URL
+    return;
+  }
+
+  const route = getWebuiRoute(result.action);
+  console.log(`[main] Parsed deep link -> route: ${route}`);
+
+  // Log TUI flag for future implementation
+  if (result.action.type === 'task' && (result.action as TaskUrlAction).launchTui) {
+    console.log('[main] TUI launch requested (not yet implemented)');
+  }
+
+  // Ensure window exists and is visible
+  if (!mainWindow) {
+    // Store the route and let it be handled when the window is created
+    pendingDeepLinkUrl = route;
+    console.log('[main] Window not created yet, storing pending deep link');
+    return;
+  }
+
+  // Restore and focus the window
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.focus();
+
+  // Navigate to the route
+  navigateToRoute(route);
+}
+
+/**
+ * Process any pending deep link that was received before the window was ready.
+ * This should be called after the window has loaded its initial content.
+ */
+function processPendingDeepLink(): void {
+  if (pendingDeepLinkUrl) {
+    console.log(`[main] Processing pending deep link: ${pendingDeepLinkUrl}`);
+    const route = pendingDeepLinkUrl;
+    pendingDeepLinkUrl = null;
+
+    // Navigate to the pending route
+    navigateToRoute(route);
   }
 }
 
@@ -471,6 +688,17 @@ app.whenReady().then(async () => {
   } else {
     // Normal mode: create the main window
     createMainWindow();
+
+    // Check for deep link URL in command line arguments (Windows/Linux)
+    // When the app is launched fresh via a protocol URL, the URL is passed as an argument.
+    // On macOS, protocol URLs are handled via the 'open-url' event instead.
+    if (process.platform !== 'darwin') {
+      const urlArg = process.argv.find(arg => arg.startsWith(`${PROTOCOL_SCHEME}://`));
+      if (urlArg) {
+        console.log(`[main] Found deep link URL in command line: ${urlArg}`);
+        handleDeepLink(urlArg);
+      }
+    }
 
     app.on('activate', () => {
       // On macOS it's common to re-create a window in the app when the
