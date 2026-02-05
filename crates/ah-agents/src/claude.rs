@@ -8,6 +8,7 @@ use crate::session::{export_directory, import_directory};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
+use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
@@ -138,12 +139,27 @@ pub struct ClaudeAiOauth {
 
 impl ClaudeAgent {
     pub fn new() -> Self {
-        let binary_path = which::which("claude")
-            .ok()
-            .and_then(|p| p.to_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "claude".to_string());
+        let resolved = binary_resolver::resolve_preferred_binary("claude", "AH_CLAUDE_BINARY");
+        match resolved.source {
+            ResolvedBinarySource::EnvOverride | ResolvedBinarySource::UserPreferred => {
+                info!(
+                    binary = %resolved.path,
+                    source = ?resolved.source,
+                    "Using Claude Code binary"
+                );
+            }
+            ResolvedBinarySource::Path | ResolvedBinarySource::Fallback => {
+                debug!(
+                    binary = %resolved.path,
+                    source = ?resolved.source,
+                    "Using Claude Code binary"
+                );
+            }
+        }
 
-        Self { binary_path }
+        Self {
+            binary_path: resolved.path,
+        }
     }
 
     /// Retrieve Claude Code credentials from platform-specific sources

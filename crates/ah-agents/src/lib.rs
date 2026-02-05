@@ -140,6 +140,7 @@ pub mod traits;
 pub mod tui_session;
 
 // Shared utilities
+pub(crate) mod binary_resolver;
 pub mod snapshot;
 
 // Output matchers for terminal line mapping
