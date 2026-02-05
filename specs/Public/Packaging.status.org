@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M8: Configure GitHub Secrets for production code signing; M9: Begin Apple entitlement approval process; M12: Windows installer
+  :next_steps: M8/M9: Configure GitHub Secrets and request Apple entitlements (operational); M11: Complete CI/CD release pipeline testing; M12: Windows installer
   :last_updated: 2026-02-05
-  :current_milestone: M8
+  :current_milestone: M8 (code complete), M9 (operational)
   :END:
 
 * Introduction
@@ -920,31 +920,54 @@
    *Addresses:* REQ-MAC3, REQ-MAC4, REQ-CI4
 
 *** Deliverables
+    *Code/Infrastructure (completed):*
+    - [x] Implement GitHub Actions workflow for sign → notarize → staple → DMG
+    - [x] Create verification script (~scripts/verify-macos-signing.sh~) for validating signatures
+    - [x] Add Justfile targets (~just verify-macos-signing~, ~just verify-macos-signing-local~)
+    - [x] Integrate verification into CI release workflow
+    - [x] Document GitHub Secrets in release.yml header and production signing guide
+
+    *Operational (pending - requires Apple developer account actions):*
     - [ ] Obtain Developer ID Application certificate for CI
     - [ ] Export certificate as .p12 and store in GitHub Secrets
     - [ ] Create App Store Connect API key for notarization
     - [ ] Request ~com.apple.developer.system-extension.install~ entitlement from Apple (restricted)
     - [ ] Verify ~com.apple.developer.fskit.fsmodule~ entitlement availability for Developer ID
     - [ ] Create Developer ID provisioning profiles for app + extension
-    - [x] Implement GitHub Actions workflow for sign → notarize → staple → DMG
-    - [ ] Test signed app passes Gatekeeper on clean macOS
+    - [ ] Configure all GitHub Secrets (see list below)
+    - [ ] Test end-to-end: tag push → signed + notarized DMG
+    - [ ] Verify signed app passes Gatekeeper on clean macOS
 
 *** Verification
     - test_name: verify_code_signature_valid
+      file: scripts/verify-macos-signing.sh
       description: codesign --verify returns success for app bundle
-      status: pending
+      status: implemented
 
     - test_name: verify_notarization_success
+      file: scripts/verify-macos-signing.sh
       description: spctl --assess returns accepted for app bundle
-      status: pending
+      status: implemented
 
     - test_name: verify_gatekeeper_allows_launch
-      description: App launches without Gatekeeper warning on fresh Mac
-      status: pending
+      file: scripts/verify-macos-signing.sh
+      description: App passes Gatekeeper assessment (spctl --assess)
+      status: implemented
+
+    - test_name: verify_stapled_ticket
+      file: scripts/verify-macos-signing.sh
+      description: Notarization ticket is properly stapled (stapler validate)
+      status: implemented
+
+    - test_name: verify_entitlements_correct
+      file: scripts/verify-macos-signing.sh
+      description: FSKit extension has required entitlements (fskit.fsmodule, app-sandbox)
+      status: implemented
 
     - test_name: verify_ci_signing_workflow
+      file: .github/workflows/release.yml
       description: GitHub Actions workflow successfully signs and notarizes on tag push
-      status: pending
+      status: pending (requires configured secrets and tag push)
 
 *** Implementation Details
 
@@ -988,9 +1011,14 @@
 
 *** Key Source Files
     - .github/workflows/release.yml - Release pipeline with signing, notarization, DMG steps
+    - scripts/verify-macos-signing.sh - Comprehensive signing/notarization verification script
     - docs/contributors/how-to-set-up-production-code-signing.md - Production signing guide
+    - Justfile - ~verify-macos-signing~, ~verify-macos-signing-local~ targets
 
-*** Outstanding Tasks
+*** Outstanding Tasks (Operational)
+    The code infrastructure for M8 is complete. The following operational tasks
+    require Apple Developer account actions and are tracked separately:
+
     - [ ] Obtain Developer ID Application certificate and export as .p12
     - [ ] Configure GitHub Secrets (PROD_MACOS_CERTIFICATE, APPLE_TEAM_ID, etc.)
     - [ ] Create App Store Connect API key for notarization
@@ -998,6 +1026,9 @@
     - [ ] Create Developer ID provisioning profiles
     - [ ] Test end-to-end: tag push → signed + notarized DMG
     - [ ] Verify Gatekeeper approval on clean macOS
+
+    *Note:* These operational tasks are interdependent with M9 (entitlement approval)
+    and should be tracked together as a coordinated release readiness effort.
 
 ** M9: FSKit Entitlement Approval and Production Provisioning
    :PROPERTIES:

@@ -362,7 +362,30 @@ If the assessment fails, check that:
 
 ## Verifying a Production Build Locally
 
-After downloading a release DMG, verify the signatures:
+After downloading a release DMG, verify the signatures using our verification script:
+
+```bash
+# Verify a DMG (mounts automatically, checks all signatures)
+just verify-macos-signing AgentHarbor.dmg
+
+# Or verify an app bundle directly
+just verify-macos-signing /Volumes/AgentHarbor/AgentHarbor.app
+
+# For local/development builds (skip notarization checks)
+just verify-macos-signing-local AgentHarbor.app
+```
+
+The verification script (`scripts/verify-macos-signing.sh`) checks:
+- Code signature validity (`codesign --verify`)
+- Notarization ticket stapling (`stapler validate`)
+- Gatekeeper acceptance (`spctl --assess`)
+- Correct entitlements for FSKit extension
+- Hardened runtime enabled
+- DMG signature (if applicable)
+
+### Manual Verification Commands
+
+For detailed inspection, you can also run individual verification commands:
 
 ```bash
 # Mount the DMG

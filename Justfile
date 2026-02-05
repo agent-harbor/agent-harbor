@@ -1946,6 +1946,33 @@ verify-dmg dmg_path:
     fi
     ./scripts/verify-dmg.sh "{{ dmg_path }}"
 
+# Verify macOS code signing and notarization
+# Checks that an app bundle or DMG is properly signed, notarized, and stapled.
+# This validates:
+#   - Code signature validity (codesign --verify)
+#   - Notarization ticket stapling (stapler validate)
+#   - Gatekeeper acceptance (spctl --assess)
+#   - Correct entitlements for FSKit extension
+# Options:
+#   target: Path to .app bundle or .dmg file
+#   --skip-gatekeeper: Skip spctl assessment (for unsigned builds)
+#   --skip-notarization: Skip notarization checks (for local signing)
+#   --verbose: Show detailed output from verification commands
+verify-macos-signing target:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: verify-macos-signing requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/verify-macos-signing.sh "{{ target }}"
+
+# Verify macOS signing (skip notarization checks for local/development builds)
+verify-macos-signing-local target:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: verify-macos-signing-local requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/verify-macos-signing.sh --skip-notarization "{{ target }}"
+
 # Generate DMG background image (requires ImageMagick)
 # Creates a simple drag-to-Applications background image
 generate-dmg-background:

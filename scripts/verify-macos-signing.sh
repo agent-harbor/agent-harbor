@@ -1,0 +1,623 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# =============================================================================
+# verify-macos-signing.sh - Verify macOS Code Signing and Notarization
+# =============================================================================
+#
+# This script verifies that a macOS app bundle or DMG is properly signed,
+# notarized, and will pass Gatekeeper assessment. It checks:
+#   - Code signature validity (codesign --verify)
+#   - Notarization ticket stapling (stapler validate)
+#   - Gatekeeper acceptance (spctl --assess)
+#   - Entitlements correctness
+#
+# Usage:
+#   ./scripts/verify-macos-signing.sh <path-to-app-or-dmg>
+#
+# Exit codes:
+#   0 - All verifications passed
+#   1 - One or more verifications failed
+#
+# Verification checks (from M8 spec):
+#   - verify_code_signature_valid: codesign --verify returns success
+#   - verify_notarization_success: spctl --assess returns accepted
+#   - verify_gatekeeper_allows_launch: App passes Gatekeeper assessment
+#   - verify_stapled_ticket: Notarization ticket is stapled
+#
+# References:
+#   - Apple TN2206: macOS Code Signing In Depth
+#     https://developer.apple.com/library/archive/technotes/tn2206/_index.html
+#   - Notarizing macOS Software Before Distribution
+#     https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution
+#
+# =============================================================================
+
+set -euo pipefail
+
+# Color output helpers
+red()    { printf "\033[0;31m%s\033[0m\n" "$*"; }
+yellow() { printf "\033[1;33m%s\033[0m\n" "$*"; }
+green()  { printf "\033[0;32m%s\033[0m\n" "$*"; }
+blue()   { printf "\033[0;34m%s\033[0m\n" "$*"; }
+
+# Track test results
+TESTS_PASSED=0
+TESTS_FAILED=0
+FAILED_TESTS=()
+WARNINGS=()
+
+# -----------------------------------------------------------------------------
+# Test Result Tracking
+# -----------------------------------------------------------------------------
+
+pass() {
+    local test_name="$1"
+    green "  PASS: $test_name"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+}
+
+fail() {
+    local test_name="$1"
+    local reason="${2:-}"
+    red "  FAIL: $test_name"
+    if [[ -n "$reason" ]]; then
+        echo "        $reason"
+    fi
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    FAILED_TESTS+=("$test_name")
+}
+
+warn() {
+    local message="$1"
+    yellow "  WARN: $message"
+    WARNINGS+=("$message")
+}
+
+info() {
+    local message="$1"
+    echo "        $message"
+}
+
+# -----------------------------------------------------------------------------
+# Pre-flight Checks
+# -----------------------------------------------------------------------------
+
+check_platform() {
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        red "Error: This script must be run on macOS."
+        exit 1
+    fi
+}
+
+usage() {
+    echo "Usage: $0 <path-to-app-or-dmg>"
+    echo ""
+    echo "Verifies macOS code signing and notarization for distribution."
+    echo ""
+    echo "Examples:"
+    echo "  $0 AgentHarbor.app"
+    echo "  $0 AgentHarbor-1.0.0.dmg"
+    echo "  $0 /Volumes/AgentHarbor/AgentHarbor.app"
+    echo ""
+    echo "Options:"
+    echo "  --skip-gatekeeper    Skip spctl assessment (for unsigned builds)"
+    echo "  --skip-notarization  Skip notarization checks (for local signing)"
+    echo "  --verbose            Show detailed output from verification commands"
+    echo "  --help               Show this help message"
+    exit 1
+}
+
+# Parse arguments
+TARGET_PATH=""
+SKIP_GATEKEEPER=false
+SKIP_NOTARIZATION=false
+VERBOSE=false
+TEMP_MOUNT=""
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --skip-gatekeeper)
+            SKIP_GATEKEEPER=true
+            shift
+            ;;
+        --skip-notarization)
+            SKIP_NOTARIZATION=true
+            shift
+            ;;
+        --verbose)
+            VERBOSE=true
+            shift
+            ;;
+        --help|-h)
+            usage
+            ;;
+        -*)
+            red "Error: Unknown option: $1"
+            usage
+            ;;
+        *)
+            if [[ -z "$TARGET_PATH" ]]; then
+                TARGET_PATH="$1"
+            else
+                red "Error: Multiple paths specified"
+                usage
+            fi
+            shift
+            ;;
+    esac
+done
+
+if [[ -z "$TARGET_PATH" ]]; then
+    usage
+fi
+
+# -----------------------------------------------------------------------------
+# Path Resolution (handles both .app and .dmg)
+# -----------------------------------------------------------------------------
+
+# Resolve to absolute path
+TARGET_PATH="$(cd "$(dirname "$TARGET_PATH")" && pwd)/$(basename "$TARGET_PATH")"
+
+resolve_app_path() {
+    local path="$1"
+
+    if [[ "$path" =~ \.dmg$ ]]; then
+        # It's a DMG - mount it and find the app
+        if [[ ! -f "$path" ]]; then
+            red "Error: DMG not found: $path"
+            exit 1
+        fi
+
+        blue "Mounting DMG: $path"
+
+        # Mount the DMG and capture the mount point
+        local mount_output
+        mount_output=$(hdiutil attach "$path" -nobrowse -plist 2>&1)
+
+        # Extract mount point from plist output
+        TEMP_MOUNT=$(echo "$mount_output" | grep -A1 'mount-point' | grep '<string>' | sed 's/.*<string>\(.*\)<\/string>.*/\1/' | head -1)
+
+        if [[ -z "$TEMP_MOUNT" ]] || [[ ! -d "$TEMP_MOUNT" ]]; then
+            red "Error: Failed to mount DMG"
+            echo "$mount_output"
+            exit 1
+        fi
+
+        echo "  Mounted at: $TEMP_MOUNT"
+
+        # Find the .app inside the DMG
+        local app_path
+        app_path=$(find "$TEMP_MOUNT" -maxdepth 1 -name "*.app" -type d | head -1)
+
+        if [[ -z "$app_path" ]]; then
+            red "Error: No .app bundle found in DMG"
+            hdiutil detach "$TEMP_MOUNT" -quiet || true
+            exit 1
+        fi
+
+        echo "$app_path"
+    elif [[ "$path" =~ \.app$ ]] || [[ -d "$path" ]]; then
+        # It's an app bundle
+        if [[ ! -d "$path" ]]; then
+            red "Error: App bundle not found: $path"
+            exit 1
+        fi
+        echo "$path"
+    else
+        red "Error: Expected .app bundle or .dmg file: $path"
+        exit 1
+    fi
+}
+
+cleanup() {
+    if [[ -n "$TEMP_MOUNT" ]] && [[ -d "$TEMP_MOUNT" ]]; then
+        blue "Unmounting DMG..."
+        hdiutil detach "$TEMP_MOUNT" -quiet || true
+    fi
+}
+
+trap cleanup EXIT
+
+# -----------------------------------------------------------------------------
+# Verification Tests
+# -----------------------------------------------------------------------------
+
+# Test: verify_code_signature_valid
+# Verifies that codesign --verify returns success for the app bundle
+test_code_signature() {
+    local app_path="$1"
+    blue "Checking code signature validity..."
+
+    # Deep verify the entire bundle
+    local verify_output
+    local verify_exit=0
+    verify_output=$(codesign --verify --deep --strict --verbose=2 "$app_path" 2>&1) || verify_exit=$?
+
+    if [[ $VERBOSE == true ]]; then
+        echo "$verify_output" | sed 's/^/        /'
+    fi
+
+    if [[ $verify_exit -eq 0 ]]; then
+        pass "Code signature valid (codesign --verify)"
+    else
+        fail "Code signature valid (codesign --verify)" "$verify_output"
+        return 1
+    fi
+
+    # Check signature details
+    local sig_details
+    sig_details=$(codesign -dvv "$app_path" 2>&1)
+
+    # Extract signing authority
+    local authority
+    authority=$(echo "$sig_details" | grep "^Authority=" | head -1 | cut -d= -f2-)
+
+    if [[ -n "$authority" ]]; then
+        info "Signed by: $authority"
+
+        # Check if it's Developer ID (production) or Development (local)
+        if [[ "$authority" =~ "Developer ID Application" ]]; then
+            pass "Developer ID Application signature"
+        elif [[ "$authority" =~ "Apple Development" ]]; then
+            warn "Development signature (not for distribution)"
+        elif [[ "$authority" == "-" ]]; then
+            warn "Ad-hoc signature (no identity)"
+        else
+            info "Signature authority: $authority"
+        fi
+    fi
+
+    # Extract Team ID
+    local team_id
+    team_id=$(echo "$sig_details" | grep "^TeamIdentifier=" | cut -d= -f2-)
+    if [[ -n "$team_id" ]] && [[ "$team_id" != "not set" ]]; then
+        pass "Team ID present: $team_id"
+    else
+        warn "No Team ID (ad-hoc or development signature)"
+    fi
+}
+
+# Test: verify_extension_signature
+# Verifies the FSKit extension is properly signed
+test_extension_signature() {
+    local app_path="$1"
+    blue "Checking FSKit extension signature..."
+
+    local extension_path="$app_path/Contents/Extensions/AgentFSKitExtension.appex"
+
+    if [[ ! -d "$extension_path" ]]; then
+        warn "FSKit extension not found at $extension_path"
+        return 0
+    fi
+
+    # Verify extension signature
+    local verify_output
+    local verify_exit=0
+    verify_output=$(codesign --verify --deep --strict --verbose=2 "$extension_path" 2>&1) || verify_exit=$?
+
+    if [[ $VERBOSE == true ]]; then
+        echo "$verify_output" | sed 's/^/        /'
+    fi
+
+    if [[ $verify_exit -eq 0 ]]; then
+        pass "Extension signature valid (AgentFSKitExtension.appex)"
+    else
+        fail "Extension signature valid" "$verify_output"
+        return 1
+    fi
+}
+
+# Test: verify_stapled_ticket
+# Verifies that a notarization ticket is stapled to the app
+test_stapled_ticket() {
+    local target="$1"
+    blue "Checking notarization ticket..."
+
+    if [[ $SKIP_NOTARIZATION == true ]]; then
+        yellow "  SKIP: Notarization check (--skip-notarization)"
+        return 0
+    fi
+
+    # stapler validate works on both .app and .dmg
+    local stapler_output
+    local stapler_exit=0
+    stapler_output=$(xcrun stapler validate "$target" 2>&1) || stapler_exit=$?
+
+    if [[ $VERBOSE == true ]]; then
+        echo "$stapler_output" | sed 's/^/        /'
+    fi
+
+    if [[ $stapler_exit -eq 0 ]]; then
+        pass "Notarization ticket stapled"
+    else
+        # Check if it's a "ticket not found" error (not notarized)
+        if echo "$stapler_output" | grep -qi "ticket not found\|could not find the ticket"; then
+            fail "Notarization ticket stapled" "No ticket found (app not notarized or ticket not stapled)"
+        else
+            fail "Notarization ticket stapled" "$stapler_output"
+        fi
+        return 1
+    fi
+}
+
+# Test: verify_gatekeeper_allows_launch
+# Verifies that spctl --assess accepts the app
+test_gatekeeper_assessment() {
+    local app_path="$1"
+    blue "Checking Gatekeeper assessment..."
+
+    if [[ $SKIP_GATEKEEPER == true ]]; then
+        yellow "  SKIP: Gatekeeper assessment (--skip-gatekeeper)"
+        return 0
+    fi
+
+    # spctl --assess for applications
+    local spctl_output
+    local spctl_exit=0
+    spctl_output=$(spctl --assess --type execute --verbose "$app_path" 2>&1) || spctl_exit=$?
+
+    if [[ $VERBOSE == true ]]; then
+        echo "$spctl_output" | sed 's/^/        /'
+    fi
+
+    if [[ $spctl_exit -eq 0 ]]; then
+        # Check the assessment result
+        if echo "$spctl_output" | grep -qi "accepted"; then
+            local source
+            source=$(echo "$spctl_output" | grep -o 'source=.*' | cut -d= -f2- || echo "unknown")
+            pass "Gatekeeper assessment: accepted (source=$source)"
+        else
+            pass "Gatekeeper assessment: passed"
+        fi
+    else
+        # Extract rejection reason if available
+        local reason
+        reason=$(echo "$spctl_output" | grep -o 'a].*' || echo "$spctl_output")
+        fail "Gatekeeper assessment" "$reason"
+        return 1
+    fi
+}
+
+# Test: verify_entitlements
+# Verifies the app has correct entitlements
+test_entitlements() {
+    local app_path="$1"
+    blue "Checking entitlements..."
+
+    # Check host app entitlements
+    local host_entitlements
+    host_entitlements=$(codesign -d --entitlements - "$app_path" 2>&1 || true)
+
+    if [[ $VERBOSE == true ]]; then
+        echo "  Host app entitlements:"
+        echo "$host_entitlements" | sed 's/^/        /'
+    fi
+
+    # Check for system-extension.install entitlement (required for FSKit host)
+    if echo "$host_entitlements" | grep -q "com.apple.developer.system-extension.install"; then
+        pass "Host app has system-extension.install entitlement"
+    else
+        warn "Host app missing system-extension.install entitlement"
+        info "(Required for production distribution with FSKit extension)"
+    fi
+
+    # Check extension entitlements
+    local extension_path="$app_path/Contents/Extensions/AgentFSKitExtension.appex"
+    if [[ -d "$extension_path" ]]; then
+        local ext_entitlements
+        ext_entitlements=$(codesign -d --entitlements - "$extension_path" 2>&1 || true)
+
+        if [[ $VERBOSE == true ]]; then
+            echo "  Extension entitlements:"
+            echo "$ext_entitlements" | sed 's/^/        /'
+        fi
+
+        # Check for fskit.fsmodule entitlement
+        if echo "$ext_entitlements" | grep -q "com.apple.developer.fskit.fsmodule"; then
+            pass "Extension has fskit.fsmodule entitlement"
+        else
+            fail "Extension has fskit.fsmodule entitlement" "FSKit extensions require this entitlement"
+        fi
+
+        # Check for app-sandbox entitlement
+        if echo "$ext_entitlements" | grep -q "com.apple.security.app-sandbox"; then
+            pass "Extension has app-sandbox entitlement"
+        else
+            fail "Extension has app-sandbox entitlement" "FSKit extensions must be sandboxed"
+        fi
+    fi
+}
+
+# Test: verify_dmg_signature
+# Verifies the DMG itself is signed (if testing a DMG)
+test_dmg_signature() {
+    local dmg_path="$1"
+    blue "Checking DMG signature..."
+
+    if [[ ! "$dmg_path" =~ \.dmg$ ]]; then
+        echo "  (Not a DMG - skipping DMG-specific checks)"
+        return 0
+    fi
+
+    # Verify DMG signature
+    local verify_output
+    local verify_exit=0
+    verify_output=$(codesign --verify --verbose "$dmg_path" 2>&1) || verify_exit=$?
+
+    if [[ $VERBOSE == true ]]; then
+        echo "$verify_output" | sed 's/^/        /'
+    fi
+
+    if [[ $verify_exit -eq 0 ]]; then
+        pass "DMG signature valid"
+    else
+        if echo "$verify_output" | grep -qi "not signed"; then
+            warn "DMG is not signed"
+            info "(DMG signing is optional but recommended for distribution)"
+        else
+            fail "DMG signature valid" "$verify_output"
+        fi
+    fi
+
+    # Check DMG for Gatekeeper (uses different context)
+    if [[ $SKIP_GATEKEEPER == false ]]; then
+        local spctl_output
+        local spctl_exit=0
+        spctl_output=$(spctl --assess --type open --context context:primary-signature --verbose "$dmg_path" 2>&1) || spctl_exit=$?
+
+        if [[ $spctl_exit -eq 0 ]]; then
+            pass "DMG passes Gatekeeper assessment"
+        else
+            if echo "$spctl_output" | grep -qi "rejected\|not signed"; then
+                warn "DMG may show Gatekeeper warning when opened"
+            fi
+        fi
+    fi
+}
+
+# Test: verify_hardened_runtime
+# Verifies the app uses hardened runtime (required for notarization)
+test_hardened_runtime() {
+    local app_path="$1"
+    blue "Checking hardened runtime..."
+
+    local binary_path="$app_path/Contents/MacOS/AgentHarbor"
+    if [[ ! -f "$binary_path" ]]; then
+        # Try to find any executable
+        binary_path=$(find "$app_path/Contents/MacOS" -type f -perm +111 2>/dev/null | head -1)
+    fi
+
+    if [[ -z "$binary_path" ]] || [[ ! -f "$binary_path" ]]; then
+        warn "Could not find main executable to check hardened runtime"
+        return 0
+    fi
+
+    # Check for runtime flag in code signature
+    local flags
+    flags=$(codesign -dvv "$binary_path" 2>&1 | grep "^flags=" | cut -d= -f2-)
+
+    if [[ $VERBOSE == true ]]; then
+        info "Flags: $flags"
+    fi
+
+    if echo "$flags" | grep -q "runtime"; then
+        pass "Hardened runtime enabled"
+    else
+        warn "Hardened runtime not detected"
+        info "(Required for notarization - use --options runtime when signing)"
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Summary
+# -----------------------------------------------------------------------------
+
+print_summary() {
+    echo ""
+    blue "=========================================="
+    blue " Signing Verification Summary"
+    blue "=========================================="
+    echo ""
+    echo "Target: $TARGET_PATH"
+    echo ""
+    green "Passed: $TESTS_PASSED"
+
+    if [[ $TESTS_FAILED -gt 0 ]]; then
+        red "Failed: $TESTS_FAILED"
+    else
+        echo "Failed: 0"
+    fi
+
+    if [[ ${#WARNINGS[@]} -gt 0 ]]; then
+        yellow "Warnings: ${#WARNINGS[@]}"
+    fi
+
+    if [[ $TESTS_FAILED -gt 0 ]]; then
+        echo ""
+        red "Failed tests:"
+        for test in "${FAILED_TESTS[@]}"; do
+            echo "  - $test"
+        done
+    fi
+
+    if [[ ${#WARNINGS[@]} -gt 0 ]]; then
+        echo ""
+        yellow "Warnings:"
+        for warning in "${WARNINGS[@]}"; do
+            echo "  - $warning"
+        done
+    fi
+
+    echo ""
+
+    if [[ $TESTS_FAILED -eq 0 ]]; then
+        green "All verifications passed!"
+        if [[ ${#WARNINGS[@]} -gt 0 ]]; then
+            yellow "(Review warnings above for potential distribution issues)"
+        fi
+        return 0
+    else
+        red "Some verifications failed. See details above."
+        echo ""
+        echo "Troubleshooting:"
+        echo "  - For signature issues: re-sign with correct identity and --timestamp"
+        echo "  - For notarization: submit via xcrun notarytool, then xcrun stapler staple"
+        echo "  - For Gatekeeper: ensure app is notarized and stapled"
+        echo ""
+        echo "See: docs/contributors/how-to-set-up-production-code-signing.md"
+        return 1
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Main Entry Point
+# -----------------------------------------------------------------------------
+
+main() {
+    echo ""
+    blue "macOS Code Signing and Notarization Verification"
+    blue "================================================="
+    echo ""
+
+    check_platform
+
+    # Resolve the app path (handles DMG mounting)
+    local app_path
+    app_path=$(resolve_app_path "$TARGET_PATH")
+
+    echo "Verifying: $app_path"
+    echo ""
+
+    # If input was a DMG, also verify DMG-specific items
+    if [[ "$TARGET_PATH" =~ \.dmg$ ]]; then
+        test_dmg_signature "$TARGET_PATH"
+        echo ""
+        test_stapled_ticket "$TARGET_PATH"
+        echo ""
+    fi
+
+    # Run all verification tests on the app bundle
+    test_code_signature "$app_path"
+    echo ""
+    test_extension_signature "$app_path"
+    echo ""
+    test_hardened_runtime "$app_path"
+    echo ""
+    test_entitlements "$app_path"
+    echo ""
+
+    # If not already checked via DMG, check app directly
+    if [[ ! "$TARGET_PATH" =~ \.dmg$ ]]; then
+        test_stapled_ticket "$app_path"
+        echo ""
+    fi
+
+    test_gatekeeper_assessment "$app_path"
+
+    # Print summary and exit with appropriate code
+    print_summary
+}
+
+main "$@"
