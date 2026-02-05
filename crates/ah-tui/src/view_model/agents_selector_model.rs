@@ -8056,14 +8056,57 @@ impl ViewModel {
                 self.repositories_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
 
-                // If repository search modal is open, refresh its options to show new repos
+                // If the repository modal is currently open, refresh its filtered options
+                // without clobbering the user's input.
                 if self.modal_state == ModalState::RepositorySearch {
-                    tracing::info!(
-                        "Refreshing repository modal with {} repositories",
-                        self.available_repositories.len()
-                    );
-                    // Re-open the modal to refresh its content with the new repositories
-                    self.open_modal(ModalState::RepositorySearch);
+                    let selected_repository = self
+                        .get_focused_draft_card()
+                        .map(|draft| draft.repository.clone());
+                    if let Some(modal) = self.active_modal.as_mut() {
+                        if matches!(modal.modal_type, ModalType::Search { .. }) {
+                            let query = modal.input_value.to_lowercase();
+                            let mut filtered: Vec<FilteredOption> = self
+                                .available_repositories
+                                .iter()
+                                .filter(|option| {
+                                    query.is_empty() || option.to_lowercase().contains(&query)
+                                })
+                                .cloned()
+                                .map(|opt| FilteredOption::Option {
+                                    text: opt,
+                                    selected: false,
+                                    original_index: None,
+                                })
+                                .collect();
+
+                            if query.is_empty() {
+                                if let Some(selected_repository) = selected_repository.as_deref() {
+                                    if let Some(idx) = filtered.iter().position(|opt| match opt {
+                                        FilteredOption::Option { text, .. } => {
+                                            text == selected_repository
+                                        }
+                                        _ => false,
+                                    }) {
+                                        modal.selected_index = idx;
+                                    }
+                                }
+                            }
+
+                            if modal.selected_index >= filtered.len() && !filtered.is_empty() {
+                                modal.selected_index = 0;
+                            }
+
+                            if !filtered.is_empty() && modal.selected_index < filtered.len() {
+                                if let FilteredOption::Option { selected, .. } =
+                                    &mut filtered[modal.selected_index]
+                                {
+                                    *selected = true;
+                                }
+                            }
+
+                            modal.filtered_options = filtered;
+                        }
+                    }
                 }
             }
         }
@@ -8079,6 +8122,8 @@ impl ViewModel {
                 // If the branch modal is currently open, refresh its filtered options
                 // without clobbering the user's input.
                 if self.modal_state == ModalState::BranchSearch {
+                    let selected_branch =
+                        self.get_focused_draft_card().map(|draft| draft.branch.clone());
                     if let Some(modal) = self.active_modal.as_mut() {
                         if matches!(modal.modal_type, ModalType::Search { .. }) {
                             let query = modal.input_value.to_lowercase();
@@ -8095,6 +8140,19 @@ impl ViewModel {
                                     original_index: None,
                                 })
                                 .collect();
+
+                            if query.is_empty() {
+                                if let Some(selected_branch) = selected_branch.as_deref() {
+                                    if let Some(idx) = filtered.iter().position(|opt| match opt {
+                                        FilteredOption::Option { text, .. } => {
+                                            text == selected_branch
+                                        }
+                                        _ => false,
+                                    }) {
+                                        modal.selected_index = idx;
+                                    }
+                                }
+                            }
 
                             if modal.selected_index >= filtered.len() && !filtered.is_empty() {
                                 modal.selected_index = 0;

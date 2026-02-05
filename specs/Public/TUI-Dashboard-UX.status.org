@@ -131,10 +131,10 @@
 
 *** Deliverables
     - [x] Repository selector accepts a typed existing directory path.
-    - [ ] Repository selector supports enumerated repos (non-empty list) and applies selection.
+    - [x] Repository selector supports enumerated repos (non-empty list) and applies selection.
     - [x] Branch selector populates for the selected repository (background load).
-    - [ ] Branch selector supports typing a branch name.
-    - [ ] Model selector supports multi-agent and arena selection; arena opponent must be a different provider.
+    - [x] Branch selector supports typing a branch name.
+    - [x] Model selector supports multi-agent and arena selection; arena opponent must be a different provider.
     - [ ] Stepping into an existing task focuses the correct session pane(s); returning to dashboard preserves selection.
     - [ ] Stop transitions to Clear when a task reaches a terminal state (Completed/Failed/Cancelled/Stopped); Clear removes the task card.
     - [ ] Arena mode: both panes are visible, and “keep left/right” actions are clickable.
@@ -150,14 +150,44 @@
       file: crates/ah-tui/tests/dashboard_selectors_tests.rs
       status: passing
 
+    - test_name: test_repository_modal_populates_after_background_load
+      description: Repository modal options populate after repository enumeration completes (even when the modal is already open), and selection applies to the draft card.
+      file: crates/ah-tui/tests/dashboard_selectors_tests.rs
+      status: passing
+
     - test_name: test_repository_modal_rejects_missing_directory_path
       description: Repository search modal rejects a typed non-existent directory path with an actionable error message.
+      file: crates/ah-tui/tests/dashboard_selectors_tests.rs
+      status: passing
+
+    - test_name: test_branch_modal_accepts_typed_branch_name
+      description: Branch search modal accepts a typed branch name when no options match and applies it to the draft card.
       file: crates/ah-tui/tests/dashboard_selectors_tests.rs
       status: passing
 
     - test_name: test_branch_modal_populates_after_background_load
       description: Opening the branch modal triggers a background branch load for the selected repo and populates modal options when the load completes.
       file: crates/ah-tui/tests/dashboard_selectors_tests.rs
+      status: passing
+
+    - test_name: arena_opponent_prefers_claude_opus_when_available
+      description: Arena opponent auto-selection prefers Claude Opus when multiple Claude models are available.
+      file: crates/ah-tui/tests/arena_opponent_defaults_tests.rs
+      status: passing
+
+    - test_name: arena_opponent_prefers_gpt_5_2_codex_for_claude_primary
+      description: Arena opponent auto-selection prefers GPT-5.2 Codex when multiple Codex models are available.
+      file: crates/ah-tui/tests/arena_opponent_defaults_tests.rs
+      status: passing
+
+    - test_name: arena_opponent_selection_rejects_same_provider_as_primary
+      description: Arena model selection rejects choosing an opponent from the same provider as the primary agent.
+      file: crates/ah-tui/tests/arena_opponent_defaults_tests.rs
+      status: passing
+
+    - test_name: test_multiple_agents_all_launched
+      description: Model selection stores multiple selected agents with counts so launch can start all agents (regression for only-first-agent bug).
+      file: crates/ah-tui/tests/agent_loading_tests.rs
       status: passing
 
     - test_name: verify_daily_driver_multi_task_cycle_3_to_4_tasks

@@ -44,6 +44,57 @@ const OPPONENT_ORDER_GENERIC: &[AgentSoftware] = &[
     AgentSoftware::Acp,
 ];
 
+fn preferred_model_id_for_software(software: AgentSoftware) -> Option<&'static str> {
+    match software {
+        AgentSoftware::Codex => Some("gpt-5.2-codex"),
+        AgentSoftware::Claude => Some("opus"),
+        _ => None,
+    }
+}
+
+fn pick_best_candidate_for_software(
+    available_models: &[AgentChoice],
+    software: AgentSoftware,
+) -> Option<AgentChoice> {
+    let candidates: Vec<&AgentChoice> = available_models
+        .iter()
+        .filter(|candidate| candidate.agent.software == software)
+        .collect();
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    if let Some(preferred_model) = preferred_model_id_for_software(software) {
+        if let Some(candidate) = candidates
+            .iter()
+            .find(|candidate| candidate.model == preferred_model)
+        {
+            let mut opponent = (*candidate).clone();
+            opponent.count = 1;
+            return Some(opponent);
+        }
+    }
+
+    // When multiple Codex variants exist (ACP reasoning effort suffixes, etc.), prefer the
+    // plain base id when possible. This avoids selecting models that are known to be rejected
+    // by ChatGPT-account Codex sessions (e.g. `gpt-5.2-codex/high`).
+    if software == AgentSoftware::Codex {
+        if let Some(candidate) = candidates
+            .iter()
+            .find(|candidate| !candidate.model.contains('/'))
+        {
+            let mut opponent = (*candidate).clone();
+            opponent.count = 1;
+            return Some(opponent);
+        }
+    }
+
+    let mut opponent = (*candidates[0]).clone();
+    opponent.count = 1;
+    Some(opponent)
+}
+
 pub(crate) fn pick_arena_opponent(
     available_models: &[AgentChoice],
     primary: &AgentChoice,
@@ -60,12 +111,8 @@ pub(crate) fn pick_arena_opponent(
             continue;
         }
 
-        if let Some(candidate) =
-            available_models.iter().find(|candidate| &candidate.agent.software == software)
-        {
-            let mut opponent = candidate.clone();
-            opponent.count = 1;
-            return Some(opponent);
+        if let Some(candidate) = pick_best_candidate_for_software(available_models, *software) {
+            return Some(candidate);
         }
     }
 
