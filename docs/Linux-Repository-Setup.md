@@ -4,7 +4,46 @@ This document describes the APT and YUM package repository infrastructure for
 Agent Harbor on Linux. Users can install and receive automatic updates through
 their distribution's package manager.
 
-## Quick Installation
+## One-Line Installation (Recommended)
+
+The easiest way to install Agent Harbor is using our install script:
+
+```bash
+curl -fsSL https://install.agentharbor.io | sh
+```
+
+This script automatically:
+- Detects your Linux distribution
+- Adds the appropriate package repository (APT or YUM)
+- Installs the GPG signing key
+- Installs Agent Harbor
+
+**Options:**
+
+```bash
+# Preview what would happen without making changes
+curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run
+
+# Skip verification after installation
+curl -fsSL https://install.agentharbor.io | sh -s -- --skip-verify
+
+# Show help
+curl -fsSL https://install.agentharbor.io | sh -s -- --help
+```
+
+**Supported distributions:**
+- Ubuntu 22.04+, Debian 11+, Pop!_OS, Linux Mint
+- Fedora 39+, RHEL 8+, CentOS Stream, Rocky Linux, AlmaLinux
+- Amazon Linux 2023
+
+For macOS, the script uses Homebrew automatically if installed.
+
+**Security note:** If you prefer not to pipe to shell, see the manual
+installation instructions below.
+
+---
+
+## Manual Installation
 
 ### Debian / Ubuntu (APT)
 
