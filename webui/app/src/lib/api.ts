@@ -62,6 +62,32 @@ export type {
 // Re-export error classes
 export { ApiClientError, TimeoutError, NetworkError } from '@agent-harbor/rest-client';
 
+// Re-export type guards for session events
+export {
+  isStatusEvent,
+  isLogEvent,
+  isProgressEvent,
+  isThinkingEvent,
+  isToolExecutionEvent,
+  isFileEditEvent,
+  isFileReadEvent,
+  isUserInputEvent,
+  isPlanEvent,
+  isTurnCompleteEvent,
+  isDiffEvent,
+} from '@agent-harbor/rest-client';
+
+// Re-export additional event types for M0.5
+export type {
+  SessionFileReadEvent,
+  SessionUserInputEvent,
+  SessionPlanEvent,
+  SessionTurnCompleteEvent,
+  SessionDiffEvent,
+  OutputMetrics,
+  PipelineStage,
+} from '@agent-harbor/rest-client';
+
 // Import the factory function to create our configured client
 import { createApiClient } from '@agent-harbor/rest-client';
 

@@ -55,6 +55,7 @@ export type {
   SessionStatus,
   Session,
   SessionsListResponse,
+  VcsConfig,
   // Event types
   SessionEvent,
   StatusEvent,
@@ -63,6 +64,16 @@ export type {
   ThinkingEvent,
   ToolExecutionEvent,
   FileEditEvent,
+  SessionFileReadEvent,
+  SessionUserInputEvent,
+  SessionPlanEvent,
+  SessionPlanEntry,
+  PlanPriority,
+  PlanStatus,
+  SessionTurnCompleteEvent,
+  SessionDiffEvent,
+  OutputMetrics,
+  PipelineStage,
   SessionEventHandler,
   // Log types
   LogEntry,
@@ -82,4 +93,19 @@ export type {
   FeedbackOption,
   FeedbackRequest,
   FeedbackResponse,
+} from './types.js';
+
+// Re-export type guards for session events
+export {
+  isStatusEvent,
+  isLogEvent,
+  isProgressEvent,
+  isThinkingEvent,
+  isToolExecutionEvent,
+  isFileEditEvent,
+  isFileReadEvent,
+  isUserInputEvent,
+  isPlanEvent,
+  isTurnCompleteEvent,
+  isDiffEvent,
 } from './types.js';
