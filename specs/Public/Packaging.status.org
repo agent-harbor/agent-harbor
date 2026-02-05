@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M8/M9: Configure GitHub Secrets and request Apple entitlements (operational); M11: Complete CI/CD release pipeline testing; M12: Windows installer
+  :next_steps: M8/M9: Configure GitHub Secrets and request Apple entitlements (operational); M12: Windows installer
   :last_updated: 2026-02-05
-  :current_milestone: M8 (code complete), M9 (operational)
+  :current_milestone: M8 (code complete), M9 (operational), M11 (code complete)
   :END:
 
 * Introduction
@@ -1176,7 +1176,7 @@
 
 ** M11: CI/CD Release Pipeline
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :END:
 
    Automate building and publishing all packages on release.
@@ -1190,7 +1190,7 @@
     - [x] Build and sign macOS .dmg
     - [x] Build Docker image (multi-arch)
     - [x] Upload all artifacts to GitHub Releases
-    - [ ] Update APT/YUM repositories
+    - [x] Update APT/YUM repositories (via build-and-upload-repos job)
     - [x] Update Homebrew formula
     - [x] Generate release notes from conventional commits
 
@@ -1208,47 +1208,67 @@
       status: pending
 
 *** Implementation Details
-    The release workflow (~.github/workflows/release.yml~, 332 lines) is
-    implemented and covers the full pipeline. It triggers on ~v*~ tags
-    and includes:
+    The release workflow (~.github/workflows/release.yml~, 643 lines) is
+    fully implemented and covers the complete release pipeline. It triggers
+    on ~v*~ tags and includes:
 
-    *Linux jobs (runs-on: ubuntu-latest):*
+    *Linux build job (runs-on: self-hosted, nixos, x86-64-v3):*
     1. Install Nix with Cachix action
-    2. Build Rust binaries for each architecture (x86_64, aarch64)
-    3. Generate .deb, .rpm, AppImage via Nix bundlers
-    4. Build Docker image
-    5. Package CLI tarballs with shell completions
-    6. Upload Linux artifacts to GitHub Releases
+    2. Build .deb, .rpm, AppImage via Nix bundlers
+    3. Upload artifacts for downstream jobs
 
-    *macOS job (runs-on: macos-latest):*
+    *Docker build jobs (amd64 + arm64):*
+    1. Build Docker image via Nix dockerTools
+    2. Push architecture-specific images to GHCR
+    3. Create multi-arch manifest combining both architectures
+
+    *macOS job (runs-on: self-hosted, nix-darwin):*
     1. Import Developer ID certificate from GitHub Secrets into temporary keychain
-    2. Build Rust CLI binaries
+    2. Install provisioning profiles
     3. Build AgentHarbor.app + AgentFSKitExtension.appex
-    4. Sign, notarize, staple, create DMG
-    5. Package CLI tarball with shell completions
-    6. Upload macOS artifacts to GitHub Releases
+    4. Create and sign DMG
+    5. Notarize and staple notarization ticket
+    6. Package CLI tarball with shell completions
     7. Delete temporary keychain (cleanup, runs always)
+
+    *Linux package verification job:*
+    - Tests .deb installation in Ubuntu 24.04 container
+    - Tests .rpm installation in Fedora 40 container
+    - Tests AppImage execution in Ubuntu container
+
+    *Repository build and upload job (build-and-upload-repos):*
+    - Downloads built .deb and .rpm packages
+    - Imports GPG signing key
+    - Builds APT repository with reprepro
+    - Builds YUM repository with createrepo_c
+    - Uploads both repositories to Cloudflare R2 via rclone
 
     *Publish job:*
     - Downloads all build artifacts
-    - Creates GitHub Release with release notes from conventional commits
-    - Updates Homebrew formula SHA256
+    - Creates GitHub Release with auto-generated release notes
+    - Marks pre-releases (-rc, -beta, -alpha) appropriately
 
-    The workflow has not yet been tested end-to-end (requires pushing a ~v*~ tag
-    with all GitHub Secrets configured).
+    The workflow code is complete. End-to-end testing requires pushing a ~v*~
+    tag with all GitHub Secrets configured (see [[file:../../docs/Release-Checklist.md][Release-Checklist.md]]).
 
 *** Key Source Files
-    - .github/workflows/release.yml - Release pipeline (332 lines, fully implemented)
+    - .github/workflows/release.yml - Release pipeline (643 lines, fully implemented)
     - .github/workflows/ci.yml - Current CI workflow
     - Justfile - Build targets used by CI
     - scripts/update-homebrew-formula.sh - Homebrew formula updater called by CI
+    - docs/Release-Checklist.md - Release verification checklist and procedures
 
 *** Outstanding Tasks
+    All code deliverables are complete. The following operational tasks remain:
+
     - [ ] Configure GitHub Secrets for Apple signing (blocked on M9 entitlement approval)
-    - [ ] Add APT/YUM repository update step (depends on M3)
-    - [ ] Test end-to-end by pushing a ~v*~ tag
+    - [ ] Configure GitHub Secrets for Linux package signing (GPG_SIGNING_KEY, GPG_KEY_ID)
+    - [ ] Configure Cloudflare R2 credentials (CLOUDFLARE_ACCOUNT_ID, R2 keys)
+    - [ ] Test end-to-end by pushing a ~v*~ tag with all secrets configured
     - [ ] Verify all expected artifacts appear in GitHub Release
     - [ ] Test the Homebrew formula auto-update after release
+
+    See [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] for the complete release verification checklist.
 
 ** M12: Windows Installer (Future)
    :PROPERTIES:
