@@ -309,6 +309,62 @@ test_extension_signature() {
   fi
 }
 
+# Test: verify_cli_binary_signatures
+# Verifies the CLI binaries (ah, ah-fs-snapshots-daemon) are properly signed
+test_cli_binary_signatures() {
+  local app_path="$1"
+  blue "Checking CLI binary signatures..."
+
+  local cli_dir="$app_path/Contents/Resources/cli"
+
+  if [[ ! -d "$cli_dir" ]]; then
+    warn "CLI binary directory not found at $cli_dir"
+    return 0
+  fi
+
+  local binary_count=0
+  local signed_count=0
+
+  # Check each binary in the cli directory
+  for binary in "$cli_dir"/*; do
+    if [[ -f "$binary" && -x "$binary" ]]; then
+      binary_count=$((binary_count + 1))
+      local binary_name
+      binary_name=$(basename "$binary")
+
+      local verify_output
+      local verify_exit=0
+      verify_output=$(codesign --verify --strict --verbose=2 "$binary" 2>&1) || verify_exit=$?
+
+      if [[ $VERBOSE == true ]]; then
+        echo "  $binary_name:"
+        echo "$verify_output" | sed 's/^/        /'
+      fi
+
+      if [[ $verify_exit -eq 0 ]]; then
+        signed_count=$((signed_count + 1))
+
+        # Check for hardened runtime
+        local flags
+        flags=$(codesign -dvv "$binary" 2>&1 | grep "^flags=" | cut -d= -f2-)
+        if echo "$flags" | grep -q "runtime"; then
+          pass "CLI binary signed with hardened runtime: $binary_name"
+        else
+          warn "CLI binary signed but missing hardened runtime: $binary_name"
+        fi
+      else
+        fail "CLI binary signature: $binary_name" "$verify_output"
+      fi
+    fi
+  done
+
+  if [[ $binary_count -eq 0 ]]; then
+    warn "No CLI binaries found in $cli_dir"
+  elif [[ $signed_count -eq $binary_count ]]; then
+    info "All $binary_count CLI binaries are properly signed"
+  fi
+}
+
 # Test: verify_stapled_ticket
 # Verifies that a notarization ticket is stapled to the app
 test_stapled_ticket() {
@@ -485,8 +541,9 @@ test_hardened_runtime() {
 
   local binary_path="$app_path/Contents/MacOS/AgentHarbor"
   if [[ ! -f "$binary_path" ]]; then
-    # Try to find any executable
-    binary_path=$(find "$app_path/Contents/MacOS" -type f -perm +111 2>/dev/null | head -1)
+    # Try to find any executable in the MacOS directory
+    # Use -perm /111 (POSIX-compliant) instead of deprecated +111
+    binary_path=$(find "$app_path/Contents/MacOS" -type f -perm /111 2>/dev/null | head -1)
   fi
 
   if [[ -z "$binary_path" ]] || [[ ! -f "$binary_path" ]]; then
@@ -495,18 +552,73 @@ test_hardened_runtime() {
   fi
 
   # Check for runtime flag in code signature
+  # The flags field shows "0x10000(runtime)" for hardened runtime
+  # It appears in the CodeDirectory line, not as a separate field
+  # Note: codesign -dvv outputs to stderr, so we redirect to stdout for parsing
+  local sig_info
+  sig_info=$(codesign -dvv "$binary_path" 2>&1)
+
+  # Extract the flags portion from CodeDirectory line (format: "flags=0x10000(runtime)")
   local flags
-  flags=$(codesign -dvv "$binary_path" 2>&1 | grep "^flags=" | cut -d= -f2-)
+  flags=$(echo "$sig_info" | grep -o 'flags=[^[:space:]]*' | cut -d= -f2-)
 
   if [[ $VERBOSE == true ]]; then
     info "Flags: $flags"
   fi
 
-  if echo "$flags" | grep -q "runtime"; then
+  if [[ -n "$flags" ]] && echo "$flags" | grep -q "runtime"; then
     pass "Hardened runtime enabled"
   else
     warn "Hardened runtime not detected"
     info "(Required for notarization - use --options runtime when signing)"
+  fi
+}
+
+# Test: verify_consistent_signing
+# Verifies all components are signed with the same identity (required for notarization)
+test_consistent_signing() {
+  local app_path="$1"
+  blue "Checking signing identity consistency..."
+
+  # Get the signing identity of the main app
+  local app_team
+  app_team=$(codesign -dvv "$app_path" 2>&1 | grep "^TeamIdentifier=" | cut -d= -f2-)
+
+  if [[ -z "$app_team" ]] || [[ "$app_team" == "not set" ]]; then
+    warn "App has no Team ID (ad-hoc or development signature)"
+    return 0
+  fi
+
+  local all_consistent=true
+
+  # Check extension Team ID
+  local extension_path="$app_path/Contents/Extensions/AgentFSKitExtension.appex"
+  if [[ -d "$extension_path" ]]; then
+    local ext_team
+    ext_team=$(codesign -dvv "$extension_path" 2>&1 | grep "^TeamIdentifier=" | cut -d= -f2-)
+    if [[ "$ext_team" != "$app_team" ]]; then
+      fail "Extension Team ID mismatch" "App: $app_team, Extension: $ext_team"
+      all_consistent=false
+    fi
+  fi
+
+  # Check CLI binaries Team ID
+  local cli_dir="$app_path/Contents/Resources/cli"
+  if [[ -d "$cli_dir" ]]; then
+    for binary in "$cli_dir"/*; do
+      if [[ -f "$binary" && -x "$binary" ]]; then
+        local binary_team
+        binary_team=$(codesign -dvv "$binary" 2>&1 | grep "^TeamIdentifier=" | cut -d= -f2-)
+        if [[ "$binary_team" != "$app_team" ]]; then
+          fail "CLI binary Team ID mismatch" "$(basename "$binary"): $binary_team (expected $app_team)"
+          all_consistent=false
+        fi
+      fi
+    done
+  fi
+
+  if [[ "$all_consistent" == true ]]; then
+    pass "All components signed with same Team ID: $app_team"
   fi
 }
 
@@ -603,7 +715,11 @@ main() {
   echo ""
   test_extension_signature "$app_path"
   echo ""
+  test_cli_binary_signatures "$app_path"
+  echo ""
   test_hardened_runtime "$app_path"
+  echo ""
+  test_consistent_signing "$app_path"
   echo ""
   test_entitlements "$app_path"
   echo ""

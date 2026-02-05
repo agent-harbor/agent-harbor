@@ -31,11 +31,21 @@
 #   --help              Show this help message
 #
 # Environment Variables:
-#   CODESIGN_IDENTITY           Default code signing identity
+#   CODESIGN_IDENTITY           Default code signing identity (SHA-1 or full name)
+#                               For local dev: Apple Development certificate SHA-1
+#                               For CI/prod: "Developer ID Application: Company (TEAMID)"
 #   APPLE_DEVELOPMENT_TEAM      Apple Developer Team ID (default: 22N368X833)
 #   WEBUI_EMBED_DIR             Override webui assets directory
 #
+# Signing Modes:
+#   - Apple Development: Used for local development (requires SIP disabled for FSKit)
+#   - Developer ID Application: Used for production distribution (requires notarization)
+#
+# The script auto-detects the certificate type and adjusts behavior accordingly.
+# Developer ID signing enables stricter verification in the verification script.
+#
 # See docs/macOS-Build-Pipeline.md for detailed documentation.
+# See docs/contributors/how-to-set-up-production-code-signing.md for CI setup.
 # =============================================================================
 
 set -euo pipefail
@@ -175,6 +185,46 @@ check_signing_identity() {
     yellow "Warning: Could not verify signing identity '$SIGN_IDENTITY' in keychain."
     yellow "Build will continue, but signing may fail."
   fi
+
+  # Detect certificate type for informational purposes
+  # This helps users understand which signing mode is being used
+  detect_signing_mode
+}
+
+# Detect whether we're using Developer ID (production) or Apple Development (local) signing.
+# This affects how the bundle should be verified and whether notarization is expected.
+detect_signing_mode() {
+  IS_DEVELOPER_ID=false
+
+  # Check if the identity string contains "Developer ID"
+  if [[ "$SIGN_IDENTITY" =~ "Developer ID" ]]; then
+    IS_DEVELOPER_ID=true
+    green "  Signing mode: Developer ID (production distribution)"
+    return
+  fi
+
+  # If it's a SHA-1 fingerprint, look up the certificate name
+  if [[ "$SIGN_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+    local cert_info
+    cert_info=$(security find-identity -v -p codesigning 2>/dev/null | grep "$SIGN_IDENTITY" || true)
+
+    if echo "$cert_info" | grep -q "Developer ID Application"; then
+      IS_DEVELOPER_ID=true
+      green "  Signing mode: Developer ID (production distribution)"
+    elif echo "$cert_info" | grep -q "Apple Development"; then
+      yellow "  Signing mode: Apple Development (local development only)"
+    else
+      yellow "  Signing mode: Unknown certificate type"
+    fi
+  else
+    # Assume it's a name string, check if it contains Developer ID
+    if security find-identity -v -p codesigning 2>/dev/null | grep -q "Developer ID.*$SIGN_IDENTITY"; then
+      IS_DEVELOPER_ID=true
+      green "  Signing mode: Developer ID (production distribution)"
+    else
+      yellow "  Signing mode: Apple Development (local development only)"
+    fi
+  fi
 }
 
 # -----------------------------------------------------------------------------
@@ -243,15 +293,21 @@ step_build_webui() {
     yarn install
   fi
 
-  # Build the webui in CSR mode
-  yarn build
+  # Build the webui in CSR (Client-Side Rendering) mode.
+  # The CSR build is required for embedding into the Electron app and CLI.
+  # This creates static HTML/JS/CSS that can be served without a Node.js backend.
+  # The output goes to dist/client/ which is embedded into the ah binary.
+  echo "Building CSR bundle..."
+  ./scripts/build-csr.sh
 
   if [[ ! -d "$WEBUI_DIST" ]]; then
     red "Error: webui build did not produce expected output at $WEBUI_DIST"
+    red "Expected: $WEBUI_DIST"
+    red "Hint: The CSR build script should create this directory."
     exit 1
   fi
 
-  green "  Webui built successfully"
+  green "  Webui (CSR) built successfully"
 }
 
 step_build_cli_binaries() {
@@ -408,20 +464,42 @@ step_code_sign() {
 
   # Apple's inside-out signing requirement (TN2206):
   # Sign nested bundles and executables first, then the containing bundle.
+  # Reference: https://developer.apple.com/library/archive/technotes/tn2206/_index.html
 
   # Step 1: Sign CLI binaries in Resources/cli/
+  # These are standalone executables that need hardened runtime for notarization.
   echo "Signing CLI binaries..."
-  codesign --force --sign "$SIGN_IDENTITY" \
-    --timestamp \
-    --options runtime \
-    "$APP_BUNDLE/Contents/Resources/cli/ah"
+  for binary in "$APP_BUNDLE/Contents/Resources/cli/"*; do
+    if [[ -f "$binary" && -x "$binary" ]]; then
+      echo "  Signing: $(basename "$binary")"
+      codesign --force --sign "$SIGN_IDENTITY" \
+        --timestamp \
+        --options runtime \
+        "$binary"
 
-  codesign --force --sign "$SIGN_IDENTITY" \
-    --timestamp \
-    --options runtime \
-    "$APP_BUNDLE/Contents/Resources/cli/ah-fs-snapshots-daemon"
+      # Verify immediately after signing
+      if ! codesign --verify --strict "$binary" 2>&1; then
+        red "Error: Failed to sign $(basename "$binary")"
+        exit 1
+      fi
+    fi
+  done
 
-  # Step 2: Sign the FSKit extension (MUST be signed before host app)
+  # Step 2: Sign any frameworks or dylibs if present
+  # (Currently not used, but included for future extensibility)
+  if [[ -d "$APP_BUNDLE/Contents/Frameworks" ]]; then
+    echo "Signing frameworks..."
+    find "$APP_BUNDLE/Contents/Frameworks" -type f \( -name "*.dylib" -o -name "*.framework" \) | while read -r framework; do
+      echo "  Signing: $(basename "$framework")"
+      codesign --force --sign "$SIGN_IDENTITY" \
+        --timestamp \
+        --options runtime \
+        "$framework"
+    done
+  fi
+
+  # Step 3: Sign the FSKit extension (MUST be signed before host app)
+  # The extension has its own entitlements file that includes FSKit capabilities.
   echo "Signing FSKit extension..."
   codesign --force --sign "$SIGN_IDENTITY" \
     --entitlements "$FSKIT_ENTITLEMENTS" \
@@ -429,13 +507,15 @@ step_code_sign() {
     --options runtime \
     "$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex"
 
-  # Verify extension signature
-  if ! codesign -vvv "$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex" 2>&1; then
+  # Verify extension signature with strict validation
+  echo "  Verifying extension signature..."
+  if ! codesign --verify --deep --strict "$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex" 2>&1; then
     red "Error: FSKit extension signature verification failed"
     exit 1
   fi
 
-  # Step 3: Sign the host app bundle (last, contains everything else)
+  # Step 4: Sign the host app bundle (last, contains everything else)
+  # The host app entitlements include system-extension.install capability.
   echo "Signing host application..."
   codesign --force --sign "$SIGN_IDENTITY" \
     --entitlements "$HOST_ENTITLEMENTS" \
@@ -443,13 +523,30 @@ step_code_sign() {
     --options runtime \
     "$APP_BUNDLE"
 
-  # Verify final bundle signature
-  if ! codesign -vvv "$APP_BUNDLE" 2>&1; then
+  # Verify final bundle signature with deep validation
+  echo "  Verifying app bundle signature..."
+  if ! codesign --verify --deep --strict "$APP_BUNDLE" 2>&1; then
     red "Error: App bundle signature verification failed"
     exit 1
   fi
 
   green "  Code signing completed successfully"
+
+  # Print signing summary
+  echo ""
+  echo "Signed components:"
+  echo "  - CLI binaries (ah, ah-fs-snapshots-daemon)"
+  echo "  - FSKit extension (AgentFSKitExtension.appex)"
+  echo "  - Host application (AgentHarbor.app)"
+
+  if [[ "$IS_DEVELOPER_ID" == true ]]; then
+    echo ""
+    yellow "Note: This is a Developer ID build. Remember to:"
+    echo "  1. Create DMG: just build-dmg '$APP_BUNDLE'"
+    echo "  2. Notarize: xcrun notarytool submit <dmg> --wait ..."
+    echo "  3. Staple: xcrun stapler staple <dmg>"
+    echo "  4. Verify: just verify-macos-signing <dmg>"
+  fi
 }
 
 # -----------------------------------------------------------------------------

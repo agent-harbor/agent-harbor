@@ -12,16 +12,32 @@
 #
 # Prerequisites (GitHub Secrets):
 #   CACHIX_AUTH_TOKEN              - Nix binary cache authentication
-#   PROD_MACOS_CERTIFICATE         - Base64-encoded Developer ID Application .p12
-#   PROD_MACOS_CERTIFICATE_PWD     - .p12 password
-#   PROD_MACOS_SIGNING_IDENTITY    - Full signing identity string, e.g.
-#                                    "Developer ID Application: Company (TEAMID)"
-#   APPLE_TEAM_ID                  - Apple Developer Team ID
-#   NOTARY_API_KEY                 - Base64-encoded App Store Connect API key (.p8)
-#   NOTARY_API_KEY_ID              - API key ID
-#   NOTARY_API_ISSUER_ID           - API issuer ID
-#   PROVISION_PROFILE_APP          - Base64-encoded host app provisioning profile
-#   PROVISION_PROFILE_EXTENSION    - Base64-encoded FSKit extension provisioning profile
+#
+# macOS Code Signing Secrets:
+#   PROD_MACOS_CERTIFICATE         - Base64-encoded Developer ID Application .p12 file
+#                                    containing both the certificate and its private key.
+#                                    Export from Keychain Access, re-encode with modern encryption:
+#                                      openssl pkcs12 -in orig.p12 -out temp.pem -nodes -legacy
+#                                      openssl pkcs12 -in temp.pem -export -out modern.p12 -aes256
+#                                      base64 -i modern.p12 | pbcopy
+#   PROD_MACOS_CERTIFICATE_PWD     - Password for the .p12 file
+#   PROD_MACOS_SIGNING_IDENTITY    - Full signing identity string for codesign.
+#                                    Format: "Developer ID Application: Company Name (TEAMID)"
+#                                    Example: "Developer ID Application: Schelling Point Labs Inc (22N368X833)"
+#                                    This MUST match the certificate's common name exactly.
+#   APPLE_TEAM_ID                  - Apple Developer Team ID (e.g., "22N368X833")
+#
+# Notarization Secrets (App Store Connect API key):
+#   NOTARY_API_KEY                 - Base64-encoded App Store Connect API key (.p8 file)
+#                                    Create at: https://appstoreconnect.apple.com/access/integrations/api
+#   NOTARY_API_KEY_ID              - API key ID shown in App Store Connect
+#   NOTARY_API_ISSUER_ID           - API issuer ID shown in App Store Connect
+#
+# Provisioning Profile Secrets:
+#   PROVISION_PROFILE_APP          - Base64-encoded host app Developer ID provisioning profile
+#                                    Must include com.apple.developer.system-extension.install entitlement
+#   PROVISION_PROFILE_EXTENSION    - Base64-encoded FSKit extension Developer ID provisioning profile
+#                                    Must include com.apple.developer.fskit.fsmodule entitlement
 #
 # Linux Package Repository Secrets (M3):
 #   GPG_SIGNING_KEY                - Base64-encoded GPG private key for package signing
@@ -406,11 +422,22 @@ jobs:
       #   - Notarization ticket stapling (stapler validate)
       #   - Gatekeeper acceptance (spctl --assess)
       #   - Correct entitlements for FSKit extension
+      #   - CLI binary signatures with hardened runtime
+      #   - Consistent signing identity across all components
       - name: Verify Signatures
         if: ${{ !inputs.dry_run }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           ./scripts/verify-macos-signing.sh "AgentHarbor-${VERSION}.dmg"
+
+      # For dry-run builds, verify the unsigned/locally-signed artifacts.
+      # This catches signing issues before committing to a full release.
+      - name: Verify Signatures (dry-run, skip notarization)
+        if: ${{ inputs.dry_run }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          # Skip Gatekeeper and notarization checks for dry-run (not notarized)
+          ./scripts/verify-macos-signing.sh --skip-notarization --skip-gatekeeper "AgentHarbor-${VERSION}.dmg"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
