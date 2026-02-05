@@ -6359,6 +6359,8 @@ pub fn create_draft_card_from_task(
         repositories_enumerator,
         branches_enumerator,
         autocomplete,
+        submission_state: crate::view_model::task_entry::SubmissionState::Idle,
+        is_agent_processing: false,
     }
 }
 
@@ -6547,6 +6549,8 @@ fn create_draft_card_view_models(
                 repositories_enumerator: None,
                 branches_enumerator: None,
                 autocomplete: panic!("This function should not be used"),
+                submission_state: crate::view_model::task_entry::SubmissionState::Idle,
+                is_agent_processing: false,
             }
         })
         .collect()

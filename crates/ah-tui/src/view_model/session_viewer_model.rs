@@ -1287,6 +1287,8 @@ impl SessionViewerViewModel {
             repositories_enumerator: None,
             branches_enumerator: None,
             autocomplete: InlineAutocomplete::with_dependencies(deps.clone()),
+            submission_state: crate::view_model::task_entry::SubmissionState::Idle,
+            is_agent_processing: false,
         }
     }
 }

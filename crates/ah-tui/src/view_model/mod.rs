@@ -83,7 +83,7 @@ pub use settings_dialog::{
     ActiveAgentsTabState, AgentSettingsTabState, ConfigurationScope, GeneralTabState,
     KeyboardShortcutsTabState, SettingsDialogState, SettingsTab, ShortcutEditingState,
 };
-pub use task_entry::{TaskEntryControlsViewModel, TaskEntryViewModel};
+pub use task_entry::{SubmissionState, TaskEntryControlsViewModel, TaskEntryViewModel};
 pub use task_execution::{
     AgentActivityRow, TaskCardType, TaskExecutionFocusState, TaskExecutionInfoViewModel,
     TaskExecutionViewModel, TaskMetadataViewModel,

@@ -5,6 +5,47 @@
 
 use super::{ButtonViewModel, DraftSaveState};
 
+/// Submission state for the instructions card.
+///
+/// This state machine tracks the lifecycle of a task submission:
+/// 1. **Idle**: Normal input state - user can type instructions
+/// 2. **Submitting**: Spinner shown, input disabled while waiting for server
+/// 3. **Unconfirmed**: Optimistic UI - submission sent but not yet acknowledged
+/// 4. **Confirmed**: Server has acknowledged the submission
+///
+/// The state transitions are:
+/// - Idle -> Submitting (user presses Enter/GO)
+/// - Submitting -> Unconfirmed (optimistic card created)
+/// - Unconfirmed -> Confirmed (server sends UserInput event)
+/// - Confirmed -> Idle (ready for next instruction)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubmissionState {
+    /// Normal input state - user can type instructions
+    #[default]
+    Idle,
+    /// Spinner shown, input disabled while waiting for server acknowledgment
+    Submitting,
+    /// Optimistic UI - submission sent but not yet acknowledged by server
+    Unconfirmed,
+    /// Server has acknowledged the submission
+    Confirmed,
+}
+
+impl SubmissionState {
+    /// Returns true if the input should be disabled in this state
+    pub fn is_input_disabled(&self) -> bool {
+        matches!(self, SubmissionState::Submitting)
+    }
+
+    /// Returns true if a spinner should be shown in this state
+    pub fn should_show_spinner(&self) -> bool {
+        matches!(
+            self,
+            SubmissionState::Submitting | SubmissionState::Unconfirmed
+        )
+    }
+}
+
 /// Result of handling a keyboard operation in TaskEntryViewModel
 #[derive(Debug, PartialEq, Eq)]
 pub enum KeyboardOperationResult {
@@ -172,6 +213,14 @@ pub struct TaskEntryViewModel {
 
     // Autocomplete system
     pub autocomplete: crate::view_model::autocomplete::InlineAutocomplete,
+
+    // Submission state for optimistic UI updates
+    // Tracks the lifecycle: Idle -> Submitting -> Unconfirmed -> Confirmed -> Idle
+    pub submission_state: SubmissionState,
+
+    // Whether an agent is currently processing (running tools, generating response, etc.)
+    // When true, the GO button should be replaced with STOP button
+    pub is_agent_processing: bool,
 }
 
 impl TaskEntryViewModel {
@@ -198,6 +247,70 @@ impl TaskEntryViewModel {
     pub fn clear(&mut self) {
         self.description = tui_textarea::TextArea::default();
         self.on_content_changed();
+    }
+
+    /// Begin submitting the current instructions.
+    ///
+    /// Transitions from Idle to Submitting state, disabling input and showing spinner.
+    pub fn begin_submission(&mut self) {
+        self.submission_state = SubmissionState::Submitting;
+    }
+
+    /// Mark the submission as sent but not yet confirmed by server.
+    ///
+    /// Transitions from Submitting to Unconfirmed state.
+    /// The spinner continues to show while waiting for server acknowledgment.
+    pub fn mark_unconfirmed(&mut self) {
+        self.submission_state = SubmissionState::Unconfirmed;
+    }
+
+    /// Mark the submission as confirmed by server.
+    ///
+    /// Transitions from Unconfirmed to Confirmed state.
+    /// The spinner is removed and the card shows confirmed state.
+    pub fn mark_confirmed(&mut self) {
+        self.submission_state = SubmissionState::Confirmed;
+    }
+
+    /// Reset the submission state to idle, ready for next instruction.
+    ///
+    /// Called when the turn is complete and user can submit new instructions.
+    pub fn reset_submission_state(&mut self) {
+        self.submission_state = SubmissionState::Idle;
+    }
+
+    /// Set whether an agent is currently processing.
+    ///
+    /// When true, the GO button is replaced with STOP button.
+    /// When false, the GO button is shown.
+    pub fn set_agent_processing(&mut self, processing: bool) {
+        self.is_agent_processing = processing;
+    }
+
+    /// Returns whether the GO button should be shown (vs STOP button).
+    ///
+    /// GO is shown when agent is not processing.
+    /// STOP is shown when agent is processing.
+    pub fn should_show_go_button(&self) -> bool {
+        !self.is_agent_processing
+    }
+
+    /// Returns whether the STOP button should be shown (vs GO button).
+    ///
+    /// STOP is shown when agent is processing.
+    /// GO is shown when agent is not processing.
+    pub fn should_show_stop_button(&self) -> bool {
+        self.is_agent_processing
+    }
+
+    /// Returns whether input should be disabled based on current submission state.
+    pub fn is_input_disabled(&self) -> bool {
+        self.submission_state.is_input_disabled()
+    }
+
+    /// Returns whether a spinner should be shown based on current submission state.
+    pub fn should_show_spinner(&self) -> bool {
+        self.submission_state.should_show_spinner()
     }
 
     /// Compute the height of the input textarea area

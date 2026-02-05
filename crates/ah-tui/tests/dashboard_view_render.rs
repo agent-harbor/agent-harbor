@@ -13,7 +13,7 @@ use ah_tui::theme::Theme;
 use ah_tui::view::draft_card;
 use ah_tui::view_model::autocomplete::InlineAutocomplete;
 use ah_tui::view_model::task_entry::{
-    CardFocusElement, TaskEntryControlsViewModel, TaskEntryViewModel,
+    CardFocusElement, SubmissionState, TaskEntryControlsViewModel, TaskEntryViewModel,
 };
 use ah_tui::view_model::task_execution::{
     AgentActivityRow, TaskCardType, TaskExecutionInfoViewModel, TaskExecutionViewModel,
@@ -89,6 +89,8 @@ fn create_test_draft_card() -> TaskEntryViewModel {
         repositories_enumerator: None,
         branches_enumerator: None,
         autocomplete: InlineAutocomplete::new_for_test(),
+        submission_state: SubmissionState::Idle,
+        is_agent_processing: false,
     }
 }
 
