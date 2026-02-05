@@ -586,7 +586,13 @@ impl AgentExecutor for CodexAgent {
         }
 
         // Add model specification
-        let model = config.model.as_deref().unwrap_or("gpt-5-codex");
+        let model = config.model.as_deref().unwrap_or("gpt-5.1-codex");
+        let model = match model {
+            // Back-compat: older Agent Harbor versions used this alias. Newer Codex
+            // backends may resolve it to unsupported variants for ChatGPT auth.
+            "gpt-5-codex" => "gpt-5.1-codex",
+            other => other,
+        };
         cmd.arg("--model");
         cmd.arg(model);
 
