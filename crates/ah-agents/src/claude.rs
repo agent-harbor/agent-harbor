@@ -244,34 +244,6 @@ impl ClaudeAgent {
         }
     }
 
-    /// Extract access token from Claude credentials JSON
-    fn extract_access_token(&self, credentials_json: &str) -> AgentResult<Option<String>> {
-        match serde_json::from_str::<ClaudeCredentials>(credentials_json) {
-            Ok(credentials) => {
-                debug!("Successfully parsed Claude credentials");
-                Ok(Some(credentials.claude_ai_oauth.access_token))
-            }
-            Err(e) => {
-                warn!("Failed to parse Claude credentials JSON: {}", e);
-                // Try to extract accessToken directly from JSON in case the structure is different
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(credentials_json) {
-                    if let Some(claude_ai_oauth) = value.get("claudeAiOauth") {
-                        if let Some(access_token) = claude_ai_oauth.get("accessToken") {
-                            if let Some(token_str) = access_token.as_str() {
-                                debug!("Extracted access token from raw JSON");
-                                return Ok(Some(token_str.to_string()));
-                            }
-                        }
-                    }
-                }
-                Err(AgentError::CredentialCopyFailed(format!(
-                    "Failed to extract access token from credentials: {}",
-                    e
-                )))
-            }
-        }
-    }
-
     /// Parse version from `claude --version` output
     fn parse_version(output: &str) -> AgentResult<AgentVersion> {
         // Expected format: "claude version X.Y.Z" or "X.Y.Z"
@@ -660,42 +632,52 @@ impl AgentExecutor for ClaudeAgent {
         // Add API key if specified
         if let Some(api_key) = &config.api_key {
             cmd.env("ANTHROPIC_API_KEY", api_key);
-        } else {
-            // Set CLAUDE_CODE_OAUTH_TOKEN if we can retrieve credentials from the sandboxed HOME
-            // Note: We look in the sandboxed HOME because credentials were copied there during
-            // the credential copy phase above (if copy_credentials was enabled)
-            match self.retrieve_credentials(Some(&config.home_dir)).await? {
-                Some(credentials_json) => match self.extract_access_token(&credentials_json)? {
-                    Some(access_token) => {
-                        debug!("Setting CLAUDE_CODE_OAUTH_TOKEN environment variable");
-                        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", access_token);
-                    }
-                    None => {
-                        return Err(AgentError::CredentialCopyFailed(
-                            "Failed to extract access token from Claude credentials. \
-                                The credentials file may be malformed or use an unexpected format."
-                                .to_string(),
-                        ));
-                    }
-                },
-                None => {
-                    return Err(AgentError::CredentialCopyFailed(format!(
-                        "No Claude credentials found in HOME directory: {:?}\n\
-                        \n\
-                        Please ensure you are authenticated with Claude Code:\n\
-                        1. Run 'claude setup-token' to configure authentication\n\
-                        2. Or set the ANTHROPIC_API_KEY environment variable\n\
-                        3. On macOS, ensure credentials are stored in Keychain\n\
-                        4. On Linux, ensure credentials exist at ~/.claude/.credentials.json or ~/.config/claude/.credentials.json",
-                        config.home_dir
-                    )));
-                }
-            }
         }
 
         // Add additional environment variables
         for (key, value) in &config.env_vars {
             cmd.env(key, value);
+        }
+
+        // Authentication preflight: avoid launching non-interactive sessions that will block or fail
+        // due to missing credentials. For interactive sessions we defer to Claude Code's own login
+        // flow.
+        if config.api_key.is_none() && !config.interactive {
+            let has_auth_env_override = {
+                const KEYS: &[&str] = &[
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_API_KEY_FILE",
+                    "ANTHROPIC_AUTH_TOKEN",
+                    "CLAUDE_CODE_OAUTH_TOKEN",
+                ];
+
+                KEYS.iter().any(|key| {
+                    config
+                        .env_vars
+                        .iter()
+                        .find(|(k, _)| k == *key)
+                        .map(|(_, v)| !v.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            std::env::var(key)
+                                .map(|v| !v.trim().is_empty())
+                                .unwrap_or(false)
+                        })
+                })
+            };
+
+            if !has_auth_env_override && self.retrieve_credentials(Some(&config.home_dir)).await?.is_none()
+            {
+                return Err(AgentError::CredentialCopyFailed(format!(
+                    "No Claude authentication found for non-interactive run (HOME={:?}).\n\
+                    \n\
+                    Authenticate Claude Code (interactive) or provide credentials explicitly:\n\
+                    - Run `claude` once interactively (OAuth)\n\
+                    - Or run `claude setup-token` (long-lived token)\n\
+                    - Or set `ANTHROPIC_API_KEY` (API key)\n\
+                    - Or set `CLAUDE_CODE_OAUTH_TOKEN` (setup-token output)",
+                    config.home_dir
+                )));
+            }
         }
 
         // Configure stdio - inherit from parent for interactive mode, pipe for non-interactive
@@ -979,31 +961,6 @@ mod tests {
         assert_eq!(config, PathBuf::from("/home/user/.claude"));
     }
 
-    /// Verifies access token extraction from OAuth credentials JSON.
-    #[tokio::test]
-    async fn test_extract_access_token() {
-        let agent = ClaudeAgent::new();
-
-        // Test with the expected JSON structure
-        let credentials_json = r#"{"claudeAiOauth":{"accessToken":"test_access_token_123","refreshToken":"refresh_123","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
-        let result = agent.extract_access_token(credentials_json);
-        assert!(result.is_ok());
-        let token = result.unwrap();
-        assert_eq!(token, Some("test_access_token_123".to_string()));
-
-        // Test with direct accessToken field (fallback)
-        let credentials_json_direct = r#"{"claudeAiOauth":{"accessToken":"direct_token_456"}}"#;
-        let result_direct = agent.extract_access_token(credentials_json_direct);
-        assert!(result_direct.is_ok());
-        let token_direct = result_direct.unwrap();
-        assert_eq!(token_direct, Some("direct_token_456".to_string()));
-
-        // Test with invalid JSON
-        let invalid_json = r#"{"invalid": "json"}"#;
-        let result_invalid = agent.extract_access_token(invalid_json);
-        assert!(result_invalid.is_err());
-    }
-
     /// Verifies OAuth credentials JSON deserialization.
     #[test]
     fn test_parse_oauth_credentials() {
@@ -1141,7 +1098,13 @@ mod tests {
     #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn test_prepare_launch_fails_without_credentials() {
+        use crate::test_support::EnvVarGuard;
         use tempfile::TempDir;
+
+        let _anthropic_guard = EnvVarGuard::remove("ANTHROPIC_API_KEY");
+        let _anthropic_file_guard = EnvVarGuard::remove("ANTHROPIC_API_KEY_FILE");
+        let _anthropic_auth_guard = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let _oauth_guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
 
         // Use a harmless binary for version detection in tests instead of requiring
         // the real `claude` binary to be installed on the system. Most Unix-like
@@ -1179,11 +1142,62 @@ mod tests {
         let err = result.unwrap_err();
         match err {
             AgentError::CredentialCopyFailed(msg) => {
-                assert!(msg.contains("No Claude credentials found"));
-                assert!(msg.contains("Run 'claude setup-token'"));
+                assert!(msg.contains("No Claude authentication found"));
+                assert!(msg.contains("non-interactive"));
             }
             _ => panic!("Expected CredentialCopyFailed error, got: {:?}", err),
         }
+    }
+
+    /// Verifies prepare_launch does not inject CLAUDE_CODE_OAUTH_TOKEN from OAuth credentials.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn test_prepare_launch_does_not_inject_oauth_token_env() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        // Create credentials in primary location: ~/.claude/.credentials.json
+        let claude_dir = temp_home.path().join(".claude");
+        tokio::fs::create_dir_all(&claude_dir).await.unwrap();
+        let credentials_path = claude_dir.join(".credentials.json");
+        let test_creds = r#"{"claudeAiOauth":{"accessToken":"test-token","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
+        tokio::fs::write(&credentials_path, test_creds).await.unwrap();
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: None,
+            api_server: None,
+            model: None,
+            interactive: false,
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers: vec![],
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: ah_domain_types::AgentOutputConfig::default(),
+            task_manager_socket: None,
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        let injected = cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, _)| k == std::ffi::OsStr::new("CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(!injected);
     }
 
     /// Verifies status reports unavailable when Claude CLI is not found.
