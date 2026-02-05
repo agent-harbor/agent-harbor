@@ -723,6 +723,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Channel for inbound inject messages coming from task manager socket
     let (tm_inject_tx, mut tm_inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (tm_signal_tx, mut tm_signal_rx) = mpsc::unbounded_channel::<u32>();
     // Channel for follower-driven resize events
     let (session_resize_tx, mut session_resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
 
@@ -789,18 +790,21 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
                     // Spawn listener for inbound inject messages
                     let inject_tx = tm_inject_tx.clone();
+                    let signal_tx = tm_signal_tx.clone();
                     tokio::spawn(async move {
                         loop {
                             match TaskManagerMessage::read_from(&mut reader).await {
                                 Ok(TaskManagerMessage::InjectInput(bytes)) => {
                                     let _ = inject_tx.send(bytes);
                                 }
+                                Ok(TaskManagerMessage::Signal(sig)) => {
+                                    let _ = signal_tx.send(sig);
+                                }
                                 Ok(TaskManagerMessage::SessionEvent(_))
                                 | Ok(TaskManagerMessage::PtyData(_))
                                 | Ok(TaskManagerMessage::PtyResize(_))
                                 | Ok(TaskManagerMessage::CommandChunk(_))
                                 | Ok(TaskManagerMessage::PtyExit(_))
-                                | Ok(TaskManagerMessage::Signal(_))
                                 | Ok(TaskManagerMessage::ExitStatus(_)) => {
                                     // Recorder should not receive these; ignore
                                 }
@@ -1142,6 +1146,23 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     debug!("Task manager inject channel closed");
                 }
             }
+            // Stop/terminate signals coming from task manager (dashboard Stop button).
+            sig = tm_signal_rx.recv() => {
+                if let Some(sig) = sig {
+                    debug!(sig, "Received signal request from task manager");
+                    if sig == 2 {
+                        // SIGINT: best-effort emulate Ctrl+C in the PTY.
+                        let _ = session.write_input(&[0x03]);
+                    } else {
+                        // Other signals: best-effort hard terminate the child.
+                        if let Err(e) = session.kill_child() {
+                            error!("Failed to kill child process: {}", e);
+                        }
+                    }
+                } else {
+                    debug!("Task manager signal channel closed");
+                }
+            }
             // Resizes coming from follower session socket (passthrough mode)
             resize = session_resize_rx.recv() => {
                 if let Some((cols, rows)) = resize {
@@ -1155,6 +1176,31 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 match pty_event {
                     Some(PtyEvent::Exit { code }) => {
                         info!(?code, "Process exited");
+
+                        let exit_code = code.unwrap_or(u32::MAX);
+
+                        // Always notify the task manager of the child exit status. This is more
+                        // robust than relying on higher-level Status SessionEvents alone because it
+                        // guarantees the local task manager can transition the dashboard card into
+                        // a terminal state (Stop → Clear) even when the agent doesn't emit an
+                        // explicit completion status.
+                        if let Some(sender) = events_sender.as_mut() {
+                            let msg = TaskManagerMessage::ExitStatus(exit_code);
+                            if let Err(e) = msg.write_to(sender).await {
+                                warn!("Failed to send ExitStatus message: {}", e);
+                            }
+                        }
+
+                        // Followers (passthrough mode) should exit immediately rather than waiting
+                        // for the socket grace period to elapse.
+                        if let Some(sock) = session_socket_broadcast.as_ref() {
+                            let msg = TaskManagerMessage::PtyExit(exit_code);
+                            let framed = msg.to_length_prefixed_bytes();
+                            if let Ok(mut bg) = sock.backlog.lock() {
+                                bg.push(framed.clone());
+                            }
+                            let _ = sock.tx.send(framed);
+                        }
 
                         // Send exit status event if SSE streaming is enabled
                         if events_sender.is_some() {
@@ -1275,6 +1321,30 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                     None => {
                         debug!("PTY event channel closed");
+                        if !exited {
+                            // Best-effort: ensure the task doesn't remain stuck in a running state
+                            // if the PTY event stream closes without delivering an Exit event.
+                            let exit_code = u32::MAX;
+
+                            if let Some(sender) = events_sender.as_mut() {
+                                let msg = TaskManagerMessage::ExitStatus(exit_code);
+                                if let Err(e) = msg.write_to(sender).await {
+                                    warn!(
+                                        "Failed to send ExitStatus after PTY channel closed: {}",
+                                        e
+                                    );
+                                }
+                            }
+
+                            if let Some(sock) = session_socket_broadcast.as_ref() {
+                                let msg = TaskManagerMessage::PtyExit(exit_code);
+                                let framed = msg.to_length_prefixed_bytes();
+                                if let Ok(mut bg) = sock.backlog.lock() {
+                                    bg.push(framed.clone());
+                                }
+                                let _ = sock.tx.send(framed);
+                            }
+                        }
                         break;
                     }
                 }

@@ -126,9 +126,9 @@ fn build_view_model_with_task_manager(task_manager: Arc<dyn TaskManager>) -> Vie
 
 #[tokio::test]
 #[allow(clippy::disallowed_methods)]
-async fn default_launch_options_request_non_interactive_execution() {
+async fn default_launch_options_request_interactive_execution() {
     let (mut log, log_path) =
-        common::create_test_log("default_launch_options_request_non_interactive_execution");
+        common::create_test_log("default_launch_options_request_interactive_execution");
 
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<TaskLaunchParams>();
     let task_manager: Arc<dyn TaskManager> = Arc::new(CapturingLaunchTaskManager::new(launch_tx));
@@ -168,8 +168,8 @@ async fn default_launch_options_request_non_interactive_execution() {
     .expect("write log");
 
     assert!(
-        !defaults.interactive_mode,
-        "expected interactive_mode=false by default (log: {})",
+        defaults.interactive_mode,
+        "expected interactive_mode=true by default (log: {})",
         common::format_log_hint(&log_path, &mut log)
     );
 
@@ -211,13 +211,13 @@ async fn default_launch_options_request_non_interactive_execution() {
 
     assert_eq!(
         captured.interactive_mode(),
-        Some(false),
-        "expected TaskLaunchParams.interactive_mode=false (log: {})",
+        Some(true),
+        "expected TaskLaunchParams.interactive_mode=true (log: {})",
         common::format_log_hint(&log_path, &mut log)
     );
     assert!(
-        captured.output_config().non_interactive,
-        "expected output_config.non_interactive=true (log: {})",
+        !captured.output_config().non_interactive,
+        "expected output_config.non_interactive=false (log: {})",
         common::format_log_hint(&log_path, &mut log)
     );
 }
