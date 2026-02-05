@@ -294,6 +294,29 @@ sudo apt update
 sudo apt install agent-harbor
 ```
 
+## Available Packages
+
+Agent Harbor is split into modular packages for flexible installation:
+
+| Package | Description | Dependencies |
+|---------|-------------|--------------|
+| `agent-harbor-fs` | FUSE filesystem host (agentfs-fuse) | fuse3 |
+| `agent-harbor-cli` | CLI tools (ah, ah-fs-snapshots-daemon) | agent-harbor-fs |
+| `agent-harbor` | Meta package (complete suite) | agent-harbor-cli |
+
+### Install Options
+
+```bash
+# Full installation (recommended)
+sudo apt install agent-harbor
+
+# CLI-only installation (no GUI)
+sudo apt install agent-harbor-cli
+
+# FUSE filesystem host only
+sudo apt install agent-harbor-fs
+```
+
 ## Manual GPG Key Installation
 
 If you prefer to verify the key manually:
