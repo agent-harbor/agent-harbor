@@ -68,6 +68,7 @@ pub mod session_viewer_model;
 pub mod settings_dialog;
 pub mod task_entry;
 pub mod task_execution;
+pub mod task_title;
 pub mod token_usage;
 
 // Re-export the main types

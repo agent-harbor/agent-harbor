@@ -1,0 +1,126 @@
+#+TITLE: TUI Dashboard UX Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Address M3 tmux mouse/scroll ergonomics; investigate branch/path selectors; investigate GPT-5.2 task launch flakiness.
+  :last_updated: 2026-02-05
+  :current_milestone: M3
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the TUI dashboard more usable by default (2x2 larger task grid, clear reprompt cues, meaningful task names, and a strong default arena model combo).
+  :related_specs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Task-Entry-TUI-PRD.md][Task-Entry-TUI-PRD.md]], [[file:TUI-Keyboard-Shortcuts.md][TUI-Keyboard-Shortcuts.md]], [[file:Testing-TUI-with-Ratatui-TestBackend.md][Testing-TUI-with-Ratatui-TestBackend.md]]
+  :END:
+
+  This status file tracks incremental UX improvements to the =ah-tui= dashboard view.
+  The focus is on high-signal task cards (bigger, fewer, clearer state) and sensible
+  defaults (Codex vs Claude arena with the best available models).
+
+* Milestones
+
+** M0: 2x2 dashboard task grid (larger cards)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Existing task cards render in a 2x2 grid (max 4 visible cards).
+    - [x] Card geometry increases click targets and readability (height/width).
+    - [x] Row-based scrolling still works when more than 4 tasks exist.
+
+*** Verification
+    - test_name: test_dashboard_grid_renders_as_2x2
+      description: Snapshot verifies the dashboard renders a 2x2 grid with larger cards.
+      file: crates/ah-tui/tests/dashboard_grid_render.rs
+      status: passing
+
+    - test_name: dashboard_grid_scrolls_down_by_one_row_on_80x24
+      description: Snapshot verifies mouse scroll down advances by one row in a 2x2 grid.
+      file: crates/ah-tui/tests/dashboard_grid_render.rs
+      status: passing
+
+*** Implementation Details
+    - Grid geometry is computed in =compute_task_grid_geometry()= and now clamps to 2 columns and 2 rows.
+    - Card min width and height were increased to improve scanability and click targets.
+
+*** Key Source Files
+    - crates/ah-tui/src/view/dashboard_view.rs - Computes dashboard grid geometry and renders task cards.
+    - crates/ah-tui/tests/dashboard_grid_render.rs - Golden snapshot tests for the 2x2 grid and scroll behavior.
+
+** M1: Strong reprompt cue + task naming (no task-id on cards)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Tasks in Paused state have a clear visual cue (bell/highlight) indicating a reprompt is needed.
+    - [x] Task titles derive from the initial prompt/activity instead of "Task <id>".
+    - [x] Compact task cards do not show the task id (task id remains available via Info modal).
+
+*** Verification
+    - test_name: test_dashboard_paused_task_has_ready_visual_cue
+      description: Snapshot verifies paused tasks show a distinct Ready cue (not just text).
+      file: crates/ah-tui/tests/dashboard_grid_render.rs
+      status: passing
+
+    - test_name: test_task_title_derived_from_activity_prompt
+      description: Unit test verifies task titles use the first non-empty activity line as a human-friendly name.
+      file: crates/ah-tui/src/view_model/task_title.rs
+      status: passing
+
+*** Implementation Details
+    - Paused tasks render with a bell icon and use the theme accent color to stand out.
+    - Compact cards render recent activity lines instead of an opaque task id.
+    - Titles are derived from the first non-empty activity entry for quick recognition.
+
+*** Key Source Files
+    - crates/ah-tui/src/view/dashboard_view.rs - Renders paused state cue and activity-derived card content.
+    - crates/ah-tui/src/view_model/task_title.rs - Title derivation logic from task activity.
+
+** M2: Default arena model combo (Codex GPT-5.2 xhigh thinking vs Claude Opus 4.5)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] New draft card defaults to arena mode enabled.
+    - [x] Primary model defaults to Codex (GPT-5.2 xhigh thinking).
+    - [x] Opponent model defaults to Claude (Opus 4.5).
+
+*** Verification
+    - test_name: test_dashboard_default_draft_is_arena_codex_vs_claude
+      description: ViewModel test verifies default draft has arena enabled with Codex+Claude selected.
+      file: crates/ah-tui/tests/dashboard_defaults_tests.rs
+      status: passing
+
+*** Implementation Details
+    - Default draft selection prefers a Codex vs Claude arena when both providers are available.
+    - Codex models include explicit thinking-level suffixes (e.g. =/xhigh=) and display names reflect that.
+    - Claude model display names are aligned to the 4.5 naming.
+
+*** Key Source Files
+    - crates/ah-tui/src/view_model/agents_selector_model.rs - Default draft agent selection and arena inference.
+    - crates/ah-tui/src/view_model/dashboard_model.rs - Mirrors draft defaulting behavior in the dashboard model.
+    - crates/ah-core/src/agent_catalog.rs - Default catalog and display name logic for Codex/Claude models.
+    - crates/ah-tui/tests/dashboard_defaults_tests.rs - Test coverage for default arena draft behavior.
+
+** M3: tmux mouse ergonomics (scrollback + text selection)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] tmux scrollback works (or a documented toggle exists) while dashboard mouse interactions remain available.
+    - [ ] Mouse-driven text selection does not immediately clear on mouse-up (documented workaround or toggle if terminal limitation).
+    - [ ] Click hit-testing feels responsive (no missed clicks for Info/Stop/Clear).
+
+*** Verification
+    - test_name: e2e_tmux_mouse_scrollback_and_selection
+      description: Manual/e2e verification plan for tmux scroll + selection (automation TBD).
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Identify which tmux options / terminal modes interfere with scrollback vs. mouse capture.
+    - [ ] Add a documented toggle (and/or runtime hint) for switching between mouse capture and text selection.
+    - [ ] Investigate click hit-test latency in the dashboard and add regression coverage if possible.
