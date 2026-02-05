@@ -370,7 +370,7 @@ pub fn task_event_to_notification(
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
-CoreSessionEvent::FileWrite {
+        CoreSessionEvent::FileWrite {
             execution_id,
             file_path,
             bytes_written,

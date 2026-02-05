@@ -395,7 +395,7 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
             };
             Some(format!("[end:{}] {}", execution_id, status))
         }
-CoreSessionEvent::FileWrite {
+        CoreSessionEvent::FileWrite {
             execution_id,
             file_path,
             bytes_written,
@@ -767,7 +767,7 @@ fn task_event_to_activity_row(
             // This is handled by process_activity_event
             None
         }
-CoreSessionEvent::FileWrite { .. } => {
+        CoreSessionEvent::FileWrite { .. } => {
             // FileWrite events are logged but don't create new activity rows
             // They could be accumulated into a file operations summary
             None
