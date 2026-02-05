@@ -1279,7 +1279,7 @@ pub fn render_agent_session(
     let mut total_height: u16 = 0;
     for idx in visible_indices.iter().rev() {
         let row = &vm.activity()[*idx];
-        let dimmed = vm.fork_index().map(|fork| *idx >= fork).unwrap_or(false) || !vm.auto_follow();
+        let dimmed = vm.is_event_dimmed(*idx);
         let data = format_activity_row(row, theme, dimmed);
         let height = card_height(&data);
         // Check if this card fits (including 1px gap)

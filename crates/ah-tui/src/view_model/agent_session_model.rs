@@ -351,6 +351,48 @@ impl AgentSessionViewModel {
         self.fork_index
     }
 
+    /// Returns the fork point index (alias for fork_index for API consistency).
+    ///
+    /// This is an alias for `fork_index()` that matches the spec naming convention.
+    pub fn fork_point_index(&self) -> Option<usize> {
+        self.fork_index
+    }
+
+    /// Set the fork point index (alias for set_fork_index for API consistency).
+    ///
+    /// This is an alias for `set_fork_index()` that matches the spec naming convention.
+    pub fn set_fork_point(&mut self, index: Option<usize>) {
+        self.set_fork_index(index);
+    }
+
+    /// Check if an event at the given index should be rendered dimmed.
+    ///
+    /// An event is dimmed in two scenarios:
+    /// 1. **Fork-point dimming**: When a fork_index is set, events at index >= fork_index are dimmed
+    /// 2. **Scroll-up dimming**: When auto_follow is false (user scrolled up), all timeline events are dimmed
+    ///
+    /// This method provides a single source of truth for dimming logic, used by both
+    /// the view layer for rendering and tests for verification.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The index of the event in the activity list
+    ///
+    /// # Returns
+    ///
+    /// `true` if the event should be rendered with dim colors (dim_text, dim_border)
+    pub fn is_event_dimmed(&self, index: usize) -> bool {
+        // Dimmed if user has scrolled up (not auto-following)
+        if !self.auto_follow {
+            return true;
+        }
+        // Dimmed if event is at or below the fork point
+        if let Some(fork) = self.fork_index {
+            return index >= fork;
+        }
+        false
+    }
+
     pub fn show_fork_tooltip(&self) -> bool {
         self.show_fork_tooltip
     }
