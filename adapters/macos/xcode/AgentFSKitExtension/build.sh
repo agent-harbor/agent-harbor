@@ -4,6 +4,11 @@
 
 # Build script for AgentFSKitExtension
 # This script builds the Rust crates and prepares them for Swift linking
+#
+# Usage:
+#   ./build.sh                    # Build for current architecture
+#   ARCH=universal ./build.sh     # Build universal binary (arm64 + x86_64)
+#   CONFIGURATION=debug ./build.sh # Build in debug mode
 
 set -e
 
@@ -14,6 +19,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 echo "Script dir: $SCRIPT_DIR"
 echo "Calculated project root: $PROJECT_ROOT"
+
+# Configuration
+CONFIGURATION=${CONFIGURATION:-release}
+ARCH=${ARCH:-native} # native, arm64, x86_64, or universal
+echo "Building in $CONFIGURATION configuration for $ARCH architecture"
 
 # Verify we have the correct project root by checking for Cargo.toml
 if [ ! -f "$PROJECT_ROOT/Cargo.toml" ]; then
@@ -29,53 +39,124 @@ echo "Project root: $PROJECT_ROOT"
 echo "Building Rust crates..."
 cd "$PROJECT_ROOT"
 
+# Determine cargo release flag
+CARGO_PROFILE=""
+if [ "$CONFIGURATION" = "release" ]; then
+  CARGO_PROFILE="--release"
+fi
+
 # Build unified library to avoid duplicate symbol issues with Swift linking
 # See: https://mozilla.github.io/application-services/book/design/swift-package-manager.html
 echo "Building unified AgentFS FSKit library (agentfs-fskit-unified)..."
-cargo build --release -p agentfs-fskit-unified
 
-# Copy the built library to the Swift project
-echo "Copying Rust library to Swift project..."
 mkdir -p "$SCRIPT_DIR/libs"
-cp "$PROJECT_ROOT/target/release/libagentfs_fskit_unified.a" "$SCRIPT_DIR/libs/"
 
-# Copy system dependencies (if any)
-# Note: On macOS, we might need to link against system libraries
-# This is handled by the Package.swift linker settings
+if [ "$ARCH" = "universal" ]; then
+  # Build for both architectures and create fat library
+  echo "Building for aarch64-apple-darwin..."
+  cargo build $CARGO_PROFILE --target aarch64-apple-darwin -p agentfs-fskit-unified
+
+  echo "Building for x86_64-apple-darwin..."
+  cargo build $CARGO_PROFILE --target x86_64-apple-darwin -p agentfs-fskit-unified
+
+  echo "Creating universal Rust library with lipo..."
+  RUST_CONFIG_DIR=$([ "$CONFIGURATION" = "release" ] && echo "release" || echo "debug")
+  lipo -create \
+    "$PROJECT_ROOT/target/aarch64-apple-darwin/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" \
+    "$PROJECT_ROOT/target/x86_64-apple-darwin/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" \
+    -output "$SCRIPT_DIR/libs/libagentfs_fskit_unified.a"
+elif [ "$ARCH" = "arm64" ]; then
+  cargo build $CARGO_PROFILE --target aarch64-apple-darwin -p agentfs-fskit-unified
+  RUST_CONFIG_DIR=$([ "$CONFIGURATION" = "release" ] && echo "release" || echo "debug")
+  cp "$PROJECT_ROOT/target/aarch64-apple-darwin/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" "$SCRIPT_DIR/libs/"
+elif [ "$ARCH" = "x86_64" ]; then
+  cargo build $CARGO_PROFILE --target x86_64-apple-darwin -p agentfs-fskit-unified
+  RUST_CONFIG_DIR=$([ "$CONFIGURATION" = "release" ] && echo "release" || echo "debug")
+  cp "$PROJECT_ROOT/target/x86_64-apple-darwin/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" "$SCRIPT_DIR/libs/"
+else
+  # Native architecture
+  cargo build $CARGO_PROFILE -p agentfs-fskit-unified
+  RUST_CONFIG_DIR=$([ "$CONFIGURATION" = "release" ] && echo "release" || echo "debug")
+  cp "$PROJECT_ROOT/target/$RUST_CONFIG_DIR/libagentfs_fskit_unified.a" "$SCRIPT_DIR/libs/"
+fi
 
 echo "Building Swift extension with Swift Package Manager..."
 cd "$SCRIPT_DIR"
 
-# Build with SwiftPM to avoid Xcode linker issues
-CONFIGURATION=${CONFIGURATION:-release}
-echo "Building in $CONFIGURATION configuration"
-swift build --configuration "$CONFIGURATION"
+# Build with SwiftPM
+if [ "$ARCH" = "universal" ]; then
+  # Build for both architectures
+  echo "Building Swift for arm64..."
+  swift build --configuration "$CONFIGURATION" --arch arm64
+
+  echo "Building Swift for x86_64..."
+  swift build --configuration "$CONFIGURATION" --arch x86_64
+else
+  swift build --configuration "$CONFIGURATION"
+fi
 
 # Create the .appex bundle structure manually
 echo "Creating extension bundle..."
 mkdir -p "$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/MacOS"
 mkdir -p "$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Resources"
 
-# Copy the built binary (find the correct path based on architecture and configuration)
-BINARY_PATH=""
-if [ -f "$SCRIPT_DIR/.build/arm64-apple-macosx/$CONFIGURATION/AgentFSKitExtension" ]; then
-  BINARY_PATH="$SCRIPT_DIR/.build/arm64-apple-macosx/$CONFIGURATION/AgentFSKitExtension"
-elif [ -f "$SCRIPT_DIR/.build/x86_64-apple-macosx/$CONFIGURATION/AgentFSKitExtension" ]; then
-  BINARY_PATH="$SCRIPT_DIR/.build/x86_64-apple-macosx/$CONFIGURATION/AgentFSKitExtension"
-elif [ -f "$SCRIPT_DIR/.build/apple/Products/$CONFIGURATION/AgentFSKitExtension" ]; then
-  BINARY_PATH="$SCRIPT_DIR/.build/apple/Products/$CONFIGURATION/AgentFSKitExtension"
-elif [ -f "$SCRIPT_DIR/.build/apple/Products/Release/AgentFSKitExtension" ] && [ "$CONFIGURATION" = "release" ]; then
-  BINARY_PATH="$SCRIPT_DIR/.build/apple/Products/Release/AgentFSKitExtension"
-elif [ -f "$SCRIPT_DIR/.build/apple/Products/Debug/AgentFSKitExtension" ] && [ "$CONFIGURATION" = "debug" ]; then
-  BINARY_PATH="$SCRIPT_DIR/.build/apple/Products/Debug/AgentFSKitExtension"
-else
-  echo "Error: Could not find AgentFSKitExtension binary in $CONFIGURATION configuration"
-  find "$SCRIPT_DIR/.build" -name "AgentFSKitExtension" -type f -executable 2>/dev/null || echo "No executable found"
-  exit 1
-fi
+# Find and copy the built binary
+find_binary() {
+  local arch_dir="$1"
+  local config="$2"
+  local paths=(
+    "$SCRIPT_DIR/.build/$arch_dir-apple-macosx/$config/AgentFSKitExtension"
+    "$SCRIPT_DIR/.build/apple/Products/$config/AgentFSKitExtension"
+  )
+  for p in "${paths[@]}"; do
+    if [ -f "$p" ]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
 
-echo "Found binary at: $BINARY_PATH"
-cp "$BINARY_PATH" "$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/MacOS/"
+if [ "$ARCH" = "universal" ]; then
+  # Create universal binary with lipo
+  ARM64_BINARY=$(find_binary "arm64" "$CONFIGURATION") || true
+  X86_64_BINARY=$(find_binary "x86_64" "$CONFIGURATION") || true
+
+  if [ -z "$ARM64_BINARY" ] || [ -z "$X86_64_BINARY" ]; then
+    echo "Error: Could not find both architecture binaries"
+    echo "ARM64: $ARM64_BINARY"
+    echo "X86_64: $X86_64_BINARY"
+    find "$SCRIPT_DIR/.build" -name "AgentFSKitExtension" -type f 2>/dev/null || echo "No binaries found"
+    exit 1
+  fi
+
+  echo "Creating universal Swift binary with lipo..."
+  echo "  ARM64: $ARM64_BINARY"
+  echo "  X86_64: $X86_64_BINARY"
+  lipo -create "$ARM64_BINARY" "$X86_64_BINARY" \
+    -output "$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/MacOS/AgentFSKitExtension"
+else
+  # Single architecture
+  BINARY_PATH=""
+  if [ -f "$SCRIPT_DIR/.build/arm64-apple-macosx/$CONFIGURATION/AgentFSKitExtension" ]; then
+    BINARY_PATH="$SCRIPT_DIR/.build/arm64-apple-macosx/$CONFIGURATION/AgentFSKitExtension"
+  elif [ -f "$SCRIPT_DIR/.build/x86_64-apple-macosx/$CONFIGURATION/AgentFSKitExtension" ]; then
+    BINARY_PATH="$SCRIPT_DIR/.build/x86_64-apple-macosx/$CONFIGURATION/AgentFSKitExtension"
+  elif [ -f "$SCRIPT_DIR/.build/apple/Products/$CONFIGURATION/AgentFSKitExtension" ]; then
+    BINARY_PATH="$SCRIPT_DIR/.build/apple/Products/$CONFIGURATION/AgentFSKitExtension"
+  elif [ -f "$SCRIPT_DIR/.build/apple/Products/Release/AgentFSKitExtension" ] && [ "$CONFIGURATION" = "release" ]; then
+    BINARY_PATH="$SCRIPT_DIR/.build/apple/Products/Release/AgentFSKitExtension"
+  elif [ -f "$SCRIPT_DIR/.build/apple/Products/Debug/AgentFSKitExtension" ] && [ "$CONFIGURATION" = "debug" ]; then
+    BINARY_PATH="$SCRIPT_DIR/.build/apple/Products/Debug/AgentFSKitExtension"
+  else
+    echo "Error: Could not find AgentFSKitExtension binary in $CONFIGURATION configuration"
+    find "$SCRIPT_DIR/.build" -name "AgentFSKitExtension" -type f -executable 2>/dev/null || echo "No executable found"
+    exit 1
+  fi
+
+  echo "Found binary at: $BINARY_PATH"
+  cp "$BINARY_PATH" "$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/MacOS/"
+fi
 
 # Create Info.plist for the extension
 cat >"$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Info.plist" <<EOF
