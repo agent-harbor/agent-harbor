@@ -423,6 +423,8 @@ impl RemoteAgentCatalog {
                 capabilities: ah_domain_types::AgentCapabilities {
                     // Default models - will be updated via ACP probing if acp_stdio_launch_command is set
                     supported_models: vec![
+                        "gpt-5.2-codex/xhigh".to_string(),
+                        "gpt-5.2-codex".to_string(),
                         "gpt-5.1-codex".to_string(),
                         "gpt-5.1-codex-mini".to_string(),
                         "gpt-5.1".to_string(),
@@ -435,7 +437,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::TerminalAccess,
                     ],
                 },
-                default_model: "gpt-5.1-codex".to_string(),
+                default_model: "gpt-5.2-codex".to_string(),
                 acp_stdio_launch_command: codex_acp_cmd,
             },
             // GitHub Copilot CLI
@@ -983,18 +985,18 @@ impl LocalAgentCatalog {
                 vec![
                     ModelInfo {
                         model_id: "sonnet".to_string(),
-                        name: "Claude Sonnet".to_string(),
-                        description: Some("Latest Claude Sonnet model".to_string()),
+                        name: "Claude Sonnet 4.5".to_string(),
+                        description: Some("Claude Sonnet 4.5".to_string()),
                     },
                     ModelInfo {
                         model_id: "haiku".to_string(),
                         name: "Claude Haiku".to_string(),
-                        description: Some("Fast and efficient Claude Haiku model".to_string()),
+                        description: Some("Claude Haiku".to_string()),
                     },
                     ModelInfo {
                         model_id: "opus".to_string(),
-                        name: "Claude Opus".to_string(),
-                        description: Some("Most capable Claude Opus model".to_string()),
+                        name: "Claude Opus 4.5".to_string(),
+                        description: Some("Claude Opus 4.5".to_string()),
                     },
                 ],
                 self.get_acp_launch_command(software),
@@ -1002,9 +1004,19 @@ impl LocalAgentCatalog {
             AgentSoftware::Codex => (
                 vec![
                     ModelInfo {
+                        model_id: "gpt-5.2-codex/xhigh".to_string(),
+                        name: "GPT-5.2 Codex (xhigh thinking)".to_string(),
+                        description: Some("GPT-5.2 Codex with xhigh thinking effort".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.2-codex".to_string(),
+                        name: "GPT-5.2 Codex".to_string(),
+                        description: Some("GPT-5.2 Codex".to_string()),
+                    },
+                    ModelInfo {
                         model_id: "gpt-5.1-codex".to_string(),
                         name: "GPT-5.1 Codex".to_string(),
-                        description: Some("Optimized for code assistance".to_string()),
+                        description: Some("GPT-5.1 Codex".to_string()),
                     },
                     ModelInfo {
                         model_id: "gpt-5.1-codex-mini".to_string(),
@@ -1322,23 +1334,40 @@ impl LocalAgentCatalog {
         // Create display name based on model
         let display_name = match software {
             AgentSoftware::Claude => match model.as_str() {
-                "sonnet" => "Claude Sonnet".to_string(),
+                "sonnet" => "Claude Sonnet 4.5".to_string(),
                 "haiku" => "Claude Haiku".to_string(),
-                "opus" => "Claude Opus".to_string(),
+                "opus" => "Claude Opus 4.5".to_string(),
                 _ => format!("{} {}", base_display_name, model),
             },
-            AgentSoftware::Codex => match model.as_str() {
-                "gpt-5.2-codex" => "GPT-5.2 Codex".to_string(),
-                "gpt-5.1-codex-max" => "GPT-5.1 Codex (Max)".to_string(),
-                "gpt-5.1-codex" => "GPT-5.1 Codex (Optimized)".to_string(),
-                "gpt-5.1-codex-mini" => "GPT-5.1 Codex (Mini)".to_string(),
-                "gpt-5.1" => "GPT-5.1".to_string(),
-                "gpt-5.2" => "GPT-5.2".to_string(),
-                "gpt-5.1-codex-high" => "GPT-5.1 Codex (High)".to_string(),
-                "gpt-5.1-codex-medium" => "GPT-5.1 Codex (Medium)".to_string(),
-                "gpt-5.1-codex-low" => "GPT-5.1 Codex (Low)".to_string(),
-                _ => format!("{} {}", base_display_name, model),
-            },
+            AgentSoftware::Codex => {
+                let (base, effort) = model
+                    .split_once('/')
+                    .map(|(base, effort)| (base, Some(effort)))
+                    .unwrap_or((model.as_str(), None));
+
+                let base_display = match base {
+                    "gpt-5.2-codex" => "GPT-5.2 Codex".to_string(),
+                    "gpt-5.1-codex-max" => "GPT-5.1 Codex (Max)".to_string(),
+                    "gpt-5.1-codex" => "GPT-5.1 Codex (Optimized)".to_string(),
+                    "gpt-5.1-codex-mini" => "GPT-5.1 Codex (Mini)".to_string(),
+                    "gpt-5.1" => "GPT-5.1".to_string(),
+                    "gpt-5.2" => "GPT-5.2".to_string(),
+                    "gpt-5.1-codex-high" => "GPT-5.1 Codex (High)".to_string(),
+                    "gpt-5.1-codex-medium" => "GPT-5.1 Codex (Medium)".to_string(),
+                    "gpt-5.1-codex-low" => "GPT-5.1 Codex (Low)".to_string(),
+                    _ => format!("{} {}", base_display_name, base),
+                };
+
+                if let Some(effort) = effort {
+                    let effort_label = match effort {
+                        "xhigh" => "xhigh thinking",
+                        other => other,
+                    };
+                    format!("{} ({})", base_display, effort_label)
+                } else {
+                    base_display
+                }
+            }
             AgentSoftware::Copilot => match model.as_str() {
                 "claude-sonnet-4.5" => "GitHub Copilot (Claude Sonnet 4.5)".to_string(),
                 "claude-sonnet-4" => "GitHub Copilot (Claude Sonnet 4)".to_string(),
