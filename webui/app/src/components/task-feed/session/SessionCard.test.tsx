@@ -80,22 +80,23 @@ vi.mock('../../../contexts/FocusContext', () => ({
 
 describe('M7: Session Card Component Tests', () => {
   // Test data factories
-  const createSession = (overrides: Partial<Session> = {}): Session => ({
-    id: 'session-1',
-    prompt: 'Test task prompt',
-    status: 'running',
-    createdAt: '2025-01-26T10:00:00Z',
-    vcs: {
-      repo_url: 'https://github.com/test/repo.git',
-      branch: 'main',
-    },
-    agent: {
-      type: 'claude-sonnet-4-5',
-      version: '1.0.0',
-    },
-    recent_events: [],
-    ...overrides,
-  }) as Session;
+  const createSession = (overrides: Partial<Session> = {}): Session =>
+    ({
+      id: 'session-1',
+      prompt: 'Test task prompt',
+      status: 'running',
+      createdAt: '2025-01-26T10:00:00Z',
+      vcs: {
+        repo_url: 'https://github.com/test/repo.git',
+        branch: 'main',
+      },
+      agent: {
+        type: 'claude-sonnet-4-5',
+        version: '1.0.0',
+      },
+      recent_events: [],
+      ...overrides,
+    }) as Session;
 
   const setupMocks = (
     options: {

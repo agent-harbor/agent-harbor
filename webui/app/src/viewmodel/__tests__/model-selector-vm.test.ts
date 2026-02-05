@@ -574,7 +574,11 @@ describe('Model Selector ViewModel Tests', () => {
 
   describe('Instance Limits', () => {
     it('test_default_limits: uses default limits', () => {
-      const { maxInstancesPerModel: _, maxTotalInstances: _m, ...configWithoutLimits } = createTestConfig();
+      const {
+        maxInstancesPerModel: _,
+        maxTotalInstances: _m,
+        ...configWithoutLimits
+      } = createTestConfig();
       const vm = new ModelSelectorVM(configWithoutLimits);
 
       expect(vm.maxInstancesPerModel).toBe(5);

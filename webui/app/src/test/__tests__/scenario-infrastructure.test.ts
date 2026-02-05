@@ -126,7 +126,9 @@ describe('M11: Scenario Infrastructure', () => {
 
       const sessionStartSteps = filterTimelineSteps(scenario, 'sessionStart' as never);
       expect(sessionStartSteps.length).toBe(1);
-      expect((sessionStartSteps[0] as unknown as { sessionId: string }).sessionId).toBe('session-load-basic-001');
+      expect((sessionStartSteps[0] as unknown as { sessionId: string }).sessionId).toBe(
+        'session-load-basic-001',
+      );
     });
   });
 
