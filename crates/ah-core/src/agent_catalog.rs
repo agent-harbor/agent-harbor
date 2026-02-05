@@ -423,7 +423,6 @@ impl RemoteAgentCatalog {
                 capabilities: ah_domain_types::AgentCapabilities {
                     // Default models - will be updated via ACP probing if acp_stdio_launch_command is set
                     supported_models: vec![
-                        "gpt-5.2-codex/xhigh".to_string(),
                         "gpt-5.2-codex".to_string(),
                         "gpt-5.1-codex".to_string(),
                         "gpt-5.1-codex-mini".to_string(),
@@ -1003,11 +1002,6 @@ impl LocalAgentCatalog {
             ),
             AgentSoftware::Codex => (
                 vec![
-                    ModelInfo {
-                        model_id: "gpt-5.2-codex/xhigh".to_string(),
-                        name: "GPT-5.2 Codex (xhigh thinking)".to_string(),
-                        description: Some("GPT-5.2 Codex with xhigh thinking effort".to_string()),
-                    },
                     ModelInfo {
                         model_id: "gpt-5.2-codex".to_string(),
                         name: "GPT-5.2 Codex".to_string(),

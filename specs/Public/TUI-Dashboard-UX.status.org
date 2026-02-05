@@ -2,20 +2,20 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish M4 coverage for stop/clear lifecycle + step-in/out navigation; address M3 tmux mouse/scroll ergonomics; investigate Codex default launch flakiness and subscription/account errors.
+  :next_steps: Verify Codex launches with ChatGPT-account auth using the new default model id; then finish M4 stop/clear lifecycle + step-in/out navigation; address M3 tmux mouse/scroll ergonomics.
   :last_updated: 2026-02-05
   :current_milestone: M4
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Make the TUI dashboard a daily-driver for cycling between 3-4 long-horizon tasks across repos (clear readiness cues, reliable selectors, smooth step-in/out navigation, robust stop/clear lifecycle, and strong default arena pairing).
+  :initiative_goals: Make the TUI dashboard a daily-driver for cycling between 3-4 long-horizon tasks across repos (clear readiness cues, reliable selectors, smooth step-in/out navigation, robust stop/clear lifecycle, and safe default model selection).
   :related_specs: [[file:TUI-Dashboard-MVP.md][TUI-Dashboard-MVP.md]], [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Task-Entry-TUI-PRD.md][Task-Entry-TUI-PRD.md]], [[file:TUI-Keyboard-Shortcuts.md][TUI-Keyboard-Shortcuts.md]], [[file:Testing-TUI-with-Ratatui-TestBackend.md][Testing-TUI-with-Ratatui-TestBackend.md]]
   :END:
 
   This status file tracks incremental UX improvements to the =ah-tui= dashboard view.
   The focus is on high-signal task cards (bigger, fewer, clearer state) and sensible
-  defaults (Codex vs Claude arena with the best available models).
+  defaults (single Codex agent by default; arena opt-in).
 
 * Milestones
 
@@ -78,32 +78,31 @@
     - crates/ah-tui/src/view/dashboard_view.rs - Renders paused state cue and activity-derived card content.
     - crates/ah-tui/src/view_model/task_title.rs - Title derivation logic from task activity.
 
-** M2: Default arena model combo (Codex GPT-5.2 xhigh thinking vs Claude Opus 4.5)
+** M2: Default draft model (Codex) without arena
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [x] New draft card defaults to arena mode enabled.
-    - [x] Primary model defaults to Codex (GPT-5.2 xhigh thinking).
-    - [x] Opponent model defaults to Claude (Opus 4.5).
+    - [x] New draft card defaults to arena mode disabled.
+    - [x] Default model defaults to Codex (GPT-5.2 Codex).
+    - [x] Codex default model id avoids per-effort suffixes (e.g. =/high=) that are rejected for ChatGPT-account Codex sessions.
 
 *** Verification
-    - test_name: test_dashboard_default_draft_is_arena_codex_vs_claude
-      description: ViewModel test verifies default draft has arena enabled with Codex+Claude selected.
+    - test_name: test_dashboard_default_draft_is_single_codex
+      description: ViewModel test verifies the default draft starts non-arena and selects a ChatGPT-compatible Codex model id.
       file: crates/ah-tui/tests/dashboard_defaults_tests.rs
       status: passing
 
 *** Implementation Details
-    - Default draft selection prefers a Codex vs Claude arena when both providers are available.
-    - Codex models include explicit thinking-level suffixes (e.g. =/xhigh=) and display names reflect that.
-    - Claude model display names are aligned to the 4.5 naming.
+    - Default draft selection starts with a single Codex agent and keeps arena mode opt-in.
+    - Codex model ids avoid ACP reasoning-effort suffixes (e.g. =gpt-5.2-codex/high=) that are rejected for ChatGPT OAuth-based Codex sessions.
 
 *** Key Source Files
     - crates/ah-tui/src/view_model/agents_selector_model.rs - Default draft agent selection and arena inference.
     - crates/ah-tui/src/view_model/dashboard_model.rs - Mirrors draft defaulting behavior in the dashboard model.
     - crates/ah-core/src/agent_catalog.rs - Default catalog and display name logic for Codex/Claude models.
-    - crates/ah-tui/tests/dashboard_defaults_tests.rs - Test coverage for default arena draft behavior.
+    - crates/ah-tui/tests/dashboard_defaults_tests.rs - Test coverage for default draft behavior.
 
 ** M3: tmux mouse ergonomics (scrollback + text selection)
    :PROPERTIES:
