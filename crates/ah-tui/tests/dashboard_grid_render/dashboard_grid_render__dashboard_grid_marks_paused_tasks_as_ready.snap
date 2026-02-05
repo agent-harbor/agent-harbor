@@ -1,0 +1,30 @@
+---
+source: crates/ah-tui/tests/dashboard_grid_render.rs
+expression: ascii
+---
+╔════════════════════════════════════════════════════════════════════════════════╗
+║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
+║┌Task 0──────────────────┐  ┌Task 1─────────────────┐  ┌Task 2─────────────────┐║
+║│agent-harbor • branch-0 │  │agent-harbor • branch-1│  │agent-harbor • branch-2│║
+║│⏎ Ready • 12:… Info Stop│  │● Running • … Info Stop│  │⏎ Ready • 12… Info Stop│║
+║│🔧  rg                   │  │🔧  rg                  │  │🔧  rg                  │║
+║│ID: task-000            │  │ID: task-001           │  │ID: task-002           │║
+║│                        │  │                       │  │                       │║
+║└────────────────────────┘  └───────────────────────┘  └───────────────────────┘║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║  Down Move cursor to next line • Up Move cursor to previous line • Tab Move to ║
+╚════════════════════════════════════════════════════════════════════════════════╝

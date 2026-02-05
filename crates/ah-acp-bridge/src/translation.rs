@@ -22,10 +22,16 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
             status: TaskState::Paused,
             ts: Utc::now(),
         }],
-        AcpMessage::ReadTextFile { request, .. } => vec![SessionEvent::FileRead {
-            file_path: request.path.to_string_lossy().to_string(),
-            ts: Utc::now(),
-        }],
+        AcpMessage::ReadTextFile { request, .. } => vec![
+            SessionEvent::Status {
+                status: TaskState::Running,
+                ts: Utc::now(),
+            },
+            SessionEvent::FileRead {
+                file_path: request.path.to_string_lossy().to_string(),
+                ts: Utc::now(),
+            },
+        ],
         AcpMessage::WriteTextFile { request, .. } => {
             // Check if this is a file edit (mock-agent marks edits with _meta.is_file_edit)
             if let Some(meta) = &request.meta {
@@ -36,21 +42,30 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
                     let lines_removed =
                         meta.get("lines_removed").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
 
-                    return vec![SessionEvent::FileEdit {
-                        file_path,
-                        lines_added,
-                        lines_removed,
-                        description: None,
-                        ts: Utc::now(),
-                    }];
+                    return vec![
+                        SessionEvent::Status {
+                            status: TaskState::Running,
+                            ts: Utc::now(),
+                        },
+                        SessionEvent::FileEdit {
+                            file_path,
+                            lines_added,
+                            lines_removed,
+                            description: None,
+                            ts: Utc::now(),
+                        },
+                    ];
                 }
             }
             vec![]
         }
         AcpMessage::InitializeResponse { .. }
         | AcpMessage::NewSessionResponse { .. }
-        | AcpMessage::PromptResponse { .. }
         | AcpMessage::ErrorResponse { .. } => vec![],
+        AcpMessage::PromptResponse { .. } => vec![SessionEvent::Status {
+            status: TaskState::Paused,
+            ts: Utc::now(),
+        }],
         AcpMessage::ExtNotification { method, params } => vec![SessionEvent::RawAcpMessage {
             raw_json: serde_json::to_string(params).unwrap_or_default(),
             method: Some(format!("_{}", method)),
@@ -76,11 +91,17 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<SessionEvent> {
     match update {
         SessionUpdate::AgentThoughtChunk { content } => {
             if let ContentBlock::Text(text_content) = content {
-                vec![SessionEvent::Thought {
-                    thought: text_content.text.clone(),
-                    reasoning: None,
-                    ts: Utc::now(),
-                }]
+                vec![
+                    SessionEvent::Status {
+                        status: TaskState::Running,
+                        ts: Utc::now(),
+                    },
+                    SessionEvent::Thought {
+                        thought: text_content.text.clone(),
+                        reasoning: None,
+                        ts: Utc::now(),
+                    },
+                ]
             } else {
                 vec![]
             }
@@ -101,13 +122,19 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<SessionEvent> {
                             meta.get("lines_removed").and_then(|v| v.as_u64()).unwrap_or(0)
                                 as usize;
 
-                        return vec![SessionEvent::FileEdit {
-                            file_path,
-                            lines_added,
-                            lines_removed,
-                            description: None,
-                            ts: Utc::now(),
-                        }];
+                        return vec![
+                            SessionEvent::Status {
+                                status: TaskState::Running,
+                                ts: Utc::now(),
+                            },
+                            SessionEvent::FileEdit {
+                                file_path,
+                                lines_added,
+                                lines_removed,
+                                description: None,
+                                ts: Utc::now(),
+                            },
+                        ];
                     }
                     // Check if this is a file read (mock-agent marks reads with meta.is_file_read)
                     if meta.get("is_file_read").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -117,19 +144,31 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<SessionEvent> {
                             .unwrap_or("")
                             .to_string();
 
-                        return vec![SessionEvent::FileRead {
-                            file_path,
-                            ts: Utc::now(),
-                        }];
+                        return vec![
+                            SessionEvent::Status {
+                                status: TaskState::Running,
+                                ts: Utc::now(),
+                            },
+                            SessionEvent::FileRead {
+                                file_path,
+                                ts: Utc::now(),
+                            },
+                        ];
                     }
                 }
 
-                vec![SessionEvent::Log {
-                    level: LogLevel::Info,
-                    message: text_content.text.clone(),
-                    tool_execution_id: None,
-                    ts: Utc::now(),
-                }]
+                vec![
+                    SessionEvent::Status {
+                        status: TaskState::Running,
+                        ts: Utc::now(),
+                    },
+                    SessionEvent::Log {
+                        level: LogLevel::Info,
+                        message: text_content.text.clone(),
+                        tool_execution_id: None,
+                        ts: Utc::now(),
+                    },
+                ]
             } else {
                 vec![]
             }
@@ -137,22 +176,34 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<SessionEvent> {
         SessionUpdate::UserMessageChunk { content } => {
             // Convert user message chunks to UserInput events
             if let ContentBlock::Text(text_content) = content {
-                vec![SessionEvent::UserInput {
-                    author: "user".into(),
-                    content: text_content.text.clone(),
-                    ts: chrono::Utc::now(),
-                }]
+                vec![
+                    SessionEvent::Status {
+                        status: TaskState::Running,
+                        ts: Utc::now(),
+                    },
+                    SessionEvent::UserInput {
+                        author: "user".into(),
+                        content: text_content.text.clone(),
+                        ts: chrono::Utc::now(),
+                    },
+                ]
             } else {
                 vec![]
             }
         }
-        SessionUpdate::ToolCall(call) => vec![SessionEvent::ToolUse {
-            tool_name: call.title.clone(),
-            tool_args: call.raw_input.as_ref().unwrap_or(&serde_json::Value::Null).clone(),
-            tool_execution_id: call.id.0.to_string(),
-            status: map_tool_status(&call.status),
-            ts: Utc::now(),
-        }],
+        SessionUpdate::ToolCall(call) => vec![
+            SessionEvent::Status {
+                status: TaskState::Running,
+                ts: Utc::now(),
+            },
+            SessionEvent::ToolUse {
+                tool_name: call.title.clone(),
+                tool_args: call.raw_input.as_ref().unwrap_or(&serde_json::Value::Null).clone(),
+                tool_execution_id: call.id.0.to_string(),
+                status: map_tool_status(&call.status),
+                ts: Utc::now(),
+            },
+        ],
         SessionUpdate::ToolCallUpdate(update) => {
             let tool_name = update.fields.title.clone().unwrap_or_default();
             let status = update
@@ -164,22 +215,34 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<SessionEvent> {
             let tool_output =
                 update.fields.raw_output.as_ref().map(|v| v.to_string()).unwrap_or_default();
 
-            vec![SessionEvent::ToolResult {
-                tool_name,
-                tool_output,
-                tool_execution_id: update.id.0.to_string(),
-                status,
-                ts: Utc::now(),
-            }]
+            vec![
+                SessionEvent::Status {
+                    status: TaskState::Running,
+                    ts: Utc::now(),
+                },
+                SessionEvent::ToolResult {
+                    tool_name,
+                    tool_output,
+                    tool_execution_id: update.id.0.to_string(),
+                    status,
+                    ts: Utc::now(),
+                },
+            ]
         }
         SessionUpdate::Plan(plan) => {
             let plan_text = format!("Plan: {}", serde_json::to_string(plan).unwrap_or_default());
-            vec![SessionEvent::Log {
-                level: LogLevel::Info,
-                message: plan_text,
-                tool_execution_id: None,
-                ts: Utc::now(),
-            }]
+            vec![
+                SessionEvent::Status {
+                    status: TaskState::Running,
+                    ts: Utc::now(),
+                },
+                SessionEvent::Log {
+                    level: LogLevel::Info,
+                    message: plan_text,
+                    tool_execution_id: None,
+                    ts: Utc::now(),
+                },
+            ]
         }
         SessionUpdate::AvailableCommandsUpdate { .. } => vec![],
         SessionUpdate::CurrentModeUpdate { .. } => vec![],
@@ -203,8 +266,8 @@ pub fn map_tool_status(status: &ToolCallStatus) -> ToolStatus {
 mod tests {
     use super::*;
     use agent_client_protocol::{
-        SessionId, SessionNotification, TextContent, ToolCall, ToolCallId, ToolCallUpdate,
-        ToolCallUpdateFields, ToolKind,
+        PromptResponse, SessionId, SessionNotification, StopReason, TextContent, ToolCall,
+        ToolCallId, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
     };
     use serde_json::json;
 
@@ -226,15 +289,21 @@ mod tests {
         let msg = AcpMessage::SessionUpdate(notification);
         let events = acp_message_to_session_events(&msg);
 
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         match &events[0] {
+            SessionEvent::Status { status, .. } => {
+                assert_eq!(status, &TaskState::Running);
+            }
+            _ => panic!("Expected Status event, got {:?}", events[0]),
+        }
+        match &events[1] {
             SessionEvent::Thought {
                 thought, reasoning, ..
             } => {
                 assert_eq!(thought, "Analyzing the problem...");
                 assert_eq!(reasoning, &None);
             }
-            _ => panic!("Expected Thought event, got {:?}", events[0]),
+            _ => panic!("Expected Thought event, got {:?}", events[1]),
         }
     }
 
@@ -256,13 +325,19 @@ mod tests {
         let msg = AcpMessage::SessionUpdate(notification);
         let events = acp_message_to_session_events(&msg);
 
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         match &events[0] {
+            SessionEvent::Status { status, .. } => {
+                assert_eq!(status, &TaskState::Running);
+            }
+            _ => panic!("Expected Status event, got {:?}", events[0]),
+        }
+        match &events[1] {
             SessionEvent::Log { level, message, .. } => {
                 assert_eq!(level, &LogLevel::Info);
                 assert_eq!(message, "Processing your request...");
             }
-            _ => panic!("Expected Log event, got {:?}", events[0]),
+            _ => panic!("Expected Log event, got {:?}", events[1]),
         }
     }
 
@@ -288,8 +363,14 @@ mod tests {
         let msg = AcpMessage::SessionUpdate(notification);
         let events = acp_message_to_session_events(&msg);
 
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         match &events[0] {
+            SessionEvent::Status { status, .. } => {
+                assert_eq!(status, &TaskState::Running);
+            }
+            _ => panic!("Expected Status event, got {:?}", events[0]),
+        }
+        match &events[1] {
             SessionEvent::ToolUse {
                 tool_name,
                 tool_args,
@@ -302,7 +383,7 @@ mod tests {
                 assert_eq!(tool_execution_id, "tool-1");
                 assert_eq!(status, &ToolStatus::Started);
             }
-            _ => panic!("Expected ToolUse event, got {:?}", events[0]),
+            _ => panic!("Expected ToolUse event, got {:?}", events[1]),
         }
     }
 
@@ -330,8 +411,14 @@ mod tests {
         let msg = AcpMessage::SessionUpdate(notification);
         let events = acp_message_to_session_events(&msg);
 
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         match &events[0] {
+            SessionEvent::Status { status, .. } => {
+                assert_eq!(status, &TaskState::Running);
+            }
+            _ => panic!("Expected Status event, got {:?}", events[0]),
+        }
+        match &events[1] {
             SessionEvent::ToolResult {
                 tool_name,
                 tool_output,
@@ -344,7 +431,7 @@ mod tests {
                 assert_eq!(tool_execution_id, "tool-1");
                 assert_eq!(status, &ToolStatus::Completed);
             }
-            _ => panic!("Expected ToolResult event, got {:?}", events[0]),
+            _ => panic!("Expected ToolResult event, got {:?}", events[1]),
         }
     }
 
@@ -372,12 +459,18 @@ mod tests {
         let msg = AcpMessage::SessionUpdate(notification);
         let events = acp_message_to_session_events(&msg);
 
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         match &events[0] {
+            SessionEvent::Status { status, .. } => {
+                assert_eq!(status, &TaskState::Running);
+            }
+            _ => panic!("Expected Status event, got {:?}", events[0]),
+        }
+        match &events[1] {
             SessionEvent::ToolResult { status, .. } => {
                 assert_eq!(status, &ToolStatus::Failed);
             }
-            _ => panic!("Expected ToolResult event, got {:?}", events[0]),
+            _ => panic!("Expected ToolResult event, got {:?}", events[1]),
         }
     }
 
@@ -411,6 +504,28 @@ mod tests {
                     kind: PermissionOptionKind::AllowOnce,
                     meta: None,
                 }],
+                meta: None,
+            },
+        };
+
+        let events = acp_message_to_session_events(&msg);
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            SessionEvent::Status { status, .. } => {
+                assert_eq!(status, &TaskState::Paused);
+            }
+            _ => panic!("Expected Status event, got {:?}", events[0]),
+        }
+    }
+
+    /// Verifies that prompt responses translate to Paused TaskState (ready for next prompt).
+    #[test]
+    fn test_translate_prompt_response_marks_paused() {
+        let msg = AcpMessage::PromptResponse {
+            id: json!(3),
+            response: PromptResponse {
+                stop_reason: StopReason::EndTurn,
                 meta: None,
             },
         };

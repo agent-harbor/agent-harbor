@@ -172,3 +172,23 @@ fn dashboard_grid_scrolls_down_by_one_row_on_80x24() {
         insta::assert_snapshot!(ascii);
     });
 }
+
+#[test]
+fn dashboard_grid_marks_paused_tasks_as_ready() {
+    let settings = make_settings();
+    settings.bind(|| {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+
+        vm.task_cards = vec![
+            Arc::new(Mutex::new(make_task_vm(0, TaskState::Paused))),
+            Arc::new(Mutex::new(make_task_vm(1, TaskState::Running))),
+            Arc::new(Mutex::new(make_task_vm(2, TaskState::Paused))),
+        ];
+
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        let ascii = render_dashboard(&mut vm, 80, 24, &theme);
+        insta::assert_snapshot!(ascii);
+    });
+}
