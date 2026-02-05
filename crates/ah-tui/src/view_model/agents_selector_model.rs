@@ -8111,6 +8111,7 @@ fn create_task_card_from_execution(
         card_type,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
         needs_redraw: false,
+        token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
     }
 }
 
@@ -8288,6 +8289,7 @@ fn create_task_card_view_models(
                         card_type,
                         focus_element: TaskExecutionFocusState::None,
                         needs_redraw: false,
+                        token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
                     }
                 }
                 TaskItem::Draft(_) => {
@@ -8833,6 +8835,7 @@ impl ViewModel {
             card_type,
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
+            token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
         };
 
         self.task_cards.push(Arc::new(Mutex::new(card)));

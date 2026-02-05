@@ -126,6 +126,7 @@ mod event_processing_tests {
             },
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
+            token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(test_card)));

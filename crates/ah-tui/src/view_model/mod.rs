@@ -64,6 +64,7 @@ pub mod session_viewer_model;
 pub mod settings_dialog;
 pub mod task_entry;
 pub mod task_execution;
+pub mod token_usage;
 
 // Re-export the main types
 pub use agent_session_model::{AgentSessionMsg, AgentSessionViewModel};
@@ -87,6 +88,7 @@ pub use task_execution::{
     AgentActivityRow, TaskCardType, TaskExecutionFocusState, TaskExecutionInfoViewModel,
     TaskExecutionViewModel, TaskMetadataViewModel,
 };
+pub use token_usage::TokenUsageVM;
 
 // Filter bar types are defined in this module, no need to re-export them
 
