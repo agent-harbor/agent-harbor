@@ -11,6 +11,7 @@ Cloudflare Pages, providing global CDN distribution and HTTPS by default.
 **URL:** `https://install.agentharbor.io`
 
 **Usage:**
+
 ```bash
 curl -fsSL https://install.agentharbor.io | sh
 ```
@@ -45,6 +46,7 @@ EOF
 ```
 
 Then upload via Cloudflare Dashboard:
+
 1. Go to the Pages project
 2. Click **Upload assets**
 3. Upload the contents of `deploy-install-script/`
@@ -59,14 +61,14 @@ Then upload via Cloudflare Dashboard:
    install.agentharbor.io  CNAME  install-agentharbor-io.pages.dev
    ```
 
-### 4. Configure Headers (Alternative: _headers file)
+### 4. Configure Headers (Alternative: \_headers file)
 
 If not using `_headers` file, configure in **Settings** > **Functions** > **Headers**:
 
-| Path | Header | Value |
-|------|--------|-------|
-| `/*` | `Content-Type` | `text/plain; charset=utf-8` |
-| `/*` | `X-Content-Type-Options` | `nosniff` |
+| Path | Header                   | Value                       |
+| ---- | ------------------------ | --------------------------- |
+| `/*` | `Content-Type`           | `text/plain; charset=utf-8` |
+| `/*` | `X-Content-Type-Options` | `nosniff`                   |
 
 ## CI/CD Integration
 
@@ -77,7 +79,7 @@ The install script can be automatically deployed on release using GitHub Actions
 deploy-install-script:
   name: Deploy install script to Cloudflare Pages
   runs-on: ubuntu-latest
-  needs: [verify-linux-packages]  # Only deploy after packages are verified
+  needs: [verify-linux-packages] # Only deploy after packages are verified
 
   steps:
     - uses: actions/checkout@v5
@@ -103,10 +105,10 @@ deploy-install-script:
 
 **Required GitHub Secrets:**
 
-| Secret | Description |
-|--------|-------------|
-| `CLOUDFLARE_API_TOKEN` | Cloudflare API token with Pages edit permission |
-| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID |
+| Secret                  | Description                                     |
+| ----------------------- | ----------------------------------------------- |
+| `CLOUDFLARE_API_TOKEN`  | Cloudflare API token with Pages edit permission |
+| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID                           |
 
 ## Alternative: Cloudflare R2 Hosting
 
@@ -157,6 +159,7 @@ add CORS headers in `_headers`:
 
 Cloudflare Pages automatically provisions TLS certificates. If you see
 certificate errors:
+
 1. Wait 15 minutes for certificate provisioning
 2. Verify custom domain is properly configured
 3. Check DNS propagation: `dig install.agentharbor.io`

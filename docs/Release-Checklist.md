@@ -35,39 +35,39 @@ Verify all required GitHub Secrets are configured (Settings > Secrets and variab
 
 **Nix/Build:**
 
-| Secret | Description | Verification |
-|--------|-------------|--------------|
+| Secret              | Description           | Verification           |
+| ------------------- | --------------------- | ---------------------- |
 | `CACHIX_AUTH_TOKEN` | Nix binary cache auth | Check Cachix dashboard |
 
 **macOS Code Signing:**
 
-| Secret | Description | Verification |
-|--------|-------------|--------------|
-| `PROD_MACOS_CERTIFICATE` | Base64 Developer ID .p12 | `echo $secret \| base64 -d \| file -` |
-| `PROD_MACOS_CERTIFICATE_PWD` | .p12 password | N/A |
-| `PROD_MACOS_SIGNING_IDENTITY` | Full signing identity string | Match certificate CN |
-| `APPLE_TEAM_ID` | Apple Developer Team ID | 10-character alphanumeric |
-| `NOTARY_API_KEY` | Base64 App Store Connect .p8 | `echo $secret \| base64 -d \| head -1` |
-| `NOTARY_API_KEY_ID` | API key ID | 10-character alphanumeric |
-| `NOTARY_API_ISSUER_ID` | API issuer UUID | UUID format |
-| `PROVISION_PROFILE_APP` | Base64 host app profile | Check expiration |
-| `PROVISION_PROFILE_EXTENSION` | Base64 FSKit extension profile | Check expiration |
+| Secret                        | Description                    | Verification                           |
+| ----------------------------- | ------------------------------ | -------------------------------------- |
+| `PROD_MACOS_CERTIFICATE`      | Base64 Developer ID .p12       | `echo $secret \| base64 -d \| file -`  |
+| `PROD_MACOS_CERTIFICATE_PWD`  | .p12 password                  | N/A                                    |
+| `PROD_MACOS_SIGNING_IDENTITY` | Full signing identity string   | Match certificate CN                   |
+| `APPLE_TEAM_ID`               | Apple Developer Team ID        | 10-character alphanumeric              |
+| `NOTARY_API_KEY`              | Base64 App Store Connect .p8   | `echo $secret \| base64 -d \| head -1` |
+| `NOTARY_API_KEY_ID`           | API key ID                     | 10-character alphanumeric              |
+| `NOTARY_API_ISSUER_ID`        | API issuer UUID                | UUID format                            |
+| `PROVISION_PROFILE_APP`       | Base64 host app profile        | Check expiration                       |
+| `PROVISION_PROFILE_EXTENSION` | Base64 FSKit extension profile | Check expiration                       |
 
 **Linux Package Signing:**
 
-| Secret | Description | Verification |
-|--------|-------------|--------------|
-| `GPG_SIGNING_KEY` | Base64 GPG private key | `echo $secret \| base64 -d \| gpg --list-packets` |
-| `GPG_KEY_ID` | GPG key fingerprint | 40 hex characters |
-| `GPG_PASSPHRASE` | GPG passphrase (optional) | N/A |
+| Secret            | Description               | Verification                                      |
+| ----------------- | ------------------------- | ------------------------------------------------- |
+| `GPG_SIGNING_KEY` | Base64 GPG private key    | `echo $secret \| base64 -d \| gpg --list-packets` |
+| `GPG_KEY_ID`      | GPG key fingerprint       | 40 hex characters                                 |
+| `GPG_PASSPHRASE`  | GPG passphrase (optional) | N/A                                               |
 
 **Cloudflare R2:**
 
-| Secret | Description | Verification |
-|--------|-------------|--------------|
-| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID | 32 hex characters |
-| `CLOUDFLARE_R2_ACCESS_KEY` | R2 API access key | Check R2 dashboard |
-| `CLOUDFLARE_R2_SECRET_KEY` | R2 API secret key | N/A |
+| Secret                     | Description           | Verification       |
+| -------------------------- | --------------------- | ------------------ |
+| `CLOUDFLARE_ACCOUNT_ID`    | Cloudflare account ID | 32 hex characters  |
+| `CLOUDFLARE_R2_ACCESS_KEY` | R2 API access key     | Check R2 dashboard |
+| `CLOUDFLARE_R2_SECRET_KEY` | R2 API secret key     | N/A                |
 
 ### Infrastructure Verification
 
@@ -123,16 +123,16 @@ build-macos ──────────────────────�
 
 **Expected job durations:**
 
-| Job | Typical Duration |
-|-----|------------------|
-| build-linux | 15-25 min |
-| build-docker-amd64 | 10-15 min |
-| build-docker-arm64 | 15-20 min |
-| build-macos | 20-30 min |
-| verify-linux-packages | 5-10 min |
-| build-and-upload-repos | 5-10 min |
-| create-docker-manifest | 1-2 min |
-| publish | 2-5 min |
+| Job                    | Typical Duration |
+| ---------------------- | ---------------- |
+| build-linux            | 15-25 min        |
+| build-docker-amd64     | 10-15 min        |
+| build-docker-arm64     | 15-20 min        |
+| build-macos            | 20-30 min        |
+| verify-linux-packages  | 5-10 min         |
+| build-and-upload-repos | 5-10 min         |
+| create-docker-manifest | 1-2 min          |
+| publish                | 2-5 min          |
 
 ### 3. Troubleshooting Failed Jobs
 
@@ -313,6 +313,7 @@ For testing the release workflow without publishing:
 4. Run the workflow
 
 In dry-run mode:
+
 - All packages are built normally
 - Docker images are built but not pushed
 - Notarization is skipped (saves Apple quota)

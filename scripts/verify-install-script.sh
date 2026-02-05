@@ -63,17 +63,17 @@ SKIP_CLEANUP=false
 
 # Color output helpers
 if [[ -t 1 ]] && [[ "${CI:-}" != "true" ]]; then
-    RED='\033[0;31m'
-    GREEN='\033[0;32m'
-    YELLOW='\033[1;33m'
-    BLUE='\033[0;34m'
-    NC='\033[0m'
+  RED='\033[0;31m'
+  GREEN='\033[0;32m'
+  YELLOW='\033[1;33m'
+  BLUE='\033[0;34m'
+  NC='\033[0m'
 else
-    RED=''
-    GREEN=''
-    YELLOW=''
-    BLUE=''
-    NC=''
+  RED=''
+  GREEN=''
+  YELLOW=''
+  BLUE=''
+  NC=''
 fi
 
 log_info() { echo -e "${GREEN}[INFO]${NC} $*"; }
@@ -89,18 +89,18 @@ TESTS_FAILED=0
 FAILED_TESTS=""
 
 record_pass() {
-    TESTS_PASSED=$((TESTS_PASSED + 1))
-    log_pass "$1"
+  TESTS_PASSED=$((TESTS_PASSED + 1))
+  log_pass "$1"
 }
 
 record_fail() {
-    TESTS_FAILED=$((TESTS_FAILED + 1))
-    FAILED_TESTS="${FAILED_TESTS}\n  - $1"
-    log_fail "$1"
+  TESTS_FAILED=$((TESTS_FAILED + 1))
+  FAILED_TESTS="${FAILED_TESTS}\n  - $1"
+  log_fail "$1"
 }
 
 usage() {
-    cat <<EOF
+  cat <<EOF
 Usage: $0 [OPTIONS]
 
 Verify the Agent Harbor install script.
@@ -123,43 +123,43 @@ EOF
 
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
-    case $1 in
-        --syntax-only)
-            SYNTAX_ONLY=true
-            shift
-            ;;
-        --ubuntu-only)
-            UBUNTU_ONLY=true
-            shift
-            ;;
-        --fedora-only)
-            FEDORA_ONLY=true
-            shift
-            ;;
-        --local-repo)
-            LOCAL_REPO="$2"
-            shift 2
-            ;;
-        --skip-cleanup)
-            SKIP_CLEANUP=true
-            shift
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        *)
-            log_error "Unknown option: $1"
-            usage
-            exit 1
-            ;;
-    esac
+  case $1 in
+  --syntax-only)
+    SYNTAX_ONLY=true
+    shift
+    ;;
+  --ubuntu-only)
+    UBUNTU_ONLY=true
+    shift
+    ;;
+  --fedora-only)
+    FEDORA_ONLY=true
+    shift
+    ;;
+  --local-repo)
+    LOCAL_REPO="$2"
+    shift 2
+    ;;
+  --skip-cleanup)
+    SKIP_CLEANUP=true
+    shift
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    log_error "Unknown option: $1"
+    usage
+    exit 1
+    ;;
+  esac
 done
 
 # Verify install script exists
 if [[ ! -f "${INSTALL_SCRIPT}" ]]; then
-    log_error "Install script not found: ${INSTALL_SCRIPT}"
-    exit 1
+  log_error "Install script not found: ${INSTALL_SCRIPT}"
+  exit 1
 fi
 
 # ============================================================================
@@ -167,63 +167,63 @@ fi
 # ============================================================================
 
 test_syntax_bash() {
-    log_step "Testing: Bash syntax validation"
+  log_step "Testing: Bash syntax validation"
 
-    if bash -n "${INSTALL_SCRIPT}"; then
-        record_pass "Bash syntax validation"
-        return 0
-    else
-        record_fail "Bash syntax validation"
-        return 1
-    fi
+  if bash -n "${INSTALL_SCRIPT}"; then
+    record_pass "Bash syntax validation"
+    return 0
+  else
+    record_fail "Bash syntax validation"
+    return 1
+  fi
 }
 
 test_syntax_shellcheck() {
-    log_step "Testing: ShellCheck linting"
+  log_step "Testing: ShellCheck linting"
 
-    if ! command -v shellcheck >/dev/null 2>&1; then
-        log_warn "shellcheck not found, skipping lint check"
-        log_warn "Install with: apt install shellcheck, brew install shellcheck, or nix"
-        return 0
-    fi
+  if ! command -v shellcheck >/dev/null 2>&1; then
+    log_warn "shellcheck not found, skipping lint check"
+    log_warn "Install with: apt install shellcheck, brew install shellcheck, or nix"
+    return 0
+  fi
 
-    # ShellCheck options:
-    # -e SC2039: Allow POSIX-unfriendly features (we use bash-specific features carefully)
-    # -e SC1091: Don't follow external sources (we source /etc/os-release)
-    # -s sh: Check as POSIX shell since we use #!/bin/sh
-    if shellcheck -s sh -e SC1091 "${INSTALL_SCRIPT}"; then
-        record_pass "ShellCheck linting"
-        return 0
-    else
-        record_fail "ShellCheck linting"
-        return 1
-    fi
+  # ShellCheck options:
+  # -e SC2039: Allow POSIX-unfriendly features (we use bash-specific features carefully)
+  # -e SC1091: Don't follow external sources (we source /etc/os-release)
+  # -s sh: Check as POSIX shell since we use #!/bin/sh
+  if shellcheck -s sh -e SC1091 "${INSTALL_SCRIPT}"; then
+    record_pass "ShellCheck linting"
+    return 0
+  else
+    record_fail "ShellCheck linting"
+    return 1
+  fi
 }
 
 test_dry_run_local() {
-    log_step "Testing: Dry-run mode on local system"
+  log_step "Testing: Dry-run mode on local system"
 
-    # Run the script in dry-run mode - should not make any changes
-    if "${INSTALL_SCRIPT}" --dry-run --no-color 2>&1; then
-        record_pass "Dry-run mode"
-        return 0
-    else
-        record_fail "Dry-run mode"
-        return 1
-    fi
+  # Run the script in dry-run mode - should not make any changes
+  if "${INSTALL_SCRIPT}" --dry-run --no-color 2>&1; then
+    record_pass "Dry-run mode"
+    return 0
+  else
+    record_fail "Dry-run mode"
+    return 1
+  fi
 }
 
 test_help_flag() {
-    log_step "Testing: --help flag"
+  log_step "Testing: --help flag"
 
-    OUTPUT=$("${INSTALL_SCRIPT}" --help 2>&1) || true
-    if echo "${OUTPUT}" | grep -q "Agent Harbor Installation Script"; then
-        record_pass "--help flag"
-        return 0
-    else
-        record_fail "--help flag"
-        return 1
-    fi
+  OUTPUT=$("${INSTALL_SCRIPT}" --help 2>&1) || true
+  if echo "${OUTPUT}" | grep -q "Agent Harbor Installation Script"; then
+    record_pass "--help flag"
+    return 0
+  else
+    record_fail "--help flag"
+    return 1
+  fi
 }
 
 # ============================================================================
@@ -232,50 +232,50 @@ test_help_flag() {
 
 # Generate the install script with optional local repo configuration
 generate_test_script() {
-    local distro="$1"
-    local local_repo_url="${2:-}"
+  local distro="$1"
+  local local_repo_url="${2:-}"
 
-    # If using local repo, we need to patch the URLs in the script
-    if [[ -n "${local_repo_url}" ]]; then
-        # Create a modified version of the install script with local repo URLs
-        sed \
-            -e "s|APT_REPO_URL=\"https://apt.agent-harbor.com\"|APT_REPO_URL=\"${local_repo_url}\"|g" \
-            -e "s|YUM_REPO_URL=\"https://yum.agent-harbor.com\"|YUM_REPO_URL=\"${local_repo_url}\"|g" \
-            "${INSTALL_SCRIPT}"
-    else
-        cat "${INSTALL_SCRIPT}"
-    fi
+  # If using local repo, we need to patch the URLs in the script
+  if [[ -n "${local_repo_url}" ]]; then
+    # Create a modified version of the install script with local repo URLs
+    sed \
+      -e "s|APT_REPO_URL=\"https://apt.agent-harbor.com\"|APT_REPO_URL=\"${local_repo_url}\"|g" \
+      -e "s|YUM_REPO_URL=\"https://yum.agent-harbor.com\"|YUM_REPO_URL=\"${local_repo_url}\"|g" \
+      "${INSTALL_SCRIPT}"
+  else
+    cat "${INSTALL_SCRIPT}"
+  fi
 }
 
 test_ubuntu_container() {
-    log_step "Testing: Ubuntu container installation (APT path)"
+  log_step "Testing: Ubuntu container installation (APT path)"
 
-    local CONTAINER_NAME="ah-install-test-ubuntu-$$"
-    local REPO_MOUNT=""
-    local LOCAL_REPO_URL=""
+  local CONTAINER_NAME="ah-install-test-ubuntu-$$"
+  local REPO_MOUNT=""
+  local LOCAL_REPO_URL=""
 
-    # If testing with local repo, set up the mount and URL
-    if [[ -n "${LOCAL_REPO}" ]]; then
-        if [[ ! -d "${LOCAL_REPO}" ]]; then
-            log_error "Local repository not found: ${LOCAL_REPO}"
-            record_fail "Ubuntu container (local repo not found)"
-            return 1
-        fi
-        REPO_MOUNT="-v $(cd "${LOCAL_REPO}" && pwd):/srv/repo:ro"
-        # We'll set up a local HTTP server inside the container
-        LOCAL_REPO_URL="http://127.0.0.1:8080"
+  # If testing with local repo, set up the mount and URL
+  if [[ -n "${LOCAL_REPO}" ]]; then
+    if [[ ! -d "${LOCAL_REPO}" ]]; then
+      log_error "Local repository not found: ${LOCAL_REPO}"
+      record_fail "Ubuntu container (local repo not found)"
+      return 1
     fi
+    REPO_MOUNT="-v $(cd "${LOCAL_REPO}" && pwd):/srv/repo:ro"
+    # We'll set up a local HTTP server inside the container
+    LOCAL_REPO_URL="http://127.0.0.1:8080"
+  fi
 
-    # Build the test command
-    local TEST_CMD='
+  # Build the test command
+  local TEST_CMD='
         set -euo pipefail
 
         echo "[1/7] Setting up environment..."
         '
 
-    # If local repo, start HTTP server
-    if [[ -n "${LOCAL_REPO}" ]]; then
-        TEST_CMD+='
+  # If local repo, start HTTP server
+  if [[ -n "${LOCAL_REPO}" ]]; then
+    TEST_CMD+='
         apt-get update -qq >/dev/null
         apt-get install -y -qq python3 >/dev/null 2>&1
 
@@ -291,13 +291,13 @@ test_ubuntu_container() {
             exit 1
         fi
         '
-    else
-        TEST_CMD+='
+  else
+    TEST_CMD+='
         echo "[2/7] Using production repository..."
         '
-    fi
+  fi
 
-    TEST_CMD+='
+  TEST_CMD+='
         echo "[3/7] Running install script..."
         # The script is provided via stdin or a mounted file
         sh /tmp/install.sh --no-color
@@ -331,68 +331,68 @@ test_ubuntu_container() {
         echo "[7/7] Cleanup..."
         '
 
-    if [[ -n "${LOCAL_REPO}" ]]; then
-        TEST_CMD+='
+  if [[ -n "${LOCAL_REPO}" ]]; then
+    TEST_CMD+='
         kill ${HTTP_PID} 2>/dev/null || true
         '
-    fi
+  fi
 
-    TEST_CMD+='
+  TEST_CMD+='
         echo ""
         echo "=== Ubuntu installation test PASSED ==="
     '
 
-    # Run the test
-    local DOCKER_CMD="docker run --rm --name ${CONTAINER_NAME}"
-    if [[ -n "${REPO_MOUNT}" ]]; then
-        DOCKER_CMD+=" ${REPO_MOUNT}"
-    fi
+  # Run the test
+  local DOCKER_CMD="docker run --rm --name ${CONTAINER_NAME}"
+  if [[ -n "${REPO_MOUNT}" ]]; then
+    DOCKER_CMD+=" ${REPO_MOUNT}"
+  fi
 
-    # Generate the test script (with optional repo URL patching)
-    local INSTALL_SCRIPT_CONTENT
-    INSTALL_SCRIPT_CONTENT=$(generate_test_script "ubuntu" "${LOCAL_REPO_URL}")
+  # Generate the test script (with optional repo URL patching)
+  local INSTALL_SCRIPT_CONTENT
+  INSTALL_SCRIPT_CONTENT=$(generate_test_script "ubuntu" "${LOCAL_REPO_URL}")
 
-    # Run the container with the install script mounted
-    if echo "${INSTALL_SCRIPT_CONTENT}" | ${DOCKER_CMD} -i ubuntu:24.04 bash -c "
+  # Run the container with the install script mounted
+  if echo "${INSTALL_SCRIPT_CONTENT}" | ${DOCKER_CMD} -i ubuntu:24.04 bash -c "
         cat > /tmp/install.sh
         ${TEST_CMD}
     "; then
-        record_pass "Ubuntu container installation"
-        return 0
-    else
-        record_fail "Ubuntu container installation"
-        return 1
-    fi
+    record_pass "Ubuntu container installation"
+    return 0
+  else
+    record_fail "Ubuntu container installation"
+    return 1
+  fi
 }
 
 test_fedora_container() {
-    log_step "Testing: Fedora container installation (DNF path)"
+  log_step "Testing: Fedora container installation (DNF path)"
 
-    local CONTAINER_NAME="ah-install-test-fedora-$$"
-    local REPO_MOUNT=""
-    local LOCAL_REPO_URL=""
+  local CONTAINER_NAME="ah-install-test-fedora-$$"
+  local REPO_MOUNT=""
+  local LOCAL_REPO_URL=""
 
-    # If testing with local repo, set up the mount and URL
-    if [[ -n "${LOCAL_REPO}" ]]; then
-        if [[ ! -d "${LOCAL_REPO}" ]]; then
-            log_error "Local repository not found: ${LOCAL_REPO}"
-            record_fail "Fedora container (local repo not found)"
-            return 1
-        fi
-        REPO_MOUNT="-v $(cd "${LOCAL_REPO}" && pwd):/srv/repo:ro"
-        LOCAL_REPO_URL="http://127.0.0.1:8080"
+  # If testing with local repo, set up the mount and URL
+  if [[ -n "${LOCAL_REPO}" ]]; then
+    if [[ ! -d "${LOCAL_REPO}" ]]; then
+      log_error "Local repository not found: ${LOCAL_REPO}"
+      record_fail "Fedora container (local repo not found)"
+      return 1
     fi
+    REPO_MOUNT="-v $(cd "${LOCAL_REPO}" && pwd):/srv/repo:ro"
+    LOCAL_REPO_URL="http://127.0.0.1:8080"
+  fi
 
-    # Build the test command
-    local TEST_CMD='
+  # Build the test command
+  local TEST_CMD='
         set -euo pipefail
 
         echo "[1/7] Setting up environment..."
         '
 
-    # If local repo, start HTTP server
-    if [[ -n "${LOCAL_REPO}" ]]; then
-        TEST_CMD+='
+  # If local repo, start HTTP server
+  if [[ -n "${LOCAL_REPO}" ]]; then
+    TEST_CMD+='
         dnf install -y -q python3 >/dev/null 2>&1
 
         echo "[2/7] Starting local repository server..."
@@ -407,13 +407,13 @@ test_fedora_container() {
             exit 1
         fi
         '
-    else
-        TEST_CMD+='
+  else
+    TEST_CMD+='
         echo "[2/7] Using production repository..."
         '
-    fi
+  fi
 
-    TEST_CMD+='
+  TEST_CMD+='
         echo "[3/7] Running install script..."
         sh /tmp/install.sh --no-color
 
@@ -445,45 +445,45 @@ test_fedora_container() {
         echo "[7/7] Cleanup..."
         '
 
-    if [[ -n "${LOCAL_REPO}" ]]; then
-        TEST_CMD+='
+  if [[ -n "${LOCAL_REPO}" ]]; then
+    TEST_CMD+='
         kill ${HTTP_PID} 2>/dev/null || true
         '
-    fi
+  fi
 
-    TEST_CMD+='
+  TEST_CMD+='
         echo ""
         echo "=== Fedora installation test PASSED ==="
     '
 
-    # Run the test
-    local DOCKER_CMD="docker run --rm --name ${CONTAINER_NAME}"
-    if [[ -n "${REPO_MOUNT}" ]]; then
-        DOCKER_CMD+=" ${REPO_MOUNT}"
-    fi
+  # Run the test
+  local DOCKER_CMD="docker run --rm --name ${CONTAINER_NAME}"
+  if [[ -n "${REPO_MOUNT}" ]]; then
+    DOCKER_CMD+=" ${REPO_MOUNT}"
+  fi
 
-    # Generate the test script (with optional repo URL patching)
-    local INSTALL_SCRIPT_CONTENT
-    INSTALL_SCRIPT_CONTENT=$(generate_test_script "fedora" "${LOCAL_REPO_URL}")
+  # Generate the test script (with optional repo URL patching)
+  local INSTALL_SCRIPT_CONTENT
+  INSTALL_SCRIPT_CONTENT=$(generate_test_script "fedora" "${LOCAL_REPO_URL}")
 
-    # Run the container with the install script
-    if echo "${INSTALL_SCRIPT_CONTENT}" | ${DOCKER_CMD} -i fedora:40 bash -c "
+  # Run the container with the install script
+  if echo "${INSTALL_SCRIPT_CONTENT}" | ${DOCKER_CMD} -i fedora:40 bash -c "
         cat > /tmp/install.sh
         ${TEST_CMD}
     "; then
-        record_pass "Fedora container installation"
-        return 0
-    else
-        record_fail "Fedora container installation"
-        return 1
-    fi
+    record_pass "Fedora container installation"
+    return 0
+  else
+    record_fail "Fedora container installation"
+    return 1
+  fi
 }
 
 test_no_sudo_error() {
-    log_step "Testing: Error handling when sudo unavailable"
+  log_step "Testing: Error handling when sudo unavailable"
 
-    # Test that the script gives a clear error when run as non-root without sudo
-    local TEST_CMD='
+  # Test that the script gives a clear error when run as non-root without sudo
+  local TEST_CMD='
         set -e
 
         echo "[1/3] Creating non-root user without sudo..."
@@ -506,23 +506,23 @@ test_no_sudo_error() {
         echo "=== No-sudo error handling test PASSED ==="
     '
 
-    # Generate the install script
-    local INSTALL_SCRIPT_CONTENT
-    INSTALL_SCRIPT_CONTENT=$(cat "${INSTALL_SCRIPT}")
+  # Generate the install script
+  local INSTALL_SCRIPT_CONTENT
+  INSTALL_SCRIPT_CONTENT=$(cat "${INSTALL_SCRIPT}")
 
-    # Run in a container where sudo is not installed
-    if echo "${INSTALL_SCRIPT_CONTENT}" | docker run --rm -i ubuntu:24.04 bash -c "
+  # Run in a container where sudo is not installed
+  if echo "${INSTALL_SCRIPT_CONTENT}" | docker run --rm -i ubuntu:24.04 bash -c "
         # Remove sudo to simulate no-sudo environment
         apt-get update -qq >/dev/null && apt-get remove -y -qq sudo >/dev/null 2>&1 || true
         cat > /tmp/install.sh
         ${TEST_CMD}
     "; then
-        record_pass "No-sudo error handling"
-        return 0
-    else
-        record_fail "No-sudo error handling"
-        return 1
-    fi
+    record_pass "No-sudo error handling"
+    return 0
+  else
+    record_fail "No-sudo error handling"
+    return 1
+  fi
 }
 
 # ============================================================================
@@ -530,58 +530,58 @@ test_no_sudo_error() {
 # ============================================================================
 
 main() {
-    echo ""
-    log_info "=== Agent Harbor Install Script Verification ==="
-    echo ""
-    log_info "Install script: ${INSTALL_SCRIPT}"
+  echo ""
+  log_info "=== Agent Harbor Install Script Verification ==="
+  echo ""
+  log_info "Install script: ${INSTALL_SCRIPT}"
 
-    # Always run syntax tests
-    test_syntax_bash || true
-    test_syntax_shellcheck || true
-    test_dry_run_local || true
-    test_help_flag || true
+  # Always run syntax tests
+  test_syntax_bash || true
+  test_syntax_shellcheck || true
+  test_dry_run_local || true
+  test_help_flag || true
 
-    # Run container tests unless syntax-only
-    if [[ "${SYNTAX_ONLY}" != "true" ]]; then
-        # Check for Docker
-        if ! command -v docker >/dev/null 2>&1; then
-            log_warn "Docker not found, skipping container tests"
-            log_warn "Install Docker to run full verification"
-        else
-            # Run container tests based on options
-            if [[ "${FEDORA_ONLY}" != "true" ]]; then
-                test_ubuntu_container || true
-            fi
-            if [[ "${UBUNTU_ONLY}" != "true" ]]; then
-                test_fedora_container || true
-            fi
-            # Always run error handling test (unless only one distro requested)
-            if [[ "${UBUNTU_ONLY}" != "true" ]] && [[ "${FEDORA_ONLY}" != "true" ]]; then
-                test_no_sudo_error || true
-            fi
-        fi
+  # Run container tests unless syntax-only
+  if [[ "${SYNTAX_ONLY}" != "true" ]]; then
+    # Check for Docker
+    if ! command -v docker >/dev/null 2>&1; then
+      log_warn "Docker not found, skipping container tests"
+      log_warn "Install Docker to run full verification"
+    else
+      # Run container tests based on options
+      if [[ "${FEDORA_ONLY}" != "true" ]]; then
+        test_ubuntu_container || true
+      fi
+      if [[ "${UBUNTU_ONLY}" != "true" ]]; then
+        test_fedora_container || true
+      fi
+      # Always run error handling test (unless only one distro requested)
+      if [[ "${UBUNTU_ONLY}" != "true" ]] && [[ "${FEDORA_ONLY}" != "true" ]]; then
+        test_no_sudo_error || true
+      fi
     fi
+  fi
 
-    # Print summary
-    echo ""
-    echo "=============================================================================="
-    echo "  Test Summary"
-    echo "=============================================================================="
-    echo ""
-    echo "  Passed: ${TESTS_PASSED}"
-    echo "  Failed: ${TESTS_FAILED}"
+  # Print summary
+  echo ""
+  echo "=============================================================================="
+  echo "  Test Summary"
+  echo "=============================================================================="
+  echo ""
+  echo "  Passed: ${TESTS_PASSED}"
+  echo "  Failed: ${TESTS_FAILED}"
 
-    if [[ ${TESTS_FAILED} -gt 0 ]]; then
-        echo ""
-        echo "  Failed tests:${FAILED_TESTS}"
-        echo ""
-        log_error "Some tests failed"
-        exit 1
-    fi
-
+  if [[ ${TESTS_FAILED} -gt 0 ]]; then
     echo ""
-    log_info "All tests passed!"
-    exit 0
+    echo "  Failed tests:${FAILED_TESTS}"
+    echo ""
+    log_error "Some tests failed"
+    exit 1
+  fi
+
+  echo ""
+  log_info "All tests passed!"
+  exit 0
 }
 
 main "$@"

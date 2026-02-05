@@ -39,6 +39,7 @@ docker pull --platform linux/arm64 ghcr.io/blocksense-network/agent-harbor:lates
 ## Image Contents
 
 The Docker image includes:
+
 - `ah` - The Agent Harbor CLI
 - `ah-fs-snapshots-daemon` - Filesystem snapshot daemon
 - CA certificates for HTTPS connections

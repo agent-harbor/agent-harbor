@@ -7,11 +7,11 @@ electron-builder expects icons named by their size (e.g., `16x16.png`, `512x512.
 
 For proper Linux desktop integration, provide the following sizes:
 
-- `16x16.png`   - Small icon (menus, status bars)
-- `24x24.png`   - XDG small icon
-- `32x32.png`   - Default application icon
-- `48x48.png`   - Large panel icon
-- `64x64.png`   - Extra large icon
+- `16x16.png` - Small icon (menus, status bars)
+- `24x24.png` - XDG small icon
+- `32x32.png` - Default application icon
+- `48x48.png` - Large panel icon
+- `64x64.png` - Extra large icon
 - `128x128.png` - High-DPI displays
 - `256x256.png` - Very high-DPI displays
 - `512x512.png` - Maximum resolution (scaled down as needed)

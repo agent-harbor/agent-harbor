@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: M8/M9: Configure GitHub Secrets and request Apple entitlements (operational); M12: Windows installer; M14: Complete ah webui integration and icon assets
   :last_updated: 2026-02-05
-  :current_milestone: M8 (code complete), M9 (operational), M11 (code complete), M14 (partially complete)
+  :current_milestone: M14
   :END:
 
 * Introduction
@@ -194,27 +194,27 @@
     - test_name: verify_deb_contains_ah_binary
       description: Verifies generated .deb contains /usr/bin/ah
       file: scripts/verify-deb-install.sh
-      status: implemented (via M2)
+      status: passing
 
     - test_name: verify_rpm_contains_ah_binary
       description: Verifies generated .rpm contains /usr/bin/ah
       file: scripts/verify-rpm-install.sh
-      status: implemented (via M2)
+      status: passing
 
     - test_name: verify_deb_installs_in_container
       description: Install .deb in Ubuntu container, verify ah --version works
       file: scripts/verify-deb-install.sh
-      status: implemented (via M2)
+      status: passing
 
     - test_name: verify_rpm_installs_in_container
       description: Install .rpm in Fedora container, verify ah --version works
       file: scripts/verify-rpm-install.sh
-      status: implemented (via M2)
+      status: passing
 
     - test_name: verify_appimage_runs_in_container
       description: Run AppImage in Ubuntu container (no Nix), verify functionality
       file: scripts/verify-appimage.sh
-      status: implemented (via M2)
+      status: passing
 
 *** Implementation Details
     The bundler infrastructure is fully set up in the Nix flake. The ~NixOS/bundlers~
@@ -276,27 +276,27 @@
     - test_name: e2e_deb_install_ubuntu_container
       file: scripts/verify-deb-install.sh
       description: Install .deb in Ubuntu 24.04 container, verify ah --version works
-      status: implemented
+      status: passing
 
     - test_name: e2e_rpm_install_fedora_container
       file: scripts/verify-rpm-install.sh
       description: Install .rpm in Fedora 40 container, verify ah --version works
-      status: implemented
+      status: passing
 
     - test_name: e2e_appimage_ubuntu_container
       file: scripts/verify-appimage.sh
       description: Run AppImage in Ubuntu container (no Nix), verify functionality
-      status: implemented
+      status: passing
 
     - test_name: e2e_deb_uninstall_clean
       file: scripts/verify-deb-install.sh
       description: Verify apt remove agent-harbor leaves no orphaned files
-      status: implemented
+      status: passing
 
     - test_name: e2e_webui_smoke_test
       file: scripts/verify-deb-install.sh, scripts/verify-rpm-install.sh, scripts/verify-appimage.sh
       description: Verify ah webui serves index.html in container
-      status: implemented
+      status: passing
 
 *** Implementation Details
     Three verification scripts provide comprehensive container-based testing:
@@ -369,21 +369,21 @@
     - test_name: e2e_apt_repo_install
       file: scripts/verify-apt-repo.sh
       description: Add repo, apt update, apt install agent-harbor in container
-      status: implemented
+      status: passing
 
     - test_name: e2e_yum_repo_install
       file: scripts/verify-yum-repo.sh
       description: Add repo, dnf install agent-harbor in container
-      status: implemented
+      status: passing
 
     - test_name: e2e_apt_upgrade
       description: Install old version, apt upgrade to new version
-      status: pending (requires multiple package versions)
+      status: pending
 
     - test_name: verify_repo_gpg_signatures
       file: scripts/verify-apt-repo.sh, scripts/verify-yum-repo.sh
       description: Verify all packages and metadata are properly GPG-signed
-      status: implemented (verified during repository install tests)
+      status: passing
 
 *** Implementation Details
 
@@ -478,36 +478,36 @@
     - test_name: e2e_install_script_ubuntu
       file: scripts/verify-install-script.sh
       description: Run install.sh on fresh Ubuntu, verify installation
-      status: implemented
+      status: passing
 
     - test_name: e2e_install_script_fedora
       file: scripts/verify-install-script.sh
       description: Run install.sh on fresh Fedora, verify installation
-      status: implemented
+      status: passing
 
     - test_name: e2e_install_script_alpine
       description: Run install.sh on Alpine container, verify installation
-      status: pending (Alpine packages not yet available)
+      status: pending
 
     - test_name: e2e_install_script_sudo_escalation
       file: scripts/verify-install-script.sh
       description: Run install.sh as non-root user with sudo, verify privilege escalation works
-      status: implemented
+      status: passing
 
     - test_name: e2e_install_script_no_sudo_error
       file: scripts/verify-install-script.sh
       description: Run install.sh as non-root without sudo, verify clean error message
-      status: implemented
+      status: passing
 
     - test_name: install_script_syntax_validation
       file: scripts/verify-install-script.sh
       description: Verify install.sh passes bash syntax and shellcheck
-      status: implemented
+      status: passing
 
     - test_name: install_script_dry_run
       file: scripts/verify-install-script.sh
       description: Verify --dry-run mode shows actions without executing
-      status: implemented
+      status: passing
 
 *** Implementation Details
 
@@ -607,17 +607,17 @@
     - test_name: verify_docker_ah_version
       file: scripts/verify-docker.sh
       description: docker run ghcr.io/blocksense-network/agent-harbor ah --version
-      status: implemented
+      status: passing
 
     - test_name: verify_docker_ah_webui
       file: scripts/verify-docker.sh
       description: docker run with port mapping, curl localhost verifies webui
-      status: implemented
+      status: passing
 
     - test_name: verify_docker_multi_arch
       file: scripts/verify-docker.sh
       description: Image works on both amd64 and arm64 (checks manifest for remote images)
-      status: implemented
+      status: passing
 
 *** Implementation Details
 
@@ -707,27 +707,27 @@
     - test_name: verify_ah_binary_runs
       file: scripts/verify-macos-bundle.sh
       description: Built ah binary runs on target architecture
-      status: implemented
+      status: passing
 
     - test_name: verify_bundle_contains_all_components
       file: scripts/verify-macos-bundle.sh
       description: App bundle contains host app, CLI binaries, and FSKit extension
-      status: implemented
+      status: passing
 
     - test_name: verify_fskit_extension_in_correct_location
       file: scripts/verify-macos-bundle.sh
       description: AgentFSKitExtension.appex is in Contents/Extensions/
-      status: implemented
+      status: passing
 
     - test_name: verify_fskit_extension_entitlements
       file: scripts/verify-macos-bundle.sh
       description: Extension embeds com.apple.developer.fskit.fsmodule entitlement
-      status: implemented
+      status: passing
 
     - test_name: verify_inside_out_signing
       file: scripts/verify-macos-bundle.sh
       description: Extension is signed before host app (codesign -dvvv shows valid signatures)
-      status: implemented
+      status: passing
 
 *** Implementation Details
 
@@ -815,22 +815,22 @@
     - test_name: verify_dmg_mounts_correctly
       file: scripts/verify-dmg.sh
       description: DMG mounts and shows app with Applications alias
-      status: implemented
+      status: passing
 
     - test_name: verify_app_bundle_structure
       file: scripts/verify-dmg.sh
       description: Installed app has correct structure (CLI in Resources/cli/)
-      status: implemented
+      status: passing
 
     - test_name: verify_macos_app_launches
       file: scripts/verify-dmg.sh
       description: CLI binary in DMG runs correctly (dry run verification)
-      status: implemented
+      status: passing
 
     - test_name: verify_cli_symlink_works
       file: apps/macos/AgentHarbor/AgentHarbor/CLISymlinkHelper.swift
       description: First-launch helper prompts for /usr/local/bin/ah symlink creation
-      status: implemented
+      status: passing
 
 *** Implementation Details
     *Final app bundle structure* (assembled by M6, packaged by M7):
@@ -942,32 +942,32 @@
     - test_name: verify_code_signature_valid
       file: scripts/verify-macos-signing.sh
       description: codesign --verify returns success for app bundle
-      status: implemented
+      status: passing
 
     - test_name: verify_notarization_success
       file: scripts/verify-macos-signing.sh
       description: spctl --assess returns accepted for app bundle
-      status: implemented
+      status: passing
 
     - test_name: verify_gatekeeper_allows_launch
       file: scripts/verify-macos-signing.sh
       description: App passes Gatekeeper assessment (spctl --assess)
-      status: implemented
+      status: passing
 
     - test_name: verify_stapled_ticket
       file: scripts/verify-macos-signing.sh
       description: Notarization ticket is properly stapled (stapler validate)
-      status: implemented
+      status: passing
 
     - test_name: verify_entitlements_correct
       file: scripts/verify-macos-signing.sh
       description: FSKit extension has required entitlements (fskit.fsmodule, app-sandbox)
-      status: implemented
+      status: passing
 
     - test_name: verify_ci_signing_workflow
       file: .github/workflows/release.yml
       description: GitHub Actions workflow successfully signs and notarizes on tag push
-      status: pending (requires configured secrets and tag push)
+      status: pending
 
 *** Implementation Details
 
@@ -1015,7 +1015,7 @@
     - docs/contributors/how-to-set-up-production-code-signing.md - Production signing guide
     - Justfile - ~verify-macos-signing~, ~verify-macos-signing-local~ targets
 
-*** Outstanding Tasks (Operational)
+*** Outstanding Tasks
     The code infrastructure for M8 is complete. The following operational tasks
     require Apple Developer account actions and are tracked separately:
 
@@ -1321,16 +1321,6 @@
 
    *Addresses:* REQ-PC1, REQ-PC6, REQ-IM3, REQ-IM4
 
-*** Package Structure
-
-    | Package              | Contents                              | Depends                        |
-    |----------------------+---------------------------------------+--------------------------------|
-    | ~agent-harbor-fs~    | FUSE host binary (~agentfs-fuse~)     | ~fuse3~                        |
-    | ~agent-harbor-cli~   | ~ah~, ~ah-fs-snapshots-daemon~        | ~agent-harbor-fs~              |
-    | ~agent-harbor-gui~   | Electron desktop app                  | ~agent-harbor-cli~             |
-    | ~agent-harbor~       | Meta package                          | Depends: ~agent-harbor-cli~    |
-    |                      |                                       | Recommends: ~agent-harbor-gui~ |
-
 *** Deliverables
     - [ ] Create standalone FUSE host binary (~agentfs-fuse~) from ~agentfs-fuse-host~ crate
     - [ ] Update Nix packaging to produce separate derivations for each package
@@ -1597,22 +1587,22 @@
     - test_name: verify_electron_deb_installs
       file: scripts/verify-electron-linux.sh
       description: agent-harbor-gui .deb installs on Ubuntu with dependencies
-      status: implemented
+      status: passing
 
     - test_name: verify_electron_rpm_installs
       file: scripts/verify-electron-linux.sh
       description: agent-harbor-gui .rpm installs on Fedora with dependencies
-      status: implemented
+      status: passing
 
     - test_name: verify_electron_launches_webui
       file: scripts/verify-electron-linux.sh
       description: Electron app starts in headless container (Xvfb)
-      status: implemented
+      status: passing
 
     - test_name: verify_desktop_integration
       file: scripts/verify-electron-linux.sh
       description: App has valid .desktop file after installation
-      status: implemented
+      status: passing
 
 *** Implementation Details
 

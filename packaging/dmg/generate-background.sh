@@ -40,13 +40,13 @@ ARROW_Y=200
 
 # Check for ImageMagick
 if ! command -v convert &>/dev/null; then
-    echo "Error: ImageMagick (convert) is required but not installed."
-    echo ""
-    echo "Install with:"
-    echo "  macOS:  brew install imagemagick"
-    echo "  Ubuntu: sudo apt install imagemagick"
-    echo "  Fedora: sudo dnf install ImageMagick"
-    exit 1
+  echo "Error: ImageMagick (convert) is required but not installed."
+  echo ""
+  echo "Install with:"
+  echo "  macOS:  brew install imagemagick"
+  echo "  Ubuntu: sudo apt install imagemagick"
+  echo "  Fedora: sudo dnf install ImageMagick"
+  exit 1
 fi
 
 echo "Generating DMG background image..."
@@ -58,25 +58,25 @@ echo "Generating DMG background image..."
 # - Text instruction at the bottom
 
 convert -size ${WIDTH}x${HEIGHT} \
-    -define gradient:angle=135 \
-    gradient:'#f5f5f7-#e8e8ed' \
-    -fill '#666666' -font Helvetica -pointsize 16 \
-    -gravity South -annotate +0+40 'Drag Agent Harbor to Applications to install' \
-    -stroke '#007AFF' -strokewidth 3 \
-    -draw "line $ARROW_START_X,$ARROW_Y $ARROW_END_X,$ARROW_Y" \
-    -draw "line $((ARROW_END_X - 15)),$((ARROW_Y - 10)) $ARROW_END_X,$ARROW_Y" \
-    -draw "line $((ARROW_END_X - 15)),$((ARROW_Y + 10)) $ARROW_END_X,$ARROW_Y" \
-    "$OUTPUT"
+  -define gradient:angle=135 \
+  gradient:'#f5f5f7-#e8e8ed' \
+  -fill '#666666' -font Helvetica -pointsize 16 \
+  -gravity South -annotate +0+40 'Drag Agent Harbor to Applications to install' \
+  -stroke '#007AFF' -strokewidth 3 \
+  -draw "line $ARROW_START_X,$ARROW_Y $ARROW_END_X,$ARROW_Y" \
+  -draw "line $((ARROW_END_X - 15)),$((ARROW_Y - 10)) $ARROW_END_X,$ARROW_Y" \
+  -draw "line $((ARROW_END_X - 15)),$((ARROW_Y + 10)) $ARROW_END_X,$ARROW_Y" \
+  "$OUTPUT"
 
 echo "Generated: $OUTPUT"
 echo "Dimensions: ${WIDTH}x${HEIGHT}"
 
 # Verify the file was created
 if [[ -f "$OUTPUT" ]]; then
-    ls -la "$OUTPUT"
-    echo ""
-    echo "Background image created successfully!"
+  ls -la "$OUTPUT"
+  echo ""
+  echo "Background image created successfully!"
 else
-    echo "Error: Failed to create background image"
-    exit 1
+  echo "Error: Failed to create background image"
+  exit 1
 fi

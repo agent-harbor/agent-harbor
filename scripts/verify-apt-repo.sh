@@ -48,15 +48,15 @@ REPO_ARG="${1:?Usage: $0 <repo-path-or-url>}"
 
 # Color output helpers
 if [[ -t 1 ]] && [[ "${CI:-}" != "true" ]]; then
-    RED='\033[0;31m'
-    GREEN='\033[0;32m'
-    YELLOW='\033[1;33m'
-    NC='\033[0m'
+  RED='\033[0;31m'
+  GREEN='\033[0;32m'
+  YELLOW='\033[1;33m'
+  NC='\033[0m'
 else
-    RED=''
-    GREEN=''
-    YELLOW=''
-    NC=''
+  RED=''
+  GREEN=''
+  YELLOW=''
+  NC=''
 fi
 
 log_info() { echo -e "${GREEN}[INFO]${NC} $*"; }
@@ -65,28 +65,28 @@ log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
 # Determine if we're testing a local directory or a remote URL
 if [[ "${REPO_ARG}" =~ ^https?:// ]]; then
-    REPO_MODE="remote"
-    REPO_URL="${REPO_ARG}"
-    log_info "Testing remote repository: ${REPO_URL}"
+  REPO_MODE="remote"
+  REPO_URL="${REPO_ARG}"
+  log_info "Testing remote repository: ${REPO_URL}"
 else
-    REPO_MODE="local"
-    REPO_DIR="${REPO_ARG}"
+  REPO_MODE="local"
+  REPO_DIR="${REPO_ARG}"
 
-    if [[ ! -d "${REPO_DIR}" ]]; then
-        log_error "Repository directory does not exist: ${REPO_DIR}"
-        exit 1
-    fi
+  if [[ ! -d "${REPO_DIR}" ]]; then
+    log_error "Repository directory does not exist: ${REPO_DIR}"
+    exit 1
+  fi
 
-    # Resolve to absolute path for Docker bind-mount
-    REPO_DIR_ABS="$(cd "${REPO_DIR}" && pwd)"
-    log_info "Testing local repository: ${REPO_DIR_ABS}"
+  # Resolve to absolute path for Docker bind-mount
+  REPO_DIR_ABS="$(cd "${REPO_DIR}" && pwd)"
+  log_info "Testing local repository: ${REPO_DIR_ABS}"
 
-    # Verify required files exist
-    if [[ ! -f "${REPO_DIR_ABS}/dists/stable/InRelease" ]] && [[ ! -f "${REPO_DIR_ABS}/dists/stable/Release" ]]; then
-        log_error "Repository appears incomplete: no Release file found"
-        log_error "Expected: ${REPO_DIR_ABS}/dists/stable/Release"
-        exit 1
-    fi
+  # Verify required files exist
+  if [[ ! -f "${REPO_DIR_ABS}/dists/stable/InRelease" ]] && [[ ! -f "${REPO_DIR_ABS}/dists/stable/Release" ]]; then
+    log_error "Repository appears incomplete: no Release file found"
+    log_error "Expected: ${REPO_DIR_ABS}/dists/stable/Release"
+    exit 1
+  fi
 fi
 
 echo ""
@@ -95,12 +95,12 @@ echo ""
 
 # Build the Docker run command based on mode
 if [[ "${REPO_MODE}" == "local" ]]; then
-    # For local testing, we mount the repository and serve it via a simple HTTP server
-    # Using Python's http.server is simple and available in most containers
-    docker run --rm \
-        -v "${REPO_DIR_ABS}:/srv/repo:ro" \
-        ubuntu:24.04 \
-        bash -c '
+  # For local testing, we mount the repository and serve it via a simple HTTP server
+  # Using Python's http.server is simple and available in most containers
+  docker run --rm \
+    -v "${REPO_DIR_ABS}:/srv/repo:ro" \
+    ubuntu:24.04 \
+    bash -c '
             set -euo pipefail
 
             echo "[1/6] Setting up local repository server..."
@@ -177,10 +177,10 @@ if [[ "${REPO_MODE}" == "local" ]]; then
             echo "=== All APT repository verification tests passed ==="
         '
 else
-    # For remote testing, we use the actual URL
-    docker run --rm \
-        ubuntu:24.04 \
-        bash -c "
+  # For remote testing, we use the actual URL
+  docker run --rm \
+    ubuntu:24.04 \
+    bash -c "
             set -euo pipefail
 
             REPO_URL='${REPO_URL}'
@@ -233,7 +233,7 @@ log_info "SUCCESS: APT repository verification complete."
 echo ""
 
 if [[ "${REPO_MODE}" == "local" ]]; then
-    echo "Next steps:"
-    echo "  1. Upload the repository: ./scripts/upload-repo-cloudflare.sh --apt-only"
-    echo "  2. Test the remote repository: ./scripts/verify-apt-repo.sh https://apt.agent-harbor.com"
+  echo "Next steps:"
+  echo "  1. Upload the repository: ./scripts/upload-repo-cloudflare.sh --apt-only"
+  echo "  2. Test the remote repository: ./scripts/verify-apt-repo.sh https://apt.agent-harbor.com"
 fi

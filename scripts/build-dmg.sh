@@ -67,17 +67,17 @@ APPS_ICON_X=450
 APPS_ICON_Y=200
 
 # Color output helpers
-red()    { printf "\033[0;31m%s\033[0m\n" "$*"; }
+red() { printf "\033[0;31m%s\033[0m\n" "$*"; }
 yellow() { printf "\033[1;33m%s\033[0m\n" "$*"; }
-green()  { printf "\033[0;32m%s\033[0m\n" "$*"; }
-blue()   { printf "\033[0;34m%s\033[0m\n" "$*"; }
+green() { printf "\033[0;32m%s\033[0m\n" "$*"; }
+blue() { printf "\033[0;34m%s\033[0m\n" "$*"; }
 
 # -----------------------------------------------------------------------------
 # Usage and Argument Parsing
 # -----------------------------------------------------------------------------
 
 usage() {
-    cat <<EOF
+  cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
 Create a DMG installer from a signed AgentHarbor.app bundle.
@@ -96,37 +96,37 @@ Examples:
   # Create DMG with custom output path and signing
   $(basename "$0") --app AgentHarbor.app --output dist/AgentHarbor.dmg --sign "\$CODESIGN_IDENTITY"
 EOF
-    exit 0
+  exit 0
 }
 
 parse_args() {
-    while [[ $# -gt 0 ]]; do
-        case $1 in
-            --app)
-                APP_PATH="$2"
-                shift 2
-                ;;
-            --output)
-                OUTPUT_PATH="$2"
-                shift 2
-                ;;
-            --sign)
-                SIGN_IDENTITY="$2"
-                shift 2
-                ;;
-            --skip-background)
-                SKIP_BACKGROUND=true
-                shift
-                ;;
-            --help|-h)
-                usage
-                ;;
-            *)
-                red "Error: Unknown option $1"
-                usage
-                ;;
-        esac
-    done
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+    --app)
+      APP_PATH="$2"
+      shift 2
+      ;;
+    --output)
+      OUTPUT_PATH="$2"
+      shift 2
+      ;;
+    --sign)
+      SIGN_IDENTITY="$2"
+      shift 2
+      ;;
+    --skip-background)
+      SKIP_BACKGROUND=true
+      shift
+      ;;
+    --help | -h)
+      usage
+      ;;
+    *)
+      red "Error: Unknown option $1"
+      usage
+      ;;
+    esac
+  done
 }
 
 # -----------------------------------------------------------------------------
@@ -134,44 +134,44 @@ parse_args() {
 # -----------------------------------------------------------------------------
 
 check_platform() {
-    if [[ "$(uname -s)" != "Darwin" ]]; then
-        red "Error: This script must be run on macOS."
-        exit 1
-    fi
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    red "Error: This script must be run on macOS."
+    exit 1
+  fi
 
-    # Verify hdiutil is available
-    if ! command -v hdiutil &>/dev/null; then
-        red "Error: hdiutil not found. This script requires macOS."
-        exit 1
-    fi
+  # Verify hdiutil is available
+  if ! command -v hdiutil &>/dev/null; then
+    red "Error: hdiutil not found. This script requires macOS."
+    exit 1
+  fi
 }
 
 check_app_bundle() {
-    if [[ -z "$APP_PATH" ]]; then
-        red "Error: --app is required. Specify the path to AgentHarbor.app"
-        usage
-    fi
+  if [[ -z "$APP_PATH" ]]; then
+    red "Error: --app is required. Specify the path to AgentHarbor.app"
+    usage
+  fi
 
-    if [[ ! -d "$APP_PATH" ]]; then
-        red "Error: App bundle not found at: $APP_PATH"
-        exit 1
-    fi
+  if [[ ! -d "$APP_PATH" ]]; then
+    red "Error: App bundle not found at: $APP_PATH"
+    exit 1
+  fi
 
-    if [[ ! "$APP_PATH" =~ \.app$ ]]; then
-        red "Error: Path does not end with .app: $APP_PATH"
-        exit 1
-    fi
+  if [[ ! "$APP_PATH" =~ \.app$ ]]; then
+    red "Error: Path does not end with .app: $APP_PATH"
+    exit 1
+  fi
 
-    # Verify the bundle has the minimum required structure
-    if [[ ! -f "$APP_PATH/Contents/Info.plist" ]]; then
-        red "Error: Invalid app bundle - missing Contents/Info.plist"
-        exit 1
-    fi
+  # Verify the bundle has the minimum required structure
+  if [[ ! -f "$APP_PATH/Contents/Info.plist" ]]; then
+    red "Error: Invalid app bundle - missing Contents/Info.plist"
+    exit 1
+  fi
 
-    if [[ ! -f "$APP_PATH/Contents/MacOS/AgentHarbor" ]]; then
-        red "Error: Invalid app bundle - missing Contents/MacOS/AgentHarbor"
-        exit 1
-    fi
+  if [[ ! -f "$APP_PATH/Contents/MacOS/AgentHarbor" ]]; then
+    red "Error: Invalid app bundle - missing Contents/MacOS/AgentHarbor"
+    exit 1
+  fi
 }
 
 # -----------------------------------------------------------------------------
@@ -179,24 +179,24 @@ check_app_bundle() {
 # -----------------------------------------------------------------------------
 
 get_app_version() {
-    local info_plist="$APP_PATH/Contents/Info.plist"
-    local version
+  local info_plist="$APP_PATH/Contents/Info.plist"
+  local version
 
-    # Try to extract CFBundleShortVersionString
-    version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$info_plist" 2>/dev/null || echo "")
+  # Try to extract CFBundleShortVersionString
+  version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$info_plist" 2>/dev/null || echo "")
 
-    if [[ -z "$version" ]]; then
-        # Fall back to CFBundleVersion
-        version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$info_plist" 2>/dev/null || echo "")
-    fi
+  if [[ -z "$version" ]]; then
+    # Fall back to CFBundleVersion
+    version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$info_plist" 2>/dev/null || echo "")
+  fi
 
-    if [[ -z "$version" ]]; then
-        # Default if no version found
-        version="0.0.0"
-        yellow "Warning: Could not extract version from Info.plist, using $version"
-    fi
+  if [[ -z "$version" ]]; then
+    # Default if no version found
+    version="0.0.0"
+    yellow "Warning: Could not extract version from Info.plist, using $version"
+  fi
 
-    echo "$version"
+  echo "$version"
 }
 
 # -----------------------------------------------------------------------------
@@ -204,15 +204,15 @@ get_app_version() {
 # -----------------------------------------------------------------------------
 
 cleanup() {
-    if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
-        echo "Cleaning up temporary directory..."
-        rm -rf "$TEMP_DIR"
-    fi
+  if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
+    echo "Cleaning up temporary directory..."
+    rm -rf "$TEMP_DIR"
+  fi
 
-    # Ensure any mounted volumes are detached
-    if hdiutil info 2>/dev/null | grep -q "/Volumes/$VOLUME_NAME"; then
-        hdiutil detach "/Volumes/$VOLUME_NAME" -quiet 2>/dev/null || true
-    fi
+  # Ensure any mounted volumes are detached
+  if hdiutil info 2>/dev/null | grep -q "/Volumes/$VOLUME_NAME"; then
+    hdiutil detach "/Volumes/$VOLUME_NAME" -quiet 2>/dev/null || true
+  fi
 }
 
 trap cleanup EXIT
@@ -222,78 +222,78 @@ trap cleanup EXIT
 # -----------------------------------------------------------------------------
 
 create_dmg_staging() {
-    blue "Creating DMG staging area..."
+  blue "Creating DMG staging area..."
 
-    TEMP_DIR=$(mktemp -d)
-    STAGING_DIR="$TEMP_DIR/staging"
-    mkdir -p "$STAGING_DIR"
+  TEMP_DIR=$(mktemp -d)
+  STAGING_DIR="$TEMP_DIR/staging"
+  mkdir -p "$STAGING_DIR"
 
-    # Copy the app bundle to staging
-    echo "Copying AgentHarbor.app to staging..."
-    cp -R "$APP_PATH" "$STAGING_DIR/"
+  # Copy the app bundle to staging
+  echo "Copying AgentHarbor.app to staging..."
+  cp -R "$APP_PATH" "$STAGING_DIR/"
 
-    # Create Applications symlink for drag-and-drop installation
-    echo "Creating Applications symlink..."
-    ln -s /Applications "$STAGING_DIR/Applications"
+  # Create Applications symlink for drag-and-drop installation
+  echo "Creating Applications symlink..."
+  ln -s /Applications "$STAGING_DIR/Applications"
 
-    # Copy background image if it exists and not skipped
-    if ! $SKIP_BACKGROUND && [[ -f "$BACKGROUND_IMAGE" ]]; then
-        echo "Copying background image..."
-        mkdir -p "$STAGING_DIR/.background"
-        cp "$BACKGROUND_IMAGE" "$STAGING_DIR/.background/background.png"
-    fi
+  # Copy background image if it exists and not skipped
+  if ! $SKIP_BACKGROUND && [[ -f "$BACKGROUND_IMAGE" ]]; then
+    echo "Copying background image..."
+    mkdir -p "$STAGING_DIR/.background"
+    cp "$BACKGROUND_IMAGE" "$STAGING_DIR/.background/background.png"
+  fi
 
-    green "  Staging area ready"
+  green "  Staging area ready"
 }
 
 create_raw_dmg() {
-    blue "Creating raw DMG..."
+  blue "Creating raw DMG..."
 
-    RAW_DMG="$TEMP_DIR/AgentHarbor-raw.dmg"
+  RAW_DMG="$TEMP_DIR/AgentHarbor-raw.dmg"
 
-    # Create a read-write DMG from the staging folder
-    # We use UDRW (read-write) initially so we can customize it,
-    # then convert to UDZO (compressed, read-only) at the end
-    hdiutil create \
-        -volname "$VOLUME_NAME" \
-        -srcfolder "$STAGING_DIR" \
-        -ov \
-        -format UDRW \
-        "$RAW_DMG"
+  # Create a read-write DMG from the staging folder
+  # We use UDRW (read-write) initially so we can customize it,
+  # then convert to UDZO (compressed, read-only) at the end
+  hdiutil create \
+    -volname "$VOLUME_NAME" \
+    -srcfolder "$STAGING_DIR" \
+    -ov \
+    -format UDRW \
+    "$RAW_DMG"
 
-    green "  Raw DMG created"
+  green "  Raw DMG created"
 }
 
 apply_dmg_styling() {
-    if $SKIP_BACKGROUND; then
-        yellow "Skipping DMG styling (--skip-background)"
-        return 0
-    fi
+  if $SKIP_BACKGROUND; then
+    yellow "Skipping DMG styling (--skip-background)"
+    return 0
+  fi
 
-    blue "Applying DMG window styling..."
+  blue "Applying DMG window styling..."
 
-    # Mount the DMG
-    MOUNT_POINT="/Volumes/$VOLUME_NAME"
+  # Mount the DMG
+  MOUNT_POINT="/Volumes/$VOLUME_NAME"
 
-    # Detach any existing mount with the same name
-    if [[ -d "$MOUNT_POINT" ]]; then
-        hdiutil detach "$MOUNT_POINT" -quiet 2>/dev/null || true
-        sleep 1
-    fi
+  # Detach any existing mount with the same name
+  if [[ -d "$MOUNT_POINT" ]]; then
+    hdiutil detach "$MOUNT_POINT" -quiet 2>/dev/null || true
+    sleep 1
+  fi
 
-    # Mount the raw DMG as read-write
-    hdiutil attach "$RAW_DMG" -readwrite -noverify -noautoopen -mountpoint "$MOUNT_POINT"
+  # Mount the raw DMG as read-write
+  hdiutil attach "$RAW_DMG" -readwrite -noverify -noautoopen -mountpoint "$MOUNT_POINT"
 
-    # Allow time for the mount to stabilize
-    sleep 2
+  # Allow time for the mount to stabilize
+  sleep 2
 
-    # Apply custom window settings using AppleScript
-    # This sets the window size, icon positions, and background
-    # Note: This requires GUI access and may not work in headless CI
-    if [[ -f "$MOUNT_POINT/.background/background.png" ]]; then
-        echo "Configuring Finder window appearance..."
+  # Apply custom window settings using AppleScript
+  # This sets the window size, icon positions, and background
+  # Note: This requires GUI access and may not work in headless CI
+  if [[ -f "$MOUNT_POINT/.background/background.png" ]]; then
+    echo "Configuring Finder window appearance..."
 
-        osascript <<EOF || yellow "Warning: AppleScript styling failed (may require GUI access)"
+    osascript <<EOF || yellow "Warning: AppleScript styling failed (may require GUI access)"
 tell application "Finder"
     tell disk "$VOLUME_NAME"
         open
@@ -312,10 +312,10 @@ tell application "Finder"
     end tell
 end tell
 EOF
-    else
-        echo "No background image found, using default styling..."
+  else
+    echo "No background image found, using default styling..."
 
-        osascript <<EOF || yellow "Warning: AppleScript styling failed (may require GUI access)"
+    osascript <<EOF || yellow "Warning: AppleScript styling failed (may require GUI access)"
 tell application "Finder"
     tell disk "$VOLUME_NAME"
         open
@@ -333,55 +333,55 @@ tell application "Finder"
     end tell
 end tell
 EOF
-    fi
+  fi
 
-    # Ensure Finder updates are flushed
-    sync
-    sleep 2
+  # Ensure Finder updates are flushed
+  sync
+  sleep 2
 
-    # Detach the DMG
-    hdiutil detach "$MOUNT_POINT" -quiet
+  # Detach the DMG
+  hdiutil detach "$MOUNT_POINT" -quiet
 
-    green "  DMG styling applied"
+  green "  DMG styling applied"
 }
 
 create_final_dmg() {
-    blue "Creating final compressed DMG..."
+  blue "Creating final compressed DMG..."
 
-    # Convert to compressed read-only format
-    # UDZO = UDIF zlib-compressed image (good balance of compression and compatibility)
-    hdiutil convert "$RAW_DMG" \
-        -format UDZO \
-        -imagekey zlib-level=9 \
-        -o "$OUTPUT_PATH"
+  # Convert to compressed read-only format
+  # UDZO = UDIF zlib-compressed image (good balance of compression and compatibility)
+  hdiutil convert "$RAW_DMG" \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    -o "$OUTPUT_PATH"
 
-    # Remove the .dmg extension that hdiutil adds if OUTPUT_PATH already has it
-    if [[ "$OUTPUT_PATH" != *.dmg ]] && [[ -f "${OUTPUT_PATH}.dmg" ]]; then
-        mv "${OUTPUT_PATH}.dmg" "$OUTPUT_PATH"
-    fi
+  # Remove the .dmg extension that hdiutil adds if OUTPUT_PATH already has it
+  if [[ "$OUTPUT_PATH" != *.dmg ]] && [[ -f "${OUTPUT_PATH}.dmg" ]]; then
+    mv "${OUTPUT_PATH}.dmg" "$OUTPUT_PATH"
+  fi
 
-    green "  Final DMG created: $OUTPUT_PATH"
+  green "  Final DMG created: $OUTPUT_PATH"
 }
 
 sign_dmg() {
-    if [[ -z "$SIGN_IDENTITY" ]]; then
-        yellow "Skipping DMG signing (no identity specified)"
-        return 0
-    fi
+  if [[ -z "$SIGN_IDENTITY" ]]; then
+    yellow "Skipping DMG signing (no identity specified)"
+    return 0
+  fi
 
-    blue "Signing DMG..."
+  blue "Signing DMG..."
 
-    codesign --sign "$SIGN_IDENTITY" \
-        --timestamp \
-        "$OUTPUT_PATH"
+  codesign --sign "$SIGN_IDENTITY" \
+    --timestamp \
+    "$OUTPUT_PATH"
 
-    # Verify signature
-    if codesign -vvv "$OUTPUT_PATH" 2>&1 | grep -q "valid on disk\|satisfies"; then
-        green "  DMG signed and verified"
-    else
-        yellow "Warning: DMG signature verification returned unexpected output"
-        codesign -vvv "$OUTPUT_PATH" 2>&1 | head -5
-    fi
+  # Verify signature
+  if codesign -vvv "$OUTPUT_PATH" 2>&1 | grep -q "valid on disk\|satisfies"; then
+    green "  DMG signed and verified"
+  else
+    yellow "Warning: DMG signature verification returned unexpected output"
+    codesign -vvv "$OUTPUT_PATH" 2>&1 | head -5
+  fi
 }
 
 # -----------------------------------------------------------------------------
@@ -389,30 +389,30 @@ sign_dmg() {
 # -----------------------------------------------------------------------------
 
 print_summary() {
-    echo ""
-    green "=========================================="
-    green " DMG Creation Complete"
-    green "=========================================="
-    echo ""
-    echo "Output: $OUTPUT_PATH"
-    echo "Size:   $(du -h "$OUTPUT_PATH" | cut -f1)"
-    echo ""
+  echo ""
+  green "=========================================="
+  green " DMG Creation Complete"
+  green "=========================================="
+  echo ""
+  echo "Output: $OUTPUT_PATH"
+  echo "Size:   $(du -h "$OUTPUT_PATH" | cut -f1)"
+  echo ""
 
-    if [[ -n "$SIGN_IDENTITY" ]]; then
-        echo "Signed: Yes"
-    else
-        echo "Signed: No (use --sign to sign the DMG)"
-    fi
+  if [[ -n "$SIGN_IDENTITY" ]]; then
+    echo "Signed: Yes"
+  else
+    echo "Signed: No (use --sign to sign the DMG)"
+  fi
 
-    echo ""
-    echo "To test:"
-    echo "  1. Open the DMG: open '$OUTPUT_PATH'"
-    echo "  2. Drag AgentHarbor.app to Applications"
-    echo "  3. Launch from Applications"
-    echo ""
-    echo "To verify:"
-    echo "  ./scripts/verify-dmg.sh '$OUTPUT_PATH'"
-    echo ""
+  echo ""
+  echo "To test:"
+  echo "  1. Open the DMG: open '$OUTPUT_PATH'"
+  echo "  2. Drag AgentHarbor.app to Applications"
+  echo "  3. Launch from Applications"
+  echo ""
+  echo "To verify:"
+  echo "  ./scripts/verify-dmg.sh '$OUTPUT_PATH'"
+  echo ""
 }
 
 # -----------------------------------------------------------------------------
@@ -420,40 +420,40 @@ print_summary() {
 # -----------------------------------------------------------------------------
 
 main() {
-    echo ""
-    blue "macOS DMG Creation Script"
-    blue "========================="
-    echo ""
+  echo ""
+  blue "macOS DMG Creation Script"
+  blue "========================="
+  echo ""
 
-    # Parse command-line arguments
-    parse_args "$@"
+  # Parse command-line arguments
+  parse_args "$@"
 
-    # Perform pre-flight checks
-    check_platform
-    check_app_bundle
+  # Perform pre-flight checks
+  check_platform
+  check_app_bundle
 
-    # Extract version and set default output path
-    APP_VERSION=$(get_app_version)
-    if [[ -z "$OUTPUT_PATH" ]]; then
-        OUTPUT_PATH="AgentHarbor-${APP_VERSION}.dmg"
-    fi
+  # Extract version and set default output path
+  APP_VERSION=$(get_app_version)
+  if [[ -z "$OUTPUT_PATH" ]]; then
+    OUTPUT_PATH="AgentHarbor-${APP_VERSION}.dmg"
+  fi
 
-    echo "Configuration:"
-    echo "  App bundle:    $APP_PATH"
-    echo "  Version:       $APP_VERSION"
-    echo "  Output:        $OUTPUT_PATH"
-    echo "  Sign identity: ${SIGN_IDENTITY:-(none)}"
-    echo ""
+  echo "Configuration:"
+  echo "  App bundle:    $APP_PATH"
+  echo "  Version:       $APP_VERSION"
+  echo "  Output:        $OUTPUT_PATH"
+  echo "  Sign identity: ${SIGN_IDENTITY:-(none)}"
+  echo ""
 
-    # Execute DMG creation steps
-    create_dmg_staging
-    create_raw_dmg
-    apply_dmg_styling
-    create_final_dmg
-    sign_dmg
+  # Execute DMG creation steps
+  create_dmg_staging
+  create_raw_dmg
+  apply_dmg_styling
+  create_final_dmg
+  sign_dmg
 
-    # Print summary
-    print_summary
+  # Print summary
+  print_summary
 }
 
 # Run main with all arguments

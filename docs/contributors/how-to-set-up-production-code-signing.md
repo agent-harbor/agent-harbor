@@ -376,6 +376,7 @@ just verify-macos-signing-local AgentHarbor.app
 ```
 
 The verification script (`scripts/verify-macos-signing.sh`) checks:
+
 - Code signature validity (`codesign --verify`)
 - Notarization ticket stapling (`stapler validate`)
 - Gatekeeper acceptance (`spctl --assess`)

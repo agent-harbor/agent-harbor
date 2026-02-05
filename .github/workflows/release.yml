@@ -603,7 +603,16 @@ jobs:
   # --------------------------------------------------------------------------
   publish:
     name: Publish GitHub Release
-    needs: [build-linux, build-docker-amd64, build-docker-arm64, create-docker-manifest, build-macos, verify-linux-packages, build-and-upload-repos]
+    needs:
+      [
+        build-linux,
+        build-docker-amd64,
+        build-docker-arm64,
+        create-docker-manifest,
+        build-macos,
+        verify-linux-packages,
+        build-and-upload-repos,
+      ]
     if: ${{ !inputs.dry_run && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: [self-hosted, nixos, x86-64-v3]
     permissions:
