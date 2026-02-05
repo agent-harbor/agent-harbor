@@ -221,3 +221,28 @@ fn test_dashboard_paused_task_has_ready_visual_cue() {
         }
     });
 }
+
+#[test]
+fn test_dashboard_completed_task_renders_clear_action() {
+    let (mut log, log_path) = common::create_test_log("dashboard_clear_action");
+    let settings = make_settings();
+    settings.bind(move || {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+
+        vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Completed)))];
+
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        let ascii = render_dashboard(&mut vm, 80, 24, &theme);
+        let _ = writeln!(log, "{}", ascii);
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        let result = std::panic::catch_unwind(|| {
+            insta::assert_snapshot!(ascii);
+        });
+        if result.is_err() {
+            panic!("dashboard snapshot mismatch (log: {})", log_hint);
+        }
+    });
+}
