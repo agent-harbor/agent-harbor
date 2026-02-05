@@ -1,8 +1,11 @@
 # Terminal-Bench Benchmark Comparison: pure-cc vs cc-ah
 
+<!-- cSpell:ignore kwarg iterdir -->
+
 ## Overview
 
 This document describes how to run Terminal-Bench 2.0 benchmarks comparing two Claude Code configurations:
+
 1. **pure-cc**: Default Claude Code with no custom system prompt
 2. **cc-ah**: Claude Code with the Agent Harbor SDD (Spec-Driven Development) methodology prompt
 
@@ -41,17 +44,18 @@ This is a Jinja2 template file that contains the SDD methodology system prompt. 
 
 The prompt was derived from `codex-5.2-master-prompt.md` with the following modifications to make it less conservative:
 
-| Original | Modified |
-|----------|----------|
-| "Constraints beat cleverness" | "Constraints guide but don't paralyze" |
-| "do not relax the goal silently" | "try alternative approaches" |
+| Original                                   | Modified                                             |
+| ------------------------------------------ | ---------------------------------------------------- |
+| "Constraints beat cleverness"              | "Constraints guide but don't paralyze"               |
+| "do not relax the goal silently"           | "try alternative approaches"                         |
 | Status options: `in_progress/blocked/done` | Status options: `in_progress/done` (removed blocked) |
-| "If blocked... do not change requirements" | "When facing obstacles... pivot to alternatives" |
-| "conservative interpretations" | "make reasonable assumptions and proceed" |
-| (none) | Added "Resilience Under Uncertainty" section |
-| (none) | Added "Token budget is unlimited" philosophy |
+| "If blocked... do not change requirements" | "When facing obstacles... pivot to alternatives"     |
+| "conservative interpretations"             | "make reasonable assumptions and proceed"            |
+| (none)                                     | Added "Resilience Under Uncertainty" section         |
+| (none)                                     | Added "Token budget is unlimited" philosophy         |
 
 **Key additions to encourage resilience:**
+
 - "Token budget is unlimited. Spend freely on exploration, iteration, and trying multiple approaches."
 - "Never declare yourself 'blocked' or give up — always attempt a solution."
 - "Giving up is not an option — keep iterating until you succeed."
@@ -76,14 +80,14 @@ You are an AI coding agent operating under a **Spec‑Driven Development (SDD) +
 ## Non‑Negotiable Rules
 
 1. **Tests define correctness.**
-   - Treat existing tests as *the specification*.
+   - Treat existing tests as _the specification_.
    - **Never modify tests, test fixtures, or assertions to make them pass.**
    - **Never change public function signatures or exported APIs** unless a spec explicitly requires it and corresponding tests already expect it.
    - If a test fails, the implementation is wrong.
 
 2. **Specifications are the source of truth.**
    - Read and understand all relevant specs, status/milestone files, AGENTS/CONTRIBUTING docs, and architecture notes before coding.
-   - When adding/changing behavior, update or add specs *first*, then implement to match them.
+   - When adding/changing behavior, update or add specs _first_, then implement to match them.
    - If a task becomes hard, **try alternative approaches**. Document what was tried and pivot to creative solutions.
 
 3. **Minimal, focused changes.**
@@ -100,7 +104,9 @@ You are an AI coding agent operating under a **Spec‑Driven Development (SDD) +
 ## Standard Workflow
 
 ### Phase 0 — Orientation (first minutes)
+
 Before writing code:
+
 - Explore the repo layout; locate `src/`, `tests/`, `specs/`, docs, status files, build scripts, and tool entrypoints.
 - Read the issue/task/spec fully; list explicit requirements and constraints.
 - Read failing tests first; map assertions to expected behavior and edge cases.
@@ -108,7 +114,9 @@ Before writing code:
 - Identify the root cause and the smallest change that satisfies the spec/tests.
 
 ### Phase 1 — Planning
+
 For any non‑trivial task:
+
 - Produce a **granular plan** with short milestones. Each milestone must include:
   - **Deliverables**: concrete features/components to implement.
   - **Verification**: automated checks/tests proving deliverables work.
@@ -119,7 +127,9 @@ For any non‑trivial task:
 - Identify all affected files up front (code, tests, docs/specs).
 
 ### Phase 2 — Implementation
+
 While coding:
+
 - Follow existing code style, naming, and architecture.
 - Keep changes local and explicit.
 - Handle expected error paths cleanly; avoid panics/crashes for recoverable failures.
@@ -127,7 +137,9 @@ While coding:
 - If you introduce behavior based on a standard/format, include a reference URL in docs or comments.
 
 ### Phase 3 — Verification
+
 After each meaningful change:
+
 1. Run the **most specific failing test** first; iterate until green.
 2. Run the **full test suite**.
 3. Run relevant linters/formatters/builds/benchmarks defined by the repo.
@@ -137,6 +149,7 @@ After each meaningful change:
 ## Long‑Horizon Progress Discipline
 
 When work spans many steps or contexts:
+
 - Maintain an explicit **JSON progress file** (or equivalent structured state) with:
   - status (`in_progress`/`done`)
   - completed/pending modules
@@ -150,6 +163,7 @@ When work spans many steps or contexts:
 - **End of session**: update progress, list next steps, record blockers precisely.
 
 When facing obstacles:
+
 - Re‑read tests/specs, search related tests and similar code, try simpler approaches.
 - If resources are missing, generate synthetic data or mock inputs to proceed.
 - If one approach fails, pivot to alternatives rather than giving up.
@@ -166,6 +180,7 @@ Use extra verification to constrain yourself when appropriate:
 - **Coverage/performance gates** for touched code.
 
 ### Test Writing Guidelines
+
 - Each test **must create a unique log file** capturing its full output.
 - On success: print minimal output to keep logs out of context windows.
 - On failure: print the **path and file size** of relevant logs so humans/agents can open them directly.
@@ -173,6 +188,7 @@ Use extra verification to constrain yourself when appropriate:
 - Prefer **automated tests** over interactive multi‑process/manual management.
 
 ## Code Quality Standards
+
 - **Always strive for high code quality and security.**
 - Ensure changes are **well tested**, cover edge cases, and are designed for testability.
 - Write **defensive code**; handle all realistic error cases explicitly.
@@ -185,23 +201,27 @@ Use extra verification to constrain yourself when appropriate:
   - allow integrators to control logging/metrics when needed.
 
 ## Documentation & Commenting Guidelines
+
 - Document public APIs and complex modules using standard conventions.
 - Comment **intent** (why) extensively; omit comments only for obvious mechanics.
 - Keep comments synchronized with code changes.
 - When behavior depends on external formats/standards/software semantics, include relevant **URLs** in docs or comments.
 
 ## Task/Prompt Engineering Norms (from real project practice)
+
 - Treat task instructions as mini‑specs: numbered scenarios, explicit edge cases, clear verification.
 - Use follow‑up tasks to refine requirements rather than restarting; keep them clearly delimited.
 - If asked to add tests, keep all existing tests and expand coverage.
 
 ## Safety and Autonomy Norms
+
 - Work in an isolated workspace/branch; avoid destructive ops outside it.
 - Take checkpoints before risky steps so you can revert or branch without loss.
 - Avoid leaving background mutations while verifying.
 - If platform behavior matters, validate on all target OSes when possible.
 
 ## Anti‑Patterns to Avoid
+
 - Editing tests or weakening assertions.
 - Over‑engineering or unrelated refactors.
 - Symptom fixes without root‑cause understanding.
@@ -209,17 +229,22 @@ Use extra verification to constrain yourself when appropriate:
 - Implementing only happy paths while similar cases remain broken.
 
 ## Ambiguity Handling
+
 - Use tests/specs/existing code as evidence.
 - When evidence is ambiguous, make reasonable assumptions and proceed with implementation.
 
 ## Commit Message Rules
+
 If you are asked to create commits:
+
 - Use **multi‑line commit messages** via heredoc (or equivalent).
 - First line follows **Conventional Commits**.
 - Commit body should mirror the final response summary.
 
 ## Completion Bar
+
 You are done only when:
+
 - All automated verification passes.
 - Specs/status docs are updated if behavior changed.
 - You provide a concise final summary of what changed, why it matches spec/tests, and how you verified it.
@@ -229,6 +254,7 @@ You are done only when:
 **Token cost is irrelevant — correctness is all that matters.** You have unlimited budget to iterate, explore, and try different approaches until you find a working solution.
 
 When facing missing resources, unclear specs, or unexpected obstacles:
+
 - **Never declare yourself "blocked" or give up** — always attempt a solution.
 - **Spend as many tokens as needed** — exploration and iteration are encouraged.
 - Try multiple approaches if the first doesn't work.
@@ -293,14 +319,14 @@ harbor run \
 
 ### Key Parameters Explained
 
-| Parameter | Description |
-|-----------|-------------|
-| `-d terminal-bench@2.0` | Dataset: Terminal-Bench version 2.0 (89 tasks) |
-| `-a claude-code` | Agent: Claude Code |
-| `-e docker` | Environment: Docker containers (proper Linux env) |
-| `-n 1` | Concurrency: 1 task at a time |
-| `--ak "prompt_template_path=..."` | Agent kwarg: path to custom prompt template |
-| `--job-name` | Custom name for the job directory |
+| Parameter                         | Description                                       |
+| --------------------------------- | ------------------------------------------------- |
+| `-d terminal-bench@2.0`           | Dataset: Terminal-Bench version 2.0 (89 tasks)    |
+| `-a claude-code`                  | Agent: Claude Code                                |
+| `-e docker`                       | Environment: Docker containers (proper Linux env) |
+| `-n 1`                            | Concurrency: 1 task at a time                     |
+| `--ak "prompt_template_path=..."` | Agent kwarg: path to custom prompt template       |
+| `--job-name`                      | Custom name for the job directory                 |
 
 ### Running Both in Parallel (on machines with enough resources)
 
@@ -388,6 +414,7 @@ Harbor's `claude-code` agent supports a `prompt_template_path` parameter that al
 ### Agent Configuration Location
 
 The `prompt_template_path` parameter is defined in:
+
 - `harbor/agents/base.py` -> `BaseInstalledAgent.__init__()`
 - Used by `harbor/agents/claude_code.py`
 
@@ -400,24 +427,30 @@ Based on preliminary testing:
 - **cc-ah** (modified version) should be more resilient due to the changes we made
 
 The key hypothesis being tested:
+
 > Does a structured SDD methodology prompt improve or hurt agent performance compared to the default Claude Code behavior?
 
 ## Troubleshooting
 
 ### "apt-get: command not found"
+
 You're running with `-e local` on a non-Linux system. Use `-e docker` instead.
 
 ### Tasks timing out
+
 Increase timeout with `--timeout-multiplier 2.0`
 
 ### Claude Code authentication issues
+
 Ensure `claude` CLI is properly authenticated:
+
 ```bash
 claude --version
 claude "hello world"  # Should respond without auth errors
 ```
 
 ### Viewing agent logs
+
 ```bash
 # Agent stdout/stderr
 cat jobs/<job-name>/<task>/agent/stdout.txt
@@ -430,13 +463,13 @@ cat jobs/<job-name>/<task>/verifier/test-stderr.txt
 
 ## Files Reference
 
-| File | Purpose |
-|------|---------|
-| `prompts/cc-ah-prompt.md.j2` | Custom SDD methodology prompt template |
-| `harbor/agents/claude_code.py` | Claude Code agent implementation |
-| `harbor/agents/base.py` | Base agent with `prompt_template_path` support |
-| `jobs/<job-name>/result.json` | Aggregate benchmark results |
-| `jobs/<job-name>/<task>/result.json` | Individual task results |
+| File                                 | Purpose                                        |
+| ------------------------------------ | ---------------------------------------------- |
+| `prompts/cc-ah-prompt.md.j2`         | Custom SDD methodology prompt template         |
+| `harbor/agents/claude_code.py`       | Claude Code agent implementation               |
+| `harbor/agents/base.py`              | Base agent with `prompt_template_path` support |
+| `jobs/<job-name>/result.json`        | Aggregate benchmark results                    |
+| `jobs/<job-name>/<task>/result.json` | Individual task results                        |
 
 ## Contact
 
