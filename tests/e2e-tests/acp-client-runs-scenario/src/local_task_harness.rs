@@ -445,7 +445,7 @@ impl LocalTaskHarness {
             SessionEvent::CommandStart { .. } => None,
             SessionEvent::CommandChunk { .. } => None,
             SessionEvent::CommandEnd { .. } => None,
-SessionEvent::FileWrite { .. } => None,
+            SessionEvent::FileWrite { .. } => None,
             // Agent messages from PTY stream processing
             SessionEvent::AgentMessage {
                 content,

@@ -497,7 +497,7 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::WorkspacePrepared { ts, .. } => {
                             ts.timestamp() as u64
                         }
-ah_core::SessionEvent::FileWrite { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::FileWrite { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::AgentMessage { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::Plan { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::TurnComplete { ts, .. } => ts.timestamp() as u64,
@@ -793,7 +793,7 @@ ah_core::SessionEvent::FileWrite { ts, .. } => ts.timestamp() as u64,
                                 timestamp,
                             )
                         }
-ah_core::SessionEvent::FileWrite {
+                        ah_core::SessionEvent::FileWrite {
                             execution_id,
                             file_path,
                             bytes_written,
