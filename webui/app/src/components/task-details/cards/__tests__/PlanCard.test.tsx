@@ -1,0 +1,644 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * M0.6: PlanCard Component Tests
+ *
+ * Comprehensive test suite for the PlanCard component covering:
+ * - Status icons display (pending, in_progress, completed)
+ * - Status colors and styling
+ * - Priority emphasis
+ * - Progress bar
+ * - Update badge
+ * - Copy functionality
+ * - Dimmed styling
+ */
+
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
+
+import { PlanCard, type PlanEntry } from '../PlanCard';
+
+describe('M0.6: PlanCard Component Tests', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  describe('Basic Rendering', () => {
+    it('renders plan entries', () => {
+      const entries: PlanEntry[] = [
+        { content: 'First task', status: 'pending' },
+        { content: 'Second task', status: 'in_progress' },
+        { content: 'Third task', status: 'completed' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const card = screen.getByTestId('activity-card');
+      expect(card).toBeTruthy();
+
+      expect(screen.getByTestId('plan-entry-0')).toBeTruthy();
+      expect(screen.getByTestId('plan-entry-1')).toBeTruthy();
+      expect(screen.getByTestId('plan-entry-2')).toBeTruthy();
+    });
+
+    it('renders empty state when no entries', () => {
+      render(() => (
+        <PlanCard
+          entries={[]}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const emptyState = screen.getByTestId('plan-empty-state');
+      expect(emptyState).toBeTruthy();
+      expect(emptyState.textContent).toContain('No plan items');
+    });
+
+    it('applies dimmed styling when isDimmed is true', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Test task', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+          isDimmed={true}
+        />
+      ));
+
+      const card = screen.getByTestId('activity-card');
+      expect(card.classList.contains('opacity-50')).toBe(true);
+    });
+  });
+
+  describe('Status Icons', () => {
+    it('shows empty circle for pending status', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Pending task', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const icon = screen.getByTestId('plan-entry-icon-0');
+      expect(icon.textContent).toBe('○');
+    });
+
+    it('shows filled circle for in_progress status', () => {
+      const entries: PlanEntry[] = [
+        { content: 'In progress task', status: 'in_progress' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const icon = screen.getByTestId('plan-entry-icon-0');
+      expect(icon.textContent).toBe('●');
+    });
+
+    it('shows checkmark for completed status', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Completed task', status: 'completed' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const icon = screen.getByTestId('plan-entry-icon-0');
+      expect(icon.textContent).toBe('✓');
+    });
+  });
+
+  describe('Status Colors', () => {
+    it('applies gray color for pending status', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Pending task', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const icon = screen.getByTestId('plan-entry-icon-0');
+      expect(icon.classList.contains('text-gray-500')).toBe(true);
+    });
+
+    it('applies cyan color for in_progress status', () => {
+      const entries: PlanEntry[] = [
+        { content: 'In progress task', status: 'in_progress' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const icon = screen.getByTestId('plan-entry-icon-0');
+      expect(icon.classList.contains('text-cyan-400')).toBe(true);
+    });
+
+    it('applies green color for completed status', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Completed task', status: 'completed' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const icon = screen.getByTestId('plan-entry-icon-0');
+      expect(icon.classList.contains('text-green-400')).toBe(true);
+    });
+  });
+
+  describe('In Progress Styling', () => {
+    it('has bold styling for in_progress items', () => {
+      const entries: PlanEntry[] = [
+        { content: 'In progress task', status: 'in_progress' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const icon = screen.getByTestId('plan-entry-icon-0');
+      expect(icon.classList.contains('font-bold')).toBe(true);
+    });
+
+    it('has pulse animation for in_progress items', () => {
+      const entries: PlanEntry[] = [
+        { content: 'In progress task', status: 'in_progress' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const icon = screen.getByTestId('plan-entry-icon-0');
+      expect(icon.classList.contains('animate-pulse')).toBe(true);
+    });
+
+    it('shows "Active" badge for in_progress items', () => {
+      const entries: PlanEntry[] = [
+        { content: 'In progress task', status: 'in_progress' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const badge = screen.getByTestId('plan-entry-active-badge-0');
+      expect(badge).toBeTruthy();
+      expect(badge.textContent).toBe('Active');
+    });
+
+    it('does not show "Active" badge for non-in_progress items', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Pending task', status: 'pending' },
+        { content: 'Completed task', status: 'completed' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      expect(screen.queryByTestId('plan-entry-active-badge-0')).toBeFalsy();
+      expect(screen.queryByTestId('plan-entry-active-badge-1')).toBeFalsy();
+    });
+  });
+
+  describe('Completed Styling', () => {
+    it('applies strikethrough for completed items', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Completed task', status: 'completed' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const content = screen.getByTestId('plan-entry-content-0');
+      expect(content.classList.contains('line-through')).toBe(true);
+    });
+
+    it('applies muted color for completed items', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Completed task', status: 'completed' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const content = screen.getByTestId('plan-entry-content-0');
+      expect(content.classList.contains('text-gray-500')).toBe(true);
+    });
+  });
+
+  describe('Priority Display', () => {
+    it('shows priority indicator for high priority', () => {
+      const entries: PlanEntry[] = [
+        { content: 'High priority task', status: 'pending', priority: 'high' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const indicator = screen.getByTestId('plan-entry-priority-0');
+      expect(indicator).toBeTruthy();
+      expect(indicator.textContent).toBe('!');
+    });
+
+    it('does not show priority indicator for medium/low priority', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Medium priority task', status: 'pending', priority: 'medium' },
+        { content: 'Low priority task', status: 'pending', priority: 'low' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      expect(screen.queryByTestId('plan-entry-priority-0')).toBeFalsy();
+      expect(screen.queryByTestId('plan-entry-priority-1')).toBeFalsy();
+    });
+
+    it('applies special background for high priority items', () => {
+      const entries: PlanEntry[] = [
+        { content: 'High priority task', status: 'pending', priority: 'high' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const entry = screen.getByTestId('plan-entry-0');
+      expect(entry.classList.contains('bg-yellow-950/30')).toBe(true);
+    });
+
+    it('does not show priority indicator for completed high priority items', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Completed high priority', status: 'completed', priority: 'high' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      expect(screen.queryByTestId('plan-entry-priority-0')).toBeFalsy();
+    });
+  });
+
+  describe('Progress Bar', () => {
+    it('shows progress bar when there are entries', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'completed' },
+        { content: 'Task 2', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const progress = screen.getByTestId('plan-progress');
+      expect(progress).toBeTruthy();
+    });
+
+    it('does not show progress bar when no entries', () => {
+      render(() => (
+        <PlanCard
+          entries={[]}
+          timestamp="10:30:00"
+        />
+      ));
+
+      expect(screen.queryByTestId('plan-progress')).toBeFalsy();
+    });
+
+    it('shows correct progress count', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'completed' },
+        { content: 'Task 2', status: 'completed' },
+        { content: 'Task 3', status: 'pending' },
+        { content: 'Task 4', status: 'in_progress' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const progress = screen.getByTestId('plan-progress');
+      expect(progress.textContent).toContain('2/4');
+      expect(progress.textContent).toContain('50%');
+    });
+
+    it('shows 100% when all completed', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'completed' },
+        { content: 'Task 2', status: 'completed' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const progress = screen.getByTestId('plan-progress');
+      expect(progress.textContent).toContain('100%');
+    });
+
+    it('progress bar has green color when 100%', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'completed' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const fill = screen.getByTestId('progress-bar-fill');
+      expect(fill.classList.contains('bg-green-500')).toBe(true);
+    });
+
+    it('progress bar has cyan color when not 100%', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'completed' },
+        { content: 'Task 2', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const fill = screen.getByTestId('progress-bar-fill');
+      expect(fill.classList.contains('bg-cyan-500')).toBe(true);
+    });
+  });
+
+  describe('Update Badge', () => {
+    it('shows update badge when isUpdate is true', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          isUpdate={true}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const badge = screen.getByTestId('plan-update-badge');
+      expect(badge).toBeTruthy();
+      expect(badge.textContent).toContain('Plan updated');
+    });
+
+    it('does not show update badge when isUpdate is false', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          isUpdate={false}
+          timestamp="10:30:00"
+        />
+      ));
+
+      expect(screen.queryByTestId('plan-update-badge')).toBeFalsy();
+    });
+
+    it('shows "Plan Updated" title when isUpdate is true', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          isUpdate={true}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const title = screen.getByTestId('card-title');
+      expect(title.textContent).toBe('Plan Updated');
+    });
+
+    it('shows "Agent Plan" title when isUpdate is false', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          isUpdate={false}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const title = screen.getByTestId('card-title');
+      expect(title.textContent).toBe('Agent Plan');
+    });
+  });
+
+  describe('Copy Functionality', () => {
+    it('copies entries in checkbox format', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.assign(navigator, {
+        clipboard: { writeText },
+      });
+
+      const entries: PlanEntry[] = [
+        { content: 'Completed task', status: 'completed' },
+        { content: 'Pending task', status: 'pending' },
+        { content: 'High priority task', status: 'pending', priority: 'high' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const copyButton = screen.getByTestId('card-copy-button');
+      await fireEvent.click(copyButton);
+
+      expect(writeText).toHaveBeenCalled();
+      const copiedText = writeText.mock.calls[0]?.[0] as string;
+      expect(copiedText).toContain('[x] Completed task');
+      expect(copiedText).toContain('[ ] Pending task');
+      expect(copiedText).toContain('[ ] High priority task (!)');
+    });
+  });
+
+  describe('Data Attributes', () => {
+    it('sets data-status attribute on entries', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Pending task', status: 'pending' },
+        { content: 'In progress task', status: 'in_progress' },
+        { content: 'Completed task', status: 'completed' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      expect(screen.getByTestId('plan-entry-0').getAttribute('data-status')).toBe('pending');
+      expect(screen.getByTestId('plan-entry-1').getAttribute('data-status')).toBe('in_progress');
+      expect(screen.getByTestId('plan-entry-2').getAttribute('data-status')).toBe('completed');
+    });
+
+    it('sets data-priority attribute on entries', () => {
+      const entries: PlanEntry[] = [
+        { content: 'High priority', status: 'pending', priority: 'high' },
+        { content: 'No priority', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      expect(screen.getByTestId('plan-entry-0').getAttribute('data-priority')).toBe('high');
+      expect(screen.getByTestId('plan-entry-1').getAttribute('data-priority')).toBeNull();
+    });
+  });
+
+  describe('Styling', () => {
+    it('applies Agent Harbor design system colors', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const card = screen.getByTestId('activity-card');
+      expect(card.classList.contains('bg-gray-900')).toBe(true);
+    });
+  });
+
+  describe('Accessibility', () => {
+    it('has proper card aria-label', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const card = screen.getByTestId('activity-card');
+      expect(card.getAttribute('aria-label')).toContain('plan');
+    });
+
+    it('progress bar has proper ARIA attributes', () => {
+      const entries: PlanEntry[] = [
+        { content: 'Task 1', status: 'completed' },
+        { content: 'Task 2', status: 'pending' },
+      ];
+
+      render(() => (
+        <PlanCard
+          entries={entries}
+          timestamp="10:30:00"
+        />
+      ));
+
+      const fill = screen.getByTestId('progress-bar-fill');
+      expect(fill.getAttribute('role')).toBe('progressbar');
+      expect(fill.getAttribute('aria-valuenow')).toBe('1');
+      expect(fill.getAttribute('aria-valuemin')).toBe('0');
+      expect(fill.getAttribute('aria-valuemax')).toBe('2');
+    });
+  });
+});
