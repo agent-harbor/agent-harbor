@@ -160,6 +160,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         },
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
+        token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
     }
 }
 
@@ -210,6 +211,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         },
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
+        token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
     }
 }
 

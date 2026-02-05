@@ -390,6 +390,11 @@ pub struct TaskExecutionViewModel {
     pub card_type: TaskCardType, // Active, Completed, or Merged
     pub focus_element: TaskExecutionFocusState, // Current focus within this card
     pub needs_redraw: bool,      // Flag indicating if the task card needs to be redrawn
+    /// Token usage tracking for this task's session.
+    ///
+    /// Accumulates input/output tokens from TurnComplete events to display
+    /// context usage percentage in the footer.
+    pub token_usage: crate::view_model::token_usage::TokenUsageVM,
 }
 
 impl TaskExecutionViewModel {
@@ -400,6 +405,22 @@ impl TaskExecutionViewModel {
             "Processing task event directly on active task {}: {:?}",
             self.id, event
         );
+
+        // Handle TurnComplete events to accumulate token usage
+        if let SessionEvent::TurnComplete {
+            input_tokens,
+            output_tokens,
+            ..
+        } = &event
+        {
+            debug!(
+                "Accumulating token usage for task {}: input={}, output={}",
+                self.id, input_tokens, output_tokens
+            );
+            self.token_usage
+                .handle_turn_complete(*input_tokens, *output_tokens);
+            self.needs_redraw = true;
+        }
 
         // Handle workspace preparation event to store working directory
         if let SessionEvent::WorkspacePrepared { working_dir, .. } = &event {

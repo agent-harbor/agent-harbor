@@ -282,6 +282,7 @@ mod keyboard {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
             },
         )));
 
@@ -355,6 +356,7 @@ mod keyboard {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
             },
         )));
 
@@ -912,6 +914,7 @@ mod keyboard {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
             },
         )));
 
@@ -1113,6 +1116,7 @@ mod keyboard {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
             },
         )));
 
@@ -2002,6 +2006,7 @@ mod mouse {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
             },
         )));
 
@@ -2459,6 +2464,7 @@ mod mouse {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
             },
         )));
 
@@ -3658,6 +3664,7 @@ mod mouse {
                 },
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
             },
         )));
 
