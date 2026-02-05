@@ -59,7 +59,7 @@ use crate::settings::{KeyboardOperation, KeyboardShortcut};
 use crate::view_model::autocomplete::{AutocompleteAcceptance, InlineAutocomplete};
 use crate::view_model::input::{InputMinorMode, minor_modes};
 use crate::view_model::task_entry::{
-    CardFocusElement, DRAFT_TEXT_EDITING_MODE, KeyboardOperationResult,
+    CardFocusElement, DRAFT_TEXT_EDITING_MODE, KeyboardOperationResult, SubmissionState,
 };
 use crate::view_model::{
     AgentActivityRow, ButtonStyle, ButtonViewModel, DraftSaveState, FilterControl, ModalState,
@@ -7995,6 +7995,8 @@ pub fn create_draft_card_from_task(
         repositories_enumerator,
         branches_enumerator,
         autocomplete,
+        submission_state: SubmissionState::Idle,
+        is_agent_processing: false,
     }
 }
 
@@ -8184,6 +8186,8 @@ fn create_draft_card_view_models(
                 repositories_enumerator: None,
                 branches_enumerator: None,
                 autocomplete: panic!("This function should not be used"),
+                submission_state: SubmissionState::Idle,
+                is_agent_processing: false,
             }
         })
         .collect()

@@ -243,23 +243,80 @@ fn build_left_segments(
     (segments, repo_idx, branch_idx, model_idx)
 }
 
+/// Spinner frames for animated spinner indicator during submission.
+/// These are Unicode characters that create a spinning animation when cycled.
+const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// Get the current spinner frame based on time.
+/// Returns a single character that changes every 100ms to create animation effect.
+fn get_spinner_frame() -> char {
+    // Use current time to select a spinner frame
+    // This creates a smooth animation at ~10 FPS
+    let frame_index = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        / 100) as usize
+        % SPINNER_FRAMES.len();
+    SPINNER_FRAMES[frame_index]
+}
+
 fn build_right_segments(
     card: &TaskEntryViewModel,
     theme: &Theme,
     is_selected: bool,
 ) -> Vec<ControlSegment> {
-    let go_style = if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
-        // Use brightened version of accent color when selected (no underline)
-        Style::default().fg(brighten_color(theme.accent)).add_modifier(Modifier::BOLD)
-    } else {
-        // Non-selected state: optionally bold based on constant
-        let mut style = Style::default().fg(theme.accent);
-        if BOLD_UNSELECTED_BUTTONS {
-            style = style.add_modifier(Modifier::BOLD);
-        }
-        style
-    };
+    let mut segments = Vec::new();
 
+    // Determine whether to show GO or STOP button based on agent processing state
+    if card.is_agent_processing {
+        // Agent is processing - show STOP button with error color
+        let stop_style =
+            if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
+                // Use brightened error color when selected (STOP is red/error colored)
+                Style::default().fg(brighten_color(theme.error)).add_modifier(Modifier::BOLD)
+            } else {
+                // Non-selected state: use error color for STOP button
+                let mut style = Style::default().fg(theme.error);
+                if BOLD_UNSELECTED_BUTTONS {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                style
+            };
+        // Use black square (■) as STOP indicator, matching the running tool card pattern
+        segments.push(ControlSegment::new(" ■ STOP ", stop_style));
+    } else if card.should_show_spinner() {
+        // Submission in progress - show spinner with GO text (spinner replaces return symbol)
+        let spinner_style =
+            if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
+                Style::default().fg(brighten_color(theme.accent)).add_modifier(Modifier::BOLD)
+            } else {
+                let mut style = Style::default().fg(theme.accent);
+                if BOLD_UNSELECTED_BUTTONS {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                style
+            };
+        let spinner_char = get_spinner_frame();
+        segments.push(ControlSegment::new(format!(" {} GO ", spinner_char), spinner_style));
+    } else {
+        // Normal state - show GO button with accent color
+        let go_style =
+            if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
+                // Use brightened version of accent color when selected (no underline)
+                Style::default().fg(brighten_color(theme.accent)).add_modifier(Modifier::BOLD)
+            } else {
+                // Non-selected state: optionally bold based on constant
+                let mut style = Style::default().fg(theme.accent);
+                if BOLD_UNSELECTED_BUTTONS {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                style
+            };
+        segments.push(ControlSegment::new(" ⏎ GO ", go_style));
+    }
+
+    // OPTIONS button (always shown)
     let options_style =
         if is_selected && matches!(card.focus_element, CardFocusElement::AdvancedOptionsButton) {
             // Use brightened version of primary color when selected
@@ -272,11 +329,9 @@ fn build_right_segments(
             }
             style
         };
+    segments.push(ControlSegment::new(" ≡ OPTIONS ", options_style));
 
-    vec![
-        ControlSegment::new(" ⏎ GO ", go_style),
-        ControlSegment::new(" ≡ OPTIONS ", options_style),
-    ]
+    segments
 }
 
 /// Render a draft card using the shared floating-box treatment.
