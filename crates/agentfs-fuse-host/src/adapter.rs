@@ -12,7 +12,7 @@ compile_error!("This module requires the 'fuse' feature on Linux or macOS");
 use agentfs_core::FallocateMode;
 use agentfs_core::{
     Attributes, BranchId, FsConfig, FsCore, FsError, HandleId, LockKind, LockRange, OpenOptions,
-    ShareMode, SpecialNodeKind, error::FsResult, vfs::PID,
+    SpecialNodeKind, error::FsResult, vfs::PID,
 };
 use agentfs_proto::messages::{StatData, TimespecData};
 use crossbeam_queue::SegQueue;
@@ -2509,11 +2509,8 @@ impl AgentFsFuse {
 
         let mut options = OpenOptions::default();
 
-        // POSIX semantics allow multiple opens unless explicit locking is requested.
-        // Default to sharing read/write/delete so multiple descriptors can coexist.
-        options.share.push(ShareMode::Read);
-        options.share.push(ShareMode::Write);
-        options.share.push(ShareMode::Delete);
+        // Linux FUSE does not provide Windows-style share modes; leave the share vector empty
+        // so AgentFS core treats the handle as sharing all access types (see share_allows()).
 
         // Access mode
         if flags & O_RDWR != 0 {
