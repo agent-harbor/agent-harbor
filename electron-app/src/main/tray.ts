@@ -1,0 +1,561 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * System Tray Integration for Agent Harbor Electron App (M5)
+ *
+ * This module provides system tray functionality including:
+ * - Tray icon that appears when the app is running
+ * - Context menu with Show Window, Start/Stop WebUI, Quit options
+ * - Dynamic icon updates based on WebUI status (ready/stopped/error)
+ * - Click-to-show/focus main window behavior
+ *
+ * Platform considerations:
+ * - macOS: Uses grayscale/template icons for proper menu bar appearance
+ * - Windows: Uses 16x16/32x32 colored icons
+ * - Linux: Uses standard PNG icons
+ *
+ * @see https://www.electronjs.org/docs/latest/api/tray
+ * @see https://www.electronjs.org/docs/latest/api/native-image
+ */
+
+import { Tray, Menu, nativeImage, app, MenuItemConstructorOptions } from 'electron';
+import { join, dirname } from 'path';
+import { fileURLToPath } from 'url';
+import { existsSync } from 'fs';
+import type { WebuiStatus } from './ah-webui-subprocess';
+
+// ES module equivalent of __dirname
+const __dirname = dirname(fileURLToPath(import.meta.url));
+
+// Module state
+let tray: Tray | null = null;
+let currentStatus: WebuiStatus = 'stopped';
+
+// Callbacks for menu actions (to be set by the main process)
+let onStartWebui: (() => Promise<void>) | null = null;
+let onStopWebui: (() => void) | null = null;
+let onShowWindow: (() => void) | null = null;
+let onQuitApp: (() => void) | null = null;
+
+/**
+ * Tray icon paths - will be populated based on platform.
+ * Icons should be:
+ * - macOS: 16x16 or 22x22 template images (grayscale with alpha)
+ * - Windows: 16x16 or 32x32 ICO or PNG
+ * - Linux: 16x16 to 48x48 PNG
+ */
+interface TrayIconPaths {
+  ready: string;
+  stopped: string;
+  error: string;
+  starting: string;
+}
+
+/**
+ * Get the path to the tray icons directory.
+ * In packaged app, icons are in resources/tray-icons/
+ * In development, they're in assets/tray-icons/
+ */
+function getTrayIconsDir(): string {
+  if (app.isPackaged) {
+    return join(process.resourcesPath, 'tray-icons');
+  }
+  // Development: relative to electron-app directory
+  // __dirname is dist-electron/main, so go up 2 levels to electron-app
+  return join(__dirname, '..', '..', 'assets', 'tray-icons');
+}
+
+/**
+ * Get platform-appropriate icon suffix.
+ * On macOS, we prefer template images for proper dark/light mode support.
+ */
+function getIconSuffix(): string {
+  if (process.platform === 'darwin') {
+    return 'Template.png'; // macOS template images are grayscale with alpha
+  }
+  return '.png';
+}
+
+/**
+ * Get the paths to all tray icons.
+ */
+function getTrayIconPaths(): TrayIconPaths {
+  const dir = getTrayIconsDir();
+  const suffix = getIconSuffix();
+
+  return {
+    ready: join(dir, `tray-ready${suffix}`),
+    stopped: join(dir, `tray-stopped${suffix}`),
+    error: join(dir, `tray-error${suffix}`),
+    starting: join(dir, `tray-starting${suffix}`),
+  };
+}
+
+/**
+ * Create a simple colored circle icon programmatically.
+ * This is used as a fallback when PNG icon files don't exist.
+ *
+ * @param color - The fill color for the circle (CSS color string)
+ * @param size - The icon size in pixels (default 16 for standard tray icon)
+ * @returns NativeImage containing the generated icon
+ *
+ * The icon is generated as a simple filled circle with:
+ * - Transparent background
+ * - Solid colored circle in the center
+ * - 1px padding around the circle for better visual appearance
+ */
+function createCircleIcon(color: string, size: number = 16): Electron.NativeImage {
+  // Create a data URL with an SVG circle
+  // This approach works cross-platform and supports transparency
+  const padding = 1;
+  const radius = (size - padding * 2) / 2;
+  const cx = size / 2;
+  const cy = size / 2;
+
+  const svg = `
+    <svg width="${size}" height="${size}" xmlns="http://www.w3.org/2000/svg">
+      <circle cx="${cx}" cy="${cy}" r="${radius}" fill="${color}"/>
+    </svg>
+  `.trim();
+
+  // Convert SVG to base64 data URL
+  const base64 = Buffer.from(svg).toString('base64');
+  const dataUrl = `data:image/svg+xml;base64,${base64}`;
+
+  return nativeImage.createFromDataURL(dataUrl);
+}
+
+/**
+ * Create a macOS-appropriate template icon.
+ * Template icons should be grayscale with alpha channel.
+ * The system will tint them appropriately for light/dark mode.
+ *
+ * @param intensity - Brightness level (0-255), where 0 is black and 255 is white
+ * @param size - The icon size in pixels
+ * @returns NativeImage containing the generated template icon
+ */
+function createTemplateIcon(intensity: number, size: number = 16): Electron.NativeImage {
+  const padding = 1;
+  const radius = (size - padding * 2) / 2;
+  const cx = size / 2;
+  const cy = size / 2;
+
+  // For template images, use grayscale colors
+  // The alpha channel determines visibility, the grayscale value determines tinting
+  const gray = Math.round(intensity);
+  const color = `rgb(${gray}, ${gray}, ${gray})`;
+
+  const svg = `
+    <svg width="${size}" height="${size}" xmlns="http://www.w3.org/2000/svg">
+      <circle cx="${cx}" cy="${cy}" r="${radius}" fill="${color}"/>
+    </svg>
+  `.trim();
+
+  const base64 = Buffer.from(svg).toString('base64');
+  const dataUrl = `data:image/svg+xml;base64,${base64}`;
+
+  const image = nativeImage.createFromDataURL(dataUrl);
+
+  // Mark as template image for macOS (affects how the system renders it)
+  image.setTemplateImage(true);
+
+  return image;
+}
+
+/**
+ * Color definitions for each WebUI status state.
+ * These colors provide clear visual feedback about the WebUI state.
+ */
+const STATUS_COLORS: Record<WebuiStatus, string> = {
+  ready: '#22c55e', // Green - running normally
+  stopped: '#6b7280', // Gray - not running
+  error: '#ef4444', // Red - error state
+  starting: '#f59e0b', // Amber - starting up
+  restarting: '#f59e0b', // Amber - restarting
+};
+
+/**
+ * Template icon intensity values for macOS.
+ * Higher values appear lighter in the menu bar.
+ */
+const STATUS_INTENSITY: Record<WebuiStatus, number> = {
+  ready: 64, // Darker (more prominent)
+  stopped: 180, // Lighter (less prominent)
+  error: 32, // Very dark (attention-grabbing)
+  starting: 128, // Medium
+  restarting: 128, // Medium
+};
+
+/**
+ * Get the appropriate icon for the given status.
+ * Tries to load from file first, falls back to programmatic generation.
+ *
+ * @param status - The WebUI status
+ * @returns NativeImage for the tray icon
+ */
+function getIconForStatus(status: WebuiStatus): Electron.NativeImage {
+  const iconPaths = getTrayIconPaths();
+
+  // Map status to icon file (restarting uses starting icon)
+  const statusKey = status === 'restarting' ? 'starting' : status;
+  const iconPath = iconPaths[statusKey];
+
+  // Try to load from file first
+  if (iconPath && existsSync(iconPath)) {
+    const icon = nativeImage.createFromPath(iconPath);
+    if (!icon.isEmpty()) {
+      // Mark as template on macOS if using template naming
+      if (process.platform === 'darwin' && iconPath.includes('Template')) {
+        icon.setTemplateImage(true);
+      }
+      return icon;
+    }
+  }
+
+  // Fall back to programmatic icon generation
+  const size = process.platform === 'darwin' ? 16 : 16;
+
+  if (process.platform === 'darwin') {
+    // Use template icons on macOS for proper menu bar integration
+    return createTemplateIcon(STATUS_INTENSITY[status], size);
+  }
+
+  // Use colored icons on Windows/Linux
+  return createCircleIcon(STATUS_COLORS[status], size);
+}
+
+/**
+ * Build the context menu for the tray icon.
+ * The menu contents change based on the current WebUI status.
+ *
+ * @param status - Current WebUI status
+ * @returns Menu to display when tray icon is right-clicked
+ */
+function buildContextMenu(status: WebuiStatus): Menu {
+  const menuItems: MenuItemConstructorOptions[] = [
+    {
+      label: 'Show Window',
+      click: () => {
+        if (onShowWindow) {
+          onShowWindow();
+        }
+      },
+    },
+    { type: 'separator' },
+  ];
+
+  // Add Start/Stop WebUI item based on current status
+  if (status === 'ready' || status === 'starting' || status === 'restarting') {
+    menuItems.push({
+      label: status === 'starting' || status === 'restarting' ? 'Starting...' : 'Stop WebUI',
+      enabled: status === 'ready', // Disable during startup/restart
+      click: () => {
+        if (onStopWebui) {
+          onStopWebui();
+        }
+      },
+    });
+  } else {
+    // stopped or error state
+    menuItems.push({
+      label: 'Start WebUI',
+      click: async () => {
+        if (onStartWebui) {
+          try {
+            await onStartWebui();
+          } catch (error) {
+            console.error('[tray] Failed to start WebUI:', error);
+          }
+        }
+      },
+    });
+  }
+
+  // Add status indicator (informational, not clickable)
+  menuItems.push({
+    label: `Status: ${getStatusLabel(status)}`,
+    enabled: false,
+  });
+
+  menuItems.push(
+    { type: 'separator' },
+    {
+      label: 'Quit',
+      accelerator: process.platform === 'darwin' ? 'Command+Q' : 'Ctrl+Q',
+      click: () => {
+        if (onQuitApp) {
+          onQuitApp();
+        } else {
+          app.quit();
+        }
+      },
+    },
+  );
+
+  return Menu.buildFromTemplate(menuItems);
+}
+
+/**
+ * Get a human-readable label for the WebUI status.
+ *
+ * @param status - The WebUI status
+ * @returns Human-readable status label
+ */
+function getStatusLabel(status: WebuiStatus): string {
+  switch (status) {
+    case 'ready':
+      return 'Running';
+    case 'stopped':
+      return 'Stopped';
+    case 'error':
+      return 'Error';
+    case 'starting':
+      return 'Starting...';
+    case 'restarting':
+      return 'Restarting...';
+    default:
+      return 'Unknown';
+  }
+}
+
+/**
+ * Get the tooltip text for the tray icon.
+ *
+ * @param status - The WebUI status
+ * @returns Tooltip string
+ */
+function getTrayTooltip(status: WebuiStatus): string {
+  return `Agent Harbor - WebUI ${getStatusLabel(status)}`;
+}
+
+/**
+ * Callback interface for tray action handlers.
+ * These are provided by the main process to connect tray actions
+ * to the appropriate application functionality.
+ */
+export interface TrayCallbacks {
+  /** Called when "Start WebUI" is clicked (or restart after error) */
+  onStartWebui: () => Promise<void>;
+  /** Called when "Stop WebUI" is clicked */
+  onStopWebui: () => void;
+  /** Called when "Show Window" is clicked or tray icon is clicked */
+  onShowWindow: () => void;
+  /** Called when "Quit" is clicked */
+  onQuitApp: () => void;
+}
+
+/**
+ * Create and initialize the system tray icon.
+ *
+ * This function:
+ * 1. Creates the tray icon with the appropriate status icon
+ * 2. Sets up the context menu
+ * 3. Configures click behavior (show/focus window)
+ * 4. Stores callback functions for menu actions
+ *
+ * @param callbacks - Object containing callback functions for tray actions
+ * @param initialStatus - Initial WebUI status (default: 'stopped')
+ * @returns The created Tray instance
+ *
+ * @example
+ * ```typescript
+ * const tray = createTray({
+ *   onStartWebui: async () => { await requestRestartAhWebui(); },
+ *   onStopWebui: () => { stopAhWebui(); },
+ *   onShowWindow: () => { mainWindow?.show(); mainWindow?.focus(); },
+ *   onQuitApp: () => { app.quit(); },
+ * });
+ * ```
+ */
+export function createTray(callbacks: TrayCallbacks, initialStatus: WebuiStatus = 'stopped'): Tray {
+  // Store callbacks for menu item handlers
+  onStartWebui = callbacks.onStartWebui;
+  onStopWebui = callbacks.onStopWebui;
+  onShowWindow = callbacks.onShowWindow;
+  onQuitApp = callbacks.onQuitApp;
+
+  // Create the tray with the initial status icon
+  const icon = getIconForStatus(initialStatus);
+  tray = new Tray(icon);
+  currentStatus = initialStatus;
+
+  // Set tooltip
+  tray.setToolTip(getTrayTooltip(initialStatus));
+
+  // Set up context menu
+  tray.setContextMenu(buildContextMenu(initialStatus));
+
+  // Handle click on tray icon (show/focus window)
+  // On macOS, single-click shows the context menu by default,
+  // but we also support double-click to show the window.
+  // On Windows/Linux, single-click typically shows the window.
+  if (process.platform === 'darwin') {
+    // macOS: double-click to show window (single-click shows menu)
+    tray.on('double-click', () => {
+      if (onShowWindow) {
+        onShowWindow();
+      }
+    });
+  } else {
+    // Windows/Linux: single-click to show window
+    tray.on('click', () => {
+      if (onShowWindow) {
+        onShowWindow();
+      }
+    });
+  }
+
+  console.log(`[tray] System tray created with status: ${initialStatus}`);
+
+  return tray;
+}
+
+/**
+ * Update the tray icon and menu based on WebUI status.
+ *
+ * This should be called whenever the WebUI status changes.
+ * It updates:
+ * - The tray icon (color/appearance based on status)
+ * - The tooltip text
+ * - The context menu (Start/Stop button state)
+ *
+ * @param status - The new WebUI status
+ */
+export function updateTrayStatus(status: WebuiStatus): void {
+  if (!tray) {
+    console.warn('[tray] Cannot update status: tray not initialized');
+    return;
+  }
+
+  // Skip if status hasn't changed
+  if (status === currentStatus) {
+    return;
+  }
+
+  currentStatus = status;
+
+  // Update icon
+  const icon = getIconForStatus(status);
+  tray.setImage(icon);
+
+  // Update tooltip
+  tray.setToolTip(getTrayTooltip(status));
+
+  // Update context menu
+  tray.setContextMenu(buildContextMenu(status));
+
+  console.log(`[tray] Status updated to: ${status}`);
+}
+
+/**
+ * Destroy the system tray icon.
+ *
+ * This should be called during app shutdown to clean up resources.
+ * After calling this, createTray() must be called again to show the tray.
+ */
+export function destroyTray(): void {
+  if (tray) {
+    tray.destroy();
+    tray = null;
+    currentStatus = 'stopped';
+    console.log('[tray] System tray destroyed');
+  }
+
+  // Clear callbacks
+  onStartWebui = null;
+  onStopWebui = null;
+  onShowWindow = null;
+  onQuitApp = null;
+}
+
+/**
+ * Get the current tray instance.
+ * This can be used for testing or advanced customization.
+ *
+ * @returns The current Tray instance, or null if not created
+ */
+export function getTray(): Tray | null {
+  return tray;
+}
+
+/**
+ * Get the current status being displayed in the tray.
+ *
+ * @returns The current WebuiStatus
+ */
+export function getCurrentTrayStatus(): WebuiStatus {
+  return currentStatus;
+}
+
+/**
+ * Check if the tray is currently active.
+ *
+ * @returns true if tray has been created and not destroyed
+ */
+export function isTrayActive(): boolean {
+  return tray !== null && !tray.isDestroyed();
+}
+
+// ============================================================================
+// Test Utilities
+// ============================================================================
+// These are exported for unit testing purposes only.
+// They allow tests to access internal state and functions.
+
+/**
+ * Internal utilities for testing purposes.
+ * DO NOT use in production code.
+ */
+export const __testUtils = {
+  /** Get icon for a specific status (for testing icon generation) */
+  getIconForStatus,
+
+  /** Build context menu for a specific status (for testing menu structure) */
+  buildContextMenu,
+
+  /** Get status label (for testing display strings) */
+  getStatusLabel,
+
+  /** Get tooltip text (for testing tooltip format) */
+  getTrayTooltip,
+
+  /** Create a colored circle icon (for testing icon generation) */
+  createCircleIcon,
+
+  /** Create a template icon (for testing macOS icons) */
+  createTemplateIcon,
+
+  /** Get tray icon paths (for testing path resolution) */
+  getTrayIconPaths,
+
+  /** Get tray icons directory (for testing path resolution) */
+  getTrayIconsDir,
+
+  /** Status colors mapping */
+  STATUS_COLORS,
+
+  /** Status intensity mapping (for macOS template icons) */
+  STATUS_INTENSITY,
+
+  /** Reset module state (for test cleanup) */
+  resetState: () => {
+    if (tray && !tray.isDestroyed()) {
+      tray.destroy();
+    }
+    tray = null;
+    currentStatus = 'stopped';
+    onStartWebui = null;
+    onStopWebui = null;
+    onShowWindow = null;
+    onQuitApp = null;
+  },
+
+  /** Get current callbacks (for testing callback registration) */
+  getCallbacks: () => ({
+    onStartWebui,
+    onStopWebui,
+    onShowWindow,
+    onQuitApp,
+  }),
+};

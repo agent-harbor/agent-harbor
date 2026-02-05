@@ -17,6 +17,7 @@ import {
   getWebuiStatus,
   requestRestartAhWebui,
 } from './ah-webui-subprocess';
+import { createTray, updateTrayStatus, destroyTray } from './tray';
 import {
   getWebuiConfig,
   getWebuiConfigValue,
@@ -653,6 +654,7 @@ ipcMain.handle('webui-restart', async () => {
 
 /**
  * Subscribe to webui status updates and forward them to all renderer windows.
+ * Also updates the system tray icon based on status.
  * This is set up once at module load time (skip in automation mode).
  */
 if (!isAutomationMode) {
@@ -663,6 +665,9 @@ if (!isAutomationMode) {
         window.webContents.send('webui-status-update', update);
       }
     }
+
+    // Update system tray icon based on status
+    updateTrayStatus(update.status);
   });
 }
 
@@ -688,6 +693,41 @@ app.whenReady().then(async () => {
   } else {
     // Normal mode: create the main window
     createMainWindow();
+
+    // Initialize system tray (M5)
+    // The tray provides quick access to show window, start/stop WebUI, and quit
+    const initialStatus = getWebuiStatus();
+    createTray(
+      {
+        onStartWebui: async () => {
+          console.log('[main] Tray: Start WebUI requested');
+          await requestRestartAhWebui();
+        },
+        onStopWebui: () => {
+          console.log('[main] Tray: Stop WebUI requested');
+          stopAhWebui();
+        },
+        onShowWindow: () => {
+          console.log('[main] Tray: Show window requested');
+          if (mainWindow) {
+            if (mainWindow.isMinimized()) {
+              mainWindow.restore();
+            }
+            mainWindow.show();
+            mainWindow.focus();
+          } else {
+            // Window was closed, recreate it
+            createMainWindow();
+          }
+        },
+        onQuitApp: () => {
+          console.log('[main] Tray: Quit requested');
+          app.quit();
+        },
+      },
+      initialStatus.status,
+    );
+    console.log('[main] System tray initialized');
 
     // Check for deep link URL in command line arguments (Windows/Linux)
     // When the app is launched fresh via a protocol URL, the URL is passed as an argument.
@@ -718,9 +758,12 @@ app.on('window-all-closed', () => {
   }
 });
 
-// Clean up ah webui subprocess before quitting
+// Clean up resources before quitting
 app.on('before-quit', () => {
-  console.log('[main] App quitting, stopping ah webui subprocess...');
+  console.log('[main] App quitting, cleaning up resources...');
+  // Destroy system tray
+  destroyTray();
+  // Stop ah webui subprocess
   stopAhWebui();
 });
 
