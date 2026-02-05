@@ -1,0 +1,61 @@
+# Minimal fleet configuration with two Linux VMs
+#
+# This is a simple configuration for testing with two Linux VMs.
+# It can be used as a starting point for more complex configurations.
+#
+# Usage:
+#   ah-fleet-orchestrator verify --config examples/fleet-two-linux-vms.toml
+#   ah-fleet-orchestrator build --config examples/fleet-two-linux-vms.toml
+
+[fleet]
+# Fleet name for identification
+name = "linux-fleet"
+
+# Run both VMs in parallel
+concurrency = 2
+
+# SSH connection timeout
+connect-timeout-secs = 30
+
+# ============================================================================
+# First Linux VM
+# ============================================================================
+
+[[vms]]
+name = "linux-primary"
+hostname = "192.168.8.75"
+username = "zahary"
+os = "linux"
+workspace = "~/workspace/agent-harbor"
+tags = ["primary"]
+
+# ============================================================================
+# Second Linux VM
+# ============================================================================
+
+[[vms]]
+name = "linux-secondary"
+hostname = "192.168.8.76"
+username = "zahary"
+os = "linux"
+workspace = "~/workspace/agent-harbor"
+tags = ["secondary"]
+
+# ============================================================================
+# Optional: Build Settings
+# ============================================================================
+
+# Uncomment to enable build logging
+# [build]
+# project-name = "agent-harbor"
+# log-dir = "./build-logs"
+
+# ============================================================================
+# Optional: Sync Settings
+# ============================================================================
+
+# Uncomment to customize sync behavior
+# [sync]
+# local-path = "."
+# sync-mode = "two-way-resolved"
+# extra-ignores = ["target/", ".git/"]

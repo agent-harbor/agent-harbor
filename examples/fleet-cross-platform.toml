@@ -1,0 +1,121 @@
+# Fleet configuration for cross-platform testing (Linux, macOS, Windows)
+#
+# This configuration is designed for a typical development setup with
+# three VMs running different operating systems. Adjust the hostnames,
+# usernames, and workspace paths to match your environment.
+#
+# Usage:
+#   ah-fleet-orchestrator verify --config examples/fleet-cross-platform.toml
+#   ah-fleet-orchestrator full --config examples/fleet-cross-platform.toml
+
+[fleet]
+# Fleet name used for identification in logs and results
+name = "cross-platform-fleet"
+
+# Maximum number of VMs to process in parallel (0 = unlimited)
+# Set to 3 to process all VMs simultaneously
+concurrency = 3
+
+# SSH connection timeout in seconds
+connect-timeout-secs = 30
+
+# Provisioning timeout per VM (10 minutes)
+provision-timeout-secs = 600
+
+# Sync timeout in seconds (2 minutes)
+sync-timeout-secs = 120
+
+# Build timeout per VM (10 minutes)
+build-timeout-secs = 600
+
+# ============================================================================
+# Linux VM Configuration
+# ============================================================================
+# This VM runs Ubuntu on a local network. Nix is installed via the
+# Determinate Systems installer.
+
+[[vms]]
+name = "vm-macbook-ubuntu"
+hostname = "192.168.8.75"
+username = "zahary"
+port = 22
+os = "linux"
+workspace = "~/workspace/agent-harbor"
+tags = ["linux", "primary", "build"]
+
+# Optional: Build overrides for Linux-specific settings
+# [vms.build-overrides]
+# env = { CARGO_TARGET_DIR = "/tmp/cargo-target" }
+
+# ============================================================================
+# macOS VM Configuration
+# ============================================================================
+# This VM runs macOS (typically via Parallels or VMware on a Mac host).
+# Nix is installed with the Determinate installer, which handles macOS
+# specifics like FileVault and APFS.
+
+[[vms]]
+name = "vm-macbook-macos"
+hostname = "10.211.55.5"
+username = "zahary"
+port = 22
+os = "macos"
+workspace = "~/workspace/agent-harbor"
+tags = ["macos", "darwin", "secondary"]
+
+# ============================================================================
+# Windows VM Configuration
+# ============================================================================
+# This VM runs Windows with WSL2. SSH connects to the Windows host,
+# but build commands use WSL2 for Nix support.
+
+[[vms]]
+name = "vm-macbook-windows"
+hostname = "10.211.55.4"
+username = "zahary"
+port = 22
+os = "windows"
+workspace = "C:\\Users\\zahary\\workspace\\agent-harbor"
+tags = ["windows", "secondary"]
+
+# Windows requires special handling for commands
+[vms.build-overrides]
+# Use WSL for Nix-based builds
+build-command = "wsl -e bash -c 'cd ~/workspace/agent-harbor && nix develop -c cargo build'"
+test-command = "wsl -e bash -c 'cd ~/workspace/agent-harbor && nix develop -c cargo test'"
+
+# ============================================================================
+# Build Settings
+# ============================================================================
+
+[build]
+# Project name for log identification
+project-name = "agent-harbor"
+
+# Directory for build logs (relative to orchestrator working directory)
+log-dir = "./build-logs"
+
+# Global environment variables for all builds
+env = { CARGO_INCREMENTAL = "1", RUSTFLAGS = "-D warnings" }
+
+# ============================================================================
+# Sync Settings (Mutagen)
+# ============================================================================
+
+[sync]
+# Local path to sync (. = current directory)
+local-path = "."
+
+# Sync mode: two-way-resolved handles conflicts by preferring newer files
+sync-mode = "two-way-resolved"
+
+# Patterns to exclude from sync
+extra-ignores = [
+    "target/",
+    "node_modules/",
+    ".git/",
+    "*.log",
+    ".direnv/",
+    "result",
+    "result-*",
+]

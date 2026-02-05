@@ -1,0 +1,37 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "fleet-vm-e2e"
+description = "End-to-end integration tests for fleet orchestration with real VMs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "fleet_vm_e2e"
+path = "src/lib.rs"
+
+[[test]]
+name = "full_flow"
+path = "tests/full_flow.rs"
+
+[[test]]
+name = "config_verification"
+path = "tests/config_verification.rs"
+
+[dependencies]
+ah-fleet-orchestrator = { workspace = true }
+ah-domain-types = { workspace = true }
+
+anyhow = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

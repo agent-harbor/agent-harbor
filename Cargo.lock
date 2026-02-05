@@ -5001,6 +5001,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-vm-e2e"
+version = "0.1.0"
+dependencies = [
+ "ah-domain-types",
+ "ah-fleet-orchestrator",
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "float-cmp"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
