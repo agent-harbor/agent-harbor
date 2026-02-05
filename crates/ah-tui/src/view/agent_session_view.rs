@@ -6,7 +6,7 @@
 use crate::view::Theme;
 use crate::view::card_rendering::{
     format_deleted_card_content, format_diff_lines, format_edited_card_summary,
-    format_read_card_content, markdown_to_content_lines, parse_markdown,
+    format_plan_card_content, format_read_card_content, markdown_to_content_lines, parse_markdown,
 };
 use crate::view::draft_card::{self, DraftCardLayout};
 use crate::view::hit_test::HitTestRegistry;
@@ -1016,6 +1016,38 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
                 },
                 content_area: ContentArea {
                     lines: content_lines,
+                },
+            }
+        }
+        AgentActivityRow::Plan {
+            entries,
+            is_update,
+            timestamp: _,
+        } => {
+            // Determine the title based on whether this is an update
+            let title_label = if *is_update {
+                "PLAN UPDATE".to_string()
+            } else {
+                "PLAN".to_string()
+            };
+
+            // Format the plan entries using the card_rendering function
+            let content_lines = format_plan_card_content(entries, *is_update, theme);
+
+            Card {
+                title_box: Some(TitleBox {
+                    label: title_label.into(),
+                }),
+                control_box: ControlBox {
+                    segments: vec!["❐".into(), "▼".into(), "14:30".into()],
+                    focused_segment: None,
+                },
+                content_area: ContentArea {
+                    lines: if content_lines.is_empty() {
+                        vec![ContentLine::plain("No plan items".to_string())]
+                    } else {
+                        content_lines
+                    },
                 },
             }
         }
