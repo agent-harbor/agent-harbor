@@ -31,6 +31,12 @@ import {
   PROTOCOL_SCHEME,
   type TaskUrlAction,
 } from './protocol-handler';
+import {
+  showWebuiCrashNotification,
+  showWebuiRestartNotification,
+  showWebuiErrorNotification,
+  setupNotificationIpcHandlers,
+} from './notifications';
 const { helloFromRust, getPlatform } = guiCore;
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
@@ -652,11 +658,23 @@ ipcMain.handle('webui-restart', async () => {
   }
 });
 
+// ============================================================================
+// Notification IPC Handlers (M6)
+// ============================================================================
+
+/**
+ * Set up IPC handlers for native OS notifications.
+ * This allows the renderer (WebUI) to trigger notifications for task completion, etc.
+ */
+setupNotificationIpcHandlers(ipcMain);
+
 /**
  * Subscribe to webui status updates and forward them to all renderer windows.
- * Also updates the system tray icon based on status.
+ * Also updates the system tray icon based on status and shows OS notifications.
  * This is set up once at module load time (skip in automation mode).
  */
+let previousWebuiStatus: string | null = null;
+
 if (!isAutomationMode) {
   onStatusUpdate(update => {
     // Forward status updates to all open BrowserWindows
@@ -668,6 +686,33 @@ if (!isAutomationMode) {
 
     // Update system tray icon based on status
     updateTrayStatus(update.status);
+
+    // Show OS notifications for significant status changes (M6)
+    // Only notify when transitioning to certain states (not on every update)
+    if (update.status !== previousWebuiStatus) {
+      switch (update.status) {
+        case 'restarting':
+          // WebUI crashed and is attempting to restart
+          showWebuiCrashNotification(update.restartAttempt, update.maxRestartAttempts);
+          break;
+
+        case 'ready':
+          // WebUI is back online - only notify if we were previously in error/restarting state
+          if (previousWebuiStatus === 'restarting' || previousWebuiStatus === 'error') {
+            showWebuiRestartNotification();
+          }
+          break;
+
+        case 'error':
+          // Persistent error (e.g., max restart attempts reached)
+          if (update.error) {
+            showWebuiErrorNotification(update.error);
+          }
+          break;
+      }
+
+      previousWebuiStatus = update.status;
+    }
   });
 }
 

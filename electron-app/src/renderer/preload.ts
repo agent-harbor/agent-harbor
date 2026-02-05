@@ -67,6 +67,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
     };
   },
 
+  // Native OS Notifications (M6)
+  /**
+   * Trigger a native OS notification for task completion.
+   * @param taskId - The identifier of the completed task (shown in notification body)
+   * @param title - Optional custom title for the notification (defaults to "Task Completed")
+   * @returns Promise resolving to { success: boolean, error?: string }
+   */
+  notifyTaskCompletion: (
+    taskId: string,
+    title?: string,
+  ): Promise<{ success: boolean; error?: string }> =>
+    ipcRenderer.invoke('notify-task-completion', taskId, title),
+
   // IPC communication channel (for future WebUI integration)
   send: (channel: string, data: any) => {
     // Whitelist of allowed channels
@@ -135,6 +148,14 @@ export interface WebuiRestartResult {
   error?: string;
 }
 
+/**
+ * Result of a notification request.
+ */
+export interface NotificationResult {
+  success: boolean;
+  error?: string;
+}
+
 declare global {
   interface Window {
     electronAPI: {
@@ -156,6 +177,8 @@ declare global {
       requestWebuiStatus: () => Promise<WebuiStatusUpdate>;
       requestWebuiRestart: () => Promise<WebuiRestartResult>;
       onWebuiStatusUpdate: (callback: (update: WebuiStatusUpdate) => void) => () => void;
+      // Native OS Notifications (M6)
+      notifyTaskCompletion: (taskId: string, title?: string) => Promise<NotificationResult>;
       // Legacy IPC communication channel
       send: (channel: string, data: any) => void;
       receive: (channel: string, func: (...args: any[]) => void) => void;
