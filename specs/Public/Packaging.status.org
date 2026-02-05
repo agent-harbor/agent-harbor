@@ -1343,20 +1343,171 @@
     - [ ] Update container verification tests for new package structure
 
 *** Verification
-    - test_name: verify_fs_package_standalone
-      description: agent-harbor-fs installs and provides agentfs-fuse binary
+
+**** Per-Package Unit Tests (Container-Based)
+
+    These tests run in Docker containers (Ubuntu/Fedora) and verify each package
+    in isolation. They follow the pattern established in ~scripts/verify-deb-install.sh~.
+
+    - test_name: verify_fs_binary_exists
+      description: agentfs-fuse --version returns valid output
+      container: ubuntu:24.04
+      script: |
+        dpkg -i /pkg/agent-harbor-fs.deb || apt-get install -f -y
+        agentfs-fuse --version | grep -q "agentfs"
       status: pending
 
-    - test_name: verify_cli_depends_on_fs
-      description: Installing agent-harbor-cli automatically pulls agent-harbor-fs
+    - test_name: verify_fs_fuse_mount
+      description: FUSE mount/unmount works (requires --privileged for /dev/fuse)
+      container: ubuntu:24.04 --privileged
+      script: |
+        apt-get install -y fuse3
+        dpkg -i /pkg/agent-harbor-fs.deb
+        mkdir /tmp/test-mount
+        agentfs-fuse mount /tmp/test-mount --branch test &
+        sleep 2
+        mountpoint -q /tmp/test-mount
+        fusermount -u /tmp/test-mount
       status: pending
 
-    - test_name: verify_meta_package_installs_all
-      description: Installing agent-harbor pulls cli, recommends gui
+    - test_name: verify_cli_binaries_exist
+      description: ah --version and ah-fs-snapshots-daemon --version work
+      container: ubuntu:24.04
+      script: |
+        dpkg -i /pkg/agent-harbor-fs.deb /pkg/agent-harbor-cli.deb
+        ah --version | grep -q "ah"
+        ah-fs-snapshots-daemon --version | grep -q "daemon"
       status: pending
 
-    - test_name: verify_cli_only_install
-      description: User can install just CLI without GUI via --no-install-recommends
+    - test_name: verify_cli_webui_serves
+      description: ah webui starts and serves HTTP 200 (existing test, adapted)
+      container: ubuntu:24.04
+      script: |
+        dpkg -i /pkg/agent-harbor-fs.deb /pkg/agent-harbor-cli.deb
+        ah webui --port 18080 --host 127.0.0.1 &
+        sleep 3
+        curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ | grep -q "200"
+      status: pending
+
+**** Dependency Chain Tests (Container-Based)
+
+    These tests verify that package dependencies are correctly declared and
+    that installing one package pulls its dependencies automatically.
+
+    - test_name: verify_cli_pulls_fs
+      description: Installing agent-harbor-cli automatically installs agent-harbor-fs
+      container: ubuntu:24.04
+      script: |
+        # Add local repo with all packages
+        dpkg -i /pkg/agent-harbor-cli.deb 2>&1 || apt-get install -f -y
+        dpkg -l | grep -q "agent-harbor-fs"
+      status: pending
+
+    - test_name: verify_meta_pulls_cli
+      description: Installing agent-harbor meta package pulls cli (and transitively fs)
+      container: ubuntu:24.04
+      script: |
+        dpkg -i /pkg/agent-harbor.deb 2>&1 || apt-get install -f -y
+        dpkg -l | grep -q "agent-harbor-cli"
+        dpkg -l | grep -q "agent-harbor-fs"
+      status: pending
+
+    - test_name: verify_no_install_recommends
+      description: --no-install-recommends skips GUI package
+      container: ubuntu:24.04
+      script: |
+        apt-get install --no-install-recommends -y ./agent-harbor.deb
+        ! dpkg -l | grep -q "agent-harbor-gui"
+        dpkg -l | grep -q "agent-harbor-cli"
+      status: pending
+
+**** GUI Tests (Headless X11/Wayland with Video Recording)
+
+    These tests run in the project's headless GUI infrastructure using Xvfb or
+    Wayland compositors. Video recordings are captured for debugging failures.
+    See ~docs/contributors/running-gui-tests.md~ for the test framework.
+
+    - test_name: verify_gui_launches_webui
+      description: Electron app starts and launches ah webui (headless X11)
+      runner: [self-hosted, nixos, x86-64-v3, bare-metal]
+      script: |
+        # Install packages in container, then test GUI in Xvfb
+        ./scripts/xvfb-run-test.sh --record bash -c '
+          agent-harbor-gui &
+          GUI_PID=$!
+          sleep 5
+          # Verify webui is running
+          curl -s http://localhost:3000 | grep -q "Agent Harbor"
+          kill $GUI_PID
+        '
+      artifacts: target/test-recordings/*.mp4
+      status: pending
+
+    - test_name: verify_gui_desktop_integration
+      description: .desktop file exists and is valid
+      container: ubuntu:24.04
+      script: |
+        dpkg -i /pkg/agent-harbor-gui.deb
+        test -f /usr/share/applications/agent-harbor.desktop
+        desktop-file-validate /usr/share/applications/agent-harbor.desktop
+      status: pending
+
+    - test_name: verify_gui_tray_icon
+      description: System tray icon appears (headless X11 with tray support)
+      runner: [self-hosted, nixos, x86-64-v3, bare-metal]
+      script: |
+        # Requires stalonetray or similar for X11 tray testing
+        ./scripts/xvfb-run-test.sh --record bash -c '
+          stalonetray &
+          agent-harbor-gui &
+          sleep 5
+          # Check tray has icon (implementation-specific)
+        '
+      status: pending
+
+**** Integration Tests (Multi-Package Interaction)
+
+    - test_name: verify_fs_cli_integration
+      description: CLI can create workspaces that FS mounts
+      container: ubuntu:24.04 --privileged
+      script: |
+        dpkg -i /pkg/agent-harbor-fs.deb /pkg/agent-harbor-cli.deb
+        ah workspace create --name integration-test
+        agentfs-fuse mount /tmp/ws --workspace integration-test &
+        sleep 2
+        echo "test" > /tmp/ws/file.txt
+        test -f /tmp/ws/file.txt
+        fusermount -u /tmp/ws
+      status: pending
+
+**** Upgrade and Removal Tests
+
+    - test_name: verify_removal_dependency_check
+      description: Cannot remove agent-harbor-fs while cli is installed
+      container: ubuntu:24.04
+      script: |
+        dpkg -i /pkg/agent-harbor-fs.deb /pkg/agent-harbor-cli.deb
+        ! apt-get remove -y agent-harbor-fs 2>&1 | grep -q "depends"
+      status: pending
+
+    - test_name: verify_clean_uninstall_fs
+      description: Uninstalling fs package leaves no orphaned files
+      container: ubuntu:24.04
+      script: |
+        dpkg -i /pkg/agent-harbor-fs.deb
+        dpkg -L agent-harbor-fs > /tmp/files.txt
+        apt-get remove -y agent-harbor-fs
+        while read f; do [ -d "$f" ] || [ ! -e "$f" ]; done < /tmp/files.txt
+      status: pending
+
+    - test_name: verify_clean_uninstall_cli
+      description: Uninstalling cli package leaves no orphaned files
+      container: ubuntu:24.04
+      script: |
+        dpkg -i /pkg/agent-harbor-fs.deb /pkg/agent-harbor-cli.deb
+        dpkg -L agent-harbor-cli > /tmp/files.txt
+        apt-get remove -y agent-harbor-cli
+        while read f; do [ -d "$f" ] || [ ! -e "$f" ]; done < /tmp/files.txt
       status: pending
 
 *** Implementation Details
