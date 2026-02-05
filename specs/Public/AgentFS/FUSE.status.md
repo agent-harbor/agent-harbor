@@ -10,7 +10,9 @@ Goal: Deliver a production-ready FUSE adapter that passes comprehensive filesyst
 
 Approach: The core FUSE adapter implementation is now complete and compiles successfully. Next steps include comprehensive integration testing with mounted filesystems, performance benchmarking, and compliance validation using automated test suites in CI environments.
 
-**Latest run – 2026-02-05:** Ran gated perf harness with passthrough (`AGENTFS_FUSE_PASSTHROUGH=1 just test-fuse-performance-release`) on branch `agentfs-fuse-passthrough-perf`; ratios clear thresholds (seq_write ≈ 0.93×, seq_read ≈ 1.19×, metadata ≈ 0.55×, concurrent_write ≈ 0.84×) in `logs/fuse-performance-20260205-222930/summary.json` (no `SKIP_THRESHOLD_CHECK`).
+**Latest run – 2026-02-05:** After removing duplicate passthrough metadata refresh on `flush` (refresh now happens on `release`/`fsync` only), ran gated perf harness with passthrough (`AGENTFS_FUSE_PASSTHROUGH=1 just test-fuse-performance-release`) on branch `agentfs-fuse-passthrough-perf`; ratios clear thresholds (seq_write ≈ 0.88×, seq_read ≈ 0.95×, metadata ≈ 0.43×, concurrent_write ≈ 0.82×) in `logs/fuse-performance-20260205-232116/summary.json` (no `SKIP_THRESHOLD_CHECK`).
+
+**Earlier run – 2026-02-05:** Ran gated perf harness with passthrough (`AGENTFS_FUSE_PASSTHROUGH=1 just test-fuse-performance-release`) on branch `agentfs-fuse-passthrough-perf`; ratios clear thresholds (seq_write ≈ 0.93×, seq_read ≈ 1.19×, metadata ≈ 0.55×, concurrent_write ≈ 0.84×) in `logs/fuse-performance-20260205-222930/summary.json` (no `SKIP_THRESHOLD_CHECK`).
 
 **Previous perf run – 2025-12-26:** Ran gated perf harness with passthrough (`AGENTFS_FUSE_PASSTHROUGH=1 just test-fuse-performance-release`) on branch `agentfs-fuse-passthrough-perf`; ratios clear thresholds (seq_write ≈ 0.99×, seq_read ≈ 0.95×, metadata ≈ 0.40×, concurrent_write ≈ 1.03×) in `logs/fuse-performance-20251226-075426/summary.json` (no `SKIP_THRESHOLD_CHECK`). Revalidated `just test-pjdfstest-full`; baseline matched with `result=PASS` (latest log: `logs/pjdfstest-full-20251226-084134/`).
 
