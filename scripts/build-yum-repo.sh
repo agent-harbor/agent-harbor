@@ -262,6 +262,29 @@ sudo dnf install agent-harbor
 # Or on older systems: sudo yum install agent-harbor
 ```
 
+## Available Packages
+
+Agent Harbor is split into modular packages for flexible installation:
+
+| Package | Description | Dependencies |
+|---------|-------------|--------------|
+| `agent-harbor-fs` | FUSE filesystem host (agentfs-fuse) | fuse3 |
+| `agent-harbor-cli` | CLI tools (ah, ah-fs-snapshots-daemon) | agent-harbor-fs |
+| `agent-harbor` | Meta package (complete suite) | agent-harbor-cli |
+
+### Install Options
+
+```bash
+# Full installation (recommended)
+sudo dnf install agent-harbor
+
+# CLI-only installation (no GUI)
+sudo dnf install agent-harbor-cli
+
+# FUSE filesystem host only
+sudo dnf install agent-harbor-fs
+```
+
 ## Manual Setup
 
 If you prefer to configure the repository manually:
