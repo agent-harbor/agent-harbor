@@ -206,3 +206,42 @@ fn arena_task_cards_register_keep_actions() {
         common::format_log_hint(&log_path, &mut log)
     );
 }
+
+#[test]
+fn task_cards_register_open_task_info_actions() {
+    let (mut log, log_path) = common::create_test_log("task_cards_register_open_task_info_actions");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm("task-001")))];
+
+    // Ensure drafts are hidden so the task grid is rendered in compact mode.
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let hits = render_dashboard(&mut vm, 80, 24, &theme);
+
+    let zones = hits.zones();
+    writeln!(log, "registered zones: {}", zones.len()).expect("write log");
+
+    let Some(info_zone) = zones.iter().find(|zone| zone.action == MouseAction::OpenTaskInfo(0))
+    else {
+        assert!(
+            false,
+            "expected a task card OpenTaskInfo hit zone; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        return;
+    };
+
+    writeln!(log, "info zone rect: {:?}", info_zone.rect).expect("write log");
+
+    let hit = hits
+        .hit_test(info_zone.rect.x, info_zone.rect.y)
+        .expect("hit inside info zone");
+    assert_eq!(
+        hit.action,
+        MouseAction::OpenTaskInfo(0),
+        "expected hit-test to return OpenTaskInfo; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}

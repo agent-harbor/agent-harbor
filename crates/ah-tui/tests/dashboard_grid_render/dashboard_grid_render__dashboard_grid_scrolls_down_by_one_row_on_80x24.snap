@@ -1,27 +1,26 @@
 ---
 source: crates/ah-tui/tests/dashboard_grid_render.rs
-assertion_line: 171
 expression: ascii
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
 ║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
 ║┌Task 3──────────────────┐  ┌Task 4─────────────────┐  ┌Task 5─────────────────┐║
 ║│agent-harbor • branch-3 │  │agent-harbor • branch-0│  │agent-harbor • branch-1│║
-║│● Running • 12:00   Stop│  │● Running • 12:00  Stop│  │● Running • 12:00  Stop│║
+║│● Running • 1… Info Stop│  │● Running • … Info Stop│  │● Running • … Info Stop│║
 ║│🔧  rg                   │  │🔧  rg                  │  │🔧  rg                  │║
 ║│ID: task-003            │  │ID: task-004           │  │ID: task-005           │║
 ║│                        │  │                       │  │                       │║
 ║└────────────────────────┘  └───────────────────────┘  └───────────────────────┘║
 ║┌Task 6──────────────────┐  ┌Task 7─────────────────┐  ┌Task 8─────────────────┐║
 ║│agent-harbor • branch-2 │  │agent-harbor • branch-3│  │agent-harbor • branch-0│║
-║│● Running • 12:00   Stop│  │● Running • 12:00  Stop│  │● Running • 12:00  Stop│║
+║│● Running • 1… Info Stop│  │● Running • … Info Stop│  │● Running • … Info Stop│║
 ║│🔧  rg                   │  │🔧  rg                  │  │🔧  rg                  │║
 ║│ID: task-006            │  │ID: task-007           │  │ID: task-008           │║
 ║│                        │  │                       │  │                       │║
 ║└────────────────────────┘  └───────────────────────┘  └───────────────────────┘║
 ║┌Task 9──────────────────┐  ┌Task 10────────────────┐  ┌Task 11────────────────┐║
 ║│agent-harbor • branch-1 │  │agent-harbor • branch-2│  │agent-harbor • branch-3│║
-║│● Running • 12:00   Stop│  │● Running • 12:00  Stop│  │● Running • 12:00  Stop│║
+║│● Running • 1… Info Stop│  │● Running • … Info Stop│  │● Running • … Info Stop│║
 ║│🔧  rg                   │  │🔧  rg                  │  │🔧  rg                  │║
 ║│ID: task-009            │  │ID: task-010           │  │ID: task-011           │║
 ║│                        │  │                       │  │                       │║
