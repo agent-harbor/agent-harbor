@@ -1310,6 +1310,198 @@
 *** Key Source Files
     - specs/Public/Windows.Release.status.md - Detailed Windows release plan
 
+** M13: Linux Package Split
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Restructure Linux packages into modular components with proper dependency chains.
+   This enables users to install only what they need and follows Linux packaging best
+   practices for separating concerns.
+
+   *Addresses:* REQ-PC1, REQ-PC6, REQ-IM3, REQ-IM4
+
+*** Package Structure
+
+    | Package              | Contents                              | Depends                        |
+    |----------------------+---------------------------------------+--------------------------------|
+    | ~agent-harbor-fs~    | FUSE host binary (~agentfs-fuse~)     | ~fuse3~                        |
+    | ~agent-harbor-cli~   | ~ah~, ~ah-fs-snapshots-daemon~        | ~agent-harbor-fs~              |
+    | ~agent-harbor-gui~   | Electron desktop app                  | ~agent-harbor-cli~             |
+    | ~agent-harbor~       | Meta package                          | Depends: ~agent-harbor-cli~    |
+    |                      |                                       | Recommends: ~agent-harbor-gui~ |
+
+*** Deliverables
+    - [ ] Create standalone FUSE host binary (~agentfs-fuse~) from ~agentfs-fuse-host~ crate
+    - [ ] Update Nix packaging to produce separate derivations for each package
+    - [ ] Create ~agent-harbor-fs~ .deb/.rpm with ~fuse3~ dependency
+    - [ ] Create ~agent-harbor-cli~ .deb/.rpm depending on ~agent-harbor-fs~
+    - [ ] Create ~agent-harbor~ meta package with Depends/Recommends structure
+    - [ ] Update APT repository structure for multiple packages
+    - [ ] Update YUM repository structure for multiple packages
+    - [ ] Update install script to handle package selection (~--cli-only~, ~--full~)
+    - [ ] Update container verification tests for new package structure
+
+*** Verification
+    - test_name: verify_fs_package_standalone
+      description: agent-harbor-fs installs and provides agentfs-fuse binary
+      status: pending
+
+    - test_name: verify_cli_depends_on_fs
+      description: Installing agent-harbor-cli automatically pulls agent-harbor-fs
+      status: pending
+
+    - test_name: verify_meta_package_installs_all
+      description: Installing agent-harbor pulls cli, recommends gui
+      status: pending
+
+    - test_name: verify_cli_only_install
+      description: User can install just CLI without GUI via --no-install-recommends
+      status: pending
+
+*** Implementation Details
+
+    The package split requires changes at multiple levels:
+
+    *1. Binary Creation:*
+    - Extract FUSE host functionality into standalone ~agentfs-fuse~ binary
+    - The binary connects to ~ah-fs-snapshots-daemon~ for snapshot/branch operations
+    - Minimal dependencies: just ~fuse3~ runtime
+
+    *2. Nix Packaging:*
+    #+begin_src nix
+    # Separate derivations in nix/packages.nix
+    agent-harbor-fs = pkgs.rustPlatform.buildRustPackage {
+      pname = "agent-harbor-fs";
+      cargoBuildFlags = [ "-p" "agentfs-fuse" ];
+      # Only fuse3 as runtime dependency
+    };
+
+    agent-harbor-cli = pkgs.rustPlatform.buildRustPackage {
+      pname = "agent-harbor-cli";
+      cargoBuildFlags = [ "-p" "ah-cli" "-p" "ah-fs-snapshots-daemon" ];
+      propagatedBuildInputs = [ agent-harbor-fs ];
+    };
+    #+end_src
+
+    *3. Debian Control:*
+    #+begin_src
+    Package: agent-harbor-fs
+    Architecture: amd64 arm64
+    Depends: fuse3
+    Description: Agent Harbor FUSE filesystem host
+     Provides the agentfs-fuse daemon for mounting agent workspaces.
+
+    Package: agent-harbor-cli
+    Architecture: amd64 arm64
+    Depends: agent-harbor-fs
+    Description: Agent Harbor command-line interface
+     The ah CLI tool and fs-snapshots-daemon for workspace management.
+
+    Package: agent-harbor-gui
+    Architecture: amd64 arm64
+    Depends: agent-harbor-cli, libgtk-3-0, libnotify4, libnss3, libxtst6
+    Description: Agent Harbor desktop application
+     Electron-based GUI that launches ah webui.
+
+    Package: agent-harbor
+    Architecture: all
+    Depends: agent-harbor-cli
+    Recommends: agent-harbor-gui
+    Description: Agent Harbor (complete suite)
+     Meta package that installs the full Agent Harbor suite.
+    #+end_src
+
+*** Key Source Files
+    - nix/packages.nix - Package derivations (to be split)
+    - crates/agentfs-fuse-host/ - FUSE host library (needs binary wrapper)
+    - scripts/build-apt-repo.sh - APT repository builder (needs multi-package support)
+    - scripts/build-yum-repo.sh - YUM repository builder (needs multi-package support)
+
+** M14: Linux Desktop Application (Electron)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Integrate Electron app packaging into the Linux release pipeline. The Electron app
+   provides a desktop GUI that launches ~ah webui~ and manages the Agent Harbor service.
+
+   *Addresses:* REQ-PC6, REQ-IM3, REQ-IM4
+
+*** Deliverables
+    - [ ] Configure electron-builder for Linux targets (AppImage, .deb, .rpm)
+    - [ ] Integrate Electron build into release.yml workflow
+    - [ ] Ensure Electron app launches ~ah webui~ on startup
+    - [ ] Add desktop file and icons for Linux desktop integration
+    - [ ] Create ~agent-harbor-gui~ packages for APT/YUM repositories
+    - [ ] Update install script to offer GUI installation option
+    - [ ] Add Electron app verification tests
+
+*** Verification
+    - test_name: verify_electron_deb_installs
+      description: agent-harbor-gui .deb installs on Ubuntu with dependencies
+      status: pending
+
+    - test_name: verify_electron_rpm_installs
+      description: agent-harbor-gui .rpm installs on Fedora with dependencies
+      status: pending
+
+    - test_name: verify_electron_launches_webui
+      description: Electron app starts and serves webui on localhost
+      status: pending
+
+    - test_name: verify_desktop_integration
+      description: App appears in desktop launcher with correct icon
+      status: pending
+
+*** Implementation Details
+
+    The electron-app/ directory already contains electron-builder.yml with Linux
+    configuration. Integration requires:
+
+    *1. Build Pipeline:*
+    #+begin_src yaml
+    # In release.yml
+    build-electron-linux:
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@v5
+        - uses: actions/setup-node@v4
+          with:
+            node-version: '20'
+        - run: cd electron-app && yarn install
+        - run: cd electron-app && yarn build
+        - run: cd electron-app && yarn electron-builder --linux deb rpm AppImage
+        - uses: actions/upload-artifact@v4
+          with:
+            name: electron-linux
+            path: electron-app/release/**/*
+    #+end_src
+
+    *2. Electron App Behavior:*
+    - On launch: Start ~ah webui --port 3000~ as subprocess
+    - Main window: Load http://localhost:3000
+    - Tray icon: Quick access to common operations
+    - On close: Optionally keep webui running in background
+
+    *3. Desktop Integration:*
+    #+begin_src ini
+    # agent-harbor.desktop
+    [Desktop Entry]
+    Name=Agent Harbor
+    Comment=AI Agent Workspace Manager
+    Exec=/opt/agent-harbor-gui/agent-harbor
+    Icon=agent-harbor
+    Type=Application
+    Categories=Development;
+    #+end_src
+
+*** Key Source Files
+    - electron-app/electron-builder.yml - Electron build configuration
+    - electron-app/src/main.ts - Main process (needs ah webui integration)
+    - electron-app/package.json - Build scripts
+    - .github/workflows/release.yml - CI pipeline (needs Electron job)
+
 * References
 
   - [[https://developer.apple.com/system-extensions/][Apple System Extensions]]
