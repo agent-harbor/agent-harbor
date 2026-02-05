@@ -2412,17 +2412,30 @@ impl ViewModel {
 
         // Create initial draft card
         let default_agents = settings.default_agents.clone().unwrap_or_else(|| {
-            vec![AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Claude,
-                    version: "latest".to_string(),
+            vec![
+                AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-5.2-codex/xhigh".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: Some("GPT-5.2 Codex (xhigh thinking)".to_string()),
+                    acp_stdio_launch_command: None,
                 },
-                model: "sonnet".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: Some("Claude Sonnet".to_string()),
-                acp_stdio_launch_command: None,
-            }]
+                AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Claude,
+                        version: "latest".to_string(),
+                    },
+                    model: "opus".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: Some("Claude Opus 4.5".to_string()),
+                    acp_stdio_launch_command: None,
+                },
+            ]
         });
         let draft_cards = vec![Self::create_draft_task_internal(
             Arc::clone(&workspace_files),
@@ -6585,14 +6598,27 @@ pub fn create_draft_card_from_task(
     // Create autocomplete dependencies if enumerators are available
     let autocomplete = crate::view_model::autocomplete::InlineAutocomplete::with_dependencies(deps);
 
+    // DraftTask doesn't store an explicit "arena enabled" flag today. For now, infer it:
+    // if the user (or defaults) selected two distinct providers, treat it as arena mode.
+    let arena_mode_enabled = task.selected_agents.len() >= 2
+        && task.selected_agents[0].count == 1
+        && task.selected_agents[1].count == 1
+        && task.selected_agents[0].agent.software != task.selected_agents[1].agent.software;
+    let arena_mode_available = arena_mode_enabled;
+    let arena_opponent = if arena_mode_enabled {
+        task.selected_agents.get(1).cloned()
+    } else {
+        None
+    };
+
     TaskEntryViewModel {
         id: task.id,
         repository: task.repository,
         branch: task.branch,
         selected_agents: task.selected_agents,
-        arena_mode_enabled: false,
-        arena_mode_available: false,
-        arena_opponent: None,
+        arena_mode_enabled,
+        arena_mode_available,
+        arena_opponent,
         created_at: task.created_at,
         height,
         controls,
@@ -6626,7 +6652,7 @@ fn create_task_card_from_execution(
     task: TaskExecution,
     settings: &Settings,
 ) -> TaskExecutionViewModel {
-    let title = format_title_from_execution(&task);
+    let title = crate::view_model::task_title::format_title_from_execution(&task);
     let arena = crate::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
         &task.agents,
         task.state,
@@ -6853,7 +6879,8 @@ fn create_task_card_view_models(
         .map(|task_item| {
             match task_item {
                 TaskItem::Task(task_execution, _) => {
-                    let title = format_title_from_execution(&task_execution);
+                    let title =
+                        crate::view_model::task_title::format_title_from_execution(&task_execution);
 
                     let metadata = TaskMetadataViewModel {
                         repository: task_execution.repository.clone(),
@@ -6955,38 +6982,6 @@ fn create_task_card_view_models(
             }
         })
         .collect()
-}
-
-fn format_title_from_execution(task: &TaskExecution) -> String {
-    let total_sessions = task.agents.iter().map(|agent| agent.count).sum::<usize>();
-
-    if total_sessions == 2
-        && task.agents.len() == 2
-        && task.agents.iter().all(|agent| agent.count == 1)
-    {
-        let left = task.agents[0].display_name();
-        let right = task.agents[1].display_name();
-        return format!("Arena: {} vs {}", left, right);
-    }
-
-    if total_sessions > 1 {
-        let label = task
-            .agents
-            .iter()
-            .map(|agent| {
-                let name = agent.display_name();
-                if agent.count == 1 {
-                    name
-                } else {
-                    format!("{}×{}", name, agent.count)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        return format!("Multi-agent: {}", label);
-    }
-
-    format!("Task {}", task.id)
 }
 
 #[allow(unused)]

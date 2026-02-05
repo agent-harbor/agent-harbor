@@ -68,7 +68,7 @@ pub mod session_viewer_model;
 pub mod settings_dialog;
 pub mod task_entry;
 pub mod task_execution;
-pub mod token_usage;
+pub mod task_title;
 
 // Re-export the main types
 pub use agent_session_model::{AgentSessionMsg, AgentSessionViewModel};

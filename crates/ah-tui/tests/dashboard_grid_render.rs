@@ -8,6 +8,7 @@
 
 mod common;
 
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
@@ -133,9 +134,10 @@ fn render_dashboard(view_model: &mut ViewModel, width: u16, height: u16, theme: 
 }
 
 #[test]
-fn dashboard_grid_shows_9_tasks_on_80x24() {
+fn test_dashboard_grid_renders_as_2x2() {
+    let (mut log, log_path) = common::create_test_log("dashboard_grid_2x2");
     let settings = make_settings();
-    settings.bind(|| {
+    settings.bind(move || {
         let theme = Theme::default();
         let mut vm = common::build_view_model();
 
@@ -146,14 +148,23 @@ fn dashboard_grid_shows_9_tasks_on_80x24() {
         vm.change_focus(DashboardFocusState::ExistingTask(0));
 
         let ascii = render_dashboard(&mut vm, 80, 24, &theme);
-        insta::assert_snapshot!(ascii);
+        let _ = writeln!(log, "{}", ascii);
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        let result = std::panic::catch_unwind(|| {
+            insta::assert_snapshot!(ascii);
+        });
+        if result.is_err() {
+            panic!("dashboard snapshot mismatch (log: {})", log_hint);
+        }
     });
 }
 
 #[test]
 fn dashboard_grid_scrolls_down_by_one_row_on_80x24() {
+    let (mut log, log_path) = common::create_test_log("dashboard_grid_scroll_down_one_row");
     let settings = make_settings();
-    settings.bind(|| {
+    settings.bind(move || {
         let theme = Theme::default();
         let mut vm = common::build_view_model();
 
@@ -164,19 +175,29 @@ fn dashboard_grid_scrolls_down_by_one_row_on_80x24() {
         vm.change_focus(DashboardFocusState::ExistingTask(0));
 
         // Prime view-derived layout hints (e.g. max scroll offset) before scrolling.
-        let _ = render_dashboard(&mut vm, 80, 24, &theme);
+        let initial = render_dashboard(&mut vm, 80, 24, &theme);
+        let _ = writeln!(log, "initial:\n{}", initial);
 
         vm.update(Msg::MouseScrollDown { column: 0, row: 0 }).expect("scroll down");
 
         let ascii = render_dashboard(&mut vm, 80, 24, &theme);
-        insta::assert_snapshot!(ascii);
+        let _ = writeln!(log, "after_scroll:\n{}", ascii);
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        let result = std::panic::catch_unwind(|| {
+            insta::assert_snapshot!(ascii);
+        });
+        if result.is_err() {
+            panic!("dashboard snapshot mismatch (log: {})", log_hint);
+        }
     });
 }
 
 #[test]
-fn dashboard_grid_marks_paused_tasks_as_ready() {
+fn test_dashboard_paused_task_has_ready_visual_cue() {
+    let (mut log, log_path) = common::create_test_log("dashboard_ready_visual_cue");
     let settings = make_settings();
-    settings.bind(|| {
+    settings.bind(move || {
         let theme = Theme::default();
         let mut vm = common::build_view_model();
 
@@ -189,6 +210,14 @@ fn dashboard_grid_marks_paused_tasks_as_ready() {
         vm.change_focus(DashboardFocusState::ExistingTask(0));
 
         let ascii = render_dashboard(&mut vm, 80, 24, &theme);
-        insta::assert_snapshot!(ascii);
+        let _ = writeln!(log, "{}", ascii);
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        let result = std::panic::catch_unwind(|| {
+            insta::assert_snapshot!(ascii);
+        });
+        if result.is_err() {
+            panic!("dashboard snapshot mismatch (log: {})", log_hint);
+        }
     });
 }

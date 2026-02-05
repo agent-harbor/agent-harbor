@@ -329,11 +329,14 @@ struct GridGeometry {
 }
 
 fn compute_task_grid_geometry(area: Rect) -> GridGeometry {
-    const MAX_COLUMNS: u16 = 3;
-    const MIN_CARD_WIDTH: u16 = 24;
-    const CARD_HEIGHT: u16 = 7;
+    // UX: keep the dashboard task grid at 2x2 with larger cards for readability
+    // and more reliable mouse hit targets. Scrolling/paging shows additional tasks.
+    const MAX_COLUMNS: u16 = 2;
+    const MAX_ROWS: u16 = 2;
+    const MIN_CARD_WIDTH: u16 = 34;
+    const CARD_HEIGHT: u16 = 9;
     const H_GAP: u16 = 2;
-    const V_GAP: u16 = 0;
+    const V_GAP: u16 = 1;
 
     let mut columns = 1;
     for candidate in 2..=MAX_COLUMNS {
@@ -362,6 +365,7 @@ fn compute_task_grid_geometry(area: Rect) -> GridGeometry {
         // Max rows such that rows*CARD_HEIGHT + (rows-1)*V_GAP <= area.height.
         area.height.saturating_add(V_GAP) / (CARD_HEIGHT.saturating_add(V_GAP))
     };
+    let rows = rows.min(MAX_ROWS);
 
     GridGeometry {
         columns,
@@ -640,18 +644,26 @@ fn render_compact_task_card(
 
     let mut hit_zones = TaskCardHitZones::default();
 
+    let state = card.task.state;
     let border_color = if is_selected {
         theme.primary
+    } else if state == TaskState::Paused {
+        // Strong visual cue: paused == needs reprompt.
+        theme.accent
     } else {
         theme.dim_border
     };
-
-    let state = card.task.state;
+    let card_bg = if state == TaskState::Paused {
+        theme.surface
+    } else {
+        theme.bg
+    };
 
     let title_icon = match state {
         TaskState::Completed | TaskState::Merged => "✓ ",
         TaskState::Failed => "✗ ",
         TaskState::Cancelled => "⏸ ",
+        TaskState::Paused => "🔔 ",
         _ => "",
     };
     let title = format!("{}{}", title_icon, card.title);
@@ -659,7 +671,7 @@ fn render_compact_task_card(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(theme.bg))
+        .style(Style::default().bg(card_bg))
         .title(Span::styled(
             truncate_to_width(&title, area.width.saturating_sub(4) as usize),
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
@@ -681,7 +693,7 @@ fn render_compact_task_card(
 
     let (state_icon, state_color, state_label) = match state {
         TaskState::Queued | TaskState::Provisioning => ("◌", theme.warning, "Queued"),
-        TaskState::Paused => ("⏎", theme.primary, "Ready"),
+        TaskState::Paused => ("🔔", theme.accent, "Ready"),
         TaskState::Running | TaskState::Pausing | TaskState::Resuming => ("●", theme.warning, "Running"),
         TaskState::Stopping => ("●", theme.warning, "Stopping"),
         TaskState::Stopped => ("■", theme.muted, "Stopped"),
@@ -888,50 +900,53 @@ fn render_compact_task_card(
             hit_zones.arena_keep_right = keep_right;
         }
     } else if inner.height >= 3 {
-        // Row 2+: details (best-effort).
-        let (detail_primary, detail_secondary) = if let TaskCardType::Active {
-            activity_entries,
-            ..
-        } = &card.card_type
-        {
-            let activity = activity_entries.last().map(|entry| match entry {
-                AgentActivityRow::AgentThought { thought } => format!("💭 {}", thought),
-                AgentActivityRow::AgentEdit { file_path, .. } => format!("📝 {}", file_path),
-                AgentActivityRow::AgentRead { file_path, .. } => format!("📖 {}", file_path),
-                AgentActivityRow::AgentDeleted { file_path, .. } => format!("🗑 {}", file_path),
-                AgentActivityRow::UserInput { author, .. } => format!("👤 {}", author),
-                AgentActivityRow::ToolUse { tool_name, .. } => format!("🔧 {}", tool_name),
-            });
-            (
-                activity.unwrap_or_else(|| "…".to_string()),
-                format!("ID: {}", card.id),
-            )
-        } else {
-            (format!("ID: {}", card.id), String::new())
-        };
+        // Row 2+: render recent activity entries (no task-id; use Info modal for details).
+        let max_lines = inner.height.saturating_sub(2) as usize;
+        if max_lines > 0 {
+            let mut lines: Vec<String> = Vec::new();
+            match &card.card_type {
+                TaskCardType::Active { activity_entries, .. } => {
+                    let mut selected: Vec<&AgentActivityRow> =
+                        activity_entries.iter().rev().take(max_lines).collect();
+                    selected.reverse();
+                    for entry in selected {
+                        let line = match entry {
+                            AgentActivityRow::AgentThought { thought } => format!("💭 {}", thought),
+                            AgentActivityRow::AgentEdit { file_path, .. } => {
+                                format!("📝 {}", file_path)
+                            }
+                            AgentActivityRow::AgentRead { file_path, .. } => {
+                                format!("📖 {}", file_path)
+                            }
+                            AgentActivityRow::AgentDeleted { file_path, .. } => {
+                                format!("🗑 {}", file_path)
+                            }
+                            AgentActivityRow::UserInput { author, .. } => format!("👤 {}", author),
+                            AgentActivityRow::ToolUse { tool_name, .. } => format!("🔧 {}", tool_name),
+                        };
+                        lines.push(line);
+                    }
+                }
+                TaskCardType::Completed { delivery_indicators }
+                | TaskCardType::Merged { delivery_indicators } => {
+                    if !delivery_indicators.is_empty() {
+                        lines.push(delivery_indicators.clone());
+                    }
+                }
+            }
 
-        frame.render_widget(
-            Paragraph::new(truncate_to_width(&detail_primary, inner.width as usize))
-                .style(Style::default().fg(theme.text)),
-            Rect {
-                x: inner.x,
-                y: inner.y.saturating_add(2),
-                width: inner.width,
-                height: 1,
-            },
-        );
-
-        if inner.height >= 4 && !detail_secondary.is_empty() {
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(&detail_secondary, inner.width as usize))
-                    .style(Style::default().fg(theme.muted)),
-                Rect {
-                    x: inner.x,
-                    y: inner.y.saturating_add(3),
-                    width: inner.width,
-                    height: 1,
-                },
-            );
+            for (idx, line) in lines.into_iter().take(max_lines).enumerate() {
+                frame.render_widget(
+                    Paragraph::new(truncate_to_width(&line, inner.width as usize))
+                        .style(Style::default().fg(theme.text)),
+                    Rect {
+                        x: inner.x,
+                        y: inner.y.saturating_add(2 + idx as u16),
+                        width: inner.width,
+                        height: 1,
+                    },
+                );
+            }
         }
     }
 
