@@ -3,9 +3,78 @@
 * Document
   :PROPERTIES:
   :next_steps: Define staged terminology alignment + event-translation milestones; add verification tests for Shell Execution → REST ToolResult mapping and Process Execution correlation; update M0 scope to separate renames from behavior changes
-  :last_updated: 2026-02-04
+  :last_updated: 2026-02-05
   :current_milestone: M0
   :END:
+
+* Objectives
+
+  *Goal*: Implement rich activity visualization in both TUI (Rust/Ratatui) and WebUI
+  (React/TypeScript) that displays agent activity as a card-based timeline with:
+
+  1. *RAN cards* showing shell command execution with per-pipeline-segment coloring
+     (green=success, red=failure, gray=skipped) and output size indicators
+  2. *THOUGHT cards* with markdown rendering (headers, bullets, code blocks)
+  3. *READ/EDITED/DELETED cards* with file paths, line ranges, and inline diffs
+  4. *Hero card docking* when the active card scrolls out of view
+  5. *Timeline forking* with dimmed events below the fork point
+  6. *Token usage display* in the footer from =TurnComplete= events
+  7. *Consistent ViewModel/View separation* enabling reuse across WebUI, VS Code extension, and other clients
+
+  *Scope*: This must work for TWO execution paths:
+  - *ACP agents* (opencode, goose): Events via ACP protocol (=terminal/create= → =SandboxCommandStarted/Completed=)
+  - *Third-party agents* (native UI): Events via passthrough recorder and command-trace shim (=CommandStart/Chunk/End=)
+
+  *Problem*: The current TUI and WebUI show minimal activity information. The event
+  infrastructure exists (=SessionEvent= variants) but:
+  - The UI doesn't render rich activity cards
+  - Process Execution events create separate entries instead of augmenting their parent Shell Execution
+  - REST SSE doesn't forward Shell Execution events to WebUI
+  - Several event types lack necessary metadata (stderr flag, line ranges, diff content)
+
+  *Success Criteria*:
+  - TUI renders activity cards matching =scripts/tui_mockup.py= reference implementation
+  - WebUI renders equivalent cards with shared ViewModels (reusable across VS Code extension)
+  - Pipeline commands show per-segment exit code coloring
+  - Stderr output is visually distinguished (gutter indicator)
+  - Command output metrics (bytes, lines) are tracked and displayed
+  - Process Execution events correlate with parent Shell Execution
+  - Both ACP and passthrough-recorder execution paths produce consistent UI
+
+** Related Specifications (Required Reading for Reviewers)
+
+   | Spec | Purpose |
+   |------+---------|
+   | [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] | *Primary*: Card types, layouts, colors, hero/docking behavior |
+   | [[file:WebUI-PRD.md][WebUI-PRD.md]] | WebUI-specific requirements and task list integration |
+   | [[file:TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]] | MVVM architecture, scenario testing, golden files |
+   | [[file:WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] | ViewModel/View separation for WebUI |
+   | [[file:Session-Events.md][Session-Events.md]] | =SessionEvent= enum, event flow from ACP to UI |
+   | [[file:Command-Execution-Tracing.md][Command-Execution-Tracing.md]] | Shim architecture, =CommandStart/Chunk/End= events |
+   | [[file:Glossary.md][Glossary.md]] | Canonical terminology (Tool Invocation vs Shell Execution vs Process Execution) |
+   | [[file:ACP.md][ACP.md]] | ACP protocol, =terminal/create= handling |
+   | [[file:ah-agent-record.md][ah-agent-record.md]] | Passthrough recorder, session socket, follower attachment |
+   | [[file:../../../docs/M4-Command-Tracing-Integration-Design.md][M4 Command Tracing Integration]] | Event emission from =CommandTraceBridge= |
+   | =scripts/tui_mockup.py= | *Visual reference*: Python/curses implementation of target UI |
+
+** Key Risks and Open Questions
+
+   *Event Correlation & Emission:*
+   1. *Process → Shell Execution correlation*: =execution_id= namespaces are separate.
+      Need PID-based correlation or explicit =parent_execution_id= field.
+   2. *CommandEnd not emitted*: The shim does not currently emit =CommandEnd= events.
+      Must rely on =SandboxCommandCompleted= for exit status or extend shim.
+
+   *Event Translation Gaps (REST/WebUI parity):*
+   3. *REST forwarding*: =SandboxCommandStarted/Completed= not mapped to =ToolUse/ToolResult=
+      with metrics; WebUI won't see Shell Execution events without explicit mapping.
+   4. *Stderr signaling*: ACP =terminal/output= lacks stderr flag; need explicit signaling
+      or =CommandChunk= equivalents for sandbox output.
+   5. *FileRead ranges*: Core =FileRead= event lacks line ranges; extend or derive from tool args.
+   6. *FileDelete*: No core event; add =FileDelete= or map from tool args for delete tools.
+   7. *Diff content*: Prefer =SessionDiffEvent= (REST) and add core Diff event or mapping.
+   8. *UserInput*: Forward to REST with =input_type= (text/audio) and user identity.
+   9. *Passthrough recorder*: Native UI output needs mapping into =SessionEvent= pipeline.
 
 * Introduction
   :PROPERTIES:
@@ -193,13 +262,35 @@
     - crates/ah-agents/src/command_trace_bridge.rs - Event emission
     - webui/app/src/state/activity-rows.ts lines 8-14 - ActivityRow type
 
+*** Research Findings (2026-02-05)
+    Event flow research confirmed the following:
+
+    - =execution_id= namespaces are SEPARATE:
+      - Shell Execution: =SandboxCommandStarted.execution_id= generated by =TerminalInterceptor=
+      - Process Execution: =CommandStart.execution_id= derived from shim's =command_id: u64=
+      - These IDs have no relationship - correlation must use PID or explicit parent reference
+
+    - =CommandEnd= is NOT emitted by the shim (confirmed in =command_trace_bridge.rs:333-336=):
+      #+begin_quote
+      "As of the current protocol version, CommandEnd is not sent through
+      the Request enum by the shim."
+      #+end_quote
+
+    - PID-based correlation is possible:
+      - =CommandStart= includes =parent_pid: Option<u32>=
+      - Shell process PID from =SandboxCommandStarted= could be matched
+      - Requires extending =SandboxCommandStarted= to include shell PID or
+        maintaining a PID → execution_id map in the ViewModel
+
 *** Outstanding Tasks
-    - [ ] Define =CommandState= enum in task_execution.rs
-    - [ ] Define =OutputMetrics= struct with byte/line counters
-    - [ ] Update =PipelineSegment= with exit_code and is_skipped fields
-    - [ ] Handle =SandboxCommandCompleted= event to populate pipeline metadata
+    - [x] Define =CommandState= enum in task_execution.rs
+    - [x] Define =OutputMetrics= struct with byte/line counters
+    - [x] Update =PipelineSegment= with command, exit_code, output_bytes, is_skipped fields
+    - [x] Add =PipelineMeta::from_pipeline_status()= to convert from =PipelineSegmentStatus=
+    - [x] Handle =SandboxCommandCompleted= event to populate pipeline metadata
     - [ ] Accumulate =CommandChunk= data into =OutputMetrics=
     - [ ] Add WebUI type definitions matching Rust structures
+    - [ ] Implement PID-based correlation for Process → Shell Execution linking
 
 ** M1: Card Rendering Infrastructure
    :PROPERTIES:
