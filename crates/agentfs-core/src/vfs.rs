@@ -1038,27 +1038,37 @@ impl FsCore {
         let Some(user) = self.user_for_process(pid) else {
             return Err(FsError::AccessDenied);
         };
-        let branch_id = self.branch_for_process(pid);
-        let groups_hash = Self::groups_identity_hash(&user.groups);
+        let should_log = self.permissions_log_enabled()
+            && tracing::enabled!(target: "agentfs::permissions", tracing::Level::DEBUG);
+        let (branch_id, groups_hash) = if should_log {
+            (
+                Some(self.branch_for_process(pid)),
+                Some(Self::groups_identity_hash(&user.groups)),
+            )
+        } else {
+            (None, None)
+        };
         let nodes = self.nodes.lock().unwrap();
         let dir_node = nodes.get(&dir_id).ok_or(FsError::NotFound)?;
-        let mode_str = format!("{:#o}", dir_node.mode);
-        debug!(
-            target: "agentfs::permissions",
-            event = "ensure_search_permission",
-            pid = pid.as_u32(),
-            branch = %branch_id,
-            dir_id = dir_id.0,
-            mode = %mode_str,
-            dir_uid = dir_node.uid,
-            dir_gid = dir_node.gid,
-            node_ctime = dir_node.times.ctime,
-            node_ctime_nsec = dir_node.times.ctime_nsec,
-            user_uid = user.uid,
-            user_gid = user.gid,
-            user_groups = ?user.groups,
-            user_groups_hash = format_args!("{:016x}", groups_hash)
-        );
+        if let (Some(branch_id), Some(groups_hash)) = (branch_id, groups_hash) {
+            let mode_str = format!("{:#o}", dir_node.mode);
+            debug!(
+                target: "agentfs::permissions",
+                event = "ensure_search_permission",
+                pid = pid.as_u32(),
+                branch = %branch_id,
+                dir_id = dir_id.0,
+                mode = %mode_str,
+                dir_uid = dir_node.uid,
+                dir_gid = dir_node.gid,
+                node_ctime = dir_node.times.ctime,
+                node_ctime_nsec = dir_node.times.ctime_nsec,
+                user_uid = user.uid,
+                user_gid = user.gid,
+                user_groups = ?user.groups,
+                user_groups_hash = format_args!("{:016x}", groups_hash)
+            );
+        }
         if self.allowed_for_user(dir_node, &user, false, false, true) {
             Ok(())
         } else {
