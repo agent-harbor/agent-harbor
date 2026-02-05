@@ -10,7 +10,7 @@ import Store from 'electron-store';
 import guiCore from '@agent-harbor/gui-core';
 import { automationShell } from './browser-automation/automation-shell';
 import { startAutomationRpcServer } from './automation-rpc';
-import { startAhWebui, stopAhWebui, getWebuiUrl } from './ah-webui-subprocess';
+import { startAhWebui, stopAhWebui } from './ah-webui-subprocess';
 const { helloFromRust, getPlatform } = guiCore;
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)

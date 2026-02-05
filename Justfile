@@ -1793,6 +1793,11 @@ build-agentfs-extension-debug:
 build-agentfs-extension-release:
     cd adapters/macos/xcode/AgentFSKitExtension && CONFIGURATION=release ./build.sh
 
+# Build the AgentFSKitExtension as universal binary (arm64 + x86_64)
+# Required for macOS Electron universal builds
+build-agentfs-extension-universal:
+    cd adapters/macos/xcode/AgentFSKitExtension && ARCH=universal CONFIGURATION=release ./build.sh
+
 # Build the AgentHarbor Xcode project (includes embedded AgentFSKitExtension)
 build-agent-harbor-xcode:
     @echo "🔨 Building AgentHarbor macOS app with proper code signing..."
@@ -3019,41 +3024,52 @@ push-docker version:
 #   - On macOS/Windows: Cross-compilation to Linux (requires Docker for some targets)
 
 # Build Electron app for all Linux targets (AppImage, .deb, .rpm)
+# Includes building CLI binaries for both architectures
 # Output: electron-app/release/<version>/
-build-electron-linux: electron-build-webui
+build-electron-linux: electron-build-webui build-cli-linux
     @echo "Building Electron app for Linux (all targets)..."
     cd electron-app && yarn electron-builder --linux
     @echo "Linux packages built in electron-app/release/"
 
-# Build Electron .deb package only
-build-electron-linux-deb: electron-build-webui
+# Build Electron .deb package only (includes CLI binary build)
+build-electron-linux-deb: electron-build-webui build-cli-linux
     @echo "Building Electron .deb package..."
     cd electron-app && yarn electron-builder --linux deb
     @echo ".deb package built in electron-app/release/"
 
-# Build Electron .rpm package only
-build-electron-linux-rpm: electron-build-webui
+# Build Electron .rpm package only (includes CLI binary build)
+build-electron-linux-rpm: electron-build-webui build-cli-linux
     @echo "Building Electron .rpm package..."
     cd electron-app && yarn electron-builder --linux rpm
     @echo ".rpm package built in electron-app/release/"
 
-# Build Electron AppImage only
-build-electron-linux-appimage: electron-build-webui
+# Build Electron AppImage only (includes CLI binary build)
+build-electron-linux-appimage: electron-build-webui build-cli-linux
     @echo "Building Electron AppImage..."
     cd electron-app && yarn electron-builder --linux AppImage
     @echo "AppImage built in electron-app/release/"
 
 # Build Electron for Linux x64 only (all formats)
-build-electron-linux-x64: electron-build-webui
+build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     @echo "Building Electron app for Linux x64..."
     cd electron-app && yarn electron-builder --linux --x64
     @echo "Linux x64 packages built in electron-app/release/"
 
 # Build Electron for Linux arm64 only (all formats)
-build-electron-linux-arm64: electron-build-webui
+build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
     @echo "Building Electron app for Linux arm64..."
     cd electron-app && yarn electron-builder --linux --arm64
     @echo "Linux arm64 packages built in electron-app/release/"
+
+# Build Electron for Linux without building CLI binaries
+# Use this if you've already built CLI binaries separately
+build-electron-linux-skip-cli: electron-build-webui
+    @echo "Checking for pre-built CLI binaries..."
+    @test -f target/x86_64-unknown-linux-gnu/release/ah || (echo "Missing: target/x86_64-unknown-linux-gnu/release/ah" && exit 1)
+    @test -f target/aarch64-unknown-linux-gnu/release/ah || (echo "Missing: target/aarch64-unknown-linux-gnu/release/ah" && exit 1)
+    @echo "Building Electron app for Linux (all targets)..."
+    cd electron-app && yarn electron-builder --linux
+    @echo "Linux packages built in electron-app/release/"
 
 # Verify Electron Linux packages install and run correctly
 # Usage: just verify-electron-linux [path-to-package]
@@ -3072,3 +3088,149 @@ verify-electron-rpm path="":
 # Verify Electron AppImage specifically
 verify-electron-appimage path="":
     ./scripts/verify-electron-linux.sh --appimage "{{path}}"
+
+# ============================================================================
+# CLI Binary Build Targets for Electron Packaging
+# ============================================================================
+# These targets build the CLI binaries that are bundled into the Electron app.
+# electron-builder expects these binaries at specific paths (see electron-builder.yml).
+#
+# For macOS: Builds separate binaries for arm64 and x64 (electron-builder handles universal)
+# For Linux: Builds separate binaries for x64 and arm64
+
+# Build CLI binaries for macOS (both architectures for universal Electron app)
+# Output: target/{aarch64,x86_64}-apple-darwin/release/{ah,ah-fs-snapshots-daemon}
+build-cli-darwin-universal:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-cli-darwin-universal requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Building CLI binaries for macOS arm64..."
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+    @echo "Building CLI binaries for macOS x64..."
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+    @echo "CLI binaries built:"
+    @echo "  target/aarch64-apple-darwin/release/ah"
+    @echo "  target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon"
+    @echo "  target/x86_64-apple-darwin/release/ah"
+    @echo "  target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon"
+
+# Build CLI binaries for macOS arm64 only
+build-cli-darwin-arm64:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-cli-darwin-arm64 requires macOS"; \
+        exit 1; \
+    fi
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+
+# Build CLI binaries for macOS x64 only
+build-cli-darwin-x64:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-cli-darwin-x64 requires macOS"; \
+        exit 1; \
+    fi
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+
+# Build CLI binaries for Linux (both architectures)
+# Note: Cross-compilation from macOS requires appropriate toolchains
+# Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon}
+build-cli-linux:
+    @echo "Building CLI binaries for Linux x64..."
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+    @echo "Building CLI binaries for Linux arm64..."
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+    @echo "CLI binaries built:"
+    @echo "  target/x86_64-unknown-linux-gnu/release/ah"
+    @echo "  target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon"
+    @echo "  target/aarch64-unknown-linux-gnu/release/ah"
+    @echo "  target/aarch64-unknown-linux-gnu/release/ah-fs-snapshots-daemon"
+
+# Build CLI binaries for Linux x64 only
+build-cli-linux-x64:
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+
+# Build CLI binaries for Linux arm64 only
+build-cli-linux-arm64:
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+
+# ============================================================================
+# Electron macOS Desktop Application
+# ============================================================================
+# Build Electron-based desktop application for macOS.
+# Produces DMG and PKG installers with universal binary support.
+#
+# The Electron app bundles:
+#   - The ah CLI binary (for spawning `ah webui` subprocess)
+#   - The ah-fs-snapshots-daemon binary
+#   - The AgentFSKitExtension.appex (FSKit extension for AgentFS)
+#
+# Prerequisites:
+#   - Build CLI binaries: just build-cli-darwin-universal
+#   - Build FSKit extension: just build-agentfs-extension-release
+
+# Build Electron app for macOS (universal binary - DMG and PKG)
+# This is the full build including all prerequisites
+build-electron-macos: electron-build-webui build-cli-darwin-universal
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-electron-macos requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Building FSKit extension (universal)..."
+    just build-agentfs-extension-universal
+    @echo "Building Electron app for macOS (universal)..."
+    cd electron-app && yarn electron-builder --mac
+    @echo "macOS packages built in electron-app/release/"
+
+# Build Electron DMG only for macOS
+build-electron-macos-dmg: electron-build-webui build-cli-darwin-universal
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-electron-macos-dmg requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Building FSKit extension (universal)..."
+    just build-agentfs-extension-universal
+    @echo "Building Electron DMG for macOS..."
+    cd electron-app && yarn electron-builder --mac dmg
+    @echo "DMG built in electron-app/release/"
+
+# Build Electron PKG only for macOS
+build-electron-macos-pkg: electron-build-webui build-cli-darwin-universal
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-electron-macos-pkg requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Building FSKit extension (universal)..."
+    just build-agentfs-extension-universal
+    @echo "Building Electron PKG for macOS..."
+    cd electron-app && yarn electron-builder --mac pkg
+    @echo "PKG built in electron-app/release/"
+
+# Build Electron for macOS without building CLI binaries
+# Use this if you've already built CLI binaries separately
+build-electron-macos-skip-cli: electron-build-webui
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-electron-macos-skip-cli requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Checking for pre-built CLI binaries..."
+    @test -f target/aarch64-apple-darwin/release/ah || (echo "Missing: target/aarch64-apple-darwin/release/ah" && exit 1)
+    @test -f target/x86_64-apple-darwin/release/ah || (echo "Missing: target/x86_64-apple-darwin/release/ah" && exit 1)
+    @echo "Checking for FSKit extension..."
+    @test -d adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex || (echo "Missing: AgentFSKitExtension.appex - run 'just build-agentfs-extension-release'" && exit 1)
+    @echo "Building Electron app for macOS (universal)..."
+    cd electron-app && yarn electron-builder --mac
+    @echo "macOS packages built in electron-app/release/"
+
+# Verify Electron macOS packages
+verify-electron-macos path="":
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: verify-electron-macos requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Verifying Electron macOS package..."
+    @if [ -n "{{path}}" ]; then \
+        ./scripts/verify-macos-signing.sh "{{path}}"; \
+    else \
+        echo "Looking for package in electron-app/release/..."; \
+        find electron-app/release -name "*.dmg" -o -name "*.pkg" | head -1 | xargs -I{} ./scripts/verify-macos-signing.sh {}; \
+    fi
