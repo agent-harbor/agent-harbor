@@ -2713,22 +2713,55 @@ run-loop-driver *args:
 # ============================================================================
 # Linux Package Bundling (requires Nix on Linux)
 # ============================================================================
-# Generate distributable Linux packages from the agent-harbor Nix derivation
+# Generate distributable Linux packages from the agent-harbor Nix derivations
 # using NixOS/bundlers and ralismark/nix-appimage.
+#
+# M13: Linux Package Split
+# -------------------------
+# Packages are split into modular components:
+#   - agent-harbor-fs:  FUSE host binary (agentfs-fuse), depends on fuse3
+#   - agent-harbor-cli: ah, ah-fs-snapshots-daemon, depends on agent-harbor-fs
+#   - agent-harbor:     Meta package depending on agent-harbor-cli
 #
 # Bundler functions are re-exported in nix/packages.nix so that
 # `nix bundle --bundler .#<name>` uses the versions pinned in flake.lock.
 #
-# All three targets delegate to scripts/bundle-linux-package.sh which
-# validates the platform and invokes the appropriate nix bundle command.
+# All targets delegate to scripts/bundle-linux-package.sh which validates
+# the platform and invokes the appropriate nix bundle command.
 
 # Bundle the agent-harbor package as a .deb file (Linux only)
 bundle-deb:
     ./scripts/bundle-linux-package.sh deb
 
+# Bundle the agent-harbor-fs package as a .deb file (Linux only)
+bundle-deb-fs:
+    ./scripts/bundle-linux-package.sh deb agent-harbor-fs
+
+# Bundle the agent-harbor-cli package as a .deb file (Linux only)
+bundle-deb-cli:
+    ./scripts/bundle-linux-package.sh deb agent-harbor-cli
+
+# Bundle all split packages as .deb files (Linux only)
+# Produces: agent-harbor-fs.deb, agent-harbor-cli.deb, agent-harbor.deb
+bundle-deb-all:
+    ./scripts/bundle-linux-package.sh deb all
+
 # Bundle the agent-harbor package as an .rpm file (Linux only)
 bundle-rpm:
     ./scripts/bundle-linux-package.sh rpm
+
+# Bundle the agent-harbor-fs package as an .rpm file (Linux only)
+bundle-rpm-fs:
+    ./scripts/bundle-linux-package.sh rpm agent-harbor-fs
+
+# Bundle the agent-harbor-cli package as an .rpm file (Linux only)
+bundle-rpm-cli:
+    ./scripts/bundle-linux-package.sh rpm agent-harbor-cli
+
+# Bundle all split packages as .rpm files (Linux only)
+# Produces: agent-harbor-fs.rpm, agent-harbor-cli.rpm, agent-harbor.rpm
+bundle-rpm-all:
+    ./scripts/bundle-linux-package.sh rpm all
 
 # Bundle the agent-harbor package as an AppImage (Linux only)
 bundle-appimage:

@@ -2,7 +2,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Bundle the agent-harbor Nix package into a distributable Linux format.
+# Bundle Agent Harbor Nix packages into distributable Linux formats.
 #
 # Supported formats:
 #   deb       - Debian/Ubuntu .deb package  (via NixOS/bundlers#toDEB)
@@ -10,44 +10,115 @@
 #   appimage  - Portable AppImage           (via ralismark/nix-appimage)
 #
 # Usage:
-#   ./scripts/bundle-linux-package.sh <format> [output-link]
+#   ./scripts/bundle-linux-package.sh <format> [package] [output-link]
 #
-# The output-link defaults to "result-<format>".
+# Arguments:
+#   format      Package format: deb, rpm, or appimage
+#   package     Nix package to bundle (default: agent-harbor)
+#               Supported packages:
+#                 - agent-harbor      Complete suite (meta package)
+#                 - agent-harbor-fs   FUSE filesystem host only
+#                 - agent-harbor-cli  CLI tools only (ah, daemon)
+#   output-link Output symlink name (default: result-<format>[-<package>])
 #
-# Bundler functions are re-exported in the local flake (nix/packages.nix)
-# so that `nix bundle --bundler .#<name>` uses the versions pinned in
-# flake.lock.  These bundlers only produce Linux artifacts; the script
-# exits with an error on non-Linux hosts to give a clear diagnostic
-# rather than a cryptic Nix evaluation failure.
+# Examples:
+#   # Bundle the complete agent-harbor package
+#   ./scripts/bundle-linux-package.sh deb
+#
+#   # Bundle individual split packages
+#   ./scripts/bundle-linux-package.sh deb agent-harbor-fs
+#   ./scripts/bundle-linux-package.sh deb agent-harbor-cli
+#   ./scripts/bundle-linux-package.sh rpm agent-harbor-fs
+#
+#   # Bundle all split packages at once
+#   ./scripts/bundle-linux-package.sh deb all
+#
+# M13: Linux Package Split
+# -------------------------
+# As part of M13, the agent-harbor package is split into modular components:
+#   - agent-harbor-fs:  FUSE host binary (agentfs-fuse), depends on fuse3
+#   - agent-harbor-cli: ah, ah-fs-snapshots-daemon, depends on agent-harbor-fs
+#   - agent-harbor:     Meta package depending on agent-harbor-cli
+#
+# Note: Bundler functions are re-exported in the local flake (nix/packages.nix)
+# so that `nix bundle --bundler .#<name>` uses the versions pinned in flake.lock.
+# These bundlers only produce Linux artifacts; the script exits with an error
+# on non-Linux hosts.
 
 set -euo pipefail
 
-FORMAT="${1:?Usage: $0 <deb|rpm|appimage> [output-link]}"
-OUTPUT_LINK="${2:-result-${FORMAT}}"
+FORMAT="${1:?Usage: $0 <deb|rpm|appimage> [package] [output-link]}"
+PACKAGE="${2:-agent-harbor}"
+OUTPUT_LINK="${3:-}"
+
+# Validate package name
+VALID_PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli all"
+if [[ ! " ${VALID_PACKAGES} " =~ " ${PACKAGE} " ]]; then
+  echo "Error: unknown package '${PACKAGE}'." >&2
+  echo "Valid packages: ${VALID_PACKAGES}" >&2
+  exit 1
+fi
 
 if [[ "$(uname -s)" != "Linux" ]]; then
   echo "Error: .${FORMAT} bundling is only supported on Linux." >&2
   exit 1
 fi
 
+# Helper function to bundle a single package
+bundle_package() {
+  local format="$1"
+  local pkg="$2"
+  local output="${3:-result-${format}-${pkg}}"
+
+  echo "Building .${format} package for ${pkg}..."
+
+  case "${format}" in
+  deb)
+    nix bundle --bundler .#toDEB ".#${pkg}" -o "${output}"
+    ;;
+  rpm)
+    nix bundle --bundler .#toRPM ".#${pkg}" -o "${output}"
+    ;;
+  appimage)
+    nix bundle --bundler .#toAppImageNS ".#${pkg}" -o "${output}"
+    ;;
+  esac
+
+  echo "Done. Package created at: ${output}"
+}
+
+# Handle "all" to bundle all split packages
+if [[ "${PACKAGE}" == "all" ]]; then
+  echo "Building all split packages in ${FORMAT} format..."
+  echo ""
+
+  for pkg in agent-harbor-fs agent-harbor-cli agent-harbor; do
+    bundle_package "${FORMAT}" "${pkg}"
+    echo ""
+  done
+
+  echo "All packages built successfully."
+  exit 0
+fi
+
+# Set default output link if not provided
+if [[ -z "${OUTPUT_LINK}" ]]; then
+  if [[ "${PACKAGE}" == "agent-harbor" ]]; then
+    OUTPUT_LINK="result-${FORMAT}"
+  else
+    OUTPUT_LINK="result-${FORMAT}-${PACKAGE}"
+  fi
+fi
+
 case "${FORMAT}" in
 deb)
-  echo "Building .deb package..."
-  # toDEB is re-exported from NixOS/bundlers via nix/packages.nix bundlers output.
-  nix bundle --bundler .#toDEB .#agent-harbor -o "${OUTPUT_LINK}"
-  echo "Done. .deb package created at: ${OUTPUT_LINK}"
+  bundle_package deb "${PACKAGE}" "${OUTPUT_LINK}"
   ;;
 rpm)
-  echo "Building .rpm package..."
-  # toRPM is re-exported from NixOS/bundlers via nix/packages.nix bundlers output.
-  nix bundle --bundler .#toRPM .#agent-harbor -o "${OUTPUT_LINK}"
-  echo "Done. .rpm package created at: ${OUTPUT_LINK}"
+  bundle_package rpm "${PACKAGE}" "${OUTPUT_LINK}"
   ;;
 appimage)
-  echo "Building AppImage..."
-  # toAppImageNS is re-exported from ralismark/nix-appimage (User Namespace based).
-  nix bundle --bundler .#toAppImageNS .#agent-harbor -o "${OUTPUT_LINK}"
-  echo "Done. AppImage created at: ${OUTPUT_LINK}"
+  bundle_package appimage "${PACKAGE}" "${OUTPUT_LINK}"
   ;;
 *)
   echo "Error: unknown format '${FORMAT}'. Supported: deb, rpm, appimage" >&2

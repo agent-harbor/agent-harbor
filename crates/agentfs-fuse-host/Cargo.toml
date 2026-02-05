@@ -8,6 +8,17 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "AgentFS FUSE filesystem adapter library and host binary"
+
+# Library crate exposing the FUSE adapter for use by agentfs-fuse and other consumers
+[lib]
+name = "agentfs_fuse_host"
+path = "src/lib.rs"
+
+# Legacy binary - the standalone agentfs-fuse binary is now in the agentfs-fuse crate
+[[bin]]
+name = "agentfs-fuse-host"
+path = "src/main.rs"
 
 [features]
 # Enable FUSE support by default on Linux and macOS.

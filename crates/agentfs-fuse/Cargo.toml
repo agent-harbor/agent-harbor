@@ -1,0 +1,39 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agentfs-fuse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "AgentFS FUSE filesystem host binary for mounting agent workspaces"
+
+# This is a binary-only crate that provides the agentfs-fuse command.
+# The actual FUSE implementation lives in agentfs-fuse-host.
+
+[[bin]]
+name = "agentfs-fuse"
+path = "src/main.rs"
+
+[dependencies]
+# Re-export the host library which contains the actual FUSE implementation
+agentfs-fuse-host = { workspace = true }
+agentfs-core = { workspace = true }
+
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# FUSE dependency for mount options (cross-platform)
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { workspace = true, features = ["abi-7-40"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+fuser = { workspace = true, features = ["libfuse"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
