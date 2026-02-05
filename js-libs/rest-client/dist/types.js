@@ -9,5 +9,51 @@
  *
  * @see https://agent-harbor.com/docs/api
  */
-export {};
+// =============================================================================
+// Session Event Type Guards
+// =============================================================================
+/**
+ * Type guard for StatusEvent.
+ */
+export const isStatusEvent = (e) => e.type === 'status';
+/**
+ * Type guard for LogEvent.
+ */
+export const isLogEvent = (e) => e.type === 'log';
+/**
+ * Type guard for ProgressEvent.
+ */
+export const isProgressEvent = (e) => e.type === 'progress';
+/**
+ * Type guard for ThinkingEvent.
+ */
+export const isThinkingEvent = (e) => e.type === 'thinking';
+/**
+ * Type guard for ToolExecutionEvent.
+ */
+export const isToolExecutionEvent = (e) => e.type === 'tool_execution';
+/**
+ * Type guard for FileEditEvent.
+ */
+export const isFileEditEvent = (e) => e.type === 'file_edit';
+/**
+ * Type guard for SessionFileReadEvent.
+ */
+export const isFileReadEvent = (e) => e.type === 'file_read';
+/**
+ * Type guard for SessionUserInputEvent.
+ */
+export const isUserInputEvent = (e) => e.type === 'user_input';
+/**
+ * Type guard for SessionPlanEvent.
+ */
+export const isPlanEvent = (e) => e.type === 'plan';
+/**
+ * Type guard for SessionTurnCompleteEvent.
+ */
+export const isTurnCompleteEvent = (e) => e.type === 'turn_complete';
+/**
+ * Type guard for SessionDiffEvent.
+ */
+export const isDiffEvent = (e) => e.type === 'diff';
 //# sourceMappingURL=types.js.map

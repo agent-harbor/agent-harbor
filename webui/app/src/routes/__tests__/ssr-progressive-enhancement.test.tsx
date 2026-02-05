@@ -43,9 +43,9 @@ import type { SessionsResponse } from '~/lib/server-data';
 /**
  * Helper type for mock recent events used in tests.
  *
- * The actual Session type uses `(SessionEvent | Record<string, unknown>)[]` for
- * recent_events. These mock events use a simplified structure with `id`, `type`,
- * `timestamp`, and a flexible `data` field for test readability.
+ * Mock events use a simplified structure with `id`, `type`, `timestamp`,
+ * and a flexible `data` field for test readability. These are passed to
+ * the MockSessionCard component which handles them appropriately.
  */
 interface MockRecentEvent {
   id: string;
@@ -74,19 +74,19 @@ const createMockSession = (overrides: Partial<Session> = {}): Session => ({
       type: 'thinking',
       timestamp: '2025-01-26T10:00:00Z',
       data: { text: 'Analyzing the code...' },
-    },
+    } as Record<string, unknown>,
     {
       id: 'event-2',
       type: 'tool_execution',
       timestamp: '2025-01-26T10:01:00Z',
       data: { tool_name: 'read_file', status: 'running' },
-    },
+    } as Record<string, unknown>,
     {
       id: 'event-3',
       type: 'tool_last_line',
       timestamp: '2025-01-26T10:01:30Z',
       data: { tool_name: 'read_file', last_line: 'Reading file...' },
-    },
+    } as Record<string, unknown>,
   ],
   ...overrides,
 });
@@ -269,19 +269,19 @@ describe('M10: SSR & Progressive Enhancement Tests', () => {
             type: 'thinking',
             timestamp: '2025-01-26T10:00:00Z',
             data: { text: 'First activity' },
-          },
+          } as Record<string, unknown>,
           {
             id: 'event-2',
             type: 'tool_execution',
             timestamp: '2025-01-26T10:01:00Z',
             data: { tool_name: 'edit_file', status: 'running' },
-          },
+          } as Record<string, unknown>,
           {
             id: 'event-3',
             type: 'file_edit',
             timestamp: '2025-01-26T10:02:00Z',
             data: { path: 'src/file.ts', added: 5, removed: 2 },
-          },
+          } as Record<string, unknown>,
         ],
       });
 
