@@ -2792,6 +2792,41 @@ upload-repos-dry-run:
     ./scripts/upload-repo-cloudflare.sh --dry-run
 
 # ============================================================================
+# Install Script (curl | sh installer)
+# ============================================================================
+# The install script provides a one-liner installation experience:
+#   curl -fsSL https://install.agentharbor.io | sh
+#
+# It detects the OS/distro and configures the appropriate package repository.
+
+# Run install script in dry-run mode to test detection
+test-install-script-dry-run:
+    ./scripts/install.sh --dry-run
+
+# Verify the install script works correctly
+# Runs syntax checks and optional container tests
+verify-install-script *args="":
+    ./scripts/verify-install-script.sh {{args}}
+
+# Verify install script syntax only (no container tests)
+verify-install-script-syntax:
+    ./scripts/verify-install-script.sh --syntax-only
+
+# Verify install script in Ubuntu container only
+verify-install-script-ubuntu *args="":
+    ./scripts/verify-install-script.sh --ubuntu-only {{args}}
+
+# Verify install script in Fedora container only
+verify-install-script-fedora *args="":
+    ./scripts/verify-install-script.sh --fedora-only {{args}}
+
+# Verify install script with local repository
+# Usage: just verify-install-script-local dist/apt-repo  (for APT)
+# Usage: just verify-install-script-local dist/yum-repo  (for YUM)
+verify-install-script-local repo:
+    ./scripts/verify-install-script.sh --local-repo "{{repo}}"
+
+# ============================================================================
 # Docker Image (requires Nix; Linux builder needed for full build)
 # ============================================================================
 # Build a Docker image containing the `ah` CLI and `ah-fs-snapshots-daemon`.

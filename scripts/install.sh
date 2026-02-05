@@ -1,0 +1,757 @@
+#!/bin/sh
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Agent Harbor Installation Script
+#
+# This script provides a one-liner installation experience for Agent Harbor,
+# similar to Rust's rustup, Homebrew, or nvm. It automatically detects the
+# operating system and distribution, then configures the appropriate package
+# repository and installs Agent Harbor.
+#
+# Usage:
+#   curl -fsSL https://install.agentharbor.io | sh
+#
+#   Or with options:
+#   curl -fsSL https://install.agentharbor.io | sh -s -- [OPTIONS]
+#
+# Options:
+#   --dry-run           Show what would be done without making changes
+#   --no-color          Disable colored output
+#   --skip-verify       Skip verification after installation
+#   -h, --help          Show this help message
+#
+# Supported Platforms:
+#   Linux:
+#     - Debian, Ubuntu (APT)
+#     - Fedora, RHEL, CentOS, Rocky, AlmaLinux, Amazon Linux (YUM/DNF)
+#     - Alpine Linux (APK) - experimental
+#   macOS:
+#     - Homebrew (brew install blocksense-network/tap/agent-harbor)
+#
+# Security:
+#   - All downloads use HTTPS
+#   - Packages are GPG-signed
+#   - Repository metadata is verified
+#   - This script is wrapped in a main() function to prevent partial execution
+#     issues when piping from curl
+#
+# Manual Installation:
+#   If you prefer not to pipe to shell, see:
+#   https://agent-harbor.com/docs/install
+#
+# References:
+#   - https://gist.github.com/btm/6700524 (curl|sh security considerations)
+#   - https://wiki.debian.org/DebianRepository/UseThirdParty
+#   - https://dnf.readthedocs.io/en/latest/conf_ref.html
+
+set -eu
+
+# Repository URLs
+APT_REPO_URL="https://apt.agent-harbor.com"
+YUM_REPO_URL="https://yum.agent-harbor.com"
+HOMEBREW_TAP="blocksense-network/tap/agent-harbor"
+
+# Script options (can be overridden via command line)
+DRY_RUN="${DRY_RUN:-false}"
+NO_COLOR="${NO_COLOR:-false}"
+SKIP_VERIFY="${SKIP_VERIFY:-false}"
+
+# Detected system information (populated by detect_os)
+OS=""
+DISTRO=""
+DISTRO_VERSION=""
+ARCH=""
+
+# Privilege escalation helper
+SUDO=""
+
+# ============================================================================
+# Output helpers
+# ============================================================================
+
+# Check if colors should be used
+should_use_color() {
+    # Disable colors if requested or if not a tty
+    if [ "${NO_COLOR}" = "true" ]; then
+        return 1
+    fi
+    if [ -t 1 ]; then
+        return 0
+    fi
+    return 1
+}
+
+# Color codes (set dynamically based on terminal support)
+setup_colors() {
+    if should_use_color; then
+        RED='\033[0;31m'
+        GREEN='\033[0;32m'
+        YELLOW='\033[1;33m'
+        BLUE='\033[0;34m'
+        BOLD='\033[1m'
+        NC='\033[0m'
+    else
+        RED=''
+        GREEN=''
+        YELLOW=''
+        BLUE=''
+        BOLD=''
+        NC=''
+    fi
+}
+
+# Logging functions
+log_info() {
+    printf "%b[INFO]%b %s\n" "${GREEN}" "${NC}" "$*"
+}
+
+log_warn() {
+    printf "%b[WARN]%b %s\n" "${YELLOW}" "${NC}" "$*"
+}
+
+log_error() {
+    printf "%b[ERROR]%b %s\n" "${RED}" "${NC}" "$*" >&2
+}
+
+log_step() {
+    printf "\n%b==>%b %b%s%b\n" "${BLUE}" "${NC}" "${BOLD}" "$*" "${NC}"
+}
+
+log_dry_run() {
+    printf "%b[DRY RUN]%b Would execute: %s\n" "${YELLOW}" "${NC}" "$*"
+}
+
+# Print the Agent Harbor banner
+print_banner() {
+    printf "\n"
+    printf "%b" "${BOLD}"
+    printf "    _                    _     _   _            _               \n"
+    printf "   / \\   __ _  ___ _ __ | |_  | | | | __ _ _ __| |__   ___  _ __ \n"
+    printf "  / _ \\ / _\` |/ _ \\ '_ \\| __| | |_| |/ _\` | '__| '_ \\ / _ \\| '__|\n"
+    printf " / ___ \\ (_| |  __/ | | | |_  |  _  | (_| | |  | |_) | (_) | |   \n"
+    printf "/_/   \\_\\__, |\\___|_| |_|\\__| |_| |_|\\__,_|_|  |_.__/ \\___/|_|   \n"
+    printf "        |___/                                                    \n"
+    printf "%b" "${NC}"
+    printf "\n"
+    printf "Agent Harbor Installation Script\n"
+    printf "https://agent-harbor.com\n"
+    printf "\n"
+}
+
+# ============================================================================
+# Privilege escalation
+# ============================================================================
+
+# Set up sudo if needed
+# This verifies sudo is available and working before we start making changes
+setup_sudo() {
+    if [ "$(id -u)" -eq 0 ]; then
+        # Already root, no sudo needed
+        SUDO=""
+        return 0
+    fi
+
+    if ! command -v sudo >/dev/null 2>&1; then
+        log_error "This script requires root privileges, but sudo is not available."
+        log_error "Please run this script as root or install sudo first."
+        return 1
+    fi
+
+    SUDO="sudo"
+    log_info "This script requires root privileges. You may be prompted for your password."
+
+    # Verify sudo works before proceeding
+    # Using sudo -v to refresh/validate credentials without running a command
+    if [ "${DRY_RUN}" = "false" ]; then
+        if ! ${SUDO} -v >/dev/null 2>&1; then
+            log_error "sudo authentication failed. Please ensure you have sudo access."
+            return 1
+        fi
+    else
+        log_dry_run "${SUDO} -v (validate sudo credentials)"
+    fi
+
+    return 0
+}
+
+# Execute a command, respecting dry-run mode
+# Usage: run_cmd command arg1 arg2 ...
+run_cmd() {
+    if [ "${DRY_RUN}" = "true" ]; then
+        log_dry_run "$*"
+        return 0
+    fi
+    "$@"
+}
+
+# Execute a privileged command with sudo
+# Usage: run_sudo command arg1 arg2 ...
+run_sudo() {
+    if [ "${DRY_RUN}" = "true" ]; then
+        if [ -n "${SUDO}" ]; then
+            log_dry_run "${SUDO} $*"
+        else
+            log_dry_run "$*"
+        fi
+        return 0
+    fi
+    if [ -n "${SUDO}" ]; then
+        ${SUDO} "$@"
+    else
+        "$@"
+    fi
+}
+
+# ============================================================================
+# System detection
+# ============================================================================
+
+# Detect the operating system
+detect_os() {
+    OS="$(uname -s)"
+    ARCH="$(uname -m)"
+
+    case "${OS}" in
+        Linux)
+            detect_linux_distro
+            ;;
+        Darwin)
+            DISTRO="macos"
+            DISTRO_VERSION="$(sw_vers -productVersion 2>/dev/null || echo "unknown")"
+            ;;
+        *)
+            log_error "Unsupported operating system: ${OS}"
+            return 1
+            ;;
+    esac
+
+    # Normalize architecture names
+    case "${ARCH}" in
+        x86_64|amd64)
+            ARCH="x86_64"
+            ;;
+        aarch64|arm64)
+            ARCH="aarch64"
+            ;;
+        *)
+            log_warn "Uncommon architecture: ${ARCH}. Installation may not work."
+            ;;
+    esac
+
+    log_info "Detected: ${DISTRO} ${DISTRO_VERSION} (${ARCH}) on ${OS}"
+    return 0
+}
+
+# Detect Linux distribution from /etc/os-release
+detect_linux_distro() {
+    if [ -f /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        DISTRO="${ID:-unknown}"
+        DISTRO_VERSION="${VERSION_ID:-unknown}"
+
+        # Handle derivative distributions by mapping to parent
+        case "${DISTRO}" in
+            ubuntu|pop|linuxmint|elementary|zorin)
+                # Debian derivatives that use APT
+                DISTRO="ubuntu"
+                ;;
+            debian|raspbian|kali)
+                DISTRO="debian"
+                ;;
+            fedora)
+                DISTRO="fedora"
+                ;;
+            rhel|centos|rocky|almalinux|ol|scientific)
+                # RHEL and its derivatives
+                DISTRO="rhel"
+                ;;
+            amzn)
+                # Amazon Linux
+                DISTRO="amzn"
+                ;;
+            alpine)
+                DISTRO="alpine"
+                ;;
+            arch|manjaro|endeavouros)
+                DISTRO="arch"
+                ;;
+            opensuse*|sles)
+                DISTRO="opensuse"
+                ;;
+            *)
+                # Unknown distro, try to detect package manager
+                if command -v apt-get >/dev/null 2>&1; then
+                    DISTRO="debian"
+                elif command -v dnf >/dev/null 2>&1; then
+                    DISTRO="fedora"
+                elif command -v yum >/dev/null 2>&1; then
+                    DISTRO="rhel"
+                elif command -v apk >/dev/null 2>&1; then
+                    DISTRO="alpine"
+                else
+                    log_warn "Unknown Linux distribution: ${DISTRO}"
+                fi
+                ;;
+        esac
+    elif [ -f /etc/debian_version ]; then
+        DISTRO="debian"
+        DISTRO_VERSION="$(cat /etc/debian_version)"
+    elif [ -f /etc/redhat-release ]; then
+        DISTRO="rhel"
+        DISTRO_VERSION="unknown"
+    elif [ -f /etc/alpine-release ]; then
+        DISTRO="alpine"
+        DISTRO_VERSION="$(cat /etc/alpine-release)"
+    else
+        log_error "Cannot detect Linux distribution. No /etc/os-release found."
+        return 1
+    fi
+}
+
+# ============================================================================
+# Prerequisite checks
+# ============================================================================
+
+# Check and install prerequisites for the installation
+check_prerequisites() {
+    log_step "Checking prerequisites"
+
+    # Check for curl (needed to download GPG keys)
+    if ! command -v curl >/dev/null 2>&1; then
+        log_info "Installing curl..."
+        case "${DISTRO}" in
+            debian|ubuntu)
+                run_sudo apt-get update -qq
+                run_sudo apt-get install -y -qq curl
+                ;;
+            fedora)
+                run_sudo dnf install -y -q curl
+                ;;
+            rhel|amzn)
+                run_sudo yum install -y -q curl
+                ;;
+            alpine)
+                run_sudo apk add --quiet curl
+                ;;
+            macos)
+                # curl is always available on macOS
+                ;;
+            *)
+                log_error "Cannot install curl automatically. Please install it manually."
+                return 1
+                ;;
+        esac
+    fi
+
+    # Check for gpg (needed for key import on Linux)
+    if [ "${OS}" = "Linux" ] && ! command -v gpg >/dev/null 2>&1; then
+        log_info "Installing gnupg..."
+        case "${DISTRO}" in
+            debian|ubuntu)
+                run_sudo apt-get update -qq
+                run_sudo apt-get install -y -qq gnupg
+                ;;
+            fedora)
+                run_sudo dnf install -y -q gnupg2
+                ;;
+            rhel|amzn)
+                run_sudo yum install -y -q gnupg2
+                ;;
+            alpine)
+                run_sudo apk add --quiet gnupg
+                ;;
+        esac
+    fi
+
+    log_info "Prerequisites satisfied"
+    return 0
+}
+
+# ============================================================================
+# Installation methods
+# ============================================================================
+
+# Install on Debian/Ubuntu using APT
+install_apt() {
+    log_step "Installing Agent Harbor via APT"
+
+    log_info "Adding GPG key..."
+    run_sudo mkdir -p /etc/apt/keyrings
+
+    if [ "${DRY_RUN}" = "true" ]; then
+        log_dry_run "curl -fsSL ${APT_REPO_URL}/gpg-key.asc | gpg --dearmor > /etc/apt/keyrings/agent-harbor.gpg"
+    else
+        curl -fsSL "${APT_REPO_URL}/gpg-key.asc" | run_sudo sh -c 'gpg --dearmor > /etc/apt/keyrings/agent-harbor.gpg'
+    fi
+
+    log_info "Adding APT repository..."
+    SOURCES_LIST="/etc/apt/sources.list.d/agent-harbor.list"
+    APT_LINE="deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] ${APT_REPO_URL} stable main"
+
+    if [ "${DRY_RUN}" = "true" ]; then
+        log_dry_run "echo '${APT_LINE}' > ${SOURCES_LIST}"
+    else
+        echo "${APT_LINE}" | run_sudo tee "${SOURCES_LIST}" >/dev/null
+    fi
+
+    log_info "Updating package lists..."
+    run_sudo apt-get update -qq
+
+    log_info "Installing agent-harbor package..."
+    run_sudo apt-get install -y agent-harbor
+
+    return 0
+}
+
+# Install on Fedora using DNF
+install_fedora() {
+    log_step "Installing Agent Harbor via DNF"
+
+    log_info "Downloading repository configuration..."
+    if [ "${DRY_RUN}" = "true" ]; then
+        log_dry_run "curl -fsSL ${YUM_REPO_URL}/agent-harbor.repo > /etc/yum.repos.d/agent-harbor.repo"
+    else
+        curl -fsSL "${YUM_REPO_URL}/agent-harbor.repo" | run_sudo tee /etc/yum.repos.d/agent-harbor.repo >/dev/null
+    fi
+
+    log_info "Importing GPG key..."
+    run_sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
+
+    log_info "Installing agent-harbor package..."
+    run_sudo dnf install -y agent-harbor
+
+    return 0
+}
+
+# Install on RHEL/CentOS using YUM
+install_rhel() {
+    log_step "Installing Agent Harbor via YUM"
+
+    log_info "Downloading repository configuration..."
+    if [ "${DRY_RUN}" = "true" ]; then
+        log_dry_run "curl -fsSL ${YUM_REPO_URL}/agent-harbor.repo > /etc/yum.repos.d/agent-harbor.repo"
+    else
+        curl -fsSL "${YUM_REPO_URL}/agent-harbor.repo" | run_sudo tee /etc/yum.repos.d/agent-harbor.repo >/dev/null
+    fi
+
+    log_info "Importing GPG key..."
+    run_sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
+
+    log_info "Installing agent-harbor package..."
+    # Use dnf if available (RHEL 8+), otherwise yum
+    if command -v dnf >/dev/null 2>&1; then
+        run_sudo dnf install -y agent-harbor
+    else
+        run_sudo yum install -y agent-harbor
+    fi
+
+    return 0
+}
+
+# Install on Alpine Linux using APK
+install_alpine() {
+    log_step "Installing Agent Harbor via APK"
+
+    log_warn "Alpine Linux support is experimental."
+    log_warn "Agent Harbor Alpine packages are not yet available in production."
+    log_warn "Please use the AppImage or Docker image instead."
+
+    # For future implementation when Alpine packages are available:
+    # run_sudo apk add agent-harbor --repository "https://apk.agent-harbor.com"
+
+    print_manual_instructions
+    return 1
+}
+
+# Install on Arch Linux
+install_arch() {
+    log_step "Installing Agent Harbor on Arch Linux"
+
+    log_warn "Arch Linux packages are not yet available."
+    log_warn "Please use the AppImage or Docker image instead."
+
+    print_manual_instructions
+    return 1
+}
+
+# Install on openSUSE
+install_opensuse() {
+    log_step "Installing Agent Harbor on openSUSE"
+
+    log_warn "openSUSE packages are not yet available."
+    log_warn "Please use the AppImage or Docker image instead."
+
+    print_manual_instructions
+    return 1
+}
+
+# Install on macOS using Homebrew
+install_macos() {
+    log_step "Installing Agent Harbor via Homebrew"
+
+    # Check if Homebrew is installed
+    if ! command -v brew >/dev/null 2>&1; then
+        log_error "Homebrew is not installed."
+        log_info "Please install Homebrew first:"
+        log_info "  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
+        log_info ""
+        log_info "Then run this installer again, or install directly with:"
+        log_info "  brew install ${HOMEBREW_TAP}"
+        return 1
+    fi
+
+    log_info "Installing via Homebrew..."
+    run_cmd brew install "${HOMEBREW_TAP}"
+
+    return 0
+}
+
+# ============================================================================
+# Post-installation
+# ============================================================================
+
+# Verify the installation worked
+verify_installation() {
+    if [ "${SKIP_VERIFY}" = "true" ]; then
+        log_info "Skipping verification (--skip-verify)"
+        return 0
+    fi
+
+    log_step "Verifying installation"
+
+    if [ "${DRY_RUN}" = "true" ]; then
+        log_dry_run "ah --version"
+        return 0
+    fi
+
+    if ! command -v ah >/dev/null 2>&1; then
+        log_error "Installation completed but 'ah' command not found in PATH."
+        log_error "You may need to restart your shell or add the install location to PATH."
+        return 1
+    fi
+
+    VERSION_OUTPUT=$(ah --version 2>&1) || {
+        log_error "Installation completed but 'ah --version' failed."
+        return 1
+    }
+
+    log_info "Installation verified: ${VERSION_OUTPUT}"
+    return 0
+}
+
+# Print success message and next steps
+print_success() {
+    printf "\n"
+    printf "%b==============================================================================%b\n" "${GREEN}" "${NC}"
+    printf "%b  Agent Harbor has been installed successfully!                              %b\n" "${GREEN}" "${NC}"
+    printf "%b==============================================================================%b\n" "${GREEN}" "${NC}"
+    printf "\n"
+    printf "Get started:\n"
+    printf "  ah --help              Show available commands\n"
+    printf "  ah status              Check agent status\n"
+    printf "  ah webui               Start the web interface\n"
+    printf "\n"
+    printf "Documentation:\n"
+    printf "  https://agent-harbor.com/docs\n"
+    printf "\n"
+    printf "Support:\n"
+    printf "  https://github.com/blocksense-network/agent-harbor/issues\n"
+    printf "\n"
+}
+
+# Print manual installation instructions for unsupported systems
+print_manual_instructions() {
+    printf "\n"
+    printf "%b==============================================================================%b\n" "${YELLOW}" "${NC}"
+    printf "%b  Manual Installation Options                                                %b\n" "${YELLOW}" "${NC}"
+    printf "%b==============================================================================%b\n" "${YELLOW}" "${NC}"
+    printf "\n"
+    printf "1. Docker:\n"
+    printf "   docker pull ghcr.io/blocksense-network/agent-harbor:latest\n"
+    printf "   docker run --rm ghcr.io/blocksense-network/agent-harbor:latest ah --version\n"
+    printf "\n"
+    printf "2. AppImage (Linux):\n"
+    printf "   Download from: https://github.com/blocksense-network/agent-harbor/releases\n"
+    printf "   chmod +x agent-harbor-*.AppImage\n"
+    printf "   ./agent-harbor-*.AppImage --version\n"
+    printf "\n"
+    printf "3. Direct package download:\n"
+    printf "   .deb: https://github.com/blocksense-network/agent-harbor/releases\n"
+    printf "   .rpm: https://github.com/blocksense-network/agent-harbor/releases\n"
+    printf "\n"
+    printf "4. Nix:\n"
+    printf "   nix run github:blocksense-network/agent-harbor -- --version\n"
+    printf "\n"
+    printf "Documentation: https://agent-harbor.com/docs/install\n"
+    printf "\n"
+}
+
+# ============================================================================
+# Main installation logic
+# ============================================================================
+
+# Route to the appropriate installer based on detected OS/distro
+install_agent_harbor() {
+    case "${DISTRO}" in
+        debian|ubuntu)
+            install_apt
+            ;;
+        fedora)
+            install_fedora
+            ;;
+        rhel|amzn)
+            install_rhel
+            ;;
+        alpine)
+            install_alpine
+            ;;
+        arch)
+            install_arch
+            ;;
+        opensuse)
+            install_opensuse
+            ;;
+        macos)
+            install_macos
+            ;;
+        *)
+            log_error "Unsupported distribution: ${DISTRO}"
+            print_manual_instructions
+            return 1
+            ;;
+    esac
+}
+
+# Print usage information
+usage() {
+    cat <<EOF
+Agent Harbor Installation Script
+
+Usage:
+  curl -fsSL https://install.agentharbor.io | sh
+  curl -fsSL https://install.agentharbor.io | sh -s -- [OPTIONS]
+
+Options:
+  --dry-run           Show what would be done without making changes
+  --no-color          Disable colored output
+  --skip-verify       Skip verification after installation
+  -h, --help          Show this help message
+
+Environment Variables:
+  DRY_RUN=true        Same as --dry-run
+  NO_COLOR=true       Same as --no-color
+  SKIP_VERIFY=true    Same as --skip-verify
+
+Supported Platforms:
+  Linux:
+    - Debian, Ubuntu, Pop!_OS, Linux Mint, elementary OS (APT)
+    - Fedora (DNF)
+    - RHEL, CentOS, Rocky Linux, AlmaLinux, Amazon Linux (YUM/DNF)
+  macOS:
+    - Homebrew (Intel and Apple Silicon)
+
+Manual Installation:
+  See https://agent-harbor.com/docs/install for manual instructions.
+
+Example:
+  # Standard installation
+  curl -fsSL https://install.agentharbor.io | sh
+
+  # Dry run to see what would happen
+  curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run
+
+  # Install without verification
+  curl -fsSL https://install.agentharbor.io | sh -s -- --skip-verify
+EOF
+}
+
+# Parse command line arguments
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dry-run)
+                DRY_RUN="true"
+                shift
+                ;;
+            --no-color)
+                NO_COLOR="true"
+                shift
+                ;;
+            --skip-verify)
+                SKIP_VERIFY="true"
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                log_error "Unknown option: $1"
+                usage
+                exit 1
+                ;;
+        esac
+    done
+}
+
+# Main entry point
+# Wrapped in a function to prevent partial execution when piping from curl
+main() {
+    # Parse arguments first (before setting up colors)
+    parse_args "$@"
+
+    # Set up colors based on terminal support and options
+    setup_colors
+
+    # Print banner
+    print_banner
+
+    # Show dry-run notice if enabled
+    if [ "${DRY_RUN}" = "true" ]; then
+        log_warn "DRY RUN MODE: No changes will be made"
+        printf "\n"
+    fi
+
+    # Detect the operating system and distribution
+    if ! detect_os; then
+        log_error "Failed to detect operating system"
+        exit 1
+    fi
+
+    # Set up privilege escalation (skip for macOS which doesn't need sudo for brew)
+    if [ "${DISTRO}" != "macos" ]; then
+        if ! setup_sudo; then
+            log_error "Failed to set up sudo"
+            exit 1
+        fi
+    fi
+
+    # Check and install prerequisites
+    if ! check_prerequisites; then
+        log_error "Failed to satisfy prerequisites"
+        exit 1
+    fi
+
+    # Install Agent Harbor
+    if ! install_agent_harbor; then
+        log_error "Installation failed"
+        exit 1
+    fi
+
+    # Verify the installation
+    if ! verify_installation; then
+        log_error "Installation verification failed"
+        exit 1
+    fi
+
+    # Print success message
+    print_success
+
+    return 0
+}
+
+# Execute main with all arguments
+# This ensures the entire script is downloaded before execution begins
+main "$@"

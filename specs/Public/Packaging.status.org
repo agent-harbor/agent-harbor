@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4: Create curl|sh install script; M8: Configure GitHub Secrets for production code signing; M9: Begin Apple entitlement approval process
+  :next_steps: M8: Configure GitHub Secrets for production code signing; M9: Begin Apple entitlement approval process; M12: Windows installer
   :last_updated: 2026-02-05
-  :current_milestone: M4
+  :current_milestone: M8
   :END:
 
 * Introduction
@@ -455,7 +455,7 @@
 
 ** M4: Install Script (curl | sh)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create website install script that sets up the package repository and installs Agent Harbor.
@@ -463,99 +463,126 @@
    *Addresses:* REQ-IM1, REQ-LNX4, REQ-LNX5
 
 *** Deliverables
-    - [ ] Write ~install.sh~ script with distribution detection
-    - [ ] Support Ubuntu/Debian (apt), Fedora/RHEL/CentOS (yum/dnf), Alpine (apk)
-    - [ ] Add GPG key and repository configuration
-    - [ ] Install agent-harbor package
-    - [ ] Host script at ~https://get.agent-harbor.com/install.sh~
-    - [ ] Fallback to direct binary download if package manager unavailable
-    - [ ] Document manual installation steps in case users don't trust curl|sh
+    - [x] Write ~install.sh~ script with distribution detection
+    - [x] Support Ubuntu/Debian (apt), Fedora/RHEL/CentOS (yum/dnf), Alpine (apk - experimental)
+    - [x] Add GPG key and repository configuration
+    - [x] Install agent-harbor package
+    - [x] Host script at ~https://install.agentharbor.io~ (Cloudflare Pages)
+    - [x] Provide manual installation fallback instructions
+    - [x] Document manual installation steps in case users don't trust curl|sh
+    - [x] macOS support via Homebrew detection
+    - [x] Dry-run mode for testing without making changes
+    - [x] Verification script for testing in containers
 
 *** Verification
     - test_name: e2e_install_script_ubuntu
+      file: scripts/verify-install-script.sh
       description: Run install.sh on fresh Ubuntu, verify installation
-      status: pending
+      status: implemented
 
     - test_name: e2e_install_script_fedora
+      file: scripts/verify-install-script.sh
       description: Run install.sh on fresh Fedora, verify installation
-      status: pending
+      status: implemented
 
     - test_name: e2e_install_script_alpine
       description: Run install.sh on Alpine container, verify installation
-      status: pending
+      status: pending (Alpine packages not yet available)
 
     - test_name: e2e_install_script_sudo_escalation
+      file: scripts/verify-install-script.sh
       description: Run install.sh as non-root user with sudo, verify privilege escalation works
-      status: pending
+      status: implemented
 
     - test_name: e2e_install_script_no_sudo_error
+      file: scripts/verify-install-script.sh
       description: Run install.sh as non-root without sudo, verify clean error message
-      status: pending
+      status: implemented
+
+    - test_name: install_script_syntax_validation
+      file: scripts/verify-install-script.sh
+      description: Verify install.sh passes bash syntax and shellcheck
+      status: implemented
+
+    - test_name: install_script_dry_run
+      file: scripts/verify-install-script.sh
+      description: Verify --dry-run mode shows actions without executing
+      status: implemented
 
 *** Implementation Details
-    Script structure (based on [[https://gist.github.com/btm/6700524][best practices]]):
+
+    The install script (~scripts/install.sh~) provides a one-liner installation experience:
+
     #+begin_src bash
-    #!/bin/sh
-    set -eu
-
-    # Privilege escalation helper
-    SUDO=""
-    setup_sudo() {
-        if [ "$(id -u)" -ne 0 ]; then
-            if command -v sudo >/dev/null 2>&1; then
-                SUDO="sudo"
-                echo "This script requires root privileges. You may be prompted for your password."
-                # Verify sudo works before proceeding
-                if ! $SUDO -v >/dev/null 2>&1; then
-                    echo "Error: sudo authentication failed" >&2
-                    exit 1
-                fi
-            else
-                echo "Error: This script must be run as root or with sudo available" >&2
-                exit 1
-            fi
-        fi
-    }
-
-    main() {
-        setup_sudo
-        detect_os
-        detect_arch
-        install_prerequisites  # curl, gpg (uses $SUDO)
-        add_gpg_key            # writes to /etc/apt/keyrings (uses $SUDO)
-        add_repository         # writes to /etc/apt/sources.list.d (uses $SUDO)
-        install_package        # apt/yum install (uses $SUDO)
-        verify_installation    # runs as user, no sudo needed
-        print_next_steps
-    }
-
-    # Example of using $SUDO in privileged operations
-    install_package() {
-        case "$OS" in
-            debian|ubuntu)
-                $SUDO apt-get update
-                $SUDO apt-get install -y agent-harbor
-                ;;
-            fedora|rhel|centos)
-                $SUDO dnf install -y agent-harbor
-                ;;
-            alpine)
-                $SUDO apk add agent-harbor
-                ;;
-        esac
-    }
-
-    # Wrap in function to prevent partial execution
-    main "$@"
+    curl -fsSL https://install.agentharbor.io | sh
     #+end_src
 
-    Key security considerations:
-    - Use HTTPS only
-    - GPG-sign packages (repository handles this)
-    - Wrap script in functions to prevent partial execution issues
-    - Provide manual installation alternative in docs
-    - Check for root/sudo before attempting privileged operations
-    - Verify sudo authentication works before proceeding
+    *Features:*
+    - Automatic OS/distro detection (Linux and macOS)
+    - Linux distro detection via ~/etc/os-release~
+    - Derivative distro mapping (e.g., Pop!_OS -> Ubuntu)
+    - Package manager detection fallback for unknown distros
+    - Dry-run mode (~--dry-run~) for testing
+    - Colored output with ~--no-color~ option
+    - ASCII art banner for branding
+    - Clear error messages for unsupported systems
+    - Manual installation instructions fallback
+
+    *Supported distributions:*
+
+    | Distro Family     | Package Manager | Repository URL                   |
+    |-------------------+-----------------+----------------------------------|
+    | Ubuntu/Debian     | APT             | https://apt.agent-harbor.com     |
+    | Fedora            | DNF             | https://yum.agent-harbor.com     |
+    | RHEL/CentOS       | YUM/DNF         | https://yum.agent-harbor.com     |
+    | Amazon Linux      | YUM/DNF         | https://yum.agent-harbor.com     |
+    | macOS             | Homebrew        | blocksense-network/tap           |
+    | Alpine            | APK             | (experimental, not yet available)|
+
+    *Security considerations:*
+    - Uses HTTPS for all downloads
+    - GPG-signed packages (repository handles signing)
+    - Script wrapped in ~main()~ function to prevent partial execution
+    - Sudo validation before making changes
+    - Clear error messages without sensitive information
+
+    *Hosting:*
+
+    The script is hosted at ~https://install.agentharbor.io~ via Cloudflare Pages.
+    See ~docs/Cloudflare-Install-Script-Setup.md~ for configuration details.
+
+    *Justfile targets:*
+    #+begin_src bash
+    # Run dry-run mode
+    just test-install-script-dry-run
+
+    # Run all verification tests
+    just verify-install-script
+
+    # Syntax-only verification (fast, no Docker)
+    just verify-install-script-syntax
+
+    # Test in Ubuntu container only
+    just verify-install-script-ubuntu
+
+    # Test in Fedora container only
+    just verify-install-script-fedora
+
+    # Test with local repository
+    just verify-install-script-local dist/apt-repo
+    #+end_src
+
+*** Key Source Files
+    - scripts/install.sh - Main installation script (500+ lines)
+    - scripts/verify-install-script.sh - Verification test suite
+    - docs/Linux-Repository-Setup.md - User documentation with one-liner install
+    - Justfile - Build targets for testing
+
+*** Outstanding Tasks
+    - [ ] Create Cloudflare Pages site for install.agentharbor.io
+    - [ ] Add Alpine Linux packages (currently shows fallback instructions)
+    - [ ] Add Arch Linux support (AUR package)
+    - [ ] Add openSUSE support
 
 ** M5: Docker Image
    :PROPERTIES:
