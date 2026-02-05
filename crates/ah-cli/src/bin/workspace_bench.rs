@@ -1310,6 +1310,51 @@ fn provider_from_args(
                 ))
             }
         }
+        FsSnapshotsType::AgentfsFuse => {
+            #[cfg(feature = "agentfs")]
+            {
+                Ok(Box::new(ah_fs_snapshots::AgentFsProvider::with_mode(
+                    ah_fs_snapshots::AgentFsMode::Fuse,
+                )))
+            }
+            #[cfg(not(feature = "agentfs"))]
+            {
+                let _ = repo;
+                Err(anyhow!(
+                    "AgentFS provider requested but not compiled (enable feature 'agentfs')"
+                ))
+            }
+        }
+        FsSnapshotsType::AgentfsInterpose => {
+            #[cfg(feature = "agentfs")]
+            {
+                Ok(Box::new(ah_fs_snapshots::AgentFsProvider::with_mode(
+                    ah_fs_snapshots::AgentFsMode::Interpose,
+                )))
+            }
+            #[cfg(not(feature = "agentfs"))]
+            {
+                let _ = repo;
+                Err(anyhow!(
+                    "AgentFS provider requested but not compiled (enable feature 'agentfs')"
+                ))
+            }
+        }
+        FsSnapshotsType::AgentfsFskit => {
+            #[cfg(feature = "agentfs")]
+            {
+                Ok(Box::new(ah_fs_snapshots::AgentFsProvider::with_mode(
+                    ah_fs_snapshots::AgentFsMode::FSKit,
+                )))
+            }
+            #[cfg(not(feature = "agentfs"))]
+            {
+                let _ = repo;
+                Err(anyhow!(
+                    "AgentFS provider requested but not compiled (enable feature 'agentfs')"
+                ))
+            }
+        }
         FsSnapshotsType::Disable => Err(anyhow!(
             "Snapshots disabled: no provider available (use --strategy git-worktree for isolation)"
         )),

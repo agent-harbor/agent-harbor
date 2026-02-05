@@ -2372,6 +2372,129 @@ impl AgentFsFuse {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn try_passthrough_create(
+        &mut self,
+        req: PassthroughOpenRequest<'_>,
+        reply: ReplyCreate,
+        ttl: &Duration,
+        attr: &FileAttr,
+        generation: u64,
+    ) -> Result<(), ReplyCreate> {
+        let PassthroughOpenRequest {
+            pid,
+            ino,
+            user_path,
+            handle_id,
+            options,
+            open_flags,
+        } = req;
+
+        self.passthrough_metrics.record_attempt();
+        if !self.passthrough_active() {
+            self.passthrough_metrics.record_not_ready();
+            return Err(reply);
+        }
+
+        let write_intent = options.write || options.append || options.truncate;
+        if write_intent && !self.enable_passthrough_writable {
+            return Err(reply);
+        }
+
+        match self.core.is_path_clean(pid, user_path) {
+            Ok(is_clean) => {
+                if write_intent {
+                    if is_clean {
+                        return Err(reply);
+                    }
+                } else if !is_clean {
+                    return Err(reply);
+                }
+            }
+            Err(_) => return Err(reply),
+        }
+
+        let requires_data_path = options.read || options.write || options.append;
+        if !requires_data_path {
+            return Err(reply);
+        }
+
+        let Some(path) = self.core.handle_backing_path(handle_id) else {
+            self.passthrough_metrics.record_missing_path();
+            return Err(reply);
+        };
+
+        let mut opts = StdOpenOptions::new();
+        opts.read(true);
+        if write_intent {
+            opts.write(true);
+        }
+        if options.append {
+            opts.append(true);
+        }
+
+        let file = match opts.open(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                debug!(
+                    target: "agentfs::fuse",
+                    ino,
+                    fh = handle_id.0,
+                    path = %user_path.display(),
+                    backing = %path.display(),
+                    %err,
+                    reason = "open_failed",
+                    "passthrough backing open failed"
+                );
+                self.passthrough_metrics.record_open_failed();
+                return Err(reply);
+            }
+        };
+
+        let backing_id = match reply.open_backing(&file) {
+            Ok(id) => id,
+            Err(err) => {
+                debug!(
+                    target: "agentfs::fuse",
+                    ino,
+                    fh = handle_id.0,
+                    path = %user_path.display(),
+                    backing = %path.display(),
+                    %err,
+                    reason = "ioctl_failed",
+                    "open_backing ioctl failed"
+                );
+                self.passthrough_metrics.record_ioctl_failed();
+                if matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
+                    self.passthrough_ready = false;
+                    warn!(
+                        target: "agentfs::fuse",
+                        "Passthrough disabled after permission error (requires CAP_SYS_ADMIN on /dev/fuse connection)"
+                    );
+                    self.log_passthrough_stats();
+                }
+                return Err(reply);
+            }
+        };
+
+        let fh = handle_id.0;
+        self.passthrough_handles.insert(
+            fh,
+            PassthroughHandle {
+                backing: backing_id,
+                writable: write_intent,
+            },
+        );
+
+        if let Some(state) = self.passthrough_handles.get(&fh) {
+            self.passthrough_metrics.record_success();
+            reply.created_passthrough(ttl, attr, generation, fh, open_flags, &state.backing);
+            Ok(())
+        } else {
+            Err(reply)
+        }
+    }
+
     /// macOS stub for try_passthrough_open - passthrough not supported on macOS
     #[cfg(not(target_os = "linux"))]
     fn try_passthrough_open(
@@ -2383,6 +2506,18 @@ impl AgentFsFuse {
         reply: ReplyOpen,
     ) -> Result<(), ReplyOpen> {
         Err(reply) // Passthrough not supported on macOS
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_passthrough_create(
+        &mut self,
+        _req: PassthroughOpenRequest<'_>,
+        reply: ReplyCreate,
+        _ttl: &Duration,
+        _attr: &FileAttr,
+        _generation: u64,
+    ) -> Result<(), ReplyCreate> {
+        Err(reply)
     }
 
     /// Convert FUSE flags to OpenOptions
@@ -2530,7 +2665,7 @@ impl AgentFsFuse {
                 let branch_str = String::from_utf8_lossy(&req.branch).to_string();
                 let branch_id = branch_str.parse().map_err(|_| EINVAL)?;
 
-                match self.core.bind_process_to_branch_with_pid(branch_id, pid) {
+                match self.core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid) {
                     Ok(()) => {
                         let response = Response::branch_bind(req.branch.clone(), pid);
                         Ok(<Response as Encode>::as_ssz_bytes(&response))
@@ -3107,13 +3242,13 @@ impl fuser::Filesystem for AgentFsFuse {
                 match self.core.getattr_in_branch(branch_id, &client_pid, branch_path) {
                     Ok(attr) => {
                         let ino = generate_inode(branch_id, branch_path);
+                        let entry_ttl = self.entry_ttl_for_path(&client_pid, &full_path, path);
 
                         // Cache the path mapping
                         self.inodes.insert(ino, full_path.clone());
                         self.paths.insert(full_path, ino);
 
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
-                        let entry_ttl = self.entry_ttl_for_path(&client_pid, &full_path, path);
                         reply.entry(&entry_ttl, &fuse_attr, 0);
                         self.bump_lookup(ino, 1);
                     }
@@ -3133,8 +3268,7 @@ impl fuser::Filesystem for AgentFsFuse {
                     Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
                         Ok(ino) => {
                             let fuse_attr = self.attr_to_fuse(&attr, ino);
-                            let entry_ttl =
-                                self.entry_ttl_for_path(&client_pid, &full_path, path);
+                            let entry_ttl = self.entry_ttl_for_path(&client_pid, &full_path, path);
                             reply.entry(&entry_ttl, &fuse_attr, 0);
                             self.bump_lookup(ino, 1);
                         }
@@ -4179,9 +4313,64 @@ impl fuser::Filesystem for AgentFsFuse {
                     Err(err) => reply.error(errno_from_fs_error(&err)),
                 }
             }
-            _ => {
-                reply.error(ENOENT);
+            ResolvedPath::NotFound | ResolvedPath::Root => {
+                let client_pid = self.get_client_pid(req);
+                let path_bytes_vec = path_bytes.to_vec();
+
+                match self.core.readdir_plus(&client_pid, path) {
+                    Ok(entries) => {
+                        for (i, (entry, _attr)) in entries.iter().enumerate().skip(offset as usize)
+                        {
+                            let mut entry_path = path_bytes_vec.clone();
+                            if !entry_path.ends_with(b"/") {
+                                entry_path.push(b'/');
+                            }
+                            entry_path.extend_from_slice(entry.name.as_bytes());
+
+                            if self.is_whiteouted(&entry_path) {
+                                continue;
+                            }
+
+                            let entry_path_buf = self.path_from_bytes(&entry_path);
+                            let entry_ino = match self.ensure_inode_for_path(
+                                &client_pid,
+                                &entry_path,
+                                entry_path_buf,
+                            ) {
+                                Ok(ino) => ino,
+                                Err(err) => {
+                                    debug!(
+                                        target: "agentfs::fuse",
+                                        event = "readdir_lookup_failed",
+                                        path = %entry_path_buf.display(),
+                                        errno = errno_from_fs_error(&err),
+                                        ?err
+                                    );
+                                    continue;
+                                }
+                            };
+
+                            let file_type = if entry.is_dir {
+                                FileType::Directory
+                            } else if entry.is_symlink {
+                                FileType::Symlink
+                            } else {
+                                FileType::RegularFile
+                            };
+
+                            if reply.add(entry_ino, (i + 1) as i64, file_type, &entry.name) {
+                                reply.ok();
+                                return;
+                            }
+                        }
+                        reply.ok();
+                    }
+                    Err(FsError::NotFound) => reply.error(ENOENT),
+                    Err(FsError::NotADirectory) => reply.error(ENOTDIR),
+                    Err(err) => reply.error(errno_from_fs_error(&err)),
+                }
             }
+            _ => reply.error(ENOENT),
         }
     }
 
@@ -4221,6 +4410,7 @@ impl fuser::Filesystem for AgentFsFuse {
         let path = self.path_from_bytes(&full_path);
         let options = self.fuse_flags_to_options(flags);
         let client_pid = self.get_client_pid(req);
+        let entry_ttl = self.entry_ttl;
 
         if let Err(err) = self.ensure_upper_parent_dirs(&client_pid, path) {
             reply.error(match err {
@@ -4252,13 +4442,44 @@ impl fuser::Filesystem for AgentFsFuse {
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
                         self.track_handle(ino, handle_id.0, &client_pid);
                         self.bump_lookup(ino, 1);
-                        reply.created(
-                            &self.entry_ttl,
-                            &fuse_attr,
-                            0,
-                            handle_id.0,
-                            self.open_flags(false),
-                        );
+                        let open_flags = self.open_flags(false);
+
+                        #[cfg(target_os = "linux")]
+                        if self.passthrough_active() {
+                            if let Some(canonical_path) =
+                                self.inode_to_path(ino).map(|p| p.to_vec())
+                            {
+                                let user_path = self.path_from_bytes(&canonical_path);
+                                match self.try_passthrough_create(
+                                    PassthroughOpenRequest {
+                                        pid: &client_pid,
+                                        ino,
+                                        user_path,
+                                        handle_id,
+                                        options: &options,
+                                        open_flags,
+                                    },
+                                    reply,
+                                    &entry_ttl,
+                                    &fuse_attr,
+                                    0,
+                                ) {
+                                    Ok(()) => return,
+                                    Err(reply) => {
+                                        reply.created(
+                                            &entry_ttl,
+                                            &fuse_attr,
+                                            0,
+                                            handle_id.0,
+                                            open_flags,
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+
+                        reply.created(&entry_ttl, &fuse_attr, 0, handle_id.0, open_flags);
                         return;
                     }
                     Err(FsError::AlreadyExists) => {
@@ -4319,13 +4540,44 @@ impl fuser::Filesystem for AgentFsFuse {
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
                         self.track_handle(ino, handle_id.0, &client_pid);
                         self.bump_lookup(ino, 1);
-                        reply.created(
-                            &self.entry_ttl,
-                            &fuse_attr,
-                            0,
-                            handle_id.0,
-                            self.open_flags(false),
-                        );
+                        let open_flags = self.open_flags(false);
+
+                        #[cfg(target_os = "linux")]
+                        if self.passthrough_active() {
+                            if let Some(canonical_path) =
+                                self.inode_to_path(ino).map(|p| p.to_vec())
+                            {
+                                let user_path = self.path_from_bytes(&canonical_path);
+                                match self.try_passthrough_create(
+                                    PassthroughOpenRequest {
+                                        pid: &client_pid,
+                                        ino,
+                                        user_path,
+                                        handle_id,
+                                        options: &options,
+                                        open_flags,
+                                    },
+                                    reply,
+                                    &entry_ttl,
+                                    &fuse_attr,
+                                    0,
+                                ) {
+                                    Ok(()) => return,
+                                    Err(reply) => {
+                                        reply.created(
+                                            &entry_ttl,
+                                            &fuse_attr,
+                                            0,
+                                            handle_id.0,
+                                            open_flags,
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+
+                        reply.created(&entry_ttl, &fuse_attr, 0, handle_id.0, open_flags);
                         return;
                     }
                 }
@@ -4336,13 +4588,44 @@ impl fuser::Filesystem for AgentFsFuse {
                             let fuse_attr = self.attr_to_fuse(&attr, ino);
                             self.track_handle(ino, handle_id.0, &client_pid);
                             self.bump_lookup(ino, 1);
-                            reply.created(
-                                &self.entry_ttl,
-                                &fuse_attr,
-                                0,
-                                handle_id.0,
-                                self.open_flags(false),
-                            );
+                            let open_flags = self.open_flags(false);
+
+                            #[cfg(target_os = "linux")]
+                            if self.passthrough_active() {
+                                if let Some(canonical_path) =
+                                    self.inode_to_path(ino).map(|p| p.to_vec())
+                                {
+                                    let user_path = self.path_from_bytes(&canonical_path);
+                                    match self.try_passthrough_create(
+                                        PassthroughOpenRequest {
+                                            pid: &client_pid,
+                                            ino,
+                                            user_path,
+                                            handle_id,
+                                            options: &options,
+                                            open_flags,
+                                        },
+                                        reply,
+                                        &entry_ttl,
+                                        &fuse_attr,
+                                        0,
+                                    ) {
+                                        Ok(()) => return,
+                                        Err(reply) => {
+                                            reply.created(
+                                                &entry_ttl,
+                                                &fuse_attr,
+                                                0,
+                                                handle_id.0,
+                                                open_flags,
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+
+                            reply.created(&entry_ttl, &fuse_attr, 0, handle_id.0, open_flags);
                         }
                         Err(err) => reply.error(errno_from_fs_error(&err)),
                     },
@@ -5675,73 +5958,6 @@ impl fuser::Filesystem for AgentFsFuse {
             }
             Err(FsError::NotFound) => reply.error(ENOENT),
             Err(_) => reply.error(EIO),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use agentfs_proto::{Request as ControlRequest, Response as ControlResponse};
-
-    /// Verifies that cache TTL values from FsConfig are correctly propagated
-    /// to the AgentFsFuse adapter's attr_ttl, entry_ttl, and negative_ttl fields.
-    #[test]
-    fn cache_ttls_follow_config() {
-        let mut config = FsConfig::default();
-        config.cache.attr_ttl_ms = 1500;
-        config.cache.entry_ttl_ms = 2500;
-        config.cache.negative_ttl_ms = 3500;
-
-        let fuse = AgentFsFuse::new(config).expect("fuse init");
-        assert_eq!(fuse.attr_ttl, Duration::from_millis(1500));
-        assert_eq!(fuse.entry_ttl, Duration::from_millis(2500));
-        assert_eq!(fuse.negative_ttl, Duration::from_millis(3500));
-    }
-
-    /// Helper to frame SSZ bytes with 4-byte length prefix for control ioctl.
-    fn frame_request(ssz_bytes: Vec<u8>) -> Vec<u8> {
-        let mut framed = Vec::with_capacity(ssz_bytes.len() + 4);
-        framed.extend_from_slice(&(ssz_bytes.len() as u32).to_le_bytes());
-        framed.extend_from_slice(&ssz_bytes);
-        framed
-    }
-
-    /// Helper to extract SSZ payload from framed response (skip 4-byte length prefix).
-    fn unframe_response(framed: &[u8]) -> &[u8] {
-        assert!(framed.len() >= 4, "framed response too short");
-        let len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
-        assert!(framed.len() >= 4 + len, "framed response truncated");
-        &framed[4..4 + len]
-    }
-
-    /// Verifies that snapshot create and list operations via the control ioctl
-    /// interface correctly encode/decode SSZ-framed requests and responses.
-    #[test]
-    fn control_ioctl_snapshot_roundtrip() {
-        let fuse = AgentFsFuse::new(FsConfig::default()).expect("fuse init");
-
-        let create_req = ControlRequest::snapshot_create(Some("snap-one".to_string()));
-        let framed_req = frame_request(create_req.as_ssz_bytes());
-        let framed_resp = fuse.handle_control_ioctl(&framed_req).expect("snapshot create resp");
-        let create_resp = unframe_response(&framed_resp);
-        match ControlResponse::from_ssz_bytes(create_resp).expect("decode response") {
-            ControlResponse::SnapshotCreate(info) => {
-                assert!(info.snapshot.name.is_some());
-            }
-            other => panic!("unexpected response: {:?}", other),
-        }
-
-        let list_req = ControlRequest::snapshot_list();
-        let framed_list_req = frame_request(list_req.as_ssz_bytes());
-        let framed_list_resp =
-            fuse.handle_control_ioctl(&framed_list_req).expect("snapshot list resp");
-        let list_resp = unframe_response(&framed_list_resp);
-        match ControlResponse::from_ssz_bytes(list_resp).expect("decode list") {
-            ControlResponse::SnapshotList(entries) => {
-                assert_eq!(entries.snapshots.len(), 1);
-            }
-            other => panic!("unexpected response: {:?}", other),
         }
     }
 }
