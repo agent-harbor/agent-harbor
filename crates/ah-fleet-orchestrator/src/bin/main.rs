@@ -28,8 +28,11 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use ah_fleet_orchestrator::{FleetConfig, FleetOrchestratorBuilder};
+use ah_fleet_orchestrator::selector::TestSelector;
+use ah_fleet_orchestrator::table::{format_table, format_summary, TableStyle};
 use clap::{Parser, Subcommand};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -77,6 +80,42 @@ enum Command {
 
     /// Verify all VMs are reachable (connect only).
     Verify,
+
+    /// Run tests on selected VMs.
+    ///
+    /// Execute a test command across fleet VMs and aggregate results.
+    /// Use --all for all VMs, --host for specific hosts, or --tag for tag filtering.
+    ///
+    /// Example: ah-fleet-orchestrator test --all -- cargo test
+    Test {
+        /// Run tests on all VMs in the fleet.
+        #[arg(long, group = "selector")]
+        all: bool,
+
+        /// Run tests on a specific host (can be repeated).
+        #[arg(long = "host", value_name = "NAME", group = "selector")]
+        hosts: Vec<String>,
+
+        /// Run tests on VMs matching a tag (format: key=value or just value).
+        #[arg(long = "tag", value_name = "TAG", group = "selector")]
+        tags: Vec<String>,
+
+        /// Timeout for each test execution in seconds.
+        #[arg(long, default_value = "300")]
+        timeout: u64,
+
+        /// Directory to store test result logs.
+        #[arg(long, value_name = "DIR")]
+        results_dir: Option<PathBuf>,
+
+        /// Use Unicode box-drawing characters for the results table.
+        #[arg(long)]
+        unicode: bool,
+
+        /// The test command to execute (everything after --).
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
 }
 
 #[tokio::main]
@@ -142,6 +181,94 @@ async fn main() -> ExitCode {
         Command::Verify => {
             info!("Running verify (connect only)");
             orchestrator.execute_verify().await
+        }
+        Command::Test {
+            all,
+            hosts,
+            tags,
+            timeout,
+            results_dir,
+            unicode,
+            command,
+        } => {
+            // Build the selector based on CLI arguments
+            let selector = if all {
+                TestSelector::all()
+            } else if !hosts.is_empty() {
+                TestSelector::hosts(hosts)
+            } else if !tags.is_empty() {
+                TestSelector::tags(tags)
+            } else {
+                // Default to all if nothing specified
+                TestSelector::all()
+            };
+
+            // Join command parts into a single string
+            let test_command = command.join(" ");
+
+            info!(
+                "Running tests with selector: {}, command: {}",
+                selector.description(),
+                test_command
+            );
+
+            let timeout_duration = Duration::from_secs(timeout);
+
+            let test_result = orchestrator
+                .run_tests(selector, &test_command, timeout_duration, results_dir)
+                .await;
+
+            // Handle test result separately since it returns FleetTestResult
+            match test_result {
+                Ok(fleet_test_result) => {
+                    let table_style = if unicode {
+                        TableStyle::Unicode
+                    } else {
+                        TableStyle::Ascii
+                    };
+
+                    if cli.json {
+                        // Output JSON result
+                        match fleet_test_result.to_json() {
+                            Ok(json) => println!("{}", json),
+                            Err(e) => {
+                                error!("Failed to serialize test result: {}", e);
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        // Output human-readable summary with table
+                        println!();
+                        println!("=== Test Results ===");
+                        println!("Command: {}", fleet_test_result.command);
+                        println!();
+                        println!("{}", format_table(&fleet_test_result, table_style));
+                        println!();
+                        println!("{}", format_summary(&fleet_test_result));
+
+                        if let Some(ref dir) = fleet_test_result.results_dir {
+                            println!();
+                            println!("Results directory: {}", dir.display());
+                        }
+                    }
+
+                    if fleet_test_result.is_success() {
+                        info!("All tests passed");
+                        return ExitCode::SUCCESS;
+                    } else {
+                        error!(
+                            "Tests failed on {} host(s): {:?}",
+                            fleet_test_result.failure_count,
+                            fleet_test_result.failed_hosts()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+                Err(e) => {
+                    error!("Test execution failed: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            }
         }
     };
 

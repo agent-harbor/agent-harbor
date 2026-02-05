@@ -547,3 +547,355 @@ name = "empty"
     assert_eq!(result.failure_count, 0);
     assert!(result.vm_results.is_empty());
 }
+
+// =============================================================================
+// Test Runner Mock Tests (M5G)
+// =============================================================================
+
+use ah_fleet_orchestrator::{FleetTestResult, HostTestResult, TestSelector};
+
+/// Create a fleet configuration with 3 VMs tagged with different OS types.
+///
+/// This configuration is used to test selector filtering and result aggregation.
+fn create_tagged_three_vm_config() -> FleetConfig {
+    let config_str = r#"
+[fleet]
+name = "tagged-fleet"
+concurrency = 3
+
+[[vms]]
+name = "linux-vm"
+hostname = "192.168.1.100"
+username = "testuser"
+os = "linux"
+tags = ["os=linux", "tier=1", "primary"]
+workspace = "~/workspace"
+
+[[vms]]
+name = "macos-vm"
+hostname = "192.168.1.101"
+username = "testuser"
+os = "macos"
+tags = ["os=macos", "tier=2", "secondary"]
+workspace = "~/workspace"
+
+[[vms]]
+name = "windows-vm"
+hostname = "192.168.1.102"
+username = "admin"
+os = "windows"
+tags = ["os=windows", "tier=2", "secondary"]
+workspace = "C:\\workspace"
+"#;
+    toml::from_str(config_str).unwrap()
+}
+
+/// Mock test: 3 VMs with all tests passing.
+///
+/// Verifies that FleetTestResult correctly aggregates results when all VMs pass.
+#[test]
+fn test_mock_three_vms_all_pass() {
+    let config = create_tagged_three_vm_config();
+    let started = Utc::now();
+    let mut fleet_result = FleetTestResult::new("cargo test", started);
+
+    // Verify we're testing with a 3-VM fleet
+    assert_eq!(config.vms.len(), 3, "Should have 3 VMs for this test");
+
+    // Simulate test execution on all 3 VMs with success
+    for vm in &config.vms {
+        fleet_result.add_result(HostTestResult::new(
+            &vm.name,
+            vm.os,
+            0, // Success exit code
+            Duration::from_secs(45),
+            started,
+        ));
+    }
+
+    fleet_result.finalize();
+
+    // Verify aggregate results
+    assert!(fleet_result.is_success(), "All VMs passed, result should be success");
+    assert_eq!(fleet_result.aggregate_exit_code, 0);
+    assert_eq!(fleet_result.host_count, 3);
+    assert_eq!(fleet_result.success_count, 3);
+    assert_eq!(fleet_result.failure_count, 0);
+    assert!(fleet_result.failed_hosts().is_empty());
+    assert_eq!(fleet_result.successful_hosts().len(), 3);
+}
+
+/// Mock test: 3 VMs with partial failure (one VM fails).
+///
+/// Verifies that:
+/// - Aggregate exit code becomes non-zero when any host fails
+/// - Other host results are preserved
+/// - Failed host is correctly identified
+#[test]
+fn test_mock_three_vms_partial_failure() {
+    let _config = create_tagged_three_vm_config();
+    let started = Utc::now();
+    let mut fleet_result = FleetTestResult::new("cargo test", started);
+
+    // linux-vm: Pass
+    fleet_result.add_result(HostTestResult::new(
+        "linux-vm",
+        OperatingSystem::Linux,
+        0,
+        Duration::from_secs(45),
+        started,
+    ));
+
+    // macos-vm: Pass
+    fleet_result.add_result(HostTestResult::new(
+        "macos-vm",
+        OperatingSystem::Macos,
+        0,
+        Duration::from_secs(52),
+        started,
+    ));
+
+    // windows-vm: Fail (non-zero exit code)
+    fleet_result.add_result(HostTestResult::new(
+        "windows-vm",
+        OperatingSystem::Windows,
+        1, // Test failure
+        Duration::from_secs(38),
+        started,
+    ));
+
+    fleet_result.finalize();
+
+    // Verify aggregate reflects the failure
+    assert!(!fleet_result.is_success(), "Should fail when any VM fails");
+    assert!(fleet_result.is_failure());
+    assert_eq!(fleet_result.aggregate_exit_code, 1, "Aggregate should be non-zero");
+
+    // Verify counts
+    assert_eq!(fleet_result.host_count, 3);
+    assert_eq!(fleet_result.success_count, 2);
+    assert_eq!(fleet_result.failure_count, 1);
+
+    // Verify correct host identification
+    let failed = fleet_result.failed_hosts();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0], "windows-vm");
+
+    let successful = fleet_result.successful_hosts();
+    assert_eq!(successful.len(), 2);
+    assert!(successful.contains(&"linux-vm"));
+    assert!(successful.contains(&"macos-vm"));
+
+    // Verify other host results are preserved
+    let linux_result = fleet_result.get_host_result("linux-vm").unwrap();
+    assert!(linux_result.is_success());
+    assert_eq!(linux_result.exit_code, 0);
+
+    let macos_result = fleet_result.get_host_result("macos-vm").unwrap();
+    assert!(macos_result.is_success());
+    assert_eq!(macos_result.exit_code, 0);
+}
+
+/// Mock test: Tag selector runs only on Linux VMs.
+///
+/// Verifies that --tag os=linux selects only the Linux VM and others are not contacted.
+#[test]
+fn test_mock_tag_selector_linux_only() {
+    let config = create_tagged_three_vm_config();
+
+    // Create selector for os=linux tag
+    let selector = TestSelector::tag("os", "linux");
+
+    // Select VMs
+    let selected = selector.select(&config.vms);
+
+    // Verify only linux-vm is selected
+    assert_eq!(selected.len(), 1, "Only linux-vm should be selected");
+    assert_eq!(selected[0].name, "linux-vm");
+    assert_eq!(selected[0].os, OperatingSystem::Linux);
+
+    // Verify other VMs are NOT selected (not contacted)
+    let selected_names: Vec<&str> = selected.iter().map(|v| v.name.as_str()).collect();
+    assert!(!selected_names.contains(&"macos-vm"));
+    assert!(!selected_names.contains(&"windows-vm"));
+}
+
+/// Mock test: Tag selector runs only on tier=2 VMs.
+///
+/// Verifies tag filtering selects the correct subset of VMs.
+#[test]
+fn test_mock_tag_selector_tier2_only() {
+    let config = create_tagged_three_vm_config();
+
+    // Create selector for tier=2 tag
+    let selector = TestSelector::tag("tier", "2");
+
+    // Select VMs
+    let selected = selector.select(&config.vms);
+
+    // Verify macos-vm and windows-vm are selected (both have tier=2)
+    assert_eq!(selected.len(), 2);
+
+    let selected_names: Vec<&str> = selected.iter().map(|v| v.name.as_str()).collect();
+    assert!(selected_names.contains(&"macos-vm"));
+    assert!(selected_names.contains(&"windows-vm"));
+    assert!(!selected_names.contains(&"linux-vm"));
+}
+
+/// Mock test: Host selector runs only on specified hosts.
+#[test]
+fn test_mock_host_selector() {
+    let config = create_tagged_three_vm_config();
+
+    // Create selector for specific hosts
+    let selector = TestSelector::hosts(vec!["linux-vm".to_string(), "windows-vm".to_string()]);
+
+    // Select VMs
+    let selected = selector.select(&config.vms);
+
+    // Verify only specified hosts are selected
+    assert_eq!(selected.len(), 2);
+
+    let selected_names: Vec<&str> = selected.iter().map(|v| v.name.as_str()).collect();
+    assert!(selected_names.contains(&"linux-vm"));
+    assert!(selected_names.contains(&"windows-vm"));
+    assert!(!selected_names.contains(&"macos-vm"));
+}
+
+/// Mock test: All selector runs on all VMs.
+#[test]
+fn test_mock_all_selector() {
+    let config = create_tagged_three_vm_config();
+
+    // Create selector for all VMs
+    let selector = TestSelector::all();
+
+    // Select VMs
+    let selected = selector.select(&config.vms);
+
+    // Verify all VMs are selected
+    assert_eq!(selected.len(), 3);
+}
+
+/// Mock test: Execution error on one VM.
+///
+/// Verifies that infrastructure failures (SSH errors) are handled correctly
+/// and count as failures.
+#[test]
+fn test_mock_execution_error() {
+    let started = Utc::now();
+    let mut fleet_result = FleetTestResult::new("cargo test", started);
+
+    // linux-vm: Pass
+    fleet_result.add_result(HostTestResult::new(
+        "linux-vm",
+        OperatingSystem::Linux,
+        0,
+        Duration::from_secs(45),
+        started,
+    ));
+
+    // macos-vm: Execution error (SSH failure)
+    fleet_result.add_result(HostTestResult::execution_error(
+        "macos-vm",
+        OperatingSystem::Macos,
+        "SSH connection refused",
+        Duration::from_secs(30),
+        started,
+    ));
+
+    // windows-vm: Pass
+    fleet_result.add_result(HostTestResult::new(
+        "windows-vm",
+        OperatingSystem::Windows,
+        0,
+        Duration::from_secs(38),
+        started,
+    ));
+
+    fleet_result.finalize();
+
+    // Execution error should count as failure
+    assert!(!fleet_result.is_success());
+    assert_eq!(fleet_result.aggregate_exit_code, 1);
+    assert_eq!(fleet_result.success_count, 2);
+    assert_eq!(fleet_result.failure_count, 1);
+
+    // Verify error host has special exit code
+    let error_result = fleet_result.get_host_result("macos-vm").unwrap();
+    assert_eq!(error_result.exit_code, -1);
+    assert!(error_result.error.is_some());
+    assert_eq!(error_result.status_string(), "ERROR");
+}
+
+/// Test that result aggregation preserves host order.
+#[test]
+fn test_mock_result_preserves_order() {
+    let started = Utc::now();
+    let mut fleet_result = FleetTestResult::new("cargo test", started);
+
+    fleet_result.add_result(HostTestResult::new(
+        "vm1",
+        OperatingSystem::Linux,
+        0,
+        Duration::from_secs(10),
+        started,
+    ));
+
+    fleet_result.add_result(HostTestResult::new(
+        "vm2",
+        OperatingSystem::Macos,
+        0,
+        Duration::from_secs(20),
+        started,
+    ));
+
+    fleet_result.add_result(HostTestResult::new(
+        "vm3",
+        OperatingSystem::Windows,
+        0,
+        Duration::from_secs(30),
+        started,
+    ));
+
+    // Results should be in order of addition
+    assert_eq!(fleet_result.host_results[0].hostname, "vm1");
+    assert_eq!(fleet_result.host_results[1].hostname, "vm2");
+    assert_eq!(fleet_result.host_results[2].hostname, "vm3");
+}
+
+/// Test that empty selector returns no VMs.
+#[test]
+fn test_mock_empty_selector() {
+    let config = create_tagged_three_vm_config();
+
+    // Empty selector (nothing specified)
+    let selector = TestSelector::default();
+
+    let selected = selector.select(&config.vms);
+    assert!(selected.is_empty(), "Empty selector should return no VMs");
+}
+
+/// Test selector with nonexistent tag.
+#[test]
+fn test_mock_nonexistent_tag_selector() {
+    let config = create_tagged_three_vm_config();
+
+    // Tag that doesn't match any VM
+    let selector = TestSelector::tag("os", "freebsd");
+
+    let selected = selector.select(&config.vms);
+    assert!(selected.is_empty(), "Nonexistent tag should return no VMs");
+}
+
+/// Test selector with nonexistent host.
+#[test]
+fn test_mock_nonexistent_host_selector() {
+    let config = create_tagged_three_vm_config();
+
+    // Host that doesn't exist
+    let selector = TestSelector::host("nonexistent-vm");
+
+    let selected = selector.select(&config.vms);
+    assert!(selected.is_empty(), "Nonexistent host should return no VMs");
+}
