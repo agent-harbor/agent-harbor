@@ -2,11 +2,14 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0.3 (TypeScript Contract Sync - CRITICAL BLOCKER); then M0.5 (SSE-to-Component wiring); then M0.6 (View Component Creation)
+  :next_steps: M0.3 (TypeScript Contract Sync - CRITICAL BLOCKER); then M0.5+M0.6 (View Layer Sprint); then M2.1 (TUI Pipeline Production Wiring)
   :last_updated: 2026-02-05
   :current_milestone: M0
-  :total_milestones: 21
-  :note: Plan expanded with M0.3 (TS contract sync), M0.5 (SSE wiring), M0.6 (View components), M3.1 (PLAN card), M15-M18; CommandEnd contradiction FIXED
+  :total_milestones: 23
+  :note: Plan reviewed 2026-02-05: WebUI has 26 ViewModels (1,173+ tests) but NO View components; TypeScript types severely outdated (missing 7+ event types); TUI pipeline coloring is TEST-ONLY (cfg(test) guard). Added M2.1 for TUI production wiring, expanded M0.3 with specific type list.
+  :webui_vm_status: 26 ViewModels complete with 1,173+ tests; 0 View components for activity timeline
+  :tui_vm_status: Domain models complete (PipelineMeta, CommandState, OutputMetrics); Production rendering IGNORES pipeline field
+  :typescript_gap: Missing SessionUserInputEvent, SessionPlanEvent, SessionTurnCompleteEvent, SessionDiffEvent, OutputMetrics, PipelineStage
   :END:
 
 * Objectives
@@ -88,15 +91,40 @@
    4. *Output stats not populated*: [CRITICAL] =TerminalCommandExecutor= (terminal_executor.rs:547)
       returns =None= for output_stats. =TerminalInterceptor= (line 217) hardcodes
       =pipeline_status: null=. These must be populated for WebUI metrics to work.
-   5. *TypeScript schema mismatch*: [CRITICAL] =js-libs/rest-client/src/types.ts= uses legacy
-      types (=ToolExecutionEvent=, =ThinkingEvent=) but Rust contract (types.rs:751-776)
-      uses =ToolUse=, =ToolResult=, =Thought=. Need schema alignment.
+   5. *TypeScript schema mismatch*: [CRITICAL - EXPANDED] =js-libs/rest-client/src/types.ts= is
+      severely outdated. Missing types verified 2026-02-05:
+      - =SessionUserInputEvent= (content, input_type, user_id, user_name) - COMPLETELY MISSING
+      - =SessionPlanEvent= (entries, is_update) - COMPLETELY MISSING
+      - =SessionTurnCompleteEvent= (stop_reason, input_tokens, output_tokens) - COMPLETELY MISSING
+      - =SessionDiffEvent= (path, old_text, new_text) - COMPLETELY MISSING
+      - =OutputMetrics= struct (bytes, lines, tokens, stderr_bytes) - COMPLETELY MISSING
+      - =PipelineStage= struct (command, exit_code, output_bytes, skipped) - COMPLETELY MISSING
+      - =ToolExecutionEvent= lacks exit_code, output_metrics, pipeline_stages fields
+      See M0.3 for detailed sync requirements.
    6. *Stderr signaling*: [OPEN] ACP =terminal/output= lacks stderr flag.
    7. *FileRead ranges*: [RESOLVED] =SessionFileReadEvent= has =start_line=, =end_line=.
    8. *FileDelete*: [OPEN] No =SessionFileDeleteEvent= in contract - add if needed.
    9. *Diff content*: [RESOLVED] =SessionDiffEvent= exists and is emitted (auto_snapshot.rs:111-127).
    10. *UserInput*: [RESOLVED] =SessionUserInputEvent= has =input_type= field.
    11. *Passthrough recorder*: [OPEN] Native UI output needs SessionEvent pipeline mapping.
+
+   *WebUI View Layer Gap (NEW - 2026-02-05):*
+   12. *ViewModels orphaned*: [CRITICAL] 26 WebUI ViewModels exist (1,173+ tests passing) but
+       have NO corresponding .tsx View components. The ViewModels are complete and tested but
+       cannot be used because the rendering layer doesn't exist.
+       - =ActivityTimelineVM= (1,231 lines) - NO component
+       - =ActivityCardVM= (977 lines) - NO component
+       - =HeroCardVM= (565 lines) - NO component
+       - =InstructionsCardVM= (926 lines) - NO component
+       - =TimelineSearchVM= (1,162 lines) - NO component
+       See M0.5+M0.6 for View component creation requirements.
+
+   *TUI Production Wiring Gap (NEW - 2026-02-05):*
+   13. *Pipeline coloring test-only*: [CRITICAL] =format_command_line()= function with
+       per-segment exit code coloring exists but is guarded by =#[cfg(test)]=
+       (agent_session_view.rs:545). Production =format_activity_row()= (line 795)
+       ignores the =pipeline= field entirely (=pipeline: _,=).
+       See M2.1 for production wiring requirements.
 
 * Introduction
   :PROPERTIES:
@@ -124,6 +152,63 @@
    The WebUI should match the TUI activity experience (cards, pipelines, diffs, forking,
    hero/docking) and do so via **ViewModel / View separation** per WebUI-Testing-Architecture.md.
    ViewModels must be reusable across WebUI, VS Code extension, and other clients.
+
+** Visual Design Guidelines (Agent Harbor Brand)
+
+   All UI work MUST follow the visual design aesthetic of the Agent Harbor website
+   (https://agent-harbor.com). Source files are in =apps/agent-harbor.com=.
+
+*** Color Palette
+    - *Brand Cyan*: =#00fff7= (primary accent)
+    - *Brand Hover*: =#00e0d9= (darkened for hover states)
+    - *Brand Light*: =rgba(0, 255, 247, 0.1)= (transparent backgrounds)
+    - *Brand Glow*: =rgba(0, 255, 247, 0.5)= (for neon/glow effects)
+    - *Background Primary*: =#030712= (darkest, bg-gray-950)
+    - *Background Secondary*: =#0a0f1a= (bg-gray-975)
+    - *Background Tertiary*: =#111827= (bg-gray-900)
+    - *Surface*: =#1f2937= (bg-gray-850)
+    - *Borders*: =#1f2937= (gray-800) with subtle opacity variations
+    - *Text Primary*: =#ffffff=
+    - *Text Secondary*: =#d1d5db= (gray-300)
+    - *Text Tertiary*: =#9ca3af= (gray-400)
+
+*** Typography
+    - *Sans (Primary)*: Manrope (for UI and body text)
+    - *Mono (Secondary)*: JetBrains Mono (for code, labels, data)
+    - Use =font-mono= for: labels, code previews, timestamps, role descriptions
+
+*** Component Styling
+    - *Cards*: =bg-gray-900=, =border border-gray-800=, =rounded-lg= or =rounded-2xl=
+    - *Hover Effects*: Border transitions to =border-brand/40=, shadow =0 0 20px rgba(0,255,247,0.1)=
+    - *Buttons*: Cyan background (=#00fff7=) with black text, bold monospace
+    - *Button Shadow*: =0 0 20px rgba(0, 255, 247, 0.3)=, brightens on hover
+    - *Form Elements*: =bg-gray-950=, =border border-gray-700=, =focus:ring-brand=
+
+*** Animation & Effects
+    - *Transitions*: 0.2s for interactions, 0.7s for decorative motion
+    - *Neon Glow*: =text-shadow: 0 0 10px rgba(0, 255, 247, 0.5)= for highlighted text
+    - *Backdrop*: =bg-gray-950/80 backdrop-blur-md= for frosted glass effect
+    - *Entry Effects*: Opacity fade with Y-axis movement
+
+*** Design Philosophy
+    - *Dark-first design* with high contrast for technical audience
+    - *Cyberpunk/futuristic* vibe via cyan neon accents
+    - *Minimal but polished* - every detail serves a purpose
+    - *Motion as feedback* - smooth transitions confirm interactions
+    - Maintain =rounded-lg/rounded-2xl= for all contained elements
+    - Always pair cyan highlights with dark backgrounds
+
+*** TUI Mapping
+    For Ratatui TUI components, map the brand colors to existing theme:
+    - Brand Cyan → =theme.accent= (already green, consider cyan variant)
+    - Background → =theme.base= / =theme.surface=
+    - Text → =theme.text= / =theme.muted=
+    - Borders → =theme.border= / =theme.dim_border=
+
+*** Reference Files
+    - =apps/agent-harbor.com/tailwind.config.ts= - Color tokens
+    - =apps/agent-harbor.com/src/app/globals.css= - Global styles, scrollbars
+    - =apps/agent-harbor.com/src/components/= - Component patterns
 
 ** Current Architecture
 
@@ -183,32 +268,139 @@
 
 ** Current State
 
-   TUI existing infrastructure:
+   TUI existing infrastructure (verified 2026-02-05):
    - =crates/ah-tui/src/view/title_box.rs= - Floating title box (3-line straddling)
    - =crates/ah-tui/src/view/draft_card.rs= - Control segments, card layout
-   - =crates/ah-tui/src/view_model/task_execution.rs= - =AgentActivityRow= enum
-   - =crates/ah-tui/src/theme.rs= - Theme colors (ALL PRD colors present)
+   - =crates/ah-tui/src/view_model/task_execution.rs= - *COMPLETE*:
+     - =AgentActivityRow= enum with ToolUse, UserInput, Thought, etc.
+     - =PipelineMeta= struct with =from_pipeline_status()= converter
+     - =PipelineSegment= struct with command, exit_code, output_bytes, is_skipped
+     - =CommandState= enum (Running, Succeeded, Failed, Killed)
+     - =OutputMetrics= struct with stdout_bytes, stderr_bytes, lines_count
+   - =crates/ah-tui/src/theme.rs= - Theme colors (ALL PRD colors present including dim_*, gutter_*)
+   - =crates/ah-tui/src/view/agent_session_view.rs= - Card scaffolding exists BUT:
+     - =format_command_line()= with pipeline coloring is =#[cfg(test)]= ONLY (line 545)
+     - Production =format_activity_row()= IGNORES pipeline field (line 795: =pipeline: _,=)
 
-   WebUI existing infrastructure:
-   - =webui/app/src/state/activity-rows.ts= - =ActivityRow= type (basic, needs bridging to VM)
-   - =webui/app/src/viewmodel/activity-card-vm.ts= - *IMPLEMENTED*: =ActivityCardVM= with:
-     - =ActivityCardType= type ('thought' | 'ran' | 'edited' | 'read' | 'deleted' | 'completed' | 'user')
-     - =ExitStatus= type ('success' | 'failure' | null)
-     - =OutputSize= interface with bytes, lines, formatted display
-     - =calculateOutputSize()=, =determineExitStatus()=, =extractCopyableText()= helpers
-   - =webui/app/src/viewmodel/agent-activity-vm.ts= - *IMPLEMENTED*: =AgentActivityVM= with:
-     - =ScrollPosition= type ('top' | 'middle' | 'bottom' | 'custom')
-     - Forking support: =branchPoint=, =canBranch=, =selectEventForBranch()=
-     - Time-travel methods: =navigateToEvent()=, =pauseAutoScroll()=, =resumeAutoScroll()=
-   - =webui/app/src/components/task-details/AgentActivity.tsx= - Activity display (uses state/)
-   - =webui/app/src/components/task-details/DiffViewer.tsx= - Existing diff viewer
-   - =webui/app/src/components/task-details/ContextWindowIndicator.tsx= - Token display
+   WebUI existing infrastructure (verified 2026-02-05):
+   *STATE LAYER:*
+   - =webui/app/src/state/activity-rows.ts= - Simple 3-row reducer for activity panel (NOT ViewModels)
+   - =webui/app/src/state/sessions.ts= - SSE subscription (exists but uses mock data)
+
+   *VIEWMODEL LAYER (26 ViewModels, 1,173+ tests, ALL COMPLETE):*
+   | ViewModel              | Lines | Tests | Has View Component? |
+   |------------------------+-------+-------+---------------------|
+   | activity-card-vm.ts    |   977 |   153 | NO                  |
+   | activity-timeline-vm.ts|  1231 |  ~170 | NO                  |
+   | hero-card-vm.ts        |   565 |   136 | NO                  |
+   | instructions-card-vm.ts|   926 |   132 | NO                  |
+   | timeline-search-vm.ts  |  1162 |   142 | NO                  |
+   | agent-activity-vm.ts   |   539 |  ~100 | YES (AgentActivityView) |
+   | session-tabs-vm.ts     |  1108 |   184 | NO                  |
+   | feedback-panel-vm.ts   |  1548 |   229 | NO                  |
+   | feedback-queue-vm.ts   |  1265 |   197 | NO                  |
+   | modified-files-vm.ts   |  ~600 |   ~80 | NO                  |
+   | diff-viewer-vm.ts      |  ~500 |   ~60 | YES (DiffViewer)    |
+   | branch-selector-vm.ts  |   774 |   ~90 | partial             |
+   | model-selector-vm.ts   |   819 |   ~90 | partial             |
+   | repository-selector-vm |  ~700 |   ~80 | partial             |
+   | draft-card-vm.ts       |  ~800 |  ~100 | partial             |
+   | session-card-vm.ts     |  ~600 |   ~80 | YES (SessionCard)   |
+   | task-header-vm.ts      |   743 |   ~70 | partial             |
+   | task-options-dialog-vm |   895 |   ~80 | partial             |
+   | footer-shortcuts-vm.ts |  ~400 |   ~50 | YES (FooterShortcuts)|
+   | autocomplete-vm.ts     |  1178 |  ~100 | partial             |
+   | advanced-options-vm.ts |  1160 |   ~90 | partial             |
+   | context-window-ind.-vm |  ~300 |     0 | YES (Indicator)     |
+   | file-context-sel.-vm   |  ~400 |     0 | NO                  |
+   | message-composer-vm.ts |  ~350 |     0 | NO                  |
+   | response-streaming-vm  |  ~300 |     0 | NO                  |
+   | tool-configuration-vm  |  ~400 |     0 | NO                  |
+
+   *VIEW LAYER (CRITICAL GAP):*
+   - =AgentActivity.tsx= - Uses =mockAgentEvents= (line 31), NOT real SSE
+   - =AgentActivityView.tsx= - Pure view, uses =AgentActivityVM=, HAS Storybook stories
+   - =DiffViewer.tsx= - Existing, functional
+   - =ContextWindowIndicator.tsx= - Existing, functional
+   - NO components for: ActivityTimeline, ActivityCard, HeroCard, InstructionsCard, TimelineSearch
+
+   *TYPESCRIPT TYPES (CRITICAL GAP):*
+   - =js-libs/rest-client/src/types.ts= - SEVERELY OUTDATED (see M0.3 for details)
 
 * Milestones
 
+*** Milestone Dependency Graph and Critical Path (Updated 2026-02-05)
+
+   #+begin_example
+   ┌─────────────────────────────────────────────────────────────────────────────┐
+   │                         CRITICAL PATH (Blocking)                            │
+   └─────────────────────────────────────────────────────────────────────────────┘
+
+   M0 (85% complete)                    M2.1 (TUI Production)
+        │                                    │
+        ├──► M0.3 (TS Types) ────────────────┼──► M2 (RAN Card)
+        │         │                          │
+        │         ▼                          │
+        │    M0.5 (SSE Wiring) ◄─────────────┘
+        │         │
+        │         ▼
+        │    M0.6 (View Components) ──────────► M3+ (All Card Types)
+        │              │
+        │              ▼
+        │         Storybook Stories
+        │
+        ▼
+   M1 (Event Infrastructure) ──────────► M4-M14 (Advanced Features)
+
+   ┌─────────────────────────────────────────────────────────────────────────────┐
+   │                         MILESTONE STATUS SUMMARY                            │
+   └─────────────────────────────────────────────────────────────────────────────┘
+
+   | Milestone | Status         | Effort   | Blocking | Notes                     |
+   |-----------+----------------+----------+----------+---------------------------|
+   | M0        | 85% complete   | -        | -        | Domain models done        |
+   | M0.3      | PLANNED        | 2-3 days | M0.5/M2  | TypeScript types - START HERE |
+   | M0.5      | BLOCKED by M0.3| 3-5 days | M0.6     | SSE-to-component wiring   |
+   | M0.6      | BLOCKED by M0.5| 2-3 weeks| M3+      | 12+ View components       |
+   | M2.1      | PLANNED        | 1-2 days | M2       | TUI production wiring     |
+   | M2        | BLOCKED        | 1 week   | -        | RAN card (needs M2.1+M0.3)|
+   | M3+       | BLOCKED by M0.6| varies   | -        | All card types            |
+   | M19       | PLANNED        | 1 week   | M0.6     | Interaction modes, export |
+
+   ┌─────────────────────────────────────────────────────────────────────────────┐
+   │                         RECOMMENDED EXECUTION ORDER                         │
+   └─────────────────────────────────────────────────────────────────────────────┘
+
+   Phase 1 (Can parallelize):
+     - M0.3: TypeScript Contract Sync (2-3 days) - CRITICAL BLOCKER
+     - M2.1: TUI Pipeline Production Wiring (1-2 days)
+
+   Phase 2 (After M0.3):
+     - M0.5: SSE-to-Component Integration (3-5 days)
+
+   Phase 3 (After M0.5):
+     - M0.6: View Component Creation (2-3 weeks) - LARGEST EFFORT
+
+   Phase 4 (After M0.6 + M2.1):
+     - M2: RAN Card with Pipeline Visualization
+     - M3: Basic Card Types (THOUGHT, READ, EDITED, DELETED)
+     - M3.1: PLAN Card
+
+   Phase 5 (After Phase 4):
+     - M4-M14: Advanced features (Diff, Hero docking, Search, etc.)
+
+   Phase 6 (After Phase 5):
+     - M15-M18: Context management, auto-scroll, Storybook, sessions
+     - M19: Interaction modes, keyboard navigation, conversation export
+
+   #+end_example
+
 ** M0: ViewModel Foundation for Command Tracing Events
    :PROPERTIES:
-   :status: in_progress
+   :status: partially_completed
+   :completion: 85%
+   :note: TUI and WebUI domain models COMPLETE; remaining work is wiring (moved to M0.2, M2.1)
+   :design_ref: Follow Visual Design Guidelines; study apps/agent-harbor.com for brand aesthetic
    :END:
 
 *** Deliverables
@@ -423,7 +615,9 @@
 
 ** M1: Card Rendering Infrastructure
    :PROPERTIES:
-   :status: in_progress
+   :status: partially_completed
+   :note: TUI scaffolding exists; WebUI component creation moved to M0.6
+   :design_ref: Cards per agent-harbor.com: rounded-lg borders, gray-900 bg, cyan hover; see apps/agent-harbor.com/src/components/
    :END:
 
 *** Deliverables
@@ -495,9 +689,12 @@
 
 ** M0.5: WebUI SSE-to-Component Integration
    :PROPERTIES:
-   :status: in_progress
+   :status: blocked
+   :blocked_by: M0.3 (TypeScript types must be synced before SSE events can be parsed correctly)
    :priority: critical
+   :effort: 3-5 days
    :note: ViewModels COMPLETE (1,173+ tests), but NOT connected to SSE - AgentActivity.tsx still uses mockAgentEvents
+   :design_ref: SSE updates trigger smooth 0.2s transitions; see apps/agent-harbor.com/src/app/globals.css for patterns
    :END:
 
 *** Deliverables
@@ -564,9 +761,12 @@
 
 ** M0.6: WebUI View Component Creation
    :PROPERTIES:
-   :status: planned
+   :status: blocked
+   :blocked_by: M0.5 (components need SSE wiring to be useful)
    :priority: high
-   :note: ViewModels exist with 1,173+ tests but have NO corresponding .tsx render components
+   :effort: 2-3 weeks (12+ components, Storybook stories, integration tests)
+   :note: ViewModels exist with 1,173+ tests but have NO corresponding .tsx render components - this is the LARGEST effort item
+   :design_ref: MUST match agent-harbor.com aesthetic: Manrope/JetBrains Mono, cyan accents, dark bg; study apps/agent-harbor.com/
    :END:
 
 *** Deliverables
@@ -638,6 +838,7 @@
 ** M0.1: Terminology Alignment (Staged Renames)
    :PROPERTIES:
    :status: planned
+   :design_ref: Labels use JetBrains Mono; see apps/agent-harbor.com/src/app/layout.tsx for font setup
    :END:
 
 *** Deliverables
@@ -674,6 +875,7 @@
    :PROPERTIES:
    :status: in_progress
    :note: CRITICAL - Blocking WebUI metrics display - schema mismatch and missing data
+   :design_ref: Status colors per agent-harbor.com: cyan success, red error; see tailwind.config.ts
    :END:
 
 *** Deliverables
@@ -753,32 +955,160 @@
    :PROPERTIES:
    :status: planned
    :priority: critical
+   :blocking: M0.5, M0.6, M2 (WebUI components cannot consume SSE events without aligned types)
+   :effort: 2-3 days
    :note: BLOCKING - WebUI cannot consume SSE events properly until types.ts matches Rust contract
+   :design_ref: Include color tokens from apps/agent-harbor.com/tailwind.config.ts for UI status mapping
    :END:
 
 *** Deliverables
     The TypeScript REST client types (=js-libs/rest-client/src/types.ts=) are severely
-    outdated compared to the Rust contract (=crates/ah-rest-api-contract/src/types.ts=).
+    outdated compared to the Rust contract (=crates/ah-rest-api-contract/src/types.rs=).
     This blocks SSE event consumption in the WebUI.
 
-    *Missing Types (must add):*
-    - [ ] =SessionToolResultEvent= with exit_code, output_metrics_json, pipeline_stages_json
-    - [ ] =SessionFileReadEvent= with start_line, end_line
-    - [ ] =SessionUserInputEvent= with input_type (text/audio), user_id, user_name
-    - [ ] =SessionPlanEvent= for todo list display
-    - [ ] =SessionDiffEvent= with path, old_text, new_text
-    - [ ] =SessionTurnCompleteEvent= with stop_reason, input_tokens, output_tokens
-    - [ ] =OutputMetrics= with bytes, lines, tokens, stderr_bytes
-    - [ ] =PipelineStage= with command, exit_code, output_bytes, skipped
+**** Missing Types (must add)
 
-    *Name Mismatches (must rename):*
-    - [ ] Rename =ThinkingEvent= to =Thought= (or add alias)
-    - [ ] Rename =ToolExecutionEvent= to =ToolUse= / =ToolResult= (or add aliases)
+     *1. SessionUserInputEvent* (Rust lines 640-651) - COMPLETELY MISSING
+     #+begin_src typescript
+     export interface SessionUserInputEvent {
+       type: 'user_input';
+       sessionId: string;
+       content: string;
+       input_type: 'text' | 'audio';
+       user_id?: string;
+       user_name?: string;
+       ts: string;
+     }
+     #+end_src
 
-    *Schema Alignment:*
-    - [ ] Update SSE event parser to handle new event types
-    - [ ] Add type guards for each event type
-    - [ ] Update WebUI stores to consume aligned types
+     *2. SessionPlanEvent* (Rust lines 653-679) - COMPLETELY MISSING
+     #+begin_src typescript
+     export interface SessionPlanEntry {
+       content: string;
+       priority: 'high' | 'medium' | 'low';
+       status: 'pending' | 'in_progress' | 'completed';
+     }
+
+     export interface SessionPlanEvent {
+       type: 'plan';
+       sessionId: string;
+       entries: SessionPlanEntry[];
+       is_update: boolean;
+       ts: string;
+     }
+     #+end_src
+
+     *3. SessionTurnCompleteEvent* (Rust lines 686-704) - COMPLETELY MISSING
+     #+begin_src typescript
+     export interface SessionTurnCompleteEvent {
+       type: 'turn_complete';
+       sessionId: string;
+       stop_reason: string;
+       input_tokens: number;
+       output_tokens: number;
+       ts: string;
+     }
+     #+end_src
+
+     *4. SessionDiffEvent* (Rust lines 711+) - COMPLETELY MISSING
+     #+begin_src typescript
+     export interface SessionDiffEvent {
+       type: 'diff';
+       sessionId: string;
+       path: string;
+       tool_execution_id: string;
+       old_text: string;
+       new_text: string;
+       ts: string;
+     }
+     #+end_src
+
+     *5. OutputMetrics* (Rust lines 570-583) - COMPLETELY MISSING
+     #+begin_src typescript
+     export interface OutputMetrics {
+       bytes: number;
+       lines: number;
+       tokens: number;
+       stderr_bytes: number;
+     }
+     #+end_src
+
+     *6. PipelineStage* (Rust lines 589-599) - COMPLETELY MISSING
+     #+begin_src typescript
+     export interface PipelineStage {
+       command: string;
+       exit_code: number | null;
+       output_bytes: number;
+       skipped: boolean;
+     }
+     #+end_src
+
+     *7. SessionFileReadEvent* - EXISTS but missing fields
+     #+begin_src typescript
+     // Current: only has file_path, lines_added, lines_removed
+     // Add: start_line, end_line (Rust lines 624-633)
+     export interface SessionFileReadEvent {
+       type: 'file_read';
+       sessionId: string;
+       file_path: string;
+       start_line?: number;  // ADD
+       end_line?: number;    // ADD
+       ts: string;
+     }
+     #+end_src
+
+**** Field Additions to Existing Types
+
+     *ToolExecutionEvent* → needs exit_code, output_metrics, pipeline_stages:
+     #+begin_src typescript
+     export interface ToolExecutionEvent {
+       type: 'tool_execution';
+       sessionId: string;
+       tool_name: string;
+       tool_args: Record<string, unknown>;
+       tool_output?: string;
+       tool_status?: string;
+       last_line?: string;
+       // ADD THESE FIELDS:
+       exit_code?: number;
+       output_metrics?: OutputMetrics;
+       pipeline_stages?: PipelineStage[];
+       ts: string;
+     }
+     #+end_src
+
+**** SessionEvent Union Update
+
+     Update the discriminated union to include all event types:
+     #+begin_src typescript
+     export type SessionEvent =
+       | StatusEvent
+       | LogEvent
+       | ProgressEvent
+       | ThinkingEvent
+       | ToolExecutionEvent
+       | FileEditEvent
+       | SessionFileReadEvent    // ADD
+       | SessionUserInputEvent   // ADD
+       | SessionPlanEvent        // ADD
+       | SessionTurnCompleteEvent // ADD
+       | SessionDiffEvent;       // ADD
+     #+end_src
+
+**** Type Guards (add for each event type)
+
+     #+begin_src typescript
+     export const isUserInputEvent = (e: SessionEvent): e is SessionUserInputEvent =>
+       e.type === 'user_input';
+     export const isPlanEvent = (e: SessionEvent): e is SessionPlanEvent =>
+       e.type === 'plan';
+     export const isTurnCompleteEvent = (e: SessionEvent): e is SessionTurnCompleteEvent =>
+       e.type === 'turn_complete';
+     export const isDiffEvent = (e: SessionEvent): e is SessionDiffEvent =>
+       e.type === 'diff';
+     export const isFileReadEvent = (e: SessionEvent): e is SessionFileReadEvent =>
+       e.type === 'file_read';
+     #+end_src
 
 *** Verification
     - test_name: test_typescript_types_match_rust_contract
@@ -789,15 +1119,133 @@
       description: Verifies SSE parser handles all event types without errors
       status: pending
 
+    - test_name: test_user_input_event_parsing
+      description: Verifies SessionUserInputEvent deserializes correctly
+      status: pending
+
+    - test_name: test_plan_event_parsing
+      description: Verifies SessionPlanEvent with entries deserializes correctly
+      status: pending
+
+    - test_name: test_turn_complete_event_parsing
+      description: Verifies SessionTurnCompleteEvent with token counts deserializes correctly
+      status: pending
+
+    - test_name: test_tool_execution_with_pipeline_stages
+      description: Verifies ToolExecutionEvent with pipeline_stages array deserializes correctly
+      status: pending
+
 *** Key Source Files
-    - js-libs/rest-client/src/types.ts - TypeScript types (OUTDATED)
+    - js-libs/rest-client/src/types.ts - TypeScript types (OUTDATED - update this file)
     - crates/ah-rest-api-contract/src/types.rs - Rust contract (SOURCE OF TRUTH)
-    - webui/app/src/state/sessions.ts - SSE event consumption
+    - webui/app/src/state/sessions.ts - SSE event consumption (update to handle new types)
+
+*** Outstanding Tasks
+    - [ ] Add 6 missing event/struct types to types.ts
+    - [ ] Add missing fields to ToolExecutionEvent and FileEditEvent
+    - [ ] Update SessionEvent union with all types
+    - [ ] Add type guard functions for all event types
+    - [ ] Update SSE parser in sessions.ts to handle new event types
+    - [ ] Add unit tests for each new type's deserialization
+    - [ ] Verify compatibility with existing WebUI code
+
+** M2.1: TUI Pipeline Production Wiring
+   :PROPERTIES:
+   :status: planned
+   :priority: high
+   :blocking: M2 (pipeline visualization requires production wiring first)
+   :effort: 1-2 days
+   :note: NEW - discovered that format_command_line() is cfg(test) only
+   :design_ref: Pipeline colors: cyan=success, red=error, gray=skipped; match apps/agent-harbor.com palette
+   :END:
+
+*** Problem Statement
+    The TUI has complete pipeline metadata infrastructure (PipelineMeta, PipelineSegment,
+    CommandState, OutputMetrics) but the production rendering path IGNORES it:
+
+    1. =format_command_line()= function (agent_session_view.rs:545) applies per-segment
+       exit code coloring BUT is guarded by =#[cfg(test)]=
+    2. Production =format_activity_row()= (line 795) has =pipeline: _,= which DISCARDS
+       the pipeline metadata without using it
+    3. Tests verify coloring works (pipeline.rs) but production TUI shows plain text
+
+*** Deliverables
+    - [ ] Move =format_command_line()= OUT of =#[cfg(test)]= guard
+    - [ ] Update =format_activity_row()= ToolUse arm to call =format_command_line()=
+          when =pipeline= is =Some(_)=
+    - [ ] Add output size formatting (=format_size()= already exists in OutputMetrics)
+    - [ ] Wire stderr gutter coloring (theme colors exist: =gutter_stderr_bg=, =gutter_stderr_fg=)
+    - [ ] Add integration test verifying pipeline coloring appears in production
+
+*** Verification
+    - test_name: test_production_pipeline_coloring
+      description: Verifies format_activity_row() produces colored pipeline output (not just tests)
+      status: pending
+
+    - test_name: test_pipeline_success_failure_colors
+      description: Verifies green for exit 0, red for non-zero, gray for skipped in production
+      status: pending
+
+    - test_name: test_output_size_displayed
+      description: Verifies output size (e.g., "12K") appears next to pipeline segments
+      status: pending
+
+*** Implementation Details
+    Current code structure (agent_session_view.rs):
+
+    #+begin_src rust
+    // Line 545 - CURRENTLY cfg(test) ONLY
+    #[cfg(test)]
+    fn format_command_line(
+        command: &str,
+        pipeline: &PipelineMeta,
+        theme: &Theme,
+    ) -> Vec<ContentLine> {
+        // Per-segment coloring logic...
+    }
+
+    // Line 795 - Production path IGNORES pipeline
+    AgentActivityRow::ToolUse {
+        tool_name,
+        pipeline: _, // <-- DISCARDED!
+        // ...
+    } => {
+        // Uses ContentLine::plain() - no coloring
+    }
+    #+end_src
+
+    Target state:
+    #+begin_src rust
+    // Remove #[cfg(test)] guard
+    fn format_command_line(...) -> Vec<ContentLine> { ... }
+
+    // Update production path
+    AgentActivityRow::ToolUse {
+        tool_name,
+        pipeline,
+        // ...
+    } => {
+        if let Some(ref meta) = pipeline {
+            // Use format_command_line() for colored output
+        } else {
+            // Fallback to plain text
+        }
+    }
+    #+end_src
+
+*** Key Source Files
+    - crates/ah-tui/src/view/agent_session_view.rs:545 - format_command_line (remove cfg(test))
+    - crates/ah-tui/src/view/agent_session_view.rs:795 - format_activity_row (wire pipeline)
+    - crates/ah-tui/src/view_model/task_execution.rs - PipelineMeta, OutputMetrics (ready)
+    - crates/ah-tui/src/theme.rs - colors (gutter_stderr_*, dim_*, accent, error, muted)
+    - crates/ah-tui/tests/view/pipeline.rs - existing tests (verify they still pass)
 
 ** M2: RAN Card with Pipeline Visualization
    :PROPERTIES:
-   :status: in_progress
-   :note: BLOCKER: format_command_line() is #[cfg(test)] only (agent_session_view.rs:545) - pipeline coloring NOT in production
+   :status: blocked
+   :blocked_by: M2.1 (TUI production wiring), M0.3 (TypeScript types for WebUI)
+   :note: Domain models complete; rendering blocked by M2.1 (TUI) and M0.3 (WebUI)
+   :design_ref: RAN cards: cyan success, red failure, JetBrains Mono, neon glow; see apps/agent-harbor.com/src/app/globals.css
    :END:
 
 *** Deliverables
@@ -821,7 +1269,10 @@
           - Flags (-help): =color:accent=
           - Arguments: =color:text=
     - [ ] WebUI: Stderr output visual differentiation (red prefix or gutter)
-    - [ ] WebUI: Stop button for running commands
+    - [ ] TUI: Stop button (■) for running commands (PRD lines 99-101)
+          - Style: =color:dim-error= (idle/completed) or =color:error= (active/hover)
+          - Interaction: Click terminates the command
+    - [ ] WebUI: Stop button for running commands (same spec as TUI)
     - [x] WebUI: =ActivityCardVM= handles 'ran' type with exit status
 
 *** Verification
@@ -891,6 +1342,7 @@
 ** M3: Basic Card Types (Thought, Read, Edited, Deleted)
    :PROPERTIES:
    :status: planned
+   :design_ref: Cards: rounded-lg, gray-900 bg, JetBrains Mono for code, cyan glow; study apps/agent-harbor.com/src/components/
    :END:
 
 *** Deliverables
@@ -964,6 +1416,9 @@
 ** M3.1: PLAN Card (Todo List)
    :PROPERTIES:
    :status: planned
+   :blocked_by: M0.3 (TypeScript SessionPlanEvent type), M0.6 (WebUI component framework)
+   :effort: 3-5 days
+   :design_ref: Status icons: cyan completed, brand-light in-progress, gray pending; match apps/agent-harbor.com palette
    :END:
 
 *** Deliverables
@@ -978,7 +1433,10 @@
           - Visual distinction for update mode
     - [ ] TUI: =PlanCard= implementing =ActivityCard= trait
     - [ ] TUI: Status icon rendering using Unicode symbols
-    - [ ] REST: =SessionPlanEvent= type (if not already present)
+    - [x] REST: =SessionPlanEvent= type EXISTS (types.rs:653-679)
+          - Has =entries: Vec<SessionPlanEntry>= with content, priority, status
+          - Has =is_update: bool=
+    - [ ] TypeScript: =SessionPlanEvent= type (add in M0.3)
     - [ ] Ensure Plan events flow through SSE to WebUI
 
 *** Verification
@@ -1035,6 +1493,7 @@
 ** M4: Diff Visualization
    :PROPERTIES:
    :status: planned
+   :design_ref: Diff: green additions, red deletions, JetBrains Mono; colors from apps/agent-harbor.com/tailwind.config.ts
    :END:
 
 *** Deliverables
@@ -1090,6 +1549,7 @@
 ** M5: Token Usage and Footer Display
    :PROPERTIES:
    :status: planned
+   :design_ref: Footer: gray-950 bg, Manrope text, cyan shortcuts; see apps/agent-harbor.com layout patterns
    :END:
 
 *** Deliverables
@@ -1164,6 +1624,7 @@
    :PROPERTIES:
    :status: partially_completed
    :note: WebUI VM COMPLETE (InstructionsCardVM: 926 lines, 132 tests), TUI optimistic state and InstructionsCard.tsx pending
+   :design_ref: Task entry: gray-950 bg, cyan focus/buttons, neon glow; study apps/agent-harbor.com/src/components/waitlist-form.tsx
    :END:
 
 *** Deliverables
@@ -1222,6 +1683,7 @@
    :PROPERTIES:
    :status: partially_completed
    :note: WebUI VM COMPLETE (HeroCardVM: 565 lines, 136 tests), TUI rendering and HeroCard.tsx component pending
+   :design_ref: Hero: cyan border glow, bold Manrope, JetBrains Mono timer, neon pulse; see apps/agent-harbor.com/src/app/globals.css
    :END:
 
 *** Deliverables
@@ -1273,6 +1735,7 @@
    :PROPERTIES:
    :status: partially_completed
    :note: WebUI VMs COMPLETE (ActivityTimelineVM: 1108 lines, InstructionsCardVM: 927 lines with forking), TUI rendering and fork UI components pending
+   :design_ref: Dimmed: opacity 0.4, gray-800 borders; tooltip: cyan on backdrop-blur; see apps/agent-harbor.com patterns
    :END:
 
 *** Deliverables
@@ -1332,6 +1795,7 @@
    :PROPERTIES:
    :status: partially_completed
    :note: WebUI ActivityCardVM has 'user' type, inputType and collaborative mode pending
+   :design_ref: User cards: cyan for current user, gray-400 teammates, cyan spinner; match apps/agent-harbor.com palette
    :END:
 
 *** Deliverables
@@ -1384,6 +1848,7 @@
 ** M10: Scenario-Driven Testing
    :PROPERTIES:
    :status: in_progress
+   :design_ref: Tests must verify agent-harbor.com brand colors/typography; reference apps/agent-harbor.com/tailwind.config.ts
    :END:
 
 *** Deliverables
@@ -1441,6 +1906,7 @@
    :PROPERTIES:
    :status: partially_completed
    :note: WebUI VM COMPLETE (TimelineSearchVM: 1162 lines, 142 tests), TUI rendering and TimelineSearchOverlay.tsx pending
+   :design_ref: Search: backdrop-blur, cyan focus/highlights; see apps/agent-harbor.com/src/app/globals.css for blur effects
    :END:
 
 *** Deliverables
@@ -1473,6 +1939,7 @@
 ** M12: Output Inspection Modal
    :PROPERTIES:
    :status: planned
+   :design_ref: Modal: gray-900, rounded-2xl, JetBrains Mono output; study apps/agent-harbor.com/src/components/ui/
    :END:
 
 *** Deliverables
@@ -1498,6 +1965,7 @@
 ** M13: Accessibility and Performance
    :PROPERTIES:
    :status: planned
+   :design_ref: WCAG AA contrast with agent-harbor.com palette; verify against apps/agent-harbor.com/tailwind.config.ts colors
    :END:
 
 *** Deliverables
@@ -1528,6 +1996,7 @@
 ** M14: WebUI Advanced Interactions
    :PROPERTIES:
    :status: planned
+   :design_ref: Streaming: 0.7s fades; cyan buttons with glow; see apps/agent-harbor.com/src/components/ for button patterns
    :END:
 
 *** Deliverables
@@ -1558,6 +2027,7 @@
 ** M15: WebUI Context Management Features
    :PROPERTIES:
    :status: planned
+   :design_ref: Panels: gray-900, cyan interactives, rounded-lg, Manrope; study apps/agent-harbor.com/src/components/
    :END:
 
 *** Deliverables
@@ -1622,6 +2092,7 @@
 ** M16: Auto-scroll and Auto-follow Behavior
    :PROPERTIES:
    :status: planned
+   :design_ref: "Jump to latest": cyan bg, neon glow, 0.2s transitions; see apps/agent-harbor.com button patterns
    :END:
 
 *** Deliverables
@@ -1675,7 +2146,10 @@
 
 ** M17: Storybook Visual Coverage
    :PROPERTIES:
-   :status: planned
+   :status: blocked
+   :blocked_by: M0.6 (need View components before creating Storybook stories)
+   :effort: 1 week (can be done incrementally with M0.6)
+   :design_ref: ALL stories MUST match agent-harbor.com aesthetic; reference apps/agent-harbor.com/ for every component
    :END:
 
 *** Deliverables
@@ -1741,6 +2215,7 @@
 ** M18: Session Management and Sub-sessions
    :PROPERTIES:
    :status: planned
+   :design_ref: Breadcrumbs: Manrope, cyan active, gray-400 parents; match apps/agent-harbor.com navigation patterns
    :END:
 
 *** Deliverables
@@ -1774,6 +2249,98 @@
     - specs/Public/WebUI-PRD.md lines 229-234 - Breadcrumb specification
     - webui/app/src/viewmodel/session-tabs-vm.ts - Existing VM (31KB)
 
+** M19: Interaction Modes and Advanced Features
+   :PROPERTIES:
+   :status: planned
+   :note: Missing features identified during 2026-02-05 plan review
+   :design_ref: Export: cyan buttons, gray-900 modal, Manrope/JetBrains Mono; study apps/agent-harbor.com/src/components/
+   :END:
+
+*** Deliverables
+
+**** Keyboard Interaction Modes (PRD Section 4)
+     Per Agent-Activity-TUI-PRD.md lines 326-396, implement input minor modes:
+     - [ ] TUI: =ACTIVITY_STREAM_MODE= - Timeline focused, card selection, navigation
+     - [ ] TUI: =CONTROL_BOX_MODE= - Focus within card's control box (Copy/Expand buttons)
+     - [ ] TUI: =DRAFT_TEXT_EDITING_MODE= - Instructions Card text area focused
+     - [ ] TUI: =SEARCH_MODE= - Incremental search overlay visible
+     - [ ] TUI: Mode transitions via =keys:navigate-right= / =keys:navigate-left=
+     - [ ] TUI: Mode indicators in footer shortcuts
+     - [ ] WebUI: Equivalent focus state management
+
+**** Mouse Interactions (PRD lines 97-98, 127, 141-143)
+     - [ ] TUI: Output size indicator hover shows detailed tooltip (bytes/tokens/lines)
+     - [ ] TUI: Output size indicator click opens Output Inspection Modal
+     - [ ] TUI: Control box buttons clickable (Copy, Expand, Stop)
+     - [ ] TUI: Fork tooltip on hover between cards (already in M8)
+     - [ ] WebUI: Hover states for all interactive elements
+     - [ ] WebUI: Click-to-copy on code blocks
+
+**** Edit-to-Branch (WebUI-PRD lines 249-250)
+     - [ ] WebUI: Edit button on previous user instruction cards
+     - [ ] WebUI: Edit mode converts instruction to editable chat box
+     - [ ] WebUI: Submitting edited instruction creates sub-session from that point
+
+**** Message Search and Export (WebUI-PRD lines 363-366)
+     - [ ] WebUI: Full-text search across chat history (Ctrl+Shift+F)
+     - [ ] WebUI: Thread navigation (jump between conversation threads)
+     - [ ] WebUI: Export conversations as markdown
+     - [ ] WebUI: Export conversations as PDF
+     - [ ] WebUI: =ConversationExportVM= with format selection and download state
+
+**** Code Block Enhancement (PRD lines 154-159)
+     - [ ] TUI: Code blocks with header (language name left, Copy button right)
+     - [ ] TUI: Code block background =color:code-bg=
+     - [ ] TUI: Code block header background =color:code-header-bg=
+     - [ ] TUI: Syntax highlighting in code blocks
+     - [ ] WebUI: Equivalent styling for THOUGHT card code blocks
+     - [ ] WebUI: Click-to-copy on code block header
+
+*** Verification
+    - test_name: test_mode_transition_to_control_box
+      description: Verifies navigate-right from card enters CONTROL_BOX_MODE
+      status: pending
+
+    - test_name: test_output_indicator_hover_tooltip
+      description: Verifies hovering output size shows bytes/tokens/lines breakdown
+      status: pending
+
+    - test_name: test_edit_to_branch_creates_subsession
+      description: Verifies editing and resubmitting previous prompt creates sub-session
+      status: pending
+
+    - test_name: test_conversation_export_markdown
+      description: Verifies export generates valid markdown with all messages
+      status: pending
+
+    - test_name: test_code_block_copy_button
+      description: Verifies clicking code block copy button copies content
+      status: pending
+
+*** Implementation Details
+    Input mode state machine (per PRD Section 4):
+
+    #+begin_example
+    ACTIVITY_STREAM_MODE ←→ CONTROL_BOX_MODE
+           ↕                       ↕
+    DRAFT_TEXT_EDITING_MODE   (same card)
+           ↕
+      SEARCH_MODE
+    #+end_example
+
+    Transitions:
+    - =keys:navigate-right= from card → CONTROL_BOX_MODE
+    - =keys:navigate-left= from control box → ACTIVITY_STREAM_MODE
+    - Focus text area → DRAFT_TEXT_EDITING_MODE
+    - =keys:incremental-search-forward= → SEARCH_MODE
+    - =keys:dismiss-overlay= → Previous mode
+
+*** Key Source Files
+    - specs/Public/Agent-Activity-TUI-PRD.md lines 326-396 - Input minor modes
+    - specs/Public/WebUI-PRD.md lines 249-250 - Edit-to-Branch
+    - specs/Public/WebUI-PRD.md lines 363-366 - Search and Export
+    - specs/Public/Agent-Activity-TUI-PRD.md lines 154-159 - Code block styling
+
 * References
   - [[file:Agent-Activity-TUI-PRD.md][Agent Activity TUI PRD]] - Complete UI specification
   - [[file:TUI-Testing-Architecture.md][TUI Testing Architecture]] - Testing approach
@@ -1781,3 +2348,24 @@
   - [[file:Task-Entry-TUI-PRD.md][Task Entry TUI PRD]] - Instructions card spec
   - [[file:../../../docs/M4-Command-Tracing-Integration-Design.md][M4 Command Tracing Integration]] - Event flow architecture
   - =scripts/tui_mockup.py= - Reference visual implementation
+
+** Agent Harbor Website (Visual Design Reference)
+   *IMPORTANT*: All UI work should follow the visual aesthetic of the Agent Harbor website.
+   Implementers should study these files before building components:
+
+   - =apps/agent-harbor.com/tailwind.config.ts= - Color tokens, brand colors, spacing scale
+   - =apps/agent-harbor.com/src/app/globals.css= - Global styles, scrollbar customization, neon effects
+   - =apps/agent-harbor.com/src/app/layout.tsx= - Font setup (Manrope, JetBrains Mono)
+   - =apps/agent-harbor.com/src/components/ui/= - Reusable UI primitives (buttons, cards, inputs)
+   - =apps/agent-harbor.com/src/components/landing/= - Page sections demonstrating brand aesthetic
+   - =apps/agent-harbor.com/src/components/waitlist-form.tsx= - Form styling patterns
+
+   Key design patterns to observe:
+   - Cyan neon glow effects (=boxShadow: '0 0 20px rgba(0, 255, 247, 0.3)'=)
+   - Dark-first color scheme (=bg-gray-950= → =bg-gray-900=)
+   - Frosted glass overlays (=backdrop-blur-md=)
+   - Monospace for data/labels (=font-mono=)
+   - Smooth 0.2s hover transitions
+   - Rounded corners (=rounded-lg= / =rounded-2xl=)
+
+   Live site: https://agent-harbor.com
