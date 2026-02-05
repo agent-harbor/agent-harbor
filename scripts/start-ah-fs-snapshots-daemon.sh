@@ -19,6 +19,11 @@ SOCKET_DIR="$RUNTIME_BASE/agentfsd"
 SOCKET_PATH="$SOCKET_DIR/ah-fs-snapshots-daemon"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# Restore terminal settings in case a previous daemon corrupted them.
+# Background daemons can leave the terminal in a bad state (e.g., onlcr disabled)
+# which causes newlines to not return the cursor to column 0.
+stty sane 2>/dev/null || true
 DAEMON_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemon"
 CLI_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
 HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$REPO_ROOT/target/release/agentfs-fuse-host}"
@@ -70,7 +75,8 @@ sudo -b \
   AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
   AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
   AGENTFS_FUSE_SOCKET_PATH="$SOCKET_PATH" \
-  "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR"
+  "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
+  >/dev/null 2>&1
 
 echo -n "Waiting for daemon socket $SOCKET_PATH ..."
 for _ in {1..30}; do
