@@ -89,12 +89,53 @@ use ah_domain_types::{
     AgentSoftware, AgentSoftwareBuild, ExperimentalFeature,
 };
 use async_trait::async_trait;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
+
+fn normalize_codex_acp_models(models: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    // Codex ACP exposes per-effort model ids (e.g. `gpt-5.2-codex/high`), but those
+    // are rejected for ChatGPT OAuth-based Codex sessions. Keep only the base model
+    // ids so the catalog lists launchable choices.
+    //
+    // We prefer the `/medium` variant description when present, otherwise keep the
+    // first description we see for that base model id.
+    let mut seen = HashSet::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut by_base: HashMap<String, ModelInfo> = HashMap::new();
+
+    for model in models {
+        let (base, effort) = model
+            .model_id
+            .split_once('/')
+            .map(|(base, effort)| (base.to_string(), Some(effort)))
+            .unwrap_or((model.model_id.clone(), None));
+
+        if seen.insert(base.clone()) {
+            order.push(base.clone());
+        }
+
+        let entry = by_base.entry(base.clone()).or_insert_with(|| ModelInfo {
+            model_id: base.clone(),
+            name: base.clone(),
+            description: None,
+        });
+
+        let prefer_description = effort == Some("medium");
+        if (prefer_description || entry.description.is_none()) && model.description.is_some() {
+            entry.description = model.description;
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|base| by_base.remove(&base))
+        .collect()
+}
 
 /// Result type for agent catalog operations
 pub type AgentCatalogResult<T> = Result<T, AgentCatalogError>;
@@ -925,7 +966,10 @@ impl LocalAgentCatalog {
         if let Some(cmd) = acp_cmd {
             // Probe via ACP protocol to get actual models
             let prefix = software.cli_arg();
-            if let Ok((models, _agent_name)) = probe_agent_models(&cmd, prefix).await {
+            if let Ok((mut models, _agent_name)) = probe_agent_models(&cmd, prefix).await {
+                if !models.is_empty() && matches!(software, AgentSoftware::Codex) {
+                    models = normalize_codex_acp_models(models);
+                }
                 if !models.is_empty() {
                     return (models, Some(cmd));
                 }
@@ -1284,9 +1328,12 @@ impl LocalAgentCatalog {
                 _ => format!("{} {}", base_display_name, model),
             },
             AgentSoftware::Codex => match model.as_str() {
+                "gpt-5.2-codex" => "GPT-5.2 Codex".to_string(),
+                "gpt-5.1-codex-max" => "GPT-5.1 Codex (Max)".to_string(),
                 "gpt-5.1-codex" => "GPT-5.1 Codex (Optimized)".to_string(),
                 "gpt-5.1-codex-mini" => "GPT-5.1 Codex (Mini)".to_string(),
                 "gpt-5.1" => "GPT-5.1".to_string(),
+                "gpt-5.2" => "GPT-5.2".to_string(),
                 "gpt-5.1-codex-high" => "GPT-5.1 Codex (High)".to_string(),
                 "gpt-5.1-codex-medium" => "GPT-5.1 Codex (Medium)".to_string(),
                 "gpt-5.1-codex-low" => "GPT-5.1 Codex (Low)".to_string(),
