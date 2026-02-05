@@ -1,0 +1,225 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * Mock WebUI Server for Agent Harbor GUI Integration Tests
+ *
+ * This server provides a minimal HTTP server that serves:
+ * - Static files from the WebUI CSR build (if available)
+ * - A fallback mock HTML page for basic testing
+ * - /api/health endpoint for readiness checks
+ *
+ * Environment variables:
+ * - PORT: Server port (default: 3001)
+ * - QUIET_MODE: Suppress console output when set to "true"
+ * - WEBUI_DIST_DIR: Path to CSR build directory (default: ../app/dist/client)
+ */
+
+import * as http from 'node:http';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = parseInt(process.env.PORT || '3001', 10);
+const QUIET_MODE = process.env.QUIET_MODE === 'true';
+const WEBUI_DIST_DIR =
+  process.env.WEBUI_DIST_DIR || path.resolve(__dirname, '../../app/dist/client');
+
+// MIME type mapping for static files
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html',
+  '.js': 'application/javascript',
+  '.mjs': 'application/javascript',
+  '.css': 'text/css',
+  '.json': 'application/json',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+};
+
+/**
+ * Mock HTML page served when no CSR build is available.
+ * This provides enough structure for basic Electron integration tests.
+ */
+const MOCK_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agent Harbor</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      margin: 0;
+      padding: 40px;
+      background: #1a1a2e;
+      color: #eee;
+    }
+    h1 { color: #4ecdc4; }
+    .status { color: #95d5b2; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <h1>Agent Harbor</h1>
+    <p class="status">Mock WebUI Server Running</p>
+    <p>This is a mock page for integration testing.</p>
+  </div>
+  <script>
+    // Expose config for preload API tests
+    window.agentHarborConfig = {
+      isElectron: typeof window.electronAPI !== 'undefined',
+      apiBaseUrl: window.location.origin,
+      version: '0.0.0-mock'
+    };
+  </script>
+</body>
+</html>`;
+
+function log(message: string): void {
+  if (!QUIET_MODE) {
+    console.log(`[mock-server] ${message}`);
+  }
+}
+
+function getMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  return MIME_TYPES[ext] || 'application/octet-stream';
+}
+
+/**
+ * Check if the CSR build directory exists and has an index.html
+ */
+function hasCSRBuild(): boolean {
+  try {
+    const indexPath = path.join(WEBUI_DIST_DIR, 'index.html');
+    return fs.existsSync(indexPath);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Serve a static file from the CSR build directory
+ */
+function serveStaticFile(res: http.ServerResponse, urlPath: string): boolean {
+  // Normalize path and prevent directory traversal
+  const safePath = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, '');
+  let filePath = path.join(WEBUI_DIST_DIR, safePath);
+
+  // Default to index.html for directory requests or SPA routing
+  if (!path.extname(filePath)) {
+    filePath = path.join(WEBUI_DIST_DIR, 'index.html');
+  }
+
+  try {
+    if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+      const content = fs.readFileSync(filePath);
+      const mimeType = getMimeType(filePath);
+      res.writeHead(200, { 'Content-Type': mimeType });
+      res.end(content);
+      return true;
+    }
+  } catch (error) {
+    log(`Error serving ${filePath}: ${error}`);
+  }
+
+  return false;
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url || '/', `http://localhost:${PORT}`);
+  const pathname = url.pathname;
+
+  log(`${req.method} ${pathname}`);
+
+  // Health check endpoint
+  if (pathname === '/health' || pathname === '/api/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok', timestamp: Date.now() }));
+    return;
+  }
+
+  // API endpoints return mock data with proper structure
+  if (pathname.startsWith('/api/')) {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+
+    // Return properly structured mock data for known endpoints
+    if (pathname === '/api/v1/sessions') {
+      res.end(
+        JSON.stringify({
+          items: [],
+          pagination: {
+            page: 1,
+            per_page: 20,
+            total: 0,
+            total_pages: 0,
+          },
+        }),
+      );
+    } else if (pathname === '/api/v1/drafts') {
+      res.end(JSON.stringify({ items: [] }));
+    } else {
+      // Default mock response for other endpoints
+      res.end(JSON.stringify({ mock: true, endpoint: pathname }));
+    }
+    return;
+  }
+
+  // Try to serve from CSR build if available
+  if (hasCSRBuild()) {
+    if (serveStaticFile(res, pathname)) {
+      return;
+    }
+  }
+
+  // Fall back to mock HTML for root and HTML requests
+  if (pathname === '/' || pathname.endsWith('.html')) {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(MOCK_HTML);
+    return;
+  }
+
+  // 404 for everything else
+  res.writeHead(404, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: 'Not Found', path: pathname }));
+});
+
+server.listen(PORT, () => {
+  log(`Server listening on http://localhost:${PORT}`);
+  log(`CSR build available: ${hasCSRBuild()}`);
+  if (hasCSRBuild()) {
+    log(`Serving static files from: ${WEBUI_DIST_DIR}`);
+  } else {
+    log('Using mock HTML fallback');
+  }
+});
+
+// Graceful shutdown
+process.on('SIGTERM', () => {
+  log('Received SIGTERM, shutting down...');
+  server.close(() => {
+    log('Server closed');
+    process.exit(0);
+  });
+});
+
+process.on('SIGINT', () => {
+  log('Received SIGINT, shutting down...');
+  server.close(() => {
+    log('Server closed');
+    process.exit(0);
+  });
+});

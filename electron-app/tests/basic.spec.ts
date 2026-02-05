@@ -37,9 +37,10 @@ const warnings: string[] = [];
 
 test.beforeAll(async () => {
   console.log('Starting mock server...');
-  // Start mock server
+  // Start mock server using node directly (avoids yarn workspace issues)
   const mockServerPath = join(__dirname, '../../webui/mock-server');
-  mockServer = spawn('yarn', ['node', 'dist/index.js'], {
+  const mockServerScript = join(mockServerPath, 'dist/index.js');
+  mockServer = spawn('node', [mockServerScript], {
     cwd: mockServerPath,
     stdio: 'inherit',
     env: { ...process.env, QUIET_MODE: 'true' },

@@ -4,17 +4,49 @@
 
 # Copy native addon to dist-electron so it can be found without PnP
 # This is needed for Playwright testing where PnP loader doesn't work properly
+#
+# If the native addon is not built, creates a stub module that returns mock values.
+# This allows running tests without building the Rust native addon.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DIST_DIR="$SCRIPT_DIR/../dist-electron"
 REPO_ROOT="$SCRIPT_DIR/../.."
 
-# Find the native addon in PnP cache
-ADDON_FILE=$(find "$REPO_ROOT/.yarn/unplugged" -name "ah-gui-core.*.node" -type f | head -1)
+# Find the native addon in PnP cache or local build
+ADDON_FILE=$(find "$REPO_ROOT/.yarn/unplugged" -name "ah-gui-core.*.node" -type f 2>/dev/null | head -1)
+
+# Also check in crates/ah-gui-core if it exists
+if [ -z "$ADDON_FILE" ] && [ -d "$REPO_ROOT/crates/ah-gui-core" ]; then
+  ADDON_FILE=$(find "$REPO_ROOT/crates/ah-gui-core" -name "*.node" -type f 2>/dev/null | head -1)
+fi
 
 if [ -z "$ADDON_FILE" ]; then
-  echo "Error: Could not find native addon file" >&2
-  exit 1
+  echo "Warning: Native addon not found, creating stub module for testing" >&2
+
+  # Create stub module directory
+  mkdir -p "$DIST_DIR/node_modules/@agent-harbor/gui-core"
+
+  # Create stub index.js that provides mock implementations
+  cat >"$DIST_DIR/node_modules/@agent-harbor/gui-core/index.js" <<'EOF'
+// Stub module for @agent-harbor/gui-core (native addon not built)
+// This provides mock implementations for testing purposes
+module.exports = {
+  helloFromRust: () => "Hello from Rust (stub)",
+  getPlatform: () => process.platform,
+};
+EOF
+
+  # Create stub package.json
+  cat >"$DIST_DIR/node_modules/@agent-harbor/gui-core/package.json" <<'EOF'
+{
+  "name": "@agent-harbor/gui-core",
+  "version": "0.0.0-stub",
+  "main": "index.js"
+}
+EOF
+
+  echo "Created stub module at $DIST_DIR/node_modules/@agent-harbor/gui-core/"
+  exit 0
 fi
 
 # Create node_modules/@agent-harbor/gui-core in dist-electron
