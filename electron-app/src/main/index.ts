@@ -10,7 +10,13 @@ import Store from 'electron-store';
 import guiCore from '@agent-harbor/gui-core';
 import { automationShell } from './browser-automation/automation-shell';
 import { startAutomationRpcServer } from './automation-rpc';
-import { startAhWebui, stopAhWebui } from './ah-webui-subprocess';
+import {
+  startAhWebui,
+  stopAhWebui,
+  onStatusUpdate,
+  getWebuiStatus,
+  requestRestartAhWebui,
+} from './ah-webui-subprocess';
 const { helloFromRust, getPlatform } = guiCore;
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
@@ -290,6 +296,50 @@ ipcMain.handle('automation-load', async (_evt, url: string) => {
 });
 
 ipcMain.handle('automation-id', () => automationShell.id());
+
+// ============================================================================
+// WebUI Status IPC Handlers (M2)
+// ============================================================================
+
+/**
+ * Handle renderer request for current webui status.
+ * Returns the current status from the subprocess manager.
+ */
+ipcMain.handle('webui-status-request', () => {
+  return getWebuiStatus();
+});
+
+/**
+ * Handle renderer request to restart the webui subprocess.
+ * Returns the new URL on success, or throws on error.
+ */
+ipcMain.handle('webui-restart', async () => {
+  try {
+    const url = await requestRestartAhWebui();
+    return { success: true, url };
+  } catch (error) {
+    console.error('[main] WebUI restart failed:', error);
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+});
+
+/**
+ * Subscribe to webui status updates and forward them to all renderer windows.
+ * This is set up once at module load time (skip in automation mode).
+ */
+if (!isAutomationMode) {
+  onStatusUpdate(update => {
+    // Forward status updates to all open BrowserWindows
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) {
+        window.webContents.send('webui-status-update', update);
+      }
+    }
+  });
+}
 
 // App event handlers
 app.whenReady().then(async () => {
