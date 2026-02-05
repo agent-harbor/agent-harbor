@@ -95,6 +95,113 @@ pub enum AgentActivityRow {
     },
 }
 
+/// Command execution state for detailed status tracking.
+///
+/// This enum provides finer-grained status information than the simple
+/// success/failure model, allowing the UI to distinguish between different
+/// termination conditions (normal exit, signal, still running).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandState {
+    /// Command is currently executing
+    Running,
+    /// Command completed successfully (exit code 0)
+    Succeeded,
+    /// Command failed with a non-zero exit code
+    Failed(i32),
+    /// Command was killed by a signal (e.g., SIGTERM, SIGKILL)
+    Killed(i32),
+}
+
+impl CommandState {
+    /// Create a CommandState from exit code and signal.
+    pub fn from_exit(exit_code: Option<i32>, signal: Option<i32>) -> Self {
+        match (exit_code, signal) {
+            (Some(0), _) => CommandState::Succeeded,
+            (Some(code), _) => CommandState::Failed(code),
+            (None, Some(sig)) => CommandState::Killed(sig),
+            (None, None) => CommandState::Failed(-1), // Unknown failure
+        }
+    }
+
+    /// Returns true if the command completed successfully.
+    pub fn is_success(&self) -> bool {
+        matches!(self, CommandState::Succeeded)
+    }
+
+    /// Returns true if the command is still running.
+    pub fn is_running(&self) -> bool {
+        matches!(self, CommandState::Running)
+    }
+}
+
+/// Output metrics for tracking command output volume.
+///
+/// These metrics are accumulated from CommandChunk events and provide
+/// visibility into how much data a command produced (for display and
+/// context budget estimation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OutputMetrics {
+    /// Bytes written to stdout
+    pub stdout_bytes: u64,
+    /// Bytes written to stderr
+    pub stderr_bytes: u64,
+    /// Total line count (approximate, based on newlines seen)
+    pub lines_count: u64,
+}
+
+impl OutputMetrics {
+    /// Create new empty metrics
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Update metrics from a chunk of output data.
+    pub fn accumulate(&mut self, data: &[u8], is_stderr: bool) {
+        let bytes = data.len() as u64;
+        if is_stderr {
+            self.stderr_bytes += bytes;
+        } else {
+            self.stdout_bytes += bytes;
+        }
+        // Count newlines for approximate line count
+        self.lines_count += data.iter().filter(|&&b| b == b'\n').count() as u64;
+    }
+
+    /// Total bytes (stdout + stderr)
+    pub fn total_bytes(&self) -> u64 {
+        self.stdout_bytes + self.stderr_bytes
+    }
+
+    /// Format total bytes as human-readable string (e.g., "12K", "1.5M")
+    pub fn format_size(&self) -> String {
+        format_bytes(self.total_bytes())
+    }
+}
+
+/// Format bytes as human-readable string (e.g., "213B", "12K", "1.5M")
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{}B", bytes)
+    } else if bytes < 1024 * 1024 {
+        let kb = bytes as f64 / 1024.0;
+        if kb < 10.0 {
+            format!("{:.1}K", kb)
+        } else {
+            format!("{}K", kb as u64)
+        }
+    } else if bytes < 1024 * 1024 * 1024 {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        if mb < 10.0 {
+            format!("{:.1}M", mb)
+        } else {
+            format!("{}M", mb as u64)
+        }
+    } else {
+        let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        format!("{:.1}G", gb)
+    }
+}
+
 /// Per-command metadata for pipeline-aware tool rendering.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineMeta {
@@ -109,6 +216,39 @@ impl PipelineMeta {
     pub fn output_for(&self, idx: usize) -> Option<&str> {
         self.segments.get(idx).and_then(|s| s.output_size.as_deref())
     }
+
+    /// Create PipelineMeta from SandboxCommandCompleted pipeline_status.
+    pub fn from_pipeline_status(statuses: &[ah_core::task_manager::PipelineSegmentStatus]) -> Self {
+        let segments = statuses
+            .iter()
+            .enumerate()
+            .map(|(idx, seg)| {
+                // A segment is skipped if a previous segment failed
+                let prev_failed = statuses.iter().take(idx).any(|prev| prev.exit_code != Some(0));
+
+                let status = if prev_failed && seg.exit_code.is_none() {
+                    Some(PipelineStatus::Skipped)
+                } else {
+                    match seg.exit_code {
+                        Some(0) => Some(PipelineStatus::Success),
+                        Some(_) => Some(PipelineStatus::Failed),
+                        None => None, // Still running or skipped
+                    }
+                };
+
+                PipelineSegment {
+                    command: seg.command.clone(),
+                    exit_code: seg.exit_code.map(|c| c as i32),
+                    output_bytes: seg.output_bytes as u64,
+                    output_size: Some(format_bytes(seg.output_bytes as u64)),
+                    status,
+                    is_skipped: prev_failed && seg.exit_code.is_none(),
+                }
+            })
+            .collect();
+
+        Self { segments }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,15 +260,41 @@ pub enum PipelineStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineSegment {
-    pub status: Option<PipelineStatus>,
+    /// The command text for this segment (e.g., "grep pattern")
+    pub command: String,
+    /// Exit code of this segment (None if still running or skipped)
+    pub exit_code: Option<i32>,
+    /// Output bytes from this segment
+    pub output_bytes: u64,
+    /// Formatted output size (e.g., "12K")
     pub output_size: Option<String>,
+    /// Pipeline status derived from exit code
+    pub status: Option<PipelineStatus>,
+    /// True if this segment was skipped due to prior failure
+    pub is_skipped: bool,
 }
 
 impl PipelineSegment {
     pub fn new(status: Option<PipelineStatus>, output_size: Option<String>) -> Self {
         Self {
-            status,
+            command: String::new(),
+            exit_code: None,
+            output_bytes: 0,
             output_size,
+            status,
+            is_skipped: false,
+        }
+    }
+
+    /// Create a segment from a command string with no status yet.
+    pub fn from_command(command: String) -> Self {
+        Self {
+            command,
+            exit_code: None,
+            output_bytes: 0,
+            output_size: None,
+            status: None,
+            is_skipped: false,
         }
     }
 }
@@ -614,7 +780,7 @@ pub fn process_activity_event(
                 modified = true;
             }
         }
-        SessionEvent::FileWrite { .. } => {
+SessionEvent::FileWrite { .. } => {
             // FileWrite events are tracked for monitoring but don't produce activity rows
             // They could be accumulated into a file operations summary in the future
         }
@@ -633,6 +799,10 @@ pub fn process_activity_event(
             let activity_entry = AgentActivityRow::AgentThought { thought: formatted };
             activity_entries.push(activity_entry);
             modified = true;
+        }
+        // Plan and turn complete events don't produce activity rows currently
+        SessionEvent::Plan { .. } | SessionEvent::TurnComplete { .. } => {
+            // These events could be displayed as status indicators in the future
         }
     };
 

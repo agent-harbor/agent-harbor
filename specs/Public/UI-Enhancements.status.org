@@ -1,0 +1,888 @@
+#+TITLE: UI Enhancements Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Define staged terminology alignment + event-translation milestones; add verification tests for Shell Execution → REST ToolResult mapping and Process Execution correlation; update M0 scope to separate renames from behavior changes
+  :last_updated: 2026-02-04
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement rich activity visualization in TUI and WebUI per Agent-Activity-TUI-PRD.md, integrating command tracing events (CommandStart/Chunk/End) with proper pipeline visualization
+  :related_specs: [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:WebUI-PRD.md][WebUI-PRD.md]], [[file:WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]], [[file:TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]], [[file:Session-Events.md][Session Events]], [[file:Command-Execution-Tracing.md][Command Execution Tracing]], [[file:ah-agent-record.md][ah-agent-record]], [[file:ACP.md][ACP]], [[file:Glossary.md][Glossary]], [[file:../../../docs/M4-Command-Tracing-Integration-Design.md][M4 Command Tracing Integration]]
+  :END:
+
+  This initiative enhances both the TUI (Rust/Ratatui) and WebUI (React/TypeScript) to
+  display agent activity with the rich card-based timeline layout specified in the PRD.
+
+** Terminology (Canonical)
+
+   Use canonical terminology from =Glossary.md= in code and specs:
+   - Tool Invocation = LLM tool call (=ToolUse/ToolResult=)
+   - Shell Execution = ACP terminal/create command (=SandboxCommandStarted/Completed=)
+   - Process Execution = command-trace shim process (=CommandStart/Chunk/End=)
+   - Pipeline Segment = per-command segment within a shell pipeline
+   - Activity Card = timeline card (TUI/WebUI detail view)
+   - Activity Row = compact 3-line WebUI summary in task list
+
+   Legacy terms should appear only in parentheses where needed for clarity.
+
+** WebUI Goal Clarification
+
+   The WebUI should match the TUI activity experience (cards, pipelines, diffs, forking,
+   hero/docking) and do so via **ViewModel / View separation** per WebUI-Testing-Architecture.md.
+   ViewModels must be reusable across WebUI, VS Code extension, and other clients.
+
+** Current Architecture
+
+   Command tracing events flow through the system as follows:
+
+   #+begin_example
+   ACP Agent executes command (via terminal/create)
+     ↓
+   CommandTraceBridge (crates/ah-agents/src/command_trace_bridge.rs)
+     ↓ Emits SessionEvent::{CommandStart, CommandChunk, CommandEnd}
+   TaskManager (crates/ah-core/src/task_manager.rs lines 1010-1050)
+     ↓
+   ViewModel (crates/ah-tui/src/view_model/task_execution.rs lines 518-580)
+     ↓ Currently maps to basic AgentActivityRow::ToolUse
+   View (NOT YET IMPLEMENTED - needs card rendering)
+   #+end_example
+
+   Native UI (third-party agent) command execution path also feeds UI:
+
+   #+begin_example
+   Third-party agent launches native UI (no ACP events)
+     ↓
+   Command-Execution Tracing shim (LD_PRELOAD/DYLD_INSERT_LIBRARIES)
+     ↓ Passthrough recorder (ah agent record --passthrough)
+     ↓ Emits CommandStart/Chunk (+ terminal/output) over session socket
+     ↓ TaskManager / REST SSE (needs explicit mapping)
+     ↓ ViewModel / WebUI cards (RAN + output + stderr gutter)
+   #+end_example
+
+   Key event types in =task_manager.rs=:
+   - =SandboxCommandStarted= (line 959) - ACP terminal/create level
+   - =SandboxCommandCompleted= (line 975) - includes =pipeline_status: Option<Vec<PipelineSegmentStatus>>=
+   - =CommandStart= (line 1010) - Fine-grained per-process from shim
+   - =CommandChunk= (line 1029) - stdout/stderr data with =is_stderr= flag
+   - =CommandEnd= (line 1042) - Per-process exit code
+   - =Passthrough recorder frames= (via ah-agent-record / session socket) - terminal output + follower attach
+
+** Reference Implementation
+
+   The visual target is =scripts/tui_mockup.py=:
+   - Lines 12-30: COLORS dict with semantic color definitions
+   - Lines 197-253: =draw_control_box()= - floating control box with segments
+   - Lines 255-336: =draw_hero_card()= - active state card with elapsed timer
+   - Lines 338-784: =draw_timeline_event()= - main card rendering function
+   - Lines 392-468: Pipeline command coloring by exit code
+   - Lines 618-758: Markdown rendering with code blocks
+   - Lines 836-1000: =draw_instructions_card()= - task entry card
+   - Lines 1100-1158: Diff rendering with intra-line highlighting
+
+** Current State
+
+   TUI existing infrastructure:
+   - =crates/ah-tui/src/view/title_box.rs= - Floating title box (3-line straddling)
+   - =crates/ah-tui/src/view/draft_card.rs= - Control segments, card layout
+   - =crates/ah-tui/src/view_model/task_execution.rs= - =AgentActivityRow= enum
+   - =crates/ah-tui/src/theme.rs= - Theme colors (needs PRD color additions)
+
+   WebUI existing components:
+   - =webui/app/src/state/activity-rows.ts= - =ActivityRow= type
+   - =webui/app/src/components/task-details/AgentActivity.tsx= - Activity display
+   - =webui/app/src/components/task-details/DiffViewer.tsx= - Existing diff viewer
+   - =webui/app/src/components/task-details/ContextWindowIndicator.tsx= - Token display
+
+* Milestones
+
+** M0: ViewModel Foundation for Command Tracing Events
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] TurnComplete event with per-turn token counts (replacing ContextUsage)
+    - [x] Enhanced SessionToolResultEvent with exit_code, output_metrics, pipeline_stages
+    - [ ] Extend =AgentActivityRow::ToolUse= with pipeline metadata from =SandboxCommandCompleted=
+    - [ ] Add =CommandState= enum (Running, Succeeded, Failed, Killed) to ToolUse variant
+    - [ ] Track =OutputMetrics= (bytes_written, lines_count, stderr_bytes) per command
+    - [ ] Create =ActivityCardViewModel= wrapping =AgentActivityRow= with card-specific state
+    - [ ] WebUI: Extend =ActivityRow= type with pipeline and metrics fields
+    - [ ] Add canonical terminology references in docstrings and ViewModel names
+    - [ ] Define ShellExecutionViewModel / ProcessExecutionViewModel in WebUI (pure state)
+    - [ ] Add event translation for Shell Execution → REST ToolResult with metrics
+    - [ ] Add passthrough-recorder event ingestion path for native UI agents
+
+*** Verification
+    - test_name: test_tool_use_pipeline_status_from_sandbox_completed
+      description: Verifies SandboxCommandCompleted.pipeline_status populates ToolUse.pipeline
+      status: pending
+
+    - test_name: test_command_end_updates_tool_status
+      description: Verifies CommandEnd exit_code updates ToolUse.status correctly
+      status: pending
+
+    - test_name: test_output_metrics_accumulation
+      description: Verifies CommandChunk events accumulate into OutputMetrics
+      status: pending
+
+    - test_name: test_shell_execution_forwarded_as_tool_result_with_metrics
+      description: Verifies SandboxCommandCompleted maps to REST ToolResult with pipeline/output metrics
+      status: pending
+
+    - test_name: test_passthrough_recorder_frames_to_activity_rows
+      description: Verifies passthrough recorder output generates RAN activity rows with output metrics
+      status: pending
+
+*** Implementation Details
+    The =AgentActivityRow::ToolUse= variant (task_execution.rs line 84-91) needs extension:
+
+    #+begin_src rust
+    ToolUse {
+        tool_name: String,
+        tool_execution_id: String,
+        last_line: Option<String>,
+        completed: bool,
+        status: ToolStatus,
+        pipeline: Option<PipelineMeta>,  // EXISTING
+        // NEW FIELDS:
+        command_state: CommandState,      // Running, Succeeded, Failed(code), Killed(signal)
+        output_metrics: OutputMetrics,    // {stdout_bytes, stderr_bytes, lines}
+        elapsed_ms: Option<u64>,          // Duration when completed
+    }
+    #+end_src
+
+    The =PipelineMeta= struct (line 95-98) needs per-segment exit codes:
+
+    #+begin_src rust
+    pub struct PipelineSegment {
+        pub command: String,
+        pub exit_code: Option<i32>,      // None if skipped or still running
+        pub output_bytes: u64,
+        pub is_skipped: bool,            // True if prior command failed
+    }
+    #+end_src
+
+    Event handling updates needed in =process_activity_event()= (lines 467-580):
+    - Line 516: Handle =SandboxCommandCompleted.pipeline_status= to populate segments
+    - Line 564: Map =CommandEnd.exit_code= to =CommandState=
+    - Track OutputMetrics from CommandChunk (stderr flag required)
+
+*** Event Translation Gaps (Must Fix)
+    - REST forwarding: map =SandboxCommandStarted/Completed= to =SessionToolUse/ToolResult=
+      with =output_metrics= and =pipeline_stages= (use =tool_result_with_metrics=).
+      Current forwarding collapses these into =SessionEvent::Log= only.
+    - Command trace completion: shim currently does not emit =CommandEnd=.
+      Add shim support OR add fallback status logic based on SandboxCommandCompleted.
+    - Correlation: define how Process Execution events attach to Shell Execution cards.
+      Add =parent_execution_id= or maintain PID-based correlation to avoid duplicate cards.
+    - Stderr signaling: ACP output currently lacks stderr flag; add explicit stderr signal
+      in events or emit CommandChunk equivalents for sandbox output.
+    - FileRead ranges: core FileRead lacks line ranges; extend core or derive from tool args.
+    - FileDelete: no core event; add =FileDelete= or map tool args for delete tools.
+    - Diff: prefer =SessionDiffEvent= (REST) and add core Diff event or mapping.
+    - UserInput: forward to REST and add input_type (text/audio) in core event.
+
+*** Key Source Files
+    - crates/ah-tui/src/view_model/task_execution.rs lines 84-98 - ToolUse and PipelineMeta
+    - crates/ah-tui/src/view_model/task_execution.rs lines 467-580 - Event processing
+    - crates/ah-core/src/task_manager.rs lines 959-1050 - Command event definitions
+    - crates/ah-agents/src/command_trace_bridge.rs - Event emission
+    - webui/app/src/state/activity-rows.ts lines 8-14 - ActivityRow type
+
+*** Outstanding Tasks
+    - [ ] Define =CommandState= enum in task_execution.rs
+    - [ ] Define =OutputMetrics= struct with byte/line counters
+    - [ ] Update =PipelineSegment= with exit_code and is_skipped fields
+    - [ ] Handle =SandboxCommandCompleted= event to populate pipeline metadata
+    - [ ] Accumulate =CommandChunk= data into =OutputMetrics=
+    - [ ] Add WebUI type definitions matching Rust structures
+
+** M1: Card Rendering Infrastructure
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] TUI: =ActivityCard= trait with =render()= method
+    - [ ] TUI: =CardHeader= struct using existing =title_box.rs= + control box
+    - [ ] TUI: =CardBody= trait for specialized content rendering
+    - [ ] TUI: Extend =Theme= with PRD colors (color:dim-border, color:dim-text, etc.)
+    - [ ] WebUI: =ActivityCard= component with header/body separation
+    - [ ] WebUI: ActivityCardViewModel, CardHeaderViewModel, CardBodyViewModel types
+    - [ ] WebUI: ActivityCard renderer + storybook stories per card type
+
+*** Verification
+    - test_name: test_card_header_renders_floating_box
+      description: Verifies CardHeader renders 3-line floating title per mockup lines 255-310
+      status: pending
+
+    - test_name: test_card_control_box_segments
+      description: Verifies control box renders copy/expand/timestamp segments
+      status: pending
+
+    - test_name: test_theme_dim_colors
+      description: Verifies Theme includes dim_border, dim_text for forking display
+      status: pending
+
+*** Implementation Details
+    Card header rendering (reference: tui_mockup.py lines 533-593):
+
+    #+begin_example
+       ╭─────────╮                              ╭───┬───┬───────╮
+     ╭─┤ RAN cmd ├──────────────────────────────┤ ❐ │ ▼ │ 14:22 ├─╮
+     │ ╰─────────╯                              ╰───┴───┴───────╯ │
+    #+end_example
+
+    The existing =title_box.rs= handles the left side (lines 17-60).
+    Need to add control box rendering (reference: mockup lines 197-253):
+    - Segments: [Copy ❐] [Expand ▼] [Timestamp]
+    - Connectors: ┬/┴ between segments, ┤/├ at ends
+
+    Create new file =crates/ah-tui/src/view/activity_card.rs=:
+    #+begin_src rust
+    pub trait ActivityCard {
+        fn card_type(&self) -> &str;  // "RAN", "THOUGHT", "EDITED", etc.
+        fn title_color(&self, theme: &Theme) -> Color;  // Per-type coloring
+        fn render_body(&self, frame: &mut Frame, area: Rect, theme: &Theme);
+        fn control_segments(&self) -> Vec<ControlSegment>;  // Copy, Expand, Timestamp
+    }
+    #+end_src
+
+*** Key Source Files
+    - crates/ah-tui/src/view/title_box.rs lines 10-60 - Existing floating title
+    - crates/ah-tui/src/view/draft_card.rs lines 59-80 - ControlSegment struct
+    - crates/ah-tui/src/theme.rs - Theme struct (needs dim_border, dim_text)
+    - scripts/tui_mockup.py lines 197-253 - draw_control_box reference
+    - scripts/tui_mockup.py lines 533-593 - Card header rendering
+
+*** Outstanding Tasks
+    - [ ] Create crates/ah-tui/src/view/activity_card.rs with ActivityCard trait
+    - [ ] Implement control box rendering function
+    - [ ] Extend Theme with dim_border (45,47,60), dim_text (90,95,110) per mockup line 19-20
+    - [ ] Add header rendering combining title_box + control_box
+    - [ ] Create WebUI ActivityCard.tsx component
+
+** M0.1: Terminology Alignment (Staged Renames)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Add canonical terminology glossary references to specs and code comments
+    - [ ] Introduce =ToolKind= enum (ToolInvocation | ShellExecution | ProcessExecution) for Activity rows/cards
+    - [ ] Avoid renaming public APIs in one step; add alias types/fields first
+    - [ ] Create staged rename plan for ViewModel types (deprecated → canonical)
+
+*** Verification
+    - test_name: verify_canonical_terms_in_docstrings
+      description: Lints core event types to ensure canonical terms appear in doc comments
+      status: pending
+
+    - test_name: test_activity_row_tool_kind_mapping
+      description: Verifies ToolKind is assigned for ToolUse, SandboxCommand, CommandTrace events
+      status: pending
+
+*** Implementation Details
+    - Stage 1: add ToolKind and doc comments without breaking API
+    - Stage 2: add new canonical type aliases and migrate call sites
+    - Stage 3: remove legacy aliases once all call sites updated
+
+*** Key Source Files
+    - crates/ah-core/src/task_manager.rs - core SessionEvent definitions
+    - crates/ah-tui/src/view_model/task_execution.rs - activity row mapping
+    - webui/app/src/state/activity-rows.ts - WebUI activity rows
+
+*** Outstanding Tasks
+    - [ ] Add ToolKind to AgentActivityRow and WebUI ActivityRow
+    - [ ] Update docs to use canonical terms (Glossary)
+    - [ ] Add lint/test for canonical docstrings
+
+** M0.2: Event Translation Parity (REST/TUI/WebUI)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Map Shell Execution events to REST ToolUse/ToolResult with metrics
+    - [ ] Forward UserInput to REST with input_type and user identity
+    - [ ] Add Diff propagation to core SessionEvent or map to REST SessionDiffEvent
+    - [ ] Add FileRead line range support in core or derive from Tool args
+    - [ ] Add FileDelete event or tool-arg mapping for Deleted cards
+    - [ ] Define correlation strategy between Shell Execution and Process Execution
+    - [ ] Add stderr signaling for sandbox output (Log or CommandChunk equivalent)
+    - [ ] Add native UI (passthrough recorder) output mapping into SessionEvent pipeline
+
+*** Verification
+    - test_name: test_user_input_forwarded_with_type
+      description: Verifies UserInput maps to REST SessionUserInputEvent with input_type
+      status: pending
+
+    - test_name: test_session_diff_forwarded
+      description: Verifies Diff events reach WebUI via REST SessionDiffEvent
+      status: pending
+
+    - test_name: test_file_read_range_mapping
+      description: Verifies FileRead ranges are preserved in core or derived from tool args
+      status: pending
+
+    - test_name: test_shell_process_correlation
+      description: Verifies Process Execution events attach to Shell Execution card
+      status: pending
+
+    - test_name: test_stderr_flag_from_sandbox_output
+      description: Verifies stderr output is marked for UI gutter/highlight
+      status: pending
+
+    - test_name: test_passthrough_recorder_stream_to_rest_sse
+      description: Verifies passthrough recorder output reaches REST SSE as activity events
+      status: pending
+
+*** Implementation Details
+    - Update =task_event_to_session_event= in ah-tui and ah-cli to emit REST ToolResult with metrics
+    - Add correlation metadata (parent_execution_id or PID map) for process events
+    - Add REST contract usage for Diff and UserInput events
+
+*** Key Source Files
+    - crates/ah-tui/src/acp_client.rs - TaskEvent → REST mapping
+    - crates/ah-cli/src/agent/start.rs - TaskEvent → REST mapping (access point)
+    - crates/ah-rest-api-contract/src/types.rs - REST event types
+    - crates/ah-core/src/task_manager.rs - core events
+    - crates/ah-recorder/src/passthrough_recorder.rs - passthrough output stream
+    - crates/ah-cli/src/agent/start.rs - shim env injection
+    - crates/ah-rest-server/src/acp/transport.rs - follower commands / session socket
+
+*** Outstanding Tasks
+    - [ ] Implement ToolResult-with-metrics mapping for Shell Execution
+    - [ ] Add UserInput/Diff forwarding
+    - [ ] Add stderr signaling or chunk mapping for sandbox output
+    - [ ] Implement correlation strategy and tests
+
+** M2: RAN Card with Pipeline Visualization
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] TUI: =RanCard= implementing =ActivityCard= with pipeline coloring
+    - [ ] TUI: Per-command exit code coloring (green=0, red=non-zero, gray=skipped)
+    - [ ] TUI: Output size indicator next to each command (e.g., "12K")
+    - [ ] TUI: Command syntax highlighting (operators, flags, arguments)
+    - [ ] TUI: Stderr gutter indicator for error lines
+    - [ ] WebUI: RanCard component with matching visualization
+    - [ ] WebUI: PipelineTitleViewModel with per-segment colors and sizes
+
+*** Verification
+    - test_name: test_ran_card_pipeline_segment_colors
+      description: Verifies pipeline commands colored by exit code per mockup lines 425-466
+      status: pending
+
+    - test_name: test_ran_card_output_size_format
+      description: Verifies output size shows as "213B", "12K", etc.
+      status: pending
+
+    - test_name: test_ran_card_skipped_command_gray
+      description: Verifies commands after failure are grayed (color:muted)
+      status: pending
+
+    - test_name: e2e_pipeline_golden
+      description: Golden file test for "cat | grep | sort" pipeline
+      status: pending
+
+*** Implementation Details
+    Pipeline title construction (reference: tui_mockup.py lines 392-468):
+
+    #+begin_example
+    Title: "RAN cat 12KB | grep 213B | sort"
+           ↑green  ↑    ↑red   ↑    ↑gray (skipped)
+    #+end_example
+
+    The =SandboxCommandCompleted= event provides =pipeline_status: Option<Vec<PipelineSegmentStatus>>=.
+    Map this to per-segment coloring in =RanCard.render_title()=:
+
+    #+begin_src rust
+    fn render_title(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        for (i, segment) in self.pipeline.segments.iter().enumerate() {
+            let color = match segment.exit_code {
+                Some(0) => theme.accent,      // Success - green
+                Some(_) => theme.error,       // Failure - red
+                None if segment.is_skipped => theme.muted,  // Skipped - gray
+                None => theme.text,           // Still running
+            };
+            // Render command name + output size
+            draw_string_at(frame, x, y, &segment.command, color);
+            draw_string_at(frame, x + cmd_len, y, &format_size(segment.output_bytes), theme.muted);
+        }
+    }
+    #+end_src
+
+    Command syntax highlighting (reference: mockup lines 173-195):
+    - Operators (|, &&, ;, >, >>): color:warning (bold)
+    - Command names: color:primary (bold)
+    - Flags (-help): color:accent
+    - Arguments: color:text
+
+*** Key Source Files
+    - crates/ah-core/src/task_manager.rs lines 984-986 - PipelineSegmentStatus type
+    - crates/ah-tui/src/view_model/task_execution.rs lines 95-130 - PipelineMeta
+    - scripts/tui_mockup.py lines 392-468 - Pipeline rendering logic
+    - scripts/tui_mockup.py lines 173-195 - Command syntax highlighting
+
+*** Outstanding Tasks
+    - [ ] Create crates/ah-tui/src/view/cards/ran_card.rs
+    - [ ] Implement pipeline segment coloring based on exit_code
+    - [ ] Add output_bytes formatting (bytes → "12K" etc.)
+    - [ ] Implement command syntax highlighting function
+    - [ ] Add stderr gutter coloring for error output lines
+    - [ ] Create WebUI RanCard.tsx with matching logic
+
+** M3: Basic Card Types (Thought, Read, Edited, Deleted)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] TUI: =ThoughtCard= with markdown body (headers, bullets, code blocks)
+    - [ ] TUI: =ReadCard= with file list and line ranges
+    - [ ] TUI: =EditedCard= with +N -M summary and diff preview
+    - [ ] TUI: =DeletedCard= with file list
+    - [ ] TUI: Code block rendering with language header and copy button
+    - [ ] WebUI: Matching card components + ViewModels with shared rendering helpers
+
+*** Verification
+    - test_name: test_thought_card_markdown_bullet_points
+      description: Verifies thought cards render "- " as "• "
+      status: pending
+
+    - test_name: test_thought_card_code_block_header
+      description: Verifies code blocks have language header with copy button
+      status: pending
+
+    - test_name: test_read_card_line_range_format
+      description: Verifies read cards show "file.rs (lines 40-50)"
+      status: pending
+
+    - test_name: test_edited_card_diff_summary
+      description: Verifies edited cards show "+5 -3" summary in green/red
+      status: pending
+
+*** Implementation Details
+    Markdown code block rendering (reference: mockup lines 618-691):
+
+    #+begin_example
+     │  rust                                                           ❐   │
+     │                                                                     │
+     │  fn handle_write(path: &Path) -> Result<()> {                       │
+     │      // code...                                                     │
+     │  }                                                                  │
+    #+end_example
+
+    Code block header: language name (left) + copy button (right)
+    Background: color:code_header_bg (35,35,50) and color:code_bg (25,25,35)
+
+    Read card content (reference: mockup lines 1070-1080):
+    - File icon (Nerd Font if enabled): =FILE_ICONS= dict (lines 37-54)
+    - File path in color:muted
+    - Line range in color:dim_text: "(lines 40-50)"
+
+    Edited card title (reference: mockup lines 490-515):
+    - "EDITED filename +5 -3"
+    - +N in color:accent (green), -M in color:error (red)
+
+*** Key Source Files
+    - scripts/tui_mockup.py lines 618-691 - Code block rendering
+    - scripts/tui_mockup.py lines 37-54 - FILE_ICONS for Nerd Fonts
+    - scripts/tui_mockup.py lines 490-515 - Edit card title with diff summary
+    - scripts/tui_mockup.py lines 1070-1080 - Read card example
+
+*** Outstanding Tasks
+    - [ ] Create crates/ah-tui/src/view/cards/thought_card.rs
+    - [ ] Implement markdown rendering (convert "- " to "• ", headers, etc.)
+    - [ ] Implement code block rendering with syntax highlighting
+    - [ ] Create crates/ah-tui/src/view/cards/read_card.rs
+    - [ ] Create crates/ah-tui/src/view/cards/edited_card.rs
+    - [ ] Create crates/ah-tui/src/view/cards/deleted_card.rs
+
+** M4: Diff Visualization
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] TUI: Inline diff display with @@ hunk headers
+    - [ ] TUI: Line-level coloring (added=green bg, removed=red bg)
+    - [ ] TUI: Intra-line highlighting for character-level changes
+    - [ ] WebUI: Enhance DiffViewer.tsx with intra-line highlighting
+    - [ ] WebUI: DiffViewModel that accepts SessionDiffEvent payloads
+
+*** Verification
+    - test_name: test_diff_hunk_header_format
+      description: Verifies diff shows "@@ -15,7 +15,10 @@" header
+      status: pending
+
+    - test_name: test_diff_line_background_colors
+      description: Verifies added lines have green bg, removed have red bg
+      status: pending
+
+    - test_name: test_diff_intraline_highlight_ranges
+      description: Verifies changed characters have brighter background
+      status: pending
+
+*** Implementation Details
+    Diff coloring (reference: mockup lines 1100-1158):
+
+    Background colors (lines 1101-1107):
+    - bg_err (removed): (60, 25, 35)
+    - bg_acc (added): (25, 50, 35)
+    - bg_err_hl (removed highlight): (100, 40, 55)
+    - bg_acc_hl (added highlight): (40, 80, 55)
+
+    Intra-line highlighting uses highlight_ranges parameter:
+    #+begin_src python
+    style_diff("+    println!(\"Hello, World!\");", "accent", [(19, 27)])
+    # Highlights ", World!" with brighter background
+    #+end_src
+
+    The =SessionFileEditEvent= needs to include diff content or reference.
+    Current event (types.rs) only has file_path, lines_added, lines_removed.
+    Need to extend with diff_hunks or retrieve from snapshot diff.
+
+*** Key Source Files
+    - scripts/tui_mockup.py lines 1100-1158 - Diff rendering with colors
+    - crates/ah-rest-api-contract/src/types.rs - SessionFileEditEvent
+    - webui/app/src/components/task-details/DiffViewer.tsx - Existing WebUI diff
+
+*** Outstanding Tasks
+    - [ ] Extend SessionFileEditEvent with diff content or hunk reference
+    - [ ] Implement diff line coloring with background colors
+    - [ ] Implement intra-line highlighting algorithm
+    - [ ] Add diff rendering to EditedCard body
+
+** M5: Token Usage and Footer Display
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] TUI: Token accumulator ViewModel from TurnComplete events
+    - [ ] TUI: Footer with "Context: 45%" display
+    - [ ] TUI: Warning/error coloring at >80% usage
+    - [ ] TUI: Target branch display in footer
+    - [ ] TUI: Context-sensitive keyboard shortcuts
+    - [ ] WebUI: Footer component with token display
+    - [ ] WebUI: TokenUsageViewModel with thresholds and computed percentage
+
+*** Verification
+    - test_name: test_token_accumulator_from_turn_complete
+      description: Verifies TurnComplete input_tokens + output_tokens accumulate
+      status: pending
+
+    - test_name: test_footer_percentage_calculation
+      description: Verifies percentage = accumulated / model_limit * 100
+      status: pending
+
+    - test_name: test_footer_warning_color_threshold
+      description: Verifies >80% shows color:warning, >95% shows color:error
+      status: pending
+
+*** Implementation Details
+    Token accumulation from TurnComplete events:
+
+    #+begin_src rust
+    struct TokenUsageViewModel {
+        total_input_tokens: u64,
+        total_output_tokens: u64,
+        model_context_limit: u64,  // e.g., 200000 for Claude
+    }
+
+    impl TokenUsageViewModel {
+        fn handle_turn_complete(&mut self, event: &TurnCompleteEvent) {
+            self.total_input_tokens += event.input_tokens;
+            self.total_output_tokens += event.output_tokens;
+        }
+
+        fn usage_percentage(&self) -> f32 {
+            let total = self.total_input_tokens + self.total_output_tokens;
+            (total as f32 / self.model_context_limit as f32) * 100.0
+        }
+    }
+    #+end_src
+
+    Footer layout (reference: mockup lines 786-834):
+    - Left: Keyboard shortcuts (color:primary for key, color:muted for description)
+    - Right: "Target: feature/login" + "Context: 45%"
+    - High usage coloring per PRD lines 192-196
+
+*** Key Source Files
+    - crates/ah-rest-api-contract/src/types.rs - TurnCompleteEvent (stop_reason, input_tokens, output_tokens)
+    - scripts/tui_mockup.py lines 786-834 - draw_footer()
+    - specs/Public/Agent-Activity-TUI-PRD.md lines 186-197 - Footer specification
+
+*** Outstanding Tasks
+    - [ ] Create TokenUsageViewModel in view_model/
+    - [ ] Implement footer rendering with shortcuts and status
+    - [ ] Add percentage coloring thresholds
+    - [ ] Subscribe to TurnComplete events in agent session
+
+** M6: Instructions Card and Task Entry
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] TUI: Instructions card with textarea using tui-textarea
+    - [ ] TUI: Action bar with Models/GO/Options buttons
+    - [ ] TUI: Optimistic submission state with spinner
+    - [ ] TUI: STOP button during agent processing
+    - [ ] WebUI: Instructions card component + ViewModel
+
+*** Verification
+    - test_name: test_instructions_card_button_layout
+      description: Verifies button order: [MODELS] ... [GO | OPTIONS]
+      status: pending
+
+    - test_name: test_instructions_card_optimistic_submit
+      description: Verifies submitted instructions show spinner until confirmed
+      status: pending
+
+    - test_name: test_instructions_card_stop_button_during_run
+      description: Verifies STOP button replaces GO during agent execution
+      status: pending
+
+*** Implementation Details
+    The existing =draft_card.rs= already implements much of this (lines 1-340).
+    Needs integration into activity timeline and forking support.
+
+    Instructions card layout (reference: mockup lines 836-1000):
+
+    #+begin_example
+    ╭────────────────────────────────────────────────────────────────────╮
+    │ Describe your task...                                              │
+    │                                                                    │
+    │                                                                    │
+    │ ╭────────────╮                               ╭──────┬───────────╮  │
+    ╰─┤ 🤖 MODELS  ├───────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├──╯
+      ╰────────────╯                               ╰──────┴───────────╯
+    #+end_example
+
+*** Key Source Files
+    - crates/ah-tui/src/view/draft_card.rs - Existing implementation
+    - crates/ah-tui/src/view_model/task_entry.rs - TaskEntryViewModel
+    - scripts/tui_mockup.py lines 836-1000 - draw_instructions_card()
+
+*** Outstanding Tasks
+    - [ ] Integrate draft_card rendering into activity timeline
+    - [ ] Add optimistic state with spinner indicator
+    - [ ] Implement STOP button toggle during agent execution
+    - [ ] Add fork point positioning (Ctrl+Up/Down)
+
+** M7: Hero Card and Docking
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] TUI: Hero card styling (accent border, bold content)
+    - [ ] TUI: Elapsed time display updating every second
+    - [ ] TUI: Docking behavior when scrolled out of view
+    - [ ] WebUI: Hero card with sticky positioning + ViewModel state
+
+*** Verification
+    - test_name: test_hero_card_accent_border
+      description: Verifies active card uses color:accent border
+      status: pending
+
+    - test_name: test_hero_card_elapsed_time_format
+      description: Verifies elapsed shows "00:45" format during execution
+      status: pending
+
+    - test_name: test_hero_card_docks_on_scroll
+      description: Verifies hero card sticks to bottom when scrolled away
+      status: pending
+
+*** Implementation Details
+    Hero card rendering (reference: mockup lines 255-336):
+
+    - Border color: color:accent (not color:border)
+    - Time indicator: Elapsed duration while active (e.g., "00:45")
+    - On completion: Freezes to static end time (e.g., "14:22")
+
+    Docking behavior (PRD lines 67-73):
+    - Normally positioned chronologically in timeline
+    - When user scrolls up: Hero card docks to bottom of viewport
+    - Position: Immediately above Instructions Card
+
+*** Key Source Files
+    - scripts/tui_mockup.py lines 255-336 - draw_hero_card()
+    - specs/Public/Agent-Activity-TUI-PRD.md lines 66-73 - Hero card behavior
+
+*** Outstanding Tasks
+    - [ ] Add hero card detection to ViewModel (is_active flag)
+    - [ ] Implement elapsed time ticker (1-second updates)
+    - [ ] Implement scroll-aware docking in view layer
+    - [ ] Handle transition from elapsed to static timestamp
+
+** M8: Timeline Forking and Dimmed Events
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] TUI: Fork point keyboard navigation (Ctrl+Up/Down)
+    - [ ] TUI: Dimmed rendering for discarded events (below fork)
+    - [ ] TUI: Fork tooltip on hover between cards
+    - [ ] WebUI: Fork UI with dimmed events + ViewModel state
+
+*** Verification
+    - test_name: test_fork_keyboard_moves_instructions
+      description: Verifies Ctrl+Up/Down repositions instructions card
+      status: pending
+
+    - test_name: test_dimmed_events_use_dim_colors
+      description: Verifies forked events use dim_border and dim_text
+      status: pending
+
+    - test_name: e2e_forking_golden
+      description: Golden file test for timeline with fork point
+      status: pending
+
+*** Implementation Details
+    Dimmed event rendering (reference: mockup lines 351-366):
+
+    #+begin_src python
+    if dimmed:
+        c_border = "dim_border"  # (45, 47, 60)
+        c_title = "dim_text"     # (90, 95, 110)
+        c_text = "dim_text"
+        c_accent = "dim_text"    # All accents become dim
+        c_error = "dim_text"
+    #+end_src
+
+    Dimmed card examples (mockup lines 1204-1228):
+    - Passed as =dimmed=True= to =draw_timeline_event()=
+    - All colors flatten to dim variants
+
+*** Key Source Files
+    - scripts/tui_mockup.py lines 351-366 - Dimming logic
+    - scripts/tui_mockup.py lines 1204-1228 - Dimmed event examples
+    - specs/Public/Agent-Activity-TUI-PRD.md lines 206-213 - Dimming specification
+
+*** Outstanding Tasks
+    - [ ] Add fork_point_index to ViewModel
+    - [ ] Implement Ctrl+Up/Down handlers to move fork point
+    - [ ] Pass is_dimmed flag to card rendering
+    - [ ] Implement fork tooltip component
+
+** M9: User Input Cards (YOU WROTE / YOU SAID)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] TUI: UserInputCard with "YOU WROTE" / "YOU SAID" title
+    - [ ] TUI: Collaborative mode with user names
+    - [ ] TUI: Optimistic state with spinner
+    - [ ] TUI: Confirmation on server acknowledgment
+    - [ ] WebUI: UserInputCard component + ViewModel state
+
+*** Verification
+    - test_name: test_user_input_card_text_title
+      description: Verifies text prompts show "YOU WROTE"
+      status: pending
+
+    - test_name: test_user_input_card_collaborative_name
+      description: Verifies collaborative shows "JOHN WROTE" instead of "YOU"
+      status: pending
+
+    - test_name: test_user_input_card_optimistic_spinner
+      description: Verifies unconfirmed input shows spinner in lower-right
+      status: pending
+
+*** Implementation Details
+    User input card title (PRD lines 118-126):
+    - "YOU WROTE" for text input
+    - "YOU SAID" for audio transcription
+    - Collaborative: "JOHN WROTE", "ALICE PARKER SAID"
+
+    Colors:
+    - Current user: color:primary
+    - Teammates: color:teammate (to be defined)
+
+    Optimistic state:
+    - Spinner indicator in lower-right corner
+    - Removed when server confirms via TaskEvent
+
+*** Key Source Files
+    - crates/ah-tui/src/view_model/task_execution.rs lines 77-82 - UserInput variant
+    - specs/Public/Agent-Activity-TUI-PRD.md lines 118-126 - User input specification
+
+*** Outstanding Tasks
+    - [ ] Create UserInputCard implementing ActivityCard trait
+    - [ ] Add input_type field (text/audio) to UserInput variant
+    - [ ] Add is_confirmed field for optimistic UI
+    - [ ] Implement spinner rendering for unconfirmed state
+
+** M10: Scenario-Driven Testing
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Scenario test runner using TestBackend and fake time
+    - [ ] WebUI: Scenario runner that drives ViewModels with SSE events (YAML/JSON)
+    - [ ] WebUI: Storybook snapshot coverage for each card variant
+    - [ ] Scenario format with SSE events and assertions
+    - [ ] Golden file generation and comparison
+    - [ ] Interactive scenario player
+    - [ ] CI integration for golden file tests
+
+*** Verification
+    - test_name: just tui-test-run
+      description: Runs all TUI scenario tests
+      status: pending
+
+    - test_name: test_scenario_loader_validation
+      description: Verifies scenario JSON/YAML parsing
+      status: pending
+
+*** Implementation Details
+    Per TUI-Testing-Architecture.md:
+
+    Scenario format:
+    #+begin_src json
+    {
+      "name": "pipeline_execution_flow",
+      "terminal": { "width": 100, "height": 30 },
+      "steps": [
+        { "baseTimeDelta": 50 },
+        { "sse": { "type": "CommandStart", "execution_id": "1", "command": "cat" } },
+        { "sse": { "type": "CommandChunk", "execution_id": "1", "data": "..." } },
+        { "sse": { "type": "CommandEnd", "execution_id": "1", "exit_code": 0 } },
+        { "assertVM": { "activity_rows[0].status": "Succeeded" } },
+        { "snapshot": "pipeline_completed" }
+      ]
+    }
+    #+end_src
+
+*** Key Source Files
+    - specs/Public/TUI-Testing-Architecture.md - Full testing specification
+    - crates/ah-test-scenarios/src/lib.rs - Scenario loader
+    - crates/ah-rest-client-mock/src/lib.rs - Mock REST client
+
+*** Outstanding Tasks
+    - [ ] Implement scenario runner with TestBackend
+    - [ ] Add SSE event injection support
+    - [ ] Implement ViewModel assertion DSL
+    - [ ] Set up golden file storage in crates/ah-tui/tests/__goldens__/
+    - [ ] Create initial scenarios for each card type
+
+* References
+  - [[file:Agent-Activity-TUI-PRD.md][Agent Activity TUI PRD]] - Complete UI specification
+  - [[file:TUI-Testing-Architecture.md][TUI Testing Architecture]] - Testing approach
+  - [[file:TUI-Color-Theme.md][TUI Color Theme]] - Color definitions
+  - [[file:Task-Entry-TUI-PRD.md][Task Entry TUI PRD]] - Instructions card spec
+  - [[file:../../../docs/M4-Command-Tracing-Integration-Design.md][M4 Command Tracing Integration]] - Event flow architecture
+  - =scripts/tui_mockup.py= - Reference visual implementation

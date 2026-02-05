@@ -827,6 +827,26 @@ impl fmt::Display for TaskLaunchResult {
     }
 }
 
+/// A single entry in an agent's plan/todo list
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlanEntry {
+    /// Description of the task
+    pub content: String,
+    /// Priority level (1 = highest)
+    pub priority: Option<u32>,
+    /// Current status of the entry
+    pub status: PlanEntryStatus,
+}
+
+/// Status of a plan entry
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanEntryStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
 /// Statistics about command output for tracking context budget and resource usage
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OutputStats {
@@ -912,6 +932,26 @@ pub enum SessionEvent {
     UserInput {
         author: String,
         content: String,
+        ts: DateTime<Utc>,
+    },
+    /// Agent plan update event with todo items
+    Plan {
+        entries: Vec<PlanEntry>,
+        is_update: bool,
+        ts: DateTime<Utc>,
+    },
+    /// LLM turn completion event with stop reason and token usage.
+    ///
+    /// Emitted when the LLM finishes responding to a prompt. The stop_reason
+    /// indicates why the model stopped generating (e.g., "end_turn", "tool_use",
+    /// "max_tokens"), and the token counts come from the LLM API response.
+    TurnComplete {
+        /// Why the LLM stopped generating
+        stop_reason: String,
+        /// Input tokens consumed for this turn
+        input_tokens: u64,
+        /// Output tokens generated for this turn
+        output_tokens: u64,
         ts: DateTime<Utc>,
     },
     /// A command or pipeline was started in the sandbox

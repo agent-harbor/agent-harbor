@@ -497,8 +497,10 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::WorkspacePrepared { ts, .. } => {
                             ts.timestamp() as u64
                         }
-                        ah_core::SessionEvent::FileWrite { ts, .. } => ts.timestamp() as u64,
+ah_core::SessionEvent::FileWrite { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::AgentMessage { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::Plan { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::TurnComplete { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -622,6 +624,9 @@ impl ah_core::RestApiClient for MockRestClient {
                                     tool_output: tool_output.into_bytes(),
                                     tool_execution_id: tool_execution_id.into_bytes(),
                                     status: session_status,
+                                    exit_code: u32::MAX, // Sentinel: not a shell command
+                                    output_metrics_json: None,
+                                    pipeline_stages_json: None,
                                     timestamp,
                                 },
                             )
@@ -646,6 +651,8 @@ impl ah_core::RestApiClient for MockRestClient {
                             ah_rest_api_contract::SessionEvent::FileRead(
                                 ah_rest_api_contract::SessionFileReadEvent {
                                     file_path: file_path.into_bytes(),
+                                    start_line: None,
+                                    end_line: None,
                                     timestamp,
                                 },
                             )
@@ -656,13 +663,12 @@ impl ah_core::RestApiClient for MockRestClient {
                             content,
                             ts: _, // Use the timestamp from the outer scope if needed, or ignore
                             ..
-                        } => ah_rest_api_contract::SessionEvent::Log(
-                            ah_rest_api_contract::SessionLogEvent {
-                                message: format!("{}: {}", author, content).into_bytes(),
-                                level: ah_rest_api_contract::SessionLogLevel::Info,
-                                tool_execution_id: None,
-                                timestamp,
-                            },
+                        } => ah_rest_api_contract::SessionEvent::user_input(
+                            content,
+                            "text",       // Default input type
+                            None,         // user_id
+                            Some(author), // user_name
+                            timestamp,
                         ),
                         ah_core::SessionEvent::SandboxCommandStarted {
                             execution_id,
@@ -710,6 +716,16 @@ impl ah_core::RestApiClient for MockRestClient {
                                 },
                             )
                         }
+                        ah_core::SessionEvent::WorkspacePrepared { .. } => {
+                            ah_rest_api_contract::SessionEvent::Log(
+                                ah_rest_api_contract::SessionLogEvent {
+                                    message: "[workspace] prepared".to_string().into_bytes(),
+                                    level: ah_rest_api_contract::SessionLogLevel::Info,
+                                    tool_execution_id: None,
+                                    timestamp,
+                                },
+                            )
+                        }
                         // Fine-grained command trace events
                         ah_core::SessionEvent::CommandStart {
                             execution_id,
@@ -746,19 +762,38 @@ impl ah_core::RestApiClient for MockRestClient {
                                 timestamp,
                             },
                         ),
-                        ah_core::SessionEvent::WorkspacePrepared { .. } => {
-                            // WorkspacePrepared is an internal event for TUI tracking.
-                            // Convert it to a debug log for REST clients.
-                            ah_rest_api_contract::SessionEvent::Log(
-                                ah_rest_api_contract::SessionLogEvent {
-                                    message: "[workspace] Workspace prepared".into(),
-                                    level: ah_rest_api_contract::SessionLogLevel::Debug,
-                                    tool_execution_id: None,
-                                    timestamp,
-                                },
+                        ah_core::SessionEvent::Plan {
+                            entries, is_update, ..
+                        } => {
+                            let api_entries: Vec<ah_rest_api_contract::types::SessionPlanEntry> =
+                                entries
+                                    .iter()
+                                    .map(|e| {
+                                        let status_str = match e.status {
+                                            ah_core::PlanEntryStatus::Pending => "pending",
+                                            ah_core::PlanEntryStatus::InProgress => "in_progress",
+                                            ah_core::PlanEntryStatus::Completed => "completed",
+                                        };
+                                        let priority_str = match e.priority {
+                                            Some(1) => "high",
+                                            Some(2) => "medium",
+                                            Some(3) => "low",
+                                            _ => "medium",
+                                        };
+                                        ah_rest_api_contract::types::SessionPlanEntry {
+                                            content: e.content.as_bytes().to_vec(),
+                                            priority: priority_str.as_bytes().to_vec(),
+                                            status: status_str.as_bytes().to_vec(),
+                                        }
+                                    })
+                                    .collect();
+                            ah_rest_api_contract::SessionEvent::plan(
+                                api_entries,
+                                is_update,
+                                timestamp,
                             )
                         }
-                        ah_core::SessionEvent::FileWrite {
+ah_core::SessionEvent::FileWrite {
                             execution_id,
                             file_path,
                             bytes_written,
@@ -797,6 +832,17 @@ impl ah_core::RestApiClient for MockRestClient {
                                 },
                             )
                         }
+                        ah_core::SessionEvent::TurnComplete {
+                            stop_reason,
+                            input_tokens,
+                            output_tokens,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::turn_complete(
+                            &stop_reason,
+                            input_tokens,
+                            output_tokens,
+                            timestamp,
+                        ),
                     };
 
                     Some((Ok(session_event), receiver))

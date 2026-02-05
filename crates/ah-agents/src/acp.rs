@@ -554,7 +554,7 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
             // Return an empty vec as this doesn't need to be sent to the agent.
             vec![]
         }
-        SessionEvent::FileWrite {
+SessionEvent::FileWrite {
             execution_id,
             file_path,
             bytes_written,
@@ -579,6 +579,42 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
                 vec![AgentEvent::Output { content }]
             }
         }
+        SessionEvent::Plan {
+            entries, is_update, ..
+        } => {
+            let entries_str = entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "- [{}] {}",
+                        format!("{:?}", e.status).to_lowercase(),
+                        e.content
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            vec![AgentEvent::Log {
+                level: "info".into(),
+                message: format!(
+                    "[plan{}] {} items:\n{}",
+                    if is_update { " update" } else { "" },
+                    entries.len(),
+                    entries_str
+                ),
+            }]
+        }
+        SessionEvent::TurnComplete {
+            stop_reason,
+            input_tokens,
+            output_tokens,
+            ..
+        } => vec![AgentEvent::Log {
+            level: "info".into(),
+            message: format!(
+                "[turn_complete] {} ({}/{} tokens)",
+                stop_reason, input_tokens, output_tokens
+            ),
+        }],
     }
 }
 
