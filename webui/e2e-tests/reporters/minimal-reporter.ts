@@ -102,16 +102,25 @@ class MinimalReporter implements Reporter {
     if (result.status === 'passed') {
       // On success: minimal output (just a checkmark)
       process.stdout.write('✅');
-    } else if (result.status === 'failed') {
-      // On failure: show minimal info with log file path and size
+    } else if (
+      result.status === 'failed' ||
+      result.status === 'timedOut' ||
+      result.status === 'interrupted'
+    ) {
+      // On failure/timeout/interrupt: show minimal info with log file path and size
       const relativePath = path.relative(process.cwd(), logFile);
       const sizeKB = (fileSize / 1024).toFixed(1);
-      console.log(`\n❌ ${test.title}`);
+      const statusIcon = result.status === 'timedOut' ? '⏱️' : '❌';
+      console.log(`\n${statusIcon} ${test.title}`);
       console.log(`   📄 Log: ${relativePath} (${sizeKB} KB)`);
 
       // Show error details briefly
       if (result.error) {
-        console.log(`   💥 ${result.error.message.split('\n')[0]}`);
+        const errorMsg =
+          result.status === 'timedOut'
+            ? `Timeout: ${result.error.message.split('\n')[0]}`
+            : `Error: ${result.error.message.split('\n')[0]}`;
+        console.log(`   💥 ${errorMsg}`);
       }
     } else if (result.status === 'skipped') {
       process.stdout.write('⏭️');

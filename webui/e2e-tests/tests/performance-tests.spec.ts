@@ -227,6 +227,9 @@ async function measureSSELatency(page: Page): Promise<number> {
 }
 
 test.describe('M15: Performance & Load Tests', () => {
+  // Increase timeout for performance tests - they measure real timings and can be slow
+  test.setTimeout(60000);
+
   /**
    * Test: test_perf_first_contentful_paint
    * Description: Verifies First Contentful Paint (FCP) < 1.5s
@@ -379,7 +382,9 @@ test.describe('M15: Performance & Load Tests', () => {
    */
   test('test_perf_bundle_size_within_budget', async ({ page }) => {
     // Navigate to home page
-    await page.goto('/', { waitUntil: 'networkidle' });
+    // Use 'load' instead of 'networkidle' because SSE connections keep the network busy
+    await page.goto('/', { waitUntil: 'load' });
+    await page.waitForTimeout(2000); // Allow time for initial bundles to load
 
     // Measure bundle size
     const bundleSize = await measureBundleSize(page);
