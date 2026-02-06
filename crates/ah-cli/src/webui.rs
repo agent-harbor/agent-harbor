@@ -180,10 +180,13 @@ impl WebuiArgs {
 /// - Linux: `~/.local/share/agent-harbor/webui.pid`
 /// - Windows: `%APPDATA%\agent-harbor\webui.pid`
 pub fn get_pid_file_path() -> Result<PathBuf> {
+    // dirs::data_dir() returns the platform-specific data directory:
+    // - macOS: ~/Library/Application Support
+    // - Linux: ~/.local/share (or $XDG_DATA_HOME)
+    // - Windows: %APPDATA% (e.g., C:\Users\<User>\AppData\Roaming)
     #[cfg(target_os = "macos")]
     let base_dir = dirs::data_dir()
-        .or_else(dirs::home_dir)
-        .map(|p| p.join("Library").join("Application Support"))
+        .or_else(|| dirs::home_dir().map(|p| p.join("Library").join("Application Support")))
         .unwrap_or_else(|| PathBuf::from("/tmp"));
 
     #[cfg(target_os = "linux")]
