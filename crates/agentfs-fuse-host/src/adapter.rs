@@ -4407,6 +4407,7 @@ impl fuser::Filesystem for AgentFsFuse {
                         self.note_target_path_dirty(&client_pid, &full_path, path);
                         let ino = self.fuse_ino_from_node(node_id);
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
+                        self.track_handle(ino, handle_id.0, &client_pid);
                         self.bump_lookup(ino, 1);
                         let open_flags = self.open_flags(false);
 
@@ -4470,6 +4471,7 @@ impl fuser::Filesystem for AgentFsFuse {
                     ) {
                         let ino = self.fuse_ino_from_node(node_id);
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
+                        self.track_handle(ino, handle_id.0, &client_pid);
                         self.bump_lookup(ino, 1);
                         let open_flags = self.open_flags(false);
 
@@ -4483,6 +4485,7 @@ impl fuser::Filesystem for AgentFsFuse {
                     Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
                         Ok(ino) => {
                             let fuse_attr = self.attr_to_fuse(&attr, ino);
+                            self.track_handle(ino, handle_id.0, &client_pid);
                             self.bump_lookup(ino, 1);
                             let open_flags = self.open_flags(false);
 
