@@ -4399,11 +4399,7 @@ impl FsCore {
                     if !options.write {
                         return Err(FsError::AccessDenied);
                     }
-                    (
-                        handle.node_id,
-                        Self::get_stream_name(handle).to_string(),
-                        handle.path.clone(),
-                    )
+                    (handle.node_id, options.stream.clone(), handle.path.clone())
                 }
                 HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
             }
@@ -4415,37 +4411,34 @@ impl FsCore {
             None
         };
 
-        // Permission check for write
-        if let Some(user_ref) = user.as_ref() {
-            let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-            if !self.allowed_for_user(node, user_ref, false, true, false) {
-                return Err(FsError::AccessDenied);
-            }
-        }
-
-        let current_branch_id = self.branch_for_process(pid);
-        let _branches = self.branches.lock().unwrap();
-        let _branch = _branches.get(&current_branch_id).ok_or(FsError::NotFound)?;
-
         let content_to_write = {
+            let stream_key = stream_name.as_deref().unwrap_or("");
             let mut nodes = self.nodes.lock().unwrap();
             let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
 
+            if let Some(user_ref) = user.as_ref() {
+                if !self.allowed_for_user(node, user_ref, false, true, false) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+
             match &mut node.kind {
                 NodeKind::File { streams } => {
-                    let entry = streams.entry(stream_name.clone()).or_insert_with(|| {
-                        let new_content_id = self.storage.allocate(&[]).unwrap();
-                        StreamState::new(new_content_id, 0)
-                    });
-
-                    if self.is_content_shared(entry) {
-                        let new_content_id = self.storage.clone_cow(entry.content_id).unwrap();
-                        entry.content_id = new_content_id;
+                    if let Some(entry) = streams.get_mut(stream_key) {
+                        if self.is_content_shared(entry) {
+                            let new_content_id = self.storage.clone_cow(entry.content_id).unwrap();
+                            entry.content_id = new_content_id;
+                        }
+                        entry.mark_dirty();
+                        entry.content_id
+                    } else {
+                        let new_content_id = self.storage.allocate(&[])?;
+                        streams.insert(
+                            stream_name.clone().unwrap_or_default(),
+                            StreamState::new(new_content_id, 0),
+                        );
+                        new_content_id
                     }
-                    entry.mark_dirty();
-
-                    entry.content_id
                 }
                 NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
                 NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
@@ -4455,12 +4448,13 @@ impl FsCore {
         let written = self.storage.write(content_to_write, offset, data)?;
 
         {
+            let stream_key = stream_name.as_deref().unwrap_or("");
             let mut nodes = self.nodes.lock().unwrap();
             let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
 
             match &mut node.kind {
                 NodeKind::File { streams } => {
-                    if let Some(stream) = streams.get_mut(&stream_name) {
+                    if let Some(stream) = streams.get_mut(stream_key) {
                         let new_size = std::cmp::max(stream.size, offset + written as u64);
                         stream.size = new_size;
                     }
