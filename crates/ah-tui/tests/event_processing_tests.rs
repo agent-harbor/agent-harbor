@@ -798,6 +798,50 @@ mod event_processing_tests {
     }
 
     #[test]
+    fn login_prompt_log_marks_task_as_waiting_for_input() {
+        let (mut log, log_path) =
+            common::create_test_log("login_prompt_log_marks_task_as_waiting_for_input");
+        let mut vm = create_test_view_model_with_active_task();
+
+        let login_prompt_event = SessionEvent::Log {
+            level: LogLevel::Error,
+            message: "API Error: 401 OAuth token has expired. Please run /login".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        };
+        vm.process_task_event("test_task_1", login_prompt_event);
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Paused,
+            "expected OAuth login prompt to mark task as waiting for input (log: {})",
+            log_hint
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Paused,
+            "expected metadata state to match paused reprompt state (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "paused reprompt state should remain an active card (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
     fn recent_output_persists_after_completion() {
         let (mut log, log_path) =
             common::create_test_log("recent_output_persists_after_completion");

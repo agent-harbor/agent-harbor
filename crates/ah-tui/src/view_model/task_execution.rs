@@ -331,6 +331,12 @@ impl TaskExecutionViewModel {
                 let excess = self.recent_output.len() - max_rows;
                 self.recent_output.drain(0..excess);
             }
+
+            if log_indicates_waiting_for_user_input(message) {
+                // Some providers communicate "needs reprompt/login" as plain log lines instead of
+                // emitting a paused status event. Surface this state in the dashboard explicitly.
+                self.apply_status_update(TaskState::Paused);
+            }
         }
 
         // Handle status changes that affect the entire task
@@ -452,6 +458,24 @@ impl TaskExecutionViewModel {
                 message.clone(),
                 settings.activity_rows(),
             );
+
+            if log_indicates_waiting_for_user_input(message) {
+                if let Some(arena) = self.arena.as_mut() {
+                    let side = arena
+                        .side_for_session_id(session_id)
+                        .or_else(|| arena.assign_unbound_session(session_id));
+                    if let Some(side) = side {
+                        let side_vm = match side {
+                            ArenaSide::Left => &mut arena.left,
+                            ArenaSide::Right => &mut arena.right,
+                        };
+                        side_vm.state = clamp_status_update(side_vm.state, TaskState::Paused);
+                    }
+
+                    let combined = combined_arena_state(arena.left.state, arena.right.state);
+                    self.apply_status_update(combined);
+                }
+            }
         }
 
         // Handle status events as per-session updates, then derive an overall task state.
@@ -1009,13 +1033,14 @@ fn combined_arena_state(left: TaskState, right: TaskState) -> TaskState {
 
     // Any running-ish state means the arena is still active.
     let is_runningish = |s: TaskState| {
-        matches!(
-            s,
-            TaskState::Running | TaskState::Pausing | TaskState::Paused | TaskState::Resuming
-        )
+        matches!(s, TaskState::Running | TaskState::Pausing | TaskState::Resuming)
     };
     if is_runningish(left) || is_runningish(right) {
         return TaskState::Running;
+    }
+
+    if left == TaskState::Paused || right == TaskState::Paused {
+        return TaskState::Paused;
     }
 
     // Otherwise, keep it queued/provisioning until something runs.
@@ -1023,6 +1048,20 @@ fn combined_arena_state(left: TaskState, right: TaskState) -> TaskState {
         return TaskState::Provisioning;
     }
     TaskState::Queued
+}
+
+fn log_indicates_waiting_for_user_input(message: &str) -> bool {
+    let normalized = message.to_ascii_lowercase();
+    let hints = [
+        "waiting for user input",
+        "waiting for human feedback",
+        "waiting for intervention",
+        "needs your input",
+        "requires your input",
+        "please run /login",
+        "oauth token has expired",
+    ];
+    hints.iter().any(|hint| normalized.contains(hint))
 }
 
 fn summarize_event_for_dashboard(event: &SessionEvent) -> Option<String> {

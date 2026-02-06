@@ -375,7 +375,7 @@ impl TuiArgs {
                     experimental_features,
                     tui_config,
                 )?;
-                run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
+                Self::run_dashboard_with_tmux_runtime_bindings(deps).await
             }
             Some(TuiSubcommands::AcpClient {
                 acp_agent_cmd,
@@ -446,7 +446,7 @@ impl TuiArgs {
                     Some(experimental_features),
                     tui_config,
                 )?;
-                run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
+                Self::run_dashboard_with_tmux_runtime_bindings(deps).await
             }
             (Some(CliMultiplexerArg::Auto), MultiplexerChoice::InSupportedTerminal)
             | (None, MultiplexerChoice::InSupportedTerminal) => {
@@ -462,7 +462,7 @@ impl TuiArgs {
                     Some(experimental_features),
                     tui_config,
                 )?;
-                run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
+                Self::run_dashboard_with_tmux_runtime_bindings(deps).await
             }
             (Some(CliMultiplexerArg::Auto), MultiplexerChoice::UnsupportedEnvironment)
             | (None, MultiplexerChoice::UnsupportedEnvironment) => {
@@ -589,12 +589,10 @@ impl TuiArgs {
         let dashboard_cmd = self.build_dashboard_command_with_globals(&fs_snapshots);
         let is_tmux = multiplexer.id() == "tmux";
 
-        // Capture current PATH to inject into the multiplexer session so agent binaries can be found.
-        // This is critical when running inside a nix-shell or direnv that adds agent binaries
-        // (codex, claude, etc.) to PATH - multiplexer sessions don't inherit these by default.
+        // Capture selected env vars to inject into the multiplexer session.
         //
-        // Also propagate COLORTERM (or provide a best-effort fallback) to preserve truecolor
-        // detection in agent CLIs.
+        // This keeps the launched dashboard aligned with the current shell context even when the
+        // tmux server is long-lived and has stale environment values.
         let path_var = std::env::var("PATH").ok();
         let colorterm_var = std::env::var("COLORTERM").ok().and_then(|val| {
             let trimmed = val.trim().to_string();
@@ -621,13 +619,61 @@ impl TuiArgs {
                 || term_lower.contains("foot");
             likely_truecolor.then_some("truecolor".to_string())
         });
-        let mut env_vars: Vec<(&str, &str)> = Vec::new();
-        if let Some(path) = path_var.as_ref() {
-            env_vars.push(("PATH", path.as_str()));
+        let mut env_owned: Vec<(String, String)> = Vec::new();
+        let mut env_seen = std::collections::HashSet::new();
+        let mut push_env = |key: &str, value: String| {
+            let value = value.trim().to_string();
+            if value.is_empty() {
+                return;
+            }
+            if env_seen.insert(key.to_string()) {
+                env_owned.push((key.to_string(), value));
+            }
+        };
+
+        // Preserve binary discovery and terminal color capabilities.
+        if let Some(path) = path_var {
+            push_env("PATH", path);
         }
-        if let Some(colorterm) = colorterm_var.as_ref() {
-            env_vars.push(("COLORTERM", colorterm.as_str()));
+        if let Some(colorterm) = colorterm_var {
+            push_env("COLORTERM", colorterm);
         }
+
+        // Preserve user/session context so downstream agent CLIs can find local login state.
+        for key in [
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_RUNTIME_DIR",
+            // Desktop/session bus vars needed for OAuth/keyring-backed auth flows.
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "XDG_CURRENT_DESKTOP",
+            "BROWSER",
+            "SSH_AUTH_SOCK",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                push_env(key, value);
+            }
+        }
+        for (key, value) in std::env::vars() {
+            if key.starts_with("AH_")
+                || key.starts_with("CLAUDE_")
+                || key.starts_with("CODEX_")
+            {
+                push_env(&key, value);
+            }
+        }
+
+        let env_refs: Vec<(&str, &str)> =
+            env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
 
         // Create a new window with the dashboard command
         let window_opts = WindowOptions {
@@ -640,10 +686,10 @@ impl TuiArgs {
                 None
             },
             focus: true,
-            env: if env_vars.is_empty() {
+            env: if env_refs.is_empty() {
                 None
             } else {
-                Some(&env_vars)
+                Some(&env_refs)
             },
         };
 
@@ -950,7 +996,7 @@ controlling TTY is available for tmux.",
             Some(vec![]), // Default to no experimental features for development mode
             tui_config.clone(),
         )?;
-        run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
+        Self::run_dashboard_with_tmux_runtime_bindings(deps).await
     }
 
     /// Build the command to run the dashboard
@@ -976,6 +1022,44 @@ controlling TTY is available for tmux.",
         cmd
     }
 
+    async fn run_dashboard_with_tmux_runtime_bindings(deps: TuiDependencies) -> Result<()> {
+        if let Err(err) = Self::install_tmux_runtime_bindings_for_current_window() {
+            tracing::warn!(error = %err, "Failed to install tmux runtime dashboard bindings");
+        }
+        run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
+    }
+
+    fn install_tmux_runtime_bindings_for_current_window() -> Result<()> {
+        if std::env::var_os("TMUX").is_none() {
+            return Ok(());
+        }
+
+        let output = std::process::Command::new("tmux")
+            .args(["display-message", "-p", "#{session_name}:#{window_index}"])
+            .output()
+            .context("Failed to query current tmux window target")?;
+        if !output.status.success() {
+            anyhow::bail!("tmux display-message failed while discovering dashboard window");
+        }
+
+        let dashboard_target = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if dashboard_target.is_empty() {
+            anyhow::bail!("tmux returned an empty dashboard target");
+        }
+
+        let session_name = dashboard_target.split(':').next().unwrap_or("").trim();
+        if session_name.is_empty() {
+            anyhow::bail!("failed to parse tmux session name from {}", dashboard_target);
+        }
+
+        if let Err(err) = Self::install_tmux_truecolor_support(session_name) {
+            tracing::warn!(error = %err, "Failed to enable tmux truecolor support");
+        }
+        Self::install_tmux_dashboard_shortcut(session_name, &dashboard_target)?;
+        Self::install_tmux_mouse_pane_navigation_bindings(session_name)?;
+        Ok(())
+    }
+
     fn install_tmux_dashboard_shortcut(session_name: &str, window_id: &str) -> Result<()> {
         let dashboard_target = if window_id.contains(':') {
             window_id.to_string()
@@ -996,6 +1080,11 @@ controlling TTY is available for tmux.",
         if !status.success() {
             anyhow::bail!("tmux set-option failed for dashboard window");
         }
+
+        // Keep a global fallback so F1 still works after switching to another session.
+        let _ = std::process::Command::new("tmux")
+            .args(["set-option", "-g", "@ah_dashboard_window", &dashboard_target])
+            .status();
 
         // Best-effort: keep the dashboard window name stable so keybindings and heuristics
         // work even when tmux automatic renaming is enabled.
@@ -1024,7 +1113,7 @@ controlling TTY is available for tmux.",
         //   "command select-window: -t expects an argument"
         // The shell wrapper reads the option via `show-option` and falls back to the dashboard
         // window name in the current session.
-        let shell_cmd = r#"target="$(tmux show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target=":agent-harbor"; fi; tmux select-window -t "$target" 2>/dev/null || true"#;
+        let shell_cmd = r#"target="$(tmux show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="agent-harbor"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux select-window -t "$target" 2>/dev/null || true"#;
         let status = std::process::Command::new("tmux")
             .args(["bind-key", "-n", "F1", "run-shell", shell_cmd])
             .status()
@@ -1247,21 +1336,6 @@ controlling TTY is available for tmux.",
                 "select-pane",
                 "-t",
                 "=",
-                ";",
-                "copy-mode",
-                "-H",
-                ";",
-                "send-keys",
-                "-X",
-                "select-word",
-                ";",
-                "run-shell",
-                "-d",
-                "0.3",
-                ";",
-                "send-keys",
-                "-X",
-                "copy-pipe-and-cancel",
             ])
             .status()
             .context("Failed to bind tmux DoubleClick1Pane")?;
@@ -1278,21 +1352,6 @@ controlling TTY is available for tmux.",
                 "select-pane",
                 "-t",
                 "=",
-                ";",
-                "copy-mode",
-                "-H",
-                ";",
-                "send-keys",
-                "-X",
-                "select-line",
-                ";",
-                "run-shell",
-                "-d",
-                "0.3",
-                ";",
-                "send-keys",
-                "-X",
-                "copy-pipe-and-cancel",
             ])
             .status()
             .context("Failed to bind tmux TripleClick1Pane")?;

@@ -5,6 +5,7 @@
 
 mod common;
 
+use ah_tui::view_model::agents_selector_model::{FilteredOption, ModalType};
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, ModalState};
 use ah_tui::settings::KeyboardOperation;
@@ -117,5 +118,113 @@ fn repository_modal_rejects_nonexistent_directory_path_input() {
             .contains("Directory does not exist"),
         "{}",
         common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+#[test]
+fn repository_modal_shows_manual_path_hint_and_selected_value_when_list_is_empty() {
+    let (mut log, log_path) =
+        common::create_test_log("repository_modal_shows_manual_path_hint");
+
+    let mut vm = common::build_view_model_with_repos();
+    let selected_repo = std::env::current_dir().expect("cwd").display().to_string();
+    vm.available_repositories.clear();
+    vm.draft_cards[0].repository = selected_repo.clone();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::RepositorySelector;
+    }
+
+    vm.open_modal(ModalState::RepositorySearch);
+
+    writeln!(
+        log,
+        "status_message={:?}",
+        vm.status_bar.status_message.as_deref()
+    )
+    .expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        vm.status_bar
+            .status_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("type any directory path"),
+        "expected repository hint message after opening modal (log: {})",
+        log_hint
+    );
+
+    let modal = vm
+        .active_modal
+        .as_ref()
+        .unwrap_or_else(|| panic!("expected repository modal open (log: {})", log_hint));
+    match &modal.modal_type {
+        ModalType::Search { placeholder } => {
+            assert!(
+                placeholder.contains("press Enter"),
+                "expected placeholder to mention manual path entry (log: {})",
+                log_hint
+            );
+        }
+        other => panic!(
+            "expected search modal for repository selection, got {:?} (log: {})",
+            other, log_hint
+        ),
+    }
+
+    let option_texts = modal
+        .filtered_options
+        .iter()
+        .filter_map(|option| match option {
+            FilteredOption::Option { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        option_texts.contains(&selected_repo.as_str()),
+        "expected current repository value to stay selectable when options are empty (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn repository_loader_filters_tmp_missing_and_duplicate_entries() {
+    let (mut log, log_path) =
+        common::create_test_log("repository_loader_filters_tmp_missing_duplicates");
+
+    let mut vm = common::build_view_model_with_repos();
+
+    let temp_root = std::env::temp_dir();
+    let mut stable_dir = std::env::current_dir().expect("cwd");
+    if stable_dir.starts_with(&temp_root) {
+        stable_dir = std::path::PathBuf::from("/");
+    }
+    assert!(
+        stable_dir.is_dir(),
+        "expected stable test directory to exist and be a directory"
+    );
+
+    let temp_repo = tempfile::tempdir().expect("tempdir");
+    let tmp_path = temp_repo.path().display().to_string();
+    let missing_path = temp_repo.path().join("missing").display().to_string();
+    let stable_path = stable_dir.display().to_string();
+
+    vm.handle_repositories_loaded(vec![
+        "".to_string(),
+        stable_path.clone(),
+        stable_path.clone(),
+        tmp_path.clone(),
+        missing_path,
+    ]);
+
+    writeln!(log, "available_repositories={:?}", vm.available_repositories).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        vm.available_repositories,
+        vec![stable_path],
+        "expected tmp/missing/duplicate repository entries to be removed (log: {})",
+        log_hint
     );
 }

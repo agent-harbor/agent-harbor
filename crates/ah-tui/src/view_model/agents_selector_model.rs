@@ -91,6 +91,8 @@ use tracing::{debug, trace};
 use uuid;
 
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
+const REPOSITORY_PATH_HINT_MESSAGE: &str =
+    "Tip: type any directory path and press Enter to use it";
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 // Column width for labels in the Task Info modal so that values line up
 // in a visually distinct value column.
@@ -7322,7 +7324,7 @@ impl ViewModel {
         // Check if repositories have been loaded
         if let Some(receiver) = self.repositories_receiver.as_mut() {
             if let Ok(repositories) = receiver.try_recv() {
-                self.available_repositories = repositories;
+                self.available_repositories = sanitize_repository_options(repositories);
                 self.loading_repositories = false;
                 self.repositories_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
@@ -8296,6 +8298,10 @@ impl ViewModel {
     /// Open a modal dialog
     pub fn open_modal(&mut self, modal_state: ModalState) {
         self.modal_state = modal_state;
+        if matches!(modal_state, ModalState::RepositorySearch) {
+            self.status_bar.status_message = Some(REPOSITORY_PATH_HINT_MESSAGE.to_string());
+            self.status_bar.error_message = None;
+        }
 
         if matches!(modal_state, ModalState::BranchSearch) {
             if let Some(repository) = self
@@ -8981,7 +8987,7 @@ impl ViewModel {
 
     /// Handle network messages (simplified since we don't use NetworkMsg anymore)
     pub fn handle_repositories_loaded(&mut self, repos: Vec<String>) {
-        self.available_repositories = repos;
+        self.available_repositories = sanitize_repository_options(repos);
         self.loading_repositories = false;
     }
 
@@ -9654,21 +9660,22 @@ fn create_modal_view_model(
         ModalState::RepositorySearch => {
             let selected_repo = current_draft.as_ref().map(|draft| draft.repository.as_str());
             let (options, selected_index) =
-                build_modal_options(available_repositories, selected_repo);
+                build_modal_options(available_repositories, selected_repo, true);
             Some(ModalViewModel {
                 title: "Select repository".to_string(),
                 input_value: String::new(),
                 filtered_options: options,
                 selected_index,
                 modal_type: ModalType::Search {
-                    placeholder: "Filter repositories or type a directory path...".to_string(),
+                    placeholder:
+                        "Filter repos, or type any directory path and press Enter...".to_string(),
                 },
             })
         }
         ModalState::BranchSearch => {
             let selected_branch = current_draft.as_ref().map(|draft| draft.branch.as_str());
             let (options, selected_index) =
-                build_modal_options(available_branches, selected_branch);
+                build_modal_options(available_branches, selected_branch, false);
             Some(ModalViewModel {
                 title: "Select branch".to_string(),
                 input_value: String::new(),
@@ -9822,18 +9829,36 @@ fn create_modal_view_model(
 fn build_modal_options(
     options: &[String],
     selected_value: Option<&str>,
+    keep_selected_when_missing: bool,
 ) -> (Vec<FilteredOption>, usize) {
     if options.is_empty() {
+        if keep_selected_when_missing {
+            if let Some(selected_value) = selected_value {
+                let selected = selected_value.trim();
+                if !selected.is_empty() {
+                    return (
+                        vec![FilteredOption::Option {
+                            text: selected.to_string(),
+                            selected: true,
+                            original_index: None,
+                        }],
+                        0,
+                    );
+                }
+            }
+        }
         return (Vec::new(), 0);
     }
 
     let mut selected_index = 0;
+    let mut selected_matched = false;
     let filtered_options = options
         .iter()
         .enumerate()
         .map(|(idx, value)| {
             if selected_value == Some(value.as_str()) {
                 selected_index = idx;
+                selected_matched = true;
             }
             FilteredOption::Option {
                 text: value.clone(),
@@ -9844,12 +9869,67 @@ fn build_modal_options(
         .collect::<Vec<_>>();
 
     let mut filtered_options = filtered_options;
+    if keep_selected_when_missing && !selected_matched {
+        if let Some(selected_value) = selected_value {
+            let selected = selected_value.trim();
+            if !selected.is_empty() {
+                filtered_options.insert(
+                    0,
+                    FilteredOption::Option {
+                        text: selected.to_string(),
+                        selected: true,
+                        original_index: None,
+                    },
+                );
+                return (filtered_options, 0);
+            }
+        }
+    }
     if let Some(FilteredOption::Option { selected, .. }) = filtered_options.get_mut(selected_index)
     {
         *selected = true;
     }
 
     (filtered_options, selected_index)
+}
+
+fn sanitize_repository_options(repositories: Vec<String>) -> Vec<String> {
+    let temp_root = std::env::temp_dir();
+    let mut seen = std::collections::HashSet::new();
+    let mut sanitized = Vec::new();
+
+    for repository in repositories {
+        let trimmed = repository.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let path = std::path::PathBuf::from(trimmed);
+        let looks_like_filesystem_path = path.is_absolute()
+            || trimmed.starts_with("./")
+            || trimmed.starts_with("../")
+            || trimmed.starts_with("~/");
+
+        if looks_like_filesystem_path {
+            if !path.is_dir() {
+                // Hide stale directory entries that no longer exist on disk.
+                continue;
+            }
+
+            if path.starts_with(&temp_root) {
+                // Temporary test repos under /tmp can flood the picker; users can still
+                // type any path manually and press Enter.
+                continue;
+            }
+        }
+
+        if seen.insert(trimmed.to_string()) {
+            sanitized.push(trimmed.to_string());
+        }
+    }
+
+    sanitized.sort_unstable_by_key(|repo| repo.to_lowercase());
+    sanitized
 }
 
 fn resolve_existing_directory_from_modal_input(input: &str) -> Result<Option<String>, String> {

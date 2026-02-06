@@ -22,6 +22,7 @@ use ah_tui::view_model::{DashboardFocusState, Msg, ViewModel};
 use chrono::Utc;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
 
 fn make_settings() -> insta::Settings {
     let mut settings = insta::Settings::clone_current();
@@ -123,7 +124,12 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
     }
 }
 
-fn render_dashboard(view_model: &mut ViewModel, width: u16, height: u16, theme: &Theme) -> String {
+fn render_dashboard_buffer(
+    view_model: &mut ViewModel,
+    width: u16,
+    height: u16,
+    theme: &Theme,
+) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
     let mut cache = ViewCache::default();
     let mut hits = HitTestRegistry::new();
@@ -132,7 +138,12 @@ fn render_dashboard(view_model: &mut ViewModel, width: u16, height: u16, theme: 
         .draw(|f| render(f, view_model, &mut cache, &mut hits, theme))
         .expect("render");
 
-    framed_ascii(terminal.backend().buffer())
+    terminal.backend().buffer().clone()
+}
+
+fn render_dashboard(view_model: &mut ViewModel, width: u16, height: u16, theme: &Theme) -> String {
+    let buffer = render_dashboard_buffer(view_model, width, height, theme);
+    framed_ascii(&buffer)
 }
 
 #[test]
@@ -196,6 +207,70 @@ fn dashboard_grid_scrolls_down_by_one_row_on_80x24() {
 }
 
 #[test]
+fn dashboard_grid_uses_three_columns_when_width_allows() {
+    let (mut log, log_path) = common::create_test_log("dashboard_grid_uses_three_columns");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = (0..12)
+        .map(|i| Arc::new(Mutex::new(make_task_vm(i, TaskState::Running))))
+        .collect();
+    vm.scroll_offset = 0;
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let ascii = render_dashboard(&mut vm, 120, 24, &theme);
+    let _ = writeln!(log, "{}", ascii);
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert_eq!(
+        vm.task_grid_columns, 3,
+        "expected 3 task columns on wide terminal (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn dashboard_keeps_new_task_visible_until_task_grid_scrolls() {
+    let (mut log, log_path) =
+        common::create_test_log("dashboard_keeps_new_task_visible_until_scroll");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = (0..24)
+        .map(|i| Arc::new(Mutex::new(make_task_vm(i, TaskState::Running))))
+        .collect();
+    vm.scroll_offset = 0;
+
+    assert!(vm.navigate_down_hierarchy(), "expected Draft -> FilterBar");
+    assert!(vm.navigate_down_hierarchy(), "expected FilterBar -> ExistingTask");
+    assert_eq!(vm.focus_element, DashboardFocusState::ExistingTask(0));
+
+    let top_ascii = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "at_top:\n{}", top_ascii);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert!(
+        top_ascii.contains("New Task"),
+        "expected draft card to remain visible before grid scroll (log: {})",
+        log_hint
+    );
+
+    vm.change_focus(DashboardFocusState::ExistingTask(10));
+    let scrolled_ascii = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "scrolled:\n{}", scrolled_ascii);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert!(
+        vm.scroll_offset > 0,
+        "expected focused far task to move grid scroll offset (log: {})",
+        log_hint
+    );
+    assert!(
+        !scrolled_ascii.contains("New Task"),
+        "expected draft card to hide after grid scroll moves down (log: {})",
+        log_hint
+    );
+}
+
+#[test]
 fn test_dashboard_paused_task_has_ready_visual_cue() {
     let (mut log, log_path) = common::create_test_log("dashboard_ready_visual_cue");
     let settings = make_settings();
@@ -222,6 +297,69 @@ fn test_dashboard_paused_task_has_ready_visual_cue() {
             panic!("dashboard snapshot mismatch (log: {})", log_hint);
         }
     });
+}
+
+#[test]
+fn paused_task_reprompt_uses_success_color() {
+    let (mut log, log_path) = common::create_test_log("dashboard_reprompt_uses_success_color");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Paused)))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
+    let mut reprompt_position = None;
+    for y in 0..buffer.area().height {
+        for x in 0..buffer.area().width {
+            let symbol = buffer.cell((x, y)).expect("cell").symbol();
+            if symbol.contains('🔔') {
+                reprompt_position = Some((x, y));
+                break;
+            }
+        }
+        if reprompt_position.is_some() {
+            break;
+        }
+    }
+
+    let _ = writeln!(log, "reprompt_position={:?}", reprompt_position);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    let (x, y) = reprompt_position
+        .unwrap_or_else(|| panic!("expected paused task icon in rendered card (log: {})", log_hint));
+    let style = buffer.cell((x, y)).expect("cell").style();
+    assert_eq!(
+        style.fg,
+        Some(theme.success),
+        "expected paused task icon to use success color for reprompt cue (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn paused_task_reprompt_renders_clear_action() {
+    let (mut log, log_path) =
+        common::create_test_log("paused_task_reprompt_renders_clear_action");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Paused)))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let rendered = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "{}", rendered);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        rendered.contains("Clear"),
+        "expected paused reprompt card to offer Clear action (log: {})",
+        log_hint
+    );
+    assert!(
+        !rendered.contains("Stop"),
+        "paused reprompt card should no longer show Stop action (log: {})",
+        log_hint
+    );
 }
 
 #[test]
