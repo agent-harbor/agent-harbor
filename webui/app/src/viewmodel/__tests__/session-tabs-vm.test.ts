@@ -1673,6 +1673,342 @@ describe('Session Tabs ViewModel Tests', () => {
   });
 
   // ===========================================================================
+  // Sub-Session Management Tests
+  // ===========================================================================
+
+  describe('Sub-Session Management', () => {
+    /**
+     * Creates a session hierarchy for sub-session testing.
+     */
+    function createSessionHierarchy(): SessionTab[] {
+      return [
+        {
+          id: 'root',
+          index: 1,
+          status: 'completed',
+          label: 'Main Session',
+          parentId: null,
+          depth: 0,
+        },
+        {
+          id: 'child-1',
+          index: 2,
+          status: 'active',
+          label: 'Fix auth',
+          parentId: 'root',
+          depth: 1,
+          createdAt: '2026-01-01T10:00:00Z',
+        },
+        {
+          id: 'child-2',
+          index: 3,
+          status: 'queued',
+          label: 'Add tests',
+          parentId: 'root',
+          depth: 1,
+          createdAt: '2026-01-01T11:00:00Z',
+        },
+        {
+          id: 'grandchild-1',
+          index: 4,
+          status: 'queued',
+          label: 'Add validation',
+          parentId: 'child-1',
+          depth: 2,
+          createdAt: '2026-01-01T12:00:00Z',
+        },
+      ];
+    }
+
+    it('test_parent_session: gets parent session of selected', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'child-1',
+      });
+
+      expect(vm.parentSession?.id).toBe('root');
+    });
+
+    it('test_parent_session_null_for_root: returns undefined for root session', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'root',
+      });
+
+      expect(vm.parentSession).toBeUndefined();
+    });
+
+    it('test_child_sessions: gets child sessions of selected', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'root',
+      });
+
+      expect(vm.childSessions.length).toBe(2);
+      expect(vm.childSessions.map(s => s.id).sort()).toEqual(['child-1', 'child-2']);
+    });
+
+    it('test_child_sessions_empty: returns empty for leaf', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'grandchild-1',
+      });
+
+      expect(vm.childSessions.length).toBe(0);
+    });
+
+    it('test_siblings: gets sibling sessions', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'child-1',
+      });
+
+      expect(vm.siblings.length).toBe(2);
+      expect(vm.siblings.map(s => s.id)).toEqual(['child-1', 'child-2']);
+    });
+
+    it('test_breadcrumb_path: gets path from root to selected', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'grandchild-1',
+      });
+
+      const path = vm.breadcrumbPath;
+      expect(path.length).toBe(3);
+      expect(path.map(s => s.id)).toEqual(['root', 'child-1', 'grandchild-1']);
+    });
+
+    it('test_selected_session_depth: calculates correct depth', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'grandchild-1',
+      });
+
+      expect(vm.selectedSessionDepth).toBe(2);
+    });
+
+    it('test_is_sub_session: returns true for non-root', () => {
+      const vmChild = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'child-1',
+      });
+      expect(vmChild.isSubSession).toBe(true);
+
+      const vmRoot = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'root',
+      });
+      expect(vmRoot.isSubSession).toBe(false);
+    });
+
+    it('test_selected_has_children: checks if selected has children', () => {
+      const vmWithChildren = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'root',
+      });
+      expect(vmWithChildren.selectedHasChildren).toBe(true);
+
+      const vmWithoutChildren = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'grandchild-1',
+      });
+      expect(vmWithoutChildren.selectedHasChildren).toBe(false);
+    });
+
+    it('test_create_sub_session: creates a new sub-session', () => {
+      const onSubSessionCreated = vi.fn();
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'root',
+        onSubSessionCreated,
+      });
+
+      const initialCount = vm.sessionCount;
+      const newSession = vm.createSubSession({
+        parentId: 'root',
+        forkPoint: 5,
+        instructions: 'Fix the authentication bug',
+      });
+
+      expect(newSession).not.toBeNull();
+      expect(newSession?.parentId).toBe('root');
+      expect(newSession?.depth).toBe(1);
+      expect(newSession?.label).toBe('Fix the authentication bug');
+      expect(newSession?.forkPoint).toBe(5);
+      expect(vm.sessionCount).toBe(initialCount + 1);
+      expect(onSubSessionCreated).toHaveBeenCalledWith(
+        expect.objectContaining({ parentId: 'root' }),
+        'root',
+      );
+    });
+
+    it('test_create_sub_session_truncates_long_name: truncates long instructions', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'root',
+      });
+
+      const longInstructions =
+        'This is a very long instruction that should be truncated when used as a session name because it exceeds the maximum length';
+      const newSession = vm.createSubSession({
+        parentId: 'root',
+        forkPoint: 5,
+        instructions: longInstructions,
+      });
+
+      expect(newSession?.label.length).toBeLessThanOrEqual(43); // 40 + 3 for ellipsis
+      expect(newSession?.label.endsWith('...')).toBe(true);
+    });
+
+    it('test_create_sub_session_invalid_parent: returns null for invalid parent', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'root',
+      });
+
+      const newSession = vm.createSubSession({
+        parentId: 'non-existent',
+        forkPoint: 5,
+        instructions: 'Test',
+      });
+
+      expect(newSession).toBeNull();
+    });
+
+    it('test_get_parent_of: gets parent by session ID', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+      });
+
+      expect(vm.getParentOf('child-1')?.id).toBe('root');
+      expect(vm.getParentOf('root')).toBeUndefined();
+    });
+
+    it('test_get_children_of: gets children by parent ID', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+      });
+
+      const children = vm.getChildrenOf('root');
+      expect(children.length).toBe(2);
+    });
+
+    it('test_get_siblings_of: gets siblings by session ID', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+      });
+
+      const siblings = vm.getSiblingsOf('child-1');
+      expect(siblings.length).toBe(2);
+    });
+
+    it('test_get_path_to: gets breadcrumb path to session', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+      });
+
+      const path = vm.getPathTo('grandchild-1');
+      expect(path.map(s => s.id)).toEqual(['root', 'child-1', 'grandchild-1']);
+    });
+
+    it('test_get_depth_of: gets depth of any session', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+      });
+
+      expect(vm.getDepthOf('root')).toBe(0);
+      expect(vm.getDepthOf('child-1')).toBe(1);
+      expect(vm.getDepthOf('grandchild-1')).toBe(2);
+    });
+
+    it('test_get_descendants_of: gets all descendants', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+      });
+
+      const descendants = vm.getDescendantsOf('root');
+      expect(descendants.length).toBe(3);
+      expect(descendants.map(s => s.id).sort()).toEqual(['child-1', 'child-2', 'grandchild-1']);
+    });
+
+    it('test_navigate_to_parent: navigates to parent session', () => {
+      const onSessionSelect = vi.fn();
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'child-1',
+        onSessionSelect,
+      });
+
+      const result = vm.navigateToParent();
+
+      expect(result).toBe(true);
+      expect(vm.selectedSessionId).toBe('root');
+      expect(onSessionSelect).toHaveBeenCalledWith('root');
+    });
+
+    it('test_navigate_to_parent_from_root: returns false from root', () => {
+      const onSessionSelect = vi.fn();
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'root',
+        onSessionSelect,
+      });
+
+      const result = vm.navigateToParent();
+
+      expect(result).toBe(false);
+      expect(vm.selectedSessionId).toBe('root');
+    });
+
+    it('test_root_session: gets root session', () => {
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+      });
+
+      expect(vm.rootSession?.id).toBe('root');
+    });
+
+    it('test_navigate_to_root: navigates to root session', () => {
+      const onSessionSelect = vi.fn();
+      const vm = new SessionTabsVM({
+        taskId: 'task-1',
+        sessions: createSessionHierarchy(),
+        selectedSessionId: 'grandchild-1',
+        onSessionSelect,
+      });
+
+      const result = vm.navigateToRoot();
+
+      expect(result).toBe(true);
+      expect(vm.selectedSessionId).toBe('root');
+      expect(onSessionSelect).toHaveBeenCalledWith('root');
+    });
+  });
+
+  // ===========================================================================
   // Boundary Tests
   // ===========================================================================
 
