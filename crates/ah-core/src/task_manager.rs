@@ -1178,6 +1178,17 @@ pub trait TaskManager: Send + Sync {
     /// Stop a running task/session
     async fn stop_task(&self, task_id: &str) -> TaskStopResult;
 
+    /// Clear/terminate a task/session.
+    ///
+    /// This is stronger than [`TaskManager::stop_task`]: implementations should
+    /// best-effort force termination of the underlying session/process.
+    ///
+    /// Default behavior falls back to `stop_task` so existing implementations
+    /// remain compatible.
+    async fn clear_task(&self, task_id: &str) -> TaskStopResult {
+        self.stop_task(task_id).await
+    }
+
     /// Get a human-readable description of this task manager
     fn description(&self) -> &str;
 
