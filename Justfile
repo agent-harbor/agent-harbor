@@ -1761,7 +1761,7 @@ manual-test-electron:
 #   2. Build `ah` CLI with embedded webui assets
 #   3. Build Electron app
 #   4. Launch `ah webui` (real REST API + embedded webui) as backend
-#   5. Launch Electron pointing to `ah webui`
+#   5. Electron discovers running server via PID file
 manual-test-electron-production:
     @echo "🔨 Building WebUI CSR static files..."
     just webui-build-csr
@@ -1771,11 +1771,13 @@ manual-test-electron-production:
     cd electron-app && yarn build:dev
     @echo "🚀 Starting ah webui and Electron..."
     @echo "   Backend: ah webui (real REST API + embedded webui)"
-    @echo "   URL: http://localhost:3001"
+    @echo "   Electron will discover port via PID file"
     @echo "   Press Ctrl+C to stop"
     @echo ""
+    @# Start ah webui (it finds an available port and writes PID file)
+    @# Electron reads PID file to discover the running server
     @trap 'kill %1' EXIT; \
-      target/release/ah webui --host 127.0.0.1 --port 3001 & \
+      target/release/ah webui --host 127.0.0.1 & \
       sleep 2 && \
       cd electron-app && yarn node scripts/launch-electron.mjs dist-electron/index.js
 
