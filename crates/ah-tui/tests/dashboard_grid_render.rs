@@ -11,6 +11,7 @@ mod common;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
+use ah_core::SessionEvent;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
 use ah_tui::theme::Theme;
 use ah_tui::view::{HitTestRegistry, ViewCache, render};
@@ -18,6 +19,7 @@ use ah_tui::view_model::task_execution::{
     AgentActivityRow, TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel,
 };
 use ah_tui::view_model::{DashboardFocusState, Msg, ViewModel};
+use chrono::Utc;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -245,4 +247,46 @@ fn test_dashboard_completed_task_renders_clear_action() {
             panic!("dashboard snapshot mismatch (log: {})", log_hint);
         }
     });
+}
+
+#[test]
+fn stop_action_transitions_to_clear_on_completion() {
+    let (mut log, log_path) = common::create_test_log("dashboard_stop_transitions_to_clear");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let before = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "before:\n{}", before);
+
+    let task_id = "task-000";
+    vm.process_task_event(
+        task_id,
+        SessionEvent::Status {
+            status: TaskState::Completed,
+            ts: Utc::now(),
+        },
+    );
+
+    let after = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "after:\n{}", after);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        before.contains("Stop"),
+        "expected running task to show Stop (log: {})",
+        log_hint
+    );
+    assert!(
+        after.contains("Clear"),
+        "expected completed task to show Clear (log: {})",
+        log_hint
+    );
+    assert!(
+        !after.contains("Stop"),
+        "expected completed task to not show Stop (log: {})",
+        log_hint
+    );
 }

@@ -72,6 +72,8 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
   MUST provide at least one of:
   - a documented runtime toggle (config or keybinding) to temporarily disable mouse capture, or
   - a documented workflow for entering tmux copy-mode without losing the dashboard state.
+  - Proposed toggle (implemented): press `F2` to toggle dashboard mouse capture on/off
+    (off relinquishes mouse events back to tmux for scrollback + selection).
 
 ### R6: Mouse interaction responsiveness
 

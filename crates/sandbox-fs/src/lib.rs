@@ -308,6 +308,37 @@ impl FilesystemManager {
             })?;
         }
 
+        // Bind mount targets must exist inside the mount namespace. When the sandbox
+        // mounts a fresh tmpfs over /tmp, any host paths under /tmp disappear and
+        // must be recreated before we can bind-mount them.
+        if !target_path.exists() {
+            let source_meta = std::fs::metadata(source_path).map_err(|e| {
+                Error::Mount(format!("Failed to stat source path {}: {}", source, e))
+            })?;
+
+            if source_meta.is_dir() {
+                std::fs::create_dir_all(target_path).map_err(|e| {
+                    Error::Mount(format!(
+                        "Failed to create bind mount target directory {}: {}",
+                        target_path.display(),
+                        e
+                    ))
+                })?;
+            } else {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(target_path)
+                    .map_err(|e| {
+                        Error::Mount(format!(
+                            "Failed to create bind mount target file {}: {}",
+                            target_path.display(),
+                            e
+                        ))
+                    })?;
+            }
+        }
+
         info!("Creating bind mount: {} -> {}", source, target);
 
         mount(

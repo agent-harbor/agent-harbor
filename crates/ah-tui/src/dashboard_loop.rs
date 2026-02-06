@@ -8,7 +8,7 @@
 //! Dependencies are injected, making this module independent of specific service implementations.
 
 use crossbeam_channel as chan;
-use crossterm::event::{Event, MouseButton, MouseEventKind};
+use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::{
@@ -135,6 +135,29 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                             focus_element = ?view_model.focus_element,
                             "Key event received in dashboard"
                         );
+
+                        if matches!(processed_key.code, KeyCode::F(2)) {
+                            let enabled = !view_model.settings.mouse_enabled();
+                            view_model.settings.mouse_enabled = Some(enabled);
+                            if let Err(err) = terminal::set_mouse_capture_enabled(enabled) {
+                                error!("Failed to toggle mouse capture: {err}");
+                            }
+                            view_model.status_bar.error_message = None;
+                            view_model.status_bar.status_message = Some(if enabled {
+                                "Mouse capture enabled".to_string()
+                            } else {
+                                "Mouse capture disabled (tmux scroll/select enabled)".to_string()
+                            });
+                            view_model.needs_redraw = true;
+                            refresh_ui(
+                                &mut view_model,
+                                &mut terminal,
+                                &mut view_cache,
+                                &mut hit_registry,
+                                &theme,
+                            )?;
+                            continue;
+                        }
 
                         if let Err(error) = view_model.update(ViewModelMsg::Key(processed_key)) {
                             error!("Error handling key event: {}", error);

@@ -391,3 +391,37 @@ async fn delete_button_removes_completed_task() {
         "delete should remove the completed task (log: {log_hint})"
     );
 }
+
+#[tokio::test]
+async fn delete_button_removes_terminal_task_states() {
+    let (mut log, log_path) =
+        common::create_test_log("delete_button_removes_terminal_task_states");
+    let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> = Arc::new(StopTrackingTaskManager::new(stop_tx));
+
+    let terminal_states = [
+        TaskState::Stopped,
+        TaskState::Completed,
+        TaskState::Failed,
+        TaskState::Cancelled,
+        TaskState::Merged,
+    ];
+
+    for (idx, state) in terminal_states.into_iter().enumerate() {
+        let mut vm = build_view_model_with_task_manager(Arc::clone(&task_manager));
+        let task_id = format!("task-delete-terminal-{}", idx);
+        vm.task_cards.push(Arc::new(Mutex::new(make_task_card(&task_id, state))));
+
+        vm.perform_mouse_action(MouseAction::DeleteTask(0));
+
+        writeln!(log, "state={:?} remaining_task_cards={}", state, vm.task_cards.len())
+            .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert!(
+            vm.task_cards.is_empty(),
+            "delete should remove terminal state {:?} (log: {log_hint})",
+            state
+        );
+    }
+}

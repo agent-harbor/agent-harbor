@@ -6,7 +6,7 @@ expression: ascii
 ║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
 ║┌Task 2───────────────────────────────┐  ┌Task 3───────────────────────────────┐║
 ║│agent-harbor • branch-2              │  │agent-harbor • branch-3              │║
-║│● Running • 12:00           Info Stop│  │● Running • 12:00           Info Stop│║
+║│● Running • 12:00      Info Open Stop│  │● Running • 12:00      Info Open Stop│║
 ║│💭  thinking 2                        │  │💭  thinking 3                        │║
 ║│🔧  rg                                │  │🔧  rg                                │║
 ║│                                     │  │                                     │║
@@ -16,7 +16,7 @@ expression: ascii
 ║                                                                                ║
 ║┌Task 4───────────────────────────────┐  ┌Task 5───────────────────────────────┐║
 ║│agent-harbor • branch-0              │  │agent-harbor • branch-1              │║
-║│● Running • 12:00           Info Stop│  │● Running • 12:00           Info Stop│║
+║│● Running • 12:00      Info Open Stop│  │● Running • 12:00      Info Open Stop│║
 ║│💭  thinking 4                        │  │💭  thinking 5                        │║
 ║│🔧  rg                                │  │🔧  rg                                │║
 ║│                                     │  │                                     │║
