@@ -6,79 +6,16 @@ pre-release verification, release workflow monitoring, and post-release validati
 ## First Release Setup (One-Time)
 
 Before the first release can be executed, the following operational tasks must be completed.
-This is a one-time setup that enables all subsequent releases.
+This is a one-time setup that enables all subsequent releases. See the detailed guides below.
 
-### GPG Key Generation (Linux Package Signing)
+### Setup Guides
 
-- [ ] Generate a 4096-bit RSA GPG key for package signing:
-  ```bash
-  gpg --full-generate-key
-  # Select: RSA and RSA, 4096 bits, no expiration (or 2y for rotation)
-  # Name: Agent Harbor Signing Key
-  # Email: security@agent-harbor.com
-  ```
-- [ ] Export the key ID (fingerprint):
-  ```bash
-  gpg --list-keys --keyid-format long "Agent Harbor Signing Key"
-  # Note the 40-character fingerprint
-  ```
-- [ ] Export the private key for GitHub Secrets:
-  ```bash
-  gpg --armor --export-secret-keys "<fingerprint>" | base64 -w0 > gpg-key-base64.txt
-  ```
-- [ ] Document the public key fingerprint for users to verify
-
-### GitHub Secrets Configuration
-
-Configure the following secrets in GitHub Repository Settings > Secrets and variables > Actions:
-
-**Linux Package Signing:**
-| Secret | Value | How to Obtain |
-|--------|-------|---------------|
-| `GPG_SIGNING_KEY` | Base64-encoded GPG private key | `gpg --armor --export-secret-keys KEY_ID \| base64 -w0` |
-| `GPG_KEY_ID` | 40-character GPG fingerprint | `gpg --list-keys --keyid-format long` |
-| `GPG_PASSPHRASE` | GPG passphrase (if set) | From key generation |
-
-**Cloudflare R2:**
-| Secret | Value | How to Obtain |
-|--------|-------|---------------|
-| `CLOUDFLARE_ACCOUNT_ID` | 32-character account ID | Cloudflare Dashboard URL |
-| `CLOUDFLARE_R2_ACCESS_KEY` | R2 API access key | R2 > Manage R2 API Tokens |
-| `CLOUDFLARE_R2_SECRET_KEY` | R2 API secret key | R2 > Manage R2 API Tokens |
-
-### Cloudflare R2 Bucket Setup
-
-- [ ] Log in to [Cloudflare Dashboard](https://dash.cloudflare.com)
-- [ ] Navigate to R2 > Create bucket
-- [ ] Create bucket: `apt-agent-harbor`
-  - [ ] Enable public access in bucket Settings
-  - [ ] Add custom domain: `apt.agent-harbor.com`
-- [ ] Create bucket: `yum-agent-harbor`
-  - [ ] Enable public access in bucket Settings
-  - [ ] Add custom domain: `yum.agent-harbor.com`
-- [ ] Create R2 API token:
-  - [ ] Go to R2 > Manage R2 API Tokens
-  - [ ] Create token with Object Read & Write permissions
-  - [ ] Apply to both buckets
-  - [ ] Save credentials for GitHub Secrets
-
-### DNS Configuration
-
-- [ ] Add CNAME records for repository domains:
-  ```
-  apt.agent-harbor.com  CNAME  <bucket-public-url>
-  yum.agent-harbor.com  CNAME  <bucket-public-url>
-  ```
-
-### Install Script Hosting (Cloudflare Pages)
-
-- [ ] Create Cloudflare Pages project: `install-agentharbor-io`
-- [ ] Upload `scripts/install.sh` as `index.html`
-- [ ] Configure `_headers` for `Content-Type: text/plain`
-- [ ] Add custom domain: `install.agentharbor.io`
-- [ ] Test: `curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run`
-
-See [Cloudflare-Install-Script-Setup.md](Cloudflare-Install-Script-Setup.md) for detailed instructions.
+| Component                     | Guide                                                                                 |
+| ----------------------------- | ------------------------------------------------------------------------------------- |
+| GPG key for package signing   | [How to Set Up Linux Package Signing](contributors/how-to-set-up-linux-package-signing.md) |
+| Cloudflare R2 repositories    | [How to Set Up Cloudflare Repositories](contributors/how-to-set-up-cloudflare-repositories.md) |
+| Install script hosting        | [How to Set Up Install Script Hosting](contributors/how-to-set-up-install-script-hosting.md) |
+| macOS code signing            | [How to Set Up Production Code Signing](contributors/how-to-set-up-production-code-signing.md) |
 
 ### First Release Verification
 
@@ -414,5 +351,8 @@ In dry-run mode:
 
 - [Release workflow](.github/workflows/release.yml)
 - [Linux Repository Setup](Linux-Repository-Setup.md)
+- [Linux Package Signing Guide](contributors/how-to-set-up-linux-package-signing.md)
+- [Cloudflare Repositories Guide](contributors/how-to-set-up-cloudflare-repositories.md)
+- [Install Script Hosting Guide](contributors/how-to-set-up-install-script-hosting.md)
 - [Production Code Signing Guide](contributors/how-to-set-up-production-code-signing.md)
 - [Packaging Status](../specs/Public/Packaging.status.org) - M11 milestone
