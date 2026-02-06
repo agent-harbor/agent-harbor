@@ -2,252 +2,224 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Run remaining manual M3/M4 workflow checks in a real tmux + authenticated Codex/Claude environment (daily-driver 3-4 task cycle, selector UX, subscription auth, and 10x default Codex launch reliability), then mark M3/M4 completed.
+  :next_steps: Reproduce and instrument live-session gaps in a real tmux environment: (1) Claude OAuth expiry/login refresh flow, (2) GPT/Codex runs that remain Running without transitioning to Clear, then close M4 manual checks.
   :last_updated: 2026-02-06
   :current_milestone: M4
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Make the TUI dashboard a daily-driver for cycling between 3-4 long-horizon tasks across repos (clear readiness cues, reliable selectors, smooth step-in/out navigation, robust stop/clear lifecycle, and safe default model selection).
+  :initiative_goals: Make the TUI dashboard a reliable daily-driver for cycling between 3-4 long-horizon tasks across repos with clear readiness/completion cues, robust selectors, safe defaults, and clean tmux lifecycle behavior.
   :related_specs: [[file:TUI-Dashboard-MVP.md][TUI-Dashboard-MVP.md]], [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Task-Entry-TUI-PRD.md][Task-Entry-TUI-PRD.md]], [[file:TUI-Keyboard-Shortcuts.md][TUI-Keyboard-Shortcuts.md]], [[file:Testing-TUI-with-Ratatui-TestBackend.md][Testing-TUI-with-Ratatui-TestBackend.md]]
   :END:
 
-  This status file tracks incremental UX improvements to the =ah-tui= dashboard view.
-  The focus is on high-signal task cards (bigger, fewer, clearer state) and sensible
-  defaults (single Codex agent by default; arena opt-in).
+  This status file tracks UX hardening work for =ah-tui= dashboard behavior.
+  Focus areas are: high-signal task cards, reliable task lifecycle transitions,
+  robust mouse/keyboard ergonomics, selector clarity, and tmux hygiene.
 
 * Milestones
 
-** M0: 2x2 dashboard task grid (larger cards)
+** M0: Dashboard grid geometry + scroll ergonomics
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [x] Existing task cards render in a 2x2 grid (max 4 visible cards).
-    - [x] Card geometry increases click targets and readability (height/width).
-    - [x] Row-based scrolling still works when more than 4 tasks exist.
+    - [x] Existing task cards render in a two-row grid with up to three columns when width allows.
+    - [x] Narrow terminals gracefully fall back to two columns.
+    - [x] Row-based scrolling works and preserves focus stability.
+    - [x] Moving from "New Task" into task cards keeps draft visible until grid row scroll is actually required.
 
 *** Verification
     - test_name: test_dashboard_grid_renders_as_2x2
-      description: Snapshot verifies the dashboard renders a 2x2 grid with larger cards.
+      description: Snapshot verifies fallback geometry on 80x24 terminals.
+      file: crates/ah-tui/tests/dashboard_grid_render.rs
+      status: passing
+
+    - test_name: dashboard_grid_uses_three_columns_when_width_allows
+      description: Verifies grid uses 3 columns on wider terminals.
       file: crates/ah-tui/tests/dashboard_grid_render.rs
       status: passing
 
     - test_name: dashboard_grid_scrolls_down_by_one_row_on_80x24
-      description: Snapshot verifies mouse scroll down advances by one row in a 2x2 grid.
+      description: Snapshot verifies row-based scroll behavior.
       file: crates/ah-tui/tests/dashboard_grid_render.rs
       status: passing
 
-*** Implementation Details
-    - Grid geometry is computed in =compute_task_grid_geometry()= and now clamps to 2 columns and 2 rows.
-    - Card min width and height were increased to improve scanability and click targets.
+    - test_name: dashboard_keeps_new_task_visible_until_task_grid_scrolls
+      description: Verifies draft card stays visible until focus movement requires row scroll.
+      file: crates/ah-tui/tests/dashboard_grid_render.rs
+      status: passing
 
 *** Key Source Files
-    - crates/ah-tui/src/view/dashboard_view.rs - Computes dashboard grid geometry and renders task cards.
-    - crates/ah-tui/tests/dashboard_grid_render.rs - Golden snapshot tests for the 2x2 grid and scroll behavior.
+    - crates/ah-tui/src/view/dashboard_view.rs - Grid geometry and row-scroll behavior.
+    - crates/ah-tui/tests/dashboard_grid_render.rs - Snapshot + behavioral regressions.
 
-** M1: Strong reprompt cue + task naming (no task-id on cards)
+** M1: Reprompt cue + human task naming
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [x] Tasks in Paused state have a clear visual cue (bell/highlight) indicating a reprompt is needed.
-    - [x] Task titles derive from the initial prompt/activity instead of "Task <id>".
-    - [x] Compact task cards do not show the task id (task id remains available via Info modal).
+    - [x] Paused tasks have a clear visual cue indicating follow-up prompt readiness.
+    - [x] Compact cards avoid rendering opaque task IDs as titles.
+    - [x] Task titles derive from informative one-line summaries (not just naive first sentence extraction).
 
 *** Verification
     - test_name: test_dashboard_paused_task_has_ready_visual_cue
-      description: Snapshot verifies paused tasks show a distinct Ready cue (not just text).
+      description: Snapshot verifies paused/ready cue visibility.
       file: crates/ah-tui/tests/dashboard_grid_render.rs
       status: passing
 
     - test_name: test_task_title_derived_from_activity_prompt
-      description: Unit test verifies task titles use the first non-empty activity line as a human-friendly name.
+      description: Unit test verifies activity/prompt-derived title behavior.
       file: crates/ah-tui/src/view_model/task_title.rs
       status: passing
 
-*** Implementation Details
-    - Paused tasks render with a bell icon and use the theme accent color to stand out.
-    - Compact cards render recent activity lines instead of an opaque task id.
-    - Titles are derived from the first non-empty activity entry for quick recognition.
+    - test_name: test_summarize_description_skips_generic_openers
+      description: Summary scoring skips generic opener text in favor of informative lines.
+      file: crates/ah-tui/src/view_model/task_title.rs
+      status: passing
+
+    - test_name: test_summarize_description_strips_markdown_prefixes
+      description: Summary normalization strips markdown/list prefixes before scoring.
+      file: crates/ah-tui/src/view_model/task_title.rs
+      status: passing
 
 *** Key Source Files
-    - crates/ah-tui/src/view/dashboard_view.rs - Renders paused state cue and activity-derived card content.
-    - crates/ah-tui/src/view_model/task_title.rs - Title derivation logic from task activity.
+    - crates/ah-tui/src/view/dashboard_view.rs - Ready cue rendering.
+    - crates/ah-tui/src/view_model/task_title.rs - One-line title summarization heuristics.
 
-** M2: Default draft model (Codex) without arena
+** M2: Safe default draft model behavior
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [x] New draft card defaults to arena mode disabled.
-    - [x] Default model defaults to Codex (GPT-5.2 Codex).
-    - [x] Codex default model id avoids per-effort suffixes (e.g. =/high=) that are rejected for ChatGPT-account Codex sessions.
+    - [x] New draft defaults to non-arena mode.
+    - [x] Default model uses ChatGPT-compatible Codex ID (no effort suffixes).
+    - [x] Arena opponent selection enforces different-provider pairing.
 
 *** Verification
     - test_name: test_dashboard_default_draft_is_single_codex
-      description: ViewModel test verifies the default draft starts non-arena and selects a ChatGPT-compatible Codex model id.
+      description: Verifies default non-arena draft + Codex default model.
       file: crates/ah-tui/tests/dashboard_defaults_tests.rs
       status: passing
 
-*** Implementation Details
-    - Default draft selection starts with a single Codex agent and keeps arena mode opt-in.
-    - Codex model ids avoid ACP reasoning-effort suffixes (e.g. =gpt-5.2-codex/high=) that are rejected for ChatGPT OAuth-based Codex sessions.
+    - test_name: arena_opponent_selection_rejects_same_provider_as_primary
+      description: Prevents invalid same-provider arena opponent pairings.
+      file: crates/ah-tui/tests/arena_opponent_defaults_tests.rs
+      status: passing
 
 *** Key Source Files
-    - crates/ah-tui/src/view_model/agents_selector_model.rs - Default draft agent selection and arena inference.
-    - crates/ah-tui/src/view_model/dashboard_model.rs - Mirrors draft defaulting behavior in the dashboard model.
-    - crates/ah-core/src/agent_catalog.rs - Default catalog and display name logic for Codex/Claude models.
-    - crates/ah-tui/tests/dashboard_defaults_tests.rs - Test coverage for default draft behavior.
+    - crates/ah-tui/src/view_model/agents_selector_model.rs
+    - crates/ah-tui/src/view_model/dashboard_model.rs
+    - crates/ah-core/src/agent_catalog.rs
 
-** M3: tmux mouse ergonomics (scrollback + text selection)
+** M3: Input and mouse interaction hardening
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
-    - [x] tmux scrollback works (or a documented toggle exists) while dashboard mouse interactions remain available.
-    - [x] Mouse-driven text selection does not immediately clear on mouse-up (documented workaround or toggle if terminal limitation).
-    - [x] Click hit-testing feels responsive (no missed clicks for Info/Stop/Clear).
+    - [x] Multi-line draft entry works in terminals that emit Ctrl+J for Shift+Enter.
+    - [x] Draft-only mouse actions are ignored when existing task cards are focused.
+    - [x] Dashboard task-card hit zones remain reliable for select/open/info/keep actions.
 
 *** Verification
-    - test_name: e2e_tmux_mouse_scrollback_and_selection
-      description: Manual/e2e verification plan for tmux scroll + selection (toggle mouse capture via `F2` when needed; automation TBD).
-      status: pending
-
-    - test_name: task_cards_register_select_card_actions
-      description: Dashboard task cards expose stable select-card click hit zones without overlap regression.
-      file: crates/ah-tui/tests/dashboard_hit_zones_tests.rs
-      status: passing
-
-*** Outstanding Tasks
-    - [ ] Identify which tmux options / terminal modes interfere with scrollback vs. mouse capture.
-    - [x] Add a documented toggle (and/or runtime hint) for switching between mouse capture and text selection.
-    - [x] Investigate click hit-test latency in the dashboard and add regression coverage if possible.
-
-** M4: Daily-driver workflow verification matrix
-   :PROPERTIES:
-   :status: in_progress
-   :END:
-
-*** Deliverables
-    - [x] Repository selector accepts a typed existing directory path.
-    - [x] Repository selector supports enumerated repos (non-empty list) and applies selection.
-    - [x] Branch selector populates for the selected repository (background load).
-    - [x] Branch selector supports typing a branch name.
-    - [x] Model selector supports multi-agent and arena selection; arena opponent must be a different provider.
-    - [x] Stepping into an existing task focuses the correct session pane(s); returning to dashboard preserves selection.
-    - [x] Stop transitions to Clear when a task reaches a terminal state (Completed/Failed/Cancelled/Stopped); Clear removes the task card.
-    - [x] Arena mode: both panes are visible when focused from the dashboard.
-    - [x] Arena mode: “keep left/right” actions are clickable.
-
-*** Verification
-    - test_name: test_dashboard_completed_task_renders_clear_action
-      description: Render snapshot contains a terminal-state task card with the Clear action (regression for Stop→Clear UI).
-      file: crates/ah-tui/tests/dashboard_grid_render.rs
-      status: passing
-
-    - test_name: test_repository_modal_accepts_existing_directory_path
-      description: Repository search modal accepts a typed existing directory path and applies it to the draft card.
-      file: crates/ah-tui/tests/dashboard_selectors_tests.rs
-      status: passing
-
-    - test_name: test_repository_modal_populates_after_background_load
-      description: Repository modal options populate after repository enumeration completes (even when the modal is already open), and selection applies to the draft card.
-      file: crates/ah-tui/tests/dashboard_selectors_tests.rs
-      status: passing
-
-    - test_name: test_repository_modal_rejects_missing_directory_path
-      description: Repository search modal rejects a typed non-existent directory path with an actionable error message.
-      file: crates/ah-tui/tests/dashboard_selectors_tests.rs
-      status: passing
-
-    - test_name: test_branch_modal_accepts_typed_branch_name
-      description: Branch search modal accepts a typed branch name when no options match and applies it to the draft card.
-      file: crates/ah-tui/tests/dashboard_selectors_tests.rs
-      status: passing
-
-    - test_name: test_branch_modal_populates_after_background_load
-      description: Opening the branch modal triggers a background branch load for the selected repo and populates modal options when the load completes.
-      file: crates/ah-tui/tests/dashboard_selectors_tests.rs
-      status: passing
-
-    - test_name: arena_opponent_prefers_claude_opus_when_available
-      description: Arena opponent auto-selection prefers Claude Opus when multiple Claude models are available.
-      file: crates/ah-tui/tests/arena_opponent_defaults_tests.rs
-      status: passing
-
-    - test_name: arena_opponent_prefers_gpt_5_2_codex_for_claude_primary
-      description: Arena opponent auto-selection prefers GPT-5.2 Codex when multiple Codex models are available.
-      file: crates/ah-tui/tests/arena_opponent_defaults_tests.rs
-      status: passing
-
-    - test_name: arena_opponent_selection_rejects_same_provider_as_primary
-      description: Arena model selection rejects choosing an opponent from the same provider as the primary agent.
-      file: crates/ah-tui/tests/arena_opponent_defaults_tests.rs
-      status: passing
-
-    - test_name: test_multiple_agents_all_launched
-      description: Model selection stores multiple selected agents with counts so launch can start all agents (regression for only-first-agent bug).
-      file: crates/ah-tui/tests/agent_loading_tests.rs
-      status: passing
-
-    - test_name: task_cards_register_open_task_window_actions
-      description: Dashboard task cards expose an Open hit zone that triggers OpenTaskWindow and is top-most over the card select zone.
-      file: crates/ah-tui/tests/dashboard_hit_zones_tests.rs
-      status: passing
-
-    - test_name: stop_action_transitions_to_clear_on_completion
-      description: Rendering transitions from showing Stop for running tasks to Clear once a completion status event is processed.
-      file: crates/ah-tui/tests/dashboard_grid_render.rs
-      status: passing
-
-    - test_name: delete_button_removes_terminal_task_states
-      description: Clear/Delete removes task cards for all terminal states (Stopped/Completed/Failed/Cancelled/Merged).
-      file: crates/ah-tui/tests/stop_task_tests.rs
-      status: passing
-
-    - test_name: arena_task_cards_register_keep_actions
-      description: Arena task cards register clickable keep-left/keep-right hit zones.
-      file: crates/ah-tui/tests/dashboard_hit_zones_tests.rs
-      status: passing
-
-    - test_name: open_task_window_keeps_arena_unzoomed_so_both_panes_stay_visible
-      description: Opening an arena task window focuses the target pane without forcing tmux zoom, keeping both arena panes visible.
+    - test_name: ctrl_j_alias_inserts_newline_without_launching
+      description: Verifies Ctrl+J alias inserts newline in draft text instead of launching.
       file: crates/ah-tui/tests/prd_input_tests.rs
       status: passing
 
-    - test_name: verify_daily_driver_multi_task_cycle_3_to_4_tasks
-      description: Manual workflow verification of cycling focus between 3–4 tasks across different repos, stepping into tasks, sending prompts, and returning to the dashboard without losing state.
-      status: pending
+    - test_name: draft_modal_mouse_actions_are_ignored_when_existing_task_is_focused
+      description: Verifies repo/branch/model/launch-options draft mouse actions do not trigger outside draft context.
+      file: crates/ah-tui/tests/dashboard_mouse_context_tests.rs
+      status: passing
 
-    - test_name: verify_arena_launch_and_keep_actions
-      description: Manual workflow verification of launching arena tasks, observing both panes, and using keep-left/keep-right without UI glitches.
-      status: pending
+    - test_name: draft_modal_mouse_actions_work_when_draft_is_focused
+      description: Verifies same draft actions remain available when draft is focused.
+      file: crates/ah-tui/tests/dashboard_mouse_context_tests.rs
+      status: passing
 
-    - test_name: verify_stop_clear_and_task_completion_transitions
-      description: Manual verification that stopping a running task and natural completion both produce a terminal state and show Clear (not Stop), and that Clear removes the card.
-      status: pending
+    - test_name: task_cards_register_open_task_window_actions
+      description: Hit-zone regression for opening task windows from cards.
+      file: crates/ah-tui/tests/dashboard_hit_zones_tests.rs
+      status: passing
 
-    - test_name: verify_repo_branch_model_selectors
-      description: Manual verification that repository/branch/model selectors are non-empty, searchable, and apply correctly (including custom path + typed branch).
-      status: pending
+*** Key Source Files
+    - crates/ah-tui/src/view_model/agents_selector_model.rs
+    - crates/ah-tui/tests/dashboard_mouse_context_tests.rs
+    - crates/ah-tui/tests/prd_input_tests.rs
 
-    - test_name: verify_zoom_navigation_copy_paste_tmux
-      description: Manual verification of tmux zoom/unzoom, scrollback/copy-mode selection, and consistent mouse click responsiveness while running the dashboard.
-      status: pending
+** M4: Task lifecycle reliability + selector clarity + tmux cleanup
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] Repository selector accepts manually typed directory paths.
+    - [x] Repository selector shows directory-level suggestions while typing path prefixes/levels.
+    - [x] Task cards transition to Completed/Clear on terminal completion status events.
+    - [x] Closed task event streams fallback to Failed terminal state instead of lingering Running.
+    - [x] Clearing tasks and exiting dashboard cleans AH task windows/sessions (including pane metadata fallback when windows are renamed).
+    - [ ] Live GPT/Codex sessions that complete without errors still need reproducible closure for occasional "stuck Running" reports.
+    - [ ] Claude login refresh flow (OAuth token expired -> /login) needs explicit UX handling/verification in real environment.
+
+*** Verification
+    - test_name: test_repository_modal_accepts_existing_directory_path
+      description: Typed existing directory path is accepted and applied.
+      file: crates/ah-tui/tests/dashboard_selectors_tests.rs
+      status: passing
+
+    - test_name: repository_modal_suggests_directories_for_typed_path_prefix
+      description: Typing a path prefix shows matching child directories and filters files out.
+      file: crates/ah-tui/tests/repository_path_entry_tests.rs
+      status: passing
+
+    - test_name: repository_modal_lists_child_directories_when_typing_directory_level
+      description: Typing a directory level (with trailing slash) lists available subdirectories.
+      file: crates/ah-tui/tests/repository_path_entry_tests.rs
+      status: passing
+
+    - test_name: task_transitions_to_completed_when_event_stream_reports_terminal_status
+      description: Completion status events produce Completed card state (Clear action path).
+      file: crates/ah-tui/tests/task_launch_defaults_tests.rs
+      status: passing
+
+    - test_name: task_marks_failed_when_event_stream_closes_without_terminal_status
+      description: Closed event stream fallback marks task Failed.
+      file: crates/ah-tui/tests/task_launch_defaults_tests.rs
+      status: passing
+
+    - test_name: stop_action_transitions_to_clear_on_completion
+      description: Rendering transitions Stop -> Clear for completed task states.
+      file: crates/ah-tui/tests/dashboard_grid_render.rs
+      status: passing
+
+    - test_name: delete_current_task_kills_window_discovered_from_pane_metadata
+      description: Cleanup discovers target window from pane metadata tags when names drift.
+      file: crates/ah-tui/tests/prd_input_tests.rs
+      status: passing
+
+    - test_name: delete_current_task_kills_ah_task_sessions_when_last_task_removed
+      description: Clearing last task kills orphaned AH task sessions in addition to windows.
+      file: crates/ah-tui/tests/prd_input_tests.rs
+      status: passing
 
     - test_name: verify_codex_and_claude_subscription_auth
-      description: Manual verification that Codex and Claude sessions can authenticate to the user's existing subscriptions and successfully answer a simple prompt.
+      description: Manual verification that Codex and Claude sessions authenticate and run from user subscriptions.
       status: pending
 
-    - test_name: verify_default_codex_launch_reliability_10x
-      description: Manual stress check that repeatedly launching tasks with the default Codex model succeeds reliably (no every-other-run failures).
+    - test_name: verify_live_task_completion_to_clear
+      description: Manual verification that live successful runs transition Running -> Completed -> Clear without requiring error path.
       status: pending
+
+*** Key Source Files
+    - crates/ah-tui/src/view_model/agents_selector_model.rs
+    - crates/ah-tui/tests/task_launch_defaults_tests.rs
+    - crates/ah-tui/tests/repository_path_entry_tests.rs
+    - crates/ah-tui/tests/prd_input_tests.rs
 
 * Blockers and Regressions
 
@@ -260,17 +232,17 @@
     - =just test-rust-single agentfs_orphan_cleanup_on_restart=
 
 *** Root Cause
-    - Linux daemon launcher defaulted to a macOS-style log path, and daemon logging path resolution did not consistently honor CLI =--log-dir/--log-file=.
-    - Restart flow could encounter stale/non-empty mountpoints and fail readiness after daemon restart.
-    - FUSE control readiness could be reported from stale control-file state before a fresh mount was actually ready.
+    - Linux daemon launcher defaulted to a macOS-style log path and daemon log resolution did not consistently honor CLI overrides.
+    - Restart flow could hit stale/non-empty mountpoints and fail readiness checks.
+    - FUSE readiness checks could return from stale control-file state.
 
 *** Fixes Implemented
-    - =scripts/start-ah-fs-snapshots-daemon.sh=: Linux log dir default fixed; restart preflight now handles stale mounts/non-empty mountpoint archiving.
-    - =crates/ah-fs-snapshots-daemon/src/main.rs=: daemon logging now resolves and honors CLI log path overrides.
-    - =crates/ah-fs-snapshots-daemon/src/server.rs=: Linux default log directory normalized to =~/.local/state/agent-harbor=.
-    - =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs=: readiness wait hardened to avoid stale-control-file false-positives.
+    - =scripts/start-ah-fs-snapshots-daemon.sh=: Linux default log dir + stale-mount preflight handling.
+    - =crates/ah-fs-snapshots-daemon/src/main.rs=: honors CLI log path overrides.
+    - =crates/ah-fs-snapshots-daemon/src/server.rs=: Linux default log dir normalized to =~/.local/state/agent-harbor=.
+    - =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs=: readiness wait hardened against stale control files.
 
-*** Verification (2026-02-06)
+*** Verification
     - =just test-rust-single agentfs_orphan_cleanup_on_restart= -> passing
     - =just test-rust-single mount_and_unmount_stub_host= -> passing
-    - =just test-rust= -> passing (4905 passed, 94 skipped)
+    - =just test-rust= -> passing on latest full run

@@ -104,6 +104,7 @@ const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
 const REPOSITORY_PATH_HINT_MESSAGE: &str = "Tip: type any directory path and press Enter to use it";
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const TMUX_SHARED_TASKS_WINDOW_TITLE: &str = "ah-tasks";
+const TMUX_TASK_WINDOW_PREFIX: &str = "ah-task-";
 // Column width for labels in the Task Info modal so that values line up
 // in a visually distinct value column.
 const TASK_INFO_LABEL_WIDTH: usize = 18;
@@ -581,6 +582,36 @@ impl ViewModel {
         }
 
         modal.filtered_options = filtered;
+    }
+
+    fn refresh_active_search_modal_options(&mut self) -> bool {
+        if !matches!(
+            self.modal_state,
+            ModalState::RepositorySearch | ModalState::BranchSearch
+        ) {
+            return false;
+        }
+
+        let selected_repository = self.draft_cards.first().map(|card| card.repository.clone());
+        let selected_branch = self.draft_cards.first().map(|card| card.branch.clone());
+
+        let Some(modal) = self.active_modal.as_mut() else {
+            return false;
+        };
+
+        if !matches!(modal.modal_type, ModalType::Search { .. }) {
+            return false;
+        }
+
+        refresh_search_modal_filtered_options(
+            self.modal_state,
+            modal,
+            &self.available_repositories,
+            &self.available_branches,
+            selected_repository.as_deref(),
+            selected_branch.as_deref(),
+        );
+        true
     }
 
     /// Derive a group label for a model name used in the tree view header.
@@ -1267,62 +1298,10 @@ impl ViewModel {
         if let Some(ref mut modal) = self.active_modal.as_mut() {
             match &modal.modal_type {
                 ModalType::Search { .. } => {
-                    // For search modals, add character to input value and update filtering
+                    // For search modals, add character to input value and refresh filtering.
                     modal.input_value.push(ch);
-
-                    // Inline filtering logic to avoid double borrow
-                    let all_options: &[String] = match self.modal_state {
-                        ModalState::RepositorySearch => &self.available_repositories,
-                        ModalState::BranchSearch => {
-                            // Extract branch names from rich branch data for legacy modal interface
-                            self.branch_names_cache.get_or_insert_with(|| {
-                                self.available_branches.iter().map(|b| b.name.clone()).collect()
-                            });
-                            self.branch_names_cache.as_ref().unwrap()
-                        }
-                        ModalState::ModelSearch => {
-                            // For model search, we need to convert ModelInfo to display names
-                            self.model_display_names_cache.get_or_insert_with(|| {
-                                self.available_models.iter().map(|m| m.display_name()).collect()
-                            });
-                            self.model_display_names_cache.as_ref().unwrap()
-                        }
-                        _ => &[],
-                    };
-
-                    let query = modal.input_value.to_lowercase();
-                    let mut filtered: Vec<FilteredOption> = all_options
-                        .iter()
-                        .filter(|option| {
-                            if query.is_empty() {
-                                true // Show all options when no query
-                            } else {
-                                option.to_lowercase().contains(&query)
-                            }
-                        })
-                        .cloned()
-                        .map(|opt| FilteredOption::Option {
-                            text: opt,
-                            selected: false,
-                            original_index: None,
-                        })
-                        .collect();
-
-                    // Reset selected index if it's out of bounds
-                    if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                        modal.selected_index = 0;
-                    }
-
-                    // Mark the selected option
-                    if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                        if let FilteredOption::Option { selected, .. } =
-                            &mut filtered[modal.selected_index]
-                        {
-                            *selected = true;
-                        }
-                    }
-
-                    modal.filtered_options = filtered;
+                    let _ = modal;
+                    let _ = self.refresh_active_search_modal_options();
                     self.needs_redraw = true;
                     return true;
                 }
@@ -1499,60 +1478,8 @@ impl ViewModel {
                     // For search modals, remove last character from input value
                     if !modal.input_value.is_empty() {
                         modal.input_value.pop();
-
-                        // Inline filtering logic to avoid double borrow
-                        let all_options: &[String] = match self.modal_state {
-                            ModalState::RepositorySearch => &self.available_repositories,
-                            ModalState::BranchSearch => {
-                                // Extract branch names from rich branch data for legacy modal interface
-                                self.branch_names_cache.get_or_insert_with(|| {
-                                    self.available_branches.iter().map(|b| b.name.clone()).collect()
-                                });
-                                self.branch_names_cache.as_ref().unwrap()
-                            }
-                            ModalState::ModelSearch => {
-                                // For model search, we need to convert ModelInfo to display names
-                                self.model_display_names_cache.get_or_insert_with(|| {
-                                    self.available_models.iter().map(|m| m.display_name()).collect()
-                                });
-                                self.model_display_names_cache.as_ref().unwrap()
-                            }
-                            _ => &[],
-                        };
-
-                        let query = modal.input_value.to_lowercase();
-                        let mut filtered: Vec<FilteredOption> = all_options
-                            .iter()
-                            .filter(|option| {
-                                if query.is_empty() {
-                                    true // Show all options when no query
-                                } else {
-                                    option.to_lowercase().contains(&query)
-                                }
-                            })
-                            .cloned()
-                            .map(|opt| FilteredOption::Option {
-                                text: opt,
-                                selected: false,
-                                original_index: None,
-                            })
-                            .collect();
-
-                        // Reset selected index if it's out of bounds
-                        if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                            modal.selected_index = 0;
-                        }
-
-                        // Mark the selected option
-                        if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                            if let FilteredOption::Option { selected, .. } =
-                                &mut filtered[modal.selected_index]
-                            {
-                                *selected = true;
-                            }
-                        }
-
-                        modal.filtered_options = filtered;
+                        let _ = modal;
+                        let _ = self.refresh_active_search_modal_options();
                         self.needs_redraw = true;
                         return true;
                     }
@@ -1613,60 +1540,8 @@ impl ViewModel {
                     // For search modals, remove last character from input value (same as backspace)
                     if !modal.input_value.is_empty() {
                         modal.input_value.pop();
-
-                        // Inline filtering logic to avoid double borrow
-                        let all_options: &[String] = match self.modal_state {
-                            ModalState::RepositorySearch => &self.available_repositories,
-                            ModalState::BranchSearch => {
-                                // Extract branch names from rich branch data for legacy modal interface
-                                self.branch_names_cache.get_or_insert_with(|| {
-                                    self.available_branches.iter().map(|b| b.name.clone()).collect()
-                                });
-                                self.branch_names_cache.as_ref().unwrap()
-                            }
-                            ModalState::ModelSearch => {
-                                // For model search, we need to convert ModelInfo to display names
-                                self.model_display_names_cache.get_or_insert_with(|| {
-                                    self.available_models.iter().map(|m| m.display_name()).collect()
-                                });
-                                self.model_display_names_cache.as_ref().unwrap()
-                            }
-                            _ => &[],
-                        };
-
-                        let query = modal.input_value.to_lowercase();
-                        let mut filtered: Vec<FilteredOption> = all_options
-                            .iter()
-                            .filter(|option| {
-                                if query.is_empty() {
-                                    true // Show all options when no query
-                                } else {
-                                    option.to_lowercase().contains(&query)
-                                }
-                            })
-                            .cloned()
-                            .map(|opt| FilteredOption::Option {
-                                text: opt,
-                                selected: false,
-                                original_index: None,
-                            })
-                            .collect();
-
-                        // Reset selected index if it's out of bounds
-                        if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                            modal.selected_index = 0;
-                        }
-
-                        // Mark the selected option
-                        if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                            if let FilteredOption::Option { selected, .. } =
-                                &mut filtered[modal.selected_index]
-                            {
-                                *selected = true;
-                            }
-                        }
-
-                        modal.filtered_options = filtered;
+                        let _ = modal;
+                        let _ = self.refresh_active_search_modal_options();
                         self.needs_redraw = true;
                         return true;
                     }
@@ -2884,6 +2759,61 @@ impl ViewModel {
             .collect()
     }
 
+    fn list_tmux_panes_with_metadata() -> Vec<(String, String, String, String)> {
+        let output = match Command::new("tmux")
+            .args([
+                "list-panes",
+                "-a",
+                "-F",
+                "#{session_name}:#{window_index}\t#{pane_title}\t#{@ah_task_id}\t#{@ah_session_id}",
+            ])
+            .output()
+        {
+            Ok(output) if output.status.success() => output,
+            Ok(_) | Err(_) => return Vec::new(),
+        };
+
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(4, '\t');
+                let window_target = parts.next()?.trim();
+                let pane_title = parts.next().unwrap_or("").trim();
+                let tagged_task_id = parts.next().unwrap_or("").trim();
+                let tagged_session_id = parts.next().unwrap_or("").trim();
+                if window_target.is_empty() {
+                    return None;
+                }
+                Some((
+                    window_target.to_string(),
+                    pane_title.to_string(),
+                    tagged_task_id.to_string(),
+                    tagged_session_id.to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    fn list_tmux_sessions() -> Vec<String> {
+        let output = match Command::new("tmux").args(["list-sessions", "-F", "#S"]).output() {
+            Ok(output) if output.status.success() => output,
+            Ok(_) | Err(_) => return Vec::new(),
+        };
+
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|session| !session.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    fn dedupe_tmux_targets(mut targets: Vec<String>) -> Vec<String> {
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }
+
     fn best_effort_kill_tmux_window_targets(targets: &[String]) {
         for target in targets {
             let _ = Command::new("tmux").args(["kill-window", "-t", target.as_str()]).status();
@@ -2891,24 +2821,59 @@ impl ViewModel {
     }
 
     fn best_effort_kill_tmux_windows_for_task(task_id: &str) {
-        let window_prefix = format!("ah-task-{}", task_id);
-        let targets: Vec<String> = Self::list_tmux_windows()
+        let window_prefix = format!("{TMUX_TASK_WINDOW_PREFIX}{task_id}");
+        let mut targets: Vec<String> = Self::list_tmux_windows()
             .into_iter()
             .filter(|(_, name)| name.starts_with(&window_prefix))
             .map(|(target, _)| target)
             .collect();
+
+        targets.extend(
+            Self::list_tmux_panes_with_metadata()
+                .into_iter()
+                .filter(|(_window, pane_title, tagged_task_id, tagged_session_id)| {
+                    tagged_task_id == task_id
+                        || tagged_session_id == task_id
+                        || pane_title.starts_with(&window_prefix)
+                })
+                .map(|(window_target, _, _, _)| window_target),
+        );
+
+        let targets = Self::dedupe_tmux_targets(targets);
         Self::best_effort_kill_tmux_window_targets(&targets);
     }
 
     fn best_effort_kill_all_ah_tmux_windows() {
-        let targets: Vec<String> = Self::list_tmux_windows()
+        let mut targets: Vec<String> = Self::list_tmux_windows()
             .into_iter()
             .filter(|(_, name)| {
-                name == TMUX_SHARED_TASKS_WINDOW_TITLE || name.starts_with("ah-task-")
+                name == TMUX_SHARED_TASKS_WINDOW_TITLE || name.starts_with(TMUX_TASK_WINDOW_PREFIX)
             })
             .map(|(target, _)| target)
             .collect();
+
+        targets.extend(
+            Self::list_tmux_panes_with_metadata()
+                .into_iter()
+                .filter(|(_window, pane_title, tagged_task_id, tagged_session_id)| {
+                    pane_title.starts_with(TMUX_TASK_WINDOW_PREFIX)
+                        || !tagged_task_id.is_empty()
+                        || !tagged_session_id.is_empty()
+                })
+                .map(|(window_target, _, _, _)| window_target),
+        );
+
+        let targets = Self::dedupe_tmux_targets(targets);
         Self::best_effort_kill_tmux_window_targets(&targets);
+    }
+
+    fn best_effort_kill_all_ah_tmux_sessions() {
+        for session in Self::list_tmux_sessions() {
+            if session.starts_with(TMUX_TASK_WINDOW_PREFIX) {
+                let _ =
+                    Command::new("tmux").args(["kill-session", "-t", session.as_str()]).status();
+            }
+        }
     }
 
     fn delete_task_card(&mut self, task_index: usize) -> bool {
@@ -2951,6 +2916,7 @@ impl ViewModel {
 
         if self.task_cards.is_empty() {
             Self::best_effort_kill_all_ah_tmux_windows();
+            Self::best_effort_kill_all_ah_tmux_sessions();
             if !self.draft_cards.is_empty() {
                 self.focus_element = DashboardFocusState::DraftTask(0);
             } else {
@@ -5468,10 +5434,25 @@ impl ViewModel {
     }
 
     /// Handle keyboard events by translating to KeyboardOperation and dispatching
-    pub fn handle_key_event(&mut self, key: KeyEvent) -> bool {
+    pub fn handle_key_event(&mut self, mut key: KeyEvent) -> bool {
         use ratatui::crossterm::event::KeyCode;
 
         trace!("handle_key_event: received key event: {:?}", key);
+
+        // Some terminals emit Shift+Enter as Ctrl+J without preserving Shift state.
+        // Treat this alias as "open new line" only while the draft textarea is focused.
+        if key.code == KeyCode::Char('j')
+            && key.modifiers == KeyModifiers::CONTROL
+            && self.focused_textarea_index().is_some()
+        {
+            key = KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::SHIFT,
+                kind: key.kind,
+                state: key.state,
+            };
+            trace!("Normalized Ctrl+J alias to Shift+Enter for draft textarea");
+        }
 
         // Autocomplete dropdown "standard" UI behavior:
         // - Up/Down navigates the dropdown selection (does not wrap).
@@ -6091,83 +6072,10 @@ impl ViewModel {
             }
 
             // Handle character input for modal input fields
-            if let Some(modal) = self.active_modal.as_mut() {
-                if let KeyCode::Char(c) = key.code {
-                    // Only allow character input for certain modal types
-                    match &modal.modal_type {
-                        ModalType::Search { .. } => {
-                            modal.input_value.push(c);
-
-                            // Inline filtering logic for search modals
-                            let all_options: &[String] = match self.modal_state {
-                                ModalState::RepositorySearch => &self.available_repositories,
-                                ModalState::BranchSearch => {
-                                    // Extract branch names from rich branch data for legacy modal interface
-                                    self.branch_names_cache.get_or_insert_with(|| {
-                                        self.available_branches
-                                            .iter()
-                                            .map(|b| b.name.clone())
-                                            .collect()
-                                    });
-                                    self.branch_names_cache.as_ref().unwrap()
-                                }
-                                ModalState::ModelSearch => {
-                                    // For model search, we need to convert ModelInfo to display names
-                                    self.model_display_names_cache.get_or_insert_with(|| {
-                                        self.available_models
-                                            .iter()
-                                            .map(|m| m.display_name())
-                                            .collect()
-                                    });
-                                    self.model_display_names_cache.as_ref().unwrap()
-                                }
-                                _ => &[],
-                            };
-
-                            let query = modal.input_value.to_lowercase();
-                            let mut filtered: Vec<FilteredOption> = all_options
-                                .iter()
-                                .enumerate()
-                                .filter(|(_i, option)| {
-                                    if query.is_empty() {
-                                        true // Show all options when no query
-                                    } else {
-                                        option.to_lowercase().contains(&query)
-                                    }
-                                })
-                                .map(|(original_index, opt)| FilteredOption::Option {
-                                    text: opt.clone(),
-                                    selected: false,
-                                    original_index: Some(original_index),
-                                })
-                                .collect();
-
-                            // Reset selected index if it's out of bounds
-                            if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                                modal.selected_index = 0;
-                            }
-
-                            // Mark the selected option
-                            if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                                if let FilteredOption::Option { selected, .. } =
-                                    &mut filtered[modal.selected_index]
-                                {
-                                    *selected = true;
-                                }
-                            }
-
-                            modal.filtered_options = filtered;
-                            self.needs_redraw = true;
-                            return true;
-                        }
-                        ModalType::AgentSelection { .. } => {
-                            modal.input_value.push(c);
-                            Self::update_model_selection_filtered_options(modal);
-                            self.needs_redraw = true;
-                            return true;
-                        }
-                        _ => {}
-                    }
+            if let KeyCode::Char(c) = key.code {
+                if self.handle_char_input(c) {
+                    self.clear_exit_confirmation();
+                    return true;
                 }
             }
         }
@@ -6336,6 +6244,7 @@ impl ViewModel {
         if self.exit_requested {
             self.exit_requested = false;
             Self::best_effort_kill_all_ah_tmux_windows();
+            Self::best_effort_kill_all_ah_tmux_sessions();
             return true;
         }
         false
@@ -7690,6 +7599,10 @@ impl ViewModel {
         }
     }
 
+    fn draft_mouse_actions_allowed(&self) -> bool {
+        matches!(self.focus_element, DashboardFocusState::DraftTask(_))
+    }
+
     /// Handle mouse drag events for text selection within text areas
     pub fn handle_mouse_drag(
         &mut self,
@@ -8193,53 +8106,7 @@ impl ViewModel {
                 // If the repository modal is currently open, refresh its filtered options
                 // without clobbering the user's input.
                 if self.modal_state == ModalState::RepositorySearch {
-                    let selected_repository =
-                        self.get_focused_draft_card().map(|draft| draft.repository.clone());
-                    if let Some(modal) = self.active_modal.as_mut() {
-                        if matches!(modal.modal_type, ModalType::Search { .. }) {
-                            let query = modal.input_value.to_lowercase();
-                            let mut filtered: Vec<FilteredOption> = self
-                                .available_repositories
-                                .iter()
-                                .filter(|option| {
-                                    query.is_empty() || option.to_lowercase().contains(&query)
-                                })
-                                .cloned()
-                                .map(|opt| FilteredOption::Option {
-                                    text: opt,
-                                    selected: false,
-                                    original_index: None,
-                                })
-                                .collect();
-
-                            if query.is_empty() {
-                                if let Some(selected_repository) = selected_repository.as_deref() {
-                                    if let Some(idx) = filtered.iter().position(|opt| match opt {
-                                        FilteredOption::Option { text, .. } => {
-                                            text == selected_repository
-                                        }
-                                        _ => false,
-                                    }) {
-                                        modal.selected_index = idx;
-                                    }
-                                }
-                            }
-
-                            if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                                modal.selected_index = 0;
-                            }
-
-                            if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                                if let FilteredOption::Option { selected, .. } =
-                                    &mut filtered[modal.selected_index]
-                                {
-                                    *selected = true;
-                                }
-                            }
-
-                            modal.filtered_options = filtered;
-                        }
-                    }
+                    let _ = self.refresh_active_search_modal_options();
                 }
             }
         }
@@ -8255,53 +8122,7 @@ impl ViewModel {
                 // If the branch modal is currently open, refresh its filtered options
                 // without clobbering the user's input.
                 if self.modal_state == ModalState::BranchSearch {
-                    let selected_branch =
-                        self.get_focused_draft_card().map(|draft| draft.branch.clone());
-                    if let Some(modal) = self.active_modal.as_mut() {
-                        if matches!(modal.modal_type, ModalType::Search { .. }) {
-                            let query = modal.input_value.to_lowercase();
-                            let mut filtered: Vec<FilteredOption> = self
-                                .available_branches
-                                .iter()
-                                .filter(|option| {
-                                    query.is_empty() || option.to_lowercase().contains(&query)
-                                })
-                                .cloned()
-                                .map(|opt| FilteredOption::Option {
-                                    text: opt,
-                                    selected: false,
-                                    original_index: None,
-                                })
-                                .collect();
-
-                            if query.is_empty() {
-                                if let Some(selected_branch) = selected_branch.as_deref() {
-                                    if let Some(idx) = filtered.iter().position(|opt| match opt {
-                                        FilteredOption::Option { text, .. } => {
-                                            text == selected_branch
-                                        }
-                                        _ => false,
-                                    }) {
-                                        modal.selected_index = idx;
-                                    }
-                                }
-                            }
-
-                            if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                                modal.selected_index = 0;
-                            }
-
-                            if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                                if let FilteredOption::Option { selected, .. } =
-                                    &mut filtered[modal.selected_index]
-                                {
-                                    *selected = true;
-                                }
-                            }
-
-                            modal.filtered_options = filtered;
-                        }
-                    }
+                    let _ = self.refresh_active_search_modal_options();
                 }
             }
         }
@@ -8737,6 +8558,12 @@ impl ViewModel {
                 self.change_focus(DashboardFocusState::FilterBarLine);
             }
             MouseAction::ActivateRepositoryModal => {
+                if !self.draft_mouse_actions_allowed() {
+                    trace!(
+                        "Ignoring draft-only repository modal mouse action outside draft context"
+                    );
+                    return;
+                }
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                 self.change_focus(DashboardFocusState::DraftTask(0));
                 if let Some(card) = self.draft_cards.first_mut() {
@@ -8745,6 +8572,10 @@ impl ViewModel {
                 self.open_modal(ModalState::RepositorySearch);
             }
             MouseAction::ActivateBranchModal => {
+                if !self.draft_mouse_actions_allowed() {
+                    trace!("Ignoring draft-only branch modal mouse action outside draft context");
+                    return;
+                }
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                 self.change_focus(DashboardFocusState::DraftTask(0));
                 if let Some(card) = self.draft_cards.first_mut() {
@@ -8753,6 +8584,10 @@ impl ViewModel {
                 self.open_modal(ModalState::BranchSearch);
             }
             MouseAction::ActivateModelModal => {
+                if !self.draft_mouse_actions_allowed() {
+                    trace!("Ignoring draft-only model modal mouse action outside draft context");
+                    return;
+                }
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                 self.change_focus(DashboardFocusState::DraftTask(0));
                 if let Some(card) = self.draft_cards.first_mut() {
@@ -8761,6 +8596,10 @@ impl ViewModel {
                 self.open_modal(ModalState::ModelSearch);
             }
             MouseAction::ActivateOpponentModelModal => {
+                if !self.draft_mouse_actions_allowed() {
+                    trace!("Ignoring draft-only opponent model mouse action outside draft context");
+                    return;
+                }
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                 self.change_focus(DashboardFocusState::DraftTask(0));
                 if let Some(card) = self.draft_cards.first_mut() {
@@ -8769,6 +8608,10 @@ impl ViewModel {
                 self.open_modal(ModalState::ModelSearch);
             }
             MouseAction::LaunchTask => {
+                if !self.draft_mouse_actions_allowed() {
+                    trace!("Ignoring draft-only launch mouse action outside draft context");
+                    return;
+                }
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                 self.change_focus(DashboardFocusState::DraftTask(0));
                 let default_split_mode = self.settings.default_split_mode();
@@ -8781,6 +8624,12 @@ impl ViewModel {
                 self.launch_task(0, default_split_mode, false, None, None, advanced_options);
             }
             MouseAction::ActivateAdvancedOptionsModal => {
+                if !self.draft_mouse_actions_allowed() {
+                    trace!(
+                        "Ignoring draft-only advanced-options mouse action outside draft context"
+                    );
+                    return;
+                }
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                 self.change_focus(DashboardFocusState::DraftTask(0));
                 if let Some(card) = self.draft_cards.first() {
@@ -8791,6 +8640,10 @@ impl ViewModel {
                 }
             }
             MouseAction::ToggleArenaMode => {
+                if !self.draft_mouse_actions_allowed() {
+                    trace!("Ignoring draft-only arena toggle mouse action outside draft context");
+                    return;
+                }
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                 self.change_focus(DashboardFocusState::DraftTask(0));
                 if let Some(card) = self.draft_cards.first_mut() {
@@ -11072,6 +10925,184 @@ fn build_modal_options(
     }
 
     (filtered_options, selected_index)
+}
+
+fn normalize_search_modal_selection(filtered: &mut [FilteredOption], selected_index: &mut usize) {
+    if filtered.is_empty() {
+        *selected_index = 0;
+        return;
+    }
+
+    if *selected_index >= filtered.len() {
+        *selected_index = 0;
+    }
+
+    for (idx, option) in filtered.iter_mut().enumerate() {
+        if let FilteredOption::Option { selected, .. } = option {
+            *selected = idx == *selected_index;
+        }
+    }
+}
+
+fn build_branch_search_options(
+    options: &[String],
+    query: &str,
+    selected_branch: Option<&str>,
+) -> (Vec<FilteredOption>, Option<usize>) {
+    let query = query.to_ascii_lowercase();
+    let filtered = options
+        .iter()
+        .filter(|option| query.is_empty() || option.to_ascii_lowercase().contains(&query))
+        .cloned()
+        .map(|opt| FilteredOption::Option {
+            text: opt,
+            selected: false,
+            original_index: None,
+        })
+        .collect::<Vec<_>>();
+
+    let selected_index = if query.is_empty() {
+        selected_branch.and_then(|selected| {
+            filtered.iter().position(
+                |option| matches!(option, FilteredOption::Option { text, .. } if text == selected),
+            )
+        })
+    } else {
+        None
+    };
+
+    (filtered, selected_index)
+}
+
+fn suggested_directories_for_input(input: &str) -> Vec<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || !looks_like_path(trimmed) {
+        return Vec::new();
+    }
+
+    let expanded = expand_tilde(trimmed);
+    let (scan_root, prefix) =
+        if trimmed.ends_with('/') || trimmed.ends_with('\\') || expanded.is_dir() {
+            (expanded.clone(), String::new())
+        } else {
+            let Some(parent) = expanded.parent() else {
+                return Vec::new();
+            };
+            let prefix = expanded
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            (parent.to_path_buf(), prefix)
+        };
+
+    if !scan_root.is_dir() {
+        return Vec::new();
+    }
+
+    let mut suggestions = Vec::new();
+    if expanded.is_dir() {
+        suggestions.push(expanded.to_string_lossy().to_string());
+    }
+
+    let mut children = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&scan_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !prefix.is_empty() && !name.to_ascii_lowercase().starts_with(&prefix) {
+                continue;
+            }
+
+            children.push(path.to_string_lossy().to_string());
+        }
+    }
+
+    children.sort_unstable_by_key(|path| path.to_ascii_lowercase());
+    suggestions.extend(children.into_iter().take(200));
+    suggestions
+}
+
+fn build_repository_search_options(
+    repositories: &[String],
+    query: &str,
+    selected_repository: Option<&str>,
+) -> (Vec<FilteredOption>, Option<usize>) {
+    let query_trimmed = query.trim();
+    let query_lc = query_trimmed.to_ascii_lowercase();
+
+    let mut seen = std::collections::HashSet::new();
+    let mut ordered = Vec::new();
+
+    if looks_like_path(query_trimmed) {
+        for directory in suggested_directories_for_input(query_trimmed) {
+            if seen.insert(directory.clone()) {
+                ordered.push(directory);
+            }
+        }
+    }
+
+    for repository in repositories {
+        if (query_lc.is_empty() || repository.to_ascii_lowercase().contains(&query_lc))
+            && seen.insert(repository.clone())
+        {
+            ordered.push(repository.clone());
+        }
+    }
+
+    let filtered = ordered
+        .into_iter()
+        .map(|opt| FilteredOption::Option {
+            text: opt,
+            selected: false,
+            original_index: None,
+        })
+        .collect::<Vec<_>>();
+
+    let selected_index = if query_lc.is_empty() {
+        selected_repository.and_then(|selected| {
+            filtered.iter().position(
+                |option| matches!(option, FilteredOption::Option { text, .. } if text == selected),
+            )
+        })
+    } else {
+        None
+    };
+
+    (filtered, selected_index)
+}
+
+fn refresh_search_modal_filtered_options(
+    modal_state: ModalState,
+    modal: &mut ModalViewModel,
+    available_repositories: &[String],
+    available_branches: &[String],
+    selected_repository: Option<&str>,
+    selected_branch: Option<&str>,
+) {
+    let (mut filtered, preferred_index) = match modal_state {
+        ModalState::RepositorySearch => build_repository_search_options(
+            available_repositories,
+            &modal.input_value,
+            selected_repository,
+        ),
+        ModalState::BranchSearch => {
+            build_branch_search_options(available_branches, &modal.input_value, selected_branch)
+        }
+        _ => (Vec::new(), None),
+    };
+
+    if let Some(index) = preferred_index {
+        modal.selected_index = index;
+    }
+
+    normalize_search_modal_selection(&mut filtered, &mut modal.selected_index);
+    modal.filtered_options = filtered;
 }
 
 fn sanitize_repository_options(repositories: Vec<String>) -> Vec<String> {

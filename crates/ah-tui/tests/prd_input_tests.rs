@@ -1103,6 +1103,24 @@ mod keyboard {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
+    /// Verifies Ctrl+J aliases Shift+Enter in terminals that drop Shift on Enter.
+    #[test]
+    fn ctrl_j_alias_inserts_newline_without_launching() {
+        let mut vm = new_view_model();
+        if let Some(card) = vm.draft_cards.first_mut() {
+            card.description.insert_str("Line");
+        }
+
+        send_key(&mut vm, KeyCode::Char('j'), KeyModifiers::CONTROL);
+        let text = vm.draft_cards[0].description.lines().join("\n");
+
+        assert!(
+            text.contains('\n'),
+            "expected Ctrl+J alias to insert newline in draft textarea"
+        );
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
+    }
+
     /// Verifies Escape key closes an open modal dialog.
     #[test]
     fn escape_closes_modal() {
@@ -3919,6 +3937,8 @@ esac
 
     fn setup_fake_tmux_for_delete_and_exit_tests(
         list_windows_output: &str,
+        list_panes_output: &str,
+        list_sessions_output: &str,
     ) -> (
         std::path::PathBuf,
         std::path::PathBuf,
@@ -3947,6 +3967,16 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
 if [[ "${{1:-}}" == "list-windows" ]]; then
 cat <<'EOF'
 {list_windows_output}
+EOF
+fi
+if [[ "${{1:-}}" == "list-panes" ]]; then
+cat <<'EOF'
+{list_panes_output}
+EOF
+fi
+if [[ "${{1:-}}" == "list-sessions" ]]; then
+cat <<'EOF'
+{list_sessions_output}
 EOF
 fi
 "#
@@ -4072,6 +4102,8 @@ fi
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
             setup_fake_tmux_for_delete_and_exit_tests(
                 "sess:0:ah-task-task-1\nsess:1:ah-task-task-2\nsess:2:ah-tasks\nsess:3:shell\n",
+                "",
+                "",
             );
 
         let handled = vm.handle_keyboard_operation(
@@ -4117,6 +4149,8 @@ fi
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
             setup_fake_tmux_for_delete_and_exit_tests(
                 "sess:0:ah-task-task-1\nsess:1:ah-tasks\nsess:3:shell\n",
+                "",
+                "",
             );
 
         let handled = vm.handle_keyboard_operation(
@@ -4157,6 +4191,8 @@ fi
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
             setup_fake_tmux_for_delete_and_exit_tests(
                 "sess:0:ah-task-task-1\nsess:1:ah-tasks\nsess:3:shell\n",
+                "",
+                "",
             );
 
         assert!(
@@ -4183,6 +4219,92 @@ fi
         assert!(
             !tmux_log.contains("kill-window -t sess:3"),
             "non-AH windows must not be touched on exit (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    /// Verifies tmux cleanup falls back to pane metadata tags when AH windows were renamed.
+    #[test]
+    fn delete_current_task_kills_window_discovered_from_pane_metadata() {
+        let _env_guard = env_lock().lock().expect("env lock");
+
+        let mut vm = new_view_model();
+        push_completed_task_card(&mut vm, "task-1", "Task 1");
+        vm.focus_element = DashboardFocusState::ExistingTask(0);
+
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
+            setup_fake_tmux_for_delete_and_exit_tests(
+                "sess:3:shell\n",
+                "sess:9\tunrelated\t\t\nsess:4\tpane-title\ttask-1\ttask-1\n",
+                "",
+            );
+
+        let handled = vm.handle_keyboard_operation(
+            KeyboardOperation::DeleteCurrentTask,
+            &KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        assert!(handled, "delete should be handled");
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log.contains("list-panes -a -F #{session_name}:#{window_index}")
+                && tmux_log.contains("#{@ah_task_id}")
+                && tmux_log.contains("#{@ah_session_id}"),
+            "expected pane metadata lookup (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("kill-window -t sess:4"),
+            "expected kill-window target from pane metadata (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    /// Verifies clearing the final task also kills orphaned AH task sessions.
+    #[test]
+    fn delete_current_task_kills_ah_task_sessions_when_last_task_removed() {
+        let _env_guard = env_lock().lock().expect("env lock");
+
+        let mut vm = new_view_model();
+        push_completed_task_card(&mut vm, "task-1", "Task 1");
+        vm.focus_element = DashboardFocusState::ExistingTask(0);
+
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
+            setup_fake_tmux_for_delete_and_exit_tests(
+                "sess:0:ah-task-task-1\n",
+                "",
+                "ah-task-123\nshell\nah-task-abc\n",
+            );
+
+        let handled = vm.handle_keyboard_operation(
+            KeyboardOperation::DeleteCurrentTask,
+            &KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        assert!(handled, "delete should be handled");
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log.contains("list-sessions -F #S"),
+            "expected session cleanup query (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("kill-session -t ah-task-123"),
+            "expected first AH session to be killed (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("kill-session -t ah-task-abc"),
+            "expected second AH session to be killed (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("kill-session -t shell"),
+            "non-AH sessions must not be touched (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);

@@ -1,7 +1,7 @@
 ---
 title: TUI Dashboard MVP
 status: draft
-last_updated: 2026-02-05
+last_updated: 2026-02-06
 ---
 
 # TUI Dashboard MVP
@@ -11,33 +11,37 @@ last_updated: 2026-02-05
 This document defines the minimum UX and default behaviors required for the
 `ah tui dashboard` screen to be productive:
 
-- A larger 2x2 task grid for readability and click targets
+- A larger dashboard grid that supports up to 2 rows x 3 columns where terminal width allows
 - A clear “needs follow-up prompt” (Ready) visual cue for paused tasks
 - Human-meaningful task names on cards (no task-id in compact view)
 - A safe default Codex model selection that works with ChatGPT-account Codex sessions
+- Robust task lifecycle transitions and tmux cleanup for long-running daily-driver usage
+- Repository path selection UX that supports manual entry plus directory-level suggestions
 
 Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 
 ## Goals
 
 - Make it obvious when a task needs the next prompt.
-- Make task cards readable and easy to click in typical 80x24 terminals.
+- Make task cards readable and easy to click in typical 80x24 terminals while scaling to 3 columns on wider terminals.
 - Ensure new tasks start with a sensible “best models” default combination.
+- Keep task lifecycle signals accurate (`Running` -> `Completed`/`Failed` -> `Clear`) and avoid tmux orphan accumulation.
 
 ## Non-goals
 
 - “Merge” (third-agent) arena mode.
-- A fully user-configurable dashboard grid (beyond the fixed 2x2 MVP).
+- A fully user-configurable dashboard grid (beyond the fixed 2-row / up-to-3-column MVP).
 - Solving every terminal/multiplexer mouse quirk in every emulator (a documented
   toggle/workaround is acceptable for MVP).
 
 ## Requirements
 
-### R1: 2x2 grid with larger cards
+### R1: 2-row grid with up-to-3 columns
 
-- Existing tasks render as a grid capped at 2 columns × 2 rows (max 4 visible cards).
+- Existing tasks render as a grid capped at 2 rows and up to 3 columns (max 6 visible cards).
+- On narrow terminals where 3 columns are not feasible, the layout falls back to 2 columns.
 - Card geometry MUST increase click targets and readability relative to the previous layout.
-- If more than 4 tasks exist, scrolling MUST move by row and keep selection stable.
+- If more tasks exist than the current grid can show, scrolling MUST move by row and keep selection stable.
 
 ### R2: “Needs follow-up prompt” visual cue
 
@@ -49,7 +53,7 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 ### R3: Task names (no task-id on compact cards)
 
 - Compact task cards MUST NOT show the task id.
-- The card title SHOULD derive from the first non-empty line of the task’s activity/prompt.
+- The card title SHOULD derive from an informative one-line summary of activity/prompt text rather than blindly using the first sentence.
 - Arena and multi-agent tasks MAY add a lightweight prefix to the title to aid scanning.
 
 ### R4: Default model selection (non-arena by default)
@@ -85,6 +89,23 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 - Repeatedly launching tasks with the default Codex model SHOULD not fail intermittently due
   to model string selection or account/subscription detection.
 - When a launch fails, the dashboard MUST surface an actionable error and allow retry.
+
+### R8: Repository path selector clarity
+
+- Repository selection MUST accept manually typed directory paths.
+- While typing a filesystem path, the modal SHOULD show available child directories for the current path level.
+- Temporary/stale path noise (for example under `/tmp`) SHOULD be filtered from default enumerated repository lists.
+
+### R9: Draft input + modal interaction hardening
+
+- Multi-line task entry MUST work when terminals emit `Ctrl+J` instead of preserving `Shift+Enter`.
+- Draft-only modal actions (repo/branch/model/launch options/toggle arena/launch) MUST NOT trigger while focus is on existing task cards.
+
+### R10: Task state transitions and tmux cleanup hygiene
+
+- Tasks MUST transition from `Running` to terminal card type (`Completed`/`Failed`/etc.) when terminal status events arrive.
+- If event streams close unexpectedly without terminal status, tasks MUST move to a terminal failure state instead of appearing indefinitely running.
+- Clearing tasks and exiting the dashboard MUST best-effort clean up AH tmux windows and AH task sessions to prevent orphan buildup.
 
 ## Verification
 
