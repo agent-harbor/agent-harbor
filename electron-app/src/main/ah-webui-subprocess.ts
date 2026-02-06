@@ -341,6 +341,10 @@ async function findExistingServer(): Promise<{ port: number; host: string } | nu
 
   // Check if process is still running
   if (!isProcessRunning(pidFile.pid)) {
+    // Note: We intentionally don't delete the stale PID file here to avoid races.
+    // If multiple clients detect a stale file simultaneously and try to delete it,
+    // they could interfere with each other or with a new server that's starting up.
+    // Instead, we let the new server overwrite the file atomically when it starts.
     console.log('[ah-webui] Process from PID file is not running (stale PID file)');
     return null;
   }

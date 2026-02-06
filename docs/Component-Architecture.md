@@ -301,6 +301,8 @@ See [M4-Deliverables-Summary.md](M4-Deliverables-Summary.md) for complete M4 tes
 
 - `just electron-test` - Run all Electron tests (unit + integration, requires WebUI build)
 - `just electron-test-unit` - Run unit tests only (fast, no WebUI build needed)
+- `just electron-test-mock` - Run integration tests with mock server (fast, for development)
+- `just electron-test-production` - Run integration tests with bundled `ah` binary (production-like)
 - `just electron-test-integration` - Run integration tests only (launches Electron with mock server)
 - `just electron-test-headed` - Run integration tests with visible browser window
 
@@ -325,8 +327,12 @@ The Electron app can be paired with different backends depending on the use case
 
 **Communication:**
 
-- **WebUI Process:** Launches and monitors `ah webui` subprocess
-- **CLI Tools:** Bundles complete AH CLI toolchain
+- **WebUI Process:** Launches and monitors `ah webui` subprocess using PID file mechanism for process sharing
+- **PID File Coordination:** The `ah webui` subprocess writes a PID file (`~/Library/Application Support/agent-harbor/webui.pid` on macOS) containing its PID and port. This enables:
+  - Process reuse: Electron checks for existing `ah webui` instances before spawning a new one
+  - Dynamic port discovery: The port is discovered from the PID file, not hardcoded
+  - Shared access: Multiple clients (Electron, CLI, browser) can share the same `ah webui` process
+- **CLI Tools:** Bundles complete AH CLI toolchain (in production, the `ah` binary is in `Contents/Resources/cli/ah-<arch>`)
 - **URL Scheme Handler:** Registers `agent-harbor://` protocol and routes to WebUI
 - **System Integration:** Provides native notifications and system tray
 
