@@ -3792,11 +3792,15 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         };
 
-        let mut full_path = parent_path.to_vec();
-        if !full_path.ends_with(b"/") {
+        let name_bytes = name.as_bytes();
+        let needs_slash = !parent_path.ends_with(b"/");
+        let mut full_path =
+            Vec::with_capacity(parent_path.len() + usize::from(needs_slash) + name_bytes.len());
+        full_path.extend_from_slice(parent_path);
+        if needs_slash {
             full_path.push(b'/');
         }
-        full_path.extend_from_slice(name.as_bytes());
+        full_path.extend_from_slice(name_bytes);
 
         let path = self.path_from_bytes(&full_path);
         let perm_bits = mode & 0o7777;
@@ -4380,11 +4384,15 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         };
 
-        let mut full_path = parent_path.to_vec();
-        if !full_path.ends_with(b"/") {
+        let name_bytes = name.as_bytes();
+        let needs_slash = !parent_path.ends_with(b"/");
+        let mut full_path =
+            Vec::with_capacity(parent_path.len() + usize::from(needs_slash) + name_bytes.len());
+        full_path.extend_from_slice(parent_path);
+        if needs_slash {
             full_path.push(b'/');
         }
-        full_path.extend_from_slice(name.as_bytes());
+        full_path.extend_from_slice(name_bytes);
 
         let path = self.path_from_bytes(&full_path);
         let options = self.fuse_flags_to_options(flags);
