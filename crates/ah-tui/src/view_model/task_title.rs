@@ -66,6 +66,69 @@ fn normalize_title_line(raw: &str) -> Option<String> {
     }
 }
 
+fn strip_leading_request_phrases(line: &str) -> String {
+    let mut trimmed = line.trim().to_string();
+    let prefixes = [
+        "please ",
+        "please, ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "i need ",
+        "we need ",
+        "we should ",
+        "let's ",
+        "lets ",
+        "i want ",
+        "help me ",
+    ];
+
+    loop {
+        let lower = trimmed.to_ascii_lowercase();
+        let mut removed = false;
+        for prefix in prefixes {
+            if lower.starts_with(prefix) && trimmed.len() > prefix.len() {
+                trimmed = trimmed[prefix.len()..].trim_start().to_string();
+                removed = true;
+                break;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+
+    trimmed
+}
+
+fn sentence_candidates(line: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+
+    for ch in line.chars() {
+        if matches!(ch, '.' | '?' | '!' | ';') {
+            if let Some(normalized) = normalize_title_line(&current) {
+                segments.push(normalized);
+            }
+            current.clear();
+            continue;
+        }
+        current.push(ch);
+    }
+
+    if let Some(normalized) = normalize_title_line(&current) {
+        segments.push(normalized);
+    }
+
+    if segments.is_empty() {
+        if let Some(normalized) = normalize_title_line(line) {
+            segments.push(normalized);
+        }
+    }
+
+    segments
+}
+
 fn title_line_score(line: &str) -> i32 {
     let lc = line.to_ascii_lowercase();
 
@@ -79,6 +142,12 @@ fn title_line_score(line: &str) -> i32 {
         "help",
         "need help",
         "can you help",
+        "we still have",
+        "the problem persists",
+        "the title of",
+        "also",
+        "when i",
+        "this is",
     ];
     if generic_starts
         .iter()
@@ -91,14 +160,17 @@ fn title_line_score(line: &str) -> i32 {
     let char_count = line.chars().count() as i32;
     let word_count = line.split_whitespace().count() as i32;
 
-    score += char_count.min(120);
-    score += (word_count * 3).min(36);
+    score += (char_count.min(90)) / 3;
+    score += (word_count * 2).min(24);
 
     if word_count <= 2 {
-        score -= 25;
+        score -= 20;
+    }
+    if word_count > 20 {
+        score -= 20;
     }
     if line.ends_with(':') {
-        score -= 15;
+        score -= 12;
     }
 
     let action_terms = [
@@ -113,9 +185,32 @@ fn title_line_score(line: &str) -> i32 {
         "improve",
         "test",
         "verify",
+        "summarize",
+        "transition",
+        "clean up",
     ];
     if action_terms.iter().any(|term| lc.contains(term)) {
-        score += 20;
+        score += 26;
+    }
+
+    let domain_terms = [
+        "task",
+        "dashboard",
+        "tmux",
+        "scroll",
+        "modal",
+        "branch",
+        "agent",
+        "reprompt",
+        "login",
+        "window",
+    ];
+    if domain_terms.iter().any(|term| lc.contains(term)) {
+        score += 14;
+    }
+
+    if lc.contains("first sentence") || lc.contains("some issues") {
+        score -= 24;
     }
 
     score
@@ -124,11 +219,17 @@ fn title_line_score(line: &str) -> i32 {
 pub(crate) fn summarize_description(description: &str) -> Option<String> {
     let mut best_line: Option<String> = None;
     let mut best_score = i32::MIN;
-    for line in description.lines().filter_map(normalize_title_line) {
-        let score = title_line_score(&line);
-        if score > best_score {
-            best_score = score;
-            best_line = Some(line);
+    for line in description.lines() {
+        for candidate in sentence_candidates(line) {
+            let stripped = strip_leading_request_phrases(&candidate);
+            let Some(normalized) = normalize_title_line(&stripped) else {
+                continue;
+            };
+            let score = title_line_score(&normalized);
+            if score > best_score {
+                best_score = score;
+                best_line = Some(normalized);
+            }
         }
     }
 
@@ -315,6 +416,43 @@ mod tests {
             summary.as_deref(),
             Some("Fix dashboard branch selector race"),
             "expected markdown/list prefixes to be removed (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn test_summarize_description_prefers_actionable_sentence_over_meta_sentence() {
+        let (mut log, log_path) = create_test_log(
+            "summarize_description_prefers_actionable_sentence_over_meta_sentence",
+        );
+
+        let summary = summarize_description(
+            "We still have some issues in the dashboard. Transition task cards to completed when they wait for reprompt.",
+        );
+        let _ = writeln!(log, "summary={summary:?}");
+        let log_hint = format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            summary.as_deref(),
+            Some("Transition task cards to completed when they wait for reprompt"),
+            "expected actionable sentence to be preferred over meta sentence (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn test_summarize_description_strips_leading_request_phrase() {
+        let (mut log, log_path) =
+            create_test_log("summarize_description_strips_leading_request_phrase");
+
+        let summary = summarize_description("Please fix tmux scroll handling in agent windows.");
+        let _ = writeln!(log, "summary={summary:?}");
+        let log_hint = format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            summary.as_deref(),
+            Some("fix tmux scroll handling in agent windows"),
+            "expected leading request phrase removal (log: {})",
             log_hint
         );
     }

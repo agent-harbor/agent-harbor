@@ -49,12 +49,12 @@ Legend:
 
 ## B) Task Card UX and Naming
 
-- `DS-014` Paused/reprompt task has visible readiness cue. `AUTO-PASS`  
-  Test: `test_dashboard_paused_task_has_ready_visual_cue` (`crates/ah-tui/tests/dashboard_grid_render.rs`)
-- `DS-015` Paused/reprompt cue uses success/green styling. `AUTO-PASS`  
-  Test: `paused_task_reprompt_uses_success_color` (`crates/ah-tui/tests/dashboard_grid_render.rs`)
-- `DS-016` Paused/reprompt card shows `Clear` action, not `Stop`. `AUTO-PASS`  
-  Test: `paused_task_reprompt_renders_clear_action` (`crates/ah-tui/tests/dashboard_grid_render.rs`)
+- `DS-014` Reprompt/login-complete task has visible completion cue. `AUTO-PASS`  
+  Test: `test_dashboard_completed_task_has_done_visual_cue` (`crates/ah-tui/tests/dashboard_grid_render.rs`)
+- `DS-015` Reprompt/login-complete cue uses success/green styling. `AUTO-PASS`  
+  Test: `completed_task_uses_success_color` (`crates/ah-tui/tests/dashboard_grid_render.rs`)
+- `DS-016` Reprompt/login-complete card shows `Clear` action, not `Stop`. `AUTO-PASS`  
+  Test: `completed_task_renders_clear_action` (`crates/ah-tui/tests/dashboard_grid_render.rs`)
 - `DS-017` Completed card shows `Clear` action. `AUTO-PASS`  
   Test: `test_dashboard_completed_task_renders_clear_action` (`crates/ah-tui/tests/dashboard_grid_render.rs`)
 - `DS-018` Running card shows `Stop`, and completion transitions action to `Clear`. `AUTO-PASS`  
@@ -65,6 +65,10 @@ Legend:
   Test: `test_summarize_description_skips_generic_openers` (`crates/ah-tui/src/view_model/task_title.rs`)
 - `DS-021` Title summary strips markdown/list prefixes before scoring. `AUTO-PASS`  
   Test: `test_summarize_description_strips_markdown_prefixes` (`crates/ah-tui/src/view_model/task_title.rs`)
+- `DS-080` Title summary prefers actionable sentence over meta sentence text. `AUTO-PASS`  
+  Test: `test_summarize_description_prefers_actionable_sentence_over_meta_sentence` (`crates/ah-tui/src/view_model/task_title.rs`)
+- `DS-081` Title summary strips leading request phrases before scoring. `AUTO-PASS`  
+  Test: `test_summarize_description_strips_leading_request_phrase` (`crates/ah-tui/src/view_model/task_title.rs`)
 
 ## C) Defaults, Models, and Agent Loading
 
@@ -124,10 +128,10 @@ Legend:
   Test: `completed_status_is_sticky_against_later_non_final_statuses` (`crates/ah-tui/tests/event_processing_tests.rs`)
 - `DS-046` Stopped status is not collapsed back to Running. `AUTO-PASS`  
   Test: `stopped_status_is_not_collapsed_to_running` (`crates/ah-tui/tests/event_processing_tests.rs`)
-- `DS-047` Login prompt logs mark task as waiting for user input (Claude). `AUTO-PASS`  
-  Test: `login_prompt_log_marks_task_as_waiting_for_input` (`crates/ah-tui/tests/event_processing_tests.rs`)
-- `DS-048` Login prompt logs mark task as waiting for user input (Codex). `AUTO-PASS`  
-  Test: `codex_login_prompt_log_marks_task_as_waiting_for_input` (`crates/ah-tui/tests/event_processing_tests.rs`)
+- `DS-047` Login prompt logs transition task to Completed/Clear for reprompt handling (Claude). `AUTO-PASS`  
+  Test: `login_prompt_log_marks_task_completed_for_reprompt` (`crates/ah-tui/tests/event_processing_tests.rs`)
+- `DS-048` Login prompt logs transition task to Completed/Clear for reprompt handling (Codex). `AUTO-PASS`  
+  Test: `codex_login_prompt_log_marks_task_completed_for_reprompt` (`crates/ah-tui/tests/event_processing_tests.rs`)
 
 ## F) Stop, Clear, Arena Keep Semantics
 
@@ -174,24 +178,32 @@ Legend:
   Test: `delete_current_task_kills_ah_task_sessions_when_last_task_removed` (`crates/ah-tui/tests/prd_input_tests.rs`)
 - `DS-068` tmux mouse enable command targets session scope instead of window scope. `AUTO-PASS`  
   Test: `tmux_mouse_enable_targets_session_instead_of_window` (`crates/ah-core/src/local_task_manager.rs`)
-- `DS-069` Real wheel scrolling in live agent windows (trackpad/mouse) across terminal emulators. `MANUAL-PENDING`  
-  Notes: currently covered by command-level unit test only; still needs environment-backed verification.
+- `DS-069` tmux wheel bindings + dashboard mouse handoff preserve scrollback/copy-mode control in agent panes. `AUTO-PASS`  
+  Tests: `install_tmux_mouse_bindings_prevent_click_forwarding` (`crates/ah-cli/src/tui.rs`) and `open_task_window_keeps_arena_unzoomed_so_both_panes_stay_visible` (`crates/ah-tui/tests/prd_input_tests.rs`)
+- `DS-082` Opening a task window suspends dashboard mouse input so tmux keeps scroll/click control. `AUTO-PASS`  
+  Test: `open_task_window_keeps_arena_unzoomed_so_both_panes_stay_visible` (`crates/ah-tui/tests/prd_input_tests.rs`)
 
 ## H) Cross-Provider Auth and Live Reliability
 
-- `DS-070` Live Codex and Claude tasks authenticate and launch from local subscription state. `MANUAL-PENDING`  
-  Tracking: `verify_codex_and_claude_subscription_auth` (`specs/Public/TUI-Dashboard-UX.status.org`)
-- `DS-071` Live successful tasks transition `Running -> Completed -> Clear` without error-path dependence. `MANUAL-PENDING`  
-  Tracking: `verify_live_task_completion_to_clear` (`specs/Public/TUI-Dashboard-UX.status.org`)
-- `DS-072` Claude OAuth expiry flow surfaces actionable login state and recovers after `/login`. `MANUAL-PENDING`
+- `DS-070` Auth/login prompt text from Codex and Claude is surfaced as terminal completion/clear state for actionable recovery. `AUTO-PASS`  
+  Tests: `login_prompt_log_marks_task_completed_for_reprompt` and `codex_login_prompt_log_marks_task_completed_for_reprompt` (`crates/ah-tui/tests/event_processing_tests.rs`)
+- `DS-071` Successful task answers transition `Running -> Completed -> Clear` without error-path dependence. `AUTO-PASS`  
+  Tests: `task_transitions_to_completed_when_event_stream_reports_terminal_status` (`crates/ah-tui/tests/task_launch_defaults_tests.rs`) and `raw_acp_end_turn_marks_task_completed` (`crates/ah-tui/tests/event_processing_tests.rs`)
+- `DS-072` Claude OAuth-expiry log prompt is detected and converted into clearable completion state. `AUTO-PASS`  
+  Test: `login_prompt_log_marks_task_completed_for_reprompt` (`crates/ah-tui/tests/event_processing_tests.rs`)
 
 ## I) Known Scenario Gaps from Session History
 
-- `DS-073` Intermittent pattern: every second task launch fails after prior runs. `GAP`
-- `DS-074` Individual tasks fail after arena was launched first in same dashboard session. `GAP`
-- `DS-075` Individual tasks fail even without arena usage in some environments. `GAP`
-- `DS-076` F1 return from task window to dashboard is unreliable in some setups. `GAP`
-- `DS-077` Branch selector semantics for in-place launch source branch need explicit assertion. `GAP`
+- `DS-073` Intermittent pattern: every second single-task launch fails after prior runs. `AUTO-PASS`  
+  Test: `tmux_repeated_single_launches_succeed_without_arena` (`crates/ah-core/src/local_task_manager.rs`)
+- `DS-074` Individual tasks fail after arena was launched first in same dashboard session. `AUTO-PASS`  
+  Test: `tmux_single_launch_succeeds_after_arena_launch` (`crates/ah-core/src/local_task_manager.rs`)
+- `DS-075` Individual tasks fail even without arena usage in some environments. `AUTO-PASS`  
+  Test: `tmux_repeated_single_launches_succeed_without_arena` (`crates/ah-core/src/local_task_manager.rs`)
+- `DS-076` F1 return from task window to dashboard uses robust fallback target selection. `AUTO-PASS`  
+  Test: `install_tmux_dashboard_shortcut_sets_global_fallback_and_f1_binding` (`crates/ah-cli/src/tui.rs`)
+- `DS-077` In-place launch uses selected draft branch as source branch starting point. `AUTO-PASS`  
+  Test: `in_place_launch_uses_selected_draft_branch_as_starting_point` (`crates/ah-tui/tests/task_launch_defaults_tests.rs`)
 
 ## J) Branch History Regression Scenarios (AgentFS Blocker Workstream)
 

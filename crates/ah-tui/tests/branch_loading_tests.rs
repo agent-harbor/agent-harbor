@@ -44,10 +44,7 @@ impl RecordingBranchesEnumerator {
 #[async_trait::async_trait]
 impl BranchesEnumerator for RecordingBranchesEnumerator {
     async fn list_branches(&self, repository_id: &str) -> Vec<Branch> {
-        self.calls
-            .lock()
-            .expect("lock branch calls")
-            .push(repository_id.to_string());
+        self.calls.lock().expect("lock branch calls").push(repository_id.to_string());
         self.branches
             .iter()
             .cloned()
@@ -81,15 +78,18 @@ async fn start_background_loading_loads_branches_for_current_repository() {
             "test-workflow".to_string(),
             "another-workflow".to_string(),
         ]));
-    let workspace_terms: Arc<dyn ah_core::WorkspaceTermsEnumerator> =
-        Arc::new(ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)));
+    let workspace_terms: Arc<dyn ah_core::WorkspaceTermsEnumerator> = Arc::new(
+        ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+    );
 
     let task_manager = Arc::new(MockRestClient::new());
-    let repositories_enumerator: Arc<dyn RepositoriesEnumerator> = Arc::new(EmptyRepositoriesEnumerator);
-    let branches_enumerator: Arc<dyn BranchesEnumerator> = Arc::new(RecordingBranchesEnumerator::new(
-        Arc::clone(&calls),
-        vec!["main".to_string(), "feature/test".to_string()],
-    ));
+    let repositories_enumerator: Arc<dyn RepositoriesEnumerator> =
+        Arc::new(EmptyRepositoriesEnumerator);
+    let branches_enumerator: Arc<dyn BranchesEnumerator> =
+        Arc::new(RecordingBranchesEnumerator::new(
+            Arc::clone(&calls),
+            vec!["main".to_string(), "feature/test".to_string()],
+        ));
     let agents_enumerator: Arc<dyn ah_core::AgentsEnumerator> =
         Arc::new(ah_core::agent_catalog::MockAgentsEnumerator::new(
             ah_core::agent_catalog::RemoteAgentCatalog::default_catalog(),
@@ -113,11 +113,8 @@ async fn start_background_loading_loads_branches_for_current_repository() {
         ui_tx,
     );
 
-    let expected_repository = vm
-        .draft_cards
-        .first()
-        .map(|card| card.repository.clone())
-        .unwrap_or_default();
+    let expected_repository =
+        vm.draft_cards.first().map(|card| card.repository.clone()).unwrap_or_default();
     writeln!(log, "expected repository: {}", expected_repository).ok();
 
     vm.start_background_loading();

@@ -12,7 +12,7 @@ This document defines the minimum UX and default behaviors required for the
 `ah tui dashboard` screen to be productive:
 
 - A larger dashboard grid that supports up to 2 rows x 3 columns where terminal width allows
-- A clear “needs follow-up prompt” (Ready) visual cue for paused tasks
+- A clear “needs follow-up prompt” completion cue for tasks that end waiting on reprompt/login
 - Human-meaningful task names on cards (no task-id in compact view)
 - A safe default Codex model selection that works with ChatGPT-account Codex sessions
 - Auto-refreshing agent catalogs so newly published models appear without restarting
@@ -47,15 +47,17 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 
 ### R2: “Needs follow-up prompt” visual cue
 
-- A task that is paused and awaiting the next user prompt MUST be visually distinct from
-  running and completed tasks.
+- A task that reaches a provider “waiting for user input/reprompt/login” state MUST transition
+  to a completed card state (`Completed` + `Clear`) even when no explicit terminal status arrives.
+- The resulting card MUST be visually distinct from running tasks.
 - The cue MUST be visible without opening a details modal.
-- Recommended cue: bell icon + accent border/background highlight.
+- Recommended cue: done icon + success (green) border/title/status styling.
 
 ### R3: Task names (no task-id on compact cards)
 
 - Compact task cards MUST NOT show the task id.
 - The card title SHOULD derive from an informative one-line summary of activity/prompt text rather than blindly using the first sentence.
+- Title summarization SHOULD prefer actionable task statements over meta/status chatter.
 - Arena and multi-agent tasks MAY add a lightweight prefix to the title to aid scanning.
 
 ### R4: Default model selection (non-arena by default)
@@ -82,6 +84,8 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
   - a documented workflow for entering tmux copy-mode without losing the dashboard state.
   - Proposed toggle (implemented): press `F2` to toggle dashboard mouse capture on/off
     (off relinquishes mouse events back to tmux for scrollback + selection).
+- Opening a task window from the dashboard SHOULD automatically suspend dashboard mouse input so
+  tmux receives wheel/click control in the focused task pane/window.
 
 ### R6: Mouse interaction responsiveness
 
@@ -108,6 +112,8 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 ### R10: Task state transitions and tmux cleanup hygiene
 
 - Tasks MUST transition from `Running` to terminal card type (`Completed`/`Failed`/etc.) when terminal status events arrive.
+- Tasks that emit login/reprompt-wait logs (or raw ACP `end_turn`) MUST transition to `Completed`
+  so cards switch from `Stop` to `Clear` without requiring an error path.
 - If event streams close unexpectedly without terminal status, tasks MUST move to a terminal failure state instead of appearing indefinitely running.
 - Stop action MUST send an interrupt (Ctrl+C) only; it must not hard-terminate sessions.
 - Clear action MUST force-terminate task sessions/windows and remove the card.

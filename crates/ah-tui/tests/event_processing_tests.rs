@@ -800,9 +800,9 @@ mod event_processing_tests {
     }
 
     #[test]
-    fn login_prompt_log_marks_task_as_waiting_for_input() {
+    fn login_prompt_log_marks_task_completed_for_reprompt() {
         let (mut log, log_path) =
-            common::create_test_log("login_prompt_log_marks_task_as_waiting_for_input");
+            common::create_test_log("login_prompt_log_marks_task_completed_for_reprompt");
         let mut vm = create_test_view_model_with_active_task();
 
         let login_prompt_event = SessionEvent::Log {
@@ -826,27 +826,27 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Paused,
-            "expected OAuth login prompt to mark task as waiting for input (log: {})",
+            TaskState::Completed,
+            "expected OAuth login prompt to complete the task for reprompt handling (log: {})",
             log_hint
         );
         assert_eq!(
             card_guard.metadata.state,
-            TaskState::Paused,
-            "expected metadata state to match paused reprompt state (log: {})",
+            TaskState::Completed,
+            "expected metadata state to match completed reprompt state (log: {})",
             log_hint
         );
         assert!(
-            matches!(card_guard.card_type, TaskCardType::Active { .. }),
-            "paused reprompt state should remain an active card (log: {})",
+            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
+            "completed reprompt state should render as a completed card (log: {})",
             log_hint
         );
     }
 
     #[test]
-    fn codex_login_prompt_log_marks_task_as_waiting_for_input() {
+    fn codex_login_prompt_log_marks_task_completed_for_reprompt() {
         let (mut log, log_path) =
-            common::create_test_log("codex_login_prompt_log_marks_task_as_waiting_for_input");
+            common::create_test_log("codex_login_prompt_log_marks_task_completed_for_reprompt");
         let mut vm = create_test_view_model_with_active_task();
 
         let login_prompt_event = SessionEvent::Log {
@@ -870,14 +870,19 @@ mod event_processing_tests {
 
         assert_eq!(
             card_guard.task.state,
-            TaskState::Paused,
-            "expected Codex login prompt to mark task as waiting for input (log: {})",
+            TaskState::Completed,
+            "expected Codex login prompt to complete the task for reprompt handling (log: {})",
             log_hint
         );
         assert_eq!(
             card_guard.metadata.state,
-            TaskState::Paused,
-            "expected metadata state to match paused reprompt state (log: {})",
+            TaskState::Completed,
+            "expected metadata state to match completed reprompt state (log: {})",
+            log_hint
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
+            "completed reprompt state should render as a completed card (log: {})",
             log_hint
         );
     }
@@ -1000,6 +1005,100 @@ mod event_processing_tests {
             matches!(card_guard.card_type, TaskCardType::Completed { .. }),
             "expected completed card type; log={}",
             common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    #[test]
+    fn raw_acp_end_turn_marks_task_completed() {
+        let (mut log, log_path) = common::create_test_log("raw_acp_end_turn_marks_task_completed");
+        let mut vm = create_test_view_model_with_active_task();
+
+        let raw_event = SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "test_task_1",
+                    "update": {
+                        "stopReason": "end_turn"
+                    }
+                }
+            })
+            .to_string(),
+            method: Some("session/update".to_string()),
+            session_id: Some("test_task_1".to_string()),
+            ts: Utc::now(),
+        };
+        vm.process_task_event("test_task_1", raw_event);
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Completed,
+            "expected end_turn raw ACP message to mark task complete (log: {log_hint})"
+        );
+        assert_eq!(
+            card_guard.metadata.state,
+            TaskState::Completed,
+            "expected metadata state to track completed transition (log: {log_hint})"
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
+            "expected completed card type after end_turn (log: {log_hint})"
+        );
+    }
+
+    #[test]
+    fn raw_acp_non_terminal_stop_reason_keeps_task_running() {
+        let (mut log, log_path) =
+            common::create_test_log("raw_acp_non_terminal_stop_reason_keeps_task_running");
+        let mut vm = create_test_view_model_with_active_task();
+
+        let raw_event = SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "test_task_1",
+                    "update": {
+                        "stopReason": "max_tokens"
+                    }
+                }
+            })
+            .to_string(),
+            method: Some("session/update".to_string()),
+            session_id: Some("test_task_1".to_string()),
+            ts: Utc::now(),
+        };
+        vm.process_task_event("test_task_1", raw_event);
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Running,
+            "non-terminal stopReason should not complete task (log: {log_hint})"
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Active { .. }),
+            "task should remain active for non-terminal stopReason (log: {log_hint})"
         );
     }
 }

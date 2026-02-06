@@ -54,7 +54,10 @@ fn normalize_model_id_for_launch(model_id: &str) -> &str {
     // a slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions
     // reject these model ids, so we normalize to the base id at launch time.
     if base.starts_with("gpt-")
-        && matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh")
+        && matches!(
+            suffix,
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+        )
     {
         return base;
     }

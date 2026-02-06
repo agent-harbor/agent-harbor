@@ -242,7 +242,10 @@ fn dashboard_keeps_new_task_visible_until_task_grid_scrolls() {
     vm.scroll_offset = 0;
 
     assert!(vm.navigate_down_hierarchy(), "expected Draft -> FilterBar");
-    assert!(vm.navigate_down_hierarchy(), "expected FilterBar -> ExistingTask");
+    assert!(
+        vm.navigate_down_hierarchy(),
+        "expected FilterBar -> ExistingTask"
+    );
     assert_eq!(vm.focus_element, DashboardFocusState::ExistingTask(0));
 
     let top_ascii = render_dashboard(&mut vm, 80, 24, &theme);
@@ -271,17 +274,17 @@ fn dashboard_keeps_new_task_visible_until_task_grid_scrolls() {
 }
 
 #[test]
-fn test_dashboard_paused_task_has_ready_visual_cue() {
-    let (mut log, log_path) = common::create_test_log("dashboard_ready_visual_cue");
+fn test_dashboard_completed_task_has_done_visual_cue() {
+    let (mut log, log_path) = common::create_test_log("dashboard_done_visual_cue");
     let settings = make_settings();
     settings.bind(move || {
         let theme = Theme::default();
         let mut vm = common::build_view_model();
 
         vm.task_cards = vec![
-            Arc::new(Mutex::new(make_task_vm(0, TaskState::Paused))),
+            Arc::new(Mutex::new(make_task_vm(0, TaskState::Completed))),
             Arc::new(Mutex::new(make_task_vm(1, TaskState::Running))),
-            Arc::new(Mutex::new(make_task_vm(2, TaskState::Paused))),
+            Arc::new(Mutex::new(make_task_vm(2, TaskState::Completed))),
         ];
 
         vm.change_focus(DashboardFocusState::ExistingTask(0));
@@ -300,50 +303,53 @@ fn test_dashboard_paused_task_has_ready_visual_cue() {
 }
 
 #[test]
-fn paused_task_reprompt_uses_success_color() {
-    let (mut log, log_path) = common::create_test_log("dashboard_reprompt_uses_success_color");
+fn completed_task_uses_success_color() {
+    let (mut log, log_path) = common::create_test_log("dashboard_completed_uses_success_color");
     let theme = Theme::default();
     let mut vm = common::build_view_model();
 
-    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Paused)))];
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Completed)))];
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
-    let mut reprompt_position = None;
+    let mut completion_icon_position = None;
     for y in 0..buffer.area().height {
         for x in 0..buffer.area().width {
             let symbol = buffer.cell((x, y)).expect("cell").symbol();
-            if symbol.contains('🔔') {
-                reprompt_position = Some((x, y));
+            if symbol.contains('✓') {
+                completion_icon_position = Some((x, y));
                 break;
             }
         }
-        if reprompt_position.is_some() {
+        if completion_icon_position.is_some() {
             break;
         }
     }
 
-    let _ = writeln!(log, "reprompt_position={:?}", reprompt_position);
+    let _ = writeln!(log, "completion_icon_position={:?}", completion_icon_position);
     let log_hint = common::format_log_hint(&log_path, &mut log);
-    let (x, y) = reprompt_position
-        .unwrap_or_else(|| panic!("expected paused task icon in rendered card (log: {})", log_hint));
+    let (x, y) = completion_icon_position.unwrap_or_else(|| {
+        panic!(
+            "expected completed task icon in rendered card (log: {})",
+            log_hint
+        )
+    });
     let style = buffer.cell((x, y)).expect("cell").style();
     assert_eq!(
         style.fg,
         Some(theme.success),
-        "expected paused task icon to use success color for reprompt cue (log: {})",
+        "expected completed task icon to use success color (log: {})",
         log_hint
     );
 }
 
 #[test]
-fn paused_task_reprompt_renders_clear_action() {
-    let (mut log, log_path) =
-        common::create_test_log("paused_task_reprompt_renders_clear_action");
+fn completed_task_renders_clear_action() {
+    let (mut log, log_path) = common::create_test_log("completed_task_renders_clear_action");
     let theme = Theme::default();
     let mut vm = common::build_view_model();
 
-    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Paused)))];
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Completed)))];
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let rendered = render_dashboard(&mut vm, 80, 24, &theme);
@@ -352,12 +358,12 @@ fn paused_task_reprompt_renders_clear_action() {
 
     assert!(
         rendered.contains("Clear"),
-        "expected paused reprompt card to offer Clear action (log: {})",
+        "expected completed card to offer Clear action (log: {})",
         log_hint
     );
     assert!(
         !rendered.contains("Stop"),
-        "paused reprompt card should no longer show Stop action (log: {})",
+        "completed card should no longer show Stop action (log: {})",
         log_hint
     );
 }

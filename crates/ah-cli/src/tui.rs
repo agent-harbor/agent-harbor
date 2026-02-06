@@ -1363,12 +1363,45 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for TripleClick1Pane");
         }
 
+        // Trackpads often emit rapid WheelUp/WheelDown sequences. To make scrolling reliable in
+        // agent panes, enter copy-mode on first WheelUp and immediately replay the wheel event,
+        // then keep replaying wheel events while copy-mode is active.
         let status = std::process::Command::new("tmux")
-            .args(["bind-key", "-T", "root", "WheelUpPane", "copy-mode", "-e"])
+            .args([
+                "bind-key",
+                "-T",
+                "root",
+                "WheelUpPane",
+                "if-shell",
+                "-F",
+                "#{pane_in_mode}",
+                "send-keys -M",
+                "select-pane -t =; copy-mode -e; send-keys -M",
+            ])
             .status()
             .context("Failed to bind tmux WheelUpPane")?;
         if !status.success() {
             anyhow::bail!("tmux bind-key failed for WheelUpPane");
+        }
+
+        // While copy-mode is active, replay WheelDown into tmux copy-mode scrolling. Outside
+        // copy-mode, keep wheel-down as pane focus only (no forwarding into in-pane TUIs).
+        let status = std::process::Command::new("tmux")
+            .args([
+                "bind-key",
+                "-T",
+                "root",
+                "WheelDownPane",
+                "if-shell",
+                "-F",
+                "#{pane_in_mode}",
+                "send-keys -M",
+                "select-pane -t =",
+            ])
+            .status()
+            .context("Failed to bind tmux WheelDownPane")?;
+        if !status.success() {
+            anyhow::bail!("tmux bind-key failed for WheelDownPane");
         }
 
         Ok(())
@@ -1843,6 +1876,14 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             tmux_log.contains("show-options -gv @ah_dashboard_window"),
             "expected global option fallback in F1 binding (log: {log_hint})"
         );
+        assert!(
+            tmux_log.contains("list-windows -a -F '#S:#I:#W'"),
+            "expected F1 binding fallback to dashboard window-name scan (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("select-window -t \"$target\""),
+            "expected F1 binding to select computed dashboard target (log: {log_hint})"
+        );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
@@ -1873,8 +1914,20 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             "expected drag binding to stay in tmux copy-mode (log: {log_hint})"
         );
         assert!(
-            !tmux_log.contains("send-keys -M"),
-            "mouse bindings must not forward pane clicks to in-pane TUIs (log: {log_hint})"
+            tmux_log.contains(
+                "bind-key -T root WheelUpPane if-shell -F #{pane_in_mode} send-keys -M select-pane -t =; copy-mode -e; send-keys -M"
+            ),
+            "expected wheel-up binding to enter/replay tmux copy-mode scrolling (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains(
+                "bind-key -T root WheelDownPane if-shell -F #{pane_in_mode} send-keys -M select-pane -t ="
+            ),
+            "expected wheel-down binding to keep scrolling in tmux copy-mode only (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("MouseDown1Pane select-pane -t = send-keys -M"),
+            "click-to-focus binding must not forward clicks into in-pane TUIs (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);

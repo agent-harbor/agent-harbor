@@ -310,10 +310,7 @@ impl TuiAcpSession {
     /// This sends an ACP `session/set_model` request. Not all agents implement this
     /// method; callers may want to treat failures as non-fatal.
     pub async fn set_model(&mut self, model_id: &str) -> Result<()> {
-        self.inner
-            .set_model(model_id)
-            .await
-            .context("Failed to set model for agent")
+        self.inner.set_model(model_id).await.context("Failed to set model for agent")
     }
 
     /// Poll for the next event from the session.

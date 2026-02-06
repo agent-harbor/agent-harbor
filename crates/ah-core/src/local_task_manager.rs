@@ -3485,6 +3485,202 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tmux_repeated_single_launches_succeed_without_arena() {
+        let mut log = TestLog::new("tmux_repeated_single_launches_succeed_without_arena");
+
+        #[derive(Clone, Debug, Default)]
+        struct State {
+            next_window: usize,
+            open_window_titles: Vec<String>,
+            split_targets: Vec<String>,
+            panes_by_window: std::collections::HashMap<String, Vec<String>>,
+            window_titles: std::collections::HashMap<String, String>,
+        }
+
+        #[derive(Clone, Default)]
+        struct RepeatMux {
+            state: std::sync::Arc<std::sync::Mutex<State>>,
+        }
+
+        impl RepeatMux {
+            fn snapshot(&self) -> State {
+                self.state.lock().expect("state lock").clone()
+            }
+        }
+
+        impl Multiplexer for RepeatMux {
+            fn id(&self) -> &'static str {
+                "tmux"
+            }
+
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            fn version(&self) -> Option<String> {
+                Some("tmux-test".to_string())
+            }
+
+            fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
+                let mut state = self.state.lock().expect("state lock");
+                state.next_window += 1;
+                let window_id = format!("sess:{}", state.next_window);
+                let title = opts.title.unwrap_or("").to_string();
+                state.open_window_titles.push(title.clone());
+                state.window_titles.insert(window_id.clone(), title);
+                state
+                    .panes_by_window
+                    .insert(window_id.clone(), vec![format!("{}.0", window_id)]);
+                Ok(window_id)
+            }
+
+            fn split_pane(
+                &self,
+                window: Option<&WindowId>,
+                target: Option<&PaneId>,
+                _dir: SplitDirection,
+                _percent: Option<u8>,
+                _opts: &CommandOptions,
+                _initial_cmd: Option<&str>,
+            ) -> Result<PaneId, MuxError> {
+                let mut state = self.state.lock().expect("state lock");
+                let target_spec = target
+                    .cloned()
+                    .or_else(|| window.cloned())
+                    .ok_or_else(|| MuxError::CommandFailed("missing split target".to_string()))?;
+                state.split_targets.push(target_spec.clone());
+
+                let window_id = target_spec
+                    .split_once('.')
+                    .map(|(left, _)| left.to_string())
+                    .unwrap_or(target_spec.clone());
+                let panes = state.panes_by_window.get_mut(&window_id).ok_or_else(|| {
+                    MuxError::CommandFailed(format!("unknown window: {}", window_id))
+                })?;
+
+                let new_pane = format!("{}.{}", window_id, panes.len());
+                panes.push(new_pane.clone());
+                Ok(new_pane)
+            }
+
+            fn run_command(
+                &self,
+                _pane: &PaneId,
+                _cmd: &str,
+                _opts: &CommandOptions,
+            ) -> Result<(), MuxError> {
+                Ok(())
+            }
+
+            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
+                Ok(())
+            }
+
+            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
+                Ok(())
+            }
+
+            fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
+                let state = self.state.lock().expect("state lock");
+                let mut windows = state
+                    .window_titles
+                    .iter()
+                    .filter_map(|(window_id, title)| match title_substr {
+                        Some(substr) if !title.contains(substr) => None,
+                        _ => Some(window_id.clone()),
+                    })
+                    .collect::<Vec<_>>();
+                windows.sort();
+                Ok(windows)
+            }
+
+            fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
+                let window_id = window
+                    .split_once('.')
+                    .map(|(left, _)| left.to_string())
+                    .unwrap_or_else(|| window.clone());
+                let state = self.state.lock().expect("state lock");
+                Ok(state.panes_by_window.get(&window_id).cloned().unwrap_or_default())
+            }
+        }
+
+        let mux = RepeatMux::default();
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                mcp_config_path: None,
+                recording_disabled: false,
+            },
+            mux.clone(),
+            None,
+        )
+        .expect("create local task manager");
+
+        let cwd = std::env::current_dir().expect("current_dir");
+        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
+            repository: cwd.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+        };
+
+        for index in 0..6 {
+            let params = crate::task_manager::TaskLaunchParams::builder()
+                .starting_point(starting_point.clone())
+                .working_copy_mode(crate::WorkingCopyMode::InPlace)
+                .description(format!("single launch {}", index))
+                .agents(vec![AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-5.2-codex".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                }])
+                .agent_type(AgentSoftware::Codex)
+                .split_mode(ah_mux_core::SplitMode::None)
+                .focus(false)
+                .record(false)
+                .task_id(format!("single-seq-{}", index))
+                .build()
+                .expect("build single params");
+
+            let result = manager.launch_task(params).await;
+            let _ = writeln!(log.file, "launch[{index}] -> {result:?}");
+            match result {
+                crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+                    assert_eq!(
+                        session_ids.len(),
+                        1,
+                        "single launch should produce one session"
+                    );
+                }
+                crate::task_manager::TaskLaunchResult::Failure { error } => {
+                    panic!("repeated single launch {index} failed unexpectedly: {error}");
+                }
+            }
+        }
+
+        let snapshot = mux.snapshot();
+        let _ = writeln!(log.file, "snapshot: {snapshot:#?}");
+        assert!(
+            snapshot
+                .open_window_titles
+                .iter()
+                .any(|title| title == super::TMUX_TASKS_WINDOW_TITLE),
+            "repeated single launches should create/reuse the shared ah-tasks window"
+        );
+        assert!(
+            snapshot
+                .split_targets
+                .iter()
+                .all(|target| !target.contains('.')),
+            "single launches should split by window target (not pane target) to avoid stale-pane every-second failures"
+        );
+    }
+
+    #[tokio::test]
     async fn arena_like_launch_fails_when_second_session_does_not_start() {
         let mut log = TestLog::new("arena_like_launch_fails_when_second_session_does_not_start");
 

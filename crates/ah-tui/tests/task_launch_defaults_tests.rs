@@ -351,6 +351,106 @@ async fn default_launch_options_request_interactive_execution() {
 }
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn in_place_launch_uses_selected_draft_branch_as_starting_point() {
+    let (mut log, log_path) = common::create_test_log(
+        "in_place_launch_uses_selected_draft_branch_as_starting_point",
+    );
+
+    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<TaskLaunchParams>();
+    let task_manager: Arc<dyn TaskManager> = Arc::new(CapturingLaunchTaskManager::new(launch_tx));
+    let mut vm = build_view_model_with_task_manager(task_manager);
+
+    let repo = std::env::current_dir().expect("current_dir").to_string_lossy().to_string();
+    let selected_branch = "feature/in-place-branch";
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5.2-codex".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+    };
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card exists");
+    card.repository = repo.clone();
+    card.branch = selected_branch.to_string();
+    card.selected_agents = vec![agent];
+    card.description
+        .insert_str("Verify selected branch semantics for in-place launch");
+
+    let launched = vm.launch_task(
+        0,
+        ah_core::SplitMode::None,
+        false,
+        None,
+        Some(ah_core::WorkingCopyMode::InPlace),
+        Some(
+            ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions::from_settings(
+                &vm.settings,
+            ),
+        ),
+    );
+    assert!(
+        launched,
+        "expected launch to validate (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    let captured = timeout(Duration::from_secs(2), launch_rx.recv())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timeout waiting for TaskLaunchParams (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "TaskLaunchParams channel closed unexpectedly (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        });
+
+    writeln!(
+        log,
+        "captured_starting_point={:?}, working_copy_mode={:?}",
+        captured.starting_point(),
+        captured.working_copy_mode()
+    )
+    .expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    match captured.starting_point() {
+        ah_core::task_manager::StartingPoint::RepositoryBranch { repository, branch } => {
+            assert_eq!(
+                repository, &repo,
+                "expected launch repository to match selected draft repository (log: {log_hint})"
+            );
+            assert_eq!(
+                branch, selected_branch,
+                "expected in-place launch to use selected draft branch (log: {log_hint})"
+            );
+        }
+        other => {
+            panic!(
+                "expected RepositoryBranch starting point, got {:?} (log: {})",
+                other, log_hint
+            );
+        }
+    }
+
+    assert_eq!(
+        *captured.working_copy_mode(),
+        ah_core::WorkingCopyMode::InPlace,
+        "expected explicit in-place launch mode (log: {log_hint})"
+    );
+}
+
+#[tokio::test]
 async fn task_marks_failed_when_event_stream_closes_without_terminal_status() {
     let (mut log, log_path) = common::create_test_log("task_marks_failed_when_event_stream_closes");
 
