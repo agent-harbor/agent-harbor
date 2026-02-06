@@ -1,65 +1,86 @@
 # TUI Linux Handoff (tmux workflow)
 
-**Last Updated**: January 7, 2026  
+**Last Updated**: February 6, 2026  
 **Branch**: `tui-linux-dashboard`  
-**Tests**: `just test-rust`, `just lint-rust`, `just ci-lint` green on this branch
+**Validation baseline**: New/updated targeted tests are passing; run full suite before next handoff (`just test-rust`, `just lint-rust`, `prek run`).
 
-## Current tmux UX (intended)
+## What is complete in this branch
 
-- Dashboard runs in its own tmux window named `agent-harbor`.
-- All launched tasks run in a shared `ah-tasks` tmux window:
-  - Each task session is a tmux pane.
-  - Multi-agent tasks add more panes in the same window.
-- `F1` jumps back to the dashboard window.
-- From the dashboard, focusing a task selects the matching tmux pane (pane titles are tagged
-  `ah-task-<task_id>`).
-- Stop buttons send Ctrl-C into the recorder PTY; failures are surfaced in the dashboard status bar.
+- Dashboard grid behavior:
+  - 2 rows x up to 3 columns where width permits.
+  - Fallback to 2 columns on narrower terminals.
+  - Draft card stays visible until row scroll is actually needed.
+- Draft input + click context hardening:
+  - `Ctrl+J` aliases `Shift+Enter` for multiline task text in terminals that drop Shift on Enter.
+  - Draft-only mouse actions (repo/branch/model/launch-options/launch/arena toggle) are ignored when focus is on existing task cards.
+- Task titles:
+  - Card titles now use a one-line heuristic summary (skips generic openers and strips markdown/list prefixes).
+- Repository selector UX:
+  - Typed path prefixes and directory-level input now show child directory suggestions.
+  - Suggestions intentionally filter out files.
+- Task lifecycle/tmux cleanup hardening:
+  - Added regression coverage for Running -> Completed transitions when terminal status events arrive.
+  - Added regression coverage for closed event streams falling back to Failed.
+  - Clearing tasks now cleans AH windows via name matching and pane metadata tags.
+  - Clearing last task and exiting dashboard now also kills `ah-task-*` tmux sessions.
 
-## Implementation notes
+## Known open issues (needs live manual reproduction)
 
-### PATH injection (fixes "os error 2")
+1. Claude OAuth/login flow:
 
-- `ah-mux-core`: `WindowOptions`/`CommandOptions` support per-pane env injection.
-- `ah-mux` tmux backend uses `-e KEY=VALUE` on `new-window` / `split-window`.
-- `ah-tui-multiplexer`: threads env through `LayoutConfig` into all pane operations.
-- `ah-core`: captures `PATH` and injects it into task layouts.
-- `ah-cli`: injects `PATH` when creating the initial tmux dashboard window.
+- Some Claude launches still fail with OAuth expiry (`Please run /login`) despite local login state.
+- Need explicit UX decision: surface as actionable auth status in card, and/or add auth refresh guidance in dashboard status line.
 
-### Blank-line background fix (BCE / TERM)
+2. Live successful runs occasionally staying "Running":
 
-- Symptom: in some tmux panes (notably Codex), fully blank lines render with a black background
-  while adjacent text lines are grey.
-- Hypothesis: some TUIs depend on background-color erase (BCE) semantics, but tmux panes default
-  to `TERM=tmux-256color` which may not advertise BCE.
-- Mitigation: when launching agents in tmux, wrap the command with
-  `env TERM=screen-256color-bce ...` (only if that TERM entry exists).
-- Code: `crates/ah-core/src/local_task_manager.rs`
+- Synthetic event-stream completion tests pass.
+- In real runs, some GPT/Codex tasks reportedly remain Running and never flip to Completed/Clear.
+- Need instrumentation around incoming `SessionEvent::Status` and any provider-specific terminal-state mapping gaps.
 
-### tmux windowing
+## Repro + debug checklist for next agent
 
-- `GenericLocalTaskManager` uses a shared `ah-tasks` window for tmux (never splits the dashboard
-  window).
-- Best-effort disables tmux automatic renaming for both dashboard and tasks windows.
-- Pane titles are set via `tmux select-pane -T` to make refocus reliable.
-
-## Operator tips
-
-- Switch between agent panes with normal tmux keys: `prefix o`, `prefix <arrow>`, `prefix ;`,
-  `prefix q`.
-- Don’t use `EscEsc` as “back to dashboard” (it exits the dashboard TUI); use `F1`.
-
-## Quick verification
+- tmux hygiene inspection:
 
 ```bash
-tmux list-windows -a -F "#S:#I:#W" | rg 'agent-harbor|ah-tasks'
-tmux list-panes -a -F "#{pane_id}\t#{session_name}:#{window_index}\t#{pane_title}\t#{pane_start_command}" | rg 'ah-task-'
+tmux list-sessions -F '#S'
+tmux list-windows -a -F '#S:#I:#W'
+tmux list-panes -a -F '#{session_name}:#{window_index}\t#{pane_title}\t#{@ah_task_id}\t#{@ah_session_id}'
 ```
 
-## Key files
+- Focused targeted regressions:
 
-- `crates/ah-cli/src/tui.rs`
-- `crates/ah-core/src/local_task_manager.rs`
+```bash
+just test-rust-single ctrl_j_alias_inserts_newline_without_launching
+just test-rust-single draft_modal_mouse_actions_are_ignored_when_existing_task_is_focused
+just test-rust-single repository_modal_suggests_directories_for_typed_path_prefix
+just test-rust-single repository_modal_lists_child_directories_when_typing_directory_level
+just test-rust-single task_transitions_to_completed_when_event_stream_reports_terminal_status
+just test-rust-single delete_current_task_kills_window_discovered_from_pane_metadata
+just test-rust-single delete_current_task_kills_ah_task_sessions_when_last_task_removed
+```
+
+- Full branch validation before commit:
+
+```bash
+just test-rust
+just lint-rust
+prek run
+```
+
+## Suggested continuation plan
+
+1. Add temporary debug logging around task status event ingestion and task-card state transitions in `ViewModel` for live runs.
+2. Reproduce one successful Codex run that remains Running; capture event trace and identify missing terminal transition.
+3. Reproduce Claude expired-token flow and decide expected UX (inline card state, status bar message, retry/login affordance).
+4. Add regression tests for any new event-mapping/auth-handling behavior.
+
+## Primary files touched in this phase
+
 - `crates/ah-tui/src/view_model/agents_selector_model.rs`
-- `crates/ah-mux-core/src/lib.rs`
-- `crates/ah-mux/src/tmux.rs`
-- `crates/ah-tui-multiplexer/src/lib.rs`
+- `crates/ah-tui/src/view_model/task_title.rs`
+- `crates/ah-tui/tests/prd_input_tests.rs`
+- `crates/ah-tui/tests/task_launch_defaults_tests.rs`
+- `crates/ah-tui/tests/repository_path_entry_tests.rs`
+- `crates/ah-tui/tests/dashboard_mouse_context_tests.rs`
+- `specs/Public/TUI-Dashboard-MVP.md`
+- `specs/Public/TUI-Dashboard-UX.status.org`

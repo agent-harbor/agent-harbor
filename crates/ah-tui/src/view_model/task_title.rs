@@ -8,14 +8,131 @@
 
 use ah_domain_types::task::TaskExecution;
 
+const MAX_TITLE_CHARS: usize = 96;
+
+fn trim_title_length(title: &str) -> String {
+    let mut out = String::new();
+    for ch in title.chars() {
+        if out.chars().count() >= MAX_TITLE_CHARS {
+            break;
+        }
+        out.push(ch);
+    }
+
+    if title.chars().count() > MAX_TITLE_CHARS {
+        out.truncate(out.trim_end().len());
+        out.push('…');
+    }
+
+    out
+}
+
+fn normalize_title_line(raw: &str) -> Option<String> {
+    let mut line = raw.trim();
+    if line.is_empty() {
+        return None;
+    }
+
+    // Strip simple markdown/list prefixes repeatedly.
+    loop {
+        let stripped = line.trim_start_matches(['-', '*', '+', '>', '#']);
+        if stripped.len() != line.len() {
+            line = stripped.trim_start();
+            continue;
+        }
+
+        let mut chars = line.chars();
+        if let Some(first) = chars.next() {
+            if first.is_ascii_digit() {
+                if let Some(rest) = line.split_once(". ") {
+                    line = rest.1.trim_start();
+                    continue;
+                }
+                if let Some(rest) = line.split_once(") ") {
+                    line = rest.1.trim_start();
+                    continue;
+                }
+            }
+        }
+
+        break;
+    }
+
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn title_line_score(line: &str) -> i32 {
+    let lc = line.to_ascii_lowercase();
+
+    let generic_starts = [
+        "hi",
+        "hello",
+        "thanks",
+        "thank you",
+        "quick question",
+        "question",
+        "help",
+        "need help",
+        "can you help",
+    ];
+    if generic_starts
+        .iter()
+        .any(|prefix| lc == *prefix || lc.starts_with(&format!("{prefix} ")))
+    {
+        return -100;
+    }
+
+    let mut score = 0i32;
+    let char_count = line.chars().count() as i32;
+    let word_count = line.split_whitespace().count() as i32;
+
+    score += char_count.min(120);
+    score += (word_count * 3).min(36);
+
+    if word_count <= 2 {
+        score -= 25;
+    }
+    if line.ends_with(':') {
+        score -= 15;
+    }
+
+    let action_terms = [
+        "fix",
+        "implement",
+        "add",
+        "update",
+        "refactor",
+        "debug",
+        "investigate",
+        "stabilize",
+        "improve",
+        "test",
+        "verify",
+    ];
+    if action_terms.iter().any(|term| lc.contains(term)) {
+        score += 20;
+    }
+
+    score
+}
+
 pub(crate) fn summarize_description(description: &str) -> Option<String> {
-    for line in description.lines() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+    let mut best_line: Option<String> = None;
+    let mut best_score = i32::MIN;
+    for line in description.lines().filter_map(normalize_title_line) {
+        let score = title_line_score(&line);
+        if score > best_score {
+            best_score = score;
+            best_line = Some(line);
         }
     }
-    None
+
+    best_line.map(|line| trim_title_length(&line))
 }
 
 fn first_non_empty_activity_line(activity: &[String]) -> Option<String> {
@@ -81,7 +198,9 @@ mod tests {
     use std::io::Write;
     use std::time::SystemTime;
 
-    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
+    use ah_domain_types::{
+        AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState,
+    };
 
     fn create_test_log(test_name: &str) -> (std::fs::File, std::path::PathBuf) {
         let mut dir = std::env::temp_dir();
@@ -90,7 +209,12 @@ mod tests {
 
         let timestamp =
             SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
-        let file_name = format!("{}_{}_{}.log", test_name, std::process::id(), timestamp.as_nanos());
+        let file_name = format!(
+            "{}_{}_{}.log",
+            test_name,
+            std::process::id(),
+            timestamp.as_nanos()
+        );
         dir.push(file_name);
         let file = std::fs::File::create(&dir).expect("create log file");
         (file, dir)
@@ -139,8 +263,7 @@ mod tests {
         let log_hint = format_log_hint(&log_path, &mut log);
 
         assert_eq!(
-            title,
-            "Implement user authentication",
+            title, "Implement user authentication",
             "expected first non-empty activity line as title (log: {})",
             log_hint
         );
@@ -158,6 +281,40 @@ mod tests {
             summary.as_deref(),
             Some("Fix flaky launcher retry path"),
             "expected first non-empty description line (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn test_summarize_description_skips_generic_openers() {
+        let (mut log, log_path) = create_test_log("summarize_description_skips_generic_openers");
+
+        let summary = summarize_description(
+            "Need help\nInvestigate tmux task cleanup on dashboard exit and add regression tests",
+        );
+        let _ = writeln!(log, "summary={summary:?}");
+        let log_hint = format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            summary.as_deref(),
+            Some("Investigate tmux task cleanup on dashboard exit and add regression tests"),
+            "expected informative line instead of generic opener (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn test_summarize_description_strips_markdown_prefixes() {
+        let (mut log, log_path) = create_test_log("summarize_description_strips_markdown_prefixes");
+
+        let summary = summarize_description("# TODO\n- Fix dashboard branch selector race");
+        let _ = writeln!(log, "summary={summary:?}");
+        let log_hint = format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            summary.as_deref(),
+            Some("Fix dashboard branch selector race"),
+            "expected markdown/list prefixes to be removed (log: {})",
             log_hint
         );
     }

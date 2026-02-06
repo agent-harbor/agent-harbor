@@ -30,7 +30,10 @@ struct CapturingLaunchTaskManager {
 impl CapturingLaunchTaskManager {
     fn new(launch_tx: mpsc::UnboundedSender<TaskLaunchParams>) -> Self {
         let (events_tx, _rx) = broadcast::channel(1);
-        Self { launch_tx, events_tx }
+        Self {
+            launch_tx,
+            events_tx,
+        }
     }
 }
 
@@ -49,7 +52,12 @@ impl TaskManager for CapturingLaunchTaskManager {
         self.events_tx.subscribe()
     }
 
-    async fn get_initial_tasks(&self) -> (Vec<ah_domain_types::TaskInfo>, Vec<ah_domain_types::TaskExecution>) {
+    async fn get_initial_tasks(
+        &self,
+    ) -> (
+        Vec<ah_domain_types::TaskInfo>,
+        Vec<ah_domain_types::TaskExecution>,
+    ) {
         (Vec::new(), Vec::new())
     }
 
@@ -97,7 +105,10 @@ impl TaskManager for ClosingEventsTaskManager {
 
     async fn get_initial_tasks(
         &self,
-    ) -> (Vec<ah_domain_types::TaskInfo>, Vec<ah_domain_types::TaskExecution>) {
+    ) -> (
+        Vec<ah_domain_types::TaskInfo>,
+        Vec<ah_domain_types::TaskExecution>,
+    ) {
         (Vec::new(), Vec::new())
     }
 
@@ -120,6 +131,78 @@ impl TaskManager for ClosingEventsTaskManager {
 
     fn description(&self) -> &str {
         "closing-events-task-manager"
+    }
+}
+
+#[derive(Debug)]
+struct CompletingEventsTaskManager {
+    events_tx: broadcast::Sender<SessionEvent>,
+}
+
+impl CompletingEventsTaskManager {
+    fn new() -> Self {
+        let (events_tx, _rx) = broadcast::channel(8);
+        Self { events_tx }
+    }
+}
+
+#[async_trait::async_trait]
+impl TaskManager for CompletingEventsTaskManager {
+    fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {}
+
+    async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult {
+        let session_id = params.task_id().to_string();
+        let tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = tx.send(SessionEvent::Status {
+                status: TaskState::Running,
+                ts: chrono::Utc::now(),
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = tx.send(SessionEvent::Status {
+                status: TaskState::Completed,
+                ts: chrono::Utc::now(),
+            });
+        });
+
+        TaskLaunchResult::Success {
+            session_ids: vec![session_id],
+        }
+    }
+
+    fn task_events_receiver(&self, _task_id: &str) -> broadcast::Receiver<SessionEvent> {
+        self.events_tx.subscribe()
+    }
+
+    async fn get_initial_tasks(
+        &self,
+    ) -> (
+        Vec<ah_domain_types::TaskInfo>,
+        Vec<ah_domain_types::TaskExecution>,
+    ) {
+        (Vec::new(), Vec::new())
+    }
+
+    async fn save_draft_task(
+        &self,
+        _draft_id: &str,
+        _description: &str,
+        _repository: &str,
+        _branch: &str,
+        _models: &[AgentChoice],
+    ) -> ah_core::task_manager::SaveDraftResult {
+        ah_core::task_manager::SaveDraftResult::Success
+    }
+
+    async fn stop_task(&self, _task_id: &str) -> TaskStopResult {
+        TaskStopResult::Failure {
+            error: "stop not supported in completing-events test".to_string(),
+        }
+    }
+
+    fn description(&self) -> &str {
+        "completing-events-task-manager"
     }
 }
 
@@ -183,10 +266,7 @@ async fn default_launch_options_request_interactive_execution() {
     let mut vm = build_view_model_with_task_manager(task_manager);
 
     // Ensure the draft card is launchable (valid repo path, non-empty branch/description, one agent).
-    let repo = std::env::current_dir()
-        .expect("current_dir")
-        .to_string_lossy()
-        .to_string();
+    let repo = std::env::current_dir().expect("current_dir").to_string_lossy().to_string();
     let agent = AgentChoice {
         agent: AgentSoftwareBuild {
             software: AgentSoftware::Claude,
@@ -272,16 +352,12 @@ async fn default_launch_options_request_interactive_execution() {
 
 #[tokio::test]
 async fn task_marks_failed_when_event_stream_closes_without_terminal_status() {
-    let (mut log, log_path) =
-        common::create_test_log("task_marks_failed_when_event_stream_closes");
+    let (mut log, log_path) = common::create_test_log("task_marks_failed_when_event_stream_closes");
 
     let task_manager: Arc<dyn TaskManager> = Arc::new(ClosingEventsTaskManager);
     let mut vm = build_view_model_with_task_manager(task_manager);
 
-    let repo = std::env::current_dir()
-        .expect("current_dir")
-        .to_string_lossy()
-        .to_string();
+    let repo = std::env::current_dir().expect("current_dir").to_string_lossy().to_string();
     let agent = AgentChoice {
         agent: AgentSoftwareBuild {
             software: AgentSoftware::Codex,
@@ -306,9 +382,11 @@ async fn task_marks_failed_when_event_stream_closes_without_terminal_status() {
         false,
         None,
         None,
-        Some(ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions::from_settings(
-            &vm.settings,
-        )),
+        Some(
+            ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions::from_settings(
+                &vm.settings,
+            ),
+        ),
     );
     assert!(
         launched,
@@ -324,11 +402,7 @@ async fn task_marks_failed_when_event_stream_closes_without_terminal_status() {
 
     timeout(Duration::from_secs(2), async {
         loop {
-            let state = vm.task_cards[0]
-                .lock()
-                .expect("task card lock")
-                .metadata
-                .state;
+            let state = vm.task_cards[0].lock().expect("task card lock").metadata.state;
             if state == TaskState::Failed {
                 break;
             }
@@ -343,16 +417,105 @@ async fn task_marks_failed_when_event_stream_closes_without_terminal_status() {
         )
     });
 
-    let final_state = vm.task_cards[0]
-        .lock()
-        .expect("task card lock")
-        .metadata
-        .state;
+    let final_state = vm.task_cards[0].lock().expect("task card lock").metadata.state;
     writeln!(log, "final_state={final_state:?}").expect("write log");
     assert_eq!(
         final_state,
         TaskState::Failed,
         "expected closed stream fallback to mark task failed (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+#[tokio::test]
+async fn task_transitions_to_completed_when_event_stream_reports_terminal_status() {
+    let (mut log, log_path) =
+        common::create_test_log("task_transitions_to_completed_from_event_stream");
+
+    let task_manager: Arc<dyn TaskManager> = Arc::new(CompletingEventsTaskManager::new());
+    let mut vm = build_view_model_with_task_manager(task_manager);
+
+    let repo = std::env::current_dir().expect("current_dir").to_string_lossy().to_string();
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5.2-codex".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+    };
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card exists");
+    card.repository = repo;
+    card.branch = "main".to_string();
+    card.selected_agents = vec![agent];
+    card.description.insert_str("Trigger completed stream regression");
+
+    let launched = vm.launch_task(
+        0,
+        ah_core::SplitMode::None,
+        false,
+        None,
+        None,
+        Some(
+            ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions::from_settings(
+                &vm.settings,
+            ),
+        ),
+    );
+    assert!(
+        launched,
+        "expected launch to validate (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        vm.task_cards.len(),
+        1,
+        "expected one launched task card (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let card = vm.task_cards[0].lock().expect("task card lock").clone();
+            if card.metadata.state == TaskState::Completed
+                && matches!(
+                    card.card_type,
+                    ah_tui::view_model::task_execution::TaskCardType::Completed { .. }
+                )
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for completed terminal state (log: {})",
+            common::format_log_hint(&log_path, &mut log)
+        )
+    });
+
+    let final_card = vm.task_cards[0].lock().expect("task card lock").clone();
+    writeln!(log, "final_state={:?}", final_card.metadata.state).expect("write log");
+    writeln!(log, "final_card_type={:?}", final_card.card_type).expect("write log");
+
+    assert_eq!(
+        final_card.metadata.state,
+        TaskState::Completed,
+        "expected event stream completion to mark task completed (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert!(
+        matches!(
+            final_card.card_type,
+            ah_tui::view_model::task_execution::TaskCardType::Completed { .. }
+        ),
+        "expected task card to transition to Completed card type (log: {})",
         common::format_log_hint(&log_path, &mut log)
     );
 }
