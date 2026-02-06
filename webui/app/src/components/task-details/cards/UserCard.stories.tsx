@@ -246,3 +246,48 @@ Third paragraph after double line break.
     timestamp: '10:33:00',
   },
 };
+
+/**
+ * With edit-to-branch enabled (M14).
+ * Shows the "Edit & Branch" button on hover.
+ */
+export const WithEditToBranch: Story = {
+  args: {
+    content: 'Please refactor the authentication module to use JWT tokens instead of sessions.',
+    inputType: 'text',
+    isConfirmed: true,
+    timestamp: '10:23:15',
+    onEditToBranch: (content: string) => alert(`Edit & Branch clicked with content: "${content}"`),
+    editToBranchEnabled: true,
+  },
+};
+
+/**
+ * Edit-to-branch disabled.
+ * No edit button shown even on hover.
+ */
+export const EditToBranchDisabled: Story = {
+  args: {
+    content: 'This message cannot be edited.',
+    inputType: 'text',
+    isConfirmed: true,
+    timestamp: '10:24:00',
+    onEditToBranch: () => {},
+    editToBranchEnabled: false,
+  },
+};
+
+/**
+ * Edit-to-branch on unconfirmed message.
+ * Button should not appear on unconfirmed messages.
+ */
+export const EditToBranchUnconfirmed: Story = {
+  args: {
+    content: 'This message is still being sent...',
+    inputType: 'text',
+    isConfirmed: false,
+    timestamp: '10:25:00',
+    onEditToBranch: () => {},
+    editToBranchEnabled: true,
+  },
+};

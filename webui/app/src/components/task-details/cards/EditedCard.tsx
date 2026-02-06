@@ -25,6 +25,7 @@
 import { createSignal, For, Show, type JSX } from 'solid-js';
 
 import { ActivityCard } from '../ActivityCard';
+import { FileIcon } from '~/components/common/FileIcon';
 
 // =============================================================================
 // Types
@@ -231,6 +232,7 @@ function DiffPreview(props: { content: string }): JSX.Element {
 
 /**
  * Single file entry display with path and diff stats.
+ * Uses FileIcon component for file type icons (M14).
  */
 function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element {
   const [isExpanded, setIsExpanded] = createSignal(false);
@@ -257,16 +259,13 @@ function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element
       >
         {/* Left side: icon, path, expand indicator */}
         <div class="flex items-center gap-2 min-w-0 flex-1">
-          {/* Edit icon */}
-          <span class="flex-shrink-0 text-green-400" aria-hidden="true">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"
-              />
-            </svg>
+          {/* File icon - using FileIcon component (M14) */}
+          <span
+            class="flex-shrink-0"
+            aria-hidden="true"
+            data-testid={`edited-file-icon-${props.index}`}
+          >
+            <FileIcon path={props.file.path} size="sm" />
           </span>
 
           {/* File path */}

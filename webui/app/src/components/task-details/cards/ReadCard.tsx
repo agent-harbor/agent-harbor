@@ -25,6 +25,7 @@
 import { For, Show, type JSX } from 'solid-js';
 
 import { ActivityCard } from '../ActivityCard';
+import { FileIcon } from '~/components/common/FileIcon';
 
 // =============================================================================
 // Types
@@ -156,6 +157,7 @@ function getFileTypeColor(path: string): string {
 
 /**
  * Single file entry display with path and line range.
+ * Uses FileIcon component for file type icons (M14).
  */
 function FileEntry(props: { file: ReadFileEntry; index: number }): JSX.Element {
   const directory = () => getDirectory(props.file.path);
@@ -174,19 +176,13 @@ function FileEntry(props: { file: ReadFileEntry; index: number }): JSX.Element {
       `}
       data-testid={`read-file-entry-${props.index}`}
     >
-      {/* File icon */}
+      {/* File icon - using FileIcon component (M14) */}
       <span
-        class="flex-shrink-0 text-blue-400 mt-0.5"
+        class="flex-shrink-0 mt-0.5"
         aria-hidden="true"
+        data-testid={`read-file-icon-${props.index}`}
       >
-        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            stroke-width="2"
-            d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-          />
-        </svg>
+        <FileIcon path={props.file.path} size="sm" />
       </span>
 
       {/* File path and line range */}
