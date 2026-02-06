@@ -19,6 +19,7 @@
 #   --dry-run           Show what would be done without making changes
 #   --no-color          Disable colored output
 #   --skip-verify       Skip verification after installation
+#   --with-gui, --gui   Also install the GUI package (agent-harbor-gui)
 #   -h, --help          Show this help message
 #
 # Supported Platforms:
@@ -56,6 +57,7 @@ HOMEBREW_TAP="blocksense-network/tap/agent-harbor"
 DRY_RUN="${DRY_RUN:-false}"
 NO_COLOR="${NO_COLOR:-false}"
 SKIP_VERIFY="${SKIP_VERIFY:-false}"
+WITH_GUI="${WITH_GUI:-false}"
 
 # Detected system information (populated by detect_os)
 OS=""
@@ -134,7 +136,11 @@ print_banner() {
   printf "        |___/                                                    \n"
   printf "%b" "${NC}"
   printf "\n"
-  printf "Agent Harbor Installation Script\n"
+  if [ "${WITH_GUI}" = "true" ]; then
+    printf "Agent Harbor Installation Script (CLI + GUI)\n"
+  else
+    printf "Agent Harbor Installation Script (CLI only)\n"
+  fi
   printf "https://agent-harbor.com\n"
   printf "\n"
 }
@@ -399,8 +405,15 @@ install_apt() {
   log_info "Updating package lists..."
   run_sudo apt-get update -qq
 
-  log_info "Installing agent-harbor package..."
-  run_sudo apt-get install -y agent-harbor
+  # Determine which packages to install
+  if [ "${WITH_GUI}" = "true" ]; then
+    log_info "Installing agent-harbor and agent-harbor-gui packages..."
+    log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
+    run_sudo apt-get install -y agent-harbor agent-harbor-gui
+  else
+    log_info "Installing agent-harbor package..."
+    run_sudo apt-get install -y agent-harbor
+  fi
 
   return 0
 }
@@ -419,8 +432,15 @@ install_fedora() {
   log_info "Importing GPG key..."
   run_sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
 
-  log_info "Installing agent-harbor package..."
-  run_sudo dnf install -y agent-harbor
+  # Determine which packages to install
+  if [ "${WITH_GUI}" = "true" ]; then
+    log_info "Installing agent-harbor and agent-harbor-gui packages..."
+    log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
+    run_sudo dnf install -y agent-harbor agent-harbor-gui
+  else
+    log_info "Installing agent-harbor package..."
+    run_sudo dnf install -y agent-harbor
+  fi
 
   return 0
 }
@@ -439,12 +459,23 @@ install_rhel() {
   log_info "Importing GPG key..."
   run_sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
 
-  log_info "Installing agent-harbor package..."
+  # Determine which packages to install
   # Use dnf if available (RHEL 8+), otherwise yum
-  if command -v dnf >/dev/null 2>&1; then
-    run_sudo dnf install -y agent-harbor
+  if [ "${WITH_GUI}" = "true" ]; then
+    log_info "Installing agent-harbor and agent-harbor-gui packages..."
+    log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
+    if command -v dnf >/dev/null 2>&1; then
+      run_sudo dnf install -y agent-harbor agent-harbor-gui
+    else
+      run_sudo yum install -y agent-harbor agent-harbor-gui
+    fi
   else
-    run_sudo yum install -y agent-harbor
+    log_info "Installing agent-harbor package..."
+    if command -v dnf >/dev/null 2>&1; then
+      run_sudo dnf install -y agent-harbor
+    else
+      run_sudo yum install -y agent-harbor
+    fi
   fi
 
   return 0
@@ -502,8 +533,15 @@ install_macos() {
     return 1
   fi
 
-  log_info "Installing via Homebrew..."
-  run_cmd brew install "${HOMEBREW_TAP}"
+  # Determine which packages to install
+  if [ "${WITH_GUI}" = "true" ]; then
+    log_info "Installing Agent Harbor CLI and GUI via Homebrew..."
+    run_cmd brew install "${HOMEBREW_TAP}"
+    run_cmd brew install --cask blocksense-network/tap/agent-harbor-gui
+  else
+    log_info "Installing via Homebrew..."
+    run_cmd brew install "${HOMEBREW_TAP}"
+  fi
 
   return 0
 }
@@ -545,13 +583,20 @@ verify_installation() {
 print_success() {
   printf "\n"
   printf "%b==============================================================================%b\n" "${GREEN}" "${NC}"
-  printf "%b  Agent Harbor has been installed successfully!                              %b\n" "${GREEN}" "${NC}"
+  if [ "${WITH_GUI}" = "true" ]; then
+    printf "%b  Agent Harbor (CLI + GUI) has been installed successfully!                 %b\n" "${GREEN}" "${NC}"
+  else
+    printf "%b  Agent Harbor has been installed successfully!                              %b\n" "${GREEN}" "${NC}"
+  fi
   printf "%b==============================================================================%b\n" "${GREEN}" "${NC}"
   printf "\n"
   printf "Get started:\n"
   printf "  ah --help              Show available commands\n"
   printf "  ah status              Check agent status\n"
   printf "  ah webui               Start the web interface\n"
+  if [ "${WITH_GUI}" = "true" ]; then
+    printf "  agent-harbor-gui       Launch the desktop GUI application\n"
+  fi
   printf "\n"
   printf "Documentation:\n"
   printf "  https://agent-harbor.com/docs\n"
@@ -637,12 +682,14 @@ Options:
   --dry-run           Show what would be done without making changes
   --no-color          Disable colored output
   --skip-verify       Skip verification after installation
+  --with-gui, --gui   Also install the GUI package (agent-harbor-gui)
   -h, --help          Show this help message
 
 Environment Variables:
   DRY_RUN=true        Same as --dry-run
   NO_COLOR=true       Same as --no-color
   SKIP_VERIFY=true    Same as --skip-verify
+  WITH_GUI=true       Same as --with-gui
 
 Supported Platforms:
   Linux:
@@ -656,11 +703,17 @@ Manual Installation:
   See https://agent-harbor.com/docs/install for manual instructions.
 
 Example:
-  # Standard installation
+  # Standard installation (CLI only)
   curl -fsSL https://install.agentharbor.io | sh
+
+  # Install CLI + GUI
+  curl -fsSL https://install.agentharbor.io | sh -s -- --with-gui
 
   # Dry run to see what would happen
   curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run
+
+  # Dry run with GUI
+  curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run --with-gui
 
   # Install without verification
   curl -fsSL https://install.agentharbor.io | sh -s -- --skip-verify
@@ -681,6 +734,10 @@ parse_args() {
       ;;
     --skip-verify)
       SKIP_VERIFY="true"
+      shift
+      ;;
+    --with-gui | --gui)
+      WITH_GUI="true"
       shift
       ;;
     -h | --help)
@@ -711,6 +768,12 @@ main() {
   # Show dry-run notice if enabled
   if [ "${DRY_RUN}" = "true" ]; then
     log_warn "DRY RUN MODE: No changes will be made"
+    printf "\n"
+  fi
+
+  # Show GUI installation notice if enabled
+  if [ "${WITH_GUI}" = "true" ]; then
+    log_info "GUI mode enabled: Will also install the agent-harbor-gui package"
     printf "\n"
   fi
 

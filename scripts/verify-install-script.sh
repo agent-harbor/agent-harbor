@@ -226,6 +226,46 @@ test_help_flag() {
   fi
 }
 
+test_with_gui_flag() {
+  log_step "Testing: --with-gui flag in dry-run mode"
+
+  # Test --with-gui option
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --with-gui --no-color 2>&1) || true
+
+  # Check that the banner shows CLI + GUI
+  if ! echo "${OUTPUT}" | grep -q "CLI + GUI"; then
+    log_error "Banner does not show 'CLI + GUI' when --with-gui is used"
+    record_fail "--with-gui flag (banner)"
+    return 1
+  fi
+
+  # Check for GUI mode info message
+  if ! echo "${OUTPUT}" | grep -q "GUI mode enabled"; then
+    log_error "Missing 'GUI mode enabled' info message"
+    record_fail "--with-gui flag (info message)"
+    return 1
+  fi
+
+  # Test --gui short form
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --gui --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "CLI + GUI"; then
+    log_error "--gui short form does not work"
+    record_fail "--with-gui flag (short form)"
+    return 1
+  fi
+
+  # Test WITH_GUI environment variable
+  OUTPUT=$(WITH_GUI=true "${INSTALL_SCRIPT}" --dry-run --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "CLI + GUI"; then
+    log_error "WITH_GUI=true environment variable does not work"
+    record_fail "--with-gui flag (env var)"
+    return 1
+  fi
+
+  record_pass "--with-gui flag (all variations)"
+  return 0
+}
+
 # ============================================================================
 # Container Tests
 # ============================================================================
@@ -540,6 +580,7 @@ main() {
   test_syntax_shellcheck || true
   test_dry_run_local || true
   test_help_flag || true
+  test_with_gui_flag || true
 
   # Run container tests unless syntax-only
   if [[ "${SYNTAX_ONLY}" != "true" ]]; then
