@@ -4,26 +4,148 @@
  *
  * Manages the `ah webui` subprocess that serves the WebUI for the Electron app.
  *
- * On startup, this module:
- * 1. Finds the correct `ah` binary for the current architecture
- * 2. Spawns `ah webui` on a random available port
- * 3. Waits for the server to be ready
- * 4. Returns the URL to load in the BrowserWindow
+ * This module implements process sharing via a PID file mechanism:
  *
- * On shutdown, the subprocess is killed automatically.
+ * 1. On startup, check if `ah webui` is already running by reading the PID file
+ * 2. If running (PID file exists, process alive, health check passes), reuse it
+ * 3. If not running, spawn a new `ah webui` process
+ * 4. The `ah webui` process handles port discovery and writes the PID file
+ * 5. On shutdown, only terminate the process if we spawned it
+ *
+ * PID file locations:
+ * - macOS: ~/Library/Application Support/agent-harbor/webui.pid
+ * - Linux: ~/.local/share/agent-harbor/webui.pid
+ * - Windows: %APPDATA%/agent-harbor/webui.pid
  */
 
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, ChildProcess, execSync } from 'child_process';
 import { join } from 'path';
 import { app } from 'electron';
-import { createServer } from 'net';
+import { promises as fs, existsSync } from 'fs';
 import { getWebuiConfig, DEFAULT_WEBUI_CONFIG } from './config';
 
-// Subprocess state
+// =============================================================================
+// PID File Types and Path Resolution
+// =============================================================================
+
+/**
+ * PID file contents structure (matches Rust PidFileContents).
+ */
+interface PidFileContents {
+  pid: number;
+  port: number;
+  host: string;
+  started_at: string;
+}
+
+/**
+ * Get the platform-specific path for the PID file.
+ * Must match the path used by `ah webui` in Rust.
+ */
+function getPidFilePath(): string {
+  const platform = process.platform;
+
+  if (platform === 'darwin') {
+    // macOS: ~/Library/Application Support/agent-harbor/webui.pid
+    const home = process.env.HOME || '/tmp';
+    return join(home, 'Library', 'Application Support', 'agent-harbor', 'webui.pid');
+  } else if (platform === 'linux') {
+    // Linux: ~/.local/share/agent-harbor/webui.pid
+    const dataDir =
+      process.env.XDG_DATA_HOME || join(process.env.HOME || '/tmp', '.local', 'share');
+    return join(dataDir, 'agent-harbor', 'webui.pid');
+  } else if (platform === 'win32') {
+    // Windows: %APPDATA%/agent-harbor/webui.pid
+    const appData = process.env.APPDATA || 'C:\\Users\\Default\\AppData\\Roaming';
+    return join(appData, 'agent-harbor', 'webui.pid');
+  } else {
+    // Fallback
+    return join(process.env.HOME || '/tmp', '.agent-harbor', 'webui.pid');
+  }
+}
+
+/**
+ * Read and parse the PID file if it exists.
+ */
+async function readPidFile(): Promise<PidFileContents | null> {
+  const pidFilePath = getPidFilePath();
+
+  try {
+    const contents = await fs.readFile(pidFilePath, 'utf-8');
+    const parsed = JSON.parse(contents) as PidFileContents;
+
+    // Validate required fields
+    if (
+      typeof parsed.pid !== 'number' ||
+      typeof parsed.port !== 'number' ||
+      typeof parsed.host !== 'string'
+    ) {
+      console.warn('[ah-webui] PID file has invalid format, ignoring');
+      return null;
+    }
+
+    return parsed;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      // File doesn't exist, that's expected
+      return null;
+    }
+    console.warn('[ah-webui] Failed to read PID file:', error);
+    return null;
+  }
+}
+
+/**
+ * Check if a process with the given PID is running.
+ */
+function isProcessRunning(pid: number): boolean {
+  try {
+    // On Unix, sending signal 0 checks if process exists
+    // On Windows, we use tasklist
+    if (process.platform === 'win32') {
+      const output = execSync(`tasklist /FI "PID eq ${pid}" /NH`, { encoding: 'utf-8' });
+      return output.includes(pid.toString());
+    } else {
+      process.kill(pid, 0);
+      return true;
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Check if the server at the given host:port is responding to health checks.
+ */
+async function checkServerHealth(host: string, port: number): Promise<boolean> {
+  try {
+    const response = await fetch(`http://${host}:${port}/api/health`);
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+// =============================================================================
+// Subprocess State
+// =============================================================================
+
+// The subprocess we spawned (null if we're reusing an existing server)
 let ahProcess: ChildProcess | null = null;
+
+// Port of the WebUI server (whether we spawned it or reused it)
 let webuiPort: number | null = null;
 
-// Auto-restart state
+// Host of the WebUI server
+let webuiHost: string = '127.0.0.1';
+
+// Whether we spawned the process (vs reusing an existing one)
+let weSpawnedProcess = false;
+
+// =============================================================================
+// Auto-restart State
+// =============================================================================
+
 // Per the spec (Agent-Harbor-GUI.md):
 // - If crash occurs within 10 seconds of start: show error, don't auto-restart
 // - If crash occurs after stable operation (>10s): auto-restart with exponential backoff
@@ -32,12 +154,10 @@ const STABILITY_THRESHOLD_MS = 10000; // 10 seconds - time to consider server "s
 const INITIAL_BACKOFF_MS = 1000; // Start with 1 second backoff
 
 // Configuration is read dynamically from electron-store via getWebuiConfig()
-// These helper functions abstract away the config access for cleaner code
 function getMaxRestartAttempts(): number {
   try {
     return getWebuiConfig().maxRestartAttempts;
   } catch {
-    // Fallback if store is not available (e.g., in automation mode)
     return DEFAULT_WEBUI_CONFIG.maxRestartAttempts;
   }
 }
@@ -46,7 +166,6 @@ function getRestartOnCrash(): boolean {
   try {
     return getWebuiConfig().restartOnCrash;
   } catch {
-    // Fallback if store is not available
     return DEFAULT_WEBUI_CONFIG.restartOnCrash;
   }
 }
@@ -55,17 +174,7 @@ function getStartupTimeout(): number {
   try {
     return getWebuiConfig().startupTimeout;
   } catch {
-    // Fallback if store is not available
     return DEFAULT_WEBUI_CONFIG.startupTimeout;
-  }
-}
-
-function getConfiguredPort(): number | null {
-  try {
-    return getWebuiConfig().port;
-  } catch {
-    // Fallback if store is not available
-    return DEFAULT_WEBUI_CONFIG.port;
   }
 }
 
@@ -75,10 +184,10 @@ let currentBackoffMs = INITIAL_BACKOFF_MS;
 let isIntentionallyStopping = false;
 let restartTimerId: ReturnType<typeof setTimeout> | null = null;
 
-/**
- * WebUI status types for IPC communication.
- * Prepared for M2 IPC integration.
- */
+// =============================================================================
+// Status Types and Events
+// =============================================================================
+
 export type WebuiStatus = 'starting' | 'ready' | 'restarting' | 'error' | 'stopped';
 
 export interface WebuiStatusUpdate {
@@ -89,14 +198,9 @@ export interface WebuiStatusUpdate {
   maxRestartAttempts?: number;
 }
 
-// Event emitter for status updates (to be used by IPC in M2)
 type StatusListener = (update: WebuiStatusUpdate) => void;
 const statusListeners: StatusListener[] = [];
 
-/**
- * Register a listener for webui status updates.
- * This will be used by the IPC module in M2 to relay status to the renderer.
- */
 export function onStatusUpdate(listener: StatusListener): () => void {
   statusListeners.push(listener);
   return () => {
@@ -107,9 +211,6 @@ export function onStatusUpdate(listener: StatusListener): () => void {
   };
 }
 
-/**
- * Emit a status update to all listeners.
- */
 function emitStatusUpdate(update: WebuiStatusUpdate): void {
   console.log(`[ah-webui] Status update: ${JSON.stringify(update)}`);
   for (const listener of statusListeners) {
@@ -121,10 +222,10 @@ function emitStatusUpdate(update: WebuiStatusUpdate): void {
   }
 }
 
-/**
- * Get path to the bundled `ah` binary for the current architecture.
- * In development, falls back to system PATH.
- */
+// =============================================================================
+// Binary Resolution
+// =============================================================================
+
 function getAhBinaryPath(): string {
   // In packaged app, binaries are in resources/cli/
   if (app.isPackaged) {
@@ -134,78 +235,103 @@ function getAhBinaryPath(): string {
     return join(resourcesPath, 'cli', binaryName);
   }
 
-  // In development, try common locations or fall back to PATH
   // Check if AH_BINARY environment variable is set
   if (process.env.AH_BINARY) {
     return process.env.AH_BINARY;
   }
 
   // Development: assume `ah` is in PATH or use cargo target
-  // This allows running `just electron-dev` with locally built binaries
   const targetDir = join(__dirname, '..', '..', '..', '..', 'target');
   const debugBinary = join(targetDir, 'debug', 'ah');
 
-  // Check if debug binary exists (not a robust check, but works for dev)
   try {
     require('fs').accessSync(debugBinary);
     return debugBinary;
   } catch {
-    // Fall back to system PATH
     return 'ah';
   }
 }
 
-/**
- * Find an available port for the webui server.
- */
-async function findAvailablePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      if (address && typeof address === 'object') {
-        const port = address.port;
-        server.close(() => resolve(port));
-      } else {
-        server.close(() => reject(new Error('Failed to get port')));
-      }
-    });
-    server.on('error', reject);
-  });
-}
+// =============================================================================
+// Server Discovery and Startup
+// =============================================================================
 
 /**
- * Wait for the webui server to be ready by polling the health endpoint.
+ * Wait for the PID file to appear and contain valid data.
  */
-async function waitForServer(port: number, timeoutMs: number = 30000): Promise<void> {
+async function waitForPidFile(timeoutMs: number): Promise<PidFileContents | null> {
   const startTime = Date.now();
-  const pollInterval = 100; // ms
+  const pollInterval = 50; // ms
 
   while (Date.now() - startTime < timeoutMs) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/api/health`);
-      if (response.ok) {
-        return;
-      }
-    } catch {
-      // Server not ready yet, continue polling
+    const pidFile = await readPidFile();
+    if (pidFile) {
+      return pidFile;
     }
     await new Promise(resolve => setTimeout(resolve, pollInterval));
   }
 
-  throw new Error(`WebUI server failed to start within ${timeoutMs}ms`);
+  return null;
 }
 
 /**
- * Start the `ah webui` subprocess.
+ * Wait for the server to be healthy.
+ */
+async function waitForServerHealth(
+  host: string,
+  port: number,
+  timeoutMs: number,
+): Promise<boolean> {
+  const startTime = Date.now();
+  const pollInterval = 100; // ms
+
+  while (Date.now() - startTime < timeoutMs) {
+    if (await checkServerHealth(host, port)) {
+      return true;
+    }
+    await new Promise(resolve => setTimeout(resolve, pollInterval));
+  }
+
+  return false;
+}
+
+/**
+ * Check if an existing `ah webui` server is running and healthy.
+ * Returns the port if healthy, null otherwise.
+ */
+async function findExistingServer(): Promise<{ port: number; host: string } | null> {
+  const pidFile = await readPidFile();
+  if (!pidFile) {
+    console.log('[ah-webui] No PID file found');
+    return null;
+  }
+
+  console.log(`[ah-webui] Found PID file: pid=${pidFile.pid}, port=${pidFile.port}`);
+
+  // Check if process is still running
+  if (!isProcessRunning(pidFile.pid)) {
+    console.log('[ah-webui] Process from PID file is not running (stale PID file)');
+    return null;
+  }
+
+  // Check if server is healthy
+  if (!(await checkServerHealth(pidFile.host, pidFile.port))) {
+    console.log('[ah-webui] Process is running but not responding to health checks');
+    return null;
+  }
+
+  console.log(`[ah-webui] Found healthy existing server at ${pidFile.host}:${pidFile.port}`);
+  return { port: pidFile.port, host: pidFile.host };
+}
+
+/**
+ * Start the `ah webui` subprocess or reuse an existing one.
  * Returns the URL to load in the BrowserWindow.
- *
- * @param isRestart - Internal flag to indicate this is a restart attempt
  */
 export async function startAhWebui(isRestart: boolean = false): Promise<string> {
-  // If already running, return the existing URL
-  if (ahProcess && webuiPort) {
-    return `http://127.0.0.1:${webuiPort}`;
+  // If already running/connected, return existing URL
+  if (webuiPort) {
+    return `http://${webuiHost}:${webuiPort}`;
   }
 
   // Clear intentional stop flag when explicitly starting
@@ -213,22 +339,35 @@ export async function startAhWebui(isRestart: boolean = false): Promise<string> 
     isIntentionallyStopping = false;
   }
 
+  emitStatusUpdate({ status: 'starting' });
+
+  // First, check if there's an existing healthy server
+  const existingServer = await findExistingServer();
+  if (existingServer) {
+    webuiPort = existingServer.port;
+    webuiHost = existingServer.host;
+    weSpawnedProcess = false;
+    ahProcess = null;
+
+    const url = `http://${webuiHost}:${webuiPort}`;
+    console.log(`[ah-webui] Reusing existing server at ${url}`);
+
+    resetRestartState();
+    emitStatusUpdate({ status: 'ready', port: webuiPort });
+    return url;
+  }
+
+  // No existing server, spawn a new one
   const ahBinary = getAhBinaryPath();
 
-  // Use configured port if set, otherwise find an available port
-  const configuredPort = getConfiguredPort();
-  const port = configuredPort !== null ? configuredPort : await findAvailablePort();
-
-  console.log(
-    `[ah-webui] Starting subprocess: ${ahBinary} webui --port ${port}` +
-      (configuredPort !== null ? ' (fixed port from config)' : ' (random port)'),
-  );
-  emitStatusUpdate({ status: 'starting', port });
+  console.log(`[ah-webui] Starting subprocess: ${ahBinary} webui`);
 
   // Record start time for stability tracking
   lastStartTime = Date.now();
+  weSpawnedProcess = true;
 
-  ahProcess = spawn(ahBinary, ['webui', '--port', String(port), '--host', '127.0.0.1'], {
+  // Spawn without --port flag; ah webui will find a port and write PID file
+  ahProcess = spawn(ahBinary, ['webui', '--host', '127.0.0.1'], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       ...process.env,
@@ -250,6 +389,7 @@ export async function startAhWebui(isRestart: boolean = false): Promise<string> 
     console.error('[ah-webui] Failed to start subprocess:', error);
     ahProcess = null;
     webuiPort = null;
+    weSpawnedProcess = false;
     emitStatusUpdate({ status: 'error', error: error.message });
   });
 
@@ -258,35 +398,42 @@ export async function startAhWebui(isRestart: boolean = false): Promise<string> 
     ahProcess = null;
     webuiPort = null;
 
-    // Handle unexpected exit (crash recovery)
-    handleUnexpectedExit(code, signal);
+    // Only handle unexpected exit if we spawned the process
+    if (weSpawnedProcess) {
+      handleUnexpectedExit(code, signal);
+    }
   });
 
-  // Wait for server to be ready, using configured timeout
+  // Wait for PID file to appear
   const startupTimeout = getStartupTimeout();
-  await waitForServer(port, startupTimeout);
+  const pidFile = await waitForPidFile(startupTimeout);
 
-  webuiPort = port;
-  const url = `http://127.0.0.1:${port}`;
+  if (!pidFile) {
+    throw new Error(`WebUI server failed to create PID file within ${startupTimeout}ms`);
+  }
+
+  // Verify health
+  if (!(await waitForServerHealth(pidFile.host, pidFile.port, 5000))) {
+    throw new Error('WebUI server created PID file but is not responding to health checks');
+  }
+
+  webuiPort = pidFile.port;
+  webuiHost = pidFile.host;
+
+  const url = `http://${webuiHost}:${webuiPort}`;
   console.log(`[ah-webui] Server ready at ${url}`);
 
-  // Reset restart state on successful start - server is now stable
   resetRestartState();
-  emitStatusUpdate({ status: 'ready', port });
+  emitStatusUpdate({ status: 'ready', port: webuiPort });
 
   return url;
 }
 
-/**
- * Handle unexpected subprocess exit (crash recovery).
- * Implements the restart policy from Agent-Harbor-GUI.md:
- * - If crash occurs within 10 seconds of start: show error, don't auto-restart
- * - If crash occurs after stable operation (>10s): auto-restart with exponential backoff
- * - Maximum restart attempts (configurable) before showing persistent error
- * - Auto-restart can be disabled via config (restartOnCrash: false)
- */
+// =============================================================================
+// Crash Recovery
+// =============================================================================
+
 function handleUnexpectedExit(_code: number | null, _signal: NodeJS.Signals | null): void {
-  // If we're intentionally stopping, don't attempt restart
   if (isIntentionallyStopping) {
     console.log('[ah-webui] Intentional stop, not attempting restart');
     emitStatusUpdate({ status: 'stopped' });
@@ -298,10 +445,7 @@ function handleUnexpectedExit(_code: number | null, _signal: NodeJS.Signals | nu
 
   console.log(`[ah-webui] Unexpected exit after ${uptime}ms uptime`);
 
-  // Check if crash occurred within stability threshold
   if (uptime < STABILITY_THRESHOLD_MS) {
-    // Early crash - likely a configuration or transient issue
-    // Don't auto-restart, show error to user
     console.error(
       `[ah-webui] Crash within ${STABILITY_THRESHOLD_MS}ms of start (after ${uptime}ms). ` +
         'Not auto-restarting. This may indicate a configuration issue.',
@@ -315,7 +459,6 @@ function handleUnexpectedExit(_code: number | null, _signal: NodeJS.Signals | nu
     return;
   }
 
-  // Check if auto-restart is disabled in config
   const restartOnCrash = getRestartOnCrash();
   if (!restartOnCrash) {
     console.log('[ah-webui] Auto-restart disabled in config (restartOnCrash: false)');
@@ -326,29 +469,23 @@ function handleUnexpectedExit(_code: number | null, _signal: NodeJS.Signals | nu
     return;
   }
 
-  // Server was stable before crash, attempt auto-restart with backoff
   const maxRestartAttempts = getMaxRestartAttempts();
   if (restartCount >= maxRestartAttempts) {
     console.error(
-      `[ah-webui] Maximum restart attempts (${maxRestartAttempts}) reached. ` +
-        'Giving up auto-restart.',
+      `[ah-webui] Maximum restart attempts (${maxRestartAttempts}) reached. Giving up auto-restart.`,
     );
     emitStatusUpdate({
       status: 'error',
-      error:
-        `WebUI crashed ${maxRestartAttempts} times. ` +
-        'Auto-restart disabled. Please restart manually.',
+      error: `WebUI crashed ${maxRestartAttempts} times. Auto-restart disabled. Please restart manually.`,
       restartAttempt: restartCount,
       maxRestartAttempts: maxRestartAttempts,
     });
     return;
   }
 
-  // Schedule restart with exponential backoff
   restartCount++;
   console.log(
-    `[ah-webui] Scheduling restart attempt ${restartCount}/${maxRestartAttempts} ` +
-      `in ${currentBackoffMs}ms`,
+    `[ah-webui] Scheduling restart attempt ${restartCount}/${maxRestartAttempts} in ${currentBackoffMs}ms`,
   );
 
   emitStatusUpdate({
@@ -363,70 +500,9 @@ function handleUnexpectedExit(_code: number | null, _signal: NodeJS.Signals | nu
     restartAhWebui();
   }, currentBackoffMs);
 
-  // Increase backoff for next attempt (exponential: 1s, 2s, 4s, ...)
   currentBackoffMs *= 2;
 }
 
-/**
- * Get the current WebUI status.
- * This is used by the IPC handler to respond to status requests from the renderer.
- *
- * @returns The current status including port if running, or error if applicable
- */
-export function getWebuiStatus(): WebuiStatusUpdate {
-  if (isIntentionallyStopping) {
-    return { status: 'stopped' };
-  }
-
-  if (restartTimerId !== null) {
-    // A restart is scheduled
-    return {
-      status: 'restarting',
-      restartAttempt: restartCount,
-      maxRestartAttempts: getMaxRestartAttempts(),
-    };
-  }
-
-  if (ahProcess && !ahProcess.killed && webuiPort) {
-    return { status: 'ready', port: webuiPort };
-  }
-
-  if (ahProcess && !ahProcess.killed && !webuiPort) {
-    // Process is running but not ready yet
-    return { status: 'starting' };
-  }
-
-  // Process is not running
-  return { status: 'stopped' };
-}
-
-/**
- * Manually restart the webui subprocess.
- * This is called via IPC from the renderer when user requests a restart.
- * It resets the restart state and starts fresh.
- *
- * @returns Promise resolving to the new WebUI URL, or rejecting on error
- */
-export async function requestRestartAhWebui(): Promise<string> {
-  console.log('[ah-webui] Manual restart requested');
-
-  // Stop the current process if running
-  stopAhWebui();
-
-  // Reset restart state for a fresh start
-  resetRestartState();
-
-  // Clear intentional stop flag since this is a new explicit start
-  isIntentionallyStopping = false;
-
-  // Start fresh
-  return startAhWebui(false);
-}
-
-/**
- * Attempt to restart the webui subprocess.
- * Called internally after a crash when auto-restart is appropriate.
- */
 async function restartAhWebui(): Promise<void> {
   const maxRestartAttempts = getMaxRestartAttempts();
   console.log(`[ah-webui] Attempting restart (attempt ${restartCount}/${maxRestartAttempts})`);
@@ -445,38 +521,71 @@ async function restartAhWebui(): Promise<void> {
   }
 }
 
-/**
- * Reset the restart state after stable operation.
- * Called when the server has been running successfully.
- */
+// =============================================================================
+// Public API
+// =============================================================================
+
+export function getWebuiStatus(): WebuiStatusUpdate {
+  if (isIntentionallyStopping) {
+    return { status: 'stopped' };
+  }
+
+  if (restartTimerId !== null) {
+    return {
+      status: 'restarting',
+      restartAttempt: restartCount,
+      maxRestartAttempts: getMaxRestartAttempts(),
+    };
+  }
+
+  if (webuiPort) {
+    // We have a port, either from spawned process or reused server
+    if (weSpawnedProcess && ahProcess && !ahProcess.killed) {
+      return { status: 'ready', port: webuiPort };
+    } else if (!weSpawnedProcess) {
+      // Reusing existing server
+      return { status: 'ready', port: webuiPort };
+    }
+  }
+
+  if (ahProcess && !ahProcess.killed && !webuiPort) {
+    return { status: 'starting' };
+  }
+
+  return { status: 'stopped' };
+}
+
+export async function requestRestartAhWebui(): Promise<string> {
+  console.log('[ah-webui] Manual restart requested');
+
+  stopAhWebui();
+  resetRestartState();
+  isIntentionallyStopping = false;
+
+  return startAhWebui(false);
+}
+
 export function resetRestartState(): void {
   restartCount = 0;
   currentBackoffMs = INITIAL_BACKOFF_MS;
   console.log('[ah-webui] Restart state reset');
 }
 
-/**
- * Stop the `ah webui` subprocess.
- * This is an intentional stop, so auto-restart will be disabled.
- */
 export function stopAhWebui(): void {
-  // Cancel any pending restart
   if (restartTimerId) {
     clearTimeout(restartTimerId);
     restartTimerId = null;
     console.log('[ah-webui] Cancelled pending restart');
   }
 
-  // Mark as intentional stop to prevent auto-restart
   isIntentionallyStopping = true;
 
-  if (ahProcess) {
-    console.log('[ah-webui] Stopping subprocess...');
+  // Only kill if we spawned the process
+  if (ahProcess && weSpawnedProcess) {
+    console.log('[ah-webui] Stopping subprocess we spawned...');
 
-    // Send SIGTERM for graceful shutdown
     ahProcess.kill('SIGTERM');
 
-    // Force kill after timeout
     const killTimeout = setTimeout(() => {
       if (ahProcess) {
         console.log('[ah-webui] Force killing subprocess...');
@@ -490,93 +599,60 @@ export function stopAhWebui(): void {
 
     ahProcess = null;
     webuiPort = null;
+  } else if (!weSpawnedProcess && webuiPort) {
+    console.log('[ah-webui] Disconnecting from existing server (not killing it)');
+    webuiPort = null;
   }
 
+  weSpawnedProcess = false;
   emitStatusUpdate({ status: 'stopped' });
 }
 
-/**
- * Get the current webui URL if the subprocess is running.
- */
 export function getWebuiUrl(): string | null {
   if (webuiPort) {
-    return `http://127.0.0.1:${webuiPort}`;
+    return `http://${webuiHost}:${webuiPort}`;
   }
   return null;
 }
 
-/**
- * Check if the subprocess is running.
- */
 export function isRunning(): boolean {
-  return ahProcess !== null && !ahProcess.killed;
+  // Running means we have a port (either spawned or reused)
+  return webuiPort !== null;
 }
 
-// ============================================================================
+// =============================================================================
 // Test Utilities
-// ============================================================================
-// These are exported for unit testing purposes only.
-// They allow tests to access internal state and simulate various scenarios.
+// =============================================================================
 
-/**
- * Internal state for testing purposes.
- * DO NOT use in production code.
- */
 export const __testUtils = {
-  /** Get the current restart count */
   getRestartCount: () => restartCount,
-
-  /** Get the current backoff in milliseconds */
   getCurrentBackoffMs: () => currentBackoffMs,
-
-  /** Get the last start time */
   getLastStartTime: () => lastStartTime,
-
-  /** Check if intentionally stopping */
   isIntentionallyStopping: () => isIntentionallyStopping,
-
-  /** Get stability threshold constant */
   getStabilityThresholdMs: () => STABILITY_THRESHOLD_MS,
-
-  /** Get max restart attempts from config (or default) */
   getMaxRestartAttempts: () => getMaxRestartAttempts(),
-
-  /** Get restart on crash setting from config (or default) */
   getRestartOnCrash: () => getRestartOnCrash(),
-
-  /** Get startup timeout from config (or default) */
   getStartupTimeout: () => getStartupTimeout(),
-
-  /** Get configured port from config (or null for random) */
-  getConfiguredPort: () => getConfiguredPort(),
-
-  /** Get initial backoff constant */
   getInitialBackoffMs: () => INITIAL_BACKOFF_MS,
+  getWeSpawnedProcess: () => weSpawnedProcess,
 
-  /** Set last start time (for simulating different uptimes) */
   setLastStartTime: (time: number | null) => {
     lastStartTime = time;
   },
-
-  /** Set restart count (for testing max attempts) */
   setRestartCount: (count: number) => {
     restartCount = count;
   },
-
-  /** Set current backoff (for testing backoff timing) */
   setCurrentBackoffMs: (ms: number) => {
     currentBackoffMs = ms;
   },
-
-  /** Set intentional stopping flag */
   setIsIntentionallyStopping: (value: boolean) => {
     isIntentionallyStopping = value;
   },
-
-  /** Get pending restart timer ID (to check if restart is scheduled) */
+  setWeSpawnedProcess: (value: boolean) => {
+    weSpawnedProcess = value;
+  },
   getRestartTimerId: () => restartTimerId,
 
-  /** Cancel pending restart timer */
   cancelPendingRestart: () => {
     if (restartTimerId) {
       clearTimeout(restartTimerId);
@@ -584,10 +660,11 @@ export const __testUtils = {
     }
   },
 
-  /** Reset all internal state (for test cleanup) */
   resetAllState: () => {
     ahProcess = null;
     webuiPort = null;
+    webuiHost = '127.0.0.1';
+    weSpawnedProcess = false;
     lastStartTime = null;
     restartCount = 0;
     currentBackoffMs = INITIAL_BACKOFF_MS;
@@ -596,115 +673,30 @@ export const __testUtils = {
       clearTimeout(restartTimerId);
       restartTimerId = null;
     }
-    // Clear status listeners
     statusListeners.length = 0;
   },
 
-  /** Simulate an unexpected exit for testing crash recovery logic */
-  simulateUnexpectedExit: (_code: number | null, _signal: NodeJS.Signals | null) => {
-    // This calls the internal handleUnexpectedExit function
-    // by manually invoking the logic without an actual process
-    ahProcess = null;
-    webuiPort = null;
-
-    // Import the handler logic inline (can't directly call handleUnexpectedExit
-    // since it's not exported, but we can test via the public API)
-    // For unit tests, we need to expose this differently - see test file.
+  // For testing: directly set port/host (simulating found server)
+  setWebuiPort: (port: number | null) => {
+    webuiPort = port;
   },
+  setWebuiHost: (host: string) => {
+    webuiHost = host;
+  },
+
+  // Expose internal functions for testing
+  getPidFilePath,
+  readPidFile,
+  isProcessRunning,
+  checkServerHealth,
+  findExistingServer,
 };
 
-/**
- * Expose handleUnexpectedExit for testing.
- * This allows unit tests to directly test the crash recovery logic
- * without needing to spawn actual processes.
- *
- * @internal
- */
 export function __testHandleUnexpectedExit(
   _code: number | null,
   _signal: NodeJS.Signals | null,
 ): void {
-  // Clear process state first (simulating the process has exited)
   ahProcess = null;
   webuiPort = null;
-
-  // If we're intentionally stopping, don't attempt restart
-  if (isIntentionallyStopping) {
-    console.log('[ah-webui] Intentional stop, not attempting restart');
-    emitStatusUpdate({ status: 'stopped' });
-    return;
-  }
-
-  const now = Date.now();
-  const uptime = lastStartTime ? now - lastStartTime : 0;
-
-  console.log(`[ah-webui] Unexpected exit after ${uptime}ms uptime`);
-
-  // Check if crash occurred within stability threshold
-  if (uptime < STABILITY_THRESHOLD_MS) {
-    // Early crash - likely a configuration or transient issue
-    // Don't auto-restart, show error to user
-    console.error(
-      `[ah-webui] Crash within ${STABILITY_THRESHOLD_MS}ms of start (after ${uptime}ms). ` +
-        'Not auto-restarting. This may indicate a configuration issue.',
-    );
-    emitStatusUpdate({
-      status: 'error',
-      error:
-        `WebUI crashed within ${Math.round(uptime / 1000)}s of start. ` +
-        'This may indicate a configuration or startup issue. Please check logs.',
-    });
-    return;
-  }
-
-  // Check if auto-restart is disabled in config
-  const restartOnCrash = getRestartOnCrash();
-  if (!restartOnCrash) {
-    console.log('[ah-webui] Auto-restart disabled in config (restartOnCrash: false)');
-    emitStatusUpdate({
-      status: 'error',
-      error: 'WebUI crashed unexpectedly. Auto-restart is disabled. Please restart manually.',
-    });
-    return;
-  }
-
-  // Server was stable before crash, attempt auto-restart with backoff
-  const maxRestartAttempts = getMaxRestartAttempts();
-  if (restartCount >= maxRestartAttempts) {
-    console.error(
-      `[ah-webui] Maximum restart attempts (${maxRestartAttempts}) reached. ` +
-        'Giving up auto-restart.',
-    );
-    emitStatusUpdate({
-      status: 'error',
-      error:
-        `WebUI crashed ${maxRestartAttempts} times. ` +
-        'Auto-restart disabled. Please restart manually.',
-      restartAttempt: restartCount,
-      maxRestartAttempts: maxRestartAttempts,
-    });
-    return;
-  }
-
-  // Schedule restart with exponential backoff
-  restartCount++;
-  console.log(
-    `[ah-webui] Scheduling restart attempt ${restartCount}/${maxRestartAttempts} ` +
-      `in ${currentBackoffMs}ms`,
-  );
-
-  emitStatusUpdate({
-    status: 'restarting',
-    error: `WebUI crashed unexpectedly. Restarting in ${Math.round(currentBackoffMs / 1000)}s...`,
-    restartAttempt: restartCount,
-    maxRestartAttempts: maxRestartAttempts,
-  });
-
-  restartTimerId = setTimeout(() => {
-    restartTimerId = null;
-    restartAhWebui();
-  }, currentBackoffMs);
-
-  // Increase backoff for next attempt (exponential: 1s, 2s, 4s, ...)
-  currentBackoffMs *= 2;
+  handleUnexpectedExit(_code, _signal);
 }

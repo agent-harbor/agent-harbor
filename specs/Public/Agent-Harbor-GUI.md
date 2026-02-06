@@ -15,100 +15,180 @@ The Agent Harbor GUI (AH GUI) is a cross-platform Electron application that prov
 
 #### Implementation Details
 
-##### Port Allocation Strategy
+##### PID File and Port Discovery
 
-The GUI uses dynamic port allocation to avoid conflicts with other services:
+The `ah webui` command uses a PID file to enable process sharing and port discovery. This allows multiple clients (Electron app, CLI tools, browser) to share a single WebUI server instance.
 
-1. **Port Selection**: On startup, allocate a random port in the ephemeral range (49152-65535)
-2. **Port Persistence**: Store the allocated port in memory for the session duration
-3. **Conflict Handling**: If port allocation fails, retry with a different random port (max 5 attempts)
-4. **Environment Override**: Support `AH_WEBUI_PORT` environment variable for development/testing
+**PID File Location**:
 
-```typescript
-// Port allocation pseudocode
-const MIN_PORT = 49152;
-const MAX_PORT = 65535;
+- macOS: `~/Library/Application Support/agent-harbor/webui.pid`
+- Linux: `~/.local/share/agent-harbor/webui.pid`
+- Windows: `%APPDATA%\agent-harbor\webui.pid`
 
-function allocatePort(): number {
-  return MIN_PORT + Math.floor(Math.random() * (MAX_PORT - MIN_PORT));
+**PID File Format** (JSON):
+
+```json
+{
+  "pid": 12345,
+  "port": 3001,
+  "host": "127.0.0.1",
+  "started_at": "2024-01-15T10:30:00Z"
 }
 ```
 
-##### Process Spawning
+**Port Allocation Strategy** (implemented in `ah webui`):
 
-The main Electron process spawns `ah webui` as a child process:
+1. **Sequential Port Discovery**: Start from default port (3001) and increment until a free port is found
+2. **Maximum Attempts**: Try up to 100 ports before failing
+3. **Port Override**: `--port <port>` flag forces a specific port (fails if unavailable)
+4. **Environment Override**: `AH_WEBUI_PORT` environment variable for development/testing
 
-1. **Binary Resolution**:
+```rust
+// Port discovery pseudocode
+const DEFAULT_PORT: u16 = 3001;
+const MAX_PORT_ATTEMPTS: u16 = 100;
+
+fn find_available_port(start_port: u16) -> Result<u16> {
+    for offset in 0..MAX_PORT_ATTEMPTS {
+        let port = start_port + offset;
+        if is_port_available(port) {
+            return Ok(port);
+        }
+    }
+    Err("No available port found")
+}
+```
+
+**PID File Lifecycle**:
+
+1. **Creation**: Written atomically after server binds to port successfully
+2. **Validation**: Contains PID for liveness checking
+3. **Cleanup**: Removed on graceful shutdown (SIGTERM/SIGINT)
+4. **Stale Detection**: Clients verify PID is still running before trusting file
+
+##### Process Discovery and Spawning
+
+The Electron app checks for an existing `ah webui` process before spawning:
+
+1. **Check Existing Process**:
+   - Read PID file if it exists
+   - Verify process with that PID is still running
+   - Verify health endpoint responds at the recorded port
+   - If all checks pass, reuse existing server
+
+2. **Spawn New Process** (if no existing server):
+   - Resolve `ah` binary (bundled or PATH)
+   - Spawn `ah webui` (it handles port discovery internally)
+   - Wait for PID file to appear
+   - Read port from PID file
+
+3. **Binary Resolution**:
    - **Bundled**: Look for `ah` in `Contents/Resources/cli/` (macOS), `resources/cli/` (Windows/Linux)
    - **PATH Fallback**: If bundled binary not found, try `ah` from system PATH
    - **Development**: Use `AH_CLI_PATH` environment variable if set
 
-2. **Spawn Arguments**:
+4. **Spawn Arguments**:
 
    ```bash
-   ah webui --port <allocated-port> --host 127.0.0.1
+   ah webui --host 127.0.0.1
    ```
 
-3. **Environment Variables**:
+   Note: Port is no longer passed; `ah webui` discovers it automatically.
+
+5. **Environment Variables**:
    - Inherit parent environment
    - Set `AH_GUI_PARENT_PID` to allow CLI to detect GUI context
    - Set `AH_LOG_FORMAT=json` for structured log parsing
 
-4. **Output Handling**:
+6. **Output Handling**:
    - Capture stdout/stderr for logging
    - Parse JSON log lines for status updates
    - Buffer output for crash diagnostics
 
-##### Health Checking and Readiness Detection
+##### Readiness Detection
 
-The GUI must wait for `ah webui` to be ready before loading the BrowserWindow:
+The GUI waits for `ah webui` to be ready before loading the BrowserWindow:
 
-1. **Readiness Signal** (preferred): The `ah webui` process outputs a JSON log line when ready:
+1. **PID File Polling** (primary): Wait for PID file to appear and contain valid data:
+   - Poll interval: 50ms
+   - Timeout: 10 seconds (configurable via `webui.startupTimeout`)
 
-   ```json
-   { "level": "info", "msg": "Server ready", "port": 54321, "url": "http://127.0.0.1:54321" }
-   ```
-
-2. **HTTP Health Check** (fallback): Poll the health endpoint until ready:
+2. **HTTP Health Check** (validation): After PID file appears, verify server responds:
 
    ```
    GET http://127.0.0.1:<port>/api/health
    ```
 
-   - Poll interval: 100ms
-   - Timeout: 10 seconds
    - Expected response: HTTP 200
 
-3. **Startup Sequence**:
+3. **Startup Sequence** (new process):
+
    ```
-   [Main Process]                    [ah webui subprocess]
+   [Electron Main]                   [ah webui subprocess]
         |                                    |
-        |--spawn("ah webui --port X")------->|
+        |--spawn("ah webui")---------------->|
         |                                    |
-        |<---stdout: "Server ready"----------|
+        |        [finds port 3001]           |
+        |        [binds to port]             |
+        |        [writes PID file]           |
+        |                                    |
+        |--poll for PID file---------------->|
+        |<--PID file exists-------------------|
+        |                                    |
+        |--GET /api/health------------------>|
+        |<--200 OK---------------------------|
         |                                    |
         |--BrowserWindow.loadURL()---------->|
+   ```
+
+4. **Startup Sequence** (existing process):
+   ```
+   [Electron Main]                   [existing ah webui]
         |                                    |
+        |--read PID file-------------------->|
+        |<--{pid: 123, port: 3001}-----------|
+        |                                    |
+        |--check process 123 alive---------->|
+        |<--yes------------------------------|
+        |                                    |
+        |--GET /api/health------------------>|
+        |<--200 OK---------------------------|
+        |                                    |
+        |--BrowserWindow.loadURL()---------->|
    ```
 
 ##### Graceful Shutdown Sequence
 
-When the Electron app closes, it must cleanly terminate the webui subprocess:
+**Server-side shutdown** (`ah webui`):
+
+1. **Signal Handling**: Handle SIGTERM and SIGINT for graceful shutdown
+2. **PID File Cleanup**: Remove PID file before exiting
+3. **Connection Draining**: Allow in-flight requests to complete (max 5 seconds)
+
+**Electron-side shutdown**:
+
+When the Electron app closes and it spawned the `ah webui` process:
 
 1. **Normal Shutdown** (user closes window):
    - Send SIGTERM to subprocess
    - Wait up to 5 seconds for graceful exit
    - If still running, send SIGKILL
 
-2. **Crash Recovery** (subprocess dies unexpectedly):
+2. **Shared Process**: If Electron connected to an existing `ah webui` (not spawned by it):
+   - Do NOT terminate the process (other clients may be using it)
+   - Simply disconnect and close the window
+
+3. **Crash Recovery** (subprocess dies unexpectedly):
    - Detect via `exit` event on ChildProcess
+   - PID file should be removed by the dying process (or will be detected as stale)
    - Show error UI with restart option
    - Log crash details for diagnostics
 
-3. **App Quit Coordination**:
+4. **App Quit Coordination**:
    ```typescript
    app.on('before-quit', async () => {
-     if (webuiProcess) {
+     // Only kill if we spawned it
+     if (webuiProcess && weSpawnedIt) {
        webuiProcess.kill('SIGTERM');
        await waitForExit(webuiProcess, 5000);
      }
@@ -153,13 +233,15 @@ The main process tracks webui status and exposes it to the renderer:
 
 GUI-specific webui settings (stored in electron-store):
 
-| Setting                    | Type    | Default | Description                             |
-| -------------------------- | ------- | ------- | --------------------------------------- |
-| `webui.autoStart`          | boolean | true    | Start webui automatically on app launch |
-| `webui.port`               | number  | null    | Fixed port (null = random)              |
-| `webui.startupTimeout`     | number  | 10000   | Max ms to wait for webui ready          |
-| `webui.restartOnCrash`     | boolean | true    | Auto-restart on unexpected exit         |
-| `webui.maxRestartAttempts` | number  | 3       | Max restart attempts before giving up   |
+| Setting                    | Type    | Default | Description                                        |
+| -------------------------- | ------- | ------- | -------------------------------------------------- |
+| `webui.autoStart`          | boolean | true    | Start webui automatically on app launch            |
+| `webui.startupTimeout`     | number  | 10000   | Max ms to wait for webui ready (PID file + health) |
+| `webui.restartOnCrash`     | boolean | true    | Auto-restart on unexpected exit (if we spawned it) |
+| `webui.maxRestartAttempts` | number  | 3       | Max restart attempts before giving up              |
+
+Note: Port configuration has been removed from GUI settings. Port discovery is now handled
+entirely by `ah webui` which writes the chosen port to the PID file.
 
 ### Window Management
 

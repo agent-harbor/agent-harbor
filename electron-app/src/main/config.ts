@@ -20,6 +20,10 @@ import Store from 'electron-store';
 /**
  * WebUI-specific configuration options.
  * These control the behavior of the `ah webui` subprocess.
+ *
+ * Note: Port configuration has been removed. Port discovery is now handled
+ * entirely by `ah webui` which writes the chosen port to a PID file.
+ * See Agent-Harbor-GUI.md for the PID file approach details.
  */
 export interface WebuiConfig {
   /**
@@ -30,15 +34,8 @@ export interface WebuiConfig {
   autoStart: boolean;
 
   /**
-   * Fixed port for the webui server.
-   * When null, a random available port is allocated.
-   * @default null
-   */
-  port: number | null;
-
-  /**
    * Maximum milliseconds to wait for webui to become ready.
-   * If the server doesn't respond within this time, startup fails.
+   * This includes waiting for the PID file to appear and the health check to pass.
    * @default 10000
    */
   startupTimeout: number;
@@ -46,6 +43,7 @@ export interface WebuiConfig {
   /**
    * Auto-restart the webui on unexpected exit (crash).
    * When false, the user must manually restart after crashes.
+   * Only applies if we spawned the process (not if reusing an existing server).
    * @default true
    */
   restartOnCrash: boolean;
@@ -106,12 +104,13 @@ export interface AppConfig {
  * Default WebUI configuration values as specified in Agent-Harbor-GUI.md.
  * These defaults are designed for the common use case:
  * - Auto-start the webui on app launch
- * - Use a random port to avoid conflicts
  * - Auto-restart on crash for reliability
+ *
+ * Note: Port is no longer configurable here. The `ah webui` process handles
+ * port discovery and writes it to a PID file.
  */
 export const DEFAULT_WEBUI_CONFIG: WebuiConfig = {
   autoStart: true,
-  port: null,
   startupTimeout: 10000,
   restartOnCrash: true,
   maxRestartAttempts: 3,
