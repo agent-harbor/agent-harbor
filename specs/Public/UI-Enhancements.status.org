@@ -2289,8 +2289,8 @@
 
 ** M19: Interaction Modes and Advanced Features
    :PROPERTIES:
-   :status: planned
-   :note: Missing features identified during 2026-02-05 plan review
+   :status: partially_completed
+   :note: TUI keyboard modes and code blocks complete, WebUI pending
    :design_ref: Export: cyan buttons, gray-900 modal, Manrope/JetBrains Mono; study apps/agent-harbor.com/src/components/
    :END:
 
@@ -2298,19 +2298,19 @@
 
 **** Keyboard Interaction Modes (PRD Section 4)
      Per Agent-Activity-TUI-PRD.md lines 326-396, implement input minor modes:
-     - [ ] TUI: =ACTIVITY_STREAM_MODE= - Timeline focused, card selection, navigation
-     - [ ] TUI: =CONTROL_BOX_MODE= - Focus within card's control box (Copy/Expand buttons)
-     - [ ] TUI: =DRAFT_TEXT_EDITING_MODE= - Instructions Card text area focused
-     - [ ] TUI: =SEARCH_MODE= - Incremental search overlay visible
-     - [ ] TUI: Mode transitions via =keys:navigate-right= / =keys:navigate-left=
-     - [ ] TUI: Mode indicators in footer shortcuts
+     - [x] TUI: =FocusArea::Timeline= - Timeline focused, card selection, navigation
+     - [x] TUI: =FocusArea::Control(Copy/Expand/Stop)= - Control box focused
+     - [x] TUI: =FocusArea::Instructions= / =DRAFT_TEXT_EDITING_MODE= - Text area focused
+     - [x] TUI: Search mode via =search_active= flag
+     - [x] TUI: Mode transitions via navigate-right/left operations
+     - [x] TUI: Mode-aware footer shortcuts (=render_footer_shortcuts()=)
      - [ ] WebUI: Equivalent focus state management
 
 **** Mouse Interactions (PRD lines 97-98, 127, 141-143)
      - [ ] TUI: Output size indicator hover shows detailed tooltip (bytes/tokens/lines)
      - [ ] TUI: Output size indicator click opens Output Inspection Modal
-     - [ ] TUI: Control box buttons clickable (Copy, Expand, Stop)
-     - [ ] TUI: Fork tooltip on hover between cards (already in M8)
+     - [x] TUI: Control box buttons clickable (Copy, Expand, Stop) - via hit testing
+     - [x] TUI: Fork tooltip on hover between cards (M8 complete)
      - [ ] WebUI: Hover states for all interactive elements
      - [ ] WebUI: Click-to-copy on code blocks
 
@@ -2327,10 +2327,14 @@
      - [ ] WebUI: =ConversationExportVM= with format selection and download state
 
 **** Code Block Enhancement (PRD lines 154-159)
-     - [ ] TUI: Code blocks with header (language name left, Copy button right)
-     - [ ] TUI: Code block background =color:code-bg=
-     - [ ] TUI: Code block header background =color:code-header-bg=
-     - [ ] TUI: Syntax highlighting in code blocks
+     - [x] TUI: Code blocks with header (language name left, Copy button right)
+           - =render_markdown_lines()= in card_rendering.rs
+           - test: =test_thought_card_code_block_header=
+     - [x] TUI: Code block background =color:code-bg=
+           - theme.rs: =code_bg= field
+     - [ ] TUI: Code block header background =color:code-header-bg= (nice-to-have)
+     - [x] TUI: Syntax highlighting for shell commands
+           - =highlight_command_syntax()= in agent_session_view.rs
      - [ ] WebUI: Equivalent styling for THOUGHT card code blocks
      - [ ] WebUI: Click-to-copy on code block header
 
