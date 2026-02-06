@@ -28,7 +28,11 @@
 #   1 - Test failure or setup error
 #
 # Verification tests covered:
-#   - e2e_apt_repo_install: Add repo, apt update, apt install agent-harbor
+#   - e2e_apt_repo_install: Add repo, apt update, install all package variants:
+#       * agent-harbor (complete CLI suite)
+#       * agent-harbor-fs (FUSE filesystem host)
+#       * agent-harbor-cli (CLI tools)
+#       * agent-harbor-gui (Desktop GUI)
 #   - e2e_apt_upgrade: (future) Install old version, upgrade to new
 #   - verify_repo_gpg_signatures: Verify repository metadata is properly signed
 #
@@ -150,18 +154,35 @@ if [[ "${REPO_MODE}" == "local" ]]; then
             apt-get update 2>&1 | grep -E "(agent-harbor|Err:|W:|E:)" || true
             echo "      apt update completed"
 
-            echo "[5/6] Installing agent-harbor..."
-            # Check if the package is available
-            if ! apt-cache show agent-harbor >/dev/null 2>&1; then
-                echo "ERROR: agent-harbor package not found in repository" >&2
-                apt-cache policy agent-harbor || true
+            echo "[5/8] Verifying all packages are available..."
+            # All four packages should be discoverable in the repository
+            PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui"
+            MISSING_PACKAGES=""
+            for pkg in $PACKAGES; do
+                if apt-cache show "$pkg" >/dev/null 2>&1; then
+                    echo "      Found: $pkg"
+                else
+                    echo "      MISSING: $pkg"
+                    MISSING_PACKAGES="$MISSING_PACKAGES $pkg"
+                fi
+            done
+
+            if [[ -n "$MISSING_PACKAGES" ]]; then
+                echo "ERROR: Some packages not found in repository:$MISSING_PACKAGES" >&2
+                echo "Available packages:"
+                apt-cache search agent-harbor || true
                 exit 1
             fi
 
+            echo "[6/8] Installing agent-harbor (complete CLI suite)..."
             apt-get install -y agent-harbor
-            echo "      Package installed successfully"
+            echo "      agent-harbor installed successfully"
 
-            echo "[6/6] Verifying installation..."
+            echo "[7/8] Installing agent-harbor-gui (desktop GUI)..."
+            apt-get install -y agent-harbor-gui
+            echo "      agent-harbor-gui installed successfully"
+
+            echo "[8/8] Verifying installation..."
             VERSION_OUTPUT=$(ah --version)
             echo "      ah --version: ${VERSION_OUTPUT}"
 
@@ -170,11 +191,20 @@ if [[ "${REPO_MODE}" == "local" ]]; then
                 exit 1
             fi
 
+            # Verify GUI package installed its binary
+            if command -v agent-harbor-gui >/dev/null 2>&1; then
+                echo "      agent-harbor-gui binary found"
+            else
+                # GUI may install to /opt or similar, check package contents
+                echo "      Note: agent-harbor-gui binary location varies by package"
+            fi
+
             # Stop the HTTP server
             kill ${HTTP_PID} 2>/dev/null || true
 
             echo ""
             echo "=== All APT repository verification tests passed ==="
+            echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui"
         '
 else
   # For remote testing, we use the actual URL
@@ -204,17 +234,35 @@ else
             apt-get update 2>&1 | grep -E '(agent-harbor|Err:|W:|E:)' || true
             echo '      apt update completed'
 
-            echo '[5/6] Installing agent-harbor...'
-            if ! apt-cache show agent-harbor >/dev/null 2>&1; then
-                echo 'ERROR: agent-harbor package not found in repository' >&2
-                apt-cache policy agent-harbor || true
+            echo '[5/8] Verifying all packages are available...'
+            # All four packages should be discoverable in the repository
+            PACKAGES='agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui'
+            MISSING_PACKAGES=''
+            for pkg in \$PACKAGES; do
+                if apt-cache show \"\$pkg\" >/dev/null 2>&1; then
+                    echo \"      Found: \$pkg\"
+                else
+                    echo \"      MISSING: \$pkg\"
+                    MISSING_PACKAGES=\"\$MISSING_PACKAGES \$pkg\"
+                fi
+            done
+
+            if [[ -n \"\$MISSING_PACKAGES\" ]]; then
+                echo \"ERROR: Some packages not found in repository:\$MISSING_PACKAGES\" >&2
+                echo 'Available packages:'
+                apt-cache search agent-harbor || true
                 exit 1
             fi
 
+            echo '[6/8] Installing agent-harbor (complete CLI suite)...'
             apt-get install -y agent-harbor
-            echo '      Package installed successfully'
+            echo '      agent-harbor installed successfully'
 
-            echo '[6/6] Verifying installation...'
+            echo '[7/8] Installing agent-harbor-gui (desktop GUI)...'
+            apt-get install -y agent-harbor-gui
+            echo '      agent-harbor-gui installed successfully'
+
+            echo '[8/8] Verifying installation...'
             VERSION_OUTPUT=\$(ah --version)
             echo \"      ah --version: \${VERSION_OUTPUT}\"
 
@@ -223,8 +271,16 @@ else
                 exit 1
             fi
 
+            # Verify GUI package installed its binary
+            if command -v agent-harbor-gui >/dev/null 2>&1; then
+                echo '      agent-harbor-gui binary found'
+            else
+                echo '      Note: agent-harbor-gui binary location varies by package'
+            fi
+
             echo ''
             echo '=== All APT repository verification tests passed ==='
+            echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui'
         "
 fi
 

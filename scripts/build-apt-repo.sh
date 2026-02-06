@@ -88,9 +88,13 @@
 #             Packages.gz
 #     pool/
 #       main/
-#         a/agent-harbor/       CLI package files
+#         a/agent-harbor/          Combined CLI package
 #           *.deb
-#         a/agent-harbor-gui/   GUI package files
+#         a/agent-harbor-fs/       FUSE filesystem host package
+#           *.deb
+#         a/agent-harbor-cli/      CLI tools package
+#           *.deb
+#         a/agent-harbor-gui/      Desktop GUI package
 #           *.deb
 #     gpg-key.asc               public GPG key for users to import
 #
@@ -337,32 +341,37 @@ sudo apt install agent-harbor
 
 ## Available Packages
 
-Agent Harbor is split into modular packages for flexible installation:
+Agent Harbor uses Nix bundlers to create fully self-contained packages. Each package
+bundles ALL dependencies internally (including fuse3, glibc, etc.), making them
+portable across Linux distributions without requiring system packages.
 
 ### CLI Packages
 
-| Package | Description | Dependencies |
-|---------|-------------|--------------|
-| `agent-harbor-fs` | FUSE filesystem host (agentfs-fuse) | fuse3 |
-| `agent-harbor-cli` | CLI tools (ah, ah-fs-snapshots-daemon) | agent-harbor-fs |
-| `agent-harbor` | Meta package (complete CLI suite) | agent-harbor-cli |
+| Package | Description | Use Case |
+|---------|-------------|----------|
+| `agent-harbor-fs` | FUSE filesystem host only | Minimal install for just the filesystem |
+| `agent-harbor-cli` | CLI tools (ah, ah-fs-snapshots-daemon, sandbox-tools) | Development and automation |
+| `agent-harbor` | Complete CLI suite (combined) | Recommended for most users |
 
 ### GUI Packages
 
-| Package | Description | Dependencies |
-|---------|-------------|--------------|
-| `agent-harbor-gui` | Desktop application (Electron) | - |
+| Package | Description | Use Case |
+|---------|-------------|----------|
+| `agent-harbor-gui` | Desktop application (Electron) | GUI users, works standalone or with CLI |
+
+> **Note:** Unlike traditional Debian packages, these do NOT have inter-package
+> dependencies. Each package is self-contained and can be installed independently.
 
 ### Install Options
 
 ```bash
-# Full CLI installation (recommended for server/headless)
+# Complete CLI suite (recommended for most users)
 sudo apt install agent-harbor
 
-# CLI-only installation (no GUI)
+# Just CLI tools
 sudo apt install agent-harbor-cli
 
-# FUSE filesystem host only
+# Just FUSE filesystem host
 sudo apt install agent-harbor-fs
 
 # Desktop GUI application
