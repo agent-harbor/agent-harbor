@@ -1756,12 +1756,16 @@ impl FsCore {
         };
 
         let user = self.user_for_process(pid);
-        self.ensure_parent_dir_allows_creation_for_user(user.as_ref(), parent_id)?;
 
         // Avoid allocating storage when the child already exists.
         {
             let nodes = self.nodes.lock().unwrap();
             let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+            if let Some(user_ref) = user.as_ref() {
+                if !self.allowed_for_user(parent_node, user_ref, false, true, true) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
             match &parent_node.kind {
                 NodeKind::Directory { children } => {
                     if children.contains_key(internal_name.as_str()) {
@@ -1877,7 +1881,6 @@ impl FsCore {
         };
 
         let user = self.user_for_process(pid);
-        self.ensure_parent_dir_allows_creation_for_user(user.as_ref(), parent_id)?;
 
         let dir_node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
@@ -1921,6 +1924,11 @@ impl FsCore {
             let mut nodes = self.nodes.lock().unwrap();
             {
                 let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+                if let Some(user_ref) = user.as_ref() {
+                    if !self.allowed_for_user(parent_node, user_ref, false, true, true) {
+                        return Err(FsError::AccessDenied);
+                    }
+                }
                 match &mut parent_node.kind {
                     NodeKind::Directory { children } => {
                         if children.contains_key(internal_name.as_str()) {
