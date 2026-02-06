@@ -307,6 +307,29 @@ pub struct CreateTaskRequest {
     /// Controls TUI style (animated/basic), output format (text/json/stream-json),
     /// and output flavor (native/ah).
     pub output: OutputConfig,
+    /// Task executor configuration for selecting execution mode.
+    ///
+    /// Controls whether the task is executed directly (native) or via the
+    /// Agent Harbor long-horizon loop driver (agent-harbor).
+    ///
+    /// Defaults to `native` for REST API clients. GUI clients should explicitly
+    /// set this to `agent-harbor` for orchestrated execution.
+    ///
+    /// Example:
+    /// ```json
+    /// {
+    ///   "taskExecutor": {
+    ///     "engine": "agent-harbor",
+    ///     "nodejsInterpreter": "electron"
+    ///   }
+    /// }
+    /// ```
+    #[serde(
+        rename = "taskExecutor",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub task_executor: Option<TaskExecutorRequest>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -1347,6 +1370,187 @@ pub struct LogQuery {
 pub struct IdempotencyKey(pub String);
 
 // =============================================================================
+// Task Executor API Types
+// =============================================================================
+// These types support the --task-executor integration for selecting between
+// native (direct agent execution) and agent-harbor (orchestrated) execution.
+// See: specs/Public/Task-Executor-Integration.status.org M1
+
+/// Task executor engine selection for API requests.
+///
+/// Controls how agent tasks are executed:
+/// - `native`: Direct agent execution (default for REST API clients)
+/// - `agent-harbor`: Orchestrated execution via Start-Up Agent and loop driver (default for GUI)
+///
+/// This is the API-facing enum that maps to the domain type `TaskExecutorEngine`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskExecutorEngineConfig {
+    /// Direct agent execution (default for REST API).
+    /// The agent runs with its native behavior, executing commands and editing files directly.
+    #[default]
+    Native,
+    /// Orchestrated execution via Agent Harbor's long-horizon loop driver.
+    /// Uses a Start-Up Agent for planning and coordinates implementation/review cycles.
+    #[serde(alias = "ah")]
+    AgentHarbor,
+}
+
+impl std::fmt::Display for TaskExecutorEngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaskExecutorEngineConfig::Native => write!(f, "native"),
+            TaskExecutorEngineConfig::AgentHarbor => write!(f, "agent-harbor"),
+        }
+    }
+}
+
+impl std::str::FromStr for TaskExecutorEngineConfig {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().replace(' ', "-").as_str() {
+            "native" => Ok(TaskExecutorEngineConfig::Native),
+            "agent-harbor" | "ah" => Ok(TaskExecutorEngineConfig::AgentHarbor),
+            _ => Err(format!(
+                "Unknown task executor: {}. Expected 'native', 'agent-harbor', or 'ah'",
+                s
+            )),
+        }
+    }
+}
+
+/// Node.js interpreter selection for API requests.
+///
+/// When using the `agent-harbor` task executor, a Node.js runtime is required
+/// to execute the TypeScript loop driver.
+///
+/// - `auto`: Automatically detect the best available interpreter (Electron > node)
+/// - `electron`: Use the Electron binary bundled with the GUI application
+/// - Custom path: Use a specific Node.js executable at the given path
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum NodejsInterpreterConfig {
+    /// Automatically detect the best available interpreter.
+    #[default]
+    Auto,
+    /// Use the Electron binary bundled with the GUI application.
+    Electron,
+    /// Use a specific Node.js executable at the given path.
+    #[serde(untagged)]
+    Path(String),
+}
+
+impl std::fmt::Display for NodejsInterpreterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NodejsInterpreterConfig::Auto => write!(f, "auto"),
+            NodejsInterpreterConfig::Electron => write!(f, "electron"),
+            NodejsInterpreterConfig::Path(path) => write!(f, "{}", path),
+        }
+    }
+}
+
+impl std::str::FromStr for NodejsInterpreterConfig {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "auto" => Ok(NodejsInterpreterConfig::Auto),
+            "electron" => Ok(NodejsInterpreterConfig::Electron),
+            _ => Ok(NodejsInterpreterConfig::Path(s.to_string())),
+        }
+    }
+}
+
+/// Task executor configuration for API requests.
+///
+/// Combines the executor engine selection with Node.js interpreter settings.
+/// The `nodejs_interpreter` setting is only relevant when `engine` is set to
+/// `agent-harbor`.
+///
+/// ## Default Values
+/// - For REST API requests: `engine` defaults to `native`
+/// - For GUI requests: `engine` defaults to `agent-harbor`
+///
+/// ## Example JSON
+/// ```json
+/// {
+///   "taskExecutor": {
+///     "engine": "agent-harbor",
+///     "nodejsInterpreter": "electron"
+///   }
+/// }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct TaskExecutorRequest {
+    /// The execution engine: "native" or "agent-harbor"
+    #[serde(default)]
+    pub engine: TaskExecutorEngineConfig,
+    /// Node.js interpreter for agent-harbor executor: "auto", "electron", or a path
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodejs_interpreter: Option<NodejsInterpreterConfig>,
+}
+
+impl TaskExecutorRequest {
+    /// Create a new TaskExecutorRequest with native engine (default for API)
+    pub fn native() -> Self {
+        Self {
+            engine: TaskExecutorEngineConfig::Native,
+            nodejs_interpreter: None,
+        }
+    }
+
+    /// Create a new TaskExecutorRequest for agent-harbor execution
+    pub fn agent_harbor() -> Self {
+        Self {
+            engine: TaskExecutorEngineConfig::AgentHarbor,
+            nodejs_interpreter: Some(NodejsInterpreterConfig::Auto),
+        }
+    }
+
+    /// Create a new TaskExecutorRequest for agent-harbor with Electron interpreter
+    pub fn agent_harbor_with_electron() -> Self {
+        Self {
+            engine: TaskExecutorEngineConfig::AgentHarbor,
+            nodejs_interpreter: Some(NodejsInterpreterConfig::Electron),
+        }
+    }
+
+    /// Check if this configuration uses the orchestrated loop driver
+    pub fn uses_loop_driver(&self) -> bool {
+        matches!(self.engine, TaskExecutorEngineConfig::AgentHarbor)
+    }
+
+    /// Validate the configuration
+    pub fn validate(&self) -> Result<Vec<String>, String> {
+        let mut warnings = Vec::new();
+
+        // Warn if nodejs_interpreter is set but engine is native
+        if self.engine == TaskExecutorEngineConfig::Native && self.nodejs_interpreter.is_some() {
+            warnings.push(format!(
+                "The 'nodejsInterpreter' setting ({}) is ignored when 'engine' is 'native'. \
+                 It only applies when using the 'agent-harbor' executor.",
+                self.nodejs_interpreter.as_ref().unwrap()
+            ));
+        }
+
+        // Validate that custom path is provided if Path variant is used
+        if let Some(NodejsInterpreterConfig::Path(ref path)) = self.nodejs_interpreter {
+            if path.trim().is_empty() {
+                return Err("Node.js interpreter path cannot be empty".to_string());
+            }
+        }
+
+        Ok(warnings)
+    }
+}
+
+// =============================================================================
 // Task API Types (Long-Horizon Task Execution)
 // =============================================================================
 // These types support the long-horizon loop driver's Task management endpoints.
@@ -1722,6 +1926,19 @@ pub struct CreateSessionRequest {
     /// Output configuration for the session execution
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<OutputConfig>,
+
+    /// Task executor configuration for selecting execution mode.
+    ///
+    /// Controls whether the session is executed directly (native) or via the
+    /// Agent Harbor long-horizon loop driver (agent-harbor).
+    ///
+    /// Defaults to `native` for REST API clients.
+    #[serde(
+        rename = "taskExecutor",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub task_executor: Option<TaskExecutorRequest>,
 
     /// Labels for session categorization and filtering
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]

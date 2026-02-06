@@ -81,7 +81,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FilterQuery,
             LogQuery,
             IdempotencyKey,
-            ProblemDetails
+            ProblemDetails,
+            TaskExecutorEngineConfig,
+            NodejsInterpreterConfig,
+            TaskExecutorRequest
         ))
     )]
     struct ApiDoc;
