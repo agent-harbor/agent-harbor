@@ -1,0 +1,402 @@
+# How to Set Up Cloudflare R2 Repositories
+
+This guide explains how to configure Cloudflare R2 buckets for hosting APT and
+YUM package repositories. Once configured, users can install Agent Harbor using
+their distribution's package manager with automatic updates.
+
+**Audience:** Team admins and release engineers setting up the CI/CD pipeline.
+For general release workflow information, see the
+[Release Checklist](../Release-Checklist.md).
+
+## Overview
+
+Agent Harbor uses Cloudflare R2 (S3-compatible object storage) to host Linux
+package repositories. R2 provides:
+
+- Global CDN distribution with low latency
+- No egress fees (unlike AWS S3)
+- Easy custom domain configuration
+- Public access without authentication for users
+
+```
+ Repository Infrastructure
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                                                                             │
+│   GitHub Actions                                                            │
+│   ┌─────────────────────────────────────────────────────────────────────┐   │
+│   │ build-linux → build-apt-repo → build-yum-repo → upload-to-r2       │   │
+│   │   (Nix)        (reprepro)       (createrepo_c)     (rclone)        │   │
+│   └─────────────────────────────────────────────────────────────────────┘   │
+│                                         │                                   │
+│                                         ▼                                   │
+│                     ┌───────────────────────────────────────┐               │
+│                     │          Cloudflare R2                │               │
+│                     │  ┌─────────────┐  ┌─────────────┐     │               │
+│                     │  │ apt-agent-  │  │ yum-agent-  │     │               │
+│                     │  │   harbor    │  │   harbor    │     │               │
+│                     │  └──────┬──────┘  └──────┬──────┘     │               │
+│                     └─────────┼────────────────┼────────────┘               │
+│                               │                │                            │
+└───────────────────────────────┼────────────────┼────────────────────────────┘
+                                │                │
+                                ▼                ▼
+                    apt.agent-harbor.com    yum.agent-harbor.com
+                              │                │
+                              ▼                ▼
+                         ┌────────────────────────────┐
+                         │     End Users              │
+                         │  apt install agent-harbor  │
+                         │  dnf install agent-harbor  │
+                         └────────────────────────────┘
+```
+
+## Prerequisites
+
+| Requirement                    | Notes                                         |
+| ------------------------------ | --------------------------------------------- |
+| Cloudflare account             | Free tier is sufficient                       |
+| Domain managed by Cloudflare   | For custom domain configuration               |
+| GitHub repository admin access | For managing repository secrets               |
+
+## Step 1 — Create R2 Buckets
+
+### Log in to Cloudflare Dashboard
+
+1. Go to [Cloudflare Dashboard](https://dash.cloudflare.com)
+2. Select your account
+
+### Create the APT Repository Bucket
+
+1. Navigate to **R2** in the sidebar
+2. Click **Create bucket**
+3. Configure the bucket:
+   - **Bucket name:** `apt-agent-harbor`
+   - **Location:** Automatic (or choose a specific region)
+4. Click **Create bucket**
+
+### Create the YUM Repository Bucket
+
+Repeat the above steps with:
+- **Bucket name:** `yum-agent-harbor`
+
+## Step 2 — Enable Public Access
+
+For each bucket, enable public access so users can download packages without
+authentication.
+
+### Configure apt-agent-harbor Bucket
+
+1. Go to **R2** > **apt-agent-harbor**
+2. Click **Settings** tab
+3. Under **Public access**, click **Allow Access**
+4. Confirm the action
+
+### Configure yum-agent-harbor Bucket
+
+Repeat for the `yum-agent-harbor` bucket.
+
+> **Note:** Public access means anyone can read files, but only authenticated
+> API calls can write. This is the correct configuration for package repositories.
+
+## Step 3 — Configure Custom Domains
+
+Custom domains provide user-friendly URLs and automatic TLS certificates.
+
+### Add Domain to APT Bucket
+
+1. Go to **R2** > **apt-agent-harbor** > **Settings**
+2. Under **Custom Domains**, click **Connect Domain**
+3. Enter: `apt.agent-harbor.com`
+4. Click **Continue**
+5. If your domain is on Cloudflare DNS:
+   - Cloudflare automatically adds the required DNS records
+   - Click **Activate**
+6. If using external DNS:
+   - Add the CNAME record shown
+   - Wait for DNS propagation
+   - Click **Activate**
+
+### Add Domain to YUM Bucket
+
+Repeat for `yum.agent-harbor.com` on the `yum-agent-harbor` bucket.
+
+### Manual DNS Configuration
+
+If not using Cloudflare DNS, add these CNAME records:
+
+```
+apt.agent-harbor.com  CNAME  pub-<account-id>.r2.dev
+yum.agent-harbor.com  CNAME  pub-<account-id>.r2.dev
+```
+
+The exact R2 public hostname is shown in the bucket settings under **Public URL**.
+
+## Step 4 — Create R2 API Credentials
+
+The CI/CD pipeline needs API credentials to upload files to R2.
+
+### Create API Token
+
+1. Go to **R2** in the sidebar
+2. Click **Manage R2 API Tokens** (upper right)
+3. Click **Create API Token**
+4. Configure the token:
+   - **Token name:** `agent-harbor-release-pipeline`
+   - **Permissions:** Object Read & Write
+   - **Specify bucket(s):** Select both `apt-agent-harbor` and `yum-agent-harbor`
+   - **TTL:** No expiration (or set a reminder to rotate)
+5. Click **Create API Token**
+6. **Copy both credentials immediately** (shown only once):
+   - Access Key ID
+   - Secret Access Key
+
+### Get Account ID
+
+The account ID is in your Cloudflare Dashboard URL:
+
+```
+https://dash.cloudflare.com/<account-id>/...
+                            ^^^^^^^^^^^^
+                            This is your account ID
+```
+
+Or find it in **R2** > **Overview** page.
+
+## Step 5 — Configure GitHub Secrets
+
+Add these secrets to your GitHub repository (Settings > Secrets and variables >
+Actions):
+
+| Secret                     | Value                           | How to Obtain                    |
+| -------------------------- | ------------------------------- | -------------------------------- |
+| `CLOUDFLARE_ACCOUNT_ID`    | 32-character account ID         | Dashboard URL or R2 Overview     |
+| `CLOUDFLARE_R2_ACCESS_KEY` | R2 API Access Key ID            | From Step 4 token creation       |
+| `CLOUDFLARE_R2_SECRET_KEY` | R2 API Secret Access Key        | From Step 4 token creation       |
+
+### Adding Secrets via GitHub CLI
+
+```bash
+gh secret set CLOUDFLARE_ACCOUNT_ID --body "your-32-char-account-id"
+gh secret set CLOUDFLARE_R2_ACCESS_KEY --body "your-access-key-id"
+gh secret set CLOUDFLARE_R2_SECRET_KEY --body "your-secret-access-key"
+```
+
+## Step 6 — Verify the Setup
+
+### Test Bucket Access
+
+After uploading content (either manually or via CI), verify public access:
+
+```bash
+# Test APT repository
+curl -I https://apt.agent-harbor.com/gpg-key.asc
+# Should return: HTTP/2 200
+
+# Test YUM repository
+curl -I https://yum.agent-harbor.com/repodata/repomd.xml
+# Should return: HTTP/2 200
+```
+
+### Test DNS Resolution
+
+```bash
+# Verify DNS records
+dig apt.agent-harbor.com
+dig yum.agent-harbor.com
+
+# Both should resolve to Cloudflare IPs
+```
+
+### Test TLS Certificates
+
+```bash
+# Verify TLS is working
+curl -vI https://apt.agent-harbor.com 2>&1 | grep -A5 "Server certificate"
+```
+
+## Manual Upload for Testing
+
+Before the first release, you can manually upload test content to verify the
+setup works.
+
+### Upload Using rclone
+
+```bash
+# Configure rclone for R2
+cat >> ~/.config/rclone/rclone.conf << EOF
+[r2]
+type = s3
+provider = Cloudflare
+access_key_id = YOUR_ACCESS_KEY
+secret_access_key = YOUR_SECRET_KEY
+endpoint = https://YOUR_ACCOUNT_ID.r2.cloudflarestorage.com
+acl = private
+EOF
+
+# Test upload
+echo "Test file" > test.txt
+rclone copy test.txt r2:apt-agent-harbor/
+
+# Verify
+curl https://apt.agent-harbor.com/test.txt
+
+# Clean up
+rclone delete r2:apt-agent-harbor/test.txt
+```
+
+### Upload Using AWS CLI
+
+R2 is S3-compatible, so AWS CLI works:
+
+```bash
+# Configure AWS CLI for R2
+export AWS_ACCESS_KEY_ID="your-access-key"
+export AWS_SECRET_ACCESS_KEY="your-secret-key"
+export AWS_ENDPOINT_URL="https://YOUR_ACCOUNT_ID.r2.cloudflarestorage.com"
+
+# Test upload
+aws s3 cp test.txt s3://apt-agent-harbor/
+
+# List bucket contents
+aws s3 ls s3://apt-agent-harbor/
+```
+
+## How the CI Pipeline Uses R2
+
+The release workflow uploads repositories using rclone:
+
+```yaml
+# Excerpt from .github/workflows/release.yml
+- name: Upload repositories to Cloudflare R2
+  env:
+    CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    CLOUDFLARE_R2_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY }}
+    CLOUDFLARE_R2_SECRET_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_KEY }}
+  run: |
+    # Configure rclone
+    mkdir -p ~/.config/rclone
+    cat > ~/.config/rclone/rclone.conf << EOF
+    [r2]
+    type = s3
+    provider = Cloudflare
+    access_key_id = ${CLOUDFLARE_R2_ACCESS_KEY}
+    secret_access_key = ${CLOUDFLARE_R2_SECRET_KEY}
+    endpoint = https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com
+    EOF
+
+    # Sync APT repository
+    rclone sync dist/apt-repo/ r2:apt-agent-harbor/ \
+      --exclude "db/**" \
+      --exclude "conf/**"
+
+    # Sync YUM repository
+    rclone sync dist/yum-repo/ r2:yum-agent-harbor/
+```
+
+## Cost Considerations
+
+Cloudflare R2 pricing (as of 2024):
+
+| Resource         | Free Tier      | Beyond Free Tier          |
+| ---------------- | -------------- | ------------------------- |
+| Storage          | 10 GB/month    | $0.015/GB-month           |
+| Class A ops      | 1M/month       | $4.50/million             |
+| Class B ops      | 10M/month      | $0.36/million             |
+| Egress           | Unlimited      | Free (no egress charges)  |
+
+Package repositories typically fall well within the free tier for small to
+medium projects.
+
+## Troubleshooting
+
+### "AccessDenied" on Public URL
+
+**Problem:** Users get 403 errors when accessing the repository
+
+**Solutions:**
+
+1. Verify public access is enabled (Step 2)
+2. Check the custom domain is activated
+3. Verify the object exists:
+   ```bash
+   # Using rclone to list bucket contents
+   rclone ls r2:apt-agent-harbor/
+   ```
+
+### "SignatureDoesNotMatch" During Upload
+
+**Problem:** CI fails with S3 signature error
+
+**Solutions:**
+
+1. Verify the access key and secret key are correct
+2. Check for trailing whitespace in GitHub Secrets
+3. Ensure the endpoint URL uses the correct account ID
+
+### Custom Domain Not Working
+
+**Problem:** DNS resolves but HTTPS fails
+
+**Solutions:**
+
+1. Wait up to 15 minutes for TLS certificate provisioning
+2. Verify the custom domain is "Active" in bucket settings
+3. Check for conflicting DNS records (CNAME flattening may be needed)
+
+### "NoSuchBucket" Error
+
+**Problem:** Upload fails with bucket not found
+
+**Solution:** Verify bucket names match exactly (case-sensitive):
+- Bucket name: `apt-agent-harbor` (not `apt.agent-harbor`)
+- R2 path: `r2:apt-agent-harbor/` (note the colon, not slash)
+
+### Cache Issues
+
+**Problem:** Users see stale package metadata after release
+
+**Solution:** R2 caching can be configured via Cloudflare Cache Rules:
+
+1. Go to **Caching** > **Cache Rules**
+2. Create a rule for `apt.agent-harbor.com/*`:
+   - Set TTL based on your release frequency
+   - Consider shorter TTL for `InRelease` and `repomd.xml`
+
+Or add cache-control headers during upload:
+
+```bash
+rclone copy dist/apt-repo/dists/ r2:apt-agent-harbor/dists/ \
+  --header-upload "Cache-Control: max-age=300"
+```
+
+## Security Considerations
+
+### Access Control
+
+- R2 API tokens should have minimal required permissions
+- Use separate tokens for read-only and write access if needed
+- Rotate API tokens periodically
+
+### Content Security
+
+- All packages should be GPG-signed (see [Linux Package Signing](how-to-set-up-linux-package-signing.md))
+- Repository metadata (InRelease, repomd.xml) should be signed
+- Users verify signatures before installing packages
+
+### Audit Logging
+
+Enable R2 audit logs in Cloudflare to track:
+
+- Upload/delete operations
+- API token usage
+- Access patterns
+
+## References
+
+- [Cloudflare R2 Documentation](https://developers.cloudflare.com/r2/)
+- [R2 Public Buckets](https://developers.cloudflare.com/r2/buckets/public-buckets/)
+- [R2 Custom Domains](https://developers.cloudflare.com/r2/buckets/public-buckets/#custom-domains)
+- [R2 API Tokens](https://developers.cloudflare.com/r2/api/s3/tokens/)
+- [rclone R2 Configuration](https://rclone.org/s3/#cloudflare-r2)
+- [Linux Package Signing](how-to-set-up-linux-package-signing.md) — Related guide for GPG signing
+- [Install Script Hosting](how-to-set-up-install-script-hosting.md) — Related guide for install.agentharbor.io
