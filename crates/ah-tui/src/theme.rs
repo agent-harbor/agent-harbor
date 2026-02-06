@@ -162,6 +162,13 @@ pub struct Theme {
     pub diff_add_hl: Color,    // Highlight for changed chars in added lines
     pub diff_remove_hl: Color, // Highlight for changed chars in removed lines
 
+    // Search highlighting colors (M11)
+    // Used to highlight matching text in cards when search is active
+    pub search_match_bg: Color,         // Background for matching text
+    pub search_match_fg: Color,         // Foreground for matching text
+    pub search_current_match_bg: Color, // Background for current/focused match
+    pub search_current_match_fg: Color, // Foreground for current/focused match
+
     // Spinners
     pub spinners: HashMap<String, Spinner>,
 }
@@ -217,11 +224,17 @@ impl Default for Theme {
 
             // Diff visualization colors from tui_mockup.py lines 1100-1108
             // Background colors for diff lines
-            diff_add_bg: Color::Rgb(25, 50, 35),    // Dark green background for added lines
+            diff_add_bg: Color::Rgb(25, 50, 35), // Dark green background for added lines
             diff_remove_bg: Color::Rgb(60, 25, 35), // Dark red background for removed lines
             // Highlight colors for intra-line changes (brighter versions)
-            diff_add_hl: Color::Rgb(40, 80, 55),     // Brighter green for changed chars in added
+            diff_add_hl: Color::Rgb(40, 80, 55), // Brighter green for changed chars in added
             diff_remove_hl: Color::Rgb(100, 40, 55), // Brighter red for changed chars in removed
+
+            // Search highlighting colors - using yellow/amber tones for visibility
+            search_match_bg: Color::Rgb(100, 80, 30),    // Muted amber background for matches
+            search_match_fg: Color::Rgb(205, 214, 244),  // Normal text color for readability
+            search_current_match_bg: Color::Rgb(180, 140, 50), // Brighter amber for current match
+            search_current_match_fg: Color::Rgb(20, 20, 30),   // Dark text for contrast
 
             spinners,
         }
@@ -265,6 +278,13 @@ impl Theme {
             diff_remove_bg: Color::Rgb(127, 29, 29), // red-800
             diff_add_hl: Color::Rgb(34, 197, 94),    // green-500 (brighter)
             diff_remove_hl: Color::Rgb(239, 68, 68), // red-500 (brighter)
+
+            // Search highlighting colors for high contrast
+            // Using bright yellow/amber for maximum visibility
+            search_match_bg: Color::Rgb(161, 98, 7),       // amber-600
+            search_match_fg: Color::Rgb(3, 7, 18),         // slate-950 (dark for contrast)
+            search_current_match_bg: Color::Rgb(245, 158, 11), // amber-400 (brighter)
+            search_current_match_fg: Color::Rgb(3, 7, 18),     // slate-950 (dark for contrast)
 
             spinners: default.spinners,
         }
@@ -458,6 +478,15 @@ impl Theme {
             "diff-remove-bg" | "diff_remove_bg" => Some(self.diff_remove_bg),
             "diff-add-hl" | "diff_add_hl" => Some(self.diff_add_hl),
             "diff-remove-hl" | "diff_remove_hl" => Some(self.diff_remove_hl),
+            // Search highlighting colors
+            "search-match-bg" | "search_match_bg" => Some(self.search_match_bg),
+            "search-match-fg" | "search_match_fg" => Some(self.search_match_fg),
+            "search-current-match-bg" | "search_current_match_bg" => {
+                Some(self.search_current_match_bg)
+            }
+            "search-current-match-fg" | "search_current_match_fg" => {
+                Some(self.search_current_match_fg)
+            }
             _ => None,
         }
     }

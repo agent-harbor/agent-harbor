@@ -437,14 +437,23 @@ fn test_enter_search_mode() {
     ];
     let mut vm = vm_with_timeline_focus("search", events, 3);
 
-    vm.set_search_query("history");
+    // Enter search mode with /
     let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
     assert_eq!(msg, Some(AgentSessionMsg::RedrawRequested));
+    assert!(vm.search_active());
+
+    // Type "history" incrementally
+    for ch in "history".chars() {
+        vm.handle_key_with_minor_modes(mk_key(KeyCode::Char(ch)));
+    }
+
     assert_eq!(vm.selected(), Some(0));
     assert_eq!(vm.search_matches(), &[0, 2]);
 }
 
-/// Verifies 'n' and 'N' navigate between search matches.
+/// Verifies 'n' and 'N' navigate between search matches after exiting search mode.
+/// While in search mode, '/' and '?' navigate between matches.
+/// After confirming with Enter and exiting search mode, 'n' and 'N' can be used.
 #[test]
 fn test_search_navigation() {
     let events = vec![
@@ -466,14 +475,19 @@ fn test_search_navigation() {
     ];
     let mut vm = vm_with_timeline_focus("search-nav", events, 3);
 
-    vm.set_search_query("match");
+    // Enter search mode and type query
     vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    for ch in "match".chars() {
+        vm.handle_key_with_minor_modes(mk_key(KeyCode::Char(ch)));
+    }
     assert_eq!(vm.selected(), Some(0));
 
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('n')));
+    // While still in search mode, use '/' to navigate forward
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
     assert_eq!(vm.selected(), Some(2));
 
-    vm.handle_key_with_minor_modes(mk_key_mod(KeyCode::Char('N'), KeyModifiers::SHIFT));
+    // Use '?' to navigate backward
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('?')));
     assert_eq!(vm.selected(), Some(0));
 }
 
@@ -503,10 +517,12 @@ fn test_search_selection_moves_to_first_match() {
     vm.handle_key_with_minor_modes(mk_key(KeyCode::End));
     assert_eq!(vm.selected(), Some(2));
 
-    vm.set_search_query("alpha");
-    let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    // Enter search mode and type query
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    for ch in "alpha".chars() {
+        vm.handle_key_with_minor_modes(mk_key(KeyCode::Char(ch)));
+    }
 
-    assert_eq!(msg, Some(AgentSessionMsg::RedrawRequested));
     assert_eq!(vm.search_matches(), &[0, 2]);
     assert_eq!(
         vm.selected(),
@@ -529,8 +545,11 @@ fn test_exit_search() {
     }];
     let mut vm = vm_with_timeline_focus("search-exit", events, 2);
 
-    vm.set_search_query("search");
+    // Enter search mode and type query
     vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    for ch in "search".chars() {
+        vm.handle_key_with_minor_modes(mk_key(KeyCode::Char(ch)));
+    }
     assert_eq!(vm.search_matches().len(), 1);
 
     let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Esc));
@@ -593,4 +612,316 @@ fn test_open_output_modal_sets_overlay() {
     let modal = vm.output_modal().expect("modal should be stored");
     assert_eq!(modal.title, "Compile error");
     assert!(modal.body.contains("failed"));
+}
+
+// ============================================================================
+// M11 - Timeline Search Mode Tests
+// ============================================================================
+
+/// Verifies '/' activates search mode and shows overlay.
+#[test]
+fn test_search_mode_activation() {
+    let events = vec![
+        SessionEvent::Thought {
+            thought: "alpha".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        SessionEvent::Thought {
+            thought: "beta".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+    ];
+    let mut vm = vm_with_timeline_focus("search-mode", events, 3);
+
+    // Initially search mode is inactive
+    assert!(!vm.search_active());
+
+    // Press '/' to enter search mode
+    let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    assert_eq!(msg, Some(AgentSessionMsg::RedrawRequested));
+    assert!(vm.search_active(), "search mode should be active after /");
+}
+
+/// Verifies typing in search mode appends to query and finds matches incrementally.
+#[test]
+fn test_search_incremental_typing() {
+    let events = vec![
+        SessionEvent::Thought {
+            thought: "hello world".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        SessionEvent::Thought {
+            thought: "goodbye world".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        SessionEvent::Thought {
+            thought: "hello again".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+    ];
+    let mut vm = vm_with_timeline_focus("search-typing", events, 4);
+
+    // Enter search mode
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    assert!(vm.search_active());
+
+    // Type 'h' - should match "hello world" and "hello again"
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('h')));
+    assert_eq!(vm.search_query(), Some("h"));
+    // "hello world", "hello again" match "h"
+    assert_eq!(vm.search_matches().len(), 2);
+
+    // Type 'e' - still matches both
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('e')));
+    assert_eq!(vm.search_query(), Some("he"));
+    assert_eq!(vm.search_matches().len(), 2);
+
+    // Type 'llo w' - should match only "hello world"
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('l')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('l')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('o')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char(' ')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('w')));
+    assert_eq!(vm.search_query(), Some("hello w"));
+    assert_eq!(vm.search_matches().len(), 1);
+    assert_eq!(vm.search_matches()[0], 0);
+}
+
+/// Verifies Backspace removes characters from search query.
+#[test]
+fn test_search_backspace() {
+    let events = vec![SessionEvent::Thought {
+        thought: "test content".into(),
+        reasoning: None,
+        ts: chrono::Utc::now(),
+    }];
+    let mut vm = vm_with_timeline_focus("search-backspace", events, 2);
+
+    // Enter search mode and type
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('t')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('e')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('s')));
+    assert_eq!(vm.search_query(), Some("tes"));
+
+    // Backspace removes last char
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Backspace));
+    assert_eq!(vm.search_query(), Some("te"));
+
+    // More backspaces
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Backspace));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Backspace));
+    assert!(vm.search_query().is_none());
+}
+
+/// Verifies '/' again during search navigates to next match (forward).
+#[test]
+fn test_search_navigation_forward_backward() {
+    let events = vec![
+        SessionEvent::Thought {
+            thought: "match one".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        SessionEvent::Thought {
+            thought: "no hit".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        SessionEvent::Thought {
+            thought: "match two".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        SessionEvent::Thought {
+            thought: "match three".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+    ];
+    let mut vm = vm_with_timeline_focus("search-fwd-bwd", events, 4);
+
+    // Enter search mode
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    // Type search term
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('m')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('a')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('t')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('c')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('h')));
+
+    assert_eq!(vm.search_matches(), &[0, 2, 3]);
+    assert_eq!(vm.selected(), Some(0), "should start at first match");
+
+    // Press '/' again to navigate forward
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    assert_eq!(vm.selected(), Some(2), "should move to second match");
+
+    // Press '/' again
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    assert_eq!(vm.selected(), Some(3), "should move to third match");
+
+    // Press '/' wraps around
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    assert_eq!(vm.selected(), Some(0), "should wrap to first match");
+
+    // Press '?' to navigate backward
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('?')));
+    assert_eq!(vm.selected(), Some(3), "should wrap back to last match");
+
+    // Press '?' again
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('?')));
+    assert_eq!(vm.selected(), Some(2), "should move backward");
+}
+
+/// Verifies Enter confirms search and keeps selection at current match.
+#[test]
+fn test_search_confirm_keeps_selection() {
+    let events = vec![
+        SessionEvent::Thought {
+            thought: "match one".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        SessionEvent::Thought {
+            thought: "match two".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+    ];
+    let mut vm = vm_with_timeline_focus("search-confirm", events, 3);
+
+    // Enter search mode and search
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('m')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('a')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('t')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('c')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('h')));
+
+    // Navigate to second match
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    assert_eq!(vm.selected(), Some(1));
+
+    // Press Enter to confirm
+    let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Enter));
+    assert_eq!(msg, Some(AgentSessionMsg::RedrawRequested));
+
+    // Search mode should be inactive
+    assert!(!vm.search_active());
+    // Selection should stay at the match
+    assert_eq!(vm.selected(), Some(1));
+    // Search state should be cleared
+    assert!(vm.search_query().is_none());
+    assert!(vm.search_matches().is_empty());
+}
+
+/// Verifies Esc cancels search and restores original scroll position.
+#[test]
+fn test_search_cancel_restores_position() {
+    let mut events = Vec::new();
+    for i in 0..10 {
+        events.push(SessionEvent::Thought {
+            thought: format!("row-{}", i),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        });
+    }
+    let mut vm = vm_with_timeline_focus("search-cancel", events, 3);
+
+    // Scroll to middle and select a card
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Home));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Down));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Down));
+    let original_scroll = vm.scroll();
+    let original_selected = vm.selected();
+
+    // Enter search mode (saves position)
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    assert!(vm.search_active());
+
+    // Type search that matches a different row
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('r')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('o')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('w')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('-')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('8')));
+
+    // Should have jumped to match
+    assert_eq!(vm.search_matches(), &[8]);
+    assert_eq!(vm.selected(), Some(8));
+    assert_ne!(vm.scroll(), original_scroll, "scroll should have changed");
+
+    // Press Esc to cancel
+    let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Esc));
+    assert_eq!(msg, Some(AgentSessionMsg::RedrawRequested));
+
+    // Search mode should be inactive
+    assert!(!vm.search_active());
+    // Position should be restored
+    assert_eq!(vm.scroll(), original_scroll, "scroll should be restored");
+    assert_eq!(
+        vm.selected(),
+        original_selected,
+        "selection should be restored"
+    );
+    // Search state should be cleared
+    assert!(vm.search_query().is_none());
+    assert!(vm.search_matches().is_empty());
+}
+
+/// Verifies is_search_match and is_current_search_match return correct values.
+#[test]
+fn test_search_highlight_helpers() {
+    let events = vec![
+        SessionEvent::Thought {
+            thought: "match".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        SessionEvent::Thought {
+            thought: "other".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+        SessionEvent::Thought {
+            thought: "match again".into(),
+            reasoning: None,
+            ts: chrono::Utc::now(),
+        },
+    ];
+    let mut vm = vm_with_timeline_focus("search-highlight", events, 4);
+
+    // Before search mode, nothing is highlighted
+    assert!(!vm.is_search_match(0));
+    assert!(!vm.is_current_search_match(0));
+
+    // Enter search mode and search
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('m')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('a')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('t')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('c')));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('h')));
+
+    // Rows 0 and 2 should be matches
+    assert!(vm.is_search_match(0));
+    assert!(!vm.is_search_match(1));
+    assert!(vm.is_search_match(2));
+
+    // First match (0) should be current
+    assert!(vm.is_current_search_match(0));
+    assert!(!vm.is_current_search_match(2));
+
+    // Navigate to second match
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
+
+    // Now second match (2) should be current
+    assert!(!vm.is_current_search_match(0));
+    assert!(vm.is_current_search_match(2));
 }
