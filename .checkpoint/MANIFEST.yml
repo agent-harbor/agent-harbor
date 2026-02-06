@@ -1,0 +1,31 @@
+checkpoint:
+  date: "2026-02-06"
+  repo: "agent-harbor-2"
+  branch: "tui-linux-dashboard"
+
+commands:
+  reproduce:
+    - "just test-rust-single agentfs_orphan_cleanup_on_restart"
+  verify_full:
+    - "just test-rust"
+    - "just lint-rust"
+    - "prek run"
+
+artifacts:
+  - path: "specs/Public/TUI-Dashboard-UX.status.org"
+    why: "Current progress tracker + blockers + verification matrix"
+  - path: "specs/Public/TUI-Dashboard-MVP.md"
+    why: "MVP spec for the daily-driver dashboard workflow"
+  - path: "logs/agentfs-sandbox-20260206-061256/daemon-restart.log"
+    why: "Shows daemon restart + mount request failing with readiness timeout"
+  - path: "logs/agentfs-sandbox-20260206-061256/auto-mount.log"
+    why: "Prereq status for AgentFS mount detection (may be stale after failure)"
+  - path: "/run/agentfs-fuse-runtime/agentfs-fuse-host.log"
+    why: "Root-owned runtime log; contains fusermount3 allow_other/user_allow_other errors"
+  - path: "/etc/fuse.conf"
+    why: "System-level config; `user_allow_other` currently commented out"
+  - path: "crates/ah-fs-snapshots-daemon/src/fuse_manager.rs"
+    why: "Mount supervisor logic; likely where allow_other is applied"
+  - path: "scripts/start-ah-fs-snapshots-daemon.sh"
+    why: "Restart harness/script; currently references macOS-style log directory on Linux"
+
