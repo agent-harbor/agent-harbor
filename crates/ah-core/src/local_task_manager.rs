@@ -21,7 +21,9 @@ use ah_domain_types::{
     AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,
 };
 use ah_local_db::models::DraftRecord;
-use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, SplitMode, WindowId, WindowOptions};
+use ah_mux_core::{
+    CommandOptions, Multiplexer, SplitDirection, SplitMode, WindowId, WindowOptions,
+};
 use ah_tui_multiplexer::{AwMultiplexer, LayoutConfig, PaneRole};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -202,10 +204,8 @@ fn prefer_user_bin_dirs_in_path(original_path: &str) -> String {
         return original_path.to_string();
     };
 
-    let preferred_dirs: Vec<std::path::PathBuf> = preferred_user_bin_dirs(&home)
-        .into_iter()
-        .filter(|dir| dir.is_dir())
-        .collect();
+    let preferred_dirs: Vec<std::path::PathBuf> =
+        preferred_user_bin_dirs(&home).into_iter().filter(|dir| dir.is_dir()).collect();
     if preferred_dirs.is_empty() {
         return original_path.to_string();
     }
@@ -313,6 +313,21 @@ fn best_effort_set_tmux_window_background(window_id: &str) {
             "window-active-style",
             TMUX_TASKS_WINDOW_BG_STYLE,
         ])
+        .status();
+}
+
+fn best_effort_enable_tmux_window_mouse(window_id: &str) {
+    // `mouse` is a session option in tmux, not a window option.
+    // Derive the owning session from "<session>:<window-index>" targets.
+    let session_target = window_id
+        .split_once(':')
+        .map(|(session, _)| session)
+        .filter(|session| !session.is_empty())
+        .unwrap_or(window_id);
+
+    // Enable wheel scrolling via tmux copy-mode in task windows.
+    let _ = std::process::Command::new("tmux")
+        .args(["set-option", "-t", session_target, "mouse", "on"])
         .status();
 }
 
@@ -779,7 +794,11 @@ where
                             .ok()
                             .is_some_and(|guard| guard.contains(&session_id));
                         let (status, level, message) = if stop_requested {
-                            (TaskState::Cancelled, LogLevel::Info, "Task cancelled".to_string())
+                            (
+                                TaskState::Cancelled,
+                                LogLevel::Info,
+                                "Task cancelled".to_string(),
+                            )
                         } else if code == 0 {
                             (
                                 TaskState::Completed,
@@ -827,7 +846,11 @@ where
                             .ok()
                             .is_some_and(|guard| guard.contains(&session_id));
                         let (status, level, message) = if stop_requested {
-                            (TaskState::Cancelled, LogLevel::Info, "Task cancelled".to_string())
+                            (
+                                TaskState::Cancelled,
+                                LogLevel::Info,
+                                "Task cancelled".to_string(),
+                            )
                         } else if code == 0 {
                             (
                                 TaskState::Completed,
@@ -1437,10 +1460,7 @@ where
 
         // Propagate all AH_* variables (Agent Harbor configuration), including ACP helper vars.
         for (key, value) in std::env::vars() {
-            if key.starts_with("AH_")
-                || key.starts_with("CLAUDE_")
-                || key.starts_with("CODEX_")
-            {
+            if key.starts_with("AH_") || key.starts_with("CLAUDE_") || key.starts_with("CODEX_") {
                 push_env(&key, value);
             }
         }
@@ -1527,6 +1547,7 @@ where
                             if let Some(window_id) = existing_window {
                                 best_effort_disable_tmux_window_auto_rename(&window_id);
                                 best_effort_set_tmux_window_background(&window_id);
+                                best_effort_enable_tmux_window_mouse(&window_id);
 
                                 match self.multiplexer.inner().split_pane(
                                     Some(&window_id),
@@ -1571,6 +1592,7 @@ where
                                     Ok(window_id) => {
                                         best_effort_disable_tmux_window_auto_rename(&window_id);
                                         best_effort_set_tmux_window_background(&window_id);
+                                        best_effort_enable_tmux_window_mouse(&window_id);
                                         let first_pane = self
                                             .multiplexer
                                             .inner()
@@ -1622,6 +1644,7 @@ where
                                             &shared.window_id,
                                         );
                                         best_effort_set_tmux_window_background(&shared.window_id);
+                                        best_effort_enable_tmux_window_mouse(&shared.window_id);
                                         (shared.window_id, pane_id)
                                     }
                                     Err(err) => {
@@ -1700,6 +1723,7 @@ where
                     Ok(layout_handle) => {
                         if is_tmux {
                             best_effort_disable_tmux_window_auto_rename(&layout_handle.window_id);
+                            best_effort_enable_tmux_window_mouse(&layout_handle.window_id);
                         }
                         let agent_pane = layout_handle
                             .panes
@@ -1713,6 +1737,7 @@ where
                         }
                         if use_shared_tasks_window {
                             best_effort_set_tmux_window_background(&layout_handle.window_id);
+                            best_effort_enable_tmux_window_mouse(&layout_handle.window_id);
                         }
                         window_id = Some(layout_handle.window_id);
                         split_source = Some(agent_pane);
@@ -1788,6 +1813,7 @@ where
                         let pane_title = format!("ah-task-{}", session_id);
                         best_effort_set_tmux_pane_title(&pane_id, &pane_title);
                         best_effort_tag_tmux_task_pane(&pane_id, &base_task_id, &session_id);
+                        best_effort_enable_tmux_window_mouse(active_window);
                     }
 
                     split_source = Some(pane_id);
@@ -2044,18 +2070,34 @@ where
             };
         };
 
+        // Send Ctrl+C to interrupt the current answer without terminating the session.
+        if let Err(e) = sender.send(TaskManagerMessage::InjectInput(vec![0x03])) {
+            return TaskStopResult::Failure {
+                error: format!("Failed to send interrupt signal to task {}: {}", task_id, e),
+            };
+        }
+
+        TaskStopResult::Success
+    }
+
+    async fn clear_task(&self, task_id: &str) -> TaskStopResult {
+        let sender = {
+            let guard = self.recorder_senders.lock().unwrap();
+            guard.get(task_id).cloned()
+        };
+
+        let Some(sender) = sender else {
+            return TaskStopResult::Failure {
+                error: format!(
+                    "No recorder connection available for task {}; cannot clear session",
+                    task_id
+                ),
+            };
+        };
+
         {
             let mut guard = self.stop_requested_sessions.lock().unwrap();
             guard.insert(task_id.to_string());
-        }
-
-        // Send Ctrl+C to request a graceful stop inside the PTY.
-        if let Err(e) = sender.send(TaskManagerMessage::InjectInput(vec![0x03])) {
-            let mut guard = self.stop_requested_sessions.lock().unwrap();
-            guard.remove(task_id);
-            return TaskStopResult::Failure {
-                error: format!("Failed to send stop signal to task {}: {}", task_id, e),
-            };
         }
 
         if let Some(sender) = self.event_senders.lock().unwrap().get(task_id) {
@@ -2065,29 +2107,22 @@ where
             });
         }
 
-        // Many agent CLIs treat Ctrl+C as "interrupt current action" and keep running. Escalate
-        // to a hard termination signal after a short grace period so dashboard tasks reach a
-        // terminal state (Stop → Clear).
+        if let Err(e) = sender.send(TaskManagerMessage::Signal(15)) {
+            let mut guard = self.stop_requested_sessions.lock().unwrap();
+            guard.remove(task_id);
+            return TaskStopResult::Failure {
+                error: format!("Failed to send terminate signal to task {}: {}", task_id, e),
+            };
+        }
+
+        // Escalate to SIGKILL when the session does not terminate quickly.
         let stop_tracker = Arc::clone(&self.stop_requested_sessions);
         let session_id = task_id.to_string();
         let sender_for_escalation = sender.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            let still_requested = stop_tracker
-                .lock()
-                .ok()
-                .is_some_and(|guard| guard.contains(&session_id));
-            if !still_requested {
-                return;
-            }
-
-            let _ = sender_for_escalation.send(TaskManagerMessage::Signal(15));
-
-            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-            let still_requested = stop_tracker
-                .lock()
-                .ok()
-                .is_some_and(|guard| guard.contains(&session_id));
+            let still_requested =
+                stop_tracker.lock().ok().is_some_and(|guard| guard.contains(&session_id));
             if !still_requested {
                 return;
             }
@@ -2908,14 +2943,11 @@ mod tests {
                 _initial_cmd: Option<&str>,
             ) -> Result<PaneId, MuxError> {
                 let mut state = self.state.lock().expect("state lock");
-                let target_value = target
-                    .cloned()
-                    .or_else(|| window.cloned())
-                    .unwrap_or_default();
+                let target_value = target.cloned().or_else(|| window.cloned()).unwrap_or_default();
                 state.split_targets.push(target_value.clone());
 
-                let target_is_valid =
-                    target_value == "sess:1" || state.panes.iter().any(|pane| pane == &target_value);
+                let target_is_valid = target_value == "sess:1"
+                    || state.panes.iter().any(|pane| pane == &target_value);
                 if !target_is_valid {
                     return Err(MuxError::CommandFailed(format!(
                         "invalid split target: {}",
@@ -2955,7 +2987,8 @@ mod tests {
 
             fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
                 let state = self.state.lock().expect("state lock");
-                if title_substr == Some(super::TMUX_TASKS_WINDOW_TITLE) && state.open_window_calls > 0
+                if title_substr == Some(super::TMUX_TASKS_WINDOW_TITLE)
+                    && state.open_window_calls > 0
                 {
                     Ok(vec!["sess:1".to_string()])
                 } else {
@@ -3023,7 +3056,10 @@ mod tests {
                     );
                 }
                 crate::task_manager::TaskLaunchResult::Failure { error } => {
-                    panic!("expected success for {} but got failure: {}", task_id, error);
+                    panic!(
+                        "expected success for {} but got failure: {}",
+                        task_id, error
+                    );
                 }
             }
         }
@@ -3099,9 +3135,7 @@ mod tests {
                 }
 
                 let mut state = self.state.lock().expect("state lock");
-                state
-                    .open_window_titles
-                    .push(opts.title.unwrap_or_default().to_string());
+                state.open_window_titles.push(opts.title.unwrap_or_default().to_string());
                 state
                     .panes_by_window
                     .entry("sess:new".to_string())
@@ -3121,10 +3155,7 @@ mod tests {
                 let mut state = self.state.lock().expect("state lock");
                 let window_id = window.cloned().unwrap_or_default();
                 state.split_window_targets.push(window_id.clone());
-                let panes = state
-                    .panes_by_window
-                    .entry(window_id.clone())
-                    .or_default();
+                let panes = state.panes_by_window.entry(window_id.clone()).or_default();
                 let new_pane = format!("{}.{}", window_id, panes.len());
                 panes.push(new_pane.clone());
                 Ok(new_pane)
@@ -3162,11 +3193,7 @@ mod tests {
 
             fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
                 let state = self.state.lock().expect("state lock");
-                Ok(state
-                    .panes_by_window
-                    .get(window)
-                    .cloned()
-                    .unwrap_or_default())
+                Ok(state.panes_by_window.get(window).cloned().unwrap_or_default())
             }
         }
 
@@ -3224,7 +3251,10 @@ mod tests {
                     );
                 }
                 crate::task_manager::TaskLaunchResult::Failure { error } => {
-                    panic!("expected success for {} but got failure: {}", task_id, error);
+                    panic!(
+                        "expected success for {} but got failure: {}",
+                        task_id, error
+                    );
                 }
             }
         }
@@ -3242,10 +3272,7 @@ mod tests {
             "follow-up launch should split only the fresh shared window"
         );
         assert!(
-            snapshot
-                .split_window_targets
-                .iter()
-                .all(|window| window != "sess:old"),
+            snapshot.split_window_targets.iter().all(|window| window != "sess:old"),
             "full shared window should never be split again"
         );
     }
@@ -3322,10 +3349,9 @@ mod tests {
                     .map(|(left, _)| left.to_string())
                     .unwrap_or(target_spec.clone());
 
-                let panes = state
-                    .panes_by_window
-                    .get_mut(&window_id)
-                    .ok_or_else(|| MuxError::CommandFailed(format!("unknown window: {}", window_id)))?;
+                let panes = state.panes_by_window.get_mut(&window_id).ok_or_else(|| {
+                    MuxError::CommandFailed(format!("unknown window: {}", window_id))
+                })?;
 
                 if target_spec.contains('.') && !panes.iter().any(|pane| pane == &target_spec) {
                     return Err(MuxError::CommandFailed(format!(
@@ -3376,11 +3402,7 @@ mod tests {
                     .map(|(left, _)| left.to_string())
                     .unwrap_or_else(|| window.clone());
                 let state = self.state.lock().expect("state lock");
-                Ok(state
-                    .panes_by_window
-                    .get(&window_id)
-                    .cloned()
-                    .unwrap_or_default())
+                Ok(state.panes_by_window.get(&window_id).cloned().unwrap_or_default())
             }
         }
 
@@ -3443,7 +3465,11 @@ mod tests {
         let _ = writeln!(log.file, "arena_result: {arena_result:?}");
         match arena_result {
             crate::task_manager::TaskLaunchResult::Success { session_ids } => {
-                assert_eq!(session_ids.len(), 2, "arena launch should start two sessions");
+                assert_eq!(
+                    session_ids.len(),
+                    2,
+                    "arena launch should start two sessions"
+                );
             }
             crate::task_manager::TaskLaunchResult::Failure { error } => {
                 panic!("expected arena launch success, got failure: {}", error);
@@ -3849,7 +3875,10 @@ mod tests {
             contains(&split_env, "DBUS_SESSION_BUS_ADDRESS"),
             "split env missing DBUS_SESSION_BUS_ADDRESS"
         );
-        assert!(contains(&window_env, "DISPLAY"), "window env missing DISPLAY");
+        assert!(
+            contains(&window_env, "DISPLAY"),
+            "window env missing DISPLAY"
+        );
         assert!(contains(&split_env, "DISPLAY"), "split env missing DISPLAY");
     }
 
@@ -3960,9 +3989,8 @@ mod tests {
         let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashMap::from([(session_id.clone(), tx)]),
         ));
-        let recorder_senders = std::sync::Arc::new(std::sync::Mutex::new(
-            std::collections::HashMap::new(),
-        ));
+        let recorder_senders =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let stop_requested = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashSet::<String>::new(),
         ));
@@ -3980,10 +4008,7 @@ mod tests {
             .write_all(&(session_id.len() as u32).to_le_bytes())
             .await
             .expect("write len");
-        client
-            .write_all(session_id.as_bytes())
-            .await
-            .expect("write id");
+        client.write_all(session_id.as_bytes()).await.expect("write id");
         client
             .write_all(&TaskManagerMessage::ExitStatus(0).to_length_prefixed_bytes())
             .await
@@ -4019,12 +4044,12 @@ mod tests {
         let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashMap::from([(session_id.clone(), tx)]),
         ));
-        let recorder_senders = std::sync::Arc::new(std::sync::Mutex::new(
-            std::collections::HashMap::new(),
-        ));
-        let stop_requested = std::sync::Arc::new(std::sync::Mutex::new(
-            std::collections::HashSet::from([session_id.clone()]),
-        ));
+        let recorder_senders =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let stop_requested =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::from([
+                session_id.clone(),
+            ])));
 
         let handler = tokio::spawn(
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
@@ -4039,10 +4064,7 @@ mod tests {
             .write_all(&(session_id.len() as u32).to_le_bytes())
             .await
             .expect("write len");
-        client
-            .write_all(session_id.as_bytes())
-            .await
-            .expect("write id");
+        client.write_all(session_id.as_bytes()).await.expect("write id");
         client
             .write_all(&TaskManagerMessage::ExitStatus(137).to_length_prefixed_bytes())
             .await
@@ -4066,11 +4088,155 @@ mod tests {
 
         handler.await.expect("handler join");
 
-        let still_tracked = stop_requested
-            .lock()
-            .map(|guard| guard.contains(&session_id))
-            .unwrap_or(true);
+        let still_tracked =
+            stop_requested.lock().map(|guard| guard.contains(&session_id)).unwrap_or(true);
         assert!(!still_tracked, "stop_requested_sessions should be cleared");
+    }
+
+    #[tokio::test]
+    async fn stop_task_sends_interrupt_only() {
+        let mut log = TestLog::new("stop_task_sends_interrupt_only");
+
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                mcp_config_path: None,
+                recording_disabled: false,
+            },
+            NoopMux::default(),
+            None,
+        )
+        .expect("create local task manager");
+
+        let session_id = "interrupt-only-session".to_string();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        manager
+            .recorder_senders
+            .lock()
+            .expect("recorder_senders lock")
+            .insert(session_id.clone(), sender);
+
+        let result = manager.stop_task(&session_id).await;
+        assert!(
+            matches!(result, crate::task_manager::TaskStopResult::Success),
+            "expected successful interrupt request"
+        );
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("interrupt message timeout")
+            .expect("interrupt message missing");
+        let _ = writeln!(log.file, "first control message: {first:?}");
+        assert_eq!(
+            first,
+            TaskManagerMessage::InjectInput(vec![0x03]),
+            "stop should send Ctrl+C interrupt only"
+        );
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(600), receiver.recv())
+                .await
+                .is_err(),
+            "stop should not escalate to kill signals"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_task_sends_terminate_then_kill() {
+        let mut log = TestLog::new("clear_task_sends_terminate_then_kill");
+
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                mcp_config_path: None,
+                recording_disabled: false,
+            },
+            NoopMux::default(),
+            None,
+        )
+        .expect("create local task manager");
+
+        let session_id = "clear-session".to_string();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        manager
+            .recorder_senders
+            .lock()
+            .expect("recorder_senders lock")
+            .insert(session_id.clone(), sender);
+
+        let result = manager.clear_task(&session_id).await;
+        assert!(
+            matches!(result, crate::task_manager::TaskStopResult::Success),
+            "expected successful clear request"
+        );
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("terminate message timeout")
+            .expect("terminate message missing");
+        let _ = writeln!(log.file, "first control message: {first:?}");
+        assert_eq!(
+            first,
+            TaskManagerMessage::Signal(15),
+            "clear should start with SIGTERM"
+        );
+
+        let second = tokio::time::timeout(std::time::Duration::from_secs(3), receiver.recv())
+            .await
+            .expect("kill escalation timeout")
+            .expect("kill escalation missing");
+        let _ = writeln!(log.file, "second control message: {second:?}");
+        assert_eq!(
+            second,
+            TaskManagerMessage::Signal(9),
+            "clear should escalate to SIGKILL"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tmux_mouse_enable_targets_session_instead_of_window() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut log = TestLog::new("tmux_mouse_enable_targets_session_instead_of_window");
+        let mut fake_tmux_dir = std::env::temp_dir();
+        let timestamp = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("valid time")
+            .as_nanos();
+        fake_tmux_dir.push(format!("ah-core-fake-tmux-{}-{}", std::process::id(), timestamp));
+        std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
+        let fake_tmux_log = fake_tmux_dir.join("tmux.log");
+        let fake_tmux_bin = fake_tmux_dir.join("tmux");
+        let fake_tmux_script = format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            fake_tmux_log.display()
+        );
+        std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
+        let mut perms = std::fs::metadata(&fake_tmux_bin)
+            .expect("fake tmux metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
+
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let path_with_fake_tmux = format!("{}:{existing_path}", fake_tmux_dir.display());
+        let _path_guard = EnvVarGuard::new("PATH", Some(&path_with_fake_tmux));
+
+        super::best_effort_enable_tmux_window_mouse("sess:4");
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let _ = writeln!(log.file, "tmux log:\n{tmux_log}");
+        assert!(
+            tmux_log.contains("set-option -t sess mouse on"),
+            "expected session-target mouse enable command, got:\n{}",
+            tmux_log
+        );
+        assert!(
+            !tmux_log.contains("set-option -t sess:4 mouse on"),
+            "window target should not be used for mouse option, got:\n{}",
+            tmux_log
+        );
     }
 
     #[tokio::test]
@@ -4084,9 +4250,8 @@ mod tests {
         let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashMap::from([(session_id.clone(), tx)]),
         ));
-        let recorder_senders = std::sync::Arc::new(std::sync::Mutex::new(
-            std::collections::HashMap::new(),
-        ));
+        let recorder_senders =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let stop_requested = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashSet::<String>::new(),
         ));
@@ -4104,10 +4269,7 @@ mod tests {
             .write_all(&(session_id.len() as u32).to_le_bytes())
             .await
             .expect("write len");
-        client
-            .write_all(session_id.as_bytes())
-            .await
-            .expect("write id");
+        client.write_all(session_id.as_bytes()).await.expect("write id");
         drop(client);
 
         let mut final_state = None;
