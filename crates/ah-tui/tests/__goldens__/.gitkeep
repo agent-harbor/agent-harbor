@@ -1,0 +1,7 @@
+# This directory contains golden files for scenario-driven TUI tests.
+# Each scenario creates a subdirectory with its snapshot files.
+#
+# To update golden files, run tests with UPDATE_GOLDENS=1:
+#   UPDATE_GOLDENS=1 cargo test --package ah-tui
+#
+# Golden files are stored in ASCII format with a frame border for easy diffing.
