@@ -31,13 +31,18 @@ use tokio::time::{Duration, timeout};
 #[derive(Debug)]
 struct StopTrackingTaskManager {
     stop_tx: mpsc::UnboundedSender<String>,
+    clear_tx: mpsc::UnboundedSender<String>,
     events_tx: broadcast::Sender<SessionEvent>,
 }
 
 impl StopTrackingTaskManager {
-    fn new(stop_tx: mpsc::UnboundedSender<String>) -> Self {
+    fn new(stop_tx: mpsc::UnboundedSender<String>, clear_tx: mpsc::UnboundedSender<String>) -> Self {
         let (events_tx, _rx) = broadcast::channel(1);
-        Self { stop_tx, events_tx }
+        Self {
+            stop_tx,
+            clear_tx,
+            events_tx,
+        }
     }
 }
 
@@ -76,6 +81,15 @@ impl TaskManager for StopTrackingTaskManager {
         if let Err(err) = self.stop_tx.send(task_id.to_string()) {
             return TaskStopResult::Failure {
                 error: format!("stop channel failed: {}", err),
+            };
+        }
+        TaskStopResult::Success
+    }
+
+    async fn clear_task(&self, task_id: &str) -> TaskStopResult {
+        if let Err(err) = self.clear_tx.send(task_id.to_string()) {
+            return TaskStopResult::Failure {
+                error: format!("clear channel failed: {}", err),
             };
         }
         TaskStopResult::Success
@@ -255,7 +269,9 @@ fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewMod
 async fn stop_button_invokes_task_manager_stop() {
     let (mut log, log_path) = common::create_test_log("stop_button_invokes_task_manager_stop");
     let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
-    let task_manager: Arc<dyn TaskManager> = Arc::new(StopTrackingTaskManager::new(stop_tx));
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
 
     let mut vm = build_view_model_with_task_manager(task_manager);
     let task_id = "task-stop-1";
@@ -278,13 +294,19 @@ async fn stop_button_invokes_task_manager_stop() {
         stopped, task_id,
         "stop should target the selected task (log: {log_hint})"
     );
+    assert!(
+        timeout(Duration::from_millis(200), clear_rx.recv()).await.is_err(),
+        "stop should not trigger clear (log: {log_hint})"
+    );
 }
 
 #[tokio::test]
 async fn arena_keep_stops_losing_session_only() {
     let (mut log, log_path) = common::create_test_log("arena_keep_stops_losing_session_only");
     let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
-    let task_manager: Arc<dyn TaskManager> = Arc::new(StopTrackingTaskManager::new(stop_tx));
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
 
     let mut vm = build_view_model_with_task_manager(task_manager);
     let task_id = "task-arena-keep-1";
@@ -301,10 +323,10 @@ async fn arena_keep_stops_losing_session_only() {
 
     vm.perform_mouse_action(MouseAction::ArenaKeepLeft(0));
 
-    let stopped = timeout(Duration::from_secs(1), stop_rx.recv())
+    let stopped = timeout(Duration::from_secs(1), clear_rx.recv())
         .await
-        .expect("stop request timed out")
-        .expect("stop channel closed");
+        .expect("clear request timed out")
+        .expect("clear channel closed");
 
     writeln!(log, "stop requested for session_id={}", stopped).expect("write log");
     let log_hint = common::format_log_hint(&log_path, &mut log);
@@ -314,10 +336,14 @@ async fn arena_keep_stops_losing_session_only() {
         "keep should stop the losing session only (log: {log_hint})"
     );
 
-    // Ensure we didn't request a second stop in this flow.
+    // Ensure we didn't request a second clear in this flow.
+    assert!(
+        timeout(Duration::from_millis(200), clear_rx.recv()).await.is_err(),
+        "expected only one clear request (log: {log_hint})"
+    );
     assert!(
         timeout(Duration::from_millis(200), stop_rx.recv()).await.is_err(),
-        "expected only one stop request (log: {log_hint})"
+        "arena keep should not trigger stop-only interrupts (log: {log_hint})"
     );
 
     let card = vm.task_cards[0].lock().expect("task card lock");
@@ -331,7 +357,9 @@ async fn stop_button_targets_session_ids_from_mapping() {
     let (mut log, log_path) =
         common::create_test_log("stop_button_targets_session_ids_from_mapping");
     let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
-    let task_manager: Arc<dyn TaskManager> = Arc::new(StopTrackingTaskManager::new(stop_tx));
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
 
     let mut vm = build_view_model_with_task_manager(task_manager);
     let task_id = "task-stop-2";
@@ -366,13 +394,19 @@ async fn stop_button_targets_session_ids_from_mapping() {
         vec!["session-a".to_string(), "session-b".to_string()],
         "stop should target mapped session IDs (log: {log_hint})"
     );
+    assert!(
+        timeout(Duration::from_millis(200), clear_rx.recv()).await.is_err(),
+        "stop should not trigger clear requests (log: {log_hint})"
+    );
 }
 
 #[tokio::test]
 async fn delete_button_removes_completed_task() {
     let (mut log, log_path) = common::create_test_log("delete_button_removes_completed_task");
     let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
-    let task_manager: Arc<dyn TaskManager> = Arc::new(StopTrackingTaskManager::new(stop_tx));
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
 
     let mut vm = build_view_model_with_task_manager(task_manager);
     let task_id = "task-delete-1";
@@ -390,14 +424,23 @@ async fn delete_button_removes_completed_task() {
         vm.task_cards.is_empty(),
         "delete should remove the completed task (log: {log_hint})"
     );
+    let cleared = timeout(Duration::from_secs(1), clear_rx.recv())
+        .await
+        .expect("clear request timed out")
+        .expect("clear channel closed");
+    assert_eq!(
+        cleared, task_id,
+        "delete should request clear for completed task (log: {log_hint})"
+    );
 }
 
 #[tokio::test]
 async fn delete_button_removes_terminal_task_states() {
-    let (mut log, log_path) =
-        common::create_test_log("delete_button_removes_terminal_task_states");
+    let (mut log, log_path) = common::create_test_log("delete_button_removes_terminal_task_states");
     let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
-    let task_manager: Arc<dyn TaskManager> = Arc::new(StopTrackingTaskManager::new(stop_tx));
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
 
     let terminal_states = [
         TaskState::Stopped,
@@ -414,8 +457,13 @@ async fn delete_button_removes_terminal_task_states() {
 
         vm.perform_mouse_action(MouseAction::DeleteTask(0));
 
-        writeln!(log, "state={:?} remaining_task_cards={}", state, vm.task_cards.len())
-            .expect("write log");
+        writeln!(
+            log,
+            "state={:?} remaining_task_cards={}",
+            state,
+            vm.task_cards.len()
+        )
+        .expect("write log");
         let log_hint = common::format_log_hint(&log_path, &mut log);
 
         assert!(
@@ -423,5 +471,66 @@ async fn delete_button_removes_terminal_task_states() {
             "delete should remove terminal state {:?} (log: {log_hint})",
             state
         );
+
+        let cleared = timeout(Duration::from_secs(1), clear_rx.recv())
+            .await
+            .expect("clear request timed out")
+            .expect("clear channel closed");
+        assert_eq!(
+            cleared, task_id,
+            "delete should request clear for terminal state {:?} (log: {log_hint})",
+            state
+        );
     }
+}
+
+#[tokio::test]
+async fn clear_button_targets_session_ids_from_mapping() {
+    let (mut log, log_path) =
+        common::create_test_log("clear_button_targets_session_ids_from_mapping");
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
+
+    let mut vm = build_view_model_with_task_manager(task_manager);
+    let task_id = "task-clear-1";
+    vm.task_cards.push(Arc::new(Mutex::new(make_task_card(
+        task_id,
+        TaskState::Running,
+    ))));
+    vm.update(Msg::TaskSessionsUpdated {
+        task_id: task_id.to_string(),
+        session_ids: vec!["session-a".to_string(), "session-b".to_string()],
+    })
+    .expect("session mapping update ok");
+
+    vm.perform_mouse_action(MouseAction::DeleteTask(0));
+
+    let mut cleared = Vec::new();
+    for _ in 0..2 {
+        let id = timeout(Duration::from_secs(1), clear_rx.recv())
+            .await
+            .expect("clear request timed out")
+            .expect("clear channel closed");
+        cleared.push(id);
+    }
+    cleared.sort();
+
+    writeln!(log, "clear requested for sessions={:?}", cleared).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        cleared,
+        vec!["session-a".to_string(), "session-b".to_string()],
+        "clear should target mapped session IDs (log: {log_hint})"
+    );
+    assert!(
+        timeout(Duration::from_millis(200), stop_rx.recv()).await.is_err(),
+        "clear should not invoke stop requests (log: {log_hint})"
+    );
+    assert!(
+        vm.task_cards.is_empty(),
+        "clear should remove the task card (log: {log_hint})"
+    );
 }

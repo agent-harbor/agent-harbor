@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Reproduce and instrument live-session gaps in a real tmux environment: (1) Claude OAuth expiry/login refresh flow, (2) GPT/Codex runs that remain Running without transitioning to Clear, then close M4 manual checks.
+  :next_steps: Run live validation in a real tmux environment: (1) verify session-scoped mouse/scroll works in launched agent windows, (2) verify stop=interrupt and clear=terminate behavior for Codex/Claude sessions, (3) verify Claude OAuth expiry/login refresh flow, then close remaining M4 manual checks.
   :last_updated: 2026-02-06
   :current_milestone: M4
   :END:
@@ -162,9 +162,13 @@
     - [x] Repository selector shows directory-level suggestions while typing path prefixes/levels.
     - [x] Task cards transition to Completed/Clear on terminal completion status events.
     - [x] Closed task event streams fallback to Failed terminal state instead of lingering Running.
+    - [x] Stop action sends interrupt-only signal (Ctrl+C) and does not escalate to hard kill.
+    - [x] Clear action force-terminates mapped task sessions before removing cards/windows.
     - [x] Clearing tasks and exiting dashboard cleans AH task windows/sessions (including pane metadata fallback when windows are renamed).
+    - [x] tmux mouse enablement targets the owning session (not window target) so scrollback can be enabled reliably.
     - [ ] Live GPT/Codex sessions that complete without errors still need reproducible closure for occasional "stuck Running" reports.
     - [ ] Claude login refresh flow (OAuth token expired -> /login) needs explicit UX handling/verification in real environment.
+    - [ ] Live manual verification still required for wheel/scroll behavior in real tmux client + terminal emulator combinations.
 
 *** Verification
     - test_name: test_repository_modal_accepts_existing_directory_path
@@ -195,6 +199,26 @@
     - test_name: stop_action_transitions_to_clear_on_completion
       description: Rendering transitions Stop -> Clear for completed task states.
       file: crates/ah-tui/tests/dashboard_grid_render.rs
+      status: passing
+
+    - test_name: stop_task_sends_interrupt_only
+      description: Stop path sends Ctrl+C only and does not escalate to kill signals.
+      file: crates/ah-core/src/local_task_manager.rs
+      status: passing
+
+    - test_name: clear_task_sends_terminate_then_kill
+      description: Clear path sends SIGTERM and escalates to SIGKILL when session persists.
+      file: crates/ah-core/src/local_task_manager.rs
+      status: passing
+
+    - test_name: clear_button_targets_session_ids_from_mapping
+      description: Dashboard Clear action targets mapped session IDs and removes the card.
+      file: crates/ah-tui/tests/stop_task_tests.rs
+      status: passing
+
+    - test_name: tmux_mouse_enable_targets_session_instead_of_window
+      description: Verifies tmux mouse enable command uses the owning session target.
+      file: crates/ah-core/src/local_task_manager.rs
       status: passing
 
     - test_name: delete_current_task_kills_window_discovered_from_pane_metadata

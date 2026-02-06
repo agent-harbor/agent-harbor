@@ -15,6 +15,7 @@ This document defines the minimum UX and default behaviors required for the
 - A clear “needs follow-up prompt” (Ready) visual cue for paused tasks
 - Human-meaningful task names on cards (no task-id in compact view)
 - A safe default Codex model selection that works with ChatGPT-account Codex sessions
+- Auto-refreshing agent catalogs so newly published models appear without restarting
 - Robust task lifecycle transitions and tmux cleanup for long-running daily-driver usage
 - Repository path selection UX that supports manual entry plus directory-level suggestions
 
@@ -25,6 +26,7 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 - Make it obvious when a task needs the next prompt.
 - Make task cards readable and easy to click in typical 80x24 terminals while scaling to 3 columns on wider terminals.
 - Ensure new tasks start with a sensible “best models” default combination.
+- Ensure model lists stay current during long-running dashboard sessions.
 - Keep task lifecycle signals accurate (`Running` -> `Completed`/`Failed` -> `Clear`) and avoid tmux orphan accumulation.
 
 ## Non-goals
@@ -64,9 +66,11 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
   - display name: “GPT-5.2 Codex”
 - When arena mode is enabled, the UI SHOULD pick a default opponent model (Claude):
   - model id: `opus`
-  - display name: “Claude Opus 4.5”
+  - display name: “Claude Opus 4.6”
 - If the exact default models are unavailable in the local catalog, the UI SHOULD fall back
   to the best available model within the same provider family.
+- Agent/model catalogs SHOULD auto-refresh while the dashboard is open so new provider models
+  appear without restarting.
 
 ### R5: tmux ergonomics (scrollback and selection)
 
@@ -105,6 +109,8 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 
 - Tasks MUST transition from `Running` to terminal card type (`Completed`/`Failed`/etc.) when terminal status events arrive.
 - If event streams close unexpectedly without terminal status, tasks MUST move to a terminal failure state instead of appearing indefinitely running.
+- Stop action MUST send an interrupt (Ctrl+C) only; it must not hard-terminate sessions.
+- Clear action MUST force-terminate task sessions/windows and remove the card.
 - Clearing tasks and exiting the dashboard MUST best-effort clean up AH tmux windows and AH task sessions to prevent orphan buildup.
 
 ## Verification

@@ -93,6 +93,7 @@ use uuid;
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
 const REPOSITORY_PATH_HINT_MESSAGE: &str = "Tip: type any directory path and press Enter to use it";
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const AGENTS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const TMUX_SHARED_TASKS_WINDOW_TITLE: &str = "ah-tasks";
 const TMUX_TASK_WINDOW_PREFIX: &str = "ah-task-";
 // Column width for labels in the Task Info modal so that values line up
@@ -1973,6 +1974,69 @@ impl ViewModel {
         });
     }
 
+    fn request_clear_task(&mut self, task_index: usize) -> bool {
+        let Some(task_card) = self.task_cards.get(task_index) else {
+            tracing::warn!(task_index, "Clear requested for missing task card");
+            return false;
+        };
+
+        let task_id = match task_card.lock() {
+            Ok(card) => card.id.clone(),
+            Err(_) => {
+                tracing::warn!(task_index, "Clear requested for locked task card");
+                return false;
+            }
+        };
+
+        let mut session_ids = self.task_session_ids.get(&task_id).cloned().unwrap_or_default();
+        if session_ids.is_empty() {
+            session_ids.push(task_id.clone());
+        }
+
+        self.change_focus(DashboardFocusState::ExistingTask(task_index));
+        self.status_bar.status_message = Some(format!(
+            "Clear requested for {} session{}",
+            session_ids.len(),
+            if session_ids.len() == 1 { "" } else { "s" }
+        ));
+        self.status_bar.error_message = None;
+        self.needs_redraw = true;
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let task_manager = Arc::clone(&self.task_manager);
+            let task_id_for_logs = task_id.clone();
+            let ui_tx = self.ui_tx.clone();
+            handle.spawn(async move {
+                for session_id in session_ids {
+                    match task_manager.clear_task(&session_id).await {
+                        TaskStopResult::Success => {
+                            tracing::info!(
+                                task_id = %task_id_for_logs,
+                                session_id = %session_id,
+                                "Clear requested for task session"
+                            );
+                        }
+                        TaskStopResult::Failure { error } => {
+                            tracing::warn!(
+                                task_id = %task_id_for_logs,
+                                session_id = %session_id,
+                                error = %error,
+                                "Clear request failed"
+                            );
+                            let _ = ui_tx.send(Msg::TaskStopFailed {
+                                task_id: task_id_for_logs.clone(),
+                                session_id,
+                                error,
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
+        self.delete_task_card(task_index)
+    }
+
     fn keep_arena_side(
         &mut self,
         task_index: usize,
@@ -2047,12 +2111,12 @@ impl ViewModel {
         let task_manager = Arc::clone(&self.task_manager);
         let ui_tx = self.ui_tx.clone();
         tokio::spawn(async move {
-            match task_manager.stop_task(&loser_session_id).await {
+            match task_manager.clear_task(&loser_session_id).await {
                 TaskStopResult::Success => {
                     tracing::info!(
                         task_id = %task_id,
                         session_id = %loser_session_id,
-                        "Arena keep: stop requested for losing session"
+                        "Arena keep: clear requested for losing session"
                     );
                 }
                 TaskStopResult::Failure { error } => {
@@ -2060,7 +2124,7 @@ impl ViewModel {
                         task_id = %task_id,
                         session_id = %loser_session_id,
                         error = %error,
-                        "Arena keep: stop request failed"
+                        "Arena keep: clear request failed"
                     );
                     let _ = ui_tx.send(Msg::TaskStopFailed {
                         task_id,
@@ -3512,6 +3576,8 @@ pub struct ViewModel {
     pub loading_repositories: bool,
     pub loading_branches: bool,
     pub loading_models: bool,
+    last_agents_refresh_at: Option<Instant>,
+    agents_refresh_interval: Duration,
 
     // Service dependencies
     pub workspace_files: Arc<dyn WorkspaceFilesEnumerator>,
@@ -3913,6 +3979,8 @@ impl ViewModel {
             loading_repositories: false,
             loading_branches: false,
             loading_models: false,
+            last_agents_refresh_at: None,
+            agents_refresh_interval: AGENTS_REFRESH_INTERVAL,
 
             // Service dependencies
             workspace_files: workspace_files.clone(),
@@ -4042,6 +4110,7 @@ impl ViewModel {
                 self.needs_redraw = true;
             }
             Msg::Tick => {
+                self.maybe_refresh_agents_catalog();
                 // Handle periodic updates (activity simulation, etc.)
                 let had_activity_changes = self.update_active_task_activities();
                 let autocomplete_changed = self.autocomplete.tick();
@@ -6818,7 +6887,7 @@ impl ViewModel {
                     }
                     DashboardFocusState::ExistingTask(card_index) => {
                         // Delete existing task (active or completed/merged)
-                        if self.delete_task_card(card_index) {
+                        if self.request_clear_task(card_index) {
                             return true;
                         }
                     }
@@ -7287,35 +7356,7 @@ impl ViewModel {
         }
 
         // Start loading agents if not already loaded
-        if !self.loading_models {
-            tracing::info!("Starting background agent loading");
-            self.loading_models = true;
-            let agents_enumerator = Arc::clone(&self.agents_enumerator);
-
-            // Take the sender to move into the async task
-            if let Some(sender) = self.agents_sender.take() {
-                tokio::spawn(async move {
-                    // Force refresh to ensure we get discovered models (ACP probing)
-                    // enumerate_agents() returns cached/default data immediately which misses
-                    // the background probe results.
-                    match agents_enumerator.refresh().await {
-                        Ok(catalog) => {
-                            let agents: Vec<AgentChoice> = catalog
-                                .agents
-                                .into_iter()
-                                .map(|metadata| metadata.to_agent_choice())
-                                .collect();
-                            // Send the loaded agents back via the channel
-                            let _ = sender.send(agents);
-                        }
-                        Err(_) => {
-                            // Send empty vec on error
-                            let _ = sender.send(Vec::new());
-                        }
-                    }
-                });
-            }
-        }
+        self.trigger_agents_catalog_refresh();
     }
 
     /// Check for completed background loading tasks and update state
@@ -7378,6 +7419,7 @@ impl ViewModel {
         if let Some(receiver) = self.agents_receiver.as_mut() {
             if let Ok(agents) = receiver.try_recv() {
                 self.available_models = agents;
+                self.last_agents_refresh_at = Some(Instant::now());
                 tracing::info!(
                     "Populated agent picker with {} models",
                     self.available_models.len()
@@ -7395,6 +7437,65 @@ impl ViewModel {
                 self.needs_redraw = true; // Trigger redraw to update UI
             }
         }
+    }
+
+    fn trigger_agents_catalog_refresh(&mut self) {
+        if self.loading_models {
+            return;
+        }
+
+        // Unit tests may call this without an active runtime.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+
+        tracing::info!("Starting background agent loading");
+        self.loading_models = true;
+        // Model loading is reusable; don't rely on the constructor's one-shot sender.
+        self.agents_sender = None;
+        self.agents_receiver = None;
+        let agents_enumerator = Arc::clone(&self.agents_enumerator);
+        let (sender, receiver) = oneshot::channel();
+        self.agents_receiver = Some(receiver);
+
+        handle.spawn(async move {
+            // Force refresh to ensure we get discovered models (ACP probing).
+            // enumerate_agents() returns cached/default data immediately which misses
+            // background probe results.
+            match agents_enumerator.refresh().await {
+                Ok(catalog) => {
+                    let agents: Vec<AgentChoice> = catalog
+                        .agents
+                        .into_iter()
+                        .map(|metadata| metadata.to_agent_choice())
+                        .collect();
+                    let _ = sender.send(agents);
+                }
+                Err(_) => {
+                    let _ = sender.send(Vec::new());
+                }
+            }
+        });
+    }
+
+    fn maybe_refresh_agents_catalog(&mut self) {
+        if self.loading_models {
+            return;
+        }
+
+        let Some(last_refresh) = self.last_agents_refresh_at else {
+            return;
+        };
+
+        if last_refresh.elapsed() < self.agents_refresh_interval {
+            return;
+        }
+
+        self.trigger_agents_catalog_refresh();
+    }
+
+    pub fn set_agents_refresh_interval(&mut self, interval: Duration) {
+        self.agents_refresh_interval = interval;
     }
 
     fn apply_save_result(
@@ -7786,7 +7887,7 @@ impl ViewModel {
                 self.request_stop_task(task_index);
             }
             MouseAction::DeleteTask(task_index) => {
-                let _ = self.delete_task_card(task_index);
+                let _ = self.request_clear_task(task_index);
             }
             MouseAction::ArenaKeepLeft(task_index) => {
                 self.keep_arena_side(
