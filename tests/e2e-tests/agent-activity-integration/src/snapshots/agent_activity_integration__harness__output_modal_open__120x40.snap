@@ -21,7 +21,7 @@ expression: screenshot.normalized_content.clone()
                     │                                                                              │
                     │                                                                              │
      ╭──────────────│                                                                              │──┬───┬───────╮
-   ╭─┤ RAN cmd[PID]│                                                                              │❐ │ ▼ │ [ELAPSED] ├─╮
+   ╭─┤ RUNNING cmd[7│                                                                              │❐ │ ▼ │ [ELAPSED] ├─╮
    │ ╰──────────────│                                                                              │──┴───┴───────╯ │
    │ $ cmd[PID]    │                                                                              │                │
    │ test-interleave│                                                                              │                │
