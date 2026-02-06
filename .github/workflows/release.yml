@@ -117,6 +117,163 @@ jobs:
           retention-days: 7
 
   # --------------------------------------------------------------------------
+  # Electron Linux Packages (AppImage, .deb, .rpm)
+  #
+  # Builds cross-platform Electron desktop application for Linux.
+  # Each architecture (x64, arm64) produces:
+  #   - AppImage: Portable application bundle
+  #   - .deb: Debian/Ubuntu package
+  #   - .rpm: Fedora/RHEL package
+  #
+  # Output naming (electron-builder conventions):
+  #   agent-harbor-gui-<version>-<arch>.AppImage
+  #   agent-harbor-gui_<version>_<arch>.deb
+  #   agent-harbor-gui-<version>.<arch>.rpm
+  #
+  # The x64 build runs on x86-64-v3 runner, arm64 on aarch64 runner.
+  # --------------------------------------------------------------------------
+  build-electron-linux-x64:
+    name: Build Electron Linux (x64)
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build Electron Linux x64 packages
+        run: nix develop -c just build-electron-linux-x64
+
+      - name: Collect x64 artifacts
+        run: |
+          mkdir -p dist
+          VERSION=$(node -p "require('./electron-app/package.json').version")
+          echo "Electron app version: ${VERSION}"
+
+          # Find and copy all x64 packages
+          # electron-builder outputs to electron-app/release/<version>/
+          RELEASE_DIR="electron-app/release/${VERSION}"
+
+          if [[ -d "$RELEASE_DIR" ]]; then
+            echo "Found release directory: $RELEASE_DIR"
+            # Copy x64 packages (match x64, amd64, x86_64 naming)
+            find "$RELEASE_DIR" -type f \( \
+              -name "*x64*.AppImage" -o \
+              -name "*amd64*.deb" -o \
+              -name "*x86_64*.rpm" \
+            \) -exec cp {} dist/ \;
+          else
+            echo "Looking for packages in electron-app/release/"
+            # Fallback: search in any subdirectory
+            find electron-app/release -type f \( \
+              -name "*x64*.AppImage" -o \
+              -name "*amd64*.deb" -o \
+              -name "*x86_64*.rpm" \
+            \) -exec cp {} dist/ \;
+          fi
+
+          echo "Collected x64 artifacts:"
+          ls -la dist/
+
+      - name: Upload Electron Linux x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-linux-x64
+          path: dist/*
+          retention-days: 7
+
+  build-electron-linux-arm64:
+    name: Build Electron Linux (arm64)
+    runs-on: [self-hosted, nixos, aarch64]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build Electron Linux arm64 packages
+        run: nix develop -c just build-electron-linux-arm64
+
+      - name: Collect arm64 artifacts
+        run: |
+          mkdir -p dist
+          VERSION=$(node -p "require('./electron-app/package.json').version")
+          echo "Electron app version: ${VERSION}"
+
+          # Find and copy all arm64 packages
+          RELEASE_DIR="electron-app/release/${VERSION}"
+
+          if [[ -d "$RELEASE_DIR" ]]; then
+            echo "Found release directory: $RELEASE_DIR"
+            # Copy arm64 packages
+            find "$RELEASE_DIR" -type f \( \
+              -name "*arm64*.AppImage" -o \
+              -name "*arm64*.deb" -o \
+              -name "*aarch64*.rpm" \
+            \) -exec cp {} dist/ \;
+          else
+            echo "Looking for packages in electron-app/release/"
+            find electron-app/release -type f \( \
+              -name "*arm64*.AppImage" -o \
+              -name "*arm64*.deb" -o \
+              -name "*aarch64*.rpm" \
+            \) -exec cp {} dist/ \;
+          fi
+
+          echo "Collected arm64 artifacts:"
+          ls -la dist/
+
+      - name: Upload Electron Linux arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-linux-arm64
+          path: dist/*
+          retention-days: 7
+
+  # --------------------------------------------------------------------------
+  # Verify Electron Linux Packages
+  #
+  # After building both architectures, verify the x64 packages in containers.
+  # This runs the same container-based tests as verify-linux-packages but for
+  # Electron GUI packages.
+  # --------------------------------------------------------------------------
+  verify-electron-linux:
+    name: Verify Electron Linux packages
+    needs: [build-electron-linux-x64]
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download Electron Linux x64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-x64
+          path: dist/
+
+      - name: List artifacts
+        run: ls -la dist/
+
+      - name: Verify Electron packages
+        run: ./scripts/verify-electron-linux.sh --all --skip-launch dist/
+
+  # --------------------------------------------------------------------------
   # Docker Image (Multi-Architecture)
   #
   # Builds Docker images for both amd64 and arm64 architectures via Nix
@@ -545,7 +702,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-and-upload-repos:
     name: Build and upload package repositories
-    needs: [build-linux, verify-linux-packages]
+    needs: [build-linux, verify-linux-packages, build-electron-linux-x64, build-electron-linux-arm64, verify-electron-linux]
     if: ${{ !inputs.dry_run }}
     runs-on: [self-hosted, nixos, x86-64-v3]
 
@@ -560,10 +717,22 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
 
-      - name: Download Linux packages
+      - name: Download Linux CLI packages
         uses: actions/download-artifact@v4
         with:
           name: linux-packages
+          path: dist/packages/
+
+      - name: Download Electron Linux x64 packages
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-x64
+          path: dist/packages/
+
+      - name: Download Electron Linux arm64 packages
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-arm64
           path: dist/packages/
 
       - name: List downloaded packages
@@ -648,6 +817,9 @@ jobs:
     needs:
       [
         build-linux,
+        build-electron-linux-x64,
+        build-electron-linux-arm64,
+        verify-electron-linux,
         build-docker-amd64,
         build-docker-arm64,
         create-docker-manifest,
@@ -663,10 +835,22 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Download Linux artifacts
+      - name: Download Linux CLI artifacts
         uses: actions/download-artifact@v4
         with:
           name: linux-packages
+          path: dist/
+
+      - name: Download Electron Linux x64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-x64
+          path: dist/
+
+      - name: Download Electron Linux arm64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-arm64
           path: dist/
 
       - name: Download macOS artifact
