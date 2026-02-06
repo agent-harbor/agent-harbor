@@ -375,6 +375,9 @@ impl HostFsFileHandleCache {
     }
 
     fn touch(&mut self, id: ContentId) {
+        if self.lru.back().copied() == Some(id) {
+            return;
+        }
         if let Some(pos) = self.lru.iter().position(|entry| *entry == id) {
             self.lru.remove(pos);
         }
@@ -393,8 +396,12 @@ impl HostFsFileHandleCache {
         if max == 0 {
             return;
         }
-        self.handles.insert(id, handle);
-        self.touch(id);
+        let existed = self.handles.insert(id, handle).is_some();
+        if existed {
+            self.touch(id);
+        } else {
+            self.lru.push_back(id);
+        }
         while self.handles.len() > max {
             if let Some(evicted) = self.lru.pop_front() {
                 self.handles.remove(&evicted);
@@ -736,7 +743,7 @@ impl StorageBackend for HostFsBackend {
             .open(&path)
             .map_err(io_to_fs_error)?;
         let handle = self.insert_handle(id, file);
-        {
+        if !initial.is_empty() {
             let mut guard = handle.lock().unwrap();
             guard.write_all(initial)?;
             guard.flush()?;
