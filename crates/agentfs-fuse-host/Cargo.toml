@@ -21,11 +21,10 @@ name = "agentfs-fuse-host"
 path = "src/main.rs"
 
 [features]
-# Enable FUSE support by default on Linux and macOS.
-# This ensures that cargo nextest run --workspace builds the FUSE-enabled binary.
-# To build without FUSE, use --no-default-features.
-default = ["fuse"]
-# Enable FUSE support (Linux libfuse or macOS macFUSE)
+# Enable FUSE support (Linux libfuse or macOS macFUSE).
+# This is opt-in because the required system libraries may not be installed on
+# every developer machine (e.g., macOS without macFUSE).
+default = []
 fuse = ["dep:fuser"]
 
 [dependencies]

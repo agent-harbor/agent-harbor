@@ -194,9 +194,13 @@ pub fn determine_multiplexer_choice(terminal_envs: &[TerminalEnvironment]) -> Mu
             TerminalEnvironment::Emulator(TerminalEmulator::WindowsTerminal) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::WindowsTerminal);
             }
-            #[cfg(feature = "ghostty")]
-            TerminalEnvironment::Emulator(TerminalEmulator::Ghostty) => {
-                return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Ghostty);
+            TerminalEnvironment::Ghostty => {
+                // Ghostty is a terminal emulator, not a multiplexer. While we have an experimental
+                // Ghostty backend, it currently relies on spawning new Ghostty windows, which is
+                // not the desired UX for Agent Harbor and can be brittle across Ghostty versions.
+                //
+                // Treat Ghostty as an unsupported environment so the caller falls back to a real
+                // multiplexer (tmux) that can host the dashboard + task panes in the same window.
             }
 
             // Editors with terminal support
@@ -227,9 +231,7 @@ pub fn determine_multiplexer_choice(terminal_envs: &[TerminalEnvironment]) -> Mu
             #[cfg(not(all(feature = "tilix", target_os = "linux")))]
             TerminalEnvironment::Emulator(TerminalEmulator::Tilix) => {} // Continue checking
             #[cfg(not(feature = "windows-terminal"))]
-            TerminalEnvironment::Emulator(TerminalEmulator::WindowsTerminal) => {} // Continue checking
-            #[cfg(not(feature = "ghostty"))]
-            TerminalEnvironment::Emulator(TerminalEmulator::Ghostty) => {} // Continue checking
+            TerminalEnvironment::WindowsTerminal => {} // Continue checking
             #[cfg(not(feature = "vim"))]
             TerminalEnvironment::Emulator(TerminalEmulator::Vim) => {} // Continue checking
             #[cfg(not(feature = "neovim"))]
@@ -896,6 +898,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Ghostty is treated as an unsupported terminal environment so we fall back to tmux rather
+    /// than attempting to spawn new Ghostty windows.
+    #[test]
+    fn test_ghostty_maps_to_unsupported_environment() {
+        use ah_mux::detection::TerminalEnvironment;
+
+        let choice = determine_multiplexer_choice(&[TerminalEnvironment::Ghostty]);
+        assert_eq!(choice, MultiplexerChoice::UnsupportedEnvironment);
     }
 
     /// Test that nested environments preserve innermost multiplexer

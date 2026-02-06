@@ -1427,6 +1427,72 @@ impl TuiArgs {
         }
     }
 
+    fn tmux_client_version() -> Option<String> {
+        let output = std::process::Command::new("tmux").arg("-V").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let rendered = String::from_utf8_lossy(&output.stdout);
+        let version = rendered.split_whitespace().nth(1)?.trim();
+        if version.is_empty() {
+            None
+        } else {
+            Some(version.to_string())
+        }
+    }
+
+    fn tmux_server_version(target: &str) -> Option<String> {
+        let output = ah_mux::tmux::tmux_command()
+            .args(["display-message", "-p", "-t", target, "#{version}"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if version.is_empty() {
+            None
+        } else {
+            Some(version)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tmux_server_pid(target: &str) -> Option<u32> {
+        let output = ah_mux::tmux::tmux_command()
+            .args(["display-message", "-p", "-t", target, "#{pid}"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let pid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        pid.parse::<u32>().ok()
+    }
+
+    fn tmux_server_executable(target: &str) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let pid = Self::tmux_server_pid(target)?;
+            let exe_link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+            // When the executable has been removed on disk, Linux appends " (deleted)".
+            // Strip it so we can best-effort re-run the server binary if it still exists.
+            let exe_rendered = exe_link.to_string_lossy();
+            let cleaned = exe_rendered.strip_suffix(" (deleted)").unwrap_or(&exe_rendered);
+            let cleaned = cleaned.trim();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(cleaned))
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = target;
+            None
+        }
+    }
+
     fn install_tmux_mouse_pane_navigation_bindings(session_name: &str) -> Result<()> {
         // Enable tmux mouse mode for pane navigation, copy-mode text selection, and
         // scrollback browsing. The HeadlessPaneFilter (record.rs) strips mouse tracking

@@ -940,6 +940,9 @@ async fn wait_for_control(
     timeout: Duration,
     shutdown: &CancellationToken,
 ) -> Result<(), FuseError> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = mount_point;
+
     let start = Instant::now();
     while start.elapsed() < timeout {
         if std::fs::OpenOptions::new().read(true).open(control_path).is_ok() {

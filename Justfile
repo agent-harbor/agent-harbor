@@ -479,6 +479,10 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
     "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
     exit $status
 
+# Run tests for a single package (avoids `--workspace` enumeration overhead).
+test-rust-package pkg *args: clean-ci-skipped-tests
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run -p {{pkg}} --profile single {{args}}
+
 # Run TUI in-process harness tests (fast, parallelizable)
 # Exercises the render→hit-test→click cycle via DashboardTestHarness
 test-tui-harness *args: build-rust-test-binaries

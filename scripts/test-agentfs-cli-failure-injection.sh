@@ -134,7 +134,7 @@ check_prerequisites() {
   # Check FUSE host exists
   if [[ ! -x "$FUSE_HOST" ]]; then
     warn "agentfs-fuse-host not found at ${FUSE_HOST}, building..."
-    (cd "${PROJECT_ROOT}" && nix develop . --accept-flake-config --command cargo build --release -p agentfs-fuse-host) || {
+    (cd "${PROJECT_ROOT}" && nix develop . --accept-flake-config --command cargo build --release -p agentfs-fuse-host --features fuse) || {
       error "Failed to build agentfs-fuse-host"
       exit 1
     }
