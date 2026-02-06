@@ -204,10 +204,16 @@ test_dry_run_local() {
   log_step "Testing: Dry-run mode on local system"
 
   # Run the script in dry-run mode - should not make any changes
-  if "${INSTALL_SCRIPT}" --dry-run --no-color 2>&1; then
+  # Note: The script may fail on unsupported distributions (e.g., NixOS),
+  # but it should still show "DRY RUN MODE" to confirm dry-run is working.
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --no-color 2>&1) || true
+
+  # Check that dry-run mode message appears (proves dry-run flag was processed)
+  if echo "${OUTPUT}" | grep -q "DRY RUN MODE"; then
     record_pass "Dry-run mode"
     return 0
   else
+    log_error "Dry-run mode message not found in output"
     record_fail "Dry-run mode"
     return 1
   fi
@@ -229,12 +235,12 @@ test_help_flag() {
 test_with_gui_flag() {
   log_step "Testing: --with-gui flag in dry-run mode"
 
-  # Test --with-gui option
+  # Test --with-gui option (default is --full, so banner shows "Full Suite + GUI")
   OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --with-gui --no-color 2>&1) || true
 
-  # Check that the banner shows CLI + GUI
-  if ! echo "${OUTPUT}" | grep -q "CLI + GUI"; then
-    log_error "Banner does not show 'CLI + GUI' when --with-gui is used"
+  # Check that the banner shows Full Suite + GUI
+  if ! echo "${OUTPUT}" | grep -q "Full Suite + GUI"; then
+    log_error "Banner does not show 'Full Suite + GUI' when --with-gui is used"
     record_fail "--with-gui flag (banner)"
     return 1
   fi
@@ -248,7 +254,7 @@ test_with_gui_flag() {
 
   # Test --gui short form
   OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --gui --no-color 2>&1) || true
-  if ! echo "${OUTPUT}" | grep -q "CLI + GUI"; then
+  if ! echo "${OUTPUT}" | grep -q "Full Suite + GUI"; then
     log_error "--gui short form does not work"
     record_fail "--with-gui flag (short form)"
     return 1
@@ -256,13 +262,106 @@ test_with_gui_flag() {
 
   # Test WITH_GUI environment variable
   OUTPUT=$(WITH_GUI=true "${INSTALL_SCRIPT}" --dry-run --no-color 2>&1) || true
-  if ! echo "${OUTPUT}" | grep -q "CLI + GUI"; then
+  if ! echo "${OUTPUT}" | grep -q "Full Suite + GUI"; then
     log_error "WITH_GUI=true environment variable does not work"
     record_fail "--with-gui flag (env var)"
     return 1
   fi
 
+  # Test --cli-only with --with-gui
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --cli-only --with-gui --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "CLI Tools + GUI"; then
+    log_error "Banner does not show 'CLI Tools + GUI' with --cli-only --with-gui"
+    record_fail "--with-gui flag (cli-only combo)"
+    return 1
+  fi
+
   record_pass "--with-gui flag (all variations)"
+  return 0
+}
+
+test_package_variant_flags() {
+  log_step "Testing: Package variant flags (--full, --cli-only, --fs-only)"
+
+  # Test --full (default)
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --full --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "Full Suite"; then
+    log_error "Banner does not show 'Full Suite' with --full"
+    record_fail "Package variant flags (--full)"
+    return 1
+  fi
+  if ! echo "${OUTPUT}" | grep -q "Package variant: agent-harbor"; then
+    log_error "Package variant info message incorrect for --full"
+    record_fail "Package variant flags (--full info)"
+    return 1
+  fi
+
+  # Test --cli-only
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --cli-only --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "CLI Tools"; then
+    log_error "Banner does not show 'CLI Tools' with --cli-only"
+    record_fail "Package variant flags (--cli-only)"
+    return 1
+  fi
+  if ! echo "${OUTPUT}" | grep -q "Package variant: agent-harbor-cli"; then
+    log_error "Package variant info message incorrect for --cli-only"
+    record_fail "Package variant flags (--cli-only info)"
+    return 1
+  fi
+
+  # Test --fs-only
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --fs-only --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "FUSE Filesystem"; then
+    log_error "Banner does not show 'FUSE Filesystem' with --fs-only"
+    record_fail "Package variant flags (--fs-only)"
+    return 1
+  fi
+  if ! echo "${OUTPUT}" | grep -q "Package variant: agent-harbor-fs"; then
+    log_error "Package variant info message incorrect for --fs-only"
+    record_fail "Package variant flags (--fs-only info)"
+    return 1
+  fi
+
+  # Test PACKAGE_VARIANT environment variable
+  OUTPUT=$(PACKAGE_VARIANT=agent-harbor-cli "${INSTALL_SCRIPT}" --dry-run --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "CLI Tools"; then
+    log_error "PACKAGE_VARIANT=agent-harbor-cli environment variable does not work"
+    record_fail "Package variant flags (env var)"
+    return 1
+  fi
+
+  record_pass "Package variant flags (all variations)"
+  return 0
+}
+
+test_mutual_exclusivity() {
+  log_step "Testing: Mutual exclusivity of package variant flags"
+
+  # Test --cli-only --fs-only (should fail)
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --cli-only --fs-only --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "mutually exclusive"; then
+    log_error "--cli-only --fs-only should fail with mutual exclusivity error"
+    record_fail "Mutual exclusivity (--cli-only --fs-only)"
+    return 1
+  fi
+
+  # Test --full --cli-only (should fail)
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --full --cli-only --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "mutually exclusive"; then
+    log_error "--full --cli-only should fail with mutual exclusivity error"
+    record_fail "Mutual exclusivity (--full --cli-only)"
+    return 1
+  fi
+
+  # Test --full --fs-only (should fail)
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --full --fs-only --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "mutually exclusive"; then
+    log_error "--full --fs-only should fail with mutual exclusivity error"
+    record_fail "Mutual exclusivity (--full --fs-only)"
+    return 1
+  fi
+
+  record_pass "Mutual exclusivity (all combinations rejected)"
   return 0
 }
 
@@ -581,6 +680,8 @@ main() {
   test_dry_run_local || true
   test_help_flag || true
   test_with_gui_flag || true
+  test_package_variant_flags || true
+  test_mutual_exclusivity || true
 
   # Run container tests unless syntax-only
   if [[ "${SYNTAX_ONLY}" != "true" ]]; then
