@@ -329,9 +329,9 @@ struct GridGeometry {
 }
 
 fn compute_task_grid_geometry(area: Rect) -> GridGeometry {
-    // UX: keep the dashboard task grid at 2x2 with larger cards for readability
-    // and more reliable mouse hit targets. Scrolling/paging shows additional tasks.
-    const MAX_COLUMNS: u16 = 2;
+    // UX: keep the dashboard task grid at 2x3 where space allows.
+    // Scrolling/paging shows additional tasks.
+    const MAX_COLUMNS: u16 = 3;
     const MAX_ROWS: u16 = 2;
     const MIN_CARD_WIDTH: u16 = 34;
     const CARD_HEIGHT: u16 = 9;
@@ -409,10 +409,62 @@ fn render_tasks_grid(
     }
 
     // Layout:
-    // - Optional draft cards (only when focused, or when there are no existing tasks).
+    // - Optional draft cards.
     // - Filter bar (always, if there is space).
     // - Grid of existing task cards.
     let has_tasks = !view_model.task_cards.is_empty();
+    let max_y = area.y.saturating_add(area.height);
+    let focused_task_idx = match view_model.focus_element {
+        DashboardFocusState::ExistingTask(idx) | DashboardFocusState::TaskCard(idx) => Some(idx),
+        _ => None,
+    };
+
+    // Keep the draft section visible while navigating "at the top" of the dashboard.
+    // Once the focused task would require a grid row scroll, we collapse drafts so the
+    // task list can take the full viewport.
+    let keep_drafts_for_task_focus = focused_task_idx.is_some_and(|task_idx| {
+        let mut preview_cursor_y = area.y;
+        for card in &view_model.draft_cards {
+            if preview_cursor_y >= max_y {
+                break;
+            }
+            let height = card.height.min(max_y.saturating_sub(preview_cursor_y));
+            preview_cursor_y = preview_cursor_y.saturating_add(height);
+            if DRAW_FILTER_BAR_SPACING {
+                preview_cursor_y = preview_cursor_y.saturating_add(1);
+            }
+        }
+
+        if preview_cursor_y < max_y {
+            preview_cursor_y = preview_cursor_y.saturating_add(1);
+            if DRAW_FILTER_BAR_SPACING {
+                preview_cursor_y = preview_cursor_y.saturating_add(1);
+            }
+        }
+
+        let preview_grid = Rect {
+            x: area.x,
+            y: preview_cursor_y,
+            width: area.width,
+            height: max_y.saturating_sub(preview_cursor_y),
+        };
+        let preview_geom = compute_task_grid_geometry(preview_grid);
+        let preview_columns = preview_geom.columns.max(1) as usize;
+        let preview_rows = preview_geom.rows as usize;
+        preview_rows > 0 && (task_idx / preview_columns) < preview_rows
+    });
+
+    let keep_drafts_visible_at_top = has_tasks
+        && view_model.scroll_offset == 0
+        && match view_model.focus_element {
+            DashboardFocusState::FilterBarSeparator
+            | DashboardFocusState::FilterBarLine
+            | DashboardFocusState::Filter(_) => true,
+            DashboardFocusState::ExistingTask(_) | DashboardFocusState::TaskCard(_) => {
+                keep_drafts_for_task_focus
+            }
+            _ => false,
+        };
     let show_drafts = !has_tasks
         || matches!(
             view_model.focus_element,
@@ -420,10 +472,10 @@ fn render_tasks_grid(
                 | DashboardFocusState::RepositoryButton
                 | DashboardFocusState::BranchButton
                 | DashboardFocusState::ModelButton
-        );
+        )
+        || keep_drafts_visible_at_top;
 
     let mut cursor_y = area.y;
-    let max_y = area.y.saturating_add(area.height);
 
     if show_drafts {
         for (draft_idx, card) in view_model.draft_cards.iter().enumerate() {
@@ -584,7 +636,8 @@ fn render_tasks_grid(
 
         if let Some(stop_rect) = hit_zones.stop_rect {
             let action = match task_state {
-                TaskState::Stopped
+                TaskState::Paused
+                | TaskState::Stopped
                 | TaskState::Completed
                 | TaskState::Failed
                 | TaskState::Cancelled
@@ -649,19 +702,20 @@ fn render_compact_task_card(
     let mut hit_zones = TaskCardHitZones::default();
 
     let state = card.task.state;
+    let is_reprompt_state = state == TaskState::Paused;
     let is_completion_state = matches!(state, TaskState::Completed | TaskState::Merged);
     let border_color = if is_selected {
         theme.primary
-    } else if state == TaskState::Paused {
+    } else if is_reprompt_state {
         // Strong visual cue: paused == needs reprompt.
-        theme.accent
+        theme.success
     } else if is_completion_state {
         // Strong visual cue: completed/merged cards should be immediately noticeable.
         theme.success
     } else {
         theme.dim_border
     };
-    let card_bg = if state == TaskState::Paused || is_completion_state {
+    let card_bg = if is_reprompt_state || is_completion_state {
         theme.surface
     } else {
         theme.bg
@@ -676,7 +730,7 @@ fn render_compact_task_card(
         _ => "",
     };
     let title = format!("{}{}", title_prefix, card.title);
-    let title_style = if is_completion_state {
+    let title_style = if is_reprompt_state || is_completion_state {
         Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
@@ -707,7 +761,7 @@ fn render_compact_task_card(
 
     let (state_icon, state_color, state_label) = match state {
         TaskState::Queued | TaskState::Provisioning => ("◌", theme.warning, "Queued"),
-        TaskState::Paused => ("🔔", theme.accent, "Ready"),
+        TaskState::Paused => ("🔔", theme.success, "Ready"),
         TaskState::Running | TaskState::Pausing | TaskState::Resuming => ("●", theme.warning, "Running"),
         TaskState::Stopping => ("●", theme.warning, "Stopping"),
         TaskState::Stopped => ("■", theme.muted, "Stopped"),
@@ -723,7 +777,7 @@ fn render_compact_task_card(
         state_icon, state_label, card.metadata.timestamp
     );
 
-    let status_style = if state == TaskState::Paused || is_completion_state {
+    let status_style = if is_reprompt_state || is_completion_state {
         Style::default()
             .fg(state_color)
             .add_modifier(Modifier::BOLD)
@@ -737,14 +791,14 @@ fn render_compact_task_card(
             | TaskState::Provisioning
             | TaskState::Running
             | TaskState::Pausing
-            | TaskState::Paused
             | TaskState::Resuming
             | TaskState::Stopping
     ) {
         Some("Stop")
     } else if matches!(
         state,
-        TaskState::Stopped
+        TaskState::Paused
+            | TaskState::Stopped
             | TaskState::Completed
             | TaskState::Failed
             | TaskState::Cancelled

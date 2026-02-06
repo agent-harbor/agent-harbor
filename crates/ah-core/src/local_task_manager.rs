@@ -1380,6 +1380,24 @@ where
         // These are intentionally explicit to avoid passing the entire environment through to tmux,
         // but still cover common agent CLIs and auth flows.
         for key in [
+            // User/session identity and config roots (required for agent CLIs that store login
+            // state under HOME/XDG directories, e.g. Claude Code).
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_RUNTIME_DIR",
+            // Desktop/keyring context for OAuth-backed CLI logins.
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "XDG_CURRENT_DESKTOP",
+            "BROWSER",
             // SSH auth forwarding for git operations.
             "SSH_AUTH_SOCK",
             "SSH_AGENT_PID",
@@ -1413,7 +1431,10 @@ where
 
         // Propagate all AH_* variables (Agent Harbor configuration), including ACP helper vars.
         for (key, value) in std::env::vars() {
-            if key.starts_with("AH_") {
+            if key.starts_with("AH_")
+                || key.starts_with("CLAUDE_")
+                || key.starts_with("CODEX_")
+            {
                 push_env(&key, value);
             }
         }
@@ -3576,6 +3597,14 @@ mod tests {
         let _openai_key = EnvVarGuard::new("OPENAI_API_KEY", Some("sk-test"));
         let _ssh_sock = EnvVarGuard::new("SSH_AUTH_SOCK", Some("/tmp/ssh-agent.sock"));
         let _ah_var = EnvVarGuard::new("AH_TEST_ENV", Some("ah-test-value"));
+        let _home = EnvVarGuard::new("HOME", Some("/tmp/ah-test-home"));
+        let _xdg_config = EnvVarGuard::new("XDG_CONFIG_HOME", Some("/tmp/ah-test-config"));
+        let _claude_var = EnvVarGuard::new("CLAUDE_TEST_ENV", Some("claude-test-value"));
+        let _dbus = EnvVarGuard::new(
+            "DBUS_SESSION_BUS_ADDRESS",
+            Some("unix:path=/tmp/ah-test-dbus"),
+        );
+        let _display = EnvVarGuard::new("DISPLAY", Some(":77"));
 
         type CapturedEnvCell = std::sync::Arc<std::sync::Mutex<Option<Vec<(String, String)>>>>;
 
@@ -3749,6 +3778,34 @@ mod tests {
             contains(&split_env, "AH_TEST_ENV"),
             "split env missing AH_TEST_ENV"
         );
+        assert!(contains(&window_env, "HOME"), "window env missing HOME");
+        assert!(contains(&split_env, "HOME"), "split env missing HOME");
+        assert!(
+            contains(&window_env, "XDG_CONFIG_HOME"),
+            "window env missing XDG_CONFIG_HOME"
+        );
+        assert!(
+            contains(&split_env, "XDG_CONFIG_HOME"),
+            "split env missing XDG_CONFIG_HOME"
+        );
+        assert!(
+            contains(&window_env, "CLAUDE_TEST_ENV"),
+            "window env missing CLAUDE_TEST_ENV"
+        );
+        assert!(
+            contains(&split_env, "CLAUDE_TEST_ENV"),
+            "split env missing CLAUDE_TEST_ENV"
+        );
+        assert!(
+            contains(&window_env, "DBUS_SESSION_BUS_ADDRESS"),
+            "window env missing DBUS_SESSION_BUS_ADDRESS"
+        );
+        assert!(
+            contains(&split_env, "DBUS_SESSION_BUS_ADDRESS"),
+            "split env missing DBUS_SESSION_BUS_ADDRESS"
+        );
+        assert!(contains(&window_env, "DISPLAY"), "window env missing DISPLAY");
+        assert!(contains(&split_env, "DISPLAY"), "split env missing DISPLAY");
     }
 
     #[test]
