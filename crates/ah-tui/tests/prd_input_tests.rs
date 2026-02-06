@@ -2713,9 +2713,8 @@ esac
         std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
         #[cfg(unix)]
         {
-            let mut perms = std::fs::metadata(&fake_tmux_bin)
-                .expect("fake tmux metadata")
-                .permissions();
+            let mut perms =
+                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
             perms.set_mode(0o755);
             std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
         }
@@ -3858,6 +3857,116 @@ esac
         }
     }
 
+    fn push_completed_task_card(vm: &mut ViewModel, task_id: &str, title: &str) {
+        let task = TaskExecution {
+            id: task_id.to_string(),
+            repository: "repo".to_string(),
+            branch: "main".to_string(),
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            state: TaskState::Completed,
+            timestamp: "2025-01-01".to_string(),
+            activity: vec![],
+            delivery_status: vec![DeliveryStatus::BranchCreated],
+        };
+        vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
+            TaskExecutionViewModel {
+                id: task_id.to_string(),
+                task: task.clone(),
+                title: title.to_string(),
+                metadata: TaskMetadataViewModel {
+                    repository: task.repository.clone(),
+                    branch: task.branch.clone(),
+                    models: task.agents.clone(),
+                    state: task.state,
+                    timestamp: task.timestamp.clone(),
+                    delivery_indicators: String::new(),
+                },
+                info: TaskExecutionInfoViewModel::default(),
+                height: 2,
+                card_type: TaskCardType::Completed {
+                    delivery_indicators: String::new(),
+                },
+                recent_output: Vec::new(),
+                arena: None,
+                launch_command: None,
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+            },
+        )));
+    }
+
+    fn setup_fake_tmux_for_delete_and_exit_tests(
+        list_windows_output: &str,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        EnvVarGuard,
+        EnvVarGuard,
+        EnvVarGuard,
+    ) {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("valid system time")
+            .as_nanos();
+        let fake_tmux_dir = std::env::temp_dir().join(format!(
+            "ah-tui-fake-tmux-delete-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
+        let fake_tmux_log = fake_tmux_dir.join("tmux.log");
+        let fake_tmux_bin = fake_tmux_dir.join("tmux");
+
+        let fake_tmux_script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+: "${{FAKE_TMUX_LOG_FILE:?}}"
+printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
+if [[ "${{1:-}}" == "list-windows" ]]; then
+cat <<'EOF'
+{list_windows_output}
+EOF
+fi
+"#
+        );
+
+        std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
+        #[cfg(unix)]
+        {
+            let mut perms =
+                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
+        }
+
+        let path_with_fake_tmux = match std::env::var("PATH") {
+            Ok(existing_path) => format!("{}:{}", fake_tmux_dir.display(), existing_path),
+            Err(_) => fake_tmux_dir.display().to_string(),
+        };
+        let path_guard = EnvVarGuard::set("PATH", &path_with_fake_tmux);
+        let tmux_guard = EnvVarGuard::set("TMUX", "pane:window:session");
+        let fake_log_path = fake_tmux_log.display().to_string();
+        let fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
+
+        (
+            fake_tmux_dir,
+            fake_tmux_log,
+            path_guard,
+            tmux_guard,
+            fake_log_guard,
+        )
+    }
+
     /// Verifies delete task removes a single draft card.
     #[test]
     fn delete_current_task_deletes_draft_card() {
@@ -3918,51 +4027,7 @@ esac
         let mut vm = new_view_model();
 
         // Add a completed task card
-        let task = TaskExecution {
-            id: "task-1".to_string(),
-            repository: "repo".to_string(),
-            branch: "main".to_string(),
-            agents: vec![AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Claude,
-                    version: "latest".to_string(),
-                },
-                model: "sonnet".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: None,
-                acp_stdio_launch_command: None,
-            }],
-            state: TaskState::Completed,
-            timestamp: "2025-01-01".to_string(),
-            activity: vec![],
-            delivery_status: vec![DeliveryStatus::BranchCreated],
-        };
-        vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
-            TaskExecutionViewModel {
-                id: "task-1".to_string(),
-                task: task.clone(),
-                title: "Task".to_string(),
-                metadata: TaskMetadataViewModel {
-                    repository: task.repository.clone(),
-                    branch: task.branch.clone(),
-                    models: task.agents.clone(),
-                    state: task.state,
-                    timestamp: task.timestamp.clone(),
-                    delivery_indicators: String::new(),
-                },
-                info: TaskExecutionInfoViewModel::default(),
-                height: 2,
-                card_type: TaskCardType::Completed {
-                    delivery_indicators: String::new(),
-                },
-                recent_output: Vec::new(),
-                arena: None,
-                launch_command: None,
-                focus_element: TaskExecutionFocusState::None,
-                needs_redraw: false,
-            },
-        )));
+        push_completed_task_card(&mut vm, "task-1", "Task");
 
         // Focus on the existing task
         vm.focus_element = DashboardFocusState::ExistingTask(0);
@@ -3980,6 +4045,135 @@ esac
         assert_eq!(vm.task_cards.len(), 0);
         // Focus should move to draft task
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
+    }
+
+    /// Verifies clearing one task only kills its dedicated tmux task window.
+    #[test]
+    fn delete_current_task_kills_only_deleted_task_tmux_window_when_tasks_remain() {
+        let _env_guard = env_lock().lock().expect("env lock");
+
+        let mut vm = new_view_model();
+        push_completed_task_card(&mut vm, "task-1", "Task 1");
+        push_completed_task_card(&mut vm, "task-2", "Task 2");
+        vm.focus_element = DashboardFocusState::ExistingTask(0);
+
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
+            setup_fake_tmux_for_delete_and_exit_tests(
+                "sess:0:ah-task-task-1\nsess:1:ah-task-task-2\nsess:2:ah-tasks\nsess:3:shell\n",
+            );
+
+        let handled = vm.handle_keyboard_operation(
+            KeyboardOperation::DeleteCurrentTask,
+            &KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        assert!(handled, "delete should be handled");
+        assert_eq!(vm.task_cards.len(), 1, "one task should remain");
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log.contains("list-windows -a -F #S:#I:#W"),
+            "expected tmux list-windows call (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("kill-window -t sess:0"),
+            "expected kill-window for deleted task target sess:0 (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("kill-window -t sess:1"),
+            "should not kill other task window when tasks remain (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("kill-window -t sess:2"),
+            "should not kill shared ah-tasks window when tasks remain (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    /// Verifies clearing the last task kills all AH tmux task windows.
+    #[test]
+    fn delete_current_task_kills_all_ah_tmux_windows_when_last_task_removed() {
+        let _env_guard = env_lock().lock().expect("env lock");
+
+        let mut vm = new_view_model();
+        push_completed_task_card(&mut vm, "task-1", "Task 1");
+        vm.focus_element = DashboardFocusState::ExistingTask(0);
+
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
+            setup_fake_tmux_for_delete_and_exit_tests(
+                "sess:0:ah-task-task-1\nsess:1:ah-tasks\nsess:3:shell\n",
+            );
+
+        let handled = vm.handle_keyboard_operation(
+            KeyboardOperation::DeleteCurrentTask,
+            &KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        assert!(handled, "delete should be handled");
+        assert_eq!(vm.task_cards.len(), 0, "all tasks should be removed");
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log.contains("kill-window -t sess:0"),
+            "expected dedicated task window cleanup (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("kill-window -t sess:1"),
+            "expected shared ah-tasks window cleanup (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("kill-window -t sess:3"),
+            "non-AH windows must not be touched (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    /// Verifies explicit dashboard exit triggers AH tmux window cleanup.
+    #[test]
+    fn take_exit_request_kills_all_ah_tmux_windows() {
+        let _env_guard = env_lock().lock().expect("env lock");
+
+        let mut vm = new_view_model();
+        vm.exit_requested = true;
+
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _tmux_guard, _fake_log_guard) =
+            setup_fake_tmux_for_delete_and_exit_tests(
+                "sess:0:ah-task-task-1\nsess:1:ah-tasks\nsess:3:shell\n",
+            );
+
+        assert!(
+            vm.take_exit_request(),
+            "take_exit_request should return true"
+        );
+        assert!(
+            !vm.exit_requested,
+            "take_exit_request should clear exit_requested"
+        );
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log.contains("kill-window -t sess:0"),
+            "expected dedicated task window cleanup on exit (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("kill-window -t sess:1"),
+            "expected shared ah-tasks cleanup on exit (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("kill-window -t sess:3"),
+            "non-AH windows must not be touched on exit (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
     /// Verifies delete task handles focus adjustment to next available element.
@@ -4904,10 +5098,7 @@ esac
                     panic!("Model option rows should include an original index");
                 };
 
-                let count = options
-                    .get(*original_index)
-                    .map(|opt| opt.count)
-                    .unwrap_or_default();
+                let count = options.get(*original_index).map(|opt| opt.count).unwrap_or_default();
                 assert!(
                     count > 0,
                     "Non-matching option '{}' should only be visible when selected (count > 0)",
@@ -4973,10 +5164,7 @@ esac
                 let Some(original_index) = original_index else {
                     panic!("Model option rows should include an original index");
                 };
-                let count = options
-                    .get(*original_index)
-                    .map(|opt| opt.count)
-                    .unwrap_or_default();
+                let count = options.get(*original_index).map(|opt| opt.count).unwrap_or_default();
                 assert!(
                     count > 0,
                     "Non-matching option '{}' should only be visible when selected (count > 0)",

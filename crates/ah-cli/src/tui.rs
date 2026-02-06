@@ -664,10 +664,7 @@ impl TuiArgs {
             }
         }
         for (key, value) in std::env::vars() {
-            if key.starts_with("AH_")
-                || key.starts_with("CLAUDE_")
-                || key.starts_with("CODEX_")
-            {
+            if key.starts_with("AH_") || key.starts_with("CLAUDE_") || key.starts_with("CODEX_") {
                 push_env(&key, value);
             }
         }
@@ -1049,7 +1046,10 @@ controlling TTY is available for tmux.",
 
         let session_name = dashboard_target.split(':').next().unwrap_or("").trim();
         if session_name.is_empty() {
-            anyhow::bail!("failed to parse tmux session name from {}", dashboard_target);
+            anyhow::bail!(
+                "failed to parse tmux session name from {}",
+                dashboard_target
+            );
         }
 
         if let Err(err) = Self::install_tmux_truecolor_support(session_name) {
@@ -1083,7 +1083,12 @@ controlling TTY is available for tmux.",
 
         // Keep a global fallback so F1 still works after switching to another session.
         let _ = std::process::Command::new("tmux")
-            .args(["set-option", "-g", "@ah_dashboard_window", &dashboard_target])
+            .args([
+                "set-option",
+                "-g",
+                "@ah_dashboard_window",
+                &dashboard_target,
+            ])
             .status();
 
         // Best-effort: keep the dashboard window name stable so keybindings and heuristics
@@ -1708,6 +1713,158 @@ controlling TTY is available for tmux.",
             experimental_features,
             tui_config,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    fn env_lock() -> &'static Mutex<()> {
+        ENV_LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = &self.previous {
+                std::env::set_var(self.key, previous);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    fn setup_fake_tmux() -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        EnvVarGuard,
+        EnvVarGuard,
+    ) {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("valid system time")
+            .as_nanos();
+        let fake_tmux_dir = std::env::temp_dir().join(format!(
+            "ah-cli-fake-tmux-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
+
+        let fake_tmux_log = fake_tmux_dir.join("tmux.log");
+        let fake_tmux_bin = fake_tmux_dir.join("tmux");
+        let fake_tmux_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+: "${FAKE_TMUX_LOG_FILE:?}"
+printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
+"#;
+        std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
+        #[cfg(unix)]
+        {
+            let mut perms =
+                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
+        }
+
+        let path_with_fake_tmux = match std::env::var("PATH") {
+            Ok(existing_path) => format!("{}:{}", fake_tmux_dir.display(), existing_path),
+            Err(_) => fake_tmux_dir.display().to_string(),
+        };
+        let path_guard = EnvVarGuard::set("PATH", &path_with_fake_tmux);
+        let fake_log_path = fake_tmux_log.display().to_string();
+        let fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
+
+        (fake_tmux_dir, fake_tmux_log, path_guard, fake_log_guard)
+    }
+
+    /// Verifies tmux dashboard shortcut installs both local/global targets and binds F1 fallback logic.
+    #[test]
+    fn install_tmux_dashboard_shortcut_sets_global_fallback_and_f1_binding() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
+
+        let result = TuiArgs::install_tmux_dashboard_shortcut("sess", "1");
+        assert!(result.is_ok(), "expected install to succeed: {result:?}");
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log.contains("set-option -t sess @ah_dashboard_window sess:1"),
+            "expected session-scoped dashboard target set (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("set-option -g @ah_dashboard_window sess:1"),
+            "expected global fallback dashboard target set (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("bind-key -n F1 run-shell"),
+            "expected F1 run-shell binding to be installed (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("show-options -v @ah_dashboard_window"),
+            "expected session option lookup in F1 binding (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("show-options -gv @ah_dashboard_window"),
+            "expected global option fallback in F1 binding (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    /// Verifies tmux mouse bindings do not forward raw clicks into pane applications.
+    #[test]
+    fn install_tmux_mouse_bindings_prevent_click_forwarding() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
+
+        let result = TuiArgs::install_tmux_mouse_pane_navigation_bindings("sess");
+        assert!(result.is_ok(), "expected install to succeed: {result:?}");
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log.contains("set-option -t sess mouse on"),
+            "expected mouse mode enabled for session (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("bind-key -T root MouseDown1Pane select-pane -t ="),
+            "expected click-to-focus binding without forwarding (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("bind-key -T root MouseDrag1Pane copy-mode -M"),
+            "expected drag binding to stay in tmux copy-mode (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("send-keys -M"),
+            "mouse bindings must not forward pane clicks to in-pane TUIs (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 }
 

@@ -91,9 +91,9 @@ use tracing::{debug, trace};
 use uuid;
 
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
-const REPOSITORY_PATH_HINT_MESSAGE: &str =
-    "Tip: type any directory path and press Enter to use it";
+const REPOSITORY_PATH_HINT_MESSAGE: &str = "Tip: type any directory path and press Enter to use it";
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const TMUX_SHARED_TASKS_WINDOW_TITLE: &str = "ah-tasks";
 // Column width for labels in the Task Info modal so that values line up
 // in a visually distinct value column.
 const TASK_INFO_LABEL_WIDTH: usize = 18;
@@ -2419,10 +2419,8 @@ impl ViewModel {
                             }
                             Ok(None) => {}
                             Err(error) => {
-                                self.status_bar.error_message = Some(format!(
-                                    "Failed to locate task panes in tmux: {}",
-                                    error
-                                ));
+                                self.status_bar.error_message =
+                                    Some(format!("Failed to locate task panes in tmux: {}", error));
                             }
                         }
                     }
@@ -2662,6 +2660,55 @@ impl ViewModel {
         }
     }
 
+    fn list_tmux_windows() -> Vec<(String, String)> {
+        let output =
+            match Command::new("tmux").args(["list-windows", "-a", "-F", "#S:#I:#W"]).output() {
+                Ok(output) if output.status.success() => output,
+                Ok(_) | Err(_) => return Vec::new(),
+            };
+
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(3, ':');
+                let session = parts.next()?.trim();
+                let index = parts.next()?.trim();
+                let name = parts.next()?.trim();
+                if session.is_empty() || index.is_empty() || name.is_empty() {
+                    return None;
+                }
+                Some((format!("{session}:{index}"), name.to_string()))
+            })
+            .collect()
+    }
+
+    fn best_effort_kill_tmux_window_targets(targets: &[String]) {
+        for target in targets {
+            let _ = Command::new("tmux").args(["kill-window", "-t", target.as_str()]).status();
+        }
+    }
+
+    fn best_effort_kill_tmux_windows_for_task(task_id: &str) {
+        let window_prefix = format!("ah-task-{}", task_id);
+        let targets: Vec<String> = Self::list_tmux_windows()
+            .into_iter()
+            .filter(|(_, name)| name.starts_with(&window_prefix))
+            .map(|(target, _)| target)
+            .collect();
+        Self::best_effort_kill_tmux_window_targets(&targets);
+    }
+
+    fn best_effort_kill_all_ah_tmux_windows() {
+        let targets: Vec<String> = Self::list_tmux_windows()
+            .into_iter()
+            .filter(|(_, name)| {
+                name == TMUX_SHARED_TASKS_WINDOW_TITLE || name.starts_with("ah-task-")
+            })
+            .map(|(target, _)| target)
+            .collect();
+        Self::best_effort_kill_tmux_window_targets(&targets);
+    }
+
     fn delete_task_card(&mut self, task_index: usize) -> bool {
         let Some(task_card) = self.task_cards.get(task_index) else {
             tracing::warn!(task_index, "Delete requested for missing task card");
@@ -2701,13 +2748,17 @@ impl ViewModel {
         self.task_focus_session_cursor.remove(&task_id);
 
         if self.task_cards.is_empty() {
+            Self::best_effort_kill_all_ah_tmux_windows();
             if !self.draft_cards.is_empty() {
                 self.focus_element = DashboardFocusState::DraftTask(0);
             } else {
                 self.focus_element = DashboardFocusState::FilterBarLine;
             }
         } else if task_index >= self.task_cards.len() {
+            Self::best_effort_kill_tmux_windows_for_task(&task_id);
             self.focus_element = DashboardFocusState::ExistingTask(self.task_cards.len() - 1);
+        } else {
+            Self::best_effort_kill_tmux_windows_for_task(&task_id);
         }
 
         self.needs_redraw = true;
@@ -3564,7 +3615,10 @@ impl ViewModel {
         // a slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions
         // reject these model ids, so we normalize to the base id.
         if base.starts_with("gpt-")
-            && matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh")
+            && matches!(
+                suffix,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+            )
         {
             return base;
         }
@@ -3724,17 +3778,17 @@ impl ViewModel {
         // Create initial draft card
         let default_agents = Self::sanitize_default_agents_for_draft(
             settings.default_agents.clone().unwrap_or_else(|| {
-            vec![AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                model: "gpt-5.2-codex".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: Some("GPT-5.2 Codex".to_string()),
-                acp_stdio_launch_command: None,
-            }]
+                vec![AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-5.2-codex".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: Some("GPT-5.2 Codex".to_string()),
+                    acp_stdio_launch_command: None,
+                }]
             }),
         );
         let draft_cards = vec![Self::create_draft_task_internal(
@@ -4788,8 +4842,9 @@ impl ViewModel {
                             if matches!(modal.modal_type, ModalType::Search { .. })
                                 && self.modal_state == ModalState::RepositorySearch
                             {
-                                match resolve_existing_directory_from_modal_input(&modal.input_value)
-                                {
+                                match resolve_existing_directory_from_modal_input(
+                                    &modal.input_value,
+                                ) {
                                     Ok(Some(path)) => {
                                         let modal_type = modal.modal_type.clone();
                                         self.apply_modal_selection(modal_type, path);
@@ -5536,6 +5591,7 @@ impl ViewModel {
     pub fn take_exit_request(&mut self) -> bool {
         if self.exit_requested {
             self.exit_requested = false;
+            Self::best_effort_kill_all_ah_tmux_windows();
             return true;
         }
         false
@@ -7285,8 +7341,7 @@ impl ViewModel {
 
         // Start loading branches if not already loaded
         if !self.loading_branches {
-            if let Some(repository) = self.draft_cards.first().map(|card| card.repository.clone())
-            {
+            if let Some(repository) = self.draft_cards.first().map(|card| card.repository.clone()) {
                 self.request_branches_for_repository(repository);
             }
         }
@@ -7358,9 +7413,8 @@ impl ViewModel {
                 // If the repository modal is currently open, refresh its filtered options
                 // without clobbering the user's input.
                 if self.modal_state == ModalState::RepositorySearch {
-                    let selected_repository = self
-                        .get_focused_draft_card()
-                        .map(|draft| draft.repository.clone());
+                    let selected_repository =
+                        self.get_focused_draft_card().map(|draft| draft.repository.clone());
                     if let Some(modal) = self.active_modal.as_mut() {
                         if matches!(modal.modal_type, ModalType::Search { .. }) {
                             let query = modal.input_value.to_lowercase();
@@ -8330,9 +8384,8 @@ impl ViewModel {
         }
 
         if matches!(modal_state, ModalState::BranchSearch) {
-            if let Some(repository) = self
-                .get_focused_draft_card()
-                .map(|card| card.repository.clone())
+            if let Some(repository) =
+                self.get_focused_draft_card().map(|card| card.repository.clone())
             {
                 self.request_branches_for_repository(repository);
             }
@@ -9693,8 +9746,8 @@ fn create_modal_view_model(
                 filtered_options: options,
                 selected_index,
                 modal_type: ModalType::Search {
-                    placeholder:
-                        "Filter repos, or type any directory path and press Enter...".to_string(),
+                    placeholder: "Filter repos, or type any directory path and press Enter..."
+                        .to_string(),
                 },
             })
         }
