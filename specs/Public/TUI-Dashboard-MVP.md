@@ -86,6 +86,8 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
     (off relinquishes mouse events back to tmux for scrollback + selection).
 - Opening a task window from the dashboard SHOULD automatically suspend dashboard mouse input so
   tmux receives wheel/click control in the focused task pane/window.
+- tmux task windows SHOULD enforce a consistent pane background style so blank rows do not render
+  as black bands compared to rendered text rows.
 
 ### R6: Mouse interaction responsiveness
 

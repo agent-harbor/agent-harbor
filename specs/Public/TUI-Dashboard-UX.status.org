@@ -192,6 +192,7 @@
     - [x] In-place launches use the selected draft/source branch explicitly.
     - [x] F1 tmux dashboard return binding includes robust fallback target selection.
     - [x] tmux wheel bindings replay events into copy-mode and avoid click forwarding into pane TUIs.
+    - [x] tmux task windows enforce consistent background styling so blank rows do not render darker than text rows.
 
 *** Verification
     - test_name: test_repository_modal_accepts_existing_directory_path
@@ -256,6 +257,11 @@
 
     - test_name: tmux_mouse_enable_targets_session_instead_of_window
       description: Verifies tmux mouse enable command uses the owning session target.
+      file: crates/ah-core/src/local_task_manager.rs
+      status: passing
+
+    - test_name: tmux_multi_session_launch_uses_dedicated_task_window
+      description: Dedicated tmux task windows apply background style to keep blank rows visually consistent.
       file: crates/ah-core/src/local_task_manager.rs
       status: passing
 
