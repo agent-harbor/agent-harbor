@@ -1208,12 +1208,7 @@ fn render_task_entry_card(
 /// - Shows the current search query with a "/" prefix
 /// - Shows match count (e.g., "1/5" for match 1 of 5)
 /// - Footer help aligned to the right: "/ Next • ? Prev • Enter Select • Esc Cancel"
-fn render_search_footer(
-    frame: &mut Frame,
-    area: Rect,
-    vm: &AgentSessionViewModel,
-    theme: &Theme,
-) {
+fn render_search_footer(frame: &mut Frame, area: Rect, vm: &AgentSessionViewModel, theme: &Theme) {
     let footer_width = area.width as usize;
 
     // Build the search input display
@@ -1238,8 +1233,8 @@ fn render_search_footer(
     let search_display = format!("{}{}", search_input, match_display);
     let left_width = width_of(&search_display);
     let help_width = width_of(help_text);
-    let spacer = footer_width
-        .saturating_sub(left_width + help_width + (2 * CONTENT_MARGIN_X as usize) + 2);
+    let spacer =
+        footer_width.saturating_sub(left_width + help_width + (2 * CONTENT_MARGIN_X as usize) + 2);
 
     let line = Line::from(vec![
         Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),

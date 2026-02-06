@@ -94,10 +94,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
       data-position={props.position}
     >
       {/* Hover detection zone - larger than visual indicator */}
-      <div
-        class="absolute inset-x-0 -top-2 -bottom-2 z-10"
-        aria-hidden="true"
-      />
+      <div class="absolute inset-x-0 -top-2 -bottom-2 z-10" aria-hidden="true" />
 
       {/* Branch indicator */}
       <Show when={showIndicator()}>
@@ -112,14 +109,8 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
             flex items-center justify-center
             h-8 rounded-lg
             transition-all duration-200
-            ${props.disabled
-              ? 'cursor-not-allowed opacity-50'
-              : 'cursor-pointer'
-            }
-            ${isClicking()
-              ? 'scale-95'
-              : 'hover:scale-[1.02]'
-            }
+            ${props.disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}
+            ${isClicking() ? 'scale-95' : 'hover:scale-[1.02]'}
             focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-950
           `}
           aria-label={`Branch from position ${props.position}`}
@@ -130,9 +121,10 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
             class={`
               absolute inset-x-4 h-px
               transition-all duration-300
-              ${showIndicator()
-                ? 'bg-gradient-to-r from-transparent via-cyan-400/50 to-transparent'
-                : 'bg-transparent'
+              ${
+                showIndicator()
+                  ? 'bg-gradient-to-r from-transparent via-cyan-400/50 to-transparent'
+                  : 'bg-transparent'
               }
             `}
             aria-hidden="true"
@@ -144,13 +136,11 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
               flex items-center gap-2
               px-3 py-1 rounded-full
               transition-all duration-300
-              ${showIndicator()
-                ? 'opacity-100 translate-y-0'
-                : 'opacity-0 translate-y-1'
-              }
-              ${props.disabled
-                ? 'bg-gray-800/80 border-gray-700'
-                : 'bg-gray-900/90 border-cyan-500/30 hover:border-cyan-400/50 hover:bg-gray-800/90'
+              ${showIndicator() ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-1'}
+              ${
+                props.disabled
+                  ? 'bg-gray-800/80 border-gray-700'
+                  : 'bg-gray-900/90 border-cyan-500/30 hover:border-cyan-400/50 hover:bg-gray-800/90'
               }
               border
               backdrop-blur-sm

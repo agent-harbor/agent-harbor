@@ -1165,7 +1165,11 @@ fn render_active_task_card(
                         })
                         .count();
                     let total = entries.len();
-                    let prefix = if *is_update { "📋 Plan updated" } else { "📋 Plan" };
+                    let prefix = if *is_update {
+                        "📋 Plan updated"
+                    } else {
+                        "📋 Plan"
+                    };
                     let summary = format!("{}: {}/{} done", prefix, completed, total);
                     all_lines.push(Line::from(vec![Span::styled(
                         summary,

@@ -19,10 +19,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createRoot, createSignal } from 'solid-js';
 
-import {
-  useVirtualScroll,
-  useSimpleVirtualScroll,
-} from '../useVirtualScroll';
+import { useVirtualScroll, useSimpleVirtualScroll } from '../useVirtualScroll';
 
 // =============================================================================
 // Mock Setup
@@ -69,7 +66,7 @@ class MockResizeObserver {
   }
 
   unobserve(element: Element) {
-    this.observedElements = this.observedElements.filter((e) => e !== element);
+    this.observedElements = this.observedElements.filter(e => e !== element);
   }
 
   disconnect() {
@@ -92,7 +89,7 @@ afterEach(() => {
 describe('M13: useVirtualScroll Hook', () => {
   it('test_virtual_scroll_calculates_visible_range', () => {
     // Verifies correct visible range calculation
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(100);
       const [containerRef, setContainerRef] = createSignal<HTMLElement | undefined>(undefined);
 
@@ -129,7 +126,7 @@ describe('M13: useVirtualScroll Hook', () => {
 
   it('test_virtual_scroll_handles_overscan', () => {
     // Verifies overscan buffer works correctly
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(50);
       const [containerRef, setContainerRef] = createSignal<HTMLElement | undefined>(undefined);
 
@@ -163,7 +160,7 @@ describe('M13: useVirtualScroll Hook', () => {
 
   it('test_virtual_scroll_calculates_offsets', () => {
     // Verifies item offset calculation
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(10);
       const [containerRef] = createSignal<HTMLElement | undefined>(undefined);
 
@@ -190,7 +187,7 @@ describe('M13: useVirtualScroll Hook', () => {
   });
 
   it('calculates total height correctly', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(10);
       const [containerRef] = createSignal<HTMLElement | undefined>(undefined);
 
@@ -211,7 +208,7 @@ describe('M13: useVirtualScroll Hook', () => {
   });
 
   it('returns correct visible indices', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(20);
       const [containerRef, setContainerRef] = createSignal<HTMLElement | undefined>(undefined);
 
@@ -242,7 +239,7 @@ describe('M13: useVirtualScroll Hook', () => {
   });
 
   it('isItemVisible returns correct values', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(100);
       const [containerRef, setContainerRef] = createSignal<HTMLElement | undefined>(undefined);
 
@@ -277,7 +274,7 @@ describe('M13: useVirtualScroll Hook', () => {
   });
 
   it('handles empty list', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(0);
       const [containerRef] = createSignal<HTMLElement | undefined>(undefined);
 
@@ -300,7 +297,7 @@ describe('M13: useVirtualScroll Hook', () => {
   });
 
   it('registerItem stores element reference', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(10);
       const [containerRef] = createSignal<HTMLElement | undefined>(undefined);
 
@@ -337,7 +334,7 @@ describe('M13: useVirtualScroll Hook', () => {
 
 describe('M13: useSimpleVirtualScroll Hook', () => {
   it('calculates visible range for fixed-height items', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(100);
       const [containerRef, setContainerRef] = createSignal<HTMLElement | undefined>(undefined);
 
@@ -370,7 +367,7 @@ describe('M13: useSimpleVirtualScroll Hook', () => {
   });
 
   it('calculates total height correctly', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(100);
       const [containerRef] = createSignal<HTMLElement | undefined>(undefined);
 
@@ -390,7 +387,7 @@ describe('M13: useSimpleVirtualScroll Hook', () => {
   });
 
   it('calculates item offset based on fixed height', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(20);
       const [containerRef] = createSignal<HTMLElement | undefined>(undefined);
 
@@ -412,7 +409,7 @@ describe('M13: useSimpleVirtualScroll Hook', () => {
   });
 
   it('updates range when scrolled', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(100);
       const [containerRef, setContainerRef] = createSignal<HTMLElement | undefined>(undefined);
 
@@ -428,7 +425,9 @@ describe('M13: useSimpleVirtualScroll Hook', () => {
 
       Object.defineProperty(mockContainer, 'scrollTop', {
         get: () => scrollTop,
-        set: (value) => { scrollTop = value; },
+        set: value => {
+          scrollTop = value;
+        },
       });
 
       const virtualScroll = useSimpleVirtualScroll({
@@ -460,7 +459,7 @@ describe('M13: useSimpleVirtualScroll Hook', () => {
   });
 
   it('exposes item height', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(10);
       const [containerRef] = createSignal<HTMLElement | undefined>(undefined);
 

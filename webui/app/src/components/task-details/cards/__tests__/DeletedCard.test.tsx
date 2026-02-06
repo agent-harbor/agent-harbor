@@ -25,12 +25,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
 
   describe('Basic Rendering', () => {
     it('renders single file entry', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/components/OldButton.tsx']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/components/OldButton.tsx']} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card).toBeTruthy();
@@ -40,12 +35,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
     });
 
     it('renders empty state when no files', () => {
-      render(() => (
-        <DeletedCard
-          files={[]}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={[]} timestamp="10:30:00" />);
 
       const emptyState = screen.getByTestId('deleted-empty-state');
       expect(emptyState).toBeTruthy();
@@ -53,13 +43,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
     });
 
     it('applies dimmed styling when isDimmed is true', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/test.ts']}
-          timestamp="10:30:00"
-          isDimmed={true}
-        />
-      ));
+      render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" isDimmed={true} />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.classList.contains('opacity-50')).toBe(true);
@@ -68,12 +52,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
 
   describe('File Path Display', () => {
     it('displays full file path with strikethrough', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/components/Button.tsx']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/components/Button.tsx']} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('deleted-file-path-0');
       expect(pathElement.textContent).toContain('/src/components/');
@@ -81,12 +60,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
     });
 
     it('applies strikethrough to filename', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/test.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('deleted-file-path-0');
       const filename = pathElement.querySelector('.line-through.text-red-400');
@@ -95,12 +69,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
     });
 
     it('applies strikethrough to directory', () => {
-      render(() => (
-        <DeletedCard
-          files={['/home/user/project/src/file.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/home/user/project/src/file.ts']} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('deleted-file-path-0');
       const directory = pathElement.querySelector('.line-through.text-gray-500');
@@ -109,24 +78,14 @@ describe('M0.6: DeletedCard Component Tests', () => {
     });
 
     it('handles file without directory', () => {
-      render(() => (
-        <DeletedCard
-          files={['README.md']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['README.md']} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('deleted-file-path-0');
       expect(pathElement.textContent).toBe('README.md');
     });
 
     it('shows "Deleted" confirmation under each file', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/test.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const fileEntry = screen.getByTestId('deleted-file-entry-0');
       expect(fileEntry.textContent).toContain('Deleted');
@@ -135,12 +94,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
 
   describe('Warning Banner', () => {
     it('shows warning banner for single file', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/test.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const banner = screen.getByTestId('deleted-warning-banner');
       expect(banner).toBeTruthy();
@@ -149,10 +103,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
 
     it('shows warning banner with count for multiple files', () => {
       render(() => (
-        <DeletedCard
-          files={['/src/a.ts', '/src/b.ts', '/src/c.ts']}
-          timestamp="10:30:00"
-        />
+        <DeletedCard files={['/src/a.ts', '/src/b.ts', '/src/c.ts']} timestamp="10:30:00" />
       ));
 
       const banner = screen.getByTestId('deleted-warning-banner');
@@ -161,24 +112,14 @@ describe('M0.6: DeletedCard Component Tests', () => {
     });
 
     it('does not show warning banner when no files', () => {
-      render(() => (
-        <DeletedCard
-          files={[]}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={[]} timestamp="10:30:00" />);
 
       const banner = screen.queryByTestId('deleted-warning-banner');
       expect(banner).toBeFalsy();
     });
 
     it('has warning icon in banner', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/test.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const banner = screen.getByTestId('deleted-warning-banner');
       const icon = banner.querySelector('svg');
@@ -189,10 +130,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
   describe('Multiple Files', () => {
     it('renders multiple file entries', () => {
       render(() => (
-        <DeletedCard
-          files={['/src/a.ts', '/src/b.ts', '/src/c.ts']}
-          timestamp="10:30:00"
-        />
+        <DeletedCard files={['/src/a.ts', '/src/b.ts', '/src/c.ts']} timestamp="10:30:00" />
       ));
 
       expect(screen.getByTestId('deleted-file-entry-0')).toBeTruthy();
@@ -202,10 +140,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
 
     it('shows file count summary for multiple files', () => {
       render(() => (
-        <DeletedCard
-          files={['/src/a.ts', '/src/b.ts', '/src/c.ts']}
-          timestamp="10:30:00"
-        />
+        <DeletedCard files={['/src/a.ts', '/src/b.ts', '/src/c.ts']} timestamp="10:30:00" />
       ));
 
       const summary = screen.getByTestId('deleted-summary');
@@ -214,12 +149,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
     });
 
     it('does not show summary for single file', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/single.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/single.ts']} timestamp="10:30:00" />);
 
       const summary = screen.queryByTestId('deleted-summary');
       expect(summary).toBeFalsy();
@@ -228,12 +158,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
 
   describe('Trash Icon', () => {
     it('has trash icon for each entry', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/test.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const fileEntry = screen.getByTestId('deleted-file-entry-0');
       const icon = fileEntry.querySelector('svg');
@@ -241,12 +166,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
     });
 
     it('trash icon has red color', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/test.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const fileEntry = screen.getByTestId('deleted-file-entry-0');
       const iconContainer = fileEntry.querySelector('.text-red-400');
@@ -256,12 +176,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
 
   describe('Card Title', () => {
     it('shows filename for single file', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/components/Button.tsx']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/components/Button.tsx']} timestamp="10:30:00" />);
 
       const title = screen.getByTestId('card-title');
       expect(title.textContent).toBe('Button.tsx');
@@ -269,10 +184,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
 
     it('shows count for multiple files', () => {
       render(() => (
-        <DeletedCard
-          files={['/src/a.ts', '/src/b.ts', '/src/c.ts']}
-          timestamp="10:30:00"
-        />
+        <DeletedCard files={['/src/a.ts', '/src/b.ts', '/src/c.ts']} timestamp="10:30:00" />
       ));
 
       const title = screen.getByTestId('card-title');
@@ -280,12 +192,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
     });
 
     it('shows default title for empty files', () => {
-      render(() => (
-        <DeletedCard
-          files={[]}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={[]} timestamp="10:30:00" />);
 
       const title = screen.getByTestId('card-title');
       expect(title.textContent).toBe('Deleted files');
@@ -300,10 +207,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
       });
 
       render(() => (
-        <DeletedCard
-          files={['/src/a.ts', '/src/b.ts', '/src/c.ts']}
-          timestamp="10:30:00"
-        />
+        <DeletedCard files={['/src/a.ts', '/src/b.ts', '/src/c.ts']} timestamp="10:30:00" />
       ));
 
       const copyButton = screen.getByTestId('card-copy-button');
@@ -322,12 +226,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
         clipboard: { writeText },
       });
 
-      render(() => (
-        <DeletedCard
-          files={['/src/a.ts', '/src/b.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/a.ts', '/src/b.ts']} timestamp="10:30:00" />);
 
       const copyButton = screen.getByTestId('card-copy-button');
       await fireEvent.click(copyButton);
@@ -338,24 +237,14 @@ describe('M0.6: DeletedCard Component Tests', () => {
 
   describe('Styling', () => {
     it('uses monospace font for file paths', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/test.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('deleted-file-path-0');
       expect(pathElement.classList.contains('font-mono')).toBe(true);
     });
 
     it('applies red color scheme for deletion', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/test.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const fileEntry = screen.getByTestId('deleted-file-entry-0');
       // Should have red-tinted background
@@ -363,12 +252,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
     });
 
     it('applies Agent Harbor design system colors', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/test.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.classList.contains('bg-gray-900')).toBe(true);
@@ -377,24 +261,14 @@ describe('M0.6: DeletedCard Component Tests', () => {
 
   describe('Accessibility', () => {
     it('has proper card aria-label', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/test.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.getAttribute('aria-label')).toContain('deleted');
     });
 
     it('icons are hidden from screen readers', () => {
-      render(() => (
-        <DeletedCard
-          files={['/src/test.ts']}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const fileEntry = screen.getByTestId('deleted-file-entry-0');
       const iconContainer = fileEntry.querySelector('[aria-hidden="true"]');

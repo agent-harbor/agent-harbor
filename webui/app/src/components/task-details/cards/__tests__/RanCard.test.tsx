@@ -25,12 +25,7 @@ describe('M0.6: RanCard Component Tests', () => {
 
   describe('Basic Rendering', () => {
     it('renders command display', () => {
-      render(() => (
-        <RanCard
-          command="npm test"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="npm test" timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card).toBeTruthy();
@@ -42,13 +37,7 @@ describe('M0.6: RanCard Component Tests', () => {
     });
 
     it('renders with exit code badge', () => {
-      render(() => (
-        <RanCard
-          command="npm test"
-          exitCode={0}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="npm test" exitCode={0} timestamp="10:30:00" />);
 
       const exitBadge = screen.getByTestId('exit-code-badge');
       expect(exitBadge).toBeTruthy();
@@ -56,13 +45,7 @@ describe('M0.6: RanCard Component Tests', () => {
     });
 
     it('applies dimmed styling when isDimmed is true', () => {
-      render(() => (
-        <RanCard
-          command="npm test"
-          timestamp="10:30:00"
-          isDimmed={true}
-        />
-      ));
+      render(() => <RanCard command="npm test" timestamp="10:30:00" isDimmed={true} />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.classList.contains('opacity-50')).toBe(true);
@@ -71,13 +54,7 @@ describe('M0.6: RanCard Component Tests', () => {
 
   describe('Exit Code Coloring', () => {
     it('shows green color for exit code 0 (success)', () => {
-      render(() => (
-        <RanCard
-          command="npm test"
-          exitCode={0}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="npm test" exitCode={0} timestamp="10:30:00" />);
 
       const exitBadge = screen.getByTestId('exit-code-badge');
       // Should have green styling
@@ -86,13 +63,7 @@ describe('M0.6: RanCard Component Tests', () => {
     });
 
     it('shows red color for non-zero exit code (failure)', () => {
-      render(() => (
-        <RanCard
-          command="npm test"
-          exitCode={1}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="npm test" exitCode={1} timestamp="10:30:00" />);
 
       const exitBadge = screen.getByTestId('exit-code-badge');
       // Should have red styling
@@ -101,13 +72,7 @@ describe('M0.6: RanCard Component Tests', () => {
     });
 
     it('shows cyan color for running state (no exit code)', () => {
-      render(() => (
-        <RanCard
-          command="npm test"
-          isRunning={true}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="npm test" isRunning={true} timestamp="10:30:00" />);
 
       const exitBadge = screen.getByTestId('exit-code-badge');
       // Should have cyan styling for running
@@ -170,12 +135,7 @@ describe('M0.6: RanCard Component Tests', () => {
       ];
 
       render(() => (
-        <RanCard
-          command="false | echo"
-          pipelineStages={stages}
-          exitCode={1}
-          timestamp="10:30:00"
-        />
+        <RanCard command="false | echo" pipelineStages={stages} exitCode={1} timestamp="10:30:00" />
       ));
 
       const stage = screen.getByTestId('pipeline-stage-0');
@@ -227,12 +187,7 @@ describe('M0.6: RanCard Component Tests', () => {
       ];
 
       render(() => (
-        <RanCard
-          command="ls"
-          pipelineStages={stages}
-          exitCode={0}
-          timestamp="10:30:00"
-        />
+        <RanCard command="ls" pipelineStages={stages} exitCode={0} timestamp="10:30:00" />
       ));
 
       // Single stage should not show pipeline visualization
@@ -248,12 +203,7 @@ describe('M0.6: RanCard Component Tests', () => {
 world`;
 
       render(() => (
-        <RanCard
-          command="echo hello"
-          output={output}
-          exitCode={0}
-          timestamp="10:30:00"
-        />
+        <RanCard command="echo hello" output={output} exitCode={0} timestamp="10:30:00" />
       ));
 
       const outputDisplay = screen.getByTestId('output-display');
@@ -269,12 +219,7 @@ line 2
 line 3`;
 
       render(() => (
-        <RanCard
-          command="echo test"
-          output={output}
-          exitCode={0}
-          timestamp="10:30:00"
-        />
+        <RanCard command="echo test" output={output} exitCode={0} timestamp="10:30:00" />
       ));
 
       expect(screen.getByTestId('output-line-0')).toBeTruthy();
@@ -288,14 +233,7 @@ line 3`;
 error: something failed
 more output`;
 
-      render(() => (
-        <RanCard
-          command="test"
-          output={output}
-          exitCode={1}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="test" output={output} exitCode={1} timestamp="10:30:00" />);
 
       // The error line (line 1, 0-indexed) should have red styling
       const errorLine = screen.getByTestId('output-line-1');
@@ -307,12 +245,7 @@ more output`;
       const longOutput = Array.from({ length: 20 }, (_, i) => `Line ${i + 1}`).join('\n');
 
       render(() => (
-        <RanCard
-          command="cat large-file"
-          output={longOutput}
-          exitCode={0}
-          timestamp="10:30:00"
-        />
+        <RanCard command="cat large-file" output={longOutput} exitCode={0} timestamp="10:30:00" />
       ));
 
       const expandButton = screen.getByTestId('output-expand-button');
@@ -325,12 +258,7 @@ more output`;
       const longOutput = Array.from({ length: 20 }, (_, i) => `Line ${i + 1}`).join('\n');
 
       render(() => (
-        <RanCard
-          command="cat large-file"
-          output={longOutput}
-          exitCode={0}
-          timestamp="10:30:00"
-        />
+        <RanCard command="cat large-file" output={longOutput} exitCode={0} timestamp="10:30:00" />
       ));
 
       const expandButton = screen.getByTestId('output-expand-button');
@@ -359,13 +287,7 @@ more output`;
 
   describe('Running State', () => {
     it('shows running indicator when isRunning is true', () => {
-      render(() => (
-        <RanCard
-          command="npm test"
-          isRunning={true}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="npm test" isRunning={true} timestamp="10:30:00" />);
 
       const exitBadge = screen.getByTestId('exit-code-badge');
       expect(exitBadge.textContent).toContain('Running');
@@ -375,12 +297,7 @@ more output`;
       const onStop = vi.fn();
 
       render(() => (
-        <RanCard
-          command="npm test"
-          isRunning={true}
-          onStop={onStop}
-          timestamp="10:30:00"
-        />
+        <RanCard command="npm test" isRunning={true} onStop={onStop} timestamp="10:30:00" />
       ));
 
       const stopButton = screen.getByTestId('stop-button');
@@ -392,12 +309,7 @@ more output`;
       const onStop = vi.fn();
 
       render(() => (
-        <RanCard
-          command="npm test"
-          isRunning={true}
-          onStop={onStop}
-          timestamp="10:30:00"
-        />
+        <RanCard command="npm test" isRunning={true} onStop={onStop} timestamp="10:30:00" />
       ));
 
       const stopButton = screen.getByTestId('stop-button');
@@ -426,12 +338,7 @@ more output`;
 
   describe('Command Syntax Highlighting', () => {
     it('highlights command name', () => {
-      render(() => (
-        <RanCard
-          command="npm install"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="npm install" timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
       const cyanElement = commandDisplay.querySelector('.text-cyan-400');
@@ -440,12 +347,7 @@ more output`;
     });
 
     it('highlights flags with yellow', () => {
-      render(() => (
-        <RanCard
-          command="ls -la"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="ls -la" timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
       const yellowElement = commandDisplay.querySelector('.text-yellow-400');
@@ -454,12 +356,7 @@ more output`;
     });
 
     it('highlights paths with blue', () => {
-      render(() => (
-        <RanCard
-          command="cat /etc/hosts"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="cat /etc/hosts" timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
       const blueElement = commandDisplay.querySelector('.text-blue-400');
@@ -468,12 +365,7 @@ more output`;
     });
 
     it('highlights quoted strings with green', () => {
-      render(() => (
-        <RanCard
-          command='echo "hello world"'
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command='echo "hello world"' timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
       const greenElement = commandDisplay.querySelector('.text-green-400');
@@ -482,12 +374,7 @@ more output`;
     });
 
     it('shows $ prompt prefix', () => {
-      render(() => (
-        <RanCard
-          command="pwd"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="pwd" timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
       expect(commandDisplay.textContent).toContain('$');
@@ -501,14 +388,7 @@ more output`;
         clipboard: { writeText },
       });
 
-      render(() => (
-        <RanCard
-          command="echo test"
-          output="test"
-          exitCode={0}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="echo test" output="test" exitCode={0} timestamp="10:30:00" />);
 
       const copyButton = screen.getByTestId('card-copy-button');
       await fireEvent.click(copyButton);
@@ -526,24 +406,14 @@ more output`;
 
   describe('Styling', () => {
     it('applies Agent Harbor design system colors', () => {
-      render(() => (
-        <RanCard
-          command="test"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="test" timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.classList.contains('bg-gray-900')).toBe(true);
     });
 
     it('command display has monospace font', () => {
-      render(() => (
-        <RanCard
-          command="test"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <RanCard command="test" timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
       expect(commandDisplay.classList.contains('font-mono')).toBe(true);
@@ -557,12 +427,7 @@ more output`;
 
       render(() => (
         <div onClick={onCardClick}>
-          <RanCard
-            command="npm test"
-            isRunning={true}
-            onStop={onStop}
-            timestamp="10:30:00"
-          />
+          <RanCard command="npm test" isRunning={true} onStop={onStop} timestamp="10:30:00" />
         </div>
       ));
 

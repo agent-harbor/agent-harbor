@@ -25,13 +25,7 @@
  * - https://web.dev/virtualize-long-lists-react-window/
  */
 
-import {
-  createSignal,
-  createEffect,
-  createMemo,
-  onCleanup,
-  type Accessor,
-} from 'solid-js';
+import { createSignal, createEffect, createMemo, onCleanup, type Accessor } from 'solid-js';
 
 // =============================================================================
 // Types
@@ -147,7 +141,13 @@ export interface UseVirtualScrollResult {
  * @returns Virtual scrolling state and methods
  */
 export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollResult {
-  const { itemCount, estimatedItemHeight, overscan = 5, containerRef, threshold: _threshold = 0 } = config;
+  const {
+    itemCount,
+    estimatedItemHeight,
+    overscan = 5,
+    containerRef,
+    threshold: _threshold = 0,
+  } = config;
 
   // State for visible range
   const [visibleRange, setVisibleRange] = createSignal<VisibleRange>({ start: 0, end: 10 });

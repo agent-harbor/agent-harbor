@@ -15,17 +15,14 @@
  * - sessionId: Subscribes to SSE events for the session
  */
 
-import { createMemo, createSignal, Show, type Accessor } from 'solid-js';
+import { createMemo, Show } from 'solid-js';
 import { useParams } from '@solidjs/router';
 
 import { mockAgentEvents } from './mock-data';
 import { AgentActivityView } from './AgentActivityView';
 import { AgentActivityVM } from '../../viewmodel/agent-activity-vm';
 import type { AgentEvent } from '../../viewmodel/agent-activity-vm';
-import {
-  useActivityTimeline,
-  type SSEConnectionState,
-} from '../../hooks/useActivityTimeline';
+import { useActivityTimeline, type SSEConnectionState } from '../../hooks/useActivityTimeline';
 import type { ActivityCard } from '../../viewmodel/activity-timeline-vm';
 
 /**
@@ -85,7 +82,9 @@ function activityCardToAgentEvent(card: ActivityCard): AgentEvent | null {
       };
     }
     case 'edited': {
-      const content = card.content as { files?: Array<{ path: string; additions: number; deletions: number }> };
+      const content = card.content as {
+        files?: Array<{ path: string; additions: number; deletions: number }>;
+      };
       const fileInfo = content.files?.[0];
       if (fileInfo) {
         return {
@@ -166,7 +165,7 @@ export const AgentActivity = (props: AgentActivityProps = {}) => {
   const {
     timeline,
     isLoading,
-    error,
+    error: _error,
     connectionState,
     updateTrigger,
   } = useActivityTimeline(
@@ -174,10 +173,10 @@ export const AgentActivity = (props: AgentActivityProps = {}) => {
     () => (shouldUseMock() ? undefined : effectiveSessionId()),
     {
       autoSubscribe: true,
-      onError: (err) => {
+      onError: err => {
         console.error('[AgentActivity] SSE error:', err);
       },
-      onConnectionStateChange: (state) => {
+      onConnectionStateChange: state => {
         console.log('[AgentActivity] Connection state:', state);
       },
     },

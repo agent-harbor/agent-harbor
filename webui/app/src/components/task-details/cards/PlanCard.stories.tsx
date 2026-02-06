@@ -162,15 +162,18 @@ export const LongItems: Story = {
   args: {
     entries: [
       {
-        content: 'Analyze the entire authentication module including OAuth2, JWT token handling, session management, and CSRF protection mechanisms',
+        content:
+          'Analyze the entire authentication module including OAuth2, JWT token handling, session management, and CSRF protection mechanisms',
         status: 'completed',
       },
       {
-        content: 'Refactor the database layer to use connection pooling and implement proper transaction handling with rollback support',
+        content:
+          'Refactor the database layer to use connection pooling and implement proper transaction handling with rollback support',
         status: 'in_progress',
       },
       {
-        content: 'Create comprehensive integration tests covering all API endpoints including edge cases and error scenarios',
+        content:
+          'Create comprehensive integration tests covering all API endpoints including edge cases and error scenarios',
         status: 'pending',
       },
     ] satisfies PlanEntry[],
@@ -197,11 +200,15 @@ export const SingleItem: Story = {
  */
 export const LargePlan: Story = {
   args: {
-    entries: Array.from({ length: 12 }, (_, i) => ({
-      content: `Task ${i + 1}: ${['Analyze', 'Design', 'Implement', 'Test', 'Review', 'Document'][i % 6]} ${['component', 'service', 'module', 'feature'][i % 4]}`,
-      status: i < 4 ? 'completed' : i === 4 ? 'in_progress' : 'pending',
-      priority: i < 2 ? 'high' : i < 6 ? 'medium' : 'low',
-    } satisfies PlanEntry)),
+    entries: Array.from(
+      { length: 12 },
+      (_, i) =>
+        ({
+          content: `Task ${i + 1}: ${['Analyze', 'Design', 'Implement', 'Test', 'Review', 'Document'][i % 6]} ${['component', 'service', 'module', 'feature'][i % 4]}`,
+          status: i < 4 ? 'completed' : i === 4 ? 'in_progress' : 'pending',
+          priority: i < 2 ? 'high' : i < 6 ? 'medium' : 'low',
+        }) satisfies PlanEntry,
+    ),
     timestamp: '10:31:00',
   },
 };

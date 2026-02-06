@@ -107,10 +107,7 @@ function FileEntry(props: { path: string; index: number }): JSX.Element {
 
       {/* File path */}
       <div class="flex-1 min-w-0">
-        <div
-          class="font-mono text-sm truncate"
-          data-testid={`deleted-file-path-${props.index}`}
-        >
+        <div class="font-mono text-sm truncate" data-testid={`deleted-file-path-${props.index}`}>
           {/* Directory part (muted) */}
           <Show when={directory()}>
             <span class="text-gray-500 line-through opacity-75">{directory()}</span>
@@ -120,9 +117,7 @@ function FileEntry(props: { path: string; index: number }): JSX.Element {
         </div>
 
         {/* Confirmation indicator */}
-        <div class="text-xs text-red-500/70 mt-0.5">
-          Deleted
-        </div>
+        <div class="text-xs text-red-500/70 mt-0.5">Deleted</div>
       </div>
     </div>
   );
@@ -199,17 +194,12 @@ export function DeletedCard(props: DeletedCardProps): JSX.Element {
 
         {/* File list */}
         <div class="space-y-2" data-testid="deleted-file-list">
-          <For each={props.files}>
-            {(file, index) => <FileEntry path={file} index={index()} />}
-          </For>
+          <For each={props.files}>{(file, index) => <FileEntry path={file} index={index()} />}</For>
         </div>
 
         {/* Empty state */}
         <Show when={props.files.length === 0}>
-          <p
-            class="text-sm text-gray-500 italic py-2"
-            data-testid="deleted-empty-state"
-          >
+          <p class="text-sm text-gray-500 italic py-2" data-testid="deleted-empty-state">
             No files deleted
           </p>
         </Show>

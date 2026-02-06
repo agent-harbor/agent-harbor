@@ -139,11 +139,11 @@ body {
  * Focus ring for activity cards.
  * Provides a visible ring around focused cards.
  */
-[role="article"]:focus {
+[role='article']:focus {
   outline: none;
 }
 
-[role="article"]:focus-visible {
+[role='article']:focus-visible {
   outline: 2px solid theme('colors.cyan.400');
   outline-offset: 2px;
   border-radius: theme('borderRadius.lg');
@@ -152,12 +152,12 @@ body {
 /**
  * Focus styles for the feed container.
  */
-[role="feed"]:focus {
+[role='feed']:focus {
   outline: none;
 }
 
-[role="feed"]:focus-visible {
-  box-shadow: inset 0 0 0 2px theme('colors.cyan.400' / 50%);
+[role='feed']:focus-visible {
+  box-shadow: inset 0 0 0 2px rgb(34 211 238 / 50%);
 }
 
 /**

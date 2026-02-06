@@ -58,7 +58,8 @@ export const Success: Story = {
     command: 'cargo build --release',
     exitCode: 0,
     timestamp: '10:23:45',
-    output: 'Compiling project v0.1.0 (/workspace/project)\n    Finished release [optimized] target(s) in 45.32s',
+    output:
+      'Compiling project v0.1.0 (/workspace/project)\n    Finished release [optimized] target(s) in 45.32s',
   },
 };
 
@@ -71,7 +72,8 @@ export const Failure: Story = {
     command: 'cargo test --all',
     exitCode: 1,
     timestamp: '10:24:30',
-    output: 'running 15 tests\ntest tests::unit_test_1 ... ok\ntest tests::unit_test_2 ... FAILED\n\nfailures:\n    tests::unit_test_2\n\ntest result: FAILED. 14 passed; 1 failed; 0 ignored',
+    output:
+      'running 15 tests\ntest tests::unit_test_1 ... ok\ntest tests::unit_test_2 ... FAILED\n\nfailures:\n    tests::unit_test_2\n\ntest result: FAILED. 14 passed; 1 failed; 0 ignored',
   },
 };
 
@@ -84,7 +86,8 @@ export const Running: Story = {
     command: 'npm run build:production',
     isRunning: true,
     timestamp: '10:25:00',
-    output: 'Building for production...\n[1/4] Resolving dependencies...\n[2/4] Fetching packages...\n[3/4] Compiling modules...',
+    output:
+      'Building for production...\n[1/4] Resolving dependencies...\n[2/4] Fetching packages...\n[3/4] Compiling modules...',
     onStop: () => console.log('Stop clicked'),
   },
 };
@@ -152,7 +155,8 @@ export const WithStderr: Story = {
     command: 'npm install',
     exitCode: 0,
     timestamp: '10:29:00',
-    output: 'added 1254 packages in 23.4s\nwarn: deprecated package-a@1.0.0\nwarn: deprecated package-b@2.0.0\nerror: ENOENT: no such file or directory (non-fatal)\n176 packages are looking for funding',
+    output:
+      'added 1254 packages in 23.4s\nwarn: deprecated package-a@1.0.0\nwarn: deprecated package-b@2.0.0\nerror: ENOENT: no such file or directory (non-fatal)\n176 packages are looking for funding',
   },
 };
 
@@ -165,8 +169,10 @@ export const LongOutput: Story = {
     command: 'git log --oneline -n 20',
     exitCode: 0,
     timestamp: '10:30:15',
-    output: Array.from({ length: 20 }, (_, i) =>
-      `${String(i + 1).padStart(7, '0')}a Fix: Update component styling (commit ${i + 1})`
+    output: Array.from(
+      { length: 20 },
+      (_, i) =>
+        `${String(i + 1).padStart(7, '0')}a Fix: Update component styling (commit ${i + 1})`,
     ).join('\n'),
   },
 };
@@ -177,10 +183,12 @@ export const LongOutput: Story = {
  */
 export const ComplexCommand: Story = {
   args: {
-    command: 'rsync -avz --exclude="node_modules" --exclude=".git" /source/path/ user@server:/dest/path/',
+    command:
+      'rsync -avz --exclude="node_modules" --exclude=".git" /source/path/ user@server:/dest/path/',
     exitCode: 0,
     timestamp: '10:31:00',
-    output: 'sending incremental file list\n./\nfile1.txt\nfile2.txt\nsent 1,234 bytes  received 123 bytes\ntotal size is 12,345  speedup is 9.87',
+    output:
+      'sending incremental file list\n./\nfile1.txt\nfile2.txt\nsent 1,234 bytes  received 123 bytes\ntotal size is 12,345  speedup is 9.87',
   },
 };
 

@@ -151,8 +151,7 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
   // Calculate if content should be collapsible
   const lines = () => splitIntoLines(props.code);
   const collapsedLineCount = () => props.collapsedLines ?? 10;
-  const isCollapsible = () =>
-    props.collapsible === true && lines().length > collapsedLineCount();
+  const isCollapsible = () => props.collapsible === true && lines().length > collapsedLineCount();
 
   // Get visible lines based on expanded state
   const visibleLines = () => {
@@ -203,10 +202,7 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
           data-testid="code-block-header"
         >
           {/* Language/title label */}
-          <span
-            class="text-xs text-gray-500 font-mono"
-            data-testid="code-block-language"
-          >
+          <span class="text-xs text-gray-500 font-mono" data-testid="code-block-language">
             {headerText()}
           </span>
 
@@ -280,9 +276,7 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
             when={props.showLineNumbers}
             fallback={
               <code class="text-sm font-mono text-gray-300 whitespace-pre">
-                {isCollapsible() && !isExpanded()
-                  ? visibleLines().join('\n')
-                  : props.code}
+                {isCollapsible() && !isExpanded() ? visibleLines().join('\n') : props.code}
               </code>
             }
           >

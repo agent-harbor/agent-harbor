@@ -23,27 +23,21 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
 
   describe('Basic Rendering', () => {
     it('renders the branch insertion point container', () => {
-      render(() => (
-        <BranchInsertionPoint position={0} onBranch={() => {}} />
-      ));
+      render(() => <BranchInsertionPoint position={0} onBranch={() => {}} />);
 
       const container = screen.getByTestId('branch-insertion-point');
       expect(container).toBeTruthy();
     });
 
     it('sets position data attribute', () => {
-      render(() => (
-        <BranchInsertionPoint position={5} onBranch={() => {}} />
-      ));
+      render(() => <BranchInsertionPoint position={5} onBranch={() => {}} />);
 
       const container = screen.getByTestId('branch-insertion-point');
       expect(container.getAttribute('data-position')).toBe('5');
     });
 
     it('hides indicator by default', () => {
-      render(() => (
-        <BranchInsertionPoint position={0} onBranch={() => {}} />
-      ));
+      render(() => <BranchInsertionPoint position={0} onBranch={() => {}} />);
 
       const button = screen.queryByTestId('branch-insertion-button');
       expect(button).toBeFalsy();
@@ -52,9 +46,7 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
 
   describe('Hover Behavior', () => {
     it('shows indicator on mouse enter', async () => {
-      render(() => (
-        <BranchInsertionPoint position={0} onBranch={() => {}} />
-      ));
+      render(() => <BranchInsertionPoint position={0} onBranch={() => {}} />);
 
       const container = screen.getByTestId('branch-insertion-point');
       await fireEvent.mouseEnter(container);
@@ -66,9 +58,7 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
     });
 
     it('hides indicator on mouse leave', async () => {
-      render(() => (
-        <BranchInsertionPoint position={0} onBranch={() => {}} />
-      ));
+      render(() => <BranchInsertionPoint position={0} onBranch={() => {}} />);
 
       const container = screen.getByTestId('branch-insertion-point');
       await fireEvent.mouseEnter(container);
@@ -85,9 +75,7 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
     });
 
     it('shows indicator when alwaysVisible is true', () => {
-      render(() => (
-        <BranchInsertionPoint position={0} onBranch={() => {}} alwaysVisible />
-      ));
+      render(() => <BranchInsertionPoint position={0} onBranch={() => {}} alwaysVisible />);
 
       const button = screen.getByTestId('branch-insertion-button');
       expect(button).toBeTruthy();
@@ -98,9 +86,7 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
     it('calls onBranch with position when clicked', async () => {
       const onBranch = vi.fn();
 
-      render(() => (
-        <BranchInsertionPoint position={3} onBranch={onBranch} alwaysVisible />
-      ));
+      render(() => <BranchInsertionPoint position={3} onBranch={onBranch} alwaysVisible />);
 
       const button = screen.getByTestId('branch-insertion-button');
       await fireEvent.click(button);
@@ -125,15 +111,13 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
 
   describe('Disabled State', () => {
     it('does not show indicator on hover when disabled', async () => {
-      render(() => (
-        <BranchInsertionPoint position={0} onBranch={() => {}} disabled />
-      ));
+      render(() => <BranchInsertionPoint position={0} onBranch={() => {}} disabled />);
 
       const container = screen.getByTestId('branch-insertion-point');
       await fireEvent.mouseEnter(container);
 
       // Wait a moment to ensure the indicator would have appeared
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await new Promise(resolve => setTimeout(resolve, 100));
 
       expect(screen.queryByTestId('branch-insertion-button')).toBeFalsy();
     });
@@ -163,9 +147,7 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
     it('calls onBranch on Enter key', async () => {
       const onBranch = vi.fn();
 
-      render(() => (
-        <BranchInsertionPoint position={2} onBranch={onBranch} alwaysVisible />
-      ));
+      render(() => <BranchInsertionPoint position={2} onBranch={onBranch} alwaysVisible />);
 
       const button = screen.getByTestId('branch-insertion-button');
       await fireEvent.keyDown(button, { key: 'Enter' });
@@ -177,9 +159,7 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
     it('calls onBranch on Space key', async () => {
       const onBranch = vi.fn();
 
-      render(() => (
-        <BranchInsertionPoint position={1} onBranch={onBranch} alwaysVisible />
-      ));
+      render(() => <BranchInsertionPoint position={1} onBranch={onBranch} alwaysVisible />);
 
       const button = screen.getByTestId('branch-insertion-button');
       await fireEvent.keyDown(button, { key: ' ' });
@@ -191,9 +171,7 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
     it('does not call onBranch on other keys', async () => {
       const onBranch = vi.fn();
 
-      render(() => (
-        <BranchInsertionPoint position={0} onBranch={onBranch} alwaysVisible />
-      ));
+      render(() => <BranchInsertionPoint position={0} onBranch={onBranch} alwaysVisible />);
 
       const button = screen.getByTestId('branch-insertion-button');
       await fireEvent.keyDown(button, { key: 'Tab' });
@@ -218,9 +196,7 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
     });
 
     it('shows indicator on focus', async () => {
-      render(() => (
-        <BranchInsertionPoint position={0} onBranch={() => {}} />
-      ));
+      render(() => <BranchInsertionPoint position={0} onBranch={() => {}} />);
 
       const container = screen.getByTestId('branch-insertion-point');
       await fireEvent.mouseEnter(container);
@@ -240,9 +216,7 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
 
   describe('Aria Labels', () => {
     it('has appropriate aria-label', () => {
-      render(() => (
-        <BranchInsertionPoint position={7} onBranch={() => {}} alwaysVisible />
-      ));
+      render(() => <BranchInsertionPoint position={7} onBranch={() => {}} alwaysVisible />);
 
       const button = screen.getByTestId('branch-insertion-button');
       expect(button.getAttribute('aria-label')).toBe('Branch from position 7');
@@ -251,9 +225,7 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
 
   describe('Content Display', () => {
     it('shows "Branch here" text in indicator', () => {
-      render(() => (
-        <BranchInsertionPoint position={0} onBranch={() => {}} alwaysVisible />
-      ));
+      render(() => <BranchInsertionPoint position={0} onBranch={() => {}} alwaysVisible />);
 
       const content = screen.getByTestId('branch-indicator-content');
       expect(content.textContent).toContain('Branch here');

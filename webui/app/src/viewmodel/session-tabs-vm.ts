@@ -496,10 +496,7 @@ export function getParentSession(
  * @param parentId - Parent session ID
  * @returns Array of child sessions
  */
-export function getChildSessions(
-  sessions: readonly SessionTab[],
-  parentId: string,
-): SessionTab[] {
+export function getChildSessions(sessions: readonly SessionTab[], parentId: string): SessionTab[] {
   return sessions
     .filter(s => s.parentId === parentId)
     .sort((a, b) => {
@@ -545,10 +542,7 @@ export function getSiblingSessions(
  * @param sessionId - Target session ID
  * @returns Array of sessions from root to target
  */
-export function buildSessionPath(
-  sessions: readonly SessionTab[],
-  sessionId: string,
-): SessionTab[] {
+export function buildSessionPath(sessions: readonly SessionTab[], sessionId: string): SessionTab[] {
   const path: SessionTab[] = [];
   let currentId: string | null | undefined = sessionId;
 
@@ -571,10 +565,7 @@ export function buildSessionPath(
  * @param sessionId - Session ID to calculate depth for
  * @returns The depth level (0 for root)
  */
-export function calculateSessionDepth(
-  sessions: readonly SessionTab[],
-  sessionId: string,
-): number {
+export function calculateSessionDepth(sessions: readonly SessionTab[], sessionId: string): number {
   return buildSessionPath(sessions, sessionId).length - 1;
 }
 
@@ -595,10 +586,7 @@ export function isRootSession(session: SessionTab): boolean {
  * @param sessionId - Session ID to check
  * @returns True if the session has children
  */
-export function hasChildrenSessions(
-  sessions: readonly SessionTab[],
-  sessionId: string,
-): boolean {
+export function hasChildrenSessions(sessions: readonly SessionTab[], sessionId: string): boolean {
   return sessions.some(s => s.parentId === sessionId);
 }
 

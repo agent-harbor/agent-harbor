@@ -90,8 +90,20 @@ function createSession(overrides?: Partial<Session>): Session {
     runtime: { type: 'local' },
     links: { self: '', events: '', logs: '' },
     recent_events: [
-      { type: 'thinking', sessionId: 'session-1', thought: 'Analyzing the issue...', ts: '2025-01-26T10:00:00.100Z' },
-      { type: 'tool_execution', sessionId: 'session-1', tool_name: 'Bash', tool_args: {}, last_line: 'running tests...', ts: '2025-01-26T10:00:00.200Z' },
+      {
+        type: 'thinking',
+        sessionId: 'session-1',
+        thought: 'Analyzing the issue...',
+        ts: '2025-01-26T10:00:00.100Z',
+      },
+      {
+        type: 'tool_execution',
+        sessionId: 'session-1',
+        tool_name: 'Bash',
+        tool_args: {},
+        last_line: 'running tests...',
+        ts: '2025-01-26T10:00:00.200Z',
+      },
       {
         type: 'file_edit',
         sessionId: 'session-1',

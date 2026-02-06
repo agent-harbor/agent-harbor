@@ -231,10 +231,10 @@ impl Default for Theme {
             diff_remove_hl: Color::Rgb(100, 40, 55), // Brighter red for changed chars in removed
 
             // Search highlighting colors - using yellow/amber tones for visibility
-            search_match_bg: Color::Rgb(100, 80, 30),    // Muted amber background for matches
-            search_match_fg: Color::Rgb(205, 214, 244),  // Normal text color for readability
+            search_match_bg: Color::Rgb(100, 80, 30), // Muted amber background for matches
+            search_match_fg: Color::Rgb(205, 214, 244), // Normal text color for readability
             search_current_match_bg: Color::Rgb(180, 140, 50), // Brighter amber for current match
-            search_current_match_fg: Color::Rgb(20, 20, 30),   // Dark text for contrast
+            search_current_match_fg: Color::Rgb(20, 20, 30), // Dark text for contrast
 
             spinners,
         }
@@ -281,10 +281,10 @@ impl Theme {
 
             // Search highlighting colors for high contrast
             // Using bright yellow/amber for maximum visibility
-            search_match_bg: Color::Rgb(161, 98, 7),       // amber-600
-            search_match_fg: Color::Rgb(3, 7, 18),         // slate-950 (dark for contrast)
+            search_match_bg: Color::Rgb(161, 98, 7), // amber-600
+            search_match_fg: Color::Rgb(3, 7, 18),   // slate-950 (dark for contrast)
             search_current_match_bg: Color::Rgb(245, 158, 11), // amber-400 (brighter)
-            search_current_match_fg: Color::Rgb(3, 7, 18),     // slate-950 (dark for contrast)
+            search_current_match_fg: Color::Rgb(3, 7, 18), // slate-950 (dark for contrast)
 
             spinners: default.spinners,
         }

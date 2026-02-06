@@ -54,9 +54,7 @@ type Story = StoryObj<typeof Tooltip>;
 export const Default: Story = {
   render: () => (
     <Tooltip content="This is a tooltip" delay={0}>
-      <button class="px-4 py-2 bg-gray-800 text-white rounded hover:bg-gray-700">
-        Hover me
-      </button>
+      <button class="px-4 py-2 bg-gray-800 text-white rounded hover:bg-gray-700">Hover me</button>
     </Tooltip>
   ),
 };
@@ -151,9 +149,7 @@ export const CustomContent: Story = {
       }
       delay={0}
     >
-      <span class="text-gray-400 hover:text-gray-200 cursor-help text-sm">
-        1.2KB - 42 lines
-      </span>
+      <span class="text-gray-400 hover:text-gray-200 cursor-help text-sm">1.2KB - 42 lines</span>
     </Tooltip>
   ),
 };
@@ -198,9 +194,7 @@ export const NarrowWidth: Story = {
       maxWidth="120px"
       delay={0}
     >
-      <button class="px-4 py-2 bg-gray-800 text-white rounded hover:bg-gray-700">
-        Narrow
-      </button>
+      <button class="px-4 py-2 bg-gray-800 text-white rounded hover:bg-gray-700">Narrow</button>
     </Tooltip>
   ),
 };
@@ -247,21 +241,36 @@ export const MultipleTooltips: Story = {
       <Tooltip content="First action" delay={0}>
         <button class="p-2 bg-gray-800 text-gray-400 rounded hover:text-white">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M5 13l4 4L19 7"
+            />
           </svg>
         </button>
       </Tooltip>
       <Tooltip content="Second action" delay={0}>
         <button class="p-2 bg-gray-800 text-gray-400 rounded hover:text-white">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M6 18L18 6M6 6l12 12"
+            />
           </svg>
         </button>
       </Tooltip>
       <Tooltip content="Third action" delay={0}>
         <button class="p-2 bg-gray-800 text-gray-400 rounded hover:text-white">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+            />
           </svg>
         </button>
       </Tooltip>

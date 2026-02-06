@@ -1875,7 +1875,7 @@
 
     - test_name: test_scenario_loader_validation
       description: Verifies scenario JSON/YAML parsing
-      status: passing
+      status: pending
 
 *** Test Coverage
     - =scenarios/command_execution.rs= - 5 tests for CommandStart/Chunk/End flow
@@ -1944,11 +1944,13 @@
 *** Verification
     - test_name: test_search_mode_activation
       description: Verifies '/' activates search mode and shows overlay
-      status: passing (crates/ah-tui/tests/agent_session_view_model.rs)
+      status: passing
+      file: crates/ah-tui/tests/agent_session_view_model.rs
 
     - test_name: test_search_navigation_forward_backward
       description: Verifies '/' and '?' navigate between matches with wrapping
-      status: passing (crates/ah-tui/tests/agent_session_view_model.rs)
+      status: passing
+      file: crates/ah-tui/tests/agent_session_view_model.rs
 
 *** Key Source Files
     - specs/Public/Agent-Activity-TUI-PRD.md lines 317-324 - Search mode specification
@@ -1980,22 +1982,25 @@
 *** Verification
     - test_name: test_output_modal_text_snapshot
       description: Verifies text modal rendering across themes/viewports
-      status: passing (crates/ah-tui/tests/agent_activity/output_modal.rs)
+      status: passing
+      file: crates/ah-tui/tests/agent_activity/output_modal.rs
 
     - test_name: test_output_modal_stderr_snapshot
       description: Verifies stderr modal with gutter coloring
-      status: passing (crates/ah-tui/tests/agent_activity/output_modal.rs)
+      status: passing
+      file: crates/ah-tui/tests/agent_activity/output_modal.rs
 
     - test_name: test_output_modal_binary_snapshot
       description: Verifies binary modal hex display
-      status: passing (crates/ah-tui/tests/agent_activity/output_modal.rs)
+      status: passing
+      file: crates/ah-tui/tests/agent_activity/output_modal.rs
 
 *** Key Source Files
     - specs/Public/Agent-Activity-TUI-PRD.md lines 271-281 - Output Inspection Modal spec
 
 ** M13: Accessibility and Performance
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :design_ref: WCAG AA contrast with agent-harbor.com palette; verify against apps/agent-harbor.com/tailwind.config.ts colors
    :END:
 
@@ -2022,13 +2027,11 @@
 *** Verification
     - test_name: test_keyboard_navigation_timeline
       description: Verifies arrow keys navigate between activity cards
-      status: pass
-      commit: 894788c73
+      status: pending
 
     - test_name: test_virtual_scrolling_performance
       description: Verifies 1000+ events render without performance degradation
-      status: pass
-      commit: 894788c73
+      status: pending
 
 *** Key Source Files
     - specs/Public/WebUI-PRD.md lines 729-737 - Accessibility requirements
@@ -2037,7 +2040,7 @@
 
 ** M14: WebUI Advanced Interactions
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :design_ref: Streaming: 0.7s fades; cyan buttons with glow; see apps/agent-harbor.com/src/components/ for button patterns
    :END:
 
@@ -2056,18 +2059,15 @@
 *** Verification
     - test_name: test_click_to_branch_hover
       description: Verifies hover between cards shows "click to branch here" indicator
-      status: pass
-      commit: e2defa658
+      status: pending
 
     - test_name: test_edit_previous_prompt
       description: Verifies edit button on previous instructions enables editing
-      status: pass
-      commit: e2defa658
+      status: pending
 
     - test_name: test_context_indicator_updates_on_fork
       description: Verifies Instructions Card context indicator recalculates when repositioned
-      status: pass
-      commit: e2defa658
+      status: pending
 
 *** Key Source Files
     - specs/Public/WebUI-PRD.md lines 248-251 - Branch interaction
@@ -2076,7 +2076,7 @@
 
 ** M15: WebUI Context Management Features
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :design_ref: Panels: gray-900, cyan interactives, rounded-lg, Manrope; study apps/agent-harbor.com/src/components/
    :END:
 
@@ -2118,23 +2118,20 @@
 
 *** Verification
     - test_name: test_model_performance_tps_calculation
-      description: Verifies TPS calculated from response stream timing
-      status: deferred (requires backend API)
+      description: Verifies TPS calculated from response stream timing (deferred - requires backend API)
+      status: pending
 
     - test_name: test_file_context_line_range_selection
       description: Verifies line range picker returns correct ranges
-      status: pass
-      commit: 62b63807d
+      status: pending
 
     - test_name: test_tool_config_preset_save_load
       description: Verifies tool presets save and restore correctly
-      status: pass
-      commit: 62b63807d
+      status: pending
 
     - test_name: test_attachment_drag_drop_state
       description: Verifies drag state updates correctly during drag
-      status: pass
-      commit: 62b63807d
+      status: pending
 
 *** Key Source Files
     - specs/Public/WebUI-PRD.md lines 307-330 - Full specification
@@ -2206,7 +2203,7 @@
 
 ** M17: Storybook Visual Coverage
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :note: All activity card and major component stories created and verified
    :effort: 1 week (can be done incrementally)
    :design_ref: ALL stories MUST match agent-harbor.com aesthetic; reference apps/agent-harbor.com/ for every component
@@ -2249,12 +2246,11 @@
 *** Verification
     - test_name: storybook_build_succeeds
       description: Verifies Storybook builds without errors
-      status: pass
-      commit: ea00679cd
+      status: pending
 
     - test_name: storybook_visual_snapshots
-      description: Visual regression tests for all stories
-      status: pending (requires Chromatic or similar CI integration)
+      description: Visual regression tests for all stories (requires Chromatic or similar CI integration)
+      status: pending
 
 *** Implementation Details
     Story file naming convention:
@@ -2275,7 +2271,7 @@
 
 ** M18: Session Management and Sub-sessions
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :design_ref: Breadcrumbs: Manrope, cyan active, gray-400 parents; match apps/agent-harbor.com navigation patterns
    :END:
 
@@ -2299,18 +2295,15 @@
 *** Verification
     - test_name: test_breadcrumb_path_display
       description: Verifies breadcrumb shows correct path hierarchy
-      status: pass
-      commit: ae877d9aa
+      status: pending
 
     - test_name: test_sub_session_creation_on_fork
       description: Verifies forking creates new sub-session
-      status: pass
-      commit: ae877d9aa
+      status: pending
 
     - test_name: test_sub_session_name_generation
       description: Verifies sub-session names summarize branching prompt
-      status: pass
-      commit: ae877d9aa
+      status: pending
 
 *** Key Source Files
     - specs/Public/WebUI-PRD.md lines 229-234 - Breadcrumb specification
@@ -2318,7 +2311,7 @@
 
 ** M19: Interaction Modes and Advanced Features
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :note: TUI keyboard modes and code blocks complete, WebUI search/export/code blocks complete
    :design_ref: Export: cyan buttons, gray-900 modal, Manrope/JetBrains Mono; study apps/agent-harbor.com/src/components/
    :END:
@@ -2374,27 +2367,24 @@
 
 *** Verification
     - test_name: test_mode_transition_to_control_box
-      description: Verifies navigate-right from card enters CONTROL_BOX_MODE
-      status: pass (TUI tests)
+      description: Verifies navigate-right from card enters CONTROL_BOX_MODE (TUI tests)
+      status: pending
 
     - test_name: test_output_indicator_hover_tooltip
-      description: Verifies hovering output size shows bytes/tokens/lines breakdown
-      status: deferred
+      description: Verifies hovering output size shows bytes/tokens/lines breakdown (deferred)
+      status: pending
 
     - test_name: test_edit_to_branch_creates_subsession
       description: Verifies editing and resubmitting previous prompt creates sub-session
-      status: pass
-      commit: cea513084
+      status: pending
 
     - test_name: test_conversation_export_markdown
       description: Verifies export generates valid markdown with all messages
-      status: pass
-      commit: cea513084
+      status: pending
 
     - test_name: test_code_block_copy_button
       description: Verifies clicking code block copy button copies content
-      status: pass
-      commit: cea513084
+      status: pending
 
 *** Implementation Details
     Input mode state machine (per PRD Section 4):

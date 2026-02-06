@@ -18,14 +18,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
-import {
-  ActivityTimelineView,
-  type ActivityTimelineViewProps,
-} from '../ActivityTimeline';
-import {
-  ActivityTimelineVM,
-  type ActivityCard,
-} from '~/viewmodel/activity-timeline-vm';
+import { ActivityTimelineView, type ActivityTimelineViewProps } from '../ActivityTimeline';
+import { ActivityTimelineVM, type ActivityCard } from '~/viewmodel/activity-timeline-vm';
 
 // Mock the hooks and child components to isolate the timeline tests
 vi.mock('~/hooks/useActivityTimeline', () => ({
@@ -37,6 +31,55 @@ vi.mock('~/hooks/useActivityTimeline', () => ({
     updateTrigger: () => 0,
     reconnect: vi.fn(),
   })),
+}));
+
+// Mock accessibility hooks
+vi.mock('~/hooks/useAccessibility', () => ({
+  useReducedMotion: () => ({
+    prefersReducedMotion: () => false,
+  }),
+  useFocusManagement: () => ({
+    focusedIndex: () => -1,
+    setFocusedIndex: vi.fn(),
+    focusNext: vi.fn(),
+    focusPrevious: vi.fn(),
+    focusFirst: vi.fn(),
+    focusLast: vi.fn(),
+    clearFocus: vi.fn(),
+    isFocused: () => false,
+  }),
+  useKeyboardNavigation: () => ({
+    handleKeyDown: vi.fn(),
+  }),
+  useScreenReaderAnnouncements: () => ({
+    announce: vi.fn(),
+    clear: vi.fn(),
+    currentAnnouncement: () => '',
+    currentPoliteness: () => 'polite',
+  }),
+  generateCardAriaLabel: (
+    type: string,
+    title: string,
+    timestamp: string,
+    index: number,
+    total: number,
+  ) => `${type}: ${title}. ${timestamp}. Item ${index} of ${total}.`,
+  generateNewActivityAnnouncement: (type: string, summary: string) => `${type}: ${summary}`,
+}));
+
+// Mock virtual scroll hook
+vi.mock('~/hooks/useVirtualScroll', () => ({
+  useVirtualScroll: () => ({
+    visibleRange: () => ({ start: 0, end: 10 }),
+    visibleIndices: () => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    isItemVisible: () => true,
+    registerItem: vi.fn(),
+    getItemHeight: () => 100,
+    getItemOffset: (index: number) => index * 100,
+    totalHeight: () => 1000,
+    scrollToIndex: vi.fn(),
+    updateVisibleRange: vi.fn(),
+  }),
 }));
 
 // Mock child card components
@@ -273,9 +316,7 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
   describe('Auto-Follow Behavior', () => {
     it('shows jump to latest button when auto-follow paused', () => {
-      const cards: ActivityCard[] = [
-        createTestCard({ id: 'card-1' }),
-      ];
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
 
       const timeline = createTimelineWithCards(cards);
       const props = createViewProps({
@@ -292,9 +333,7 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
     });
 
     it('does not show jump button when auto-follow active', () => {
-      const cards: ActivityCard[] = [
-        createTestCard({ id: 'card-1' }),
-      ];
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
 
       const timeline = createTimelineWithCards(cards);
       const props = createViewProps({
@@ -310,9 +349,7 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
     });
 
     it('calls onJumpToLatest when button clicked', async () => {
-      const cards: ActivityCard[] = [
-        createTestCard({ id: 'card-1' }),
-      ];
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
 
       const timeline = createTimelineWithCards(cards);
       const onJumpToLatest = vi.fn();
@@ -372,9 +409,7 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
   describe('Scroll Handling', () => {
     it('calls onScroll when scroll container scrolls', async () => {
-      const cards: ActivityCard[] = [
-        createTestCard({ id: 'card-1' }),
-      ];
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
 
       const timeline = createTimelineWithCards(cards);
       const onScroll = vi.fn();
@@ -459,6 +494,177 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       expect(container.classList.contains('border')).toBe(true);
       expect(container.classList.contains('border-gray-800')).toBe(true);
       expect(container.classList.contains('rounded-lg')).toBe(true);
+    });
+  });
+
+  // ===========================================================================
+  // M13: Accessibility Tests
+  // ===========================================================================
+
+  describe('M13: Accessibility', () => {
+    it('test_timeline_has_feed_role', () => {
+      // Verifies timeline uses role="feed" for accessibility
+      const timeline = new ActivityTimelineVM({});
+      const props = createViewProps({ timeline });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const scrollContainer = screen.getByTestId('activity-timeline-scroll-container');
+      expect(scrollContainer.getAttribute('role')).toBe('feed');
+    });
+
+    it('test_timeline_has_aria_busy_when_loading', () => {
+      // Verifies aria-busy is set when loading
+      const timeline = new ActivityTimelineVM({});
+      const props = createViewProps({ timeline, isLoading: true });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const scrollContainer = screen.getByTestId('activity-timeline-scroll-container');
+      expect(scrollContainer.getAttribute('aria-busy')).toBe('true');
+    });
+
+    it('test_timeline_has_aria_label', () => {
+      // Verifies timeline has accessible label
+      const timeline = new ActivityTimelineVM({});
+      const props = createViewProps({ timeline });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const scrollContainer = screen.getByTestId('activity-timeline-scroll-container');
+      expect(scrollContainer.getAttribute('aria-label')).toBe('Agent activity timeline');
+    });
+
+    it('test_cards_have_article_role', () => {
+      // Verifies activity cards use role="article"
+      const cards: ActivityCard[] = [
+        createTestCard({ id: 'card-1', type: 'thought', content: { text: 'Test' } }),
+      ];
+
+      const timeline = createTimelineWithCards(cards);
+      const props = createViewProps({ timeline });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const cardWrapper = document.querySelector('[data-card-id="card-1"]');
+      expect(cardWrapper).toBeTruthy();
+      expect(cardWrapper?.getAttribute('role')).toBe('article');
+    });
+
+    it('test_cards_have_aria_posinset_and_setsize', () => {
+      // Verifies cards have position information for screen readers
+      const cards: ActivityCard[] = [
+        createTestCard({ id: 'card-1' }),
+        createTestCard({ id: 'card-2' }),
+        createTestCard({ id: 'card-3' }),
+      ];
+
+      const timeline = createTimelineWithCards(cards);
+      const props = createViewProps({ timeline });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const card1 = document.querySelector('[data-card-id="card-1"]');
+      expect(card1?.getAttribute('aria-posinset')).toBe('1');
+      expect(card1?.getAttribute('aria-setsize')).toBe('3');
+
+      const card2 = document.querySelector('[data-card-id="card-2"]');
+      expect(card2?.getAttribute('aria-posinset')).toBe('2');
+      expect(card2?.getAttribute('aria-setsize')).toBe('3');
+    });
+
+    it('test_timeline_is_focusable', () => {
+      // Verifies timeline can receive keyboard focus
+      const timeline = new ActivityTimelineVM({});
+      const props = createViewProps({ timeline });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const scrollContainer = screen.getByTestId('activity-timeline-scroll-container');
+      expect(scrollContainer.getAttribute('tabindex')).toBe('0');
+    });
+
+    it('test_screen_reader_announcer_exists', () => {
+      // Verifies live region for announcements exists
+      const timeline = new ActivityTimelineVM({});
+      const props = createViewProps({ timeline });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const announcer = screen.getByTestId('activity-timeline-announcer');
+      expect(announcer).toBeTruthy();
+      expect(announcer.getAttribute('role')).toBe('status');
+      expect(announcer.getAttribute('aria-live')).toBe('polite');
+      expect(announcer.getAttribute('aria-atomic')).toBe('true');
+    });
+
+    it('test_error_display_has_alert_role', () => {
+      // Verifies error messages use role="alert"
+      const timeline = new ActivityTimelineVM({});
+      const error = new Error('Connection failed');
+      const props = createViewProps({ timeline, error, connectionState: 'error' });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const container = screen.getByTestId('activity-timeline');
+      const errorDiv = container.querySelector('[role="alert"]');
+      expect(errorDiv).toBeTruthy();
+    });
+
+    it('test_loading_indicator_has_status_role', () => {
+      // Verifies loading indicator is announced to screen readers
+      const timeline = new ActivityTimelineVM({});
+      const props = createViewProps({ timeline, isLoading: true });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const loadingIndicator = screen.getByTestId('loading-indicator');
+      expect(loadingIndicator.getAttribute('role')).toBe('status');
+    });
+
+    it('test_jump_button_has_aria_label', () => {
+      // Verifies jump to latest button is accessible
+      const cards: ActivityCard[] = [createTestCard({ id: 'card-1' })];
+      const timeline = createTimelineWithCards(cards);
+      const props = createViewProps({ timeline, isAutoFollowPaused: true });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const jumpButton = screen.getByTestId('jump-to-latest-button');
+      expect(jumpButton.getAttribute('aria-label')).toBe('Jump to latest activity');
+    });
+
+    it('test_fork_point_has_separator_role', () => {
+      // Verifies fork point indicator is semantically correct
+      const cards: ActivityCard[] = [
+        createTestCard({ id: 'card-1' }),
+        createTestCard({ id: 'card-2' }),
+        createTestCard({ id: 'card-3' }),
+      ];
+
+      const timeline = createTimelineWithCards(cards);
+      timeline.setForkPosition(1);
+
+      const props = createViewProps({ timeline });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const container = screen.getByTestId('activity-timeline');
+      const separator = container.querySelector('[role="separator"]');
+      expect(separator).toBeTruthy();
+      expect(separator?.getAttribute('aria-label')).toContain('Fork point');
+    });
+
+    it('test_connection_status_has_status_role', () => {
+      // Verifies connection status is announced to screen readers
+      const timeline = new ActivityTimelineVM({});
+      const props = createViewProps({ timeline, connectionState: 'reconnecting' });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const badge = screen.getByTestId('connection-status-badge');
+      expect(badge.getAttribute('role')).toBe('status');
+      expect(badge.getAttribute('aria-live')).toBe('polite');
     });
   });
 });

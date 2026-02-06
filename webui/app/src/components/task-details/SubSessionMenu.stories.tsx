@@ -188,7 +188,7 @@ export const BasicHierarchy: Story = {
     currentSessionId: 'session-2',
     position: { x: 50, y: 50 },
     isOpen: true,
-    onSelect: (id) => console.log('Selected:', id),
+    onSelect: id => console.log('Selected:', id),
     onClose: () => console.log('Close menu'),
   },
 };
@@ -203,7 +203,7 @@ export const DeepNesting: Story = {
     currentSessionId: 'session-4',
     position: { x: 50, y: 50 },
     isOpen: true,
-    onSelect: (id) => console.log('Selected:', id),
+    onSelect: id => console.log('Selected:', id),
     onClose: () => console.log('Close menu'),
   },
 };
@@ -218,7 +218,7 @@ export const ManySiblings: Story = {
     currentSessionId: 'session-4',
     position: { x: 50, y: 50 },
     isOpen: true,
-    onSelect: (id) => console.log('Selected:', id),
+    onSelect: id => console.log('Selected:', id),
     onClose: () => console.log('Close menu'),
   },
 };
@@ -233,7 +233,7 @@ export const LongNames: Story = {
     currentSessionId: 'session-1',
     position: { x: 50, y: 50 },
     isOpen: true,
-    onSelect: (id) => console.log('Selected:', id),
+    onSelect: id => console.log('Selected:', id),
     onClose: () => console.log('Close menu'),
   },
 };
@@ -248,7 +248,7 @@ export const EmptyState: Story = {
     currentSessionId: '',
     position: { x: 50, y: 50 },
     isOpen: true,
-    onSelect: (id) => console.log('Selected:', id),
+    onSelect: id => console.log('Selected:', id),
     onClose: () => console.log('Close menu'),
   },
 };
@@ -262,7 +262,7 @@ export const SingleSession: Story = {
     currentSessionId: 'session-1',
     position: { x: 50, y: 50 },
     isOpen: true,
-    onSelect: (id) => console.log('Selected:', id),
+    onSelect: id => console.log('Selected:', id),
     onClose: () => console.log('Close menu'),
   },
 };
@@ -277,7 +277,7 @@ export const RootSelected: Story = {
     currentSessionId: 'session-1',
     position: { x: 50, y: 50 },
     isOpen: true,
-    onSelect: (id) => console.log('Selected:', id),
+    onSelect: id => console.log('Selected:', id),
     onClose: () => console.log('Close menu'),
   },
 };
@@ -292,7 +292,7 @@ export const LeafSelected: Story = {
     currentSessionId: 'session-4',
     position: { x: 50, y: 50 },
     isOpen: true,
-    onSelect: (id) => console.log('Selected:', id),
+    onSelect: id => console.log('Selected:', id),
     onClose: () => console.log('Close menu'),
   },
 };
@@ -322,7 +322,7 @@ export const Interactive: Story = {
           currentSessionId={currentId()}
           position={{ x: 0, y: 100 }}
           isOpen={isOpen()}
-          onSelect={(id) => {
+          onSelect={id => {
             setCurrentId(id);
             console.log('Selected:', id);
           }}
@@ -343,7 +343,7 @@ export const PositionedRight: Story = {
     currentSessionId: 'session-2',
     position: { x: 250, y: 100 },
     isOpen: true,
-    onSelect: (id) => console.log('Selected:', id),
+    onSelect: id => console.log('Selected:', id),
     onClose: () => console.log('Close menu'),
   },
 };

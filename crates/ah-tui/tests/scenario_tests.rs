@@ -28,4 +28,4 @@ mod scenario_runner;
 mod scenarios;
 
 // Re-export the runner for use in scenarios
-pub use scenario_runner::{ScenarioRunner, ScenarioRunnerConfig, ScenarioResult};
+pub use scenario_runner::{ScenarioResult, ScenarioRunner, ScenarioRunnerConfig};

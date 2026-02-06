@@ -634,17 +634,15 @@ fn test_border_dimmed_when_scrolled_up() {
             let cell = buffer.cell((x, y)).unwrap();
             let symbol = cell.symbol();
             // Rounded corners use characters like \u{256d} or similar
-            if symbol.starts_with('\u{256d}')
+            if (symbol.starts_with('\u{256d}')
                 || symbol.starts_with('\u{256e}')
                 || symbol.starts_with('\u{256f}')
                 || symbol.starts_with('\u{2570}')
-                || symbol.starts_with('\u{2502}')
+                || symbol.starts_with('\u{2502}'))
+                && cell.style().fg == Some(theme.dim_border)
             {
-                let fg = cell.style().fg;
-                if fg == Some(theme.dim_border) {
-                    found_dim_border = true;
-                    break;
-                }
+                found_dim_border = true;
+                break;
             }
         }
         if found_dim_border {
@@ -1189,16 +1187,15 @@ fn test_dimmed_events_use_dim_colors() {
             let cell = buffer.cell((x, y)).unwrap();
             let symbol = cell.symbol();
             // Check for rounded corners and vertical bars (card borders)
-            if symbol.starts_with('\u{256d}')     // ╭
+            if (symbol.starts_with('\u{256d}')     // ╭
                 || symbol.starts_with('\u{256e}') // ╮
                 || symbol.starts_with('\u{256f}') // ╯
                 || symbol.starts_with('\u{2570}') // ╰
-                || symbol.starts_with('\u{2502}') // │
+                || symbol.starts_with('\u{2502}')) // │
+                && cell.style().fg == Some(theme.dim_border)
             {
-                if cell.style().fg == Some(theme.dim_border) {
-                    found_dim_border = true;
-                    break;
-                }
+                found_dim_border = true;
+                break;
             }
         }
         if found_dim_border {
@@ -1298,10 +1295,7 @@ fn e2e_forking_golden() {
         Some(4),
         "Fork point should be at index 4"
     );
-    assert!(
-        vm.show_fork_tooltip(),
-        "Fork tooltip should be visible"
-    );
+    assert!(vm.show_fork_tooltip(), "Fork tooltip should be visible");
 
     // Verify dimming logic
     assert!(
@@ -1312,10 +1306,7 @@ fn e2e_forking_golden() {
         !vm.is_event_dimmed(3),
         "Event 3 (above fork) should not be dimmed"
     );
-    assert!(
-        vm.is_event_dimmed(4),
-        "Event 4 (at fork) should be dimmed"
-    );
+    assert!(vm.is_event_dimmed(4), "Event 4 (at fork) should be dimmed");
     assert!(
         vm.is_event_dimmed(5),
         "Event 5 (below fork) should be dimmed"
@@ -1354,8 +1345,14 @@ fn test_is_event_dimmed_method() {
     vm.set_fork_index(Some(4));
 
     // Events below fork point (index >= 4) should be dimmed
-    assert!(!vm.is_event_dimmed(0), "Event 0 should NOT be dimmed (< fork)");
-    assert!(!vm.is_event_dimmed(3), "Event 3 should NOT be dimmed (< fork)");
+    assert!(
+        !vm.is_event_dimmed(0),
+        "Event 0 should NOT be dimmed (< fork)"
+    );
+    assert!(
+        !vm.is_event_dimmed(3),
+        "Event 3 should NOT be dimmed (< fork)"
+    );
     assert!(vm.is_event_dimmed(4), "Event 4 should be dimmed (= fork)");
     assert!(vm.is_event_dimmed(5), "Event 5 should be dimmed (> fork)");
     assert!(vm.is_event_dimmed(7), "Event 7 should be dimmed (> fork)");
@@ -1367,7 +1364,10 @@ fn test_is_event_dimmed_method() {
     vm.set_focus_area(FocusArea::Timeline);
     apply_keys(&mut vm, &[key(KeyCode::Up), key(KeyCode::Up)]);
 
-    assert!(!vm.auto_follow(), "Auto-follow should be disabled after scrolling up");
+    assert!(
+        !vm.auto_follow(),
+        "Auto-follow should be disabled after scrolling up"
+    );
 
     // All events should be dimmed when auto_follow is false
     for i in 0..8 {
@@ -1402,13 +1402,21 @@ fn test_fork_point_api_aliases() {
 
     // Initially no fork point
     assert_eq!(vm.fork_point_index(), None, "No fork point initially");
-    assert_eq!(vm.fork_index(), None, "fork_index alias should also be None");
+    assert_eq!(
+        vm.fork_index(),
+        None,
+        "fork_index alias should also be None"
+    );
 
     // Set fork point using the alias
     vm.set_fork_point(Some(2));
 
     // Both should return the same value
-    assert_eq!(vm.fork_point_index(), Some(2), "fork_point_index should be 2");
+    assert_eq!(
+        vm.fork_point_index(),
+        Some(2),
+        "fork_point_index should be 2"
+    );
     assert_eq!(vm.fork_index(), Some(2), "fork_index should also be 2");
 
     // Clear using alias

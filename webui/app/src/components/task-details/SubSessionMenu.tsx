@@ -282,11 +282,12 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
                     text-left text-sm
                     transition-colors duration-200
                     flex items-center gap-2
-                    ${isCurrent()
-                      ? 'bg-cyan-500/10 text-cyan-400'
-                      : isFocused()
-                        ? 'bg-gray-800 text-white'
-                        : 'text-gray-300 hover:bg-gray-800 hover:text-white'
+                    ${
+                      isCurrent()
+                        ? 'bg-cyan-500/10 text-cyan-400'
+                        : isFocused()
+                          ? 'bg-gray-800 text-white'
+                          : 'text-gray-300 hover:bg-gray-800 hover:text-white'
                     }
                   `}
                   role="menuitem"
@@ -306,13 +307,28 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
                     <Show
                       when={session.hasChildren}
                       fallback={
-                        <svg class="w-3.5 h-3.5 text-gray-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <svg
+                          class="w-3.5 h-3.5 text-gray-500"
+                          fill="none"
+                          stroke="currentColor"
+                          viewBox="0 0 24 24"
+                        >
                           <circle cx="12" cy="12" r="3" stroke-width="2" />
                         </svg>
                       }
                     >
-                      <svg class="w-3.5 h-3.5 text-yellow-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" />
+                      <svg
+                        class="w-3.5 h-3.5 text-yellow-400"
+                        fill="none"
+                        stroke="currentColor"
+                        viewBox="0 0 24 24"
+                      >
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          stroke-width="2"
+                          d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"
+                        />
                       </svg>
                     </Show>
                   </span>
@@ -336,9 +352,7 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
 
         {/* Empty state */}
         <Show when={props.sessions.length === 0}>
-          <div class="px-3 py-4 text-sm text-gray-500 text-center">
-            No sub-sessions created yet
-          </div>
+          <div class="px-3 py-4 text-sm text-gray-500 text-center">No sub-sessions created yet</div>
         </Show>
 
         {/* Footer hint */}

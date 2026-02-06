@@ -163,8 +163,14 @@ function calculateTooltipCoordinates(
   }
 
   // Clamp to viewport bounds
-  left = Math.max(VIEWPORT_MARGIN, Math.min(left, viewportWidth - tooltipRect.width - VIEWPORT_MARGIN));
-  top = Math.max(VIEWPORT_MARGIN, Math.min(top, viewportHeight - tooltipRect.height - VIEWPORT_MARGIN));
+  left = Math.max(
+    VIEWPORT_MARGIN,
+    Math.min(left, viewportWidth - tooltipRect.width - VIEWPORT_MARGIN),
+  );
+  top = Math.max(
+    VIEWPORT_MARGIN,
+    Math.min(top, viewportHeight - tooltipRect.height - VIEWPORT_MARGIN),
+  );
 
   return { top, left };
 }
@@ -203,7 +209,7 @@ function getArrowClass(position: TooltipPosition): string {
  * - Accessible with ARIA attributes
  * - Follows Agent Harbor design system
  */
-export const Tooltip: ParentComponent<TooltipProps> = (props) => {
+export const Tooltip: ParentComponent<TooltipProps> = props => {
   const [isVisible, setIsVisible] = createSignal(false);
   const [position, setPosition] = createSignal<TooltipPosition>('top');
   const [coords, setCoords] = createSignal({ top: 0, left: 0 });
@@ -230,11 +236,7 @@ export const Tooltip: ParentComponent<TooltipProps> = (props) => {
       );
       setPosition(optimalPosition);
 
-      const newCoords = calculateTooltipCoordinates(
-        triggerRect,
-        tooltipRect,
-        optimalPosition,
-      );
+      const newCoords = calculateTooltipCoordinates(triggerRect, tooltipRect, optimalPosition);
       setCoords(newCoords);
     }
   });
@@ -300,9 +302,7 @@ export const Tooltip: ParentComponent<TooltipProps> = (props) => {
       data-testid="tooltip-trigger"
     >
       {/* Trigger content */}
-      <span aria-describedby={isVisible() ? tooltipId : undefined}>
-        {props.children}
-      </span>
+      <span aria-describedby={isVisible() ? tooltipId : undefined}>{props.children}</span>
 
       {/* Tooltip popup - rendered in a portal would be better for z-index, but keeping simple */}
       <Show when={isVisible() && !props.disabled}>

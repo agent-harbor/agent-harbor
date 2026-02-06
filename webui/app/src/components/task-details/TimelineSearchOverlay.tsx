@@ -196,7 +196,12 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
       {/* Search icon */}
       <div class="flex-shrink-0 text-gray-500">
         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+          />
         </svg>
       </div>
 
@@ -205,7 +210,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
         ref={inputRef}
         type="text"
         value={query()}
-        onInput={(e) => setQuery(e.currentTarget.value)}
+        onInput={e => setQuery(e.currentTarget.value)}
         placeholder="Search timeline..."
         class={`
           flex-1 min-w-0
@@ -234,7 +239,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
       {/* Navigation buttons */}
       <div class="flex items-center gap-1">
         <button
-          onClick={(e) => {
+          onClick={e => {
             e.stopPropagation();
             props.onPrevious();
           }}
@@ -242,9 +247,10 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
           class={`
             p-1 rounded
             transition-colors duration-200
-            ${props.matchCount === 0
-              ? 'text-gray-600 cursor-not-allowed'
-              : 'text-gray-400 hover:text-white hover:bg-gray-800'
+            ${
+              props.matchCount === 0
+                ? 'text-gray-600 cursor-not-allowed'
+                : 'text-gray-400 hover:text-white hover:bg-gray-800'
             }
           `}
           title="Previous match (Shift+Enter)"
@@ -252,12 +258,17 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
           data-testid="previous-button"
         >
           <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 15l7-7 7 7" />
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M5 15l7-7 7 7"
+            />
           </svg>
         </button>
 
         <button
-          onClick={(e) => {
+          onClick={e => {
             e.stopPropagation();
             props.onNext();
           }}
@@ -265,9 +276,10 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
           class={`
             p-1 rounded
             transition-colors duration-200
-            ${props.matchCount === 0
-              ? 'text-gray-600 cursor-not-allowed'
-              : 'text-gray-400 hover:text-white hover:bg-gray-800'
+            ${
+              props.matchCount === 0
+                ? 'text-gray-600 cursor-not-allowed'
+                : 'text-gray-400 hover:text-white hover:bg-gray-800'
             }
           `}
           title="Next match (Enter)"
@@ -275,7 +287,12 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
           data-testid="next-button"
         >
           <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M19 9l-7 7-7-7"
+            />
           </svg>
         </button>
       </div>
@@ -287,7 +304,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
       <div class="flex items-center gap-1">
         {/* Case sensitive toggle */}
         <button
-          onClick={(e) => {
+          onClick={e => {
             e.stopPropagation();
             toggleOption('caseSensitive');
           }}
@@ -295,9 +312,10 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
             px-1.5 py-1 rounded
             text-xs font-mono font-bold
             transition-colors duration-200
-            ${options().caseSensitive
-              ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/50'
-              : 'text-gray-500 hover:text-gray-300 hover:bg-gray-800'
+            ${
+              options().caseSensitive
+                ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/50'
+                : 'text-gray-500 hover:text-gray-300 hover:bg-gray-800'
             }
           `}
           title="Match case (Aa)"
@@ -310,7 +328,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
 
         {/* Whole word toggle */}
         <button
-          onClick={(e) => {
+          onClick={e => {
             e.stopPropagation();
             toggleOption('wholeWord');
           }}
@@ -318,9 +336,10 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
             px-1.5 py-1 rounded
             text-xs font-bold
             transition-colors duration-200
-            ${options().wholeWord
-              ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/50'
-              : 'text-gray-500 hover:text-gray-300 hover:bg-gray-800'
+            ${
+              options().wholeWord
+                ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/50'
+                : 'text-gray-500 hover:text-gray-300 hover:bg-gray-800'
             }
           `}
           title="Match whole word"
@@ -333,7 +352,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
 
         {/* Regex toggle */}
         <button
-          onClick={(e) => {
+          onClick={e => {
             e.stopPropagation();
             toggleOption('regex');
           }}
@@ -341,9 +360,10 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
             px-1.5 py-1 rounded
             text-xs font-mono
             transition-colors duration-200
-            ${options().regex
-              ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/50'
-              : 'text-gray-500 hover:text-gray-300 hover:bg-gray-800'
+            ${
+              options().regex
+                ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/50'
+                : 'text-gray-500 hover:text-gray-300 hover:bg-gray-800'
             }
           `}
           title="Use regular expression"
@@ -360,7 +380,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
 
       {/* Close button */}
       <button
-        onClick={(e) => {
+        onClick={e => {
           e.stopPropagation();
           props.onClose();
         }}
@@ -375,16 +395,18 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
         data-testid="close-button"
       >
         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M6 18L18 6M6 6l12 12"
+          />
         </svg>
       </button>
 
       {/* Keyboard shortcut hints */}
       <Show when={props.matchCount > 0}>
-        <div
-          class="absolute bottom-full right-4 mb-1 text-[10px] text-gray-600"
-          aria-hidden="true"
-        >
+        <div class="absolute bottom-full right-4 mb-1 text-[10px] text-gray-600" aria-hidden="true">
           Enter: next | Shift+Enter: prev | Esc: close
         </div>
       </Show>

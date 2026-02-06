@@ -23,7 +23,14 @@
  * - Animations: 0.2s for interactions, 0.7s for decorative
  */
 
-import { createSignal, Show, type JSX, type ParentComponent, createEffect, onCleanup } from 'solid-js';
+import {
+  createSignal,
+  Show,
+  type JSX,
+  type ParentComponent,
+  createEffect,
+  onCleanup,
+} from 'solid-js';
 
 // =============================================================================
 // Types
@@ -86,7 +93,7 @@ export function formatElapsedTime(elapsedMs: number): string {
  * - Stop button for running commands
  * - Docking support for visibility when scrolled
  */
-export const HeroCard: ParentComponent<HeroCardProps> = (props) => {
+export const HeroCard: ParentComponent<HeroCardProps> = props => {
   // Animation pulse for running state
   const [isPulsing, setIsPulsing] = createSignal(false);
 
@@ -125,9 +132,10 @@ export const HeroCard: ParentComponent<HeroCardProps> = (props) => {
           relative
           rounded-xl
           transition-all duration-200
-          ${props.isRunning
-            ? 'ring-2 ring-cyan-400/50 shadow-lg shadow-cyan-500/20'
-            : 'ring-1 ring-cyan-400/30'
+          ${
+            props.isRunning
+              ? 'ring-2 ring-cyan-400/50 shadow-lg shadow-cyan-500/20'
+              : 'ring-1 ring-cyan-400/30'
           }
           ${isPulsing() ? 'ring-cyan-400/70' : ''}
         `}
@@ -147,24 +155,16 @@ export const HeroCard: ParentComponent<HeroCardProps> = (props) => {
           <span
             class={`
               w-2 h-2 rounded-full
-              ${props.isRunning
-                ? 'bg-cyan-400 animate-pulse'
-                : 'bg-green-400'
-              }
+              ${props.isRunning ? 'bg-cyan-400 animate-pulse' : 'bg-green-400'}
             `}
             aria-hidden="true"
           />
 
           {/* Label */}
-          <span class="text-cyan-400">
-            {props.isRunning ? 'Active' : 'Completed'}
-          </span>
+          <span class="text-cyan-400">{props.isRunning ? 'Active' : 'Completed'}</span>
 
           {/* Elapsed time */}
-          <span
-            class="font-mono text-white"
-            data-testid="elapsed-time"
-          >
+          <span class="font-mono text-white" data-testid="elapsed-time">
             {formatElapsedTime(props.elapsedMs)}
           </span>
         </div>
@@ -179,7 +179,7 @@ export const HeroCard: ParentComponent<HeroCardProps> = (props) => {
           {/* Stop button (only when running) */}
           <Show when={props.isRunning && props.onStop}>
             <button
-              onClick={(e) => {
+              onClick={e => {
                 e.stopPropagation();
                 props.onStop?.();
               }}
@@ -205,7 +205,7 @@ export const HeroCard: ParentComponent<HeroCardProps> = (props) => {
           {/* Undock button (only when docked) */}
           <Show when={props.isDocked && props.onUndock}>
             <button
-              onClick={(e) => {
+              onClick={e => {
                 e.stopPropagation();
                 props.onUndock?.();
               }}
@@ -222,7 +222,12 @@ export const HeroCard: ParentComponent<HeroCardProps> = (props) => {
               data-testid="hero-undock-button"
             >
               <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 10l7-7m0 0l7 7m-7-7v18" />
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M5 10l7-7m0 0l7 7m-7-7v18"
+                />
               </svg>
               <span>Jump</span>
             </button>
@@ -230,9 +235,7 @@ export const HeroCard: ParentComponent<HeroCardProps> = (props) => {
         </div>
 
         {/* Card content */}
-        <div class="pt-2">
-          {props.children}
-        </div>
+        <div class="pt-2">{props.children}</div>
 
         {/* Bottom accent line */}
         <div

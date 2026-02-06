@@ -58,7 +58,7 @@ type Story = StoryObj<typeof InstructionsCard>;
  */
 export const Idle: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     onModelsClick: () => console.log('Models clicked'),
     onOptionsClick: () => console.log('Options clicked'),
     submissionState: 'idle',
@@ -71,7 +71,7 @@ export const Idle: Story = {
  */
 export const WithCustomPlaceholder: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     placeholder: 'Describe what you want the agent to do...',
     submissionState: 'idle',
   },
@@ -83,7 +83,7 @@ export const WithCustomPlaceholder: Story = {
  */
 export const WithInitialText: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     initialText: 'Please refactor the authentication module to use JWT tokens.',
     submissionState: 'idle',
   },
@@ -95,7 +95,7 @@ export const WithInitialText: Story = {
  */
 export const ForkMode: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     isForkMode: true,
     submissionState: 'idle',
     placeholder: 'Enter new instructions to fork from this point...',
@@ -108,7 +108,7 @@ export const ForkMode: Story = {
  */
 export const Submitting: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     submissionState: 'submitting',
   },
 };
@@ -119,7 +119,7 @@ export const Submitting: Story = {
  */
 export const Unconfirmed: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     submissionState: 'unconfirmed',
   },
 };
@@ -130,7 +130,7 @@ export const Unconfirmed: Story = {
  */
 export const Confirmed: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     submissionState: 'confirmed',
   },
 };
@@ -141,7 +141,7 @@ export const Confirmed: Story = {
  */
 export const Processing: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     onStop: () => console.log('Stop clicked'),
     isProcessing: true,
     submissionState: 'idle',
@@ -154,7 +154,7 @@ export const Processing: Story = {
  */
 export const ContextUsageLow: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     contextUsagePercent: 35,
     submissionState: 'idle',
   },
@@ -166,7 +166,7 @@ export const ContextUsageLow: Story = {
  */
 export const ContextUsageMedium: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     contextUsagePercent: 78,
     submissionState: 'idle',
   },
@@ -178,7 +178,7 @@ export const ContextUsageMedium: Story = {
  */
 export const ContextUsageHigh: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     contextUsagePercent: 95,
     submissionState: 'idle',
   },
@@ -190,7 +190,7 @@ export const ContextUsageHigh: Story = {
  */
 export const Disabled: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     disabled: true,
     submissionState: 'idle',
     initialText: 'This input is currently disabled.',
@@ -203,7 +203,7 @@ export const Disabled: Story = {
  */
 export const ForkModeWithContext: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     isForkMode: true,
     contextUsagePercent: 62,
     submissionState: 'idle',
@@ -216,7 +216,7 @@ export const ForkModeWithContext: Story = {
  */
 export const ProcessingWithContext: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     onStop: () => console.log('Stop clicked'),
     isProcessing: true,
     contextUsagePercent: 45,
@@ -230,7 +230,7 @@ export const ProcessingWithContext: Story = {
  */
 export const FullFeatured: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     onStop: () => console.log('Stop clicked'),
     onModelsClick: () => console.log('Models clicked'),
     onOptionsClick: () => console.log('Options clicked'),
@@ -246,7 +246,7 @@ export const FullFeatured: Story = {
  */
 export const LongInitialText: Story = {
   args: {
-    onSubmit: (text) => console.log('Submit:', text),
+    onSubmit: text => console.log('Submit:', text),
     initialText: `Please make the following changes to the codebase:
 
 1. Refactor the authentication module to use JWT tokens

@@ -894,9 +894,7 @@ export class ToolConfigurationVM {
     let onEnable: string[] = [];
     try {
       const toEnable = this.resolveDependencies(toolName);
-      onEnable = Array.from(toEnable).filter(
-        t => t !== toolName && !this._enabledTools.has(t),
-      );
+      onEnable = Array.from(toEnable).filter(t => t !== toolName && !this._enabledTools.has(t));
     } catch {
       // Circular dependency or other error - return empty
     }

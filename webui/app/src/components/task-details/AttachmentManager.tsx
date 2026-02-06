@@ -406,9 +406,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                   <div class="aspect-square bg-gray-900 flex items-center justify-center">
                     <Show
                       when={attachment.type === 'image' && attachment.preview}
-                      fallback={
-                        <div class="text-gray-500">{getTypeIcon(attachment.type)}</div>
-                      }
+                      fallback={<div class="text-gray-500">{getTypeIcon(attachment.type)}</div>}
                     >
                       <img
                         src={attachment.preview ?? undefined}

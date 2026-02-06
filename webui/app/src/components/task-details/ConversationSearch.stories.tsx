@@ -110,7 +110,7 @@ export const OpenNoSearch: Story = {
     isOpen: true,
     messages: sampleMessages,
     onClose: () => console.log('Close clicked'),
-    onResultSelect: (result) => console.log('Result selected:', result),
+    onResultSelect: result => console.log('Result selected:', result),
   },
 };
 
@@ -131,7 +131,7 @@ export const WithResults: Story = {
           isOpen={true}
           messages={sampleMessages}
           onClose={() => console.log('Close clicked')}
-          onResultSelect={(result) => console.log('Result selected:', result)}
+          onResultSelect={result => console.log('Result selected:', result)}
         />
       </div>
     );
@@ -147,8 +147,8 @@ export const WithThreadNavigation: Story = {
     isOpen: true,
     messages: sampleMessages,
     onClose: () => console.log('Close clicked'),
-    onResultSelect: (result) => console.log('Result selected:', result),
-    onThreadJump: (messageId) => console.log('Thread jump:', messageId),
+    onResultSelect: result => console.log('Result selected:', result),
+    onThreadJump: messageId => console.log('Thread jump:', messageId),
   },
 };
 
@@ -161,7 +161,7 @@ export const EmptyMessages: Story = {
     isOpen: true,
     messages: [],
     onClose: () => console.log('Close clicked'),
-    onResultSelect: (result) => console.log('Result selected:', result),
+    onResultSelect: result => console.log('Result selected:', result),
   },
 };
 
@@ -174,6 +174,6 @@ export const Closed: Story = {
     isOpen: false,
     messages: sampleMessages,
     onClose: () => console.log('Close clicked'),
-    onResultSelect: (result) => console.log('Result selected:', result),
+    onResultSelect: result => console.log('Result selected:', result),
   },
 };

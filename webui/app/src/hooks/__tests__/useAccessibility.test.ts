@@ -45,11 +45,11 @@ const mockMatchMedia = vi.fn().mockImplementation((query: string) => ({
   matches: mockMatchMediaValue,
   media: query,
   onchange: null,
-  addListener: vi.fn((listener) => {
+  addListener: vi.fn(listener => {
     mockMatchMediaListeners.push(listener);
   }),
-  removeListener: vi.fn((listener) => {
-    mockMatchMediaListeners = mockMatchMediaListeners.filter((l) => l !== listener);
+  removeListener: vi.fn(listener => {
+    mockMatchMediaListeners = mockMatchMediaListeners.filter(l => l !== listener);
   }),
   addEventListener: vi.fn((event, listener) => {
     if (event === 'change') {
@@ -58,7 +58,7 @@ const mockMatchMedia = vi.fn().mockImplementation((query: string) => ({
   }),
   removeEventListener: vi.fn((event, listener) => {
     if (event === 'change') {
-      mockMatchMediaListeners = mockMatchMediaListeners.filter((l) => l !== listener);
+      mockMatchMediaListeners = mockMatchMediaListeners.filter(l => l !== listener);
     }
   }),
   dispatchEvent: vi.fn(),
@@ -83,20 +83,23 @@ afterEach(() => {
 describe('M13: useReducedMotion Hook', () => {
   it('test_reduced_motion_detects_preference', () => {
     // Verifies reduced motion detection works
-    createRoot((dispose) => {
+    createRoot(dispose => {
       // Set preference to reduced motion
       mockMatchMediaValue = true;
       // Reset mock to pick up new value
-      vi.stubGlobal('matchMedia', mockMatchMedia.mockImplementation((query: string) => ({
-        matches: true,
-        media: query,
-        onchange: null,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
-        dispatchEvent: vi.fn(),
-      })));
+      vi.stubGlobal(
+        'matchMedia',
+        mockMatchMedia.mockImplementation((query: string) => ({
+          matches: true,
+          media: query,
+          onchange: null,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        })),
+      );
 
       const { prefersReducedMotion } = useReducedMotion();
 
@@ -109,18 +112,21 @@ describe('M13: useReducedMotion Hook', () => {
   it('returns false when reduced motion not preferred', () => {
     // Reset mock to return false
     mockMatchMediaValue = false;
-    vi.stubGlobal('matchMedia', mockMatchMedia.mockImplementation((query: string) => ({
-      matches: false,
-      media: query,
-      onchange: null,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      addListener: vi.fn(),
-      removeListener: vi.fn(),
-      dispatchEvent: vi.fn(),
-    })));
+    vi.stubGlobal(
+      'matchMedia',
+      mockMatchMedia.mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    );
 
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { prefersReducedMotion } = useReducedMotion();
 
       expect(prefersReducedMotion()).toBe(false);
@@ -130,7 +136,7 @@ describe('M13: useReducedMotion Hook', () => {
   });
 
   it('queries correct media feature', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       useReducedMotion();
 
       expect(mockMatchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)');
@@ -147,7 +153,7 @@ describe('M13: useReducedMotion Hook', () => {
 describe('M13: useFocusManagement Hook', () => {
   it('test_focus_management_navigates_items', () => {
     // Verifies focus navigation works correctly
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(5);
 
       const config: FocusManagementConfig = {
@@ -194,7 +200,7 @@ describe('M13: useFocusManagement Hook', () => {
   });
 
   it('does not wrap when wrap is false', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(3);
 
       const focus = useFocusManagement({
@@ -223,7 +229,7 @@ describe('M13: useFocusManagement Hook', () => {
   });
 
   it('handles empty item list', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(0);
 
       const focus = useFocusManagement({
@@ -246,7 +252,7 @@ describe('M13: useFocusManagement Hook', () => {
   });
 
   it('isFocused returns correct values', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(3);
 
       const focus = useFocusManagement({
@@ -263,7 +269,7 @@ describe('M13: useFocusManagement Hook', () => {
   });
 
   it('clearFocus sets index to -1', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(3);
 
       const focus = useFocusManagement({
@@ -281,7 +287,7 @@ describe('M13: useFocusManagement Hook', () => {
   });
 
   it('calls onFocusChange callback', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(3);
       const onFocusChange = vi.fn();
 
@@ -305,7 +311,7 @@ describe('M13: useFocusManagement Hook', () => {
   });
 
   it('setFocusedIndex allows direct index setting', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(5);
 
       const focus = useFocusManagement({
@@ -328,7 +334,7 @@ describe('M13: useFocusManagement Hook', () => {
 describe('M13: useKeyboardNavigation Hook', () => {
   it('test_keyboard_navigation_handles_keys', () => {
     // Verifies keyboard events are handled correctly
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const handlers: KeyboardNavigationHandlers = {
         onNext: vi.fn(),
         onPrevious: vi.fn(),
@@ -382,7 +388,7 @@ describe('M13: useKeyboardNavigation Hook', () => {
   });
 
   it('supports custom key mappings', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const handlers: KeyboardNavigationHandlers = {
         onNext: vi.fn(),
         onPrevious: vi.fn(),
@@ -410,7 +416,7 @@ describe('M13: useKeyboardNavigation Hook', () => {
   });
 
   it('ignores unmapped keys', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const handlers: KeyboardNavigationHandlers = {
         onNext: vi.fn(),
       };
@@ -430,7 +436,7 @@ describe('M13: useKeyboardNavigation Hook', () => {
   });
 
   it('handles space key for select', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const handlers: KeyboardNavigationHandlers = {
         onSelect: vi.fn(),
       };
@@ -463,7 +469,7 @@ describe('M13: useScreenReaderAnnouncements Hook', () => {
 
   it('test_screen_reader_announcements_work', () => {
     // Verifies announcements are made correctly
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { announce, currentAnnouncement, currentPoliteness } = useScreenReaderAnnouncements();
 
       // Initially empty
@@ -487,7 +493,7 @@ describe('M13: useScreenReaderAnnouncements Hook', () => {
   });
 
   it('supports assertive announcements', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { announce, currentPoliteness } = useScreenReaderAnnouncements();
 
       announce('Critical error!', 'assertive');
@@ -502,7 +508,7 @@ describe('M13: useScreenReaderAnnouncements Hook', () => {
   });
 
   it('debounces rapid announcements', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { announce, currentAnnouncement } = useScreenReaderAnnouncements({
         debounceMs: 100,
       });
@@ -523,7 +529,7 @@ describe('M13: useScreenReaderAnnouncements Hook', () => {
   });
 
   it('clear removes current announcement', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { announce, clear, currentAnnouncement } = useScreenReaderAnnouncements();
 
       announce('Test message');
@@ -540,7 +546,7 @@ describe('M13: useScreenReaderAnnouncements Hook', () => {
   });
 
   it('uses configured default politeness', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { announce, currentPoliteness } = useScreenReaderAnnouncements({
         politeness: 'assertive',
       });
@@ -575,37 +581,19 @@ describe('M13: ARIA Label Generation Utilities', () => {
     });
 
     it('generates correct label for ran card', () => {
-      const label = generateCardAriaLabel(
-        'ran',
-        'npm test',
-        '10:31:00',
-        2,
-        5,
-      );
+      const label = generateCardAriaLabel('ran', 'npm test', '10:31:00', 2, 5);
 
       expect(label).toBe('Command execution: npm test. 10:31:00. Item 2 of 5.');
     });
 
     it('generates correct label for edited card', () => {
-      const label = generateCardAriaLabel(
-        'edited',
-        'src/main.ts',
-        '10:32:00',
-        3,
-        5,
-      );
+      const label = generateCardAriaLabel('edited', 'src/main.ts', '10:32:00', 3, 5);
 
       expect(label).toBe('File edited: src/main.ts. 10:32:00. Item 3 of 5.');
     });
 
     it('handles unknown card type gracefully', () => {
-      const label = generateCardAriaLabel(
-        'unknown_type',
-        'Some content',
-        '10:33:00',
-        4,
-        5,
-      );
+      const label = generateCardAriaLabel('unknown_type', 'Some content', '10:33:00', 4, 5);
 
       expect(label).toBe('Activity: Some content. 10:33:00. Item 4 of 5.');
     });
@@ -650,7 +638,7 @@ describe('M13: ARIA Label Generation Utilities', () => {
 
 describe('M13: Accessibility Integration Tests', () => {
   it('focus management and keyboard navigation work together', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [itemCount] = createSignal(5);
 
       const focus = useFocusManagement({

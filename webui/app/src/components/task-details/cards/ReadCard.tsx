@@ -198,10 +198,7 @@ function FileEntry(props: { file: ReadFileEntry; index: number }): JSX.Element {
         </div>
 
         {/* Line range */}
-        <div
-          class="text-xs text-gray-500 mt-0.5"
-          data-testid={`read-file-lines-${props.index}`}
-        >
+        <div class="text-xs text-gray-500 mt-0.5" data-testid={`read-file-lines-${props.index}`}>
           {lineRange()}
         </div>
       </div>
@@ -238,7 +235,7 @@ export function ReadCard(props: ReadCardProps): JSX.Element {
 
   // Handle copy - copy all file paths with line ranges
   const handleCopy = () => {
-    const lines = props.files.map((file) => {
+    const lines = props.files.map(file => {
       const range = formatLineRange(file.startLine, file.endLine);
       return `${file.path} (${range})`;
     });
@@ -256,17 +253,12 @@ export function ReadCard(props: ReadCardProps): JSX.Element {
       <div data-testid="read-card-content">
         {/* File list */}
         <div class="space-y-2" data-testid="read-file-list">
-          <For each={props.files}>
-            {(file, index) => <FileEntry file={file} index={index()} />}
-          </For>
+          <For each={props.files}>{(file, index) => <FileEntry file={file} index={index()} />}</For>
         </div>
 
         {/* Empty state */}
         <Show when={props.files.length === 0}>
-          <p
-            class="text-sm text-gray-500 italic py-2"
-            data-testid="read-empty-state"
-          >
+          <p class="text-sm text-gray-500 italic py-2" data-testid="read-empty-state">
             No files read
           </p>
         </Show>

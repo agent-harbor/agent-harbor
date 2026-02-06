@@ -128,7 +128,7 @@ const FORMAT_OPTIONS: FormatOption[] = [
 export function ExportDialog(props: ExportDialogProps): JSX.Element {
   // Create the export ViewModel
   const vm = new ConversationExportVM({
-    onExportComplete: (result) => {
+    onExportComplete: result => {
       if (props.onExportComplete) {
         props.onExportComplete(result.filename);
       }
@@ -145,8 +145,12 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
   const [includeToolExecutions, setIncludeToolExecutions] = createSignal(
     DEFAULT_EXPORT_OPTIONS.includeToolExecutions,
   );
-  const [includeThoughts, setIncludeThoughts] = createSignal(DEFAULT_EXPORT_OPTIONS.includeThoughts);
-  const [includeMetadata, setIncludeMetadata] = createSignal(DEFAULT_EXPORT_OPTIONS.includeMetadata);
+  const [includeThoughts, setIncludeThoughts] = createSignal(
+    DEFAULT_EXPORT_OPTIONS.includeThoughts,
+  );
+  const [includeMetadata, setIncludeMetadata] = createSignal(
+    DEFAULT_EXPORT_OPTIONS.includeMetadata,
+  );
 
   // Track export state
   const [exportState, setExportState] = createSignal<'idle' | 'exporting' | 'completed' | 'error'>(
@@ -235,7 +239,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
           rounded-lg shadow-2xl
           overflow-hidden
         `}
-        onClick={(e) => e.stopPropagation()}
+        onClick={e => e.stopPropagation()}
         data-testid="export-dialog"
       >
         {/* Header */}
@@ -285,7 +289,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
             <label class="block text-sm font-medium text-gray-300 mb-3">Export Format</label>
             <div class="grid grid-cols-3 gap-3">
               <For each={FORMAT_OPTIONS}>
-                {(option) => (
+                {option => (
                   <button
                     onClick={() => handleFormatSelect(option.value)}
                     disabled={exportState() === 'exporting'}
@@ -328,7 +332,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                 <input
                   type="checkbox"
                   checked={includeTimestamps()}
-                  onChange={(e) => setIncludeTimestamps(e.currentTarget.checked)}
+                  onChange={e => setIncludeTimestamps(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
                   class="w-4 h-4 rounded border-gray-600 text-cyan-500 focus:ring-cyan-500 focus:ring-offset-gray-900"
                   data-testid="option-timestamps"
@@ -351,7 +355,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                 <input
                   type="checkbox"
                   checked={includeMetadata()}
-                  onChange={(e) => setIncludeMetadata(e.currentTarget.checked)}
+                  onChange={e => setIncludeMetadata(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
                   class="w-4 h-4 rounded border-gray-600 text-cyan-500 focus:ring-cyan-500 focus:ring-offset-gray-900"
                   data-testid="option-metadata"
@@ -374,7 +378,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                 <input
                   type="checkbox"
                   checked={includeToolExecutions()}
-                  onChange={(e) => setIncludeToolExecutions(e.currentTarget.checked)}
+                  onChange={e => setIncludeToolExecutions(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
                   class="w-4 h-4 rounded border-gray-600 text-cyan-500 focus:ring-cyan-500 focus:ring-offset-gray-900"
                   data-testid="option-tools"
@@ -397,7 +401,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                 <input
                   type="checkbox"
                   checked={includeThoughts()}
-                  onChange={(e) => setIncludeThoughts(e.currentTarget.checked)}
+                  onChange={e => setIncludeThoughts(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
                   class="w-4 h-4 rounded border-gray-600 text-cyan-500 focus:ring-cyan-500 focus:ring-offset-gray-900"
                   data-testid="option-thoughts"
@@ -420,7 +424,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                 <input
                   type="checkbox"
                   checked={includeSystemMessages()}
-                  onChange={(e) => setIncludeSystemMessages(e.currentTarget.checked)}
+                  onChange={e => setIncludeSystemMessages(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
                   class="w-4 h-4 rounded border-gray-600 text-cyan-500 focus:ring-cyan-500 focus:ring-offset-gray-900"
                   data-testid="option-system"

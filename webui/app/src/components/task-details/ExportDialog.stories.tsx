@@ -107,9 +107,10 @@ const largeConversation: ConversationData = {
   messages: Array.from({ length: 50 }, (_, i) => ({
     id: `msg-${i}`,
     role: i % 2 === 0 ? 'user' : 'assistant',
-    content: `This is message ${i + 1} with some content that would typically be longer in a real conversation. `.repeat(
-      3,
-    ),
+    content:
+      `This is message ${i + 1} with some content that would typically be longer in a real conversation. `.repeat(
+        3,
+      ),
     timestamp: new Date(Date.now() - (50 - i) * 60000).toISOString(),
   })),
 };
@@ -133,7 +134,7 @@ export const Default: Story = {
     isOpen: true,
     conversation: sampleConversation,
     onClose: () => console.log('Close clicked'),
-    onExportComplete: (filename) => console.log('Export complete:', filename),
+    onExportComplete: filename => console.log('Export complete:', filename),
   },
 };
 
@@ -146,7 +147,7 @@ export const LargeConversation: Story = {
     isOpen: true,
     conversation: largeConversation,
     onClose: () => console.log('Close clicked'),
-    onExportComplete: (filename) => console.log('Export complete:', filename),
+    onExportComplete: filename => console.log('Export complete:', filename),
   },
 };
 
@@ -159,7 +160,7 @@ export const EmptyConversation: Story = {
     isOpen: true,
     conversation: emptyConversation,
     onClose: () => console.log('Close clicked'),
-    onExportComplete: (filename) => console.log('Export complete:', filename),
+    onExportComplete: filename => console.log('Export complete:', filename),
   },
 };
 
@@ -175,7 +176,7 @@ export const NoTitle: Story = {
       title: '',
     },
     onClose: () => console.log('Close clicked'),
-    onExportComplete: (filename) => console.log('Export complete:', filename),
+    onExportComplete: filename => console.log('Export complete:', filename),
   },
 };
 
@@ -188,6 +189,6 @@ export const Closed: Story = {
     isOpen: false,
     conversation: sampleConversation,
     onClose: () => console.log('Close clicked'),
-    onExportComplete: (filename) => console.log('Export complete:', filename),
+    onExportComplete: filename => console.log('Export complete:', filename),
   },
 };

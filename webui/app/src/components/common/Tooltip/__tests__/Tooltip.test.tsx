@@ -124,7 +124,7 @@ describe('M14: Tooltip Component Tests', () => {
       await fireEvent.mouseEnter(trigger);
 
       // Wait a bit to ensure tooltip would have appeared if not disabled
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await new Promise(resolve => setTimeout(resolve, 100));
 
       expect(screen.queryByTestId('tooltip-popup')).toBeFalsy();
     });
