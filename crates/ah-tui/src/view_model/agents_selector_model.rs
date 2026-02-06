@@ -3762,6 +3762,47 @@ pub struct ViewModel {
 }
 
 impl ViewModel {
+    fn normalize_model_id_for_launch(model_id: &str) -> &str {
+        let trimmed = model_id.trim();
+        let normalized = trimmed.strip_prefix("openai/").unwrap_or(trimmed);
+
+        let Some((base, suffix)) = normalized.split_once('/') else {
+            return normalized;
+        };
+
+        // Codex ACP and other OpenAI clients may advertise reasoning-effort variants via
+        // a slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions
+        // reject these model ids, so we normalize to the base id.
+        if base.starts_with("gpt-")
+            && matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh")
+        {
+            return base;
+        }
+
+        normalized
+    }
+
+    fn sanitize_default_agents_for_draft(mut agents: Vec<AgentChoice>) -> Vec<AgentChoice> {
+        let Some(primary) = agents.first() else {
+            return agents;
+        };
+
+        // Arena mode is opt-in for the draft card. If the user configured multiple default
+        // agents across providers, keep only the primary provider so the dashboard doesn't
+        // implicitly start in arena mode.
+        let primary_software = primary.agent.software;
+        agents.retain(|candidate| candidate.agent.software == primary_software);
+
+        for agent in &mut agents {
+            let normalized = Self::normalize_model_id_for_launch(&agent.model).to_string();
+            if normalized != agent.model {
+                agent.model = normalized;
+            }
+        }
+
+        agents
+    }
+
     /// Create a new ViewModel with service dependencies and start background loading
     /// Create a new ViewModel without background loading (for tests)
     #[allow(clippy::too_many_arguments)] // Public constructor: high fan-in of core enumerators; grouping would obscure dependency semantics.
@@ -3892,7 +3933,8 @@ impl ViewModel {
         let initial_card_focus = CardFocusElement::TaskDescription; // Initially focus the text area within the card
 
         // Create initial draft card
-        let default_agents = settings.default_agents.clone().unwrap_or_else(|| {
+        let default_agents = Self::sanitize_default_agents_for_draft(
+            settings.default_agents.clone().unwrap_or_else(|| {
             vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Codex,
@@ -3904,7 +3946,8 @@ impl ViewModel {
                 display_name: Some("GPT-5.2 Codex".to_string()),
                 acp_stdio_launch_command: None,
             }]
-        });
+            }),
+        );
         let draft_cards = vec![Self::create_draft_task_internal(
             Arc::clone(&workspace_files),
             Arc::clone(&workspace_workflows),
@@ -8566,9 +8609,12 @@ impl ViewModel {
                 self.focus_element = new_focus;
             }
             MouseAction::OpenTaskWindow(task_index) => {
-                self.close_autocomplete_if_leaving_textarea(DashboardFocusState::ExistingTask(
-                    task_index,
-                ));
+                // Mirror SelectCard semantics so returning to the dashboard keeps the task selected.
+                self.selected_card = task_index.saturating_add(1);
+                self.task_list_follow_focus = false;
+                let new_focus = DashboardFocusState::ExistingTask(task_index);
+                self.close_autocomplete_if_leaving_textarea(new_focus);
+                self.focus_element = new_focus;
                 let task_id = self
                     .task_cards
                     .get(task_index)

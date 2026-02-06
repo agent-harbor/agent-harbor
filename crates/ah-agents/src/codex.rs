@@ -17,6 +17,26 @@ use tokio::fs;
 use tokio::process::{Child, Command};
 use tracing::{debug, error, info, warn};
 
+fn normalize_model_id_for_launch(model_id: &str) -> &str {
+    let trimmed = model_id.trim();
+    let normalized = trimmed.strip_prefix("openai/").unwrap_or(trimmed);
+
+    let Some((base, suffix)) = normalized.split_once('/') else {
+        return normalized;
+    };
+
+    // Codex ACP and other OpenAI clients may advertise reasoning-effort variants via
+    // a slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions
+    // reject these model ids, so we normalize to the base id at launch time.
+    if base.starts_with("gpt-")
+        && matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh")
+    {
+        return base;
+    }
+
+    normalized
+}
+
 /// Credential paths for Codex CLI and codex-acp.
 /// These paths are relative to the HOME directory.
 pub fn credential_paths() -> Vec<PathBuf> {
@@ -109,26 +129,17 @@ impl CodexAgent {
         }
     }
 
-    async fn auth_uses_chatgpt_oauth(home_dir: &Path) -> bool {
-        let auth_json = match Self::read_auth_from_home(home_dir).await {
-            Ok(content) => content,
-            Err(_) => {
-                // Fall back to the user's real HOME. This covers cases where the session
-                // home does not have auth copied yet (e.g. copy_credentials=false).
-                if let Some(system_home) = dirs::home_dir() {
-                    Self::read_auth_from_home(&system_home).await.ok().unwrap_or_default()
-                } else {
-                    return false;
-                }
-            }
-        };
+    fn auth_json_extract_tokens(parsed: &serde_json::Value) -> Option<(&str, &str)> {
+        if let Some(oauth) = parsed.get("oauth") {
+            let access_token = oauth.get("access_token").and_then(|v| v.as_str())?;
+            let id_token = oauth.get("id_token").and_then(|v| v.as_str())?;
+            return Some((access_token, id_token));
+        }
 
-        let parsed = match serde_json::from_str::<serde_json::Value>(&auth_json) {
-            Ok(value) => value,
-            Err(_) => return false,
-        };
-
-        parsed.get("oauth").is_some()
+        let tokens = parsed.get("tokens")?;
+        let access_token = tokens.get("access_token").and_then(|v| v.as_str())?;
+        let id_token = tokens.get("id_token").and_then(|v| v.as_str())?;
+        Some((access_token, id_token))
     }
 
     /// Read the Codex auth file from a provided HOME directory.
@@ -416,10 +427,8 @@ impl CodexAgent {
             if auth_path.exists() {
                 if let Ok(content) = std::fs::read_to_string(&auth_path) {
                     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                        if let Some(oauth) = json.get("oauth") {
-                            if oauth.get("access_token").is_some() {
-                                return "OAuth Token Exchange from Codex auth file".to_string();
-                            }
+                        if Self::auth_json_extract_tokens(&json).is_some() {
+                            return "OAuth Token Exchange from Codex auth file".to_string();
                         }
                     }
                 }
@@ -558,6 +567,10 @@ impl AgentExecutor for CodexAgent {
 
         // Set CODEX_HOME directory (already prepared by prepare_session_codex_home above)
         cmd.env("CODEX_HOME", &codex_home);
+        // Ensure Codex reads config from the session home rather than inheriting
+        // potentially incompatible settings from the user's global home.
+        cmd.env("HOME", &config.home_dir);
+        cmd.env("USERPROFILE", &config.home_dir);
 
         // Set current directory
         cmd.current_dir(&config.working_dir);
@@ -608,35 +621,23 @@ impl AgentExecutor for CodexAgent {
         }
 
         // Add model specification
-        let mut model = config.model.as_deref().unwrap_or("gpt-5.1-codex");
+        let mut model = config.model.as_deref().unwrap_or("gpt-5.2-codex");
         model = model.strip_prefix("openai/").unwrap_or(model);
         model = match model {
             // Back-compat: older Agent Harbor versions used this alias. Newer Codex
             // backends may resolve it to unsupported variants for ChatGPT auth.
-            "gpt-5-codex" => "gpt-5.1-codex",
+            "gpt-5-codex" => "gpt-5.2-codex",
             other => other,
         };
 
-        // Codex ACP probing returns model ids with an effort suffix (e.g. `.../high`).
-        // Those model ids are rejected when using Codex via a ChatGPT OAuth login.
-        let has_api_key_env_override = config.env_vars.iter().any(|(key, value)| {
-            matches!(key.as_str(), "OPENAI_API_KEY" | "CODEX_API_KEY" | "OPENAI_API_KEY_FILE")
-                && !value.trim().is_empty()
-        });
-
-        if config.api_key.is_none()
-            && !has_api_key_env_override
-            && Self::auth_uses_chatgpt_oauth(&config.home_dir).await
-        {
-            if let Some((base, effort)) = model.split_once('/') {
-                warn!(
-                    requested_model = model,
-                    normalized_model = base,
-                    effort = effort,
-                    "ChatGPT OAuth does not support effort-suffixed Codex model ids; stripping suffix"
-                );
-                model = base;
-            }
+        let normalized_model = normalize_model_id_for_launch(model);
+        if normalized_model != model {
+            warn!(
+                requested_model = model,
+                normalized_model = normalized_model,
+                "Normalizing Codex model id before launch"
+            );
+            model = normalized_model;
         }
         cmd.arg("--model");
         cmd.arg(model);
@@ -731,11 +732,9 @@ impl AgentExecutor for CodexAgent {
                     match serde_json::from_str::<serde_json::Value>(&content) {
                         Ok(json) => {
                             // Try to extract OAuth tokens from the auth file
-                            if let Some(oauth) = json.get("oauth") {
-                                if let (Some(_access_token), Some(id_token)) = (
-                                    oauth.get("access_token").and_then(|v| v.as_str()),
-                                    oauth.get("id_token").and_then(|v| v.as_str()),
-                                ) {
+                            if let Some((_access_token, id_token)) =
+                                Self::auth_json_extract_tokens(&json)
+                            {
                                     debug!(
                                         "Found OAuth credentials in Codex auth file, attempting token exchange"
                                     );
@@ -750,10 +749,6 @@ impl AgentExecutor for CodexAgent {
                                     debug!("OAuth credentials missing required tokens");
                                     Ok(None)
                                 }
-                            } else {
-                                debug!("No OAuth section found in Codex auth file");
-                                Ok(None)
-                            }
                         }
                         Err(e) => {
                             warn!("Failed to parse Codex auth file: {}", e);
@@ -891,6 +886,64 @@ mod tests {
             api_key: None,
             api_server: None,
             model: Some("gpt-5.2-codex/high".to_string()),
+            interactive: false,
+            output_config: AgentOutputConfig::default(),
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers: vec![],
+            acp_binary: None,
+            acp_stdio_command: None,
+            task_manager_socket: None,
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+
+        let model_flag_idx = args
+            .iter()
+            .position(|arg| arg == "--model")
+            .expect("--model should be present");
+        assert_eq!(args[model_flag_idx + 1], "gpt-5.2-codex");
+    }
+
+    /// Verifies effort-suffixed model ids are stripped when Codex auth.json uses the
+    /// modern `tokens` format (used by ChatGPT OAuth-based Codex sessions).
+    #[tokio::test]
+    async fn test_prepare_launch_strips_effort_suffix_for_chatgpt_tokens_format() {
+        use tempfile::TempDir;
+
+        let _openai_guard = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_guard = EnvVarGuard::remove("CODEX_API_KEY");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let codex_dir = temp_home.path().join(".codex");
+        tokio::fs::create_dir_all(&codex_dir).await.unwrap();
+        tokio::fs::write(
+            codex_dir.join("auth.json"),
+            r#"{"tokens":{"access_token":"test","id_token":"test","refresh_token":"test"}}"#,
+        )
+        .await
+        .unwrap();
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: None,
+            api_server: None,
+            model: Some("gpt-5.2-codex/xhigh".to_string()),
             interactive: false,
             output_config: AgentOutputConfig::default(),
             unrestricted: false,
