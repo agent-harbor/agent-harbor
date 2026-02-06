@@ -8,6 +8,26 @@ use ah_domain_types::{
 use ah_mux_core::SplitMode;
 use serde::{Deserialize, Serialize};
 
+fn normalize_model_id_for_launch(model_id: &str) -> &str {
+    let trimmed = model_id.trim();
+    let normalized = trimmed.strip_prefix("openai/").unwrap_or(trimmed);
+
+    let Some((base, suffix)) = normalized.split_once('/') else {
+        return normalized;
+    };
+
+    // Codex ACP and other OpenAI clients may advertise reasoning-effort variants via
+    // a slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions
+    // reject these model ids, so we normalize to the base id.
+    if base.starts_with("gpt-")
+        && matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh")
+    {
+        return base;
+    }
+
+    normalized
+}
+
 /// Font style for displaying symbols and icons
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub enum FontStyle {
@@ -1911,7 +1931,14 @@ impl Settings {
                 serde_json::from_value::<Vec<AgentChoice>>(default_agents_config.clone())
             {
                 if !agents.is_empty() {
-                    settings.default_agents = Some(agents);
+                    let mut normalized_agents = agents;
+                    for agent in &mut normalized_agents {
+                        let normalized = normalize_model_id_for_launch(&agent.model).to_string();
+                        if normalized != agent.model {
+                            agent.model = normalized;
+                        }
+                    }
+                    settings.default_agents = Some(normalized_agents);
                 }
             }
         }
