@@ -1109,6 +1109,8 @@ fn render_card(
     control_focus: Option<ControlFocus>,
     hits: Option<&mut HitTestRegistry<AgentSessionMouseAction>>,
     index: Option<usize>,
+    is_search_match: bool,
+    is_current_search_match: bool,
 ) {
     // Update the card's control focus
     let mut card = data;
@@ -1116,7 +1118,19 @@ fn render_card(
 
     // Create themed version for rendering
     let mut render_theme = theme.clone();
-    render_theme.border = if hero {
+
+    // Determine border color with search highlighting priority:
+    // 1. Current search match gets brightest highlight
+    // 2. Other search matches get regular highlight
+    // 3. Hero card gets accent color
+    // 4. Selected card gets focused border
+    // 5. Dimmed cards get dim border
+    // 6. Normal cards get regular border
+    render_theme.border = if is_current_search_match {
+        theme.search_current_match_bg // Use the highlight color for border
+    } else if is_search_match {
+        theme.search_match_bg // Use the search match color for border
+    } else if hero {
         theme.accent
     } else if selected {
         theme.border_focused
@@ -1186,6 +1200,66 @@ fn render_task_entry_card(
 ) -> DraftCardLayout {
     draft_card::render_draft_card(frame, area, vm.task_entry(), theme, is_selected)
 }
+
+/// Renders the search footer overlay when search mode is active.
+///
+/// Per the PRD (lines 317-324):
+/// - Temporarily replaces the status bar (footer) content with the incremental search input box
+/// - Shows the current search query with a "/" prefix
+/// - Shows match count (e.g., "1/5" for match 1 of 5)
+/// - Footer help aligned to the right: "/ Next • ? Prev • Enter Select • Esc Cancel"
+fn render_search_footer(
+    frame: &mut Frame,
+    area: Rect,
+    vm: &AgentSessionViewModel,
+    theme: &Theme,
+) {
+    let footer_width = area.width as usize;
+
+    // Build the search input display
+    let query = vm.search_query().unwrap_or("");
+    let search_input = format!("/{}", query);
+
+    // Build match count display
+    let match_count = vm.search_matches().len();
+    let match_display = if match_count > 0 {
+        let current_match = vm.search_cursor().map(|c| c + 1).unwrap_or(0);
+        format!(" ({}/{})", current_match, match_count)
+    } else if !query.is_empty() {
+        " (no matches)".to_string()
+    } else {
+        String::new()
+    };
+
+    // Help text aligned to the right
+    // Using key binding hints per PRD: "Next • Prev • Select • Cancel"
+    let help_text = "/ Next  ?  Prev  Enter Select  Esc Cancel";
+
+    let search_display = format!("{}{}", search_input, match_display);
+    let left_width = width_of(&search_display);
+    let help_width = width_of(help_text);
+    let spacer = footer_width
+        .saturating_sub(left_width + help_width + (2 * CONTENT_MARGIN_X as usize) + 2);
+
+    let line = Line::from(vec![
+        Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
+        // Search input with primary background (like an input field)
+        Span::styled(
+            search_input,
+            Style::default().fg(theme.bg).bg(theme.primary),
+        ),
+        // Match count in muted color
+        Span::styled(match_display, Style::default().fg(theme.muted)),
+        Span::raw(" ".repeat(spacer.max(1))),
+        // Help text in muted color
+        Span::styled(help_text, Style::default().fg(theme.muted)),
+        Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
+    ]);
+
+    let footer = Paragraph::new(line).style(Style::default().bg(theme.bg));
+    frame.render_widget(footer, area);
+}
+
 #[allow(clippy::needless_option_as_deref)]
 pub fn render_agent_session(
     frame: &mut Frame,
@@ -1336,6 +1410,8 @@ pub fn render_agent_session(
             },
             hits.as_deref_mut(),
             Some(idx),
+            vm.is_search_match(idx),
+            vm.is_current_search_match(idx),
         );
         card_positions.push((idx, card_area));
         y = y.saturating_add(height + 1);
@@ -1373,6 +1449,8 @@ pub fn render_agent_session(
             },
             hits.as_deref_mut(),
             Some(hero_idx),
+            vm.is_search_match(hero_idx),
+            vm.is_current_search_match(hero_idx),
         );
         card_positions.push((hero_idx, hero_center));
     }
@@ -1449,26 +1527,31 @@ pub fn render_agent_session(
     }
 
     // Footer with left/right segments
+    // When search is active, show search input box instead of normal footer
     let footer_area = layout[4];
-    let footer_width = footer_area.width as usize;
-    let left_text = "Alt+↑↓ Select Card   Ctrl+↑↓ Fork";
-    let context_pct = vm.context_percent();
-    let right_text = format!("Target: main   Context: {context_pct}%");
-    let left_width = width_of(left_text);
-    let right_width = width_of(&right_text);
-    let spacer = footer_width.saturating_sub(left_width + right_width + 1);
-    let line = Line::from(vec![
-        Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
-        Span::styled(left_text, Style::default().fg(theme.muted)),
-        Span::raw(" ".repeat(spacer.max(1))),
-        Span::styled(
-            right_text,
-            Style::default().fg(context_color(context_pct, theme)),
-        ),
-        Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
-    ]);
-    let footer = Paragraph::new(line).style(Style::default().bg(theme.bg));
-    frame.render_widget(footer, footer_area);
+    if vm.search_active() {
+        render_search_footer(frame, footer_area, vm, theme);
+    } else {
+        let footer_width = footer_area.width as usize;
+        let left_text = "Alt+↑↓ Select Card   Ctrl+↑↓ Fork";
+        let context_pct = vm.context_percent();
+        let right_text = format!("Target: main   Context: {context_pct}%");
+        let left_width = width_of(left_text);
+        let right_width = width_of(&right_text);
+        let spacer = footer_width.saturating_sub(left_width + right_width + 1);
+        let line = Line::from(vec![
+            Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
+            Span::styled(left_text, Style::default().fg(theme.muted)),
+            Span::raw(" ".repeat(spacer.max(1))),
+            Span::styled(
+                right_text,
+                Style::default().fg(context_color(context_pct, theme)),
+            ),
+            Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
+        ]);
+        let footer = Paragraph::new(line).style(Style::default().bg(theme.bg));
+        frame.render_widget(footer, footer_area);
+    }
 
     // Output modal overlay (dim background + centered panel)
     if let Some(modal) = vm.output_modal() {
@@ -1672,6 +1755,8 @@ mod tests {
                     None,
                     None,
                     Some(0),
+                    false, // is_search_match
+                    false, // is_current_search_match
                 );
             })
             .unwrap();
