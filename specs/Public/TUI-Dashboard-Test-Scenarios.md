@@ -184,6 +184,8 @@ Legend:
   Test: `open_task_window_keeps_arena_unzoomed_so_both_panes_stay_visible` (`crates/ah-tui/tests/prd_input_tests.rs`)
 - `DS-083` tmux task windows keep a consistent background style so blank rows do not render darker than text rows. `AUTO-PASS`  
   Test: `tmux_multi_session_launch_uses_dedicated_task_window` (`crates/ah-core/src/local_task_manager.rs`)
+- `DS-084` Shared tmux task windows also keep consistent background style across repeated single-task launches. `AUTO-PASS`  
+  Test: `tmux_repeated_single_launches_succeed_without_arena` (`crates/ah-core/src/local_task_manager.rs`)
 
 ## H) Cross-Provider Auth and Live Reliability
 

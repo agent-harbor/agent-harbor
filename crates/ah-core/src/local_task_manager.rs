@@ -3582,6 +3582,40 @@ mod tests {
     #[tokio::test]
     async fn tmux_repeated_single_launches_succeed_without_arena() {
         let mut log = TestLog::new("tmux_repeated_single_launches_succeed_without_arena");
+        #[cfg(unix)]
+        let (fake_tmux_log, _path_guard, _fake_tmux_dir) = {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut fake_tmux_dir = std::env::temp_dir();
+            let timestamp = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("valid time")
+                .as_nanos();
+            fake_tmux_dir.push(format!(
+                "ah-core-fake-tmux-repeat-{}-{}",
+                std::process::id(),
+                timestamp
+            ));
+            std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
+            let fake_tmux_log = fake_tmux_dir.join("tmux.log");
+            let fake_tmux_bin = fake_tmux_dir.join("tmux");
+            let fake_tmux_script = format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+                fake_tmux_log.display()
+            );
+            std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
+            let mut perms = std::fs::metadata(&fake_tmux_bin)
+                .expect("fake tmux metadata")
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
+
+            let existing_path = std::env::var("PATH").unwrap_or_default();
+            let path_with_fake_tmux = format!("{}:{existing_path}", fake_tmux_dir.display());
+            let path_guard = EnvVarGuard::new("PATH", Some(&path_with_fake_tmux));
+
+            (fake_tmux_log, path_guard, fake_tmux_dir)
+        };
 
         #[derive(Clone, Debug, Default)]
         struct State {
@@ -3773,6 +3807,22 @@ mod tests {
                 .all(|target| !target.contains('.')),
             "single launches should split by window target (not pane target) to avoid stale-pane every-second failures"
         );
+
+        #[cfg(unix)]
+        {
+            let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+            let _ = writeln!(log.file, "tmux log:\n{tmux_log}");
+            assert!(
+                tmux_log.contains("set-window-option -t sess:1 window-style bg=colour238"),
+                "expected shared task window style to be set (tmux log: {})",
+                fake_tmux_log.display()
+            );
+            assert!(
+                tmux_log.contains("set-window-option -t sess:1 window-active-style bg=colour238"),
+                "expected shared task active style to be set (tmux log: {})",
+                fake_tmux_log.display()
+            );
+        }
     }
 
     #[tokio::test]
