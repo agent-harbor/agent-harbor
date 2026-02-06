@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make the TUI dashboard a reliable daily-driver for cycling between 3-4 long-horizon tasks across repos with clear readiness/completion cues, robust selectors, safe defaults, and clean tmux lifecycle behavior.
-  :related_specs: [[file:TUI-Dashboard-MVP.md][TUI-Dashboard-MVP.md]], [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Task-Entry-TUI-PRD.md][Task-Entry-TUI-PRD.md]], [[file:TUI-Keyboard-Shortcuts.md][TUI-Keyboard-Shortcuts.md]], [[file:Testing-TUI-with-Ratatui-TestBackend.md][Testing-TUI-with-Ratatui-TestBackend.md]]
+  :related_specs: [[file:TUI-Dashboard-MVP.md][TUI-Dashboard-MVP.md]], [[file:TUI-Dashboard-Test-Scenarios.md][TUI-Dashboard-Test-Scenarios.md]], [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Task-Entry-TUI-PRD.md][Task-Entry-TUI-PRD.md]], [[file:TUI-Keyboard-Shortcuts.md][TUI-Keyboard-Shortcuts.md]], [[file:Testing-TUI-with-Ratatui-TestBackend.md][Testing-TUI-with-Ratatui-TestBackend.md]]
   :END:
 
   This status file tracks UX hardening work for =ah-tui= dashboard behavior.
