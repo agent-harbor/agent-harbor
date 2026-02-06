@@ -1,50 +1,31 @@
-# Copyright 2026 Schelling Point Labs Inc
-# SPDX-License-Identifier: AGPL-3.0-only
-# cspell:ignore georgizlatarev workspacebench wsbench WSBENCH deleteq
-
 checkpoint:
-  id: '2026-02-16-workspacebench-pr-benchmarks-and-handoff'
-  created_at: '2026-02-16'
-  git:
-    branch: 'workspacebench-latest'
-    head_commit: 'd10ef6db4d4f18208e66cbfaee95b686bf01d4cf'
-    dirty_worktree: true
-
-objective: >-
-  Finalize WorkspaceBench PR with refreshed benchmark evidence for both
-  rust-test-dominated and live-agent-dominated workloads.
-
-artifacts:
-  - path: '.checkpoint/STATUS.md'
-    kind: 'status'
-    reason: 'Current benchmark state and validation summary'
-  - path: '.checkpoint/HANDOFF.md'
-    kind: 'handoff'
-    reason: 'PR-focused benchmark + code-change handoff summary'
-  - path: '.checkpoint/MANIFEST.yml'
-    kind: 'manifest'
-    reason: 'Index of key artifacts and commands'
-
-  - path: '/AH_test_zfs/test_dataset/wsbench-pr-rust-5x-fast-0p001-20260216-154814'
-    kind: 'benchmark-run'
-    reason: 'Rust-test-dominated 5x trial corpus'
-  - path: '/AH_test_zfs/test_dataset/wsbench-pr-rust-5x-fast-0p001-20260216-154814/summary-5trials.txt'
-    kind: 'benchmark-summary'
-    reason: 'Rust 5x aggregated medians'
-  - path: '/AH_test_zfs/test_dataset/wsbench-pr-live-codex-only-5x-20260216-161533'
-    kind: 'benchmark-run'
-    reason: 'Live Codex-only 5x trial corpus'
-  - path: '/AH_test_zfs/test_dataset/wsbench-pr-live-codex-only-5x-20260216-161533/summary-5trials.txt'
-    kind: 'benchmark-summary'
-    reason: 'Live Codex-only 5x aggregated medians'
+  date: "2026-02-06"
+  repo: "agent-harbor-2"
+  branch: "tui-linux-dashboard"
 
 commands:
   reproduce:
-    - 'cd /home/georgizlatarev/code/repos/agent-harbor-3'
-    - 'AGENTFS_FUSE_AUTOMOUNT=0 just start-ah-fs-snapshots-daemon'
-    - 'WSBENCH_INSTANCES=5 WSBENCH_PRIME_FRACTION=0.001 just wsbench-zfs-rust-cow'
-    - 'WSBENCH_LLM_AGENT=codex WSBENCH_LLM_MODEL=gpt-5 WSBENCH_INSTANCES=10 WSBENCH_SKIP_AGENT_SMOKE=1 just wsbench-zfs-real-llm-agent'
-  validate:
-    - 'just lint-rust'
-    - 'just test-rust'
-    - 'prek run'
+    - "just test-rust-single agentfs_orphan_cleanup_on_restart"
+  verify_full:
+    - "just test-rust"
+    - "just lint-rust"
+    - "prek run"
+
+artifacts:
+  - path: "specs/Public/TUI-Dashboard-UX.status.org"
+    why: "Current progress tracker + blockers + verification matrix"
+  - path: "specs/Public/TUI-Dashboard-MVP.md"
+    why: "MVP spec for the daily-driver dashboard workflow"
+  - path: "logs/agentfs-sandbox-20260206-061256/daemon-restart.log"
+    why: "Shows daemon restart + mount request failing with readiness timeout"
+  - path: "logs/agentfs-sandbox-20260206-061256/auto-mount.log"
+    why: "Prereq status for AgentFS mount detection (may be stale after failure)"
+  - path: "/run/agentfs-fuse-runtime/agentfs-fuse-host.log"
+    why: "Root-owned runtime log; contains fusermount3 allow_other/user_allow_other errors"
+  - path: "/etc/fuse.conf"
+    why: "System-level config; `user_allow_other` currently commented out"
+  - path: "crates/ah-fs-snapshots-daemon/src/fuse_manager.rs"
+    why: "Mount supervisor logic; likely where allow_other is applied"
+  - path: "scripts/start-ah-fs-snapshots-daemon.sh"
+    why: "Restart harness/script; currently references macOS-style log directory on Linux"
+
