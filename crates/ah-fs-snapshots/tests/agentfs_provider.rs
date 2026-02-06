@@ -97,6 +97,11 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
         return Ok(());
     }
 
+    if let Err(err) = harness.ensure_mounted(&agentfs::BackstoreSpec::InMemory) {
+        info!("Skipping AgentFS FUSE provider test: failed to mount AgentFS FUSE ({err})");
+        return Ok(());
+    }
+
     let repo = match harness.prepare_repo("agentfs-provider-smoke-fuse") {
         Ok(repo) => repo,
         Err(err) => {

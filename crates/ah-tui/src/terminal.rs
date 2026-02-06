@@ -200,6 +200,28 @@ pub fn cleanup_terminal_now() {
     cleanup_terminal();
 }
 
+/// Enable or disable mouse capture at runtime.
+///
+/// This is primarily used to temporarily relinquish mouse events back to tmux so users can
+/// scroll/enter copy-mode and select text without the dashboard intercepting mouse input.
+pub fn set_mouse_capture_enabled(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut stdout = io::stdout();
+
+    if enabled {
+        stdout.execute(EnableMouseCapture)?;
+        MOUSE_CAPTURE_ENABLED.store(true, Ordering::SeqCst);
+    } else {
+        stdout.execute(DisableMouseCapture)?;
+        MOUSE_CAPTURE_ENABLED.store(false, Ordering::SeqCst);
+    }
+
+    Ok(())
+}
+
+pub fn mouse_capture_enabled() -> bool {
+    MOUSE_CAPTURE_ENABLED.load(Ordering::SeqCst)
+}
+
 pub fn key_event_to_bytes(key: &crossterm::event::KeyEvent) -> Option<Vec<u8>> {
     key_event_to_bytes_with_features(key, false)
 }

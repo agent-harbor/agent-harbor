@@ -1178,27 +1178,52 @@ pub fn get_log_directory() -> std::path::PathBuf {
         return path;
     }
 
-    // Create component-specific log path in user's home directory (even when running as root)
-    let user_home = if let Ok(sudo_user) = std::env::var("SUDO_USER") {
-        // When run with sudo, try to get the original user's home directory
-        std::env::var(format!("HOME_{}", sudo_user)).unwrap_or_else(|_| {
-            // Fallback: construct path assuming standard macOS home directory location
-            format!("/Users/{}", sudo_user)
-        })
-    } else {
-        // Not run with sudo, use current user's home
-        std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string())
-    };
+    let user_home = resolve_user_home();
+    let mut log_dir = user_home;
 
-    let mut log_dir = std::path::PathBuf::from(user_home);
-    log_dir.push("Library");
-    log_dir.push("Logs");
-    log_dir.push("agent-harbor");
+    #[cfg(target_os = "macos")]
+    {
+        log_dir.push("Library");
+        log_dir.push("Logs");
+        log_dir.push("agent-harbor");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if log_dir.as_os_str().is_empty() {
+            log_dir = std::path::PathBuf::from("/tmp");
+        }
+        log_dir.push(".local");
+        log_dir.push("state");
+        log_dir.push("agent-harbor");
+    }
 
     // Ensure the directory exists
     std::fs::create_dir_all(&log_dir).ok();
 
     log_dir
+}
+
+fn resolve_user_home() -> std::path::PathBuf {
+    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+        if let Ok(home_override) = std::env::var(format!("HOME_{}", sudo_user)) {
+            return std::path::PathBuf::from(home_override);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            return std::path::PathBuf::from(format!("/Users/{sudo_user}"));
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            return std::path::PathBuf::from(format!("/home/{sudo_user}"));
+        }
+    }
+
+    std::env::var("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
 }
 
 #[cfg(all(test, target_os = "macos"))]

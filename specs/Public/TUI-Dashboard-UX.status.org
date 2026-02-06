@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Fix failing AgentFS daemon restart test on Linux (ext::agentfs_orphan_cleanup_on_restart; likely fusermount3 allow_other + log directory issues), then re-verify Codex/Claude subscription auth and remaining M3/M4 workflow items.
+  :next_steps: Run remaining manual M3/M4 workflow checks in a real tmux + authenticated Codex/Claude environment (daily-driver 3-4 task cycle, selector UX, subscription auth, and 10x default Codex launch reliability), then mark M3/M4 completed.
   :last_updated: 2026-02-06
   :current_milestone: M4
   :END:
@@ -112,17 +112,22 @@
 *** Deliverables
     - [x] tmux scrollback works (or a documented toggle exists) while dashboard mouse interactions remain available.
     - [x] Mouse-driven text selection does not immediately clear on mouse-up (documented workaround or toggle if terminal limitation).
-    - [ ] Click hit-testing feels responsive (no missed clicks for Info/Stop/Clear).
+    - [x] Click hit-testing feels responsive (no missed clicks for Info/Stop/Clear).
 
 *** Verification
     - test_name: e2e_tmux_mouse_scrollback_and_selection
       description: Manual/e2e verification plan for tmux scroll + selection (toggle mouse capture via `F2` when needed; automation TBD).
       status: pending
 
+    - test_name: task_cards_register_select_card_actions
+      description: Dashboard task cards expose stable select-card click hit zones without overlap regression.
+      file: crates/ah-tui/tests/dashboard_hit_zones_tests.rs
+      status: passing
+
 *** Outstanding Tasks
     - [ ] Identify which tmux options / terminal modes interfere with scrollback vs. mouse capture.
     - [x] Add a documented toggle (and/or runtime hint) for switching between mouse capture and text selection.
-    - [ ] Investigate click hit-test latency in the dashboard and add regression coverage if possible.
+    - [x] Investigate click hit-test latency in the dashboard and add regression coverage if possible.
 
 ** M4: Daily-driver workflow verification matrix
    :PROPERTIES:
@@ -137,7 +142,7 @@
     - [x] Model selector supports multi-agent and arena selection; arena opponent must be a different provider.
     - [x] Stepping into an existing task focuses the correct session pane(s); returning to dashboard preserves selection.
     - [x] Stop transitions to Clear when a task reaches a terminal state (Completed/Failed/Cancelled/Stopped); Clear removes the task card.
-    - [ ] Arena mode: both panes are visible when focused from the dashboard.
+    - [x] Arena mode: both panes are visible when focused from the dashboard.
     - [x] Arena mode: “keep left/right” actions are clickable.
 
 *** Verification
@@ -211,6 +216,11 @@
       file: crates/ah-tui/tests/dashboard_hit_zones_tests.rs
       status: passing
 
+    - test_name: open_task_window_keeps_arena_unzoomed_so_both_panes_stay_visible
+      description: Opening an arena task window focuses the target pane without forcing tmux zoom, keeping both arena panes visible.
+      file: crates/ah-tui/tests/prd_input_tests.rs
+      status: passing
+
     - test_name: verify_daily_driver_multi_task_cycle_3_to_4_tasks
       description: Manual workflow verification of cycling focus between 3–4 tasks across different repos, stepping into tasks, sending prompts, and returning to the dashboard without losing state.
       status: pending
@@ -241,31 +251,26 @@
 
 * Blockers and Regressions
 
-** B1: AgentFS daemon restart mount readiness (tests failing on Linux)
+** B1: AgentFS daemon restart mount readiness (resolved on Linux)
    :PROPERTIES:
-   :status: open
+   :status: completed
    :END:
 
-*** Repro
+*** Original Repro
     - =just test-rust-single agentfs_orphan_cleanup_on_restart=
 
-*** Symptoms
-    - Test fails after daemon restart: "mount did not become ready within 15s".
-    - The restart harness reports daemon logs at a macOS-style path on Linux (=~/Library/Logs/...=), but the file is missing.
+*** Root Cause
+    - Linux daemon launcher defaulted to a macOS-style log path, and daemon logging path resolution did not consistently honor CLI =--log-dir/--log-file=.
+    - Restart flow could encounter stale/non-empty mountpoints and fail readiness after daemon restart.
+    - FUSE control readiness could be reported from stale control-file state before a fresh mount was actually ready.
 
-*** Evidence (most recent run)
-    - Test log directory: =logs/agentfs-sandbox-20260206-061256/=
-    - Restart harness log: =logs/agentfs-sandbox-20260206-061256/daemon-restart.log=
-    - FUSE host runtime dir (root-owned): =/run/agentfs-fuse-runtime/=
-      - =/run/agentfs-fuse-runtime/agentfs-fuse-host.log= contains fusermount3 errors:
-        - "option allow_other only allowed if 'user_allow_other' is set in /etc/fuse.conf"
-    - Local system: =/etc/fuse.conf= has =#user_allow_other= commented out.
+*** Fixes Implemented
+    - =scripts/start-ah-fs-snapshots-daemon.sh=: Linux log dir default fixed; restart preflight now handles stale mounts/non-empty mountpoint archiving.
+    - =crates/ah-fs-snapshots-daemon/src/main.rs=: daemon logging now resolves and honors CLI log path overrides.
+    - =crates/ah-fs-snapshots-daemon/src/server.rs=: Linux default log directory normalized to =~/.local/state/agent-harbor=.
+    - =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs=: readiness wait hardened to avoid stale-control-file false-positives.
 
-*** Working Hypothesis
-    - AgentFS mount tries to use =allow_other= by default (or on restart path), which fails on systems without =user_allow_other= enabled.
-    - Fix should not require editing =/etc/fuse.conf= for tests; instead detect and omit =allow_other= (or fallback) when it is not permitted.
-    - Also fix Linux log directory selection so daemonctl harness can reliably point to the daemon log file.
-
-*** Next Actions
-    - Audit mount option construction and restart flow in =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs= (and related scripts).
-    - Add regression coverage so the restart test doesn't depend on system-wide FUSE config.
+*** Verification (2026-02-06)
+    - =just test-rust-single agentfs_orphan_cleanup_on_restart= -> passing
+    - =just test-rust-single mount_and_unmount_stub_host= -> passing
+    - =just test-rust= -> passing (4905 passed, 94 skipped)

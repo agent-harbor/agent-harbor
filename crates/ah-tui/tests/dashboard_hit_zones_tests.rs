@@ -167,7 +167,9 @@ fn task_cards_register_select_card_actions() {
     writeln!(log, "registered zones: {}", zones.len()).expect("write log");
 
     let has_select = zones.iter().any(|zone| zone.action == MouseAction::SelectCard(1));
-    let has_open = zones.iter().any(|zone| matches!(zone.action, MouseAction::OpenTaskWindow(_)));
+    let has_open = zones
+        .iter()
+        .any(|zone| matches!(zone.action, MouseAction::OpenTaskWindow(_)));
 
     assert!(
         has_select,
@@ -175,8 +177,8 @@ fn task_cards_register_select_card_actions() {
         common::format_log_hint(&log_path, &mut log)
     );
     assert!(
-        !has_open,
-        "did not expect task cards to register OpenTaskWindow hit zones; log={}",
+        has_open,
+        "expected task cards to register OpenTaskWindow hit zones; log={}",
         common::format_log_hint(&log_path, &mut log)
     );
 }
@@ -242,6 +244,48 @@ fn task_cards_register_open_task_info_actions() {
         hit.action,
         MouseAction::OpenTaskInfo(0),
         "expected hit-test to return OpenTaskInfo; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+#[test]
+fn task_cards_register_open_task_window_actions() {
+    let (mut log, log_path) =
+        common::create_test_log("task_cards_register_open_task_window_actions");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm("task-001")))];
+
+    // Ensure drafts are hidden so the task grid is rendered in compact mode.
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let hits = render_dashboard(&mut vm, 80, 24, &theme);
+
+    let zones = hits.zones();
+    writeln!(log, "registered zones: {}", zones.len()).expect("write log");
+
+    let Some(open_zone) = zones
+        .iter()
+        .find(|zone| zone.action == MouseAction::OpenTaskWindow(0))
+    else {
+        assert!(
+            false,
+            "expected a task card OpenTaskWindow hit zone; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        return;
+    };
+
+    writeln!(log, "open zone rect: {:?}", open_zone.rect).expect("write log");
+
+    let hit = hits
+        .hit_test(open_zone.rect.x, open_zone.rect.y)
+        .expect("hit inside open zone");
+    assert_eq!(
+        hit.action,
+        MouseAction::OpenTaskWindow(0),
+        "expected hit-test to return OpenTaskWindow; log={}",
         common::format_log_hint(&log_path, &mut log)
     );
 }

@@ -98,6 +98,26 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 elif command -v mkfs.btrfs >/dev/null 2>&1; then
   echo "Setting up Btrfs test filesystem..."
 
+  # Ensure the configured loop device node exists (some environments ship only /dev/loop0-7).
+  if [ ! -b "$BTRFS_LOOP" ]; then
+    if [ -e "$BTRFS_LOOP" ]; then
+      echo "❌ Error: $BTRFS_LOOP exists but is not a block device"
+      exit 1
+    fi
+
+    echo "Creating missing loop device node $BTRFS_LOOP (requires sudo)..."
+    LOOP_MAJOR_HEX="$(stat -c '%t' /dev/loop0 2>/dev/null || true)"
+    if [ -n "$LOOP_MAJOR_HEX" ]; then
+      LOOP_MAJOR="$((16#$LOOP_MAJOR_HEX))"
+    else
+      LOOP_MAJOR=7
+    fi
+
+    sudo mknod "$BTRFS_LOOP" b "$LOOP_MAJOR" 99
+    sudo chown root:disk "$BTRFS_LOOP" 2>/dev/null || true
+    sudo chmod 660 "$BTRFS_LOOP" 2>/dev/null || true
+  fi
+
   # Create backing file if it doesn't exist
   if [ ! -f "$BTRFS_FILE" ]; then
     echo "Creating 2GB Btrfs backing file..."

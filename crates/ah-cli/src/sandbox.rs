@@ -1255,10 +1255,14 @@ pub async fn prepare_workspace_with_fallback(
                     // 2. Derived from daemon socket path - for external workspaces
                     #[cfg(target_os = "linux")]
                     let effective_socket = {
+                        fn fuse_control_accessible(path: &Path) -> bool {
+                            std::fs::OpenOptions::new().read(true).open(path).is_ok()
+                        }
+
                         // First, check if the workspace itself has a control file
                         // (i.e., workspace_path IS the FUSE mount)
                         let workspace_control = workspace_path.join(".agentfs/control");
-                        if workspace_control.exists() {
+                        if fuse_control_accessible(&workspace_control) {
                             tracing::debug!(
                                 target: "ah::sandbox::agentfs",
                                 daemon_socket = %effective_socket.display(),
@@ -1275,7 +1279,7 @@ pub async fn prepare_workspace_with_fallback(
                                 .map(|base| base.join("agentfs/.agentfs/control"));
 
                             match derived_control {
-                                Some(ref fuse_control) if fuse_control.exists() => {
+                                Some(ref fuse_control) if fuse_control_accessible(fuse_control) => {
                                     tracing::debug!(
                                         target: "ah::sandbox::agentfs",
                                         daemon_socket = %effective_socket.display(),

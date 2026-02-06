@@ -40,7 +40,11 @@ async fn mount_zfs_dataset_at_temporary_mountpoint(dataset: &str) -> Result<Stri
     // Clones that inherit mountpoint=legacy/none won't mount automatically. Ensure the clone
     // is mountable, then mount it at the configured mountpoint.
     let _ = run_privileged_command("zfs", &["set", "canmount=on", dataset]).await;
-    run_privileged_command("zfs", &["mount", dataset]).await?;
+    if let Err(err) = run_privileged_command("zfs", &["mount", dataset]).await {
+        if !err.to_ascii_lowercase().contains("already mounted") {
+            return Err(err);
+        }
+    }
 
     Ok(mountpoint)
 }

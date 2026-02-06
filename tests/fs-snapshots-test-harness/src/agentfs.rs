@@ -195,10 +195,14 @@ impl FuseHarness {
             })
             .unwrap_or(false);
 
-        // fuser enforces that `AutoUnmount` requires `AllowOther` or `AllowRoot`. When we're
-        // not using `allow_other`, default to `allow_root` so we can keep auto-unmount enabled
-        // without forcing `allow_other` on platforms where it's disallowed.
-        let allow_root = !allow_other;
+        // On many systems, `fusermount3` rejects `allow_root` unless `user_allow_other` is
+        // enabled in `/etc/fuse.conf` (same restriction as `allow_other`). To keep the
+        // harness portable, default to single-user mounts without allow_other/allow_root.
+        //
+        // Note: this also means auto-unmount cannot be used by default, because it requires
+        // allow_other/allow_root on those runners.
+        let allow_root = false;
+        let auto_unmount = allow_other || allow_root;
 
         let request = AgentfsFuseMountRequest {
             mount_point: self
@@ -211,7 +215,7 @@ impl FuseHarness {
             gid: unsafe { libc::getegid() },
             allow_other,
             allow_root,
-            auto_unmount: true,
+            auto_unmount,
             writeback_cache: false,
             mount_timeout_ms: 15_000,
             backstore: spec.to_proto()?,

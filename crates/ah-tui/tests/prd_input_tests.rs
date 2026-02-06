@@ -38,12 +38,44 @@ use ah_tui::view_model::{
 use ah_workflows::WorkspaceWorkflowsEnumerator;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 mod common;
 
 fn new_view_model() -> ViewModel {
     common::build_view_model()
+}
+
+static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn env_lock() -> &'static Mutex<()> {
+    ENV_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = &self.previous {
+            std::env::set_var(self.key, previous);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
 }
 
 fn new_view_model_with_mock_client() -> (ViewModel, MockRestClient) {
@@ -2092,8 +2124,8 @@ mod mouse {
             1,
         );
 
-        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
-        assert_eq!(vm.selected_card, 0);
+        assert_eq!(vm.focus_element, DashboardFocusState::ExistingTask(0));
+        assert_eq!(vm.selected_card, 1);
         assert!(
             vm.status_bar.status_message.is_some() || vm.status_bar.error_message.is_some(),
             "task click should attempt to open the task window"
@@ -2390,7 +2422,9 @@ mod mouse {
         let target_filtered_index = if let Some(modal) = &vm.active_modal {
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 assert!(!options.is_empty(), "Options should not be empty");
-                assert_eq!(options[0].count, 1); // Default agent selection
+                // Default draft selection is Codex. The first catalog option ("Claude Code")
+                // starts at count 0 in this test harness.
+                assert_eq!(options[0].count, 0);
 
                 modal
                     .filtered_options
@@ -2415,7 +2449,7 @@ mod mouse {
         vm.perform_mouse_action(MouseAction::ModelIncrementCount(target_filtered_index));
         if let Some(modal) = &vm.active_modal {
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
-                assert_eq!(options[0].count, 2);
+                assert_eq!(options[0].count, 1);
             }
         }
 
@@ -2423,7 +2457,7 @@ mod mouse {
         vm.perform_mouse_action(MouseAction::ModelIncrementCount(target_filtered_index));
         if let Some(modal) = &vm.active_modal {
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
-                assert_eq!(options[0].count, 3);
+                assert_eq!(options[0].count, 2);
             }
         }
 
@@ -2431,7 +2465,7 @@ mod mouse {
         vm.perform_mouse_action(MouseAction::ModelDecrementCount(target_filtered_index));
         if let Some(modal) = &vm.active_modal {
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
-                assert_eq!(options[0].count, 2);
+                assert_eq!(options[0].count, 1);
             }
         }
 
@@ -2553,7 +2587,7 @@ mod mouse {
             },
         )));
 
-        // Click on the task card (should not change dashboard focus).
+        // Click on the task card's Open action (should focus the task card and hide autocomplete).
         click(
             &mut vm,
             MouseAction::OpenTaskWindow(0),
@@ -2562,9 +2596,179 @@ mod mouse {
             1,
         );
 
-        // Verify focus unchanged and autocomplete is hidden
-        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
+        // Verify focus updated and autocomplete is hidden
+        assert_eq!(vm.focus_element, DashboardFocusState::ExistingTask(0));
         assert!(!vm.autocomplete.is_open());
+    }
+
+    #[test]
+    fn open_task_window_keeps_arena_unzoomed_so_both_panes_stay_visible() {
+        let _env_guard = env_lock().lock().expect("env lock");
+
+        let mut vm = new_view_model();
+        let arena_agents = vec![
+            AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+            AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.2-codex".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+        ];
+        let arena_task = TaskExecution {
+            id: "task-arena".to_string(),
+            repository: "repo".to_string(),
+            branch: "main".to_string(),
+            agents: arena_agents.clone(),
+            state: TaskState::Running,
+            timestamp: "2026-02-06".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+        };
+
+        vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
+            TaskExecutionViewModel {
+                id: arena_task.id.clone(),
+                task: arena_task.clone(),
+                title: "Arena task".to_string(),
+                metadata: TaskMetadataViewModel {
+                    repository: arena_task.repository.clone(),
+                    branch: arena_task.branch.clone(),
+                    models: arena_agents.clone(),
+                    state: arena_task.state,
+                    timestamp: arena_task.timestamp.clone(),
+                    delivery_indicators: String::new(),
+                },
+                info: TaskExecutionInfoViewModel::default(),
+                height: 2,
+                card_type: TaskCardType::Active {
+                    activity_entries: vec![],
+                    pause_delete_buttons: "Pause".to_string(),
+                },
+                recent_output: Vec::new(),
+                arena: ah_tui::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
+                    &arena_agents,
+                    TaskState::Running,
+                ),
+                launch_command: None,
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+            },
+        )));
+        vm.update(Msg::TaskSessionsUpdated {
+            task_id: "task-arena".to_string(),
+            session_ids: vec!["session-left".to_string(), "session-right".to_string()],
+        })
+        .expect("task sessions updated");
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("valid system time")
+            .as_nanos();
+        let fake_tmux_dir = std::env::temp_dir().join(format!(
+            "ah-tui-fake-tmux-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
+        let fake_tmux_log = fake_tmux_dir.join("tmux.log");
+        let fake_tmux_bin = fake_tmux_dir.join("tmux");
+
+        let fake_tmux_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+: "${FAKE_TMUX_LOG_FILE:?}"
+printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
+case "${1:-}" in
+  list-windows)
+    echo "sess:0:ah-task-task-arena"
+    ;;
+  display-message)
+    echo "0"
+    ;;
+  list-panes)
+    if [[ "${2:-}" == "-t" ]]; then
+      printf '%%1\tleft\tcmd-left\ttask-arena\tsession-left\n'
+      printf '%%2\tright\tcmd-right\ttask-arena\tsession-right\n'
+    else
+      printf '%%1\n%%2\n'
+    fi
+    ;;
+esac
+"#;
+        std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
+        #[cfg(unix)]
+        {
+            let mut perms = std::fs::metadata(&fake_tmux_bin)
+                .expect("fake tmux metadata")
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
+        }
+
+        let path_with_fake_tmux = match std::env::var("PATH") {
+            Ok(existing_path) => format!("{}:{}", fake_tmux_dir.display(), existing_path),
+            Err(_) => fake_tmux_dir.display().to_string(),
+        };
+        let _path_guard = EnvVarGuard::set("PATH", &path_with_fake_tmux);
+        let _tmux_guard = EnvVarGuard::set("TMUX", "pane:window:session");
+        let fake_log_path = fake_tmux_log.display().to_string();
+        let _fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
+
+        vm.perform_mouse_action(MouseAction::OpenTaskWindow(0));
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        assert!(
+            tmux_log.contains("list-windows -a -F #S:#I:#W"),
+            "expected tmux window lookup, got log:\n{}",
+            tmux_log
+        );
+        assert!(
+            tmux_log.contains("select-window -t sess:0"),
+            "expected tmux to switch to the task window, got log:\n{}",
+            tmux_log
+        );
+        assert!(
+            tmux_log.contains("select-pane -t %1"),
+            "expected tmux to focus one arena pane without zooming, got log:\n{}",
+            tmux_log
+        );
+        assert!(
+            !tmux_log.contains("resize-pane -Z"),
+            "arena focus should stay unzoomed so both panes remain visible, got log:\n{}",
+            tmux_log
+        );
+
+        assert!(
+            vm.status_bar.error_message.is_none(),
+            "unexpected focus error: {:?}",
+            vm.status_bar.error_message
+        );
+        assert!(
+            vm.status_bar
+                .status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Focused task pane"),
+            "expected focused pane status message, got {:?}",
+            vm.status_bar.status_message
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
     /// Verifies that moving the caret via mouse click updates the autocomplete query
@@ -4664,25 +4868,54 @@ mod mouse {
         // Verify that input_value is "claude"
         assert_eq!(vm.active_modal.as_ref().unwrap().input_value, "claude");
 
-        // Verify that filtered options only contain Claude models
+        // Verify that filtered options show Claude matches. Already-selected models
+        // are allowed to remain visible even if they don't match the query so
+        // users can still adjust their counts while filtering.
         if let Some(modal) = &vm.active_modal {
-            let claude_options: Vec<&FilteredOption> = modal
+            let ModalType::AgentSelection { options, .. } = &modal.modal_type else {
+                panic!("Expected AgentSelection modal");
+            };
+
+            let option_rows: Vec<&FilteredOption> = modal
                 .filtered_options
                 .iter()
                 .filter(|opt| matches!(opt, FilteredOption::Option { .. }))
                 .collect();
-            assert!(!claude_options.is_empty()); // Should have at least Claude Code
+            assert!(!option_rows.is_empty()); // Should have at least Claude Code
 
-            // Check that all visible options contain "claude" (case insensitive)
-            for option in &claude_options {
-                if let FilteredOption::Option { text, .. } = option {
-                    assert!(
-                        text.to_lowercase().contains("claude"),
-                        "Option '{}' should contain 'claude'",
-                        text
-                    );
+            let mut saw_claude_match = false;
+            for option in &option_rows {
+                let FilteredOption::Option {
+                    text,
+                    original_index,
+                    ..
+                } = option
+                else {
+                    continue;
+                };
+
+                let matches_query = text.to_lowercase().contains("claude");
+                if matches_query {
+                    saw_claude_match = true;
+                    continue;
                 }
+
+                let Some(original_index) = original_index else {
+                    panic!("Model option rows should include an original index");
+                };
+
+                let count = options
+                    .get(*original_index)
+                    .map(|opt| opt.count)
+                    .unwrap_or_default();
+                assert!(
+                    count > 0,
+                    "Non-matching option '{}' should only be visible when selected (count > 0)",
+                    text
+                );
             }
+
+            assert!(saw_claude_match, "Expected at least one Claude match");
         }
 
         // Now press Shift+= to increment the count of the first visible model
@@ -4699,15 +4932,15 @@ mod mouse {
         if let Some(modal) = &vm.active_modal {
             assert_eq!(modal.input_value, "claude"); // Filter should still be active
 
-            // Verify that the underlying model for "Claude Code" has count 2
+            // Verify that the underlying model for "Claude Code" has count 1
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 let claude_code_model = options
                     .iter()
                     .find(|opt| opt.name == "Claude Code")
                     .expect("Claude Code should be present in options");
                 assert_eq!(
-                    claude_code_model.count, 2,
-                    "Claude Code model should have count 2 after increment",
+                    claude_code_model.count, 1,
+                    "Claude Code model should have count 1 after increment",
                 );
                 assert!(
                     claude_code_model.is_selected,
@@ -4717,28 +4950,39 @@ mod mouse {
                 panic!("Expected AgentSelection modal");
             }
 
-            // Verify that non-Claude models are still filtered out in the
-            // visible list of selectable options (tree headers are ignored).
-            let all_options_count = modal
-                .filtered_options
-                .iter()
-                .filter(|opt| matches!(opt, FilteredOption::Option { .. }))
-                .count();
-            let claude_options_count = modal
-                .filtered_options
-                .iter()
-                .filter(|opt| {
-                    if let FilteredOption::Option { text, .. } = opt {
-                        text.to_lowercase().contains("claude")
-                    } else {
-                        false
-                    }
-                })
-                .count();
-            assert_eq!(
-                all_options_count, claude_options_count,
-                "All options should still be Claude models",
-            );
+            // Verify that visible rows still honor the filter. Already-selected
+            // models may remain visible even if they do not match the query so
+            // users can adjust counts without clearing the filter.
+            let ModalType::AgentSelection { options, .. } = &modal.modal_type else {
+                panic!("Expected AgentSelection modal");
+            };
+            for option in &modal.filtered_options {
+                let FilteredOption::Option {
+                    text,
+                    original_index,
+                    ..
+                } = option
+                else {
+                    continue;
+                };
+
+                if text.to_lowercase().contains("claude") {
+                    continue;
+                }
+
+                let Some(original_index) = original_index else {
+                    panic!("Model option rows should include an original index");
+                };
+                let count = options
+                    .get(*original_index)
+                    .map(|opt| opt.count)
+                    .unwrap_or_default();
+                assert!(
+                    count > 0,
+                    "Non-matching option '{}' should only be visible when selected (count > 0)",
+                    text
+                );
+            }
         }
     }
 

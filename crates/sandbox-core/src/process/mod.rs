@@ -655,6 +655,27 @@ impl ProcessManager {
             "Successfully mounted isolated tmpfs on /tmp (size={})",
             tmpfs_size
         );
+
+        // If the sandboxed process is configured to start in a /tmp subdirectory,
+        // ensure that directory exists inside the newly mounted tmpfs. Without this,
+        // any host working directory under /tmp disappears when we mount over /tmp,
+        // causing `chdir()` to fail and the sandboxed process to exit immediately.
+        //
+        // Note: This does not attempt to preserve host /tmp contents (which are
+        // intentionally hidden by the isolation mount). Users that need host /tmp
+        // visibility can disable /tmp isolation via tmpfs_size="0".
+        if let Some(working_dir) = self.config.working_dir.as_deref() {
+            if working_dir == "/tmp" || working_dir.starts_with("/tmp/") {
+                if let Err(err) = std::fs::create_dir_all(working_dir) {
+                    warn!(
+                        working_dir = working_dir,
+                        error = %err,
+                        "Failed to create /tmp working directory inside isolated tmpfs"
+                    );
+                }
+            }
+        }
+
         Ok(())
     }
 
