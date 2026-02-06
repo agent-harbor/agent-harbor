@@ -103,6 +103,11 @@ mod fuse_tests {
         /// 2. Spawns the agentfs-fuse-host binary with a test configuration
         /// 3. Waits for the mount to be ready
         fn new() -> Result<Self, String> {
+            Self::new_with_async_writes(false)
+        }
+
+        /// Create a fixture and optionally enable async write dispatch in the host.
+        fn new_with_async_writes(async_writes_enabled: bool) -> Result<Self, String> {
             // Find the agentfs-fuse-host binary
             let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             let workspace_root =
@@ -124,14 +129,18 @@ mod fuse_tests {
             let mount_path = mount_dir.path().to_path_buf();
 
             // Spawn the FUSE host process
-            let fuse_process = Command::new(&bin_path)
+            let mut command = Command::new(&bin_path);
+            command
                 .arg(&mount_path)
                 .arg("--auto-unmount")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("Failed to spawn FUSE host: {}", e))?;
+                .stderr(Stdio::piped());
+            if async_writes_enabled {
+                command.env("AGENTFS_FUSE_ASYNC_WRITES", "1");
+            }
+            let fuse_process =
+                command.spawn().map_err(|e| format!("Failed to spawn FUSE host: {}", e))?;
 
             // Wait for mount to be ready by checking for the branches directory
             let branches_dir = mount_path.join("branches");
@@ -578,6 +587,63 @@ mod fuse_tests {
 
         println!(
             "✓ Page cache isolation verified: mmap operations correctly isolated across branches"
+        );
+    }
+
+    #[test]
+    fn test_async_writes_create_then_write_roundtrip() {
+        let mut fixture = match FuseTestFixture::new_with_async_writes(true) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!(
+                    "Skipping test_async_writes_create_then_write_roundtrip: {}",
+                    e
+                );
+                return;
+            }
+        };
+
+        let snapshot_id = match fixture.create_snapshot(Some("async-create-write-snapshot")) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!(
+                    "Skipping test_async_writes_create_then_write_roundtrip: Cannot create snapshot: {}",
+                    e
+                );
+                return;
+            }
+        };
+
+        let branch_id = match fixture.create_branch(&snapshot_id, Some("async-create-write-branch"))
+        {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!(
+                    "Skipping test_async_writes_create_then_write_roundtrip: Cannot create branch: {}",
+                    e
+                );
+                return;
+            }
+        };
+
+        let path = fixture.branch_path(&branch_id, "async-create-write.txt");
+
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&path)
+            .expect("Failed to create file in async write mode");
+        file.write_all(b"async-write-roundtrip")
+            .expect("Failed to write to newly created file in async write mode");
+        file.flush().expect("Failed to flush newly created file in async write mode");
+        drop(file);
+
+        let content = fs::read_to_string(&path)
+            .expect("Failed to read back content written to async-created file");
+        assert_eq!(
+            content, "async-write-roundtrip",
+            "Async write create+write roundtrip returned unexpected content"
         );
     }
 

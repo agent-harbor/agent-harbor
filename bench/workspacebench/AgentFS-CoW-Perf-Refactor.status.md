@@ -152,10 +152,15 @@
   - [x] Perf harness (disable create-path passthrough; keep open-path passthrough): `logs/fuse-performance-20260206-105510/summary.json` shows seq_write ratio ≈ 0.90×, seq_read ratio ≈ 0.97×, concurrent_write ratio ≈ 0.82×, metadata ratio ≈ 0.54×.
     - Notes: removing passthrough from `create` eliminated ~60k `open_backing` ioctl attempts during the metadata subtest (`attempts=18`, `successes=18` in `logs/fuse-performance-20260206-105510/agentfs-fuse-host.log`).
     - Notes: metadata is more stable than prior runs but still below 0.75× in current environment (latest medians ranged ~0.26×–0.56× depending baseline variance).
+  - [x] Async write regression coverage (create + write with `AGENTFS_FUSE_ASYNC_WRITES=1`): `cargo test -p agentfs-fuse-host --features fuse --test kernel_cache_tests test_async_writes_create_then_write_roundtrip -- --nocapture`.
+  - [x] Perf harness rerun (sync writes): `logs/fuse-performance-20260206-121223/summary.json` shows seq_write ratio ≈ 0.96×, seq_read ratio ≈ 0.95×, concurrent_write ratio ≈ 1.00×, metadata ratio ≈ 0.39×.
+  - [x] Perf harness rerun (async writes enabled): `logs/fuse-performance-20260206-121313/summary.json` shows seq_write ratio ≈ 0.97×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 1.07×, metadata ratio ≈ 0.37×.
+    - Notes: restoring handle tracking for `create` resolved async-write `EIO` on create+write workflows (`logs/fuse-performance-20260206-114916/performance.log` captured the prior failure mode).
 
 - **Implementation Status**
   - Completed: passthrough capability negotiation; passthrough open routing for shared clean read-only handles; safe fallback for write-intent and branch-local/dirty streams.
   - Completed: removed create-path passthrough attempts to avoid per-file `open_backing` overhead on metadata-heavy workloads; passthrough remains on `open`.
+  - Completed: restored `create()` handle tracking on all success paths so async writes can locate per-handle write state; added FUSE regression test for async create+write roundtrip.
   - Completed: set FUSE passthrough `max_stack_depth` during init so `open_backing` succeeds; perf harness now measures clean shared reads and shows improved `seq_read` ratio.
   - Completed: add optional writable passthrough (`AGENTFS_FUSE_PASSTHROUGH_WRITABLE=1`) for dirty, branch-local opens; guard against passthrough+writeback cache incompatibility.
   - Completed: warm-base WorkspaceBench rerun (5 instances) shows median `t_first_test_ms` improving from 12.3s → 1.38s (paths above).
