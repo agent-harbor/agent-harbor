@@ -356,6 +356,34 @@
             chmod -w $out/bin/ah-followerd
           '';
 
+      # Portable agentfs-fuse binary for non-Nix Linux systems
+      # This patches the binary to use the standard system dynamic linker (/lib64/ld-linux-x86-64.so.2)
+      # and removes Nix store rpath references, allowing it to run on any x86_64 Linux distribution
+      # (e.g., Ubuntu, Debian, Fedora) without requiring the Nix store.
+      #
+      # The binary has minimal runtime dependencies (just glibc and libgcc_s) which are present
+      # on all standard Linux distributions.
+      agentfs-fuse-portable =
+        pkgs.runCommand "agentfs-fuse-portable"
+          {
+            nativeBuildInputs = [ pkgs.patchelf ];
+          }
+          ''
+            mkdir -p $out/bin
+            cp ${agentfs-fuse-binary}/bin/agentfs-fuse $out/bin/agentfs-fuse
+            chmod +w $out/bin/agentfs-fuse
+
+            # Patch the interpreter to use the standard system dynamic linker
+            # This path (/lib64/ld-linux-x86-64.so.2) is standard on x86_64 Linux distributions
+            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/agentfs-fuse
+
+            # Remove rpath references to Nix store paths
+            # The binary only needs glibc and libgcc_s which are available system-wide
+            patchelf --remove-rpath $out/bin/agentfs-fuse || true
+
+            chmod -w $out/bin/agentfs-fuse
+          '';
+
       # Docker image for server deployments and CI pipelines.
       # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
       # Built with `dockerTools.buildImage` which produces a tarball that can
@@ -424,6 +452,7 @@
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
         agentfs-fuse = agentfs-fuse-binary;
+        agentfs-fuse-portable = agentfs-fuse-portable;
         agent-harbor-fs = agent-harbor-fs;
         agent-harbor-cli = agent-harbor-cli;
         agent-harbor = agent-harbor;
