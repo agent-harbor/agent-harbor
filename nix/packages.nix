@@ -467,6 +467,48 @@
             chmod -w $out/bin/ah $out/lib/libseccomp.so.2
           '';
 
+      # Portable ah-fs-snapshots-daemon binary for non-Nix Linux systems
+      # This creates a self-contained distribution with the daemon binary and bundled libseccomp.
+      # The binary is patched to use the standard system dynamic linker (/lib64/ld-linux-x86-64.so.2)
+      # and has its rpath set to find the bundled libseccomp relative to the binary location.
+      #
+      # Structure:
+      #   $out/bin/ah-fs-snapshots-daemon - The daemon binary
+      #   $out/lib/libseccomp.so.2        - Bundled libseccomp library
+      #
+      # The binary has these runtime dependencies:
+      #   - libc.so.6 (glibc) - system library, present on all Linux distributions
+      #   - libm.so.6 (math) - part of glibc
+      #   - libgcc_s.so.1 (GCC runtime) - typically available on all distributions
+      #   - libseccomp.so.2 - bundled in lib/ directory
+      ah-fs-snapshots-daemon-portable =
+        pkgs.runCommand "ah-fs-snapshots-daemon-portable"
+          {
+            nativeBuildInputs = [ pkgs.patchelf ];
+          }
+          ''
+            mkdir -p $out/bin $out/lib
+
+            # Copy the daemon binary
+            cp ${ah-fs-snapshot-daemon-binary}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
+            chmod +w $out/bin/ah-fs-snapshots-daemon
+
+            # Copy libseccomp - required for sandbox functionality
+            cp ${pkgs.libseccomp.lib}/lib/libseccomp.so.2 $out/lib/
+            chmod +w $out/lib/libseccomp.so.2
+
+            # Patch the interpreter to use the standard system dynamic linker
+            # This path (/lib64/ld-linux-x86-64.so.2) is standard on x86_64 Linux distributions
+            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/ah-fs-snapshots-daemon
+
+            # Set rpath to find bundled libraries relative to the binary location
+            # $ORIGIN resolves to the directory containing the binary at runtime
+            patchelf --set-rpath '$ORIGIN/../lib' $out/bin/ah-fs-snapshots-daemon
+
+            # Make files read-only for distribution
+            chmod -w $out/bin/ah-fs-snapshots-daemon $out/lib/libseccomp.so.2
+          '';
+
       # Docker image for server deployments and CI pipelines.
       # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
       # Built with `dockerTools.buildImage` which produces a tarball that can
@@ -537,6 +579,7 @@
         agentfs-fuse = agentfs-fuse-binary;
         agentfs-fuse-portable = agentfs-fuse-portable;
         ah-portable = ah-portable;
+        ah-fs-snapshots-daemon-portable = ah-fs-snapshots-daemon-portable;
         agent-harbor-fs = agent-harbor-fs;
         agent-harbor-cli = agent-harbor-cli;
         agent-harbor = agent-harbor;
