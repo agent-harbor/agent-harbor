@@ -11,12 +11,17 @@
 # ---------------------------------
 # The script detects which package is being tested based on the package name
 # and runs appropriate tests:
-#   - agent-harbor-fs:  Tests agentfs-fuse --version
-#   - agent-harbor-cli: Tests ah --version and ah webui
-#   - agent-harbor:     Tests all components (meta package)
+#   - agent-harbor-fs:  Tests agentfs-fuse --version and --help
+#   - agent-harbor-cli: Tests ah --version, ah-fs-snapshots-daemon --help, ah webui
+#   - agent-harbor:     Tests all components (combined package)
+#   - agent-harbor-gui: Tests GUI package (Electron, separate verification script)
 #
 # Usage:
 #   ./scripts/verify-deb-install.sh <path-to-deb>
+#   ./scripts/verify-deb-install.sh --test-fs <path-to-agent-harbor-fs.deb>
+#   ./scripts/verify-deb-install.sh --test-cli <path-to-agent-harbor-cli.deb>
+#   ./scripts/verify-deb-install.sh --test-combined <path-to-agent-harbor.deb>
+#   ./scripts/verify-deb-install.sh --test-all <directory-with-debs>
 #
 # Prerequisites:
 #   - Docker (or a compatible container runtime) must be available.
@@ -30,39 +35,466 @@
 #   - e2e_deb_install_ubuntu_container: Install .deb, verify binaries work
 #   - e2e_webui_smoke_test: Verify ah webui serves index.html (CLI/full only)
 #   - e2e_deb_uninstall_clean: Verify apt remove leaves no orphaned files
+#   - test_fs_package: Test agent-harbor-fs installation and verification
+#   - test_cli_package: Test agent-harbor-cli installation and verification
+#   - test_combined_package: Test agent-harbor (full) installation
 
 set -euo pipefail
 
-DEB_PATH="${1:?Usage: $0 <path-to-deb>}"
-
-if [[ ! -f "${DEB_PATH}" ]]; then
-  echo "Error: file not found: ${DEB_PATH}" >&2
-  exit 1
+# Color output helpers (disabled if NO_COLOR is set or not a terminal)
+if [[ -t 1 ]] && [[ -z "${NO_COLOR:-}" ]]; then
+  RED='\033[0;31m'
+  GREEN='\033[0;32m'
+  YELLOW='\033[0;33m'
+  BLUE='\033[0;34m'
+  NC='\033[0m' # No Color
+else
+  RED=''
+  GREEN=''
+  YELLOW=''
+  BLUE=''
+  NC=''
 fi
 
-# Resolve to absolute path so the Docker bind-mount works regardless of cwd.
-DEB_ABS="$(cd "$(dirname "${DEB_PATH}")" && pwd)/$(basename "${DEB_PATH}")"
+info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+success() { echo -e "${GREEN}[PASS]${NC} $*"; }
+warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+error() { echo -e "${RED}[FAIL]${NC} $*" >&2; }
+
+# Print usage information
+usage() {
+  cat <<EOF
+Usage: $0 [OPTIONS] <path-to-deb-or-directory>
+
+Options:
+  --test-fs        Test agent-harbor-fs package specifically
+  --test-cli       Test agent-harbor-cli package specifically
+  --test-combined  Test agent-harbor (combined) package specifically
+  --test-all       Test all package variants in a directory
+  --help           Show this help message
+
+Examples:
+  $0 agent-harbor_1.0.0_amd64.deb
+  $0 --test-fs agent-harbor-fs_1.0.0_amd64.deb
+  $0 --test-all ./dist/
+EOF
+}
 
 # Detect package type from filename for appropriate test selection
-DEB_BASENAME="$(basename "${DEB_PATH}")"
-if [[ "${DEB_BASENAME}" == *"agent-harbor-fs"* ]]; then
-  PACKAGE_TYPE="fs"
-elif [[ "${DEB_BASENAME}" == *"agent-harbor-cli"* ]]; then
-  PACKAGE_TYPE="cli"
-else
-  PACKAGE_TYPE="full"
-fi
+detect_package_type() {
+  local basename="$1"
+  if [[ "${basename}" == *"agent-harbor-gui"* ]]; then
+    echo "gui"
+  elif [[ "${basename}" == *"agent-harbor-fs"* ]] && [[ "${basename}" != *"agent-harbor-fs-"* || "${basename}" == *"agent-harbor-fs_"* || "${basename}" == *"agent-harbor-fs-"[0-9]* ]]; then
+    echo "fs"
+  elif [[ "${basename}" == *"agent-harbor-cli"* ]]; then
+    echo "cli"
+  else
+    echo "full"
+  fi
+}
 
-echo "=== Verifying .deb installation in Ubuntu 24.04 container ==="
-echo "Package: ${DEB_ABS}"
-echo "Package type: ${PACKAGE_TYPE}"
-echo ""
+# Test agent-harbor-fs package
+# Verifies: agentfs-fuse --version, agentfs-fuse --help, clean uninstall
+test_fs_package() {
+  local deb_path="$1"
+  local deb_abs
+  deb_abs="$(cd "$(dirname "${deb_path}")" && pwd)/$(basename "${deb_path}")"
 
-docker run --rm \
-  -v "${DEB_ABS}:/pkg/agent-harbor.deb:ro" \
-  -e PACKAGE_TYPE="${PACKAGE_TYPE}" \
-  ubuntu:24.04 \
-  bash -c '
+  info "Testing agent-harbor-fs package: ${deb_path}"
+
+  docker run --rm \
+    -v "${deb_abs}:/pkg/agent-harbor-fs.deb:ro" \
+    ubuntu:24.04 \
+    bash -c '
+      set -euo pipefail
+
+      echo "[1/4] Installing agent-harbor-fs.deb..."
+      apt-get update -qq
+      dpkg -i /pkg/agent-harbor-fs.deb || apt-get install -f -y
+      echo "      Package installed successfully."
+      echo ""
+
+      echo "[2/4] Testing agentfs-fuse --version..."
+      if ! command -v agentfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentfs-fuse not found in PATH" >&2
+        exit 1
+      fi
+      VERSION_OUTPUT=$(agentfs-fuse --version 2>&1 || true)
+      echo "      ${VERSION_OUTPUT}"
+      if [[ -z "${VERSION_OUTPUT}" ]]; then
+        echo "ERROR: agentfs-fuse --version returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: agentfs-fuse --version works."
+      echo ""
+
+      echo "[3/4] Testing agentfs-fuse --help..."
+      HELP_OUTPUT=$(agentfs-fuse --help 2>&1 || true)
+      if [[ -z "${HELP_OUTPUT}" ]]; then
+        echo "ERROR: agentfs-fuse --help returned empty output" >&2
+        exit 1
+      fi
+      # Verify help output contains expected content
+      if ! echo "${HELP_OUTPUT}" | grep -qi "fuse\|mount\|usage"; then
+        echo "WARNING: agentfs-fuse --help output may be incomplete" >&2
+      fi
+      echo "      PASSED: agentfs-fuse --help works."
+      echo ""
+
+      echo "[4/4] Testing clean uninstall..."
+      PKG_NAME=$(dpkg-deb --field /pkg/agent-harbor-fs.deb Package 2>/dev/null || echo "agent-harbor-fs")
+      dpkg -L "${PKG_NAME}" > /tmp/installed-files.txt 2>/dev/null || true
+      apt-get remove -y "${PKG_NAME}" >/dev/null 2>&1
+
+      if command -v agentfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentfs-fuse command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: agentfs-fuse binary removed."
+
+      # Check for orphaned files
+      ORPHANS=""
+      while IFS= read -r file; do
+        if [[ -f "${file}" ]]; then
+          ORPHANS="${ORPHANS}${file}\n"
+        fi
+      done < /tmp/installed-files.txt
+
+      if [[ -n "${ORPHANS}" ]]; then
+        echo "ERROR: Orphaned files found after uninstall:" >&2
+        echo -e "${ORPHANS}" >&2
+        exit 1
+      fi
+      echo "      PASSED: No orphaned files after uninstall."
+      echo ""
+
+      echo "=== agent-harbor-fs verification PASSED ==="
+    '
+
+  success "agent-harbor-fs package verification complete."
+}
+
+# Test agent-harbor-cli package
+# Verifies: ah --version, ah-fs-snapshots-daemon --help, ah webui smoke test, clean uninstall
+test_cli_package() {
+  local deb_path="$1"
+  local deb_abs
+  deb_abs="$(cd "$(dirname "${deb_path}")" && pwd)/$(basename "${deb_path}")"
+
+  info "Testing agent-harbor-cli package: ${deb_path}"
+
+  docker run --rm \
+    -v "${deb_abs}:/pkg/agent-harbor-cli.deb:ro" \
+    ubuntu:24.04 \
+    bash -c '
+      set -euo pipefail
+
+      echo "[1/6] Installing agent-harbor-cli.deb..."
+      apt-get update -qq
+      dpkg -i /pkg/agent-harbor-cli.deb || apt-get install -f -y
+      echo "      Package installed successfully."
+      echo ""
+
+      echo "[2/6] Testing ah --version..."
+      if ! command -v ah >/dev/null 2>&1; then
+        echo "ERROR: ah not found in PATH" >&2
+        exit 1
+      fi
+      VERSION_OUTPUT=$(ah --version)
+      echo "      ${VERSION_OUTPUT}"
+      if [[ -z "${VERSION_OUTPUT}" ]]; then
+        echo "ERROR: ah --version returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: ah --version works."
+      echo ""
+
+      echo "[3/6] Testing ah-fs-snapshots-daemon --help..."
+      if command -v ah-fs-snapshots-daemon >/dev/null 2>&1; then
+        HELP_OUTPUT=$(ah-fs-snapshots-daemon --help 2>&1 || true)
+        if [[ -z "${HELP_OUTPUT}" ]]; then
+          echo "WARNING: ah-fs-snapshots-daemon --help returned empty output" >&2
+        else
+          echo "      PASSED: ah-fs-snapshots-daemon --help works."
+        fi
+      else
+        echo "      SKIPPED: ah-fs-snapshots-daemon not found (may be in separate package)"
+      fi
+      echo ""
+
+      echo "[4/6] Testing ah webui smoke test..."
+      apt-get install -y -qq curl >/dev/null 2>&1
+
+      ah webui --port 18080 --host 127.0.0.1 &
+      WEBUI_PID=$!
+      sleep 3
+
+      if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
+        echo "ERROR: ah webui process died unexpectedly" >&2
+        exit 1
+      fi
+
+      HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
+      kill ${WEBUI_PID} 2>/dev/null || true
+      wait ${WEBUI_PID} 2>/dev/null || true
+
+      if [[ "${HTTP_CODE}" == "200" ]]; then
+        echo "      PASSED: ah webui serves content (HTTP 200)."
+      else
+        echo "ERROR: ah webui returned HTTP ${HTTP_CODE}, expected 200" >&2
+        exit 1
+      fi
+      echo ""
+
+      echo "[5/6] Testing ah --help..."
+      HELP_OUTPUT=$(ah --help 2>&1 || true)
+      if [[ -z "${HELP_OUTPUT}" ]]; then
+        echo "ERROR: ah --help returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: ah --help works."
+      echo ""
+
+      echo "[6/6] Testing clean uninstall..."
+      PKG_NAME=$(dpkg-deb --field /pkg/agent-harbor-cli.deb Package 2>/dev/null || echo "agent-harbor-cli")
+      dpkg -L "${PKG_NAME}" > /tmp/installed-files.txt 2>/dev/null || true
+      apt-get remove -y "${PKG_NAME}" >/dev/null 2>&1
+
+      if command -v ah >/dev/null 2>&1; then
+        echo "ERROR: ah command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: ah binary removed."
+
+      ORPHANS=""
+      while IFS= read -r file; do
+        if [[ -f "${file}" ]]; then
+          ORPHANS="${ORPHANS}${file}\n"
+        fi
+      done < /tmp/installed-files.txt
+
+      if [[ -n "${ORPHANS}" ]]; then
+        echo "ERROR: Orphaned files found after uninstall:" >&2
+        echo -e "${ORPHANS}" >&2
+        exit 1
+      fi
+      echo "      PASSED: No orphaned files after uninstall."
+      echo ""
+
+      echo "=== agent-harbor-cli verification PASSED ==="
+    '
+
+  success "agent-harbor-cli package verification complete."
+}
+
+# Test agent-harbor (combined) package
+# Verifies: both agentfs-fuse and ah work, ah webui, clean uninstall
+test_combined_package() {
+  local deb_path="$1"
+  local deb_abs
+  deb_abs="$(cd "$(dirname "${deb_path}")" && pwd)/$(basename "${deb_path}")"
+
+  info "Testing agent-harbor (combined) package: ${deb_path}"
+
+  docker run --rm \
+    -v "${deb_abs}:/pkg/agent-harbor.deb:ro" \
+    ubuntu:24.04 \
+    bash -c '
+      set -euo pipefail
+
+      echo "[1/7] Installing agent-harbor.deb..."
+      apt-get update -qq
+      dpkg -i /pkg/agent-harbor.deb || apt-get install -f -y
+      echo "      Package installed successfully."
+      echo ""
+
+      echo "[2/7] Testing agentfs-fuse --version..."
+      if ! command -v agentfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentfs-fuse not found in PATH" >&2
+        exit 1
+      fi
+      VERSION_OUTPUT=$(agentfs-fuse --version 2>&1 || true)
+      echo "      ${VERSION_OUTPUT}"
+      if [[ -z "${VERSION_OUTPUT}" ]]; then
+        echo "ERROR: agentfs-fuse --version returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: agentfs-fuse --version works."
+      echo ""
+
+      echo "[3/7] Testing ah --version..."
+      if ! command -v ah >/dev/null 2>&1; then
+        echo "ERROR: ah not found in PATH" >&2
+        exit 1
+      fi
+      VERSION_OUTPUT=$(ah --version)
+      echo "      ${VERSION_OUTPUT}"
+      if [[ -z "${VERSION_OUTPUT}" ]]; then
+        echo "ERROR: ah --version returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: ah --version works."
+      echo ""
+
+      echo "[4/7] Testing ah-fs-snapshots-daemon --help..."
+      if command -v ah-fs-snapshots-daemon >/dev/null 2>&1; then
+        HELP_OUTPUT=$(ah-fs-snapshots-daemon --help 2>&1 || true)
+        if [[ -z "${HELP_OUTPUT}" ]]; then
+          echo "WARNING: ah-fs-snapshots-daemon --help returned empty output" >&2
+        else
+          echo "      PASSED: ah-fs-snapshots-daemon --help works."
+        fi
+      else
+        echo "      SKIPPED: ah-fs-snapshots-daemon not found"
+      fi
+      echo ""
+
+      echo "[5/7] Testing ah webui smoke test..."
+      apt-get install -y -qq curl >/dev/null 2>&1
+
+      ah webui --port 18080 --host 127.0.0.1 &
+      WEBUI_PID=$!
+      sleep 3
+
+      if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
+        echo "ERROR: ah webui process died unexpectedly" >&2
+        exit 1
+      fi
+
+      HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
+      kill ${WEBUI_PID} 2>/dev/null || true
+      wait ${WEBUI_PID} 2>/dev/null || true
+
+      if [[ "${HTTP_CODE}" == "200" ]]; then
+        echo "      PASSED: ah webui serves content (HTTP 200)."
+      else
+        echo "ERROR: ah webui returned HTTP ${HTTP_CODE}, expected 200" >&2
+        exit 1
+      fi
+      echo ""
+
+      echo "[6/7] Testing agentfs-fuse --help..."
+      HELP_OUTPUT=$(agentfs-fuse --help 2>&1 || true)
+      if [[ -z "${HELP_OUTPUT}" ]]; then
+        echo "ERROR: agentfs-fuse --help returned empty output" >&2
+        exit 1
+      fi
+      echo "      PASSED: agentfs-fuse --help works."
+      echo ""
+
+      echo "[7/7] Testing clean uninstall..."
+      PKG_NAME=$(dpkg-deb --field /pkg/agent-harbor.deb Package 2>/dev/null || echo "agent-harbor")
+      dpkg -L "${PKG_NAME}" > /tmp/installed-files.txt 2>/dev/null || true
+      apt-get remove -y "${PKG_NAME}" >/dev/null 2>&1
+
+      if command -v ah >/dev/null 2>&1; then
+        echo "ERROR: ah command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: ah binary removed."
+
+      if command -v agentfs-fuse >/dev/null 2>&1; then
+        echo "ERROR: agentfs-fuse command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: agentfs-fuse binary removed."
+
+      ORPHANS=""
+      while IFS= read -r file; do
+        if [[ -f "${file}" ]]; then
+          ORPHANS="${ORPHANS}${file}\n"
+        fi
+      done < /tmp/installed-files.txt
+
+      if [[ -n "${ORPHANS}" ]]; then
+        echo "ERROR: Orphaned files found after uninstall:" >&2
+        echo -e "${ORPHANS}" >&2
+        exit 1
+      fi
+      echo "      PASSED: No orphaned files after uninstall."
+      echo ""
+
+      echo "=== agent-harbor (combined) verification PASSED ==="
+    '
+
+  success "agent-harbor (combined) package verification complete."
+}
+
+# Test all package variants in a directory
+test_all_packages() {
+  local dir="$1"
+  local found_packages=0
+  local failed_packages=0
+
+  info "Testing all package variants in: ${dir}"
+
+  # Look for each package type
+  for pkg_type in fs cli full; do
+    local pattern
+    case "${pkg_type}" in
+      fs) pattern="agent-harbor-fs*.deb" ;;
+      cli) pattern="agent-harbor-cli*.deb" ;;
+      full) pattern="agent-harbor_*.deb" ;;
+    esac
+
+    # Find matching packages (excluding gui packages for fs pattern)
+    while IFS= read -r -d '' deb_file; do
+      local basename
+      basename="$(basename "${deb_file}")"
+      local detected_type
+      detected_type="$(detect_package_type "${basename}")"
+
+      # Skip if detected type doesn't match expected (handles pattern overlap)
+      if [[ "${detected_type}" != "${pkg_type}" ]]; then
+        continue
+      fi
+
+      found_packages=$((found_packages + 1))
+      echo ""
+      info "Found ${pkg_type} package: ${basename}"
+
+      case "${pkg_type}" in
+        fs) test_fs_package "${deb_file}" || failed_packages=$((failed_packages + 1)) ;;
+        cli) test_cli_package "${deb_file}" || failed_packages=$((failed_packages + 1)) ;;
+        full) test_combined_package "${deb_file}" || failed_packages=$((failed_packages + 1)) ;;
+      esac
+    done < <(find "${dir}" -maxdepth 1 -name "${pattern}" -type f -print0 2>/dev/null)
+  done
+
+  echo ""
+  if [[ ${found_packages} -eq 0 ]]; then
+    error "No .deb packages found in ${dir}"
+    return 1
+  fi
+
+  info "Tested ${found_packages} package(s)"
+  if [[ ${failed_packages} -gt 0 ]]; then
+    error "${failed_packages} package(s) failed verification"
+    return 1
+  fi
+
+  success "All ${found_packages} package(s) passed verification"
+}
+
+# Legacy single-package test (backwards compatible)
+test_single_package() {
+  local deb_path="$1"
+  local package_type="$2"
+
+  local deb_abs
+  deb_abs="$(cd "$(dirname "${deb_path}")" && pwd)/$(basename "${deb_path}")"
+
+  info "Verifying .deb installation in Ubuntu 24.04 container"
+  info "Package: ${deb_abs}"
+  info "Package type: ${package_type}"
+  echo ""
+
+  docker run --rm \
+    -v "${deb_abs}:/pkg/agent-harbor.deb:ro" \
+    -e PACKAGE_TYPE="${package_type}" \
+    ubuntu:24.04 \
+    bash -c '
     set -euo pipefail
 
     PACKAGE_TYPE="${PACKAGE_TYPE:-full}"
@@ -195,5 +627,105 @@ docker run --rm \
     echo "=== All verification tests passed ==="
   '
 
-echo ""
-echo "SUCCESS: .deb package verification complete."
+  success ".deb package verification complete."
+}
+
+# Main entry point
+main() {
+  local test_mode=""
+  local target_path=""
+
+  # Parse arguments
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --test-fs)
+        test_mode="fs"
+        shift
+        ;;
+      --test-cli)
+        test_mode="cli"
+        shift
+        ;;
+      --test-combined)
+        test_mode="combined"
+        shift
+        ;;
+      --test-all)
+        test_mode="all"
+        shift
+        ;;
+      --help|-h)
+        usage
+        exit 0
+        ;;
+      -*)
+        error "Unknown option: $1"
+        usage
+        exit 1
+        ;;
+      *)
+        target_path="$1"
+        shift
+        ;;
+    esac
+  done
+
+  # Validate target path
+  if [[ -z "${target_path}" ]]; then
+    error "Missing required argument: path to .deb file or directory"
+    usage
+    exit 1
+  fi
+
+  # Execute based on mode
+  if [[ "${test_mode}" == "all" ]]; then
+    if [[ ! -d "${target_path}" ]]; then
+      error "For --test-all, target must be a directory: ${target_path}"
+      exit 1
+    fi
+    test_all_packages "${target_path}"
+  elif [[ "${test_mode}" == "fs" ]]; then
+    if [[ ! -f "${target_path}" ]]; then
+      error "File not found: ${target_path}"
+      exit 1
+    fi
+    test_fs_package "${target_path}"
+  elif [[ "${test_mode}" == "cli" ]]; then
+    if [[ ! -f "${target_path}" ]]; then
+      error "File not found: ${target_path}"
+      exit 1
+    fi
+    test_cli_package "${target_path}"
+  elif [[ "${test_mode}" == "combined" ]]; then
+    if [[ ! -f "${target_path}" ]]; then
+      error "File not found: ${target_path}"
+      exit 1
+    fi
+    test_combined_package "${target_path}"
+  else
+    # Legacy mode: auto-detect package type from filename
+    if [[ ! -f "${target_path}" ]]; then
+      error "File not found: ${target_path}"
+      exit 1
+    fi
+
+    local basename
+    basename="$(basename "${target_path}")"
+    local package_type
+    package_type="$(detect_package_type "${basename}")"
+
+    # Route to specific test functions for clearer output
+    case "${package_type}" in
+      fs) test_fs_package "${target_path}" ;;
+      cli) test_cli_package "${target_path}" ;;
+      gui)
+        warn "GUI package testing should use scripts/verify-electron-linux.sh"
+        error "Cannot test GUI package with this script"
+        exit 1
+        ;;
+      *) test_combined_package "${target_path}" ;;
+    esac
+  fi
+}
+
+main "$@"
