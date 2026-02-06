@@ -42,8 +42,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -72,8 +70,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -104,8 +100,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -185,8 +179,6 @@ jobs:
           cat /proc/self/uid_map /proc/self/gid_map 2>/dev/null || true
 
       - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -284,8 +276,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -320,7 +310,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          submodules: recursive
           fetch-depth: 0
 
       - name: Setup Nix
@@ -348,8 +337,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: 'recursive'
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
