@@ -6,6 +6,7 @@
 import { useMDXComponents as getThemeComponents } from 'nextra-theme-docs';
 import { MDXComponents } from 'nextra/mdx-components';
 import { Callout, Cards, Steps, Tabs } from 'nextra/components';
+import { FeatureBubbles } from './components/FeatureBubbles';
 
 // Get the default MDX components
 const themeComponents = getThemeComponents();
@@ -18,6 +19,7 @@ export function useMDXComponents(components: MDXComponents) {
     Cards,
     Steps,
     Tabs,
+    FeatureBubbles,
     ...components,
   };
 }
