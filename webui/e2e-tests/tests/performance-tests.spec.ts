@@ -40,10 +40,26 @@ import { test, expect, Page } from '@playwright/test';
 
 /**
  * Helper: Wait for page to be fully loaded and stable
+ * Note: We avoid 'networkidle' because SSE connections keep the network busy indefinitely.
+ * Instead, we wait for the app to hydrate (task-feed or task-details) and use 'load' state.
  */
 async function waitForPageReady(page: Page) {
-  await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
-  await page.waitForLoadState('networkidle', { timeout: 10000 });
+  // Wait for the app to hydrate - either task-feed (main page) or task-details
+  const mainPage = page.locator('[data-testid="task-feed"]');
+  const detailsPage = page.locator('[data-testid="task-details"]');
+
+  try {
+    await mainPage.or(detailsPage).first().waitFor({
+      state: 'visible',
+      timeout: 15000,
+    });
+  } catch {
+    // Fallback: wait for any header element
+    await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
+  }
+
+  // Wait for load state (not networkidle, which never completes due to SSE)
+  await page.waitForLoadState('load', { timeout: 10000 });
   await page.waitForTimeout(500);
 }
 
