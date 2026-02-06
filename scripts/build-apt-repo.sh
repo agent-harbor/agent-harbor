@@ -9,6 +9,14 @@
 # The repository follows Debian repository conventions and is signed with
 # GPG for package authenticity verification.
 #
+# Supported Packages:
+#   - agent-harbor (CLI): Command-line tools and FUSE filesystem
+#   - agent-harbor-gui (Electron): Desktop GUI application
+#
+# The script automatically discovers and includes all .deb files found in
+# the input directory, regardless of package name. Both CLI and GUI packages
+# will be available in the same repository for user convenience.
+#
 # Usage:
 #   ./scripts/build-apt-repo.sh [OPTIONS]
 #
@@ -49,7 +57,9 @@
 #             Packages.gz
 #     pool/
 #       main/
-#         a/agent-harbor/       package files organized by name
+#         a/agent-harbor/       CLI package files
+#           *.deb
+#         a/agent-harbor-gui/   GUI package files
 #           *.deb
 #     gpg-key.asc               public GPG key for users to import
 #
@@ -298,16 +308,24 @@ sudo apt install agent-harbor
 
 Agent Harbor is split into modular packages for flexible installation:
 
+### CLI Packages
+
 | Package | Description | Dependencies |
 |---------|-------------|--------------|
 | `agent-harbor-fs` | FUSE filesystem host (agentfs-fuse) | fuse3 |
 | `agent-harbor-cli` | CLI tools (ah, ah-fs-snapshots-daemon) | agent-harbor-fs |
-| `agent-harbor` | Meta package (complete suite) | agent-harbor-cli |
+| `agent-harbor` | Meta package (complete CLI suite) | agent-harbor-cli |
+
+### GUI Packages
+
+| Package | Description | Dependencies |
+|---------|-------------|--------------|
+| `agent-harbor-gui` | Desktop application (Electron) | - |
 
 ### Install Options
 
 ```bash
-# Full installation (recommended)
+# Full CLI installation (recommended for server/headless)
 sudo apt install agent-harbor
 
 # CLI-only installation (no GUI)
@@ -315,6 +333,9 @@ sudo apt install agent-harbor-cli
 
 # FUSE filesystem host only
 sudo apt install agent-harbor-fs
+
+# Desktop GUI application
+sudo apt install agent-harbor-gui
 ```
 
 ## Manual GPG Key Installation
