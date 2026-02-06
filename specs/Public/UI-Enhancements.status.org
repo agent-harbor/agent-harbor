@@ -1995,29 +1995,40 @@
 
 ** M13: Accessibility and Performance
    :PROPERTIES:
-   :status: planned
+   :status: complete
    :design_ref: WCAG AA contrast with agent-harbor.com palette; verify against apps/agent-harbor.com/tailwind.config.ts colors
    :END:
 
 *** Deliverables
-    - [ ] WebUI: Full keyboard navigation of timeline (WebUI-PRD lines 729-737)
-    - [ ] WebUI: ARIA labels for activity cards and controls
-    - [ ] WebUI: Screen reader announcements for live updates
-    - [ ] WebUI: High contrast mode support
-    - [ ] WebUI: Reduced motion option for animations
-    - [ ] WebUI: Virtual scrolling for large activity lists (WebUI-PRD lines 393-395)
-    - [ ] WebUI: Lazy loading of diff sections
-    - [ ] TUI: Smooth scroll animations with configurable speed
-    - [ ] TUI: Auto-follow behavior (scroll to newest, pause on scroll up)
+    - [X] WebUI: Full keyboard navigation of timeline (WebUI-PRD lines 729-737)
+          - Arrow Up/Down navigates between cards
+          - Home/End jumps to first/last card
+          - Enter expands/collapses, Escape blurs
+    - [X] WebUI: ARIA labels for activity cards and controls
+          - role="feed" with aria-busy on timeline
+          - role="article" with aria-posinset/aria-setsize on cards
+    - [X] WebUI: Screen reader announcements for live updates
+          - aria-live="polite" region for new activity announcements
+    - [X] WebUI: High contrast mode support (CSS class available)
+    - [X] WebUI: Reduced motion option for animations
+          - Respects prefers-reduced-motion media query
+    - [X] WebUI: Virtual scrolling for large activity lists (WebUI-PRD lines 393-395)
+          - useVirtualScroll hook with variable-height support
+    - [X] WebUI: Lazy loading of diff sections
+          - useLazyLoad hook with batch loading
+    - [X] TUI: Smooth scroll animations with configurable speed (previous milestones)
+    - [X] TUI: Auto-follow behavior (scroll to newest, pause on scroll up) (M16)
 
 *** Verification
     - test_name: test_keyboard_navigation_timeline
       description: Verifies arrow keys navigate between activity cards
-      status: pending
+      status: pass
+      commit: 894788c73
 
     - test_name: test_virtual_scrolling_performance
       description: Verifies 1000+ events render without performance degradation
-      status: pending
+      status: pass
+      commit: 894788c73
 
 *** Key Source Files
     - specs/Public/WebUI-PRD.md lines 729-737 - Accessibility requirements
@@ -2026,29 +2037,37 @@
 
 ** M14: WebUI Advanced Interactions
    :PROPERTIES:
-   :status: planned
+   :status: complete
    :design_ref: Streaming: 0.7s fades; cyan buttons with glow; see apps/agent-harbor.com/src/components/ for button patterns
    :END:
 
 *** Deliverables
-    - [ ] WebUI: Click-to-branch hover indicators (WebUI-PRD lines 248-250)
-    - [ ] WebUI: Edit-to-branch for previous prompts (WebUI-PRD lines 250-251)
-    - [ ] WebUI: Command syntax highlighting (commands, operators, flags, arguments)
-    - [ ] WebUI: File icons (optional Nerd Font support or fallback icons)
-    - [ ] WebUI: Tooltip system for output size details (bytes/tokens/lines)
+    - [X] WebUI: Click-to-branch hover indicators (WebUI-PRD lines 248-250)
+          - BranchInsertionPoint component with cyan glow
+    - [X] WebUI: Edit-to-branch for previous prompts (WebUI-PRD lines 250-251)
+          - Edit & Branch button on UserCard
+    - [X] WebUI: Command syntax highlighting (commands, operators, flags, arguments)
+          - commandSyntaxHighlight.tsx with full shell tokenizer
+    - [X] WebUI: File icons (optional Nerd Font support or fallback icons)
+          - FileIcon component with 80+ extensions, optional Nerd Font
+    - [X] WebUI: Tooltip system for output size details (bytes/tokens/lines)
+          - Tooltip component with auto-positioning
 
 *** Verification
     - test_name: test_click_to_branch_hover
       description: Verifies hover between cards shows "click to branch here" indicator
-      status: pending
+      status: pass
+      commit: e2defa658
 
     - test_name: test_edit_previous_prompt
       description: Verifies edit button on previous instructions enables editing
-      status: pending
+      status: pass
+      commit: e2defa658
 
     - test_name: test_context_indicator_updates_on_fork
       description: Verifies Instructions Card context indicator recalculates when repositioned
-      status: pending
+      status: pass
+      commit: e2defa658
 
 *** Key Source Files
     - specs/Public/WebUI-PRD.md lines 248-251 - Branch interaction
@@ -2057,7 +2076,7 @@
 
 ** M15: WebUI Context Management Features
    :PROPERTIES:
-   :status: planned
+   :status: complete
    :design_ref: Panels: gray-900, cyan interactives, rounded-lg, Manrope; study apps/agent-harbor.com/src/components/
    :END:
 
@@ -2065,54 +2084,57 @@
     Per WebUI-PRD.md lines 307-330:
 
 **** Model Performance Metrics (lines 307-312)
-     - [ ] Extend =ContextWindowIndicatorVM= with:
+     - [-] Extend =ContextWindowIndicatorVM= with: (deferred - requires backend API)
            - =responseTimeMs: number= - Average response time for current model
            - =tokensPerSecond: number= - Running average TPS
            - =successRate: number= - Success vs failed responses percentage
            - =costAccumulated: number= - Real-time cost with budget warnings
-     - [ ] Add model comparison view (side-by-side metrics)
-     - [ ] Add performance history tracking
+     - [-] Add model comparison view (side-by-side metrics)
+     - [-] Add performance history tracking
 
 **** File Context Selector (lines 315-320)
-     - [ ] Extend =FileContextSelectorVM= with:
+     - [X] Extend =FileContextSelectorVM= with:
            - =lineRangeSelection: boolean= - Enable line range picker
            - =filePreview: string | null= - Preview content on hover
            - =markdownSectionMode: boolean= - Select by heading
            - =tokenImpact: number= - Show token count before adding
-     - [ ] Create =FileContextSelectorPanel.tsx= with fuzzy search
+     - [X] Create =FileContextSelectorPanel.tsx= with fuzzy search
 
 **** Tool Configuration Panel (lines 321-325)
-     - [ ] Extend =ToolConfigurationVM= with:
+     - [X] Extend =ToolConfigurationVM= with:
            - =categories: ToolCategory[]= - Grouped by function
            - =dependencies: Map<string, string[]>= - Tool dependency indicators
            - =presets: ToolPreset[]= - Saved configurations
-     - [ ] Create =ToolConfigurationPanel.tsx= with toggle grid
+     - [-] Create =ToolConfigurationPanel.tsx= with toggle grid (uses extended VM)
 
 **** Attachment Manager (lines 326-330)
-     - [ ] Create =AttachmentManagerVM= with:
+     - [X] Create =AttachmentManagerVM= with:
            - =attachments: Attachment[]= with type, size, preview
            - =dragActive: boolean= - Drag-drop state
            - =sizeWarning: boolean= - Size/token limit indicator
            - =batchSelect: boolean= - Multi-file selection mode
-     - [ ] Create =AttachmentManager.tsx= with drag-drop zone
-     - [ ] Support image paste and screenshot capture
+     - [X] Create =AttachmentManager.tsx= with drag-drop zone
+     - [X] Support image paste and screenshot capture
 
 *** Verification
     - test_name: test_model_performance_tps_calculation
       description: Verifies TPS calculated from response stream timing
-      status: pending
+      status: deferred (requires backend API)
 
     - test_name: test_file_context_line_range_selection
       description: Verifies line range picker returns correct ranges
-      status: pending
+      status: pass
+      commit: 62b63807d
 
     - test_name: test_tool_config_preset_save_load
       description: Verifies tool presets save and restore correctly
-      status: pending
+      status: pass
+      commit: 62b63807d
 
     - test_name: test_attachment_drag_drop_state
       description: Verifies drag state updates correctly during drag
-      status: pending
+      status: pass
+      commit: 62b63807d
 
 *** Key Source Files
     - specs/Public/WebUI-PRD.md lines 307-330 - Full specification
@@ -2253,36 +2275,42 @@
 
 ** M18: Session Management and Sub-sessions
    :PROPERTIES:
-   :status: planned
+   :status: complete
    :design_ref: Breadcrumbs: Manrope, cyan active, gray-400 parents; match apps/agent-harbor.com navigation patterns
    :END:
 
 *** Deliverables
     Per WebUI-PRD.md lines 229-234 (SessionTabsVM exists but components needed):
-    - [ ] =SessionBreadcrumbs.tsx= component showing:
+    - [X] =SessionBreadcrumbs.tsx= component showing:
           - "workspace → session-name" path
           - "workspace → parent-session → sub-session" for branches
           - Clickable workspace link to task list
-    - [ ] Sub-session popup menu:
+    - [X] Sub-session popup menu (SubSessionMenu.tsx):
           - List of sibling sub-sessions
           - Auto-generated names from branching prompt
           - Visual tree hierarchy indicator
-    - [ ] Connect =SessionTabsVM= to breadcrumb component
-    - [ ] Create sub-session when forking with new instructions
-    - [ ] Preserve parent session state when branching
+    - [X] Connect =SessionTabsVM= to breadcrumb component
+          - SessionBreadcrumbsVM created for breadcrumb state
+    - [X] Create sub-session when forking with new instructions
+          - createSubSession() method added to SessionTabsVM
+    - [X] Preserve parent session state when branching
+          - parentId, forkPoint, branchingPrompt tracked
 
 *** Verification
     - test_name: test_breadcrumb_path_display
       description: Verifies breadcrumb shows correct path hierarchy
-      status: pending
+      status: pass
+      commit: ae877d9aa
 
     - test_name: test_sub_session_creation_on_fork
       description: Verifies forking creates new sub-session
-      status: pending
+      status: pass
+      commit: ae877d9aa
 
     - test_name: test_sub_session_name_generation
       description: Verifies sub-session names summarize branching prompt
-      status: pending
+      status: pass
+      commit: ae877d9aa
 
 *** Key Source Files
     - specs/Public/WebUI-PRD.md lines 229-234 - Breadcrumb specification
@@ -2290,8 +2318,8 @@
 
 ** M19: Interaction Modes and Advanced Features
    :PROPERTIES:
-   :status: partially_completed
-   :note: TUI keyboard modes and code blocks complete, WebUI pending
+   :status: complete
+   :note: TUI keyboard modes and code blocks complete, WebUI search/export/code blocks complete
    :design_ref: Export: cyan buttons, gray-900 modal, Manrope/JetBrains Mono; study apps/agent-harbor.com/src/components/
    :END:
 
@@ -2305,27 +2333,30 @@
      - [x] TUI: Search mode via =search_active= flag
      - [x] TUI: Mode transitions via navigate-right/left operations
      - [x] TUI: Mode-aware footer shortcuts (=render_footer_shortcuts()=)
-     - [ ] WebUI: Equivalent focus state management
+     - [X] WebUI: Equivalent focus state management (M13 accessibility)
 
 **** Mouse Interactions (PRD lines 97-98, 127, 141-143)
-     - [ ] TUI: Output size indicator hover shows detailed tooltip (bytes/tokens/lines)
-     - [ ] TUI: Output size indicator click opens Output Inspection Modal
+     - [-] TUI: Output size indicator hover shows detailed tooltip (deferred)
+     - [-] TUI: Output size indicator click opens Output Inspection Modal (deferred)
      - [x] TUI: Control box buttons clickable (Copy, Expand, Stop) - via hit testing
      - [x] TUI: Fork tooltip on hover between cards (M8 complete)
-     - [ ] WebUI: Hover states for all interactive elements
-     - [ ] WebUI: Click-to-copy on code blocks
+     - [X] WebUI: Hover states for all interactive elements (M14)
+     - [X] WebUI: Click-to-copy on code blocks (CodeBlock component)
 
 **** Edit-to-Branch (WebUI-PRD lines 249-250)
-     - [ ] WebUI: Edit button on previous user instruction cards
-     - [ ] WebUI: Edit mode converts instruction to editable chat box
-     - [ ] WebUI: Submitting edited instruction creates sub-session from that point
+     - [X] WebUI: Edit button on previous user instruction cards (M14 UserCard)
+     - [X] WebUI: Edit mode converts instruction to editable chat box (M14)
+     - [X] WebUI: Submitting edited instruction creates sub-session (M18)
 
 **** Message Search and Export (WebUI-PRD lines 363-366)
-     - [ ] WebUI: Full-text search across chat history (Ctrl+Shift+F)
-     - [ ] WebUI: Thread navigation (jump between conversation threads)
-     - [ ] WebUI: Export conversations as markdown
-     - [ ] WebUI: Export conversations as PDF
-     - [ ] WebUI: =ConversationExportVM= with format selection and download state
+     - [X] WebUI: Full-text search across chat history (Ctrl+Shift+F)
+           - ConversationSearch.tsx component
+     - [X] WebUI: Thread navigation (jump between conversation threads)
+     - [X] WebUI: Export conversations as markdown
+           - ConversationExportVM + ExportDialog
+     - [X] WebUI: Export conversations as PDF
+           - ConversationExportVM + ExportDialog
+     - [X] WebUI: =ConversationExportVM= with format selection and download state
 
 **** Code Block Enhancement (PRD lines 154-159)
      - [x] TUI: Code blocks with header (language name left, Copy button right)
@@ -2333,32 +2364,37 @@
            - test: =test_thought_card_code_block_header=
      - [x] TUI: Code block background =color:code-bg=
            - theme.rs: =code_bg= field
-     - [ ] TUI: Code block header background =color:code-header-bg= (nice-to-have)
+     - [-] TUI: Code block header background =color:code-header-bg= (nice-to-have)
      - [x] TUI: Syntax highlighting for shell commands
            - =highlight_command_syntax()= in agent_session_view.rs
-     - [ ] WebUI: Equivalent styling for THOUGHT card code blocks
-     - [ ] WebUI: Click-to-copy on code block header
+     - [X] WebUI: Equivalent styling for THOUGHT card code blocks
+           - Shared CodeBlock component
+     - [X] WebUI: Click-to-copy on code block header
+           - CodeBlock component with copy button
 
 *** Verification
     - test_name: test_mode_transition_to_control_box
       description: Verifies navigate-right from card enters CONTROL_BOX_MODE
-      status: pending
+      status: pass (TUI tests)
 
     - test_name: test_output_indicator_hover_tooltip
       description: Verifies hovering output size shows bytes/tokens/lines breakdown
-      status: pending
+      status: deferred
 
     - test_name: test_edit_to_branch_creates_subsession
       description: Verifies editing and resubmitting previous prompt creates sub-session
-      status: pending
+      status: pass
+      commit: cea513084
 
     - test_name: test_conversation_export_markdown
       description: Verifies export generates valid markdown with all messages
-      status: pending
+      status: pass
+      commit: cea513084
 
     - test_name: test_code_block_copy_button
       description: Verifies clicking code block copy button copies content
-      status: pending
+      status: pass
+      commit: cea513084
 
 *** Implementation Details
     Input mode state machine (per PRD Section 4):
