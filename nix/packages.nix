@@ -62,7 +62,45 @@
         };
       };
 
-      # Build the ah binary from the workspace
+      # Build the ah binary from the workspace (unwrapped version for portable builds)
+      # This version does not include the wrapper script, making it suitable for
+      # portable distributions where the sandbox-tools path is not known at build time.
+      ah-binary-unwrapped = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "agent-harbor-cli";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = {
+            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+          };
+        };
+        nativeBuildInputs = [
+          pkgs.pkg-config
+        ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "--bin"
+          "ah"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        meta = with pkgs.lib; {
+          description = "Agent Harbor CLI (unwrapped)";
+          license = licenses.mit;
+          mainProgram = "ah";
+        };
+      };
+
+      # Build the ah binary from the workspace (wrapped with sandbox-tools path)
+      # This version includes a wrapper script that sets AH_SANDBOX_TOOLS_DIR
+      # for the default Nix-based installation.
       ah-binary = pkgs.rustPlatform.buildRustPackage rec {
         pname = "agent-harbor-cli";
         version = "0.1.0";
@@ -384,6 +422,51 @@
             chmod -w $out/bin/agentfs-fuse
           '';
 
+      # Portable ah CLI binary for non-Nix Linux systems
+      # This creates a self-contained distribution with the ah binary and bundled libseccomp.
+      # The binary is patched to use the standard system dynamic linker (/lib64/ld-linux-x86-64.so.2)
+      # and has its rpath set to find the bundled libseccomp relative to the binary location.
+      #
+      # Structure:
+      #   $out/bin/ah           - The CLI binary
+      #   $out/lib/libseccomp.so.2 - Bundled libseccomp library
+      #
+      # The binary has these runtime dependencies:
+      #   - libc.so.6 (glibc) - system library, present on all Linux distributions
+      #   - libm.so.6 (math) - part of glibc
+      #   - libgcc_s.so.1 (GCC runtime) - typically available on all distributions
+      #   - libseccomp.so.2 - bundled in lib/ directory
+      #
+      # Note: We use ah-binary-unwrapped to get the raw binary without the wrapper
+      # script that sets AH_SANDBOX_TOOLS_DIR (which references Nix store paths).
+      ah-portable =
+        pkgs.runCommand "ah-portable"
+          {
+            nativeBuildInputs = [ pkgs.patchelf ];
+          }
+          ''
+            mkdir -p $out/bin $out/lib
+
+            # Copy the ah binary from the unwrapped version (no Nix wrapper script)
+            cp ${ah-binary-unwrapped}/bin/ah $out/bin/ah
+            chmod +w $out/bin/ah
+
+            # Copy libseccomp - required for sandbox functionality
+            cp ${pkgs.libseccomp.lib}/lib/libseccomp.so.2 $out/lib/
+            chmod +w $out/lib/libseccomp.so.2
+
+            # Patch the interpreter to use the standard system dynamic linker
+            # This path (/lib64/ld-linux-x86-64.so.2) is standard on x86_64 Linux distributions
+            patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/ah
+
+            # Set rpath to find bundled libraries relative to the binary location
+            # $ORIGIN resolves to the directory containing the binary at runtime
+            patchelf --set-rpath '$ORIGIN/../lib' $out/bin/ah
+
+            # Make files read-only for distribution
+            chmod -w $out/bin/ah $out/lib/libseccomp.so.2
+          '';
+
       # Docker image for server deployments and CI pipelines.
       # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
       # Built with `dockerTools.buildImage` which produces a tarball that can
@@ -453,6 +536,7 @@
       // lib.optionalAttrs isLinux {
         agentfs-fuse = agentfs-fuse-binary;
         agentfs-fuse-portable = agentfs-fuse-portable;
+        ah-portable = ah-portable;
         agent-harbor-fs = agent-harbor-fs;
         agent-harbor-cli = agent-harbor-cli;
         agent-harbor = agent-harbor;
