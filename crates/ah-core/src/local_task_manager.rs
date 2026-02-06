@@ -1319,17 +1319,10 @@ where
                             if let Some(window_id) = existing_window {
                                 best_effort_disable_tmux_window_auto_rename(&window_id);
                                 best_effort_set_tmux_window_background(&window_id);
-                                let split_source = self
-                                    .multiplexer
-                                    .inner()
-                                    .list_panes(&window_id)
-                                    .ok()
-                                    .and_then(|mut panes| panes.pop())
-                                    .unwrap_or_else(|| window_id.clone());
 
                                 match self.multiplexer.inner().split_pane(
                                     Some(&window_id),
-                                    Some(&split_source),
+                                    None,
                                     split_direction,
                                     Some(50),
                                     &CommandOptions {
@@ -1399,19 +1392,10 @@ where
                         }
                         Some(shared) => {
                             // Subsequent task: create a new pane in the shared tasks window.
-                            // Resolve split source from currently live panes each launch so we
-                            // do not keep targeting a pane that was closed after task completion.
-                            let split_source = self
-                                .multiplexer
-                                .inner()
-                                .list_panes(&shared.window_id)
-                                .ok()
-                                .and_then(|mut panes| panes.pop())
-                                .unwrap_or_else(|| shared.window_id.clone());
-
+                            // Target the window, not a pane, so tmux picks a currently live pane.
                             match self.multiplexer.inner().split_pane(
                                 Some(&shared.window_id),
-                                Some(&split_source),
+                                None,
                                 split_direction,
                                 Some(50),
                                 &CommandOptions {
@@ -2524,8 +2508,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tmux_shared_window_refreshes_split_source_from_live_panes() {
-        let mut log = TestLog::new("tmux_shared_window_refreshes_split_source_from_live_panes");
+    async fn tmux_shared_window_splits_by_window_target_to_avoid_stale_panes() {
+        let mut log =
+            TestLog::new("tmux_shared_window_splits_by_window_target_to_avoid_stale_panes");
 
         #[derive(Clone, Default, Debug)]
         struct SharedState {
@@ -2710,12 +2695,8 @@ mod tests {
         let snapshot = mux.snapshot();
         let _ = writeln!(log.file, "snapshot: {snapshot:#?}");
         assert!(
-            snapshot
-                .split_targets
-                .iter()
-                .skip(1)
-                .all(|target| target == "sess:1.0"),
-            "expected shared launches after the initial window to target a live pane from list_panes"
+            snapshot.split_targets.iter().all(|target| target == "sess:1"),
+            "expected shared-window splits to target the window id directly"
         );
     }
 
