@@ -27,6 +27,8 @@
 import { createSignal, For, Show, type JSX } from 'solid-js';
 
 import { ActivityCard } from '../ActivityCard';
+import { Tooltip } from '~/components/common/Tooltip';
+import { highlightCommand } from '~/utils/commandSyntaxHighlight';
 
 // =============================================================================
 // Types
@@ -219,57 +221,18 @@ function PipelineVisualization(props: { stages: PipelineStage[] }): JSX.Element 
 }
 
 /**
- * Command display with syntax highlighting (basic).
+ * Command display with enhanced syntax highlighting.
+ *
+ * Uses the commandSyntaxHighlight utility for comprehensive highlighting of:
+ * - Command names (cyan)
+ * - Flags and options (yellow)
+ * - Quoted strings (green)
+ * - File paths (blue)
+ * - Shell operators (purple)
+ * - Environment variables (orange)
+ * - Redirections (pink)
  */
 function CommandDisplay(props: { command: string }): JSX.Element {
-  // Basic syntax highlighting for shell commands
-  const highlightCommand = (cmd: string): JSX.Element => {
-    // Split by spaces but preserve quoted strings
-    const parts: JSX.Element[] = [];
-    const regex = /(['"].*?['"]|\S+)/g;
-    let match;
-    let lastIndex = 0;
-    let partIndex = 0;
-
-    while ((match = regex.exec(cmd)) !== null) {
-      // Add any whitespace before this match
-      if (match.index > lastIndex) {
-        parts.push(<span>{cmd.slice(lastIndex, match.index)}</span>);
-      }
-
-      const token = match[1] ?? '';
-      let className = 'text-gray-300';
-
-      // First token is typically the command
-      if (partIndex === 0) {
-        className = 'text-cyan-400 font-semibold';
-      }
-      // Flags (starting with -)
-      else if (token.startsWith('-')) {
-        className = 'text-yellow-400';
-      }
-      // Quoted strings
-      else if (token.startsWith('"') || token.startsWith("'")) {
-        className = 'text-green-400';
-      }
-      // Paths (containing /)
-      else if (token.includes('/')) {
-        className = 'text-blue-400';
-      }
-
-      parts.push(<span class={className}>{token}</span>);
-      lastIndex = regex.lastIndex;
-      partIndex++;
-    }
-
-    // Add any remaining text
-    if (lastIndex < cmd.length) {
-      parts.push(<span>{cmd.slice(lastIndex)}</span>);
-    }
-
-    return <>{parts}</>;
-  };
-
   return (
     <div
       class="font-mono text-sm bg-gray-950 rounded-md px-3 py-2 border border-gray-800 overflow-x-auto"
@@ -363,10 +326,59 @@ function OutputDisplay(props: { output: string }): JSX.Element {
         </Show>
       </div>
 
-      {/* Output size indicator */}
-      <div class="mt-1 text-xs text-gray-600 text-right">
-        {formatBytes(new TextEncoder().encode(props.output).length)} • {lines().length} lines
+      {/* Output size indicator with tooltip (M14) */}
+      <OutputSizeIndicator output={props.output} lineCount={lines().length} />
+    </div>
+  );
+}
+
+/**
+ * Output size indicator with detailed tooltip.
+ * Shows bytes, lines, and estimated tokens on hover (M14).
+ */
+function OutputSizeIndicator(props: { output: string; lineCount: number }): JSX.Element {
+  const bytes = () => new TextEncoder().encode(props.output).length;
+
+  // Estimate tokens (rough approximation: ~4 characters per token on average)
+  const estimatedTokens = () => Math.ceil(props.output.length / 4);
+
+  // Format the tooltip content with detailed breakdown
+  const tooltipContent = () => (
+    <div class="space-y-1 font-mono text-xs">
+      <div class="flex justify-between gap-4">
+        <span class="text-gray-400">Bytes:</span>
+        <span class="text-gray-200">{bytes().toLocaleString()}</span>
       </div>
+      <div class="flex justify-between gap-4">
+        <span class="text-gray-400">Lines:</span>
+        <span class="text-gray-200">{props.lineCount.toLocaleString()}</span>
+      </div>
+      <div class="flex justify-between gap-4">
+        <span class="text-gray-400">Est. Tokens:</span>
+        <span class="text-gray-200">~{estimatedTokens().toLocaleString()}</span>
+      </div>
+      <div class="flex justify-between gap-4">
+        <span class="text-gray-400">Characters:</span>
+        <span class="text-gray-200">{props.output.length.toLocaleString()}</span>
+      </div>
+    </div>
+  );
+
+  return (
+    <div class="mt-1 text-right" data-testid="output-size-indicator">
+      <Tooltip content={tooltipContent()} position="top">
+        <span
+          class="
+            text-xs text-gray-600
+            hover:text-gray-400
+            cursor-help
+            transition-colors duration-200
+          "
+          data-testid="output-size-summary"
+        >
+          {formatBytes(bytes())} • {props.lineCount} lines
+        </span>
+      </Tooltip>
     </div>
   );
 }

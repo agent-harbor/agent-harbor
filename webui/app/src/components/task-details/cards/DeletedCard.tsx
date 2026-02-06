@@ -24,6 +24,7 @@
 import { For, Show, type JSX } from 'solid-js';
 
 import { ActivityCard } from '../ActivityCard';
+import { FileIcon } from '~/components/common/FileIcon';
 
 // =============================================================================
 // Types
@@ -76,6 +77,7 @@ function getDirectory(path: string): string {
 
 /**
  * Single deleted file entry display.
+ * Uses FileIcon component for file type icons (M14).
  */
 function FileEntry(props: { path: string; index: number }): JSX.Element {
   const directory = () => getDirectory(props.path);
@@ -92,19 +94,15 @@ function FileEntry(props: { path: string; index: number }): JSX.Element {
       `}
       data-testid={`deleted-file-entry-${props.index}`}
     >
-      {/* Trash icon */}
+      {/* File icon with delete overlay - using FileIcon component (M14) */}
       <span
-        class="flex-shrink-0 text-red-400 mt-0.5"
+        class="flex-shrink-0 mt-0.5 relative opacity-60"
         aria-hidden="true"
+        data-testid={`deleted-file-icon-${props.index}`}
       >
-        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            stroke-width="2"
-            d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
-          />
-        </svg>
+        <FileIcon path={props.path} size="sm" />
+        {/* Delete overlay indicator */}
+        <span class="absolute -top-0.5 -right-0.5 w-2 h-2 bg-red-500 rounded-full" />
       </span>
 
       {/* File path */}
