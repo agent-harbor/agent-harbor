@@ -1493,8 +1493,14 @@ fn log_indicates_waiting_for_user_input(message: &str) -> bool {
         "waiting for intervention",
         "needs your input",
         "requires your input",
+        "authentication required",
+        "not authenticated",
+        "unauthorized",
+        "api error: 401",
         "please run /login",
         "oauth token has expired",
+        "run codex login",
+        "run `codex login`",
     ];
     hints.iter().any(|hint| normalized.contains(hint))
 }
