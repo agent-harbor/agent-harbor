@@ -16,11 +16,20 @@
 #   curl -fsSL https://install.agentharbor.io | sh -s -- [OPTIONS]
 #
 # Options:
+#   --full              Install full suite (agent-harbor) - default
+#   --cli-only          Install CLI tools only (agent-harbor-cli)
+#   --fs-only           Install FUSE filesystem only (agent-harbor-fs)
+#   --with-gui, --gui   Also install the GUI package (agent-harbor-gui)
 #   --dry-run           Show what would be done without making changes
 #   --no-color          Disable colored output
 #   --skip-verify       Skip verification after installation
-#   --with-gui, --gui   Also install the GUI package (agent-harbor-gui)
 #   -h, --help          Show this help message
+#
+# Package Variants:
+#   agent-harbor-fs     FUSE filesystem (agentfs-fuse binary)
+#   agent-harbor-cli    CLI tools (ah, ah-fs-snapshots-daemon)
+#   agent-harbor        Full suite (includes both fs and cli)
+#   agent-harbor-gui    Desktop application (Electron)
 #
 # Supported Platforms:
 #   Linux:
@@ -58,6 +67,10 @@ DRY_RUN="${DRY_RUN:-false}"
 NO_COLOR="${NO_COLOR:-false}"
 SKIP_VERIFY="${SKIP_VERIFY:-false}"
 WITH_GUI="${WITH_GUI:-false}"
+
+# Package variant selection (mutually exclusive: full, cli-only, fs-only)
+# Possible values: "agent-harbor" (full), "agent-harbor-cli", "agent-harbor-fs"
+PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
 
 # Detected system information (populated by detect_os)
 OS=""
@@ -136,10 +149,25 @@ print_banner() {
   printf "        |___/                                                    \n"
   printf "%b" "${NC}"
   printf "\n"
+
+  # Build the installation description based on package variant and GUI option
+  INSTALL_DESC=""
+  case "${PACKAGE_VARIANT}" in
+  agent-harbor)
+    INSTALL_DESC="Full Suite"
+    ;;
+  agent-harbor-cli)
+    INSTALL_DESC="CLI Tools"
+    ;;
+  agent-harbor-fs)
+    INSTALL_DESC="FUSE Filesystem"
+    ;;
+  esac
+
   if [ "${WITH_GUI}" = "true" ]; then
-    printf "Agent Harbor Installation Script (CLI + GUI)\n"
+    printf "Agent Harbor Installation Script (%s + GUI)\n" "${INSTALL_DESC}"
   else
-    printf "Agent Harbor Installation Script (CLI only)\n"
+    printf "Agent Harbor Installation Script (%s)\n" "${INSTALL_DESC}"
   fi
   printf "https://agent-harbor.com\n"
   printf "\n"
@@ -405,14 +433,14 @@ install_apt() {
   log_info "Updating package lists..."
   run_sudo apt-get update -qq
 
-  # Determine which packages to install
+  # Determine which packages to install based on variant and GUI option
   if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing agent-harbor and agent-harbor-gui packages..."
+    log_info "Installing ${PACKAGE_VARIANT} and agent-harbor-gui packages..."
     log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
-    run_sudo apt-get install -y agent-harbor agent-harbor-gui
+    run_sudo apt-get install -y "${PACKAGE_VARIANT}" agent-harbor-gui
   else
-    log_info "Installing agent-harbor package..."
-    run_sudo apt-get install -y agent-harbor
+    log_info "Installing ${PACKAGE_VARIANT} package..."
+    run_sudo apt-get install -y "${PACKAGE_VARIANT}"
   fi
 
   return 0
@@ -432,14 +460,14 @@ install_fedora() {
   log_info "Importing GPG key..."
   run_sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
 
-  # Determine which packages to install
+  # Determine which packages to install based on variant and GUI option
   if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing agent-harbor and agent-harbor-gui packages..."
+    log_info "Installing ${PACKAGE_VARIANT} and agent-harbor-gui packages..."
     log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
-    run_sudo dnf install -y agent-harbor agent-harbor-gui
+    run_sudo dnf install -y "${PACKAGE_VARIANT}" agent-harbor-gui
   else
-    log_info "Installing agent-harbor package..."
-    run_sudo dnf install -y agent-harbor
+    log_info "Installing ${PACKAGE_VARIANT} package..."
+    run_sudo dnf install -y "${PACKAGE_VARIANT}"
   fi
 
   return 0
@@ -459,22 +487,22 @@ install_rhel() {
   log_info "Importing GPG key..."
   run_sudo rpm --import "${YUM_REPO_URL}/gpg-key.asc"
 
-  # Determine which packages to install
+  # Determine which packages to install based on variant and GUI option
   # Use dnf if available (RHEL 8+), otherwise yum
   if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing agent-harbor and agent-harbor-gui packages..."
+    log_info "Installing ${PACKAGE_VARIANT} and agent-harbor-gui packages..."
     log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
     if command -v dnf >/dev/null 2>&1; then
-      run_sudo dnf install -y agent-harbor agent-harbor-gui
+      run_sudo dnf install -y "${PACKAGE_VARIANT}" agent-harbor-gui
     else
-      run_sudo yum install -y agent-harbor agent-harbor-gui
+      run_sudo yum install -y "${PACKAGE_VARIANT}" agent-harbor-gui
     fi
   else
-    log_info "Installing agent-harbor package..."
+    log_info "Installing ${PACKAGE_VARIANT} package..."
     if command -v dnf >/dev/null 2>&1; then
-      run_sudo dnf install -y agent-harbor
+      run_sudo dnf install -y "${PACKAGE_VARIANT}"
     else
-      run_sudo yum install -y agent-harbor
+      run_sudo yum install -y "${PACKAGE_VARIANT}"
     fi
   fi
 
@@ -529,18 +557,19 @@ install_macos() {
     log_info "  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
     log_info ""
     log_info "Then run this installer again, or install directly with:"
-    log_info "  brew install ${HOMEBREW_TAP}"
+    log_info "  brew install blocksense-network/tap/${PACKAGE_VARIANT}"
     return 1
   fi
 
-  # Determine which packages to install
+  # Determine which packages to install based on variant and GUI option
+  BREW_PACKAGE="blocksense-network/tap/${PACKAGE_VARIANT}"
   if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing Agent Harbor CLI and GUI via Homebrew..."
-    run_cmd brew install "${HOMEBREW_TAP}"
+    log_info "Installing ${PACKAGE_VARIANT} and GUI via Homebrew..."
+    run_cmd brew install "${BREW_PACKAGE}"
     run_cmd brew install --cask blocksense-network/tap/agent-harbor-gui
   else
-    log_info "Installing via Homebrew..."
-    run_cmd brew install "${HOMEBREW_TAP}"
+    log_info "Installing ${PACKAGE_VARIANT} via Homebrew..."
+    run_cmd brew install "${BREW_PACKAGE}"
   fi
 
   return 0
@@ -559,23 +588,39 @@ verify_installation() {
 
   log_step "Verifying installation"
 
+  # Determine which command to check based on package variant
+  # - agent-harbor-fs: only has agentfs-fuse
+  # - agent-harbor-cli: has ah command
+  # - agent-harbor: has ah command (full suite)
+  if [ "${PACKAGE_VARIANT}" = "agent-harbor-fs" ]; then
+    VERIFY_CMD="agentfs-fuse"
+    VERIFY_FLAG="--help"
+  else
+    VERIFY_CMD="ah"
+    VERIFY_FLAG="--version"
+  fi
+
   if [ "${DRY_RUN}" = "true" ]; then
-    log_dry_run "ah --version"
+    log_dry_run "${VERIFY_CMD} ${VERIFY_FLAG}"
     return 0
   fi
 
-  if ! command -v ah >/dev/null 2>&1; then
-    log_error "Installation completed but 'ah' command not found in PATH."
+  if ! command -v "${VERIFY_CMD}" >/dev/null 2>&1; then
+    log_error "Installation completed but '${VERIFY_CMD}' command not found in PATH."
     log_error "You may need to restart your shell or add the install location to PATH."
     return 1
   fi
 
-  VERSION_OUTPUT=$(ah --version 2>&1) || {
-    log_error "Installation completed but 'ah --version' failed."
+  VERSION_OUTPUT=$("${VERIFY_CMD}" ${VERIFY_FLAG} 2>&1) || {
+    log_error "Installation completed but '${VERIFY_CMD} ${VERIFY_FLAG}' failed."
     return 1
   }
 
-  log_info "Installation verified: ${VERSION_OUTPUT}"
+  if [ "${PACKAGE_VARIANT}" = "agent-harbor-fs" ]; then
+    log_info "Installation verified: agentfs-fuse is available"
+  else
+    log_info "Installation verified: ${VERSION_OUTPUT}"
+  fi
   return 0
 }
 
@@ -583,17 +628,59 @@ verify_installation() {
 print_success() {
   printf "\n"
   printf "%b==============================================================================%b\n" "${GREEN}" "${NC}"
+
+  # Build success message based on package variant and GUI option
+  SUCCESS_MSG=""
+  case "${PACKAGE_VARIANT}" in
+  agent-harbor)
+    SUCCESS_MSG="Agent Harbor (Full Suite)"
+    ;;
+  agent-harbor-cli)
+    SUCCESS_MSG="Agent Harbor CLI"
+    ;;
+  agent-harbor-fs)
+    SUCCESS_MSG="Agent Harbor FS"
+    ;;
+  esac
+
   if [ "${WITH_GUI}" = "true" ]; then
-    printf "%b  Agent Harbor (CLI + GUI) has been installed successfully!                 %b\n" "${GREEN}" "${NC}"
+    printf "%b  %s + GUI has been installed successfully!%b\n" "${GREEN}" "${SUCCESS_MSG}" "${NC}"
   else
-    printf "%b  Agent Harbor has been installed successfully!                              %b\n" "${GREEN}" "${NC}"
+    printf "%b  %s has been installed successfully!%b\n" "${GREEN}" "${SUCCESS_MSG}" "${NC}"
   fi
   printf "%b==============================================================================%b\n" "${GREEN}" "${NC}"
   printf "\n"
+
+  # Show package contents summary
+  printf "Installed package: %s\n" "${PACKAGE_VARIANT}"
+  case "${PACKAGE_VARIANT}" in
+  agent-harbor)
+    printf "  Contents: Full suite (ah CLI, ah-fs-snapshots-daemon, agentfs-fuse)\n"
+    ;;
+  agent-harbor-cli)
+    printf "  Contents: CLI tools (ah, ah-fs-snapshots-daemon)\n"
+    ;;
+  agent-harbor-fs)
+    printf "  Contents: FUSE filesystem (agentfs-fuse)\n"
+    ;;
+  esac
+  if [ "${WITH_GUI}" = "true" ]; then
+    printf "  + GUI:    Desktop application (agent-harbor-gui)\n"
+  fi
+  printf "\n"
+
   printf "Get started:\n"
-  printf "  ah --help              Show available commands\n"
-  printf "  ah status              Check agent status\n"
-  printf "  ah webui               Start the web interface\n"
+  # Show appropriate commands based on package variant
+  case "${PACKAGE_VARIANT}" in
+  agent-harbor | agent-harbor-cli)
+    printf "  ah --help              Show available commands\n"
+    printf "  ah status              Check agent status\n"
+    printf "  ah webui               Start the web interface\n"
+    ;;
+  agent-harbor-fs)
+    printf "  agentfs-fuse --help    Show FUSE filesystem options\n"
+    ;;
+  esac
   if [ "${WITH_GUI}" = "true" ]; then
     printf "  agent-harbor-gui       Launch the desktop GUI application\n"
   fi
@@ -678,14 +765,26 @@ Usage:
   curl -fsSL https://install.agentharbor.io | sh
   curl -fsSL https://install.agentharbor.io | sh -s -- [OPTIONS]
 
-Options:
+Package Selection (mutually exclusive):
+  --full              Install full suite (agent-harbor) - default
+  --cli-only          Install CLI tools only (agent-harbor-cli)
+  --fs-only           Install FUSE filesystem only (agent-harbor-fs)
+
+Additional Options:
+  --with-gui, --gui   Also install the GUI package (agent-harbor-gui)
   --dry-run           Show what would be done without making changes
   --no-color          Disable colored output
   --skip-verify       Skip verification after installation
-  --with-gui, --gui   Also install the GUI package (agent-harbor-gui)
   -h, --help          Show this help message
 
+Package Contents:
+  agent-harbor-fs     FUSE filesystem (agentfs-fuse binary)
+  agent-harbor-cli    CLI tools (ah, ah-fs-snapshots-daemon)
+  agent-harbor        Full suite (includes both fs and cli)
+  agent-harbor-gui    Desktop application (Electron)
+
 Environment Variables:
+  PACKAGE_VARIANT     Package to install (agent-harbor, agent-harbor-cli, agent-harbor-fs)
   DRY_RUN=true        Same as --dry-run
   NO_COLOR=true       Same as --no-color
   SKIP_VERIFY=true    Same as --skip-verify
@@ -702,18 +801,27 @@ Supported Platforms:
 Manual Installation:
   See https://agent-harbor.com/docs/install for manual instructions.
 
-Example:
-  # Standard installation (CLI only)
+Examples:
+  # Install full suite (default)
   curl -fsSL https://install.agentharbor.io | sh
 
-  # Install CLI + GUI
+  # Install CLI tools only (smaller footprint)
+  curl -fsSL https://install.agentharbor.io | sh -s -- --cli-only
+
+  # Install FUSE filesystem only (minimal)
+  curl -fsSL https://install.agentharbor.io | sh -s -- --fs-only
+
+  # Install full suite with GUI
   curl -fsSL https://install.agentharbor.io | sh -s -- --with-gui
+
+  # Install CLI tools with GUI
+  curl -fsSL https://install.agentharbor.io | sh -s -- --cli-only --with-gui
 
   # Dry run to see what would happen
   curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run
 
-  # Dry run with GUI
-  curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run --with-gui
+  # Dry run with specific variant
+  curl -fsSL https://install.agentharbor.io | sh -s -- --dry-run --cli-only
 
   # Install without verification
   curl -fsSL https://install.agentharbor.io | sh -s -- --skip-verify
@@ -721,9 +829,40 @@ EOF
 }
 
 # Parse command line arguments
+# Note: This runs before colors are set up, so we use printf directly for errors
 parse_args() {
+  # Track if a package variant was explicitly set (for mutual exclusivity check)
+  VARIANT_SET="false"
+
   while [ $# -gt 0 ]; do
     case "$1" in
+    --full)
+      if [ "${VARIANT_SET}" = "true" ]; then
+        printf "[ERROR] Options --full, --cli-only, and --fs-only are mutually exclusive\n" >&2
+        exit 1
+      fi
+      PACKAGE_VARIANT="agent-harbor"
+      VARIANT_SET="true"
+      shift
+      ;;
+    --cli-only)
+      if [ "${VARIANT_SET}" = "true" ]; then
+        printf "[ERROR] Options --full, --cli-only, and --fs-only are mutually exclusive\n" >&2
+        exit 1
+      fi
+      PACKAGE_VARIANT="agent-harbor-cli"
+      VARIANT_SET="true"
+      shift
+      ;;
+    --fs-only)
+      if [ "${VARIANT_SET}" = "true" ]; then
+        printf "[ERROR] Options --full, --cli-only, and --fs-only are mutually exclusive\n" >&2
+        exit 1
+      fi
+      PACKAGE_VARIANT="agent-harbor-fs"
+      VARIANT_SET="true"
+      shift
+      ;;
     --dry-run)
       DRY_RUN="true"
       shift
@@ -745,7 +884,7 @@ parse_args() {
       exit 0
       ;;
     *)
-      log_error "Unknown option: $1"
+      printf "[ERROR] Unknown option: %s\n" "$1" >&2
       usage
       exit 1
       ;;
@@ -771,11 +910,14 @@ main() {
     printf "\n"
   fi
 
+  # Show package variant selection
+  log_info "Package variant: ${PACKAGE_VARIANT}"
+
   # Show GUI installation notice if enabled
   if [ "${WITH_GUI}" = "true" ]; then
     log_info "GUI mode enabled: Will also install the agent-harbor-gui package"
-    printf "\n"
   fi
+  printf "\n"
 
   # Detect the operating system and distribution
   if ! detect_os; then
