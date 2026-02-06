@@ -2840,8 +2840,16 @@ bundle-deb:
 bundle-deb-fs:
     ./scripts/bundle-linux-package.sh deb agent-harbor-fs
 
+# Alias for bundle-deb-fs (alternative naming convention)
+bundle-fs-deb:
+    ./scripts/bundle-linux-package.sh deb agent-harbor-fs
+
 # Bundle the agent-harbor-cli package as a .deb file (Linux only)
 bundle-deb-cli:
+    ./scripts/bundle-linux-package.sh deb agent-harbor-cli
+
+# Alias for bundle-deb-cli (alternative naming convention)
+bundle-cli-deb:
     ./scripts/bundle-linux-package.sh deb agent-harbor-cli
 
 # Bundle all split packages as .deb files (Linux only)
@@ -2857,8 +2865,16 @@ bundle-rpm:
 bundle-rpm-fs:
     ./scripts/bundle-linux-package.sh rpm agent-harbor-fs
 
+# Alias for bundle-rpm-fs (alternative naming convention)
+bundle-fs-rpm:
+    ./scripts/bundle-linux-package.sh rpm agent-harbor-fs
+
 # Bundle the agent-harbor-cli package as an .rpm file (Linux only)
 bundle-rpm-cli:
+    ./scripts/bundle-linux-package.sh rpm agent-harbor-cli
+
+# Alias for bundle-rpm-cli (alternative naming convention)
+bundle-cli-rpm:
     ./scripts/bundle-linux-package.sh rpm agent-harbor-cli
 
 # Bundle all split packages as .rpm files (Linux only)
