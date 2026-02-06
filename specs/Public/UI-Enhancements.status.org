@@ -1915,15 +1915,23 @@
 ** M11: Timeline Search Mode
    :PROPERTIES:
    :status: partially_completed
-   :note: WebUI VM COMPLETE (TimelineSearchVM: 1162 lines, 142 tests), TUI rendering and TimelineSearchOverlay.tsx pending
+   :note: TUI COMPLETE (search overlay, navigation, highlighting), WebUI TimelineSearchOverlay.tsx pending
    :design_ref: Search: backdrop-blur, cyan focus/highlights; see apps/agent-harbor.com/src/app/globals.css for blur effects
    :END:
 
 *** Deliverables
-    - [ ] TUI: Incremental search overlay replacing footer (PRD lines 317-324)
-    - [ ] TUI: Forward/backward search navigation (Ctrl+G / Ctrl+Shift+G)
-    - [ ] TUI: Search result highlighting in cards
-    - [ ] TUI: Search mode keybindings (Enter select, Esc cancel)
+    - [x] TUI: Incremental search overlay replacing footer (PRD lines 317-324)
+          - =render_search_footer()= in agent_session_view.rs replaces footer when =search_active()=
+          - Shows query with "/" prefix, match count (e.g. "1/5"), help text
+    - [x] TUI: Forward/backward search navigation (/ and ? keys, plus F3/Shift+F3)
+          - =advance_search(SearchDirection)= navigates between matches
+          - Wraps around at boundaries
+    - [x] TUI: Search result highlighting in cards
+          - =is_search_match()= and =is_current_search_match()= methods
+          - Cards use =search_match_bg= and =search_current_match_bg= theme colors
+    - [x] TUI: Search mode keybindings (Enter select, Esc cancel)
+          - =confirm_search_mode()= keeps selection at current match
+          - =cancel_search_mode()= restores original scroll/selection position
     - [x] WebUI: =TimelineSearchVM= (viewmodel/timeline-search-vm.ts, 1163 lines, tests passing)
           - Incremental search: =setQuery()=, =performSearch()=
           - Match navigation: =nextMatch()=, =previousMatch()=, =goToMatch()=
@@ -1935,16 +1943,20 @@
 
 *** Verification
     - test_name: test_search_mode_activation
-      description: Verifies Ctrl+F activates search mode and shows overlay
-      status: pending
+      description: Verifies '/' activates search mode and shows overlay
+      status: passing (crates/ah-tui/tests/agent_session_view_model.rs)
 
     - test_name: test_search_navigation_forward_backward
-      description: Verifies Enter/Shift+Enter navigate between matches
-      status: pending
+      description: Verifies '/' and '?' navigate between matches with wrapping
+      status: passing (crates/ah-tui/tests/agent_session_view_model.rs)
 
 *** Key Source Files
     - specs/Public/Agent-Activity-TUI-PRD.md lines 317-324 - Search mode specification
     - specs/Public/WebUI-PRD.md lines 289-293 - WebUI search specification
+    - crates/ah-tui/src/view_model/agent_session_model.rs - Search state and navigation methods
+    - crates/ah-tui/src/view/agent_session_view.rs - =render_search_footer()= and card highlighting
+    - crates/ah-tui/src/theme.rs - =search_match_bg=, =search_current_match_bg= colors
+    - crates/ah-tui/tests/agent_session_view_model.rs - Comprehensive search mode tests
 
 ** M12: Output Inspection Modal
    :PROPERTIES:
