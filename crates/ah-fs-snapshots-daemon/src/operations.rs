@@ -189,7 +189,10 @@ pub async fn handle_zfs_clone(snapshot: String, clone: String) -> Response {
                     }
                     Err(e) => {
                         error!(operation = "zfs_clone", clone = %clone, snapshot = %snapshot, error = %e, "Failed to mount ZFS clone");
-                        Response::error(format!("ZFS clone created but could not be mounted: {}", e))
+                        Response::error(format!(
+                            "ZFS clone created but could not be mounted: {}",
+                            e
+                        ))
                     }
                 }
             }

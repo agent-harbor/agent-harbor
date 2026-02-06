@@ -65,7 +65,8 @@ impl super::BranchesEnumerator for LocalBranchesEnumerator {
                     }
                 };
 
-                let default_branch = repo_record.default_branch.unwrap_or_else(|| "main".to_string());
+                let default_branch =
+                    repo_record.default_branch.unwrap_or_else(|| "main".to_string());
                 (root_path, default_branch)
             }
             Err(_) => {
@@ -77,11 +78,7 @@ impl super::BranchesEnumerator for LocalBranchesEnumerator {
                             repo.default_branch().to_string(),
                         ),
                         Err(e) => {
-                            tracing::warn!(
-                                "Failed to open repository at {}: {}",
-                                repository_id,
-                                e
-                            );
+                            tracing::warn!("Failed to open repository at {}: {}", repository_id, e);
                             return Vec::new();
                         }
                     }

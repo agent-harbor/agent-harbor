@@ -109,11 +109,7 @@ async fn main() -> Result<()> {
 }
 
 fn resolve_daemon_logging_paths(logging: &ah_logging::CliLoggingArgs) -> (PathBuf, PathBuf) {
-    let log_dir = logging
-        .log_dir
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or_else(get_log_directory);
+    let log_dir = logging.log_dir.as_ref().map(PathBuf::from).unwrap_or_else(get_log_directory);
 
     let daemon_log_path = match logging.log_file.as_deref() {
         Some(path) if Path::new(path).is_absolute() => PathBuf::from(path),

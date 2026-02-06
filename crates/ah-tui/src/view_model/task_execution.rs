@@ -334,8 +334,20 @@ impl TaskExecutionViewModel {
 
             if log_indicates_waiting_for_user_input(message) {
                 // Some providers communicate "needs reprompt/login" as plain log lines instead of
-                // emitting a paused status event. Surface this state in the dashboard explicitly.
-                self.apply_status_update(TaskState::Paused);
+                // emitting a terminal status event. Mark the task complete so dashboard actions
+                // transition from Stop -> Clear even without an explicit final status packet.
+                self.apply_status_update(TaskState::Completed);
+            }
+        }
+
+        if let SessionEvent::RawAcpMessage {
+            raw_json, method, ..
+        } = &event
+        {
+            if raw_acp_message_indicates_turn_complete(raw_json, method.as_deref()) {
+                // Some ACP providers do not emit an explicit terminal status after answering
+                // the initial prompt. Treat end-of-turn as task completion for dashboard cards.
+                self.apply_status_update(TaskState::Completed);
             }
         }
 
@@ -469,7 +481,30 @@ impl TaskExecutionViewModel {
                             ArenaSide::Left => &mut arena.left,
                             ArenaSide::Right => &mut arena.right,
                         };
-                        side_vm.state = clamp_status_update(side_vm.state, TaskState::Paused);
+                        side_vm.state = clamp_status_update(side_vm.state, TaskState::Completed);
+                    }
+
+                    let combined = combined_arena_state(arena.left.state, arena.right.state);
+                    self.apply_status_update(combined);
+                }
+            }
+        }
+
+        if let SessionEvent::RawAcpMessage {
+            raw_json, method, ..
+        } = &event
+        {
+            if raw_acp_message_indicates_turn_complete(raw_json, method.as_deref()) {
+                if let Some(arena) = self.arena.as_mut() {
+                    let side = arena
+                        .side_for_session_id(session_id)
+                        .or_else(|| arena.assign_unbound_session(session_id));
+                    if let Some(side) = side {
+                        let side_vm = match side {
+                            ArenaSide::Left => &mut arena.left,
+                            ArenaSide::Right => &mut arena.right,
+                        };
+                        side_vm.state = clamp_status_update(side_vm.state, TaskState::Completed);
                     }
 
                     let combined = combined_arena_state(arena.left.state, arena.right.state);
@@ -1033,7 +1068,10 @@ fn combined_arena_state(left: TaskState, right: TaskState) -> TaskState {
 
     // Any running-ish state means the arena is still active.
     let is_runningish = |s: TaskState| {
-        matches!(s, TaskState::Running | TaskState::Pausing | TaskState::Resuming)
+        matches!(
+            s,
+            TaskState::Running | TaskState::Pausing | TaskState::Resuming
+        )
     };
     if is_runningish(left) || is_runningish(right) {
         return TaskState::Running;
@@ -1068,6 +1106,42 @@ fn log_indicates_waiting_for_user_input(message: &str) -> bool {
         "run `codex login`",
     ];
     hints.iter().any(|hint| normalized.contains(hint))
+}
+
+fn raw_acp_message_indicates_turn_complete(raw_json: &str, method: Option<&str>) -> bool {
+    let method_is_session_update = method
+        .map(|value| value.to_ascii_lowercase().starts_with("session/update"))
+        .unwrap_or(true);
+    if !method_is_session_update {
+        return false;
+    }
+
+    let Ok(raw_value) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return false;
+    };
+
+    raw_json_contains_end_turn_stop_reason(&raw_value)
+}
+
+fn raw_json_contains_end_turn_stop_reason(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(key, nested)| {
+            if key.eq_ignore_ascii_case("stopReason") || key.eq_ignore_ascii_case("stop_reason") {
+                nested
+                    .as_str()
+                    .map(normalize_stop_reason)
+                    .is_some_and(|stop_reason| stop_reason == "end_turn")
+            } else {
+                raw_json_contains_end_turn_stop_reason(nested)
+            }
+        }),
+        serde_json::Value::Array(items) => items.iter().any(raw_json_contains_end_turn_stop_reason),
+        _ => false,
+    }
+}
+
+fn normalize_stop_reason(value: &str) -> String {
+    value.trim().to_ascii_lowercase().replace(['-', ' '], "_")
 }
 
 fn summarize_event_for_dashboard(event: &SessionEvent) -> Option<String> {

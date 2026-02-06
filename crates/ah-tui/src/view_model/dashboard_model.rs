@@ -1598,7 +1598,9 @@ impl ViewModel {
                                     // Update metadata to reflect failure
                                     task_card.metadata.state = TaskState::Failed;
                                     // Add failure message to recent output so it stays visible after completion
-                                    task_card.recent_output.push(format!("Launch failed: {}", error));
+                                    task_card
+                                        .recent_output
+                                        .push(format!("Launch failed: {}", error));
                                     let max_rows = settings_clone.activity_rows();
                                     if task_card.recent_output.len() > max_rows {
                                         let excess = task_card.recent_output.len() - max_rows;
@@ -2202,7 +2204,10 @@ impl ViewModel {
         // a slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions
         // reject these model ids, so we normalize to the base id.
         if base.starts_with("gpt-")
-            && matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh")
+            && matches!(
+                suffix,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+            )
         {
             return base;
         }
@@ -2418,17 +2423,17 @@ impl ViewModel {
         // Create initial draft card
         let default_agents = Self::sanitize_default_agents_for_draft(
             settings.default_agents.clone().unwrap_or_else(|| {
-            vec![AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                model: "gpt-5.2-codex".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: Some("GPT-5.2 Codex".to_string()),
-                acp_stdio_launch_command: None,
-            }]
+                vec![AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-5.2-codex".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: Some("GPT-5.2 Codex".to_string()),
+                    acp_stdio_launch_command: None,
+                }]
             }),
         );
         let draft_cards = vec![Self::create_draft_task_internal(

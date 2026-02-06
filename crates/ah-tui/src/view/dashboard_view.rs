@@ -762,7 +762,9 @@ fn render_compact_task_card(
     let (state_icon, state_color, state_label) = match state {
         TaskState::Queued | TaskState::Provisioning => ("◌", theme.warning, "Queued"),
         TaskState::Paused => ("🔔", theme.success, "Ready"),
-        TaskState::Running | TaskState::Pausing | TaskState::Resuming => ("●", theme.warning, "Running"),
+        TaskState::Running | TaskState::Pausing | TaskState::Resuming => {
+            ("●", theme.warning, "Running")
+        }
         TaskState::Stopping => ("●", theme.warning, "Stopping"),
         TaskState::Stopped => ("■", theme.muted, "Stopped"),
         TaskState::Completed => ("✓", theme.success, "Completed"),
@@ -778,9 +780,7 @@ fn render_compact_task_card(
     );
 
     let status_style = if is_reprompt_state || is_completion_state {
-        Style::default()
-            .fg(state_color)
-            .add_modifier(Modifier::BOLD)
+        Style::default().fg(state_color).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(state_color).add_modifier(Modifier::DIM)
     };
@@ -1053,7 +1053,9 @@ fn render_compact_task_card(
         if max_lines > 0 {
             let mut lines: Vec<String> = Vec::new();
             match &card.card_type {
-                TaskCardType::Active { activity_entries, .. } => {
+                TaskCardType::Active {
+                    activity_entries, ..
+                } => {
                     let mut selected: Vec<&AgentActivityRow> =
                         activity_entries.iter().rev().take(max_lines).collect();
                     selected.reverse();
@@ -1070,13 +1072,19 @@ fn render_compact_task_card(
                                 format!("🗑 {}", file_path)
                             }
                             AgentActivityRow::UserInput { author, .. } => format!("👤 {}", author),
-                            AgentActivityRow::ToolUse { tool_name, .. } => format!("🔧 {}", tool_name),
+                            AgentActivityRow::ToolUse { tool_name, .. } => {
+                                format!("🔧 {}", tool_name)
+                            }
                         };
                         lines.push(line);
                     }
                 }
-                TaskCardType::Completed { delivery_indicators }
-                | TaskCardType::Merged { delivery_indicators } => {
+                TaskCardType::Completed {
+                    delivery_indicators,
+                }
+                | TaskCardType::Merged {
+                    delivery_indicators,
+                } => {
                     if !delivery_indicators.is_empty() {
                         lines.push(delivery_indicators.clone());
                     }

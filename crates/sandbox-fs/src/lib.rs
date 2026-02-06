@@ -325,17 +325,15 @@ impl FilesystemManager {
                     ))
                 })?;
             } else {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .open(target_path)
-                    .map_err(|e| {
+                std::fs::OpenOptions::new().create(true).write(true).open(target_path).map_err(
+                    |e| {
                         Error::Mount(format!(
                             "Failed to create bind mount target file {}: {}",
                             target_path.display(),
                             e
                         ))
-                    })?;
+                    },
+                )?;
             }
         }
 

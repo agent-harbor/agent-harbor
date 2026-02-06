@@ -101,8 +101,7 @@ fn test_repository_modal_accepts_existing_directory_path() {
         log_hint
     );
     assert_eq!(
-        vm.draft_cards[0].repository,
-        dir_path,
+        vm.draft_cards[0].repository, dir_path,
         "expected repository to be updated from typed path (log: {})",
         log_hint
     );
@@ -150,7 +149,11 @@ async fn test_repository_modal_populates_after_background_load() {
 
     vm.open_modal(ModalState::RepositorySearch);
 
-    let _ = writeln!(log, "after_open: loading_repositories={}", vm.loading_repositories);
+    let _ = writeln!(
+        log,
+        "after_open: loading_repositories={}",
+        vm.loading_repositories
+    );
     let _ = writeln!(
         log,
         "after_open: available_repositories={:?}",
@@ -159,10 +162,7 @@ async fn test_repository_modal_populates_after_background_load() {
     let _ = writeln!(
         log,
         "after_open: modal_options_len={}",
-        vm.active_modal
-            .as_ref()
-            .map(|m| m.filtered_options.len())
-            .unwrap_or(0)
+        vm.active_modal.as_ref().map(|m| m.filtered_options.len()).unwrap_or(0)
     );
 
     vm.start_background_loading();
@@ -176,7 +176,11 @@ async fn test_repository_modal_populates_after_background_load() {
     }
     vm.check_background_loading();
 
-    let _ = writeln!(log, "after_load: loading_repositories={}", vm.loading_repositories);
+    let _ = writeln!(
+        log,
+        "after_load: loading_repositories={}",
+        vm.loading_repositories
+    );
     let _ = writeln!(
         log,
         "after_load: available_repositories={:?}",
@@ -185,10 +189,7 @@ async fn test_repository_modal_populates_after_background_load() {
     let _ = writeln!(
         log,
         "after_load: modal_options_len={}",
-        vm.active_modal
-            .as_ref()
-            .map(|m| m.filtered_options.len())
-            .unwrap_or(0)
+        vm.active_modal.as_ref().map(|m| m.filtered_options.len()).unwrap_or(0)
     );
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
@@ -250,8 +251,7 @@ async fn test_repository_modal_populates_after_background_load() {
         log_hint
     );
     assert_eq!(
-        vm.draft_cards[0].repository,
-        "repo-one",
+        vm.draft_cards[0].repository, "repo-one",
         "expected repository selection to apply (log: {})",
         log_hint
     );
@@ -288,11 +288,7 @@ fn test_repository_modal_rejects_missing_directory_path() {
     let initial_repo = draft.repository.clone();
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let missing_path = dir
-        .path()
-        .join("definitely-does-not-exist")
-        .to_string_lossy()
-        .to_string();
+    let missing_path = dir.path().join("definitely-does-not-exist").to_string_lossy().to_string();
 
     vm.open_modal(ModalState::RepositorySearch);
     let modal = vm
@@ -320,8 +316,7 @@ fn test_repository_modal_rejects_missing_directory_path() {
         log_hint
     );
     assert_eq!(
-        vm.draft_cards[0].repository,
-        initial_repo,
+        vm.draft_cards[0].repository, initial_repo,
         "expected repository unchanged on invalid path (log: {})",
         log_hint
     );
@@ -359,10 +354,7 @@ fn test_branch_modal_accepts_typed_branch_name() {
     let branch = "feature/typed-branch".to_string();
 
     vm.open_modal(ModalState::BranchSearch);
-    let modal = vm
-        .active_modal
-        .as_mut()
-        .unwrap_or_else(|| panic!("expected branch modal open"));
+    let modal = vm.active_modal.as_mut().unwrap_or_else(|| panic!("expected branch modal open"));
     modal.input_value = branch.clone();
 
     let handled = vm.handle_keyboard_operation(
@@ -383,8 +375,7 @@ fn test_branch_modal_accepts_typed_branch_name() {
         log_hint
     );
     assert_eq!(
-        vm.draft_cards[0].branch,
-        branch,
+        vm.draft_cards[0].branch, branch,
         "expected typed branch to be applied (log: {})",
         log_hint
     );
@@ -434,9 +425,17 @@ async fn test_branch_modal_populates_after_background_load() {
     vm.open_modal(ModalState::BranchSearch);
 
     let _ = writeln!(log, "after_open: loading_branches={}", vm.loading_branches);
-    let _ = writeln!(log, "after_open: available_branches={:?}", vm.available_branches);
+    let _ = writeln!(
+        log,
+        "after_open: available_branches={:?}",
+        vm.available_branches
+    );
     let _ = writeln!(log, "after_open: modal_state={:?}", vm.modal_state);
-    let _ = writeln!(log, "after_open: active_modal={}", vm.active_modal.is_some());
+    let _ = writeln!(
+        log,
+        "after_open: active_modal={}",
+        vm.active_modal.is_some()
+    );
 
     for _ in 0..50 {
         vm.check_background_loading();
@@ -448,14 +447,15 @@ async fn test_branch_modal_populates_after_background_load() {
     vm.check_background_loading();
 
     let _ = writeln!(log, "after_load: loading_branches={}", vm.loading_branches);
-    let _ = writeln!(log, "after_load: available_branches={:?}", vm.available_branches);
+    let _ = writeln!(
+        log,
+        "after_load: available_branches={:?}",
+        vm.available_branches
+    );
     let _ = writeln!(
         log,
         "after_load: modal_options_len={}",
-        vm.active_modal
-            .as_ref()
-            .map(|m| m.filtered_options.len())
-            .unwrap_or(0)
+        vm.active_modal.as_ref().map(|m| m.filtered_options.len()).unwrap_or(0)
     );
     let log_hint = common::format_log_hint(&log_path, &mut log);
 

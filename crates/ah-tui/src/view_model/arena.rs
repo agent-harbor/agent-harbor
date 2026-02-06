@@ -66,9 +66,8 @@ fn pick_best_candidate_for_software(
     }
 
     if let Some(preferred_model) = preferred_model_id_for_software(software) {
-        if let Some(candidate) = candidates
-            .iter()
-            .find(|candidate| candidate.model == preferred_model)
+        if let Some(candidate) =
+            candidates.iter().find(|candidate| candidate.model == preferred_model)
         {
             let mut opponent = (*candidate).clone();
             opponent.count = 1;
@@ -80,9 +79,7 @@ fn pick_best_candidate_for_software(
     // plain base id when possible. This avoids selecting models that are known to be rejected
     // by ChatGPT-account Codex sessions (e.g. `gpt-5.2-codex/high`).
     if software == AgentSoftware::Codex {
-        if let Some(candidate) = candidates
-            .iter()
-            .find(|candidate| !candidate.model.contains('/'))
+        if let Some(candidate) = candidates.iter().find(|candidate| !candidate.model.contains('/'))
         {
             let mut opponent = (*candidate).clone();
             opponent.count = 1;

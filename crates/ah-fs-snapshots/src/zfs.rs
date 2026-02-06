@@ -9,9 +9,9 @@ use ah_fs_snapshots_traits::{
     SnapshotRef, WorkingCopyMode,
 };
 use std::collections::HashMap;
+use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::path::Component;
 /// ZFS snapshot provider implementation.
 pub struct ZfsProvider {
     daemon_client: DaemonClient,
@@ -165,7 +165,9 @@ impl ZfsProvider {
 
             let mut parts = line.split_whitespace();
             let Some(fs) = parts.next() else { continue };
-            let Some(mountpoint) = parts.next() else { continue };
+            let Some(mountpoint) = parts.next() else {
+                continue;
+            };
 
             if fs == dataset {
                 return Ok(Some(PathBuf::from(mountpoint)));
@@ -295,10 +297,7 @@ impl ZfsProvider {
 
         if mount_output.status.success() {
             let mut candidates = Vec::new();
-            for (idx, line) in String::from_utf8_lossy(&mount_output.stdout)
-                .lines()
-                .enumerate()
-            {
+            for (idx, line) in String::from_utf8_lossy(&mount_output.stdout).lines().enumerate() {
                 let line = line.trim();
                 if line.is_empty() {
                     continue;
@@ -310,8 +309,12 @@ impl ZfsProvider {
                 }
 
                 let mut parts = line.split_whitespace();
-                let Some(dataset) = parts.next() else { continue };
-                let Some(mountpoint) = parts.next() else { continue };
+                let Some(dataset) = parts.next() else {
+                    continue;
+                };
+                let Some(mountpoint) = parts.next() else {
+                    continue;
+                };
 
                 if mountpoint == "-" || mountpoint == "none" || mountpoint == "legacy" {
                     continue;
@@ -610,7 +613,8 @@ impl FsSnapshotProvider for ZfsProvider {
                 }
 
                 // ZFS CoW overlay mode: create snapshot + clone
-                let (dataset, dataset_mountpoint) = self.get_dataset_and_mountpoint_for_path(repo)?;
+                let (dataset, dataset_mountpoint) =
+                    self.get_dataset_and_mountpoint_for_path(repo)?;
                 let workspace_relpath = repo.strip_prefix(&dataset_mountpoint).map_err(|e| {
                     ah_fs_snapshots_traits::Error::provider(format!(
                         "Failed to compute dataset-relative workspace path for {} (mountpoint={}): {}",
@@ -693,17 +697,14 @@ impl FsSnapshotProvider for ZfsProvider {
     fn snapshot_now(&self, ws: &PreparedWorkspace, label: Option<&str>) -> Result<SnapshotRef> {
         let (dataset, dataset_mountpoint) =
             self.get_dataset_and_mountpoint_for_path(&ws.exec_path)?;
-        let workspace_relpath = ws
-            .exec_path
-            .strip_prefix(&dataset_mountpoint)
-            .map_err(|e| {
-                ah_fs_snapshots_traits::Error::provider(format!(
-                    "Failed to compute dataset-relative workspace path for {} (mountpoint={}): {}",
-                    ws.exec_path.display(),
-                    dataset_mountpoint.display(),
-                    e
-                ))
-            })?;
+        let workspace_relpath = ws.exec_path.strip_prefix(&dataset_mountpoint).map_err(|e| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to compute dataset-relative workspace path for {} (mountpoint={}): {}",
+                ws.exec_path.display(),
+                dataset_mountpoint.display(),
+                e
+            ))
+        })?;
         let workspace_relpath = Self::normalize_dataset_relpath(workspace_relpath)?;
 
         let unique_id = ah_fs_snapshots_traits::generate_unique_id();
@@ -751,24 +752,21 @@ impl FsSnapshotProvider for ZfsProvider {
             ));
         }
 
-        let snap_name = snap
-            .id
-            .split('@')
-            .nth(1)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
+        let snap_name =
+            snap.id.split('@').nth(1).filter(|s| !s.trim().is_empty()).ok_or_else(|| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Invalid ZFS snapshot id '{}' (expected '<dataset>@<name>')",
                     snap.id
                 ))
             })?;
 
-        let dataset_mountpoint = Self::get_mounted_dataset_mountpoint(&dataset)?.ok_or_else(|| {
-            ah_fs_snapshots_traits::Error::provider(format!(
-                "ZFS dataset '{}' is not mounted; cannot access snapshot via .zfs",
-                dataset
-            ))
-        })?;
+        let dataset_mountpoint =
+            Self::get_mounted_dataset_mountpoint(&dataset)?.ok_or_else(|| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "ZFS dataset '{}' is not mounted; cannot access snapshot via .zfs",
+                    dataset
+                ))
+            })?;
 
         let snapshot_root = dataset_mountpoint.join(".zfs").join("snapshot").join(snap_name);
         if !snapshot_root.is_dir() {
@@ -807,11 +805,7 @@ impl FsSnapshotProvider for ZfsProvider {
                     .cloned()
                     .or_else(|| snap.id.split('@').next().map(|s| s.to_string()))
                     .unwrap_or_default();
-                let clone_name = format!(
-                    "{}-ah_branch_{}",
-                    dataset,
-                    unique_id
-                );
+                let clone_name = format!("{}-ah_branch_{}", dataset, unique_id);
 
                 // Create clone from the snapshot via daemon
                 let mountpoint = match self.daemon_client.clone_zfs(&snap.id, &clone_name) {

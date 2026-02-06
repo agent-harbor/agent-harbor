@@ -67,10 +67,7 @@ fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
         .output()
         .context("Failed to run git init")?;
     if !init.status.success() {
-        anyhow::bail!(
-            "git init failed: {}",
-            String::from_utf8_lossy(&init.stderr)
-        );
+        anyhow::bail!("git init failed: {}", String::from_utf8_lossy(&init.stderr));
     }
 
     // Use local config so tests don't depend on user/global git config.
@@ -102,7 +99,13 @@ fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
         .context("Failed to stage initial files")?;
 
     let commit = Command::new("git")
-        .args(["-c", "commit.gpgsign=false", "commit", "-m", "Initial commit"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Initial commit",
+        ])
         .current_dir(path)
         .output()
         .context("Failed to run git commit")?;

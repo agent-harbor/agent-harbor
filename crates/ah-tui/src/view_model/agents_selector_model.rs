@@ -2402,6 +2402,9 @@ impl ViewModel {
                             msg.push_str(&format!(" ({})", desired_session_id));
                         }
                     }
+                    if self.suspend_dashboard_mouse_input_for_tmux_focus() {
+                        msg.push_str(" • dashboard mouse off (F2 to re-enable)");
+                    }
                     self.status_bar.status_message = Some(msg);
                     self.needs_redraw = true;
                     return true;
@@ -2557,7 +2560,11 @@ impl ViewModel {
                 match select_output {
                     Ok(output) if output.status.success() => {
                         self.status_bar.error_message = None;
-                        self.status_bar.status_message = Some("Focused task pane".to_string());
+                        let mut msg = "Focused task pane".to_string();
+                        if self.suspend_dashboard_mouse_input_for_tmux_focus() {
+                            msg.push_str(" • dashboard mouse off (F2 to re-enable)");
+                        }
+                        self.status_bar.status_message = Some(msg);
                         if should_zoom {
                             if let Err(error) = ensure_zoomed_single_pane_view() {
                                 self.status_bar.error_message =
@@ -2614,6 +2621,15 @@ impl ViewModel {
                 self.needs_redraw = true;
                 true
             }
+        }
+    }
+
+    fn suspend_dashboard_mouse_input_for_tmux_focus(&mut self) -> bool {
+        if self.settings.mouse_enabled() {
+            self.settings.mouse_enabled = Some(false);
+            true
+        } else {
+            false
         }
     }
 
@@ -4043,6 +4059,9 @@ impl ViewModel {
                 row,
                 bounds,
             } => {
+                if !self.settings.mouse_enabled() {
+                    return Ok(());
+                }
                 if self.handle_mouse_click(action, column, row, &bounds) {
                     self.needs_redraw = true;
                 }
@@ -4052,21 +4071,33 @@ impl ViewModel {
                 row,
                 bounds,
             } => {
+                if !self.settings.mouse_enabled() {
+                    return Ok(());
+                }
                 if self.handle_mouse_drag(column, row, &bounds) {
                     self.needs_redraw = true;
                 }
             }
             Msg::MouseUp { column, row } => {
+                if !self.settings.mouse_enabled() {
+                    return Ok(());
+                }
                 if self.handle_mouse_up(column, row) {
                     self.needs_redraw = true;
                 }
             }
             Msg::MouseScrollUp { column, row } => {
+                if !self.settings.mouse_enabled() {
+                    return Ok(());
+                }
                 if self.handle_mouse_scroll(NavigationDirection::Previous, column, row) {
                     self.needs_redraw = true;
                 }
             }
             Msg::MouseScrollDown { column, row } => {
+                if !self.settings.mouse_enabled() {
+                    return Ok(());
+                }
                 if self.handle_mouse_scroll(NavigationDirection::Next, column, row) {
                     self.needs_redraw = true;
                 }

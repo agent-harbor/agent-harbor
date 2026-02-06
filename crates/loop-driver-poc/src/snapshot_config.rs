@@ -427,16 +427,16 @@ impl SnapshotManager {
         let workspace = provider
             .branch_from_snapshot(&snapshot_ref, WorkingCopyMode::CowOverlay)
             .map_err(|error| {
-                let mut keys: Vec<&str> = snapshot_ref.meta.keys().map(|k| k.as_str()).collect();
-                keys.sort_unstable();
-                anyhow::anyhow!(
-                    "Failed to restore workspace from snapshot {} (provider={} meta_keys={:?}): {}",
-                    snapshot_id,
-                    record.provider,
-                    keys,
-                    error
-                )
-            })?;
+            let mut keys: Vec<&str> = snapshot_ref.meta.keys().map(|k| k.as_str()).collect();
+            keys.sort_unstable();
+            anyhow::anyhow!(
+                "Failed to restore workspace from snapshot {} (provider={} meta_keys={:?}): {}",
+                snapshot_id,
+                record.provider,
+                keys,
+                error
+            )
+        })?;
 
         info!(
             snapshot_id = %snapshot_id,
@@ -480,19 +480,17 @@ impl SnapshotManager {
             meta: record.meta.clone(),
         };
 
-        let mount_path = provider
-            .mount_readonly(&snapshot_ref)
-            .map_err(|error| {
-                let mut keys: Vec<&str> = snapshot_ref.meta.keys().map(|k| k.as_str()).collect();
-                keys.sort_unstable();
-                anyhow::anyhow!(
-                    "Failed to mount snapshot read-only {} (provider={} meta_keys={:?}): {}",
-                    snapshot_id,
-                    record.provider,
-                    keys,
-                    error
-                )
-            })?;
+        let mount_path = provider.mount_readonly(&snapshot_ref).map_err(|error| {
+            let mut keys: Vec<&str> = snapshot_ref.meta.keys().map(|k| k.as_str()).collect();
+            keys.sort_unstable();
+            anyhow::anyhow!(
+                "Failed to mount snapshot read-only {} (provider={} meta_keys={:?}): {}",
+                snapshot_id,
+                record.provider,
+                keys,
+                error
+            )
+        })?;
 
         info!(
             snapshot_id = %snapshot_id,

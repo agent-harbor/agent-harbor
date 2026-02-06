@@ -29,7 +29,10 @@ fn normalize_model_id_for_launch(model_id: &str) -> &str {
     // a slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions
     // reject these model ids, so we normalize to the base id at launch time.
     if base.starts_with("gpt-")
-        && matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh")
+        && matches!(
+            suffix,
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+        )
     {
         return base;
     }
@@ -735,20 +738,24 @@ impl AgentExecutor for CodexAgent {
                             if let Some((_access_token, id_token)) =
                                 Self::auth_json_extract_tokens(&json)
                             {
-                                    debug!(
-                                        "Found OAuth credentials in Codex auth file, attempting token exchange"
-                                    );
-                                    match crate::oauth_key_exchange::exchange_oauth_for_openai_api_key(id_token, "codex").await {
-                                        Ok(api_key) => Ok(Some(api_key)),
-                                        Err(e) => {
-                                            warn!("Failed to exchange OAuth token for API key: {}", e);
-                                            Ok(None)
-                                        }
+                                debug!(
+                                    "Found OAuth credentials in Codex auth file, attempting token exchange"
+                                );
+                                match crate::oauth_key_exchange::exchange_oauth_for_openai_api_key(
+                                    id_token, "codex",
+                                )
+                                .await
+                                {
+                                    Ok(api_key) => Ok(Some(api_key)),
+                                    Err(e) => {
+                                        warn!("Failed to exchange OAuth token for API key: {}", e);
+                                        Ok(None)
                                     }
-                                } else {
-                                    debug!("OAuth credentials missing required tokens");
-                                    Ok(None)
                                 }
+                            } else {
+                                debug!("OAuth credentials missing required tokens");
+                                Ok(None)
+                            }
                         }
                         Err(e) => {
                             warn!("Failed to parse Codex auth file: {}", e);
@@ -875,9 +882,12 @@ mod tests {
         // Minimal auth.json containing an oauth stanza to simulate ChatGPT login.
         let codex_dir = temp_home.path().join(".codex");
         tokio::fs::create_dir_all(&codex_dir).await.unwrap();
-        tokio::fs::write(codex_dir.join("auth.json"), r#"{"oauth":{"id_token":"test"}}"#)
-            .await
-            .unwrap();
+        tokio::fs::write(
+            codex_dir.join("auth.json"),
+            r#"{"oauth":{"id_token":"test"}}"#,
+        )
+        .await
+        .unwrap();
 
         let config = AgentLaunchConfig {
             home_dir: temp_home.path().to_path_buf(),
@@ -900,16 +910,11 @@ mod tests {
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
-        let args: Vec<String> = cmd
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_string_lossy().to_string())
-            .collect();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
-        let model_flag_idx = args
-            .iter()
-            .position(|arg| arg == "--model")
-            .expect("--model should be present");
+        let model_flag_idx =
+            args.iter().position(|arg| arg == "--model").expect("--model should be present");
         assert_eq!(args[model_flag_idx + 1], "gpt-5.2-codex");
     }
 
@@ -958,16 +963,11 @@ mod tests {
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
-        let args: Vec<String> = cmd
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_string_lossy().to_string())
-            .collect();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
-        let model_flag_idx = args
-            .iter()
-            .position(|arg| arg == "--model")
-            .expect("--model should be present");
+        let model_flag_idx =
+            args.iter().position(|arg| arg == "--model").expect("--model should be present");
         assert_eq!(args[model_flag_idx + 1], "gpt-5.2-codex");
     }
 

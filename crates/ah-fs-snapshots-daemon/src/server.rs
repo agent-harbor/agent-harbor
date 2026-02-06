@@ -1221,9 +1221,7 @@ fn resolve_user_home() -> std::path::PathBuf {
         }
     }
 
-    std::env::var("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default()
+    std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_default()
 }
 
 #[cfg(all(test, target_os = "macos"))]

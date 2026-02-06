@@ -77,7 +77,8 @@ pub use db::DatabaseManager;
 pub use ah_mux_core::SplitMode;
 /// Task manager abstraction for different execution modes (local, remote, mock).
 pub use task_manager::{
-    SessionEvent, TaskLaunchCommand, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
+    SessionEvent, TaskLaunchCommand, TaskLaunchParams, TaskLaunchResult, TaskManager,
+    TaskStopResult,
 };
 
 /// Task manager initialization utilities.

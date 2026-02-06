@@ -2784,6 +2784,28 @@ esac
             "expected focused pane status message, got {:?}",
             vm.status_bar.status_message
         );
+        assert!(
+            !vm.settings.mouse_enabled(),
+            "expected dashboard mouse input to be suspended after task focus for tmux scroll/click handoff"
+        );
+
+        vm.update(Msg::MouseClick {
+            action: MouseAction::ActivateRepositoryModal,
+            column: 2,
+            row: 1,
+            bounds: sample_bounds(),
+        })
+        .expect("mouse click update");
+        assert_eq!(
+            vm.modal_state,
+            ModalState::None,
+            "dashboard draft modal should not open while dashboard mouse input is suspended"
+        );
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::ExistingTask(0),
+            "focus should remain on the opened task card while mouse input is suspended"
+        );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
