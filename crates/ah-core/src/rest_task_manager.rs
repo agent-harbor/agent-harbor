@@ -380,6 +380,7 @@ where
             agents,
             delivery: None,
             output,
+            task_executor: None, // Uses default (native for API)
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
         };

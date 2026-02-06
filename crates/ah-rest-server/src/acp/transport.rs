@@ -2825,6 +2825,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         agents: vec![agent],
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
+        task_executor: None, // Uses default (native for API)
         labels,
         webhooks: Vec::new(),
     })

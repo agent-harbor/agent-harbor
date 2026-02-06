@@ -1328,6 +1328,7 @@ mod tests {
             }],
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
+            task_executor: None, // Uses default (native for API)
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
         };

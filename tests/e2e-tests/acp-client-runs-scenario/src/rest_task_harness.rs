@@ -477,6 +477,7 @@ impl RestTaskHarness {
             agents: vec![agent_choice],
             delivery: None,
             output: OutputConfig::default(),
+            task_executor: None, // Uses default (native for API)
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
         };
