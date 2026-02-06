@@ -281,6 +281,9 @@ impl AgentExecutor for AcpAgent {
         if let Some(prompt) = &config.prompt {
             cmd.arg("--prompt").arg(prompt);
         }
+        if let Some(model) = &config.model {
+            cmd.arg("--model").arg(model);
+        }
         cmd.current_dir(&config.working_dir);
 
         // IMPORTANT: Do NOT set HOME for `ah tui acp-client` itself.
@@ -659,6 +662,37 @@ mod tests {
 
         let version = agent.detect_version().await.expect("detect_version");
         assert_eq!(version.version, "0.1.0");
+    }
+
+    /// Verifies prepare_launch forwards model selection to `ah tui acp-client`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn acp_client_prepare_launch_propagates_model() {
+        let temp = TempDir::new().expect("tempdir");
+        let binary_path = temp.path().join("fake-acp-agent-model");
+
+        // Lightweight script returning version string
+        std::fs::write(&binary_path, "#!/bin/sh\necho 0.1.0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&binary_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&binary_path, perms).unwrap();
+        }
+
+        let agent = AcpAgent::with_binary(&binary_path);
+        let config = AgentLaunchConfig::new(temp.path())
+            .acp_binary(binary_path.clone())
+            .model("gpt-5.2-codex");
+
+        let cmd = agent.prepare_launch(config).await.expect("prepare_launch");
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().to_string()).collect();
+
+        assert!(
+            args.windows(2).any(|w| w == ["--model", "gpt-5.2-codex"]),
+            "expected --model to be forwarded, got args={args:?}"
+        );
     }
 
     /// Verifies version parsing handles noisy output with extra arguments.

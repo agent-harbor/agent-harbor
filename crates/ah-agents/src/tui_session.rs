@@ -305,6 +305,17 @@ impl TuiAcpSession {
         self.inner.send_prompt(prompt).await.context("Failed to send prompt to agent")
     }
 
+    /// Set the active model for this session.
+    ///
+    /// This sends an ACP `session/set_model` request. Not all agents implement this
+    /// method; callers may want to treat failures as non-fatal.
+    pub async fn set_model(&mut self, model_id: &str) -> Result<()> {
+        self.inner
+            .set_model(model_id)
+            .await
+            .context("Failed to set model for agent")
+    }
+
     /// Poll for the next event from the session.
     ///
     /// This is a non-blocking call that returns the next available `SessionEvent`

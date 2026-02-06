@@ -42,6 +42,26 @@ pub struct AgentCommandContext<'a> {
     pub session_socket_path: Option<&'a Path>,
 }
 
+fn normalize_model_id_for_launch(model_id: &str) -> &str {
+    let trimmed = model_id.trim();
+    let normalized = trimmed.strip_prefix("openai/").unwrap_or(trimmed);
+
+    let Some((base, suffix)) = normalized.split_once('/') else {
+        return normalized;
+    };
+
+    // Codex ACP and other OpenAI clients may advertise reasoning-effort variants via
+    // a slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions
+    // reject these model ids, so we normalize to the base id at launch time.
+    if base.starts_with("gpt-")
+        && matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh")
+    {
+        return base;
+    }
+
+    normalized
+}
+
 /// Get the full path to the `ah` CLI binary.
 ///
 /// # Resolution Order
@@ -215,7 +235,7 @@ impl AgentExecutor {
 
         // Add model argument
         agent_args.push("--model".to_string());
-        agent_args.push(model.to_string());
+        agent_args.push(normalize_model_id_for_launch(model).to_string());
 
         // Add workspace path if available
         if let Some(cwd) = cwd {
@@ -677,5 +697,66 @@ impl AgentExecutor {
         });
 
         Ok(handle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn get_agent_command_strips_openai_effort_suffixes() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().expect("tempdir");
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+
+        let ah_path = bin_dir.join("ah");
+        fs::write(&ah_path, "#!/bin/sh\nexit 0\n").expect("write fake ah");
+        let mut perms = fs::metadata(&ah_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&ah_path, perms).expect("chmod fake ah");
+
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{}", bin_dir.display(), old_path));
+        struct ResetPath(String);
+        impl Drop for ResetPath {
+            fn drop(&mut self) {
+                std::env::set_var("PATH", &self.0);
+            }
+        }
+        let _reset = ResetPath(old_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "codex",
+                "openai/gpt-5.2-codex/xhigh",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+                false,
+            )
+            .expect("command args");
+
+        assert!(
+            args.windows(2).any(|w| w == ["--model", "gpt-5.2-codex"]),
+            "expected --model gpt-5.2-codex, got args={args:?}"
+        );
     }
 }
