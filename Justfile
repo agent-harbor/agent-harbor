@@ -3118,6 +3118,45 @@ verify-portable-ah binary_path="result-ah-portable":
     ./scripts/verify-portable-ah.sh "{{binary_path}}"
 
 # ============================================================================
+# Portable ah-fs-snapshots-daemon Binary
+# ============================================================================
+# Build a standalone ah-fs-snapshots-daemon binary with bundled libseccomp that
+# works on any x86_64 Linux system without requiring the Nix store.
+#
+# The package structure:
+#   ah-fs-snapshots-daemon-portable/
+#     bin/ah-fs-snapshots-daemon - The daemon binary
+#     lib/libseccomp.so.2        - Bundled library for sandbox functionality
+#
+# The binary is patched to:
+#   - Use the system dynamic linker (/lib64/ld-linux-x86-64.so.2)
+#   - Find bundled libraries via $ORIGIN/../lib rpath
+#
+# System dependencies (present on all standard Linux distributions):
+#   - libc.so.6, libm.so.6 (glibc)
+#   - libgcc_s.so.1 (GCC runtime)
+#
+# Usage:
+#   just build-portable-ah-fs-snapshots-daemon
+#   ./result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon --version
+#
+# Verification:
+#   just verify-portable-ah-fs-snapshots-daemon
+#   # Tests the binary in an Ubuntu container without Nix
+
+# Build portable ah-fs-snapshots-daemon binary with bundled libseccomp via Nix (Linux only)
+build-portable-ah-fs-snapshots-daemon:
+    nix build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
+    @echo "Portable ah-fs-snapshots-daemon binary built: result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon"
+    @echo "Bundled library: result-ah-fs-snapshots-daemon-portable/lib/libseccomp.so.2"
+    @echo "Test with: ./result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon --version"
+
+# Verify portable ah-fs-snapshots-daemon binary works on Ubuntu (without Nix)
+# Runs verification in an Ubuntu 24.04 container to ensure portability
+verify-portable-ah-fs-snapshots-daemon binary_path="result-ah-fs-snapshots-daemon-portable":
+    ./scripts/verify-portable-ah-fs-snapshots-daemon.sh "{{binary_path}}"
+
+# ============================================================================
 # Electron Linux Desktop Application (M14)
 # ============================================================================
 # Build Electron-based desktop application for Linux distributions.
