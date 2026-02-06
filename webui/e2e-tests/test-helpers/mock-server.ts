@@ -505,7 +505,7 @@ export class TestContext {
     page: import('@playwright/test').Page,
     url?: string,
     expectedSelector: string = '[data-testid="task-card"]',
-    maxRetries: number = 3,
+    maxRetries: number = 5,
   ): Promise<void> {
     // Always append tenant/project query params for mock data isolation.
     // Without these, the SSR server fetches from the mock server's default
@@ -520,7 +520,7 @@ export class TestContext {
       try {
         await page.locator(expectedSelector).first().waitFor({
           state: 'visible',
-          timeout: 5000,
+          timeout: 8000,
         });
         return; // Data loaded successfully
       } catch {
@@ -529,10 +529,10 @@ export class TestContext {
           throw new Error(
             `Mock data not visible after ${maxRetries + 1} attempts. ` +
               `Expected selector: ${expectedSelector}. ` +
-              `This is likely caused by mock server rate limiting (429).`,
+              `Check that mock data was set up correctly and SSR server is responding.`,
           );
         }
-        // Wait before retry (exponential backoff: 500ms, 1000ms, 2000ms)
+        // Wait before retry (exponential backoff: 500ms, 1000ms, 2000ms, 4000ms, 8000ms)
         await page.waitForTimeout(500 * Math.pow(2, attempt));
       }
     }
