@@ -19,10 +19,15 @@
  */
 
 import { spawn, ChildProcess, execSync } from 'child_process';
-import { join } from 'path';
+import { join, dirname } from 'path';
+import { fileURLToPath } from 'url';
 import { app } from 'electron';
 import { promises as fs, existsSync } from 'fs';
 import { getWebuiConfig, DEFAULT_WEBUI_CONFIG } from './config';
+
+// ESM-compatible __dirname equivalent
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 
 // =============================================================================
 // PID File Types and Path Resolution
@@ -226,30 +231,56 @@ function emitStatusUpdate(update: WebuiStatusUpdate): void {
 // Binary Resolution
 // =============================================================================
 
+/**
+ * Resolve the path to the `ah` CLI binary.
+ *
+ * Resolution order:
+ * 1. Packaged app: `resources/cli/ah-<arch>` (production)
+ * 2. AH_BINARY env var: explicit override for testing
+ * 3. Dev bundle simulation: `dist-electron/cli/ah-<arch>` (mirrors production layout)
+ * 4. Cargo target: `target/debug/ah` or `target/release/ah`
+ * 5. PATH fallback: assume `ah` is in system PATH
+ */
 function getAhBinaryPath(): string {
-  // In packaged app, binaries are in resources/cli/
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const binaryName = process.platform === 'win32' ? `ah-${arch}.exe` : `ah-${arch}`;
+
+  // 1. In packaged app, binaries are in resources/cli/
   if (app.isPackaged) {
     const resourcesPath = process.resourcesPath;
-    const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
-    const binaryName = process.platform === 'win32' ? `ah-${arch}.exe` : `ah-${arch}`;
     return join(resourcesPath, 'cli', binaryName);
   }
 
-  // Check if AH_BINARY environment variable is set
+  // 2. Check if AH_BINARY environment variable is set (explicit override)
   if (process.env.AH_BINARY) {
     return process.env.AH_BINARY;
   }
 
-  // Development: assume `ah` is in PATH or use cargo target
+  // 3. Development bundle simulation: check dist-electron/cli/ (mirrors production layout)
+  // This allows testing the same code path as production without packaging
+  // __dirname is dist-electron/, so cli/ is at __dirname/cli/
+  const devBundleBinary = join(__dirname, 'cli', binaryName);
+  if (existsSync(devBundleBinary)) {
+    console.log(`[ah-webui] Using dev bundle binary: ${devBundleBinary}`);
+    return devBundleBinary;
+  }
+
+  // 4. Cargo target directory (development)
   const targetDir = join(__dirname, '..', '..', '..', '..', 'target');
+  const releaseBinary = join(targetDir, 'release', 'ah');
   const debugBinary = join(targetDir, 'debug', 'ah');
 
-  try {
-    require('fs').accessSync(debugBinary);
-    return debugBinary;
-  } catch {
-    return 'ah';
+  // Prefer release build if available
+  if (existsSync(releaseBinary)) {
+    return releaseBinary;
   }
+
+  if (existsSync(debugBinary)) {
+    return debugBinary;
+  }
+
+  // 5. Fall back to PATH
+  return 'ah';
 }
 
 // =============================================================================

@@ -1755,13 +1755,13 @@ manual-test-electron:
       sleep 2 && \
       cd electron-app && WEBUI_URL=http://localhost:3001 yarn node scripts/launch-electron.mjs dist-electron/index.js
 
-# Production-like test: Build full stack and launch Electron with `ah webui`
-# This is the intended production architecture:
+# Production-like test: Build full stack and launch Electron with bundled `ah` binary
+# This simulates the actual production app bundle layout:
 #   1. Build WebUI CSR (static files embedded into `ah` binary)
 #   2. Build `ah` CLI with embedded webui assets
 #   3. Build Electron app
-#   4. Launch `ah webui` (real REST API + embedded webui) as backend
-#   5. Electron discovers running server via PID file
+#   4. Copy `ah` binary to dist-electron/cli/ (simulates app bundle resources)
+#   5. Launch Electron - it spawns `ah webui` from the bundled binary
 manual-test-electron-production:
     @echo "🔨 Building WebUI CSR static files..."
     just webui-build-csr
@@ -1769,17 +1769,13 @@ manual-test-electron-production:
     cargo build -p ah-cli --release
     @echo "🔨 Building Electron app..."
     cd electron-app && yarn build:dev
-    @echo "🚀 Starting ah webui and Electron..."
-    @echo "   Backend: ah webui (real REST API + embedded webui)"
-    @echo "   Electron will discover port via PID file"
+    @echo "📦 Copying CLI binary to simulate app bundle..."
+    cd electron-app && ./scripts/copy-cli-binary.sh release
+    @echo "🚀 Launching Electron (will spawn ah webui from bundled binary)..."
+    @echo "   This simulates production: Electron spawns ah webui itself"
     @echo "   Press Ctrl+C to stop"
     @echo ""
-    @# Start ah webui (it finds an available port and writes PID file)
-    @# Electron reads PID file to discover the running server
-    @trap 'kill %1' EXIT; \
-      target/release/ah webui --host 127.0.0.1 & \
-      sleep 2 && \
-      cd electron-app && yarn node scripts/launch-electron.mjs dist-electron/index.js
+    cd electron-app && yarn node scripts/launch-electron.mjs dist-electron/index.js
 
 # macOS / Xcode Targets
 # ====================
