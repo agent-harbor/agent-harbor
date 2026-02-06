@@ -63,6 +63,21 @@
 #   dnf install fuse3  # For .rpm systems
 #
 # The bundled package will work regardless of system fuse3 presence.
+#
+# Portable Binary Alternatives (M15)
+# -----------------------------------
+# For lightweight distribution without the Nix store overhead, portable binaries
+# are available that use patchelf to redirect to system libraries:
+#
+#   agentfs-fuse-portable - FUSE host with minimal deps (glibc, libgcc_s only)
+#   ah-portable           - CLI with bundled libseccomp (planned)
+#
+# Build portable binaries with:
+#   just build-portable-agentfs-fuse
+#   just verify-portable-agentfs-fuse
+#
+# See docs/Linux-Binary-Portability.md for technical details on the portable
+# binary approach and trade-offs vs. the bundled Nix store packages.
 
 set -euo pipefail
 

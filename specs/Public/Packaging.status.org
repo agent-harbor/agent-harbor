@@ -1767,6 +1767,138 @@
     - [ ] Update install.sh to support --with-gui option
     - [ ] Test full build pipeline on CI
 
+** M15: Portable Linux Binaries
+   :PROPERTIES:
+   :status: partially_completed
+   :END:
+
+   Create portable Linux binaries that run on standard distributions without requiring
+   the Nix store. This addresses the portability issues inherent in Nix-built binaries:
+   hardcoded /nix/store paths, RPATH references, and glibc version mismatches.
+
+   See [[file:../../docs/Linux-Binary-Portability.md][docs/Linux-Binary-Portability.md]] for complete technical documentation.
+
+   *Prior art:* The ~ah-followerd~ binary uses this approach to run in Ubuntu VMs
+   for multi-OS fleet testing (see ~nix/packages.nix~).
+
+*** Background
+
+    *Why portability matters:*
+
+    1. NixOS bundlers (M1) create packages with embedded /nix/store structures,
+       resulting in larger package sizes (~100MB+).
+
+    2. Nix-built binaries use hardcoded ELF interpreter paths from the Nix store
+       (e.g., ~/nix/store/xxx-glibc-2.42/lib/ld-linux-x86-64.so.2~) that don't
+       exist on standard Linux systems.
+
+    3. Glibc version mismatches: NixOS unstable uses glibc 2.42, while Ubuntu 20.04
+       has glibc 2.31. Symbols from newer glibc versions cause runtime failures.
+
+    *Three approaches evaluated:*
+
+    | Approach          | Description                                              | Suitability                      |
+    |-------------------+----------------------------------------------------------+----------------------------------|
+    | Simple patchelf   | Change interpreter, remove rpath                         | Binaries with minimal deps       |
+    | Bundled libraries | Include .so files, set rpath to bundle                   | Complex dependencies (OpenSSL)   |
+    | Static musl       | Fully static binary with musl libc                       | Blocked by libseccomp dependency |
+
+*** Deliverables
+    - [x] agentfs-fuse portable binary (simple patchelf approach)
+    - [x] Verification script (~scripts/verify-portable-agentfs-fuse.sh~)
+    - [x] Documentation (~docs/Linux-Binary-Portability.md~)
+    - [ ] Switch reqwest to rustls (eliminate OpenSSL dependency)
+    - [ ] ah CLI with bundled libraries approach
+    - [ ] ah-fs-snapshots-daemon portable
+    - [ ] Update release workflow to build portable variants
+
+*** Verification
+    - test_name: verify_portable_agentfs_fuse_no_nix_deps
+      file: scripts/verify-portable-agentfs-fuse.sh
+      description: Binary has no /nix/store references in ldd output
+      status: passing
+
+    - test_name: verify_portable_agentfs_fuse_runs_ubuntu
+      file: scripts/verify-portable-agentfs-fuse.sh
+      description: Binary runs --version and --help in Ubuntu 24.04 container
+      status: passing
+
+    - test_name: verify_portable_ah_no_nix_deps
+      description: ah binary has no /nix/store references after bundled libs
+      status: pending
+
+    - test_name: verify_portable_ah_runs_ubuntu
+      description: ah binary with bundled libs runs in Ubuntu container
+      status: pending
+
+*** Implementation Details
+
+    *agentfs-fuse (completed):*
+
+    The ~agentfs-fuse-portable~ derivation in ~nix/packages.nix~ uses patchelf to:
+    1. Set the interpreter to ~/lib64/ld-linux-x86-64.so.2~ (standard path)
+    2. Remove RPATH references to Nix store
+
+    This works because agentfs-fuse has minimal runtime dependencies (just glibc
+    and libgcc_s) that are present on all standard Linux distributions.
+
+    #+begin_src bash
+    # Build the portable binary
+    just build-portable-agentfs-fuse
+
+    # Verify in Ubuntu container
+    just verify-portable-agentfs-fuse
+    #+end_src
+
+    *ah CLI (planned):*
+
+    The ~ah~ binary has additional dependencies that require the bundled libraries
+    approach:
+
+    | Library     | Reason                              | Elimination Path              |
+    |-------------+-------------------------------------+-------------------------------|
+    | libssl      | TLS via native-tls                  | Migrate to rustls             |
+    | libcrypto   | OpenSSL cryptographic operations    | Migrate to rustls             |
+    | libseccomp  | Linux sandbox seccomp-bpf filtering | Bundle .so or pure-Rust impl  |
+
+    *Migration to rustls:*
+
+    Several crates already use rustls:
+    - ~crates/ah-rest-server/Cargo.toml~: ~reqwest = { ..., features = ["rustls-tls"] }~
+    - ~crates/ah-rest-client/Cargo.toml~: Uses rustls-tls
+
+    The workspace-level ~Cargo.toml~ should be updated:
+    #+begin_src toml
+    # Before
+    reqwest = { version = "0.12", features = ["json", "stream"] }
+
+    # After (eliminates OpenSSL)
+    reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+    #+end_src
+
+*** Key Source Files
+    - nix/packages.nix - Portable binary derivations (agentfs-fuse-portable, ah-followerd-binary)
+    - scripts/verify-portable-agentfs-fuse.sh - Container-based verification
+    - docs/Linux-Binary-Portability.md - Complete portability documentation
+    - Justfile - ~build-portable-agentfs-fuse~, ~verify-portable-agentfs-fuse~ targets
+
+*** Outstanding Tasks
+    1. *Priority 1: Migrate reqwest to rustls*
+       - Audit all reqwest usages across workspace
+       - Switch to ~default-features = false, features = ["rustls-tls"]~
+       - Remove openssl from buildInputs in nix/packages.nix
+       - Verify TLS functionality
+
+    2. *Priority 2: Implement bundled libraries for ah CLI*
+       - Create ah-portable derivation bundling libseccomp
+       - Add verification script (scripts/verify-portable-ah.sh)
+       - Test on Ubuntu 20.04, 22.04, 24.04 containers
+
+    3. *Priority 3: Update release workflow*
+       - Add portable binary build steps to release.yml
+       - Upload portable binaries as release artifacts
+       - Document portable binary availability
+
 * References
 
   - [[https://developer.apple.com/system-extensions/][Apple System Extensions]]
@@ -1777,3 +1909,6 @@
   - [[https://blog.packagecloud.io/how-to-create-debian-repository-with-reprepro/][Creating Debian repositories with reprepro]]
   - [[https://gist.github.com/btm/6700524][Why curl | sudo bash can be acceptable]] - Install script security considerations
   - [[https://www.electron.build/][electron-builder documentation]]
+  - [[https://github.com/NixOS/patchelf][patchelf]] - Tool for modifying ELF executables
+  - [[https://github.com/rustls/rustls][rustls]] - Pure Rust TLS implementation (OpenSSL alternative)
+  - [[https://musl.libc.org/][musl libc]] - Lightweight libc for static linking
