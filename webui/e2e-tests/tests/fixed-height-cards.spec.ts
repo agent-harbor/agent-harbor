@@ -18,7 +18,10 @@ import { test, expect } from '@playwright/test';
 import { MockServerClient } from '../test-helpers/mock-server';
 
 test.describe('Fixed-Height Session Cards (M2)', () => {
-  // Increase timeout for these tests - they can be slow when running in parallel with other tests
+  // Run tests serially to avoid mock server contention - these tests use tenant-isolated
+  // mock data but the SSR server can get overwhelmed with parallel requests
+  test.describe.configure({ mode: 'serial' });
+  // Increase timeout for these tests
   test.setTimeout(60000);
   test('active session cards always show exactly 3 activity rows', async ({ page }) => {
     // ========== ARRANGE ==========

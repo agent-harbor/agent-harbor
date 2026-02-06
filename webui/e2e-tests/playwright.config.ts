@@ -19,8 +19,8 @@ export default defineConfig({
   forbidOnly: !!process.env.CI,
   /* Retry on CI only */
   retries: process.env.CI ? 2 : 0,
-  /* Opt out of parallel tests on CI. */
-  workers: process.env.CI ? 1 : undefined,
+  /* Limit parallelism to avoid mock server contention */
+  workers: process.env.CI ? 1 : 2,
   /* Reporter to use. See https://playwright.dev/docs/test-reporters */
   reporter: [
     ['./reporters/minimal-reporter'], // Custom minimal reporter following AGENTS.md guidelines
@@ -80,6 +80,8 @@ export default defineConfig({
     },
     {
       name: 'browser-tests',
+      // Reduce parallelism for browser tests that use mock server to avoid contention
+      fullyParallel: false,
       use: {
         browserName: 'chromium',
         ...devices['Desktop Chrome'],
