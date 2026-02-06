@@ -75,6 +75,12 @@ fn cli_gutter_to_viewer_gutter(
     }
 }
 
+fn compute_display_area_for_pty(outer_cols: u16, outer_rows: u16, gutter_width: u16) -> (u16, u16) {
+    let cols = outer_cols.saturating_sub(4).saturating_sub(gutter_width).max(1);
+    let rows = outer_rows.saturating_sub(1).max(1);
+    (cols, rows)
+}
+
 /// Record an agent session with PTY capture
 #[derive(Parser, Debug, Clone)]
 pub struct RecordArgs {
@@ -659,8 +665,23 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Calculate display area for PTY (the PTY should match what will be displayed)
     let gutter_config = cli_gutter_to_viewer_gutter(&args.gutter, args.line_numbers);
-    let display_cols = outer_cols.saturating_sub(4).saturating_sub(gutter_config.width() as u16); // horizontal padding + gutter
-    let display_rows = outer_rows.saturating_sub(1); // status bar
+    let gutter_width = gutter_config.width() as u16;
+    let raw_display_cols = outer_cols.saturating_sub(4).saturating_sub(gutter_width); // horizontal padding + gutter
+    let raw_display_rows = outer_rows.saturating_sub(1); // status bar
+    let (display_cols, display_rows) =
+        compute_display_area_for_pty(outer_cols, outer_rows, gutter_width);
+
+    if display_cols != raw_display_cols || display_rows != raw_display_rows {
+        warn!(
+            raw_display_cols,
+            raw_display_rows,
+            display_cols,
+            display_rows,
+            outer_cols,
+            outer_rows,
+            "Display area was too small for a PTY; clamped to non-zero dimensions"
+        );
+    }
 
     info!(
         "Display area for PTY: {}x{} (from terminal {}x{})",
@@ -1607,6 +1628,69 @@ fn output_csv(branch_points: &ah_recorder::BranchPointsResult) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod display_area_tests {
+    use super::compute_display_area_for_pty;
+    use std::io::Write;
+    use std::time::SystemTime;
+
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let mut dir = std::env::temp_dir();
+            dir.push("ah_tui_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+
+            let timestamp =
+                SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
+            let file_name = format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                timestamp.as_nanos()
+            );
+            dir.push(file_name);
+            let file = std::fs::File::create(&dir).expect("create log file");
+            Self { file, path: dir }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn display_area_clamps_tiny_terminals_to_non_zero_size() {
+        let mut log = TestLog::new("display_area_clamps_tiny_terminals_to_non_zero_size");
+        let (cols, rows) = compute_display_area_for_pty(5, 45, 2);
+        let _ = writeln!(log.file, "cols={cols}, rows={rows}");
+        assert_eq!((cols, rows), (1, 44));
+    }
+
+    #[test]
+    fn display_area_preserves_normal_terminal_size() {
+        let mut log = TestLog::new("display_area_preserves_normal_terminal_size");
+        let (cols, rows) = compute_display_area_for_pty(120, 40, 2);
+        let _ = writeln!(log.file, "cols={cols}, rows={rows}");
+        assert_eq!((cols, rows), (114, 39));
+    }
 }
 
 #[cfg(test)]
