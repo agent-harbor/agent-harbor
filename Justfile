@@ -1749,10 +1749,11 @@ manual-test-electron:
     @# Start Rust mock server in background, then launch Electron directly
     @# Launch Electron via helper script that resolves binary path through PnP
     @# --webui enables serving the embedded static assets
+    @# WEBUI_URL tells Electron to use the mock server instead of starting ah webui subprocess
     @trap 'kill %1' EXIT; \
       target/debug/mock_server --bind 127.0.0.1:3001 --cors --webui & \
       sleep 2 && \
-      cd electron-app && yarn node scripts/launch-electron.mjs dist-electron/index.js
+      cd electron-app && WEBUI_URL=http://localhost:3001 yarn node scripts/launch-electron.mjs dist-electron/index.js
 
 # Production-like test: Build full stack and launch Electron with `ah webui`
 # This is the intended production architecture:
