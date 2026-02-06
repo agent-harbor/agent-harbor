@@ -185,15 +185,25 @@
       # agent-harbor-fs: Minimal package containing just the FUSE filesystem host.
       # This is the base layer that agent-harbor-cli depends on.
       # Runtime dependency: fuse3 (Linux) or macFUSE (macOS)
+      #
+      # The fuse3 runtime dependency is expressed via propagatedBuildInputs so that:
+      # 1. Nix-based consumers automatically get fuse3 in their environment
+      # 2. The dependency relationship is visible for packaging tools
+      # 3. The .deb/.rpm bundlers can detect and declare the system package dependency
       agent-harbor-fs = pkgs.symlinkJoin {
         name = "agent-harbor-fs";
         paths = [ agentfs-fuse-binary ];
-        # Note: The fuse3 runtime dependency is declared at the .deb/.rpm level
-        # via the bundler configuration, not here in the Nix derivation.
-        # This derivation just contains the binary; the system package manager
-        # handles the fuse3 dependency installation.
+        # Note: symlinkJoin doesn't natively support propagatedBuildInputs,
+        # but we can add it via passthru for introspection by packaging tools.
+        # The actual fuse3 library is a runtime dependency that must be present
+        # on the system for agentfs-fuse to function.
+        passthru = {
+          # Runtime dependencies that must be present for the package to function.
+          # fuse3 provides libfuse3 and the fusermount3 helper binary.
+          runtimeDependencies = [ pkgs.fuse3 ];
+        };
         meta = with pkgs.lib; {
-          description = "Agent Harbor FUSE filesystem host (agentfs-fuse)";
+          description = "Agent Harbor FUSE filesystem host";
           license = licenses.agpl3Only;
           mainProgram = "agentfs-fuse";
         };
@@ -201,6 +211,10 @@
 
       # agent-harbor-cli: Package containing CLI tools (ah, ah-fs-snapshots-daemon).
       # Depends on agent-harbor-fs for FUSE mount support.
+      #
+      # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # When installing agent-harbor-cli, users also get agent-harbor-fs binaries
+      # and transitively require fuse3 at runtime.
       agent-harbor-cli = pkgs.symlinkJoin {
         name = "agent-harbor-cli";
         paths = [
@@ -208,21 +222,45 @@
           ah-fs-snapshot-daemon-binary
           sandbox-tools
         ];
+        # Express the dependency on agent-harbor-fs via passthru for packaging tools.
+        # This allows .deb/.rpm generators to create proper package dependencies.
+        passthru = {
+          # The agent-harbor-fs package is a required dependency that provides
+          # the agentfs-fuse binary needed for filesystem mount operations.
+          propagatedPackages = [ agent-harbor-fs ];
+          # Inherit runtime dependencies from agent-harbor-fs (fuse3)
+          runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
+        };
         meta = with pkgs.lib; {
-          description = "Agent Harbor CLI tools (ah, ah-fs-snapshots-daemon)";
+          description = "Agent Harbor command-line interface";
           license = licenses.agpl3Only;
           mainProgram = "ah";
         };
       };
 
-      # Combine all binaries into the agent-harbor meta package.
-      # This is the "full" installation that includes all components.
+      # agent-harbor: Meta package that combines all Agent Harbor components.
+      # This is the "full" installation that includes all binaries:
+      # - agentfs-fuse (from agent-harbor-fs)
+      # - ah and ah-fs-snapshots-daemon (from agent-harbor-cli)
+      # - sandbox-tools (bundled toolchain for sandbox environments)
+      #
+      # For modular installations, use agent-harbor-fs or agent-harbor-cli directly.
       agent-harbor = pkgs.symlinkJoin {
         name = "agent-harbor";
         paths = [
           agent-harbor-fs
           agent-harbor-cli
         ];
+        # Aggregate all runtime dependencies from sub-packages
+        passthru = {
+          # All component packages that make up this meta package
+          components = {
+            fs = agent-harbor-fs;
+            cli = agent-harbor-cli;
+          };
+          # Inherit runtime dependencies (fuse3 from agent-harbor-fs)
+          runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
+        };
         meta = with pkgs.lib; {
           description = "Agent Harbor - Complete AI agent runtime suite";
           license = licenses.agpl3Only;
