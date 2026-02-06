@@ -1568,6 +1568,8 @@ where
                     Ok(layout_handle) => {
                         if is_tmux {
                             best_effort_disable_tmux_window_auto_rename(&layout_handle.window_id);
+                            // Keep blank rows visually consistent with rendered rows in agent TUIs.
+                            best_effort_set_tmux_window_background(&layout_handle.window_id);
                             best_effort_enable_tmux_window_mouse(&layout_handle.window_id);
                         }
                         let agent_pane = layout_handle
@@ -1579,10 +1581,6 @@ where
                             let pane_title = format!("ah-task-{}", session_id);
                             best_effort_set_tmux_pane_title(&agent_pane, &pane_title);
                             best_effort_tag_tmux_task_pane(&agent_pane, &base_task_id, &session_id);
-                        }
-                        if use_shared_tasks_window {
-                            best_effort_set_tmux_window_background(&layout_handle.window_id);
-                            best_effort_enable_tmux_window_mouse(&layout_handle.window_id);
                         }
                         window_id = Some(layout_handle.window_id);
                         split_source = Some(agent_pane);
@@ -1635,6 +1633,7 @@ where
                         let pane_title = format!("ah-task-{}", session_id);
                         best_effort_set_tmux_pane_title(&pane_id, &pane_title);
                         best_effort_tag_tmux_task_pane(&pane_id, &base_task_id, &session_id);
+                        best_effort_set_tmux_window_background(active_window);
                         best_effort_enable_tmux_window_mouse(active_window);
                     }
 
@@ -2440,6 +2439,40 @@ mod tests {
     #[tokio::test]
     async fn tmux_multi_session_launch_uses_dedicated_task_window() {
         let mut log = TestLog::new("tmux_multi_session_launch_uses_dedicated_task_window");
+        #[cfg(unix)]
+        let (fake_tmux_log, _path_guard, _fake_tmux_dir) = {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut fake_tmux_dir = std::env::temp_dir();
+            let timestamp = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("valid time")
+                .as_nanos();
+            fake_tmux_dir.push(format!(
+                "ah-core-fake-tmux-bg-{}-{}",
+                std::process::id(),
+                timestamp
+            ));
+            std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
+            let fake_tmux_log = fake_tmux_dir.join("tmux.log");
+            let fake_tmux_bin = fake_tmux_dir.join("tmux");
+            let fake_tmux_script = format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+                fake_tmux_log.display()
+            );
+            std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
+            let mut perms = std::fs::metadata(&fake_tmux_bin)
+                .expect("fake tmux metadata")
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
+
+            let existing_path = std::env::var("PATH").unwrap_or_default();
+            let path_with_fake_tmux = format!("{}:{existing_path}", fake_tmux_dir.display());
+            let path_guard = EnvVarGuard::new("PATH", Some(&path_with_fake_tmux));
+
+            (fake_tmux_log, path_guard, fake_tmux_dir)
+        };
 
         #[derive(Clone, Default, Debug)]
         struct Calls {
@@ -2602,6 +2635,23 @@ mod tests {
             vec![SplitDirection::Vertical],
             "second session should split using the requested direction"
         );
+
+        #[cfg(unix)]
+        {
+            let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+            let _ = writeln!(log.file, "tmux log:\n{tmux_log}");
+            assert!(
+                tmux_log.contains("set-window-option -t window-1 window-style bg=colour238"),
+                "expected dedicated task window style to be set (tmux log: {})",
+                fake_tmux_log.display()
+            );
+            assert!(
+                tmux_log
+                    .contains("set-window-option -t window-1 window-active-style bg=colour238"),
+                "expected dedicated active window style to be set (tmux log: {})",
+                fake_tmux_log.display()
+            );
+        }
     }
 
     #[tokio::test]
