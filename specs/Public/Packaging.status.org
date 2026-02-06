@@ -1356,7 +1356,7 @@
     - [ ] Update APT repository structure for multiple packages
     - [ ] Update YUM repository structure for multiple packages
     - [ ] Update install script to handle package selection (~--cli-only~, ~--full~)
-    - [ ] Update container verification tests for new package structure
+    - [x] Update container verification tests for new package structure
 
 *** Verification
 
@@ -1366,12 +1366,10 @@
     in isolation. They follow the pattern established in ~scripts/verify-deb-install.sh~.
 
     - test_name: verify_fs_binary_exists
-      description: agentfs-fuse --version returns valid output
-      container: ubuntu:24.04
-      script: |
-        dpkg -i /pkg/agent-harbor-fs.deb || apt-get install -f -y
-        agentfs-fuse --version | grep -q "agentfs"
-      status: pending
+      file: scripts/verify-deb-install.sh (test_fs_package), scripts/verify-rpm-install.sh (test_fs_package)
+      description: agentfs-fuse --version and --help return valid output
+      container: ubuntu:24.04, fedora:40
+      status: passing
 
     - test_name: verify_fs_fuse_mount
       description: FUSE mount/unmount works (requires --privileged for /dev/fuse)
@@ -1387,23 +1385,22 @@
       status: pending
 
     - test_name: verify_cli_binaries_exist
-      description: ah --version and ah-fs-snapshots-daemon --version work
-      container: ubuntu:24.04
-      script: |
-        dpkg -i /pkg/agent-harbor-fs.deb /pkg/agent-harbor-cli.deb
-        ah --version | grep -q "ah"
-        ah-fs-snapshots-daemon --version | grep -q "daemon"
-      status: pending
+      file: scripts/verify-deb-install.sh (test_cli_package), scripts/verify-rpm-install.sh (test_cli_package)
+      description: ah --version, ah --help, and ah-fs-snapshots-daemon --help work
+      container: ubuntu:24.04, fedora:40
+      status: passing
 
     - test_name: verify_cli_webui_serves
-      description: ah webui starts and serves HTTP 200 (existing test, adapted)
-      container: ubuntu:24.04
-      script: |
-        dpkg -i /pkg/agent-harbor-fs.deb /pkg/agent-harbor-cli.deb
-        ah webui --port 18080 --host 127.0.0.1 &
-        sleep 3
-        curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ | grep -q "200"
-      status: pending
+      file: scripts/verify-deb-install.sh (test_cli_package), scripts/verify-rpm-install.sh (test_cli_package)
+      description: ah webui starts and serves HTTP 200
+      container: ubuntu:24.04, fedora:40
+      status: passing
+
+    - test_name: verify_combined_package
+      file: scripts/verify-deb-install.sh (test_combined_package), scripts/verify-rpm-install.sh (test_combined_package)
+      description: agent-harbor (combined) package includes both agentfs-fuse and ah binaries
+      container: ubuntu:24.04, fedora:40
+      status: passing
 
 **** Dependency Chain Tests (Container-Based)
 
@@ -1507,24 +1504,16 @@
       status: pending
 
     - test_name: verify_clean_uninstall_fs
+      file: scripts/verify-deb-install.sh (test_fs_package), scripts/verify-rpm-install.sh (test_fs_package)
       description: Uninstalling fs package leaves no orphaned files
-      container: ubuntu:24.04
-      script: |
-        dpkg -i /pkg/agent-harbor-fs.deb
-        dpkg -L agent-harbor-fs > /tmp/files.txt
-        apt-get remove -y agent-harbor-fs
-        while read f; do [ -d "$f" ] || [ ! -e "$f" ]; done < /tmp/files.txt
-      status: pending
+      container: ubuntu:24.04, fedora:40
+      status: passing
 
     - test_name: verify_clean_uninstall_cli
+      file: scripts/verify-deb-install.sh (test_cli_package), scripts/verify-rpm-install.sh (test_cli_package)
       description: Uninstalling cli package leaves no orphaned files
-      container: ubuntu:24.04
-      script: |
-        dpkg -i /pkg/agent-harbor-fs.deb /pkg/agent-harbor-cli.deb
-        dpkg -L agent-harbor-cli > /tmp/files.txt
-        apt-get remove -y agent-harbor-cli
-        while read f; do [ -d "$f" ] || [ ! -e "$f" ]; done < /tmp/files.txt
-      status: pending
+      container: ubuntu:24.04, fedora:40
+      status: passing
 
 *** Implementation Details
 
@@ -1591,6 +1580,34 @@
     - bins/ah-fs-snapshots-daemon/ - Snapshot daemon source
     - scripts/build-apt-repo.sh - APT repository builder
     - scripts/build-yum-repo.sh - YUM repository builder
+    - scripts/verify-deb-install.sh - Container-based .deb verification with per-package tests
+    - scripts/verify-rpm-install.sh - Container-based .rpm verification with per-package tests
+
+*** Verification Script Usage
+
+    The verification scripts support multiple modes for testing package variants:
+
+    #+begin_src bash
+    # Test a single package (auto-detects type from filename)
+    ./scripts/verify-deb-install.sh agent-harbor_1.0.0_amd64.deb
+    ./scripts/verify-rpm-install.sh agent-harbor-1.0.0-1.x86_64.rpm
+
+    # Test specific package types
+    ./scripts/verify-deb-install.sh --test-fs agent-harbor-fs_1.0.0_amd64.deb
+    ./scripts/verify-deb-install.sh --test-cli agent-harbor-cli_1.0.0_amd64.deb
+    ./scripts/verify-deb-install.sh --test-combined agent-harbor_1.0.0_amd64.deb
+
+    # Test all package variants in a directory
+    ./scripts/verify-deb-install.sh --test-all ./dist/
+    ./scripts/verify-rpm-install.sh --test-all ./dist/
+    #+end_src
+
+    Each test function (~test_fs_package~, ~test_cli_package~, ~test_combined_package~)
+    performs:
+    1. Package installation
+    2. Binary existence and --version/--help verification
+    3. Webui smoke test (for CLI and combined packages)
+    4. Clean uninstall verification (no orphaned files)
 
 ** M14: Linux Desktop Application (Electron)
    :PROPERTIES:
