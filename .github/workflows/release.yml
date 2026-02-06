@@ -91,22 +91,44 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
 
-      - name: Build .deb package
+      # Build split packages for modular installation (M13).
+      # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      - name: Build agent-harbor-fs .deb package
+        run: nix develop -c just bundle-deb-fs
+
+      - name: Build agent-harbor-fs .rpm package
+        run: nix develop -c just bundle-rpm-fs
+
+      - name: Build agent-harbor-cli .deb package
+        run: nix develop -c just bundle-deb-cli
+
+      - name: Build agent-harbor-cli .rpm package
+        run: nix develop -c just bundle-rpm-cli
+
+      # Build combined packages for backwards compatibility
+      - name: Build agent-harbor .deb package
         run: nix develop -c just bundle-deb
 
-      - name: Build .rpm package
+      - name: Build agent-harbor .rpm package
         run: nix develop -c just bundle-rpm
 
-      - name: Build AppImage
+      - name: Build agent-harbor AppImage
         run: nix develop -c just bundle-appimage
 
       - name: Collect artifacts
         run: |
           mkdir -p dist
           # Nix bundle outputs are symlinks into the store; dereference them.
+          # Split packages (M13)
+          cp -L result-deb-agent-harbor-fs/* dist/ 2>/dev/null || true
+          cp -L result-rpm-agent-harbor-fs/* dist/ 2>/dev/null || true
+          cp -L result-deb-agent-harbor-cli/* dist/ 2>/dev/null || true
+          cp -L result-rpm-agent-harbor-cli/* dist/ 2>/dev/null || true
+          # Combined packages (backwards compatibility)
           cp -L result-deb/* dist/ 2>/dev/null || true
           cp -L result-rpm/* dist/ 2>/dev/null || true
           cp -L result-appimage/* dist/ 2>/dev/null || true
+          echo "Built packages:"
           ls -la dist/
 
       - name: Upload Linux artifacts

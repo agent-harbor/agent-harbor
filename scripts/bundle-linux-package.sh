@@ -44,6 +44,25 @@
 # so that `nix bundle --bundler .#<name>` uses the versions pinned in flake.lock.
 # These bundlers only produce Linux artifacts; the script exits with an error
 # on non-Linux hosts.
+#
+# Package Dependencies
+# --------------------
+# The Nix packages define runtime dependencies via passthru.runtimeDependencies
+# (e.g., agent-harbor-fs depends on fuse3). However, the NixOS/bundlers create
+# self-contained packages that bundle all dependencies from the Nix store rather
+# than declaring system package dependencies in the .deb/.rpm control files.
+#
+# This means:
+#   - The generated packages are fully self-contained and portable
+#   - No system fuse3 package is required (libfuse3 is bundled)
+#   - The passthru.runtimeDependencies attribute is preserved for introspection
+#     but not automatically translated to .deb Depends: or .rpm Requires:
+#
+# For users who prefer using system fuse3, they can install it alongside:
+#   apt install fuse3  # For .deb systems
+#   dnf install fuse3  # For .rpm systems
+#
+# The bundled package will work regardless of system fuse3 presence.
 
 set -euo pipefail
 
