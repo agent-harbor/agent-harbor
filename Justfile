@@ -1705,6 +1705,31 @@ electron-test-integration: electron-build-webui
     @echo "Running integration tests (Electron + mock server)..."
     yarn workspace agent-harbor-gui playwright test --project=electron
 
+# Run Electron integration tests with mock server (fast, for development)
+# Uses ELECTRON_TEST_MODE=mock which starts the Node.js mock server
+electron-test-mock: electron-build-webui
+    @echo "Building Electron app for mock mode testing..."
+    yarn workspace agent-harbor-gui run build:dev
+    @echo "Running integration tests (Electron + mock server)..."
+    ELECTRON_TEST_MODE=mock yarn workspace agent-harbor-gui playwright test --project=electron-mock
+
+# Run Electron integration tests with bundled ah binary (production-like)
+# This tests the actual app bundle layout where Electron spawns ah webui
+electron-test-production: webui-build-csr
+    @echo "Building ah CLI with embedded webui assets..."
+    @# Force recompilation of ah-rest-server to pick up new CSR assets
+    @# (rust-embed embeds at compile time, but Cargo doesn't track these files)
+    touch crates/ah-rest-server/src/webui_assets.rs
+    cargo build -p ah-cli --release
+    @echo "Building Electron app for production mode testing..."
+    yarn workspace agent-harbor-gui run build:dev
+    @echo "Copying and signing CLI binary to simulate app bundle..."
+    cd electron-app && ./scripts/copy-cli-binary.sh release
+    @# Ad-hoc sign the binary (required on macOS to prevent SIGKILL when spawned from Electron)
+    codesign -s - electron-app/dist-electron/cli/ah-* || true
+    @echo "Running integration tests (Electron + bundled ah binary)..."
+    ELECTRON_TEST_MODE=production yarn workspace agent-harbor-gui playwright test --project=electron-production
+
 # Run all Electron GUI tests (unit + integration)
 # Use this in CI or for complete test coverage
 electron-test-all: electron-build-webui
