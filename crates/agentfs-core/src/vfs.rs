@@ -8,7 +8,10 @@ use std::fs::OpenOptions as StdOpenOptions;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{FsError, FsResult};
@@ -271,8 +274,8 @@ pub struct FsCore {
     pub(crate) snapshots: Mutex<HashMap<SnapshotId, Snapshot>>,
     pub(crate) branches: Mutex<HashMap<BranchId, Branch>>,
     handles: Mutex<HashMap<HandleId, Handle>>,
-    next_node_id: Mutex<u64>,
-    next_handle_id: Mutex<u64>,
+    next_node_id: AtomicU64,
+    next_handle_id: AtomicU64,
     #[cfg(feature = "events")]
     next_subscription_id: Mutex<u64>,
     pub(crate) process_branches: Mutex<HashMap<u32, BranchId>>, // Process ID -> Branch ID mapping
@@ -335,8 +338,8 @@ impl FsCore {
             snapshots: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: Mutex::new(1),
-            next_handle_id: Mutex::new(1),
+            next_node_id: AtomicU64::new(1),
+            next_handle_id: AtomicU64::new(1),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
             process_branches: Mutex::new(HashMap::new()), // No processes initially bound
@@ -418,8 +421,8 @@ impl FsCore {
             snapshots: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: Mutex::new(1),
-            next_handle_id: Mutex::new(1),
+            next_node_id: AtomicU64::new(1),
+            next_handle_id: AtomicU64::new(1),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
             process_branches: Mutex::new(HashMap::new()),
@@ -544,17 +547,11 @@ impl FsCore {
     }
 
     fn allocate_node_id(&self) -> NodeId {
-        let mut next_id = self.next_node_id.lock().unwrap();
-        let id = NodeId(*next_id);
-        *next_id += 1;
-        id
+        NodeId(self.next_node_id.fetch_add(1, Ordering::Relaxed))
     }
 
     fn allocate_handle_id(&self) -> HandleId {
-        let mut next_id = self.next_handle_id.lock().unwrap();
-        let id = HandleId::new(*next_id);
-        *next_id += 1;
-        id
+        HandleId::new(self.next_handle_id.fetch_add(1, Ordering::Relaxed))
     }
 
     fn current_timestamp() -> i64 {
