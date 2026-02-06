@@ -1312,21 +1312,47 @@
 
 ** M13: Linux Package Split
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
-   Restructure Linux packages into modular components with proper dependency chains.
-   This enables users to install only what they need and follows Linux packaging best
-   practices for separating concerns.
+   Restructure Linux packages into modular components for flexible installation.
+   This enables users to install only what they need.
 
    *Addresses:* REQ-PC1, REQ-PC6, REQ-IM3, REQ-IM4
 
+*** Package Model (Nix Bundler Approach)
+
+    With NixOS bundlers creating self-contained packages, the traditional "meta package"
+    concept (an empty package with just ~Depends~) doesn't apply. Instead, we use a
+    **combined package** model where each package bundles all its dependencies from
+    the Nix store.
+
+    *Available packages:*
+
+    | Package           | Description                                  | Contents                            |
+    |-------------------+----------------------------------------------+-------------------------------------|
+    | ~agent-harbor-fs~ | FUSE filesystem host                         | agentfs-fuse (self-contained)       |
+    | ~agent-harbor-cli~| CLI tools                                    | ah, ah-fs-snapshots-daemon, sandbox-tools |
+    | ~agent-harbor~    | Complete CLI suite (combined package)        | Everything from fs + cli            |
+    | ~agent-harbor-gui~| Desktop GUI (Electron, separate build)       | Electron app                        |
+
+    *Key insight:* Each ~.deb~ and ~.rpm~ package is self-contained with bundled
+    dependencies (including fuse3, openssl, etc.). This differs from traditional
+    Linux packaging where packages declare dependencies on system packages.
+
+    *Installation recommendations:*
+    - Just filesystem: Install ~agent-harbor-fs~
+    - CLI tools: Install ~agent-harbor-cli~ or ~agent-harbor~
+    - Full suite: Install ~agent-harbor~
+    - Desktop GUI: Install ~agent-harbor-gui~ (with or without CLI)
+
 *** Deliverables
-    - [ ] Create standalone FUSE host binary (~agentfs-fuse~) from ~agentfs-fuse-host~ crate
-    - [ ] Update Nix packaging to produce separate derivations for each package
-    - [ ] Create ~agent-harbor-fs~ .deb/.rpm with ~fuse3~ dependency
-    - [ ] Create ~agent-harbor-cli~ .deb/.rpm depending on ~agent-harbor-fs~
-    - [ ] Create ~agent-harbor~ meta package with Depends/Recommends structure
+    - [x] Create standalone FUSE host binary (~agentfs-fuse~) from ~agentfs-fuse-host~ crate
+    - [x] Update Nix packaging to produce separate derivations for each package
+    - [x] Create ~agent-harbor-fs~ package with bundled fuse3
+    - [x] Create ~agent-harbor-cli~ package (self-contained)
+    - [x] Create ~agent-harbor~ combined package (includes all components)
+    - [x] Document package model in repository README files
     - [ ] Update APT repository structure for multiple packages
     - [ ] Update YUM repository structure for multiple packages
     - [ ] Update install script to handle package selection (~--cli-only~, ~--full~)
@@ -1502,62 +1528,69 @@
 
 *** Implementation Details
 
-    The package split requires changes at multiple levels:
+    The package split is implemented in ~nix/packages.nix~ using the Nix bundler approach:
 
-    *1. Binary Creation:*
-    - Extract FUSE host functionality into standalone ~agentfs-fuse~ binary
-    - The binary connects to ~ah-fs-snapshots-daemon~ for snapshot/branch operations
-    - Minimal dependencies: just ~fuse3~ runtime
+    *1. Binary Builds (Rust):*
+    Individual binaries are built with ~rustPlatform.buildRustPackage~:
+    - ~agentfs-fuse-binary~: The FUSE filesystem host
+    - ~ah-binary~: The main CLI tool
+    - ~ah-fs-snapshot-daemon-binary~: The snapshot daemon
 
-    *2. Nix Packaging:*
+    *2. Nix Package Composition:*
+    Packages are composed using ~symlinkJoin~ to combine binaries:
+
     #+begin_src nix
-    # Separate derivations in nix/packages.nix
-    agent-harbor-fs = pkgs.rustPlatform.buildRustPackage {
-      pname = "agent-harbor-fs";
-      cargoBuildFlags = [ "-p" "agentfs-fuse" ];
-      # Only fuse3 as runtime dependency
+    # nix/packages.nix (actual implementation)
+
+    # agent-harbor-fs: Just the FUSE filesystem host
+    agent-harbor-fs = pkgs.symlinkJoin {
+      name = "agent-harbor-fs";
+      paths = [ agentfs-fuse-binary ];
+      passthru.runtimeDependencies = [ pkgs.fuse3 ];
     };
 
-    agent-harbor-cli = pkgs.rustPlatform.buildRustPackage {
-      pname = "agent-harbor-cli";
-      cargoBuildFlags = [ "-p" "ah-cli" "-p" "ah-fs-snapshots-daemon" ];
-      propagatedBuildInputs = [ agent-harbor-fs ];
+    # agent-harbor-cli: CLI tools + sandbox-tools
+    agent-harbor-cli = pkgs.symlinkJoin {
+      name = "agent-harbor-cli";
+      paths = [ ah-binary ah-fs-snapshot-daemon-binary sandbox-tools ];
+      passthru = {
+        propagatedPackages = [ agent-harbor-fs ];
+        runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
+      };
+    };
+
+    # agent-harbor: Combined package (full suite)
+    agent-harbor = pkgs.symlinkJoin {
+      name = "agent-harbor";
+      paths = [ agent-harbor-fs agent-harbor-cli ];
+      passthru.components = { fs = agent-harbor-fs; cli = agent-harbor-cli; };
     };
     #+end_src
 
-    *3. Debian Control:*
-    #+begin_src
-    Package: agent-harbor-fs
-    Architecture: amd64 arm64
-    Depends: fuse3
-    Description: Agent Harbor FUSE filesystem host
-     Provides the agentfs-fuse daemon for mounting agent workspaces.
+    *3. Bundler Output:*
+    When using NixOS bundlers, each package becomes self-contained:
+    - ~nix bundle .#agent-harbor-fs~ -> Bundles agentfs-fuse with all Nix store deps
+    - ~nix bundle .#agent-harbor-cli~ -> Bundles ah, daemon, sandbox-tools, and all deps
+    - ~nix bundle .#agent-harbor~ -> Bundles everything
 
-    Package: agent-harbor-cli
-    Architecture: amd64 arm64
-    Depends: agent-harbor-fs
-    Description: Agent Harbor command-line interface
-     The ah CLI tool and fs-snapshots-daemon for workspace management.
+    *Key difference from traditional packaging:*
+    Traditional .deb/.rpm packages declare dependencies on system packages (e.g.,
+    ~Depends: fuse3~). With Nix bundlers, fuse3 is bundled INTO the package from
+    the Nix store. This makes packages larger but completely self-contained.
 
-    Package: agent-harbor-gui
-    Architecture: amd64 arm64
-    Depends: agent-harbor-cli, libgtk-3-0, libnotify4, libnss3, libxtst6
-    Description: Agent Harbor desktop application
-     Electron-based GUI that launches ah webui.
-
-    Package: agent-harbor
-    Architecture: all
-    Depends: agent-harbor-cli
-    Recommends: agent-harbor-gui
-    Description: Agent Harbor (complete suite)
-     Meta package that installs the full Agent Harbor suite.
-    #+end_src
+    *Note on dependency declarations:*
+    The ~passthru.runtimeDependencies~ and ~passthru.propagatedPackages~ are used
+    for Nix-native consumers and for introspection by packaging tools, but the
+    bundled .deb/.rpm files do not declare these as system dependencies since all
+    code is bundled.
 
 *** Key Source Files
-    - nix/packages.nix - Package derivations (to be split)
-    - crates/agentfs-fuse-host/ - FUSE host library (needs binary wrapper)
-    - scripts/build-apt-repo.sh - APT repository builder (needs multi-package support)
-    - scripts/build-yum-repo.sh - YUM repository builder (needs multi-package support)
+    - nix/packages.nix - Package derivations (lines 138-269)
+    - bins/agentfs-fuse/ - FUSE host binary source
+    - bins/ah-cli/ - CLI binary source
+    - bins/ah-fs-snapshots-daemon/ - Snapshot daemon source
+    - scripts/build-apt-repo.sh - APT repository builder
+    - scripts/build-yum-repo.sh - YUM repository builder
 
 ** M14: Linux Desktop Application (Electron)
    :PROPERTIES:

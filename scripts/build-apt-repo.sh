@@ -9,13 +9,44 @@
 # The repository follows Debian repository conventions and is signed with
 # GPG for package authenticity verification.
 #
-# Supported Packages:
-#   - agent-harbor (CLI): Command-line tools and FUSE filesystem
-#   - agent-harbor-gui (Electron): Desktop GUI application
+# =============================================================================
+# PACKAGE MODEL (Nix Bundler Approach)
+# =============================================================================
+#
+# Agent Harbor uses NixOS bundlers to create self-contained .deb packages.
+# Each package bundles ALL dependencies from the Nix store, making them
+# fully portable across Linux distributions without requiring system packages.
+#
+# This differs from traditional Debian packaging where packages declare
+# dependencies (e.g., "Depends: fuse3") that must be installed separately.
+# With Nix bundlers, fuse3 and all other dependencies are bundled INTO
+# the package itself.
+#
+# Available Packages:
+#
+#   Package             | Description                              | Contents
+#   --------------------|------------------------------------------|----------------------------------
+#   agent-harbor-fs     | FUSE filesystem host only                | agentfs-fuse binary (self-contained)
+#   agent-harbor-cli    | CLI tools (includes fs functionality)    | ah, ah-fs-snapshots-daemon, sandbox-tools
+#   agent-harbor        | Full suite (combined package)            | Everything from fs + cli combined
+#   agent-harbor-gui    | Desktop GUI (Electron, separate build)   | Electron app with bundled Chromium
+#
+# Installation Recommendations:
+#
+#   - Just filesystem operations: Install agent-harbor-fs
+#   - CLI tools for development: Install agent-harbor-cli (or agent-harbor)
+#   - Complete CLI suite: Install agent-harbor
+#   - Desktop GUI: Install agent-harbor-gui (works standalone or with CLI)
+#
+# Note: Unlike traditional meta packages (empty packages with just Depends),
+# the agent-harbor package is a COMBINED package that physically includes
+# all binaries. This is because Nix bundlers create self-contained archives.
+#
+# =============================================================================
 #
 # The script automatically discovers and includes all .deb files found in
-# the input directory, regardless of package name. Both CLI and GUI packages
-# will be available in the same repository for user convenience.
+# the input directory, regardless of package name. All packages will be
+# available in the same repository for user convenience.
 #
 # Usage:
 #   ./scripts/build-apt-repo.sh [OPTIONS]
