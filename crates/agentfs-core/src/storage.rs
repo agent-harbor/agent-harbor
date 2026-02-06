@@ -13,7 +13,10 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 #[cfg(not(target_os = "linux"))]
 use tracing::debug;
 use tracing::error;
@@ -86,7 +89,7 @@ pub trait StorageBackend: Send + Sync {
 
 /// In-memory storage backend implementation
 pub struct InMemoryBackend {
-    next_id: Mutex<u64>,
+    next_id: AtomicU64,
     data: Mutex<HashMap<ContentId, Vec<u8>>>,
     refcounts: Mutex<HashMap<ContentId, usize>>,
     sealed: Mutex<HashMap<ContentId, bool>>,
@@ -97,7 +100,7 @@ impl InMemoryBackend {
 
     pub fn new() -> Self {
         Self {
-            next_id: Mutex::new(1),
+            next_id: AtomicU64::new(1),
             data: Mutex::new(HashMap::new()),
             refcounts: Mutex::new(HashMap::new()),
             sealed: Mutex::new(HashMap::new()),
@@ -112,10 +115,7 @@ impl InMemoryBackend {
     }
 
     fn get_next_id(&self) -> ContentId {
-        let mut next_id = self.next_id.lock().unwrap();
-        let id = ContentId::new(*next_id);
-        *next_id += 1;
-        id
+        ContentId::new(self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
     fn increment_refcount(&self, id: ContentId) {
@@ -354,7 +354,7 @@ impl Default for InMemoryBackstore {
 /// Host filesystem storage backend implementation
 pub struct HostFsBackend {
     root: std::path::PathBuf,
-    next_id: Mutex<u64>,
+    next_id: AtomicU64,
     refcounts: Mutex<HashMap<ContentId, usize>>,
     sealed: Mutex<HashMap<ContentId, bool>>,
     file_handles: Mutex<HostFsFileHandleCache>,
@@ -421,7 +421,7 @@ impl HostFsBackend {
             .unwrap_or(256);
         Ok(Self {
             root,
-            next_id: Mutex::new(1),
+            next_id: AtomicU64::new(1),
             refcounts: Mutex::new(HashMap::new()),
             sealed: Mutex::new(HashMap::new()),
             file_handles: Mutex::new(HostFsFileHandleCache::new()),
@@ -430,10 +430,7 @@ impl HostFsBackend {
     }
 
     fn get_next_id(&self) -> ContentId {
-        let mut next_id = self.next_id.lock().unwrap();
-        let id = ContentId::new(*next_id);
-        *next_id += 1;
-        id
+        ContentId::new(self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
     fn content_path(&self, id: ContentId) -> std::path::PathBuf {
