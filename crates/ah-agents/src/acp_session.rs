@@ -56,6 +56,7 @@ use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::process::Child;
 use tokio::sync::{Mutex, Notify, broadcast};
@@ -170,6 +171,9 @@ pub struct AcpAgentSession {
     /// Session configuration
     config: AcpSessionConfig,
 
+    /// Monotonic request id generator for JSON-RPC requests we originate.
+    next_request_id: AtomicU64,
+
     /// Event buffer for pull mode (when no sinks attached)
     event_buffer: Arc<Mutex<VecDeque<SessionEvent>>>,
 
@@ -224,6 +228,7 @@ impl AcpAgentSession {
         Ok(Self {
             entry,
             config,
+            next_request_id: AtomicU64::new(3),
             event_buffer: Arc::new(Mutex::new(VecDeque::new())),
             sinks: Arc::new(Mutex::new(Vec::new())),
             agent_process: Arc::new(Mutex::new(None)),
@@ -276,6 +281,7 @@ impl AcpAgentSession {
         Ok(Self {
             entry,
             config,
+            next_request_id: AtomicU64::new(3),
             event_buffer: Arc::new(Mutex::new(VecDeque::new())),
             sinks: Arc::new(Mutex::new(Vec::new())),
             agent_process: Arc::new(Mutex::new(None)),
@@ -609,6 +615,43 @@ impl AcpAgentSession {
     /// # Errors
     ///
     /// Returns an error if the agent subprocess is not running or if sending fails.
+    pub async fn set_model(&mut self, model_id: &str) -> Result<()> {
+        let model_id = model_id.trim();
+        if model_id.is_empty() {
+            return Ok(());
+        }
+
+        // Use agent's session ID when available (agent may use different ID than client).
+        // Fall back to client's session ID if agent didn't provide a different one.
+        let session_id = self
+            .entry
+            .get_agent_session_id()
+            .await
+            .unwrap_or_else(|| self.entry.session_id().to_string());
+
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let set_model_request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "session/set_model",
+            "params": {
+                "sessionId": session_id,
+                "modelId": model_id
+            }
+        });
+
+        self.send_to_agent(&set_model_request.to_string()).await?;
+
+        debug!(
+            session_id = %self.entry.session_id(),
+            model_id = model_id,
+            request_id = request_id,
+            "Sent session/set_model request to agent"
+        );
+
+        Ok(())
+    }
+
     pub async fn send_prompt(&mut self, prompt: &str) -> Result<()> {
         // Use agent's session ID when available (agent may use different ID than client).
         // Fall back to client's session ID if agent didn't provide a different one.
@@ -621,10 +664,11 @@ impl AcpAgentSession {
         // ACP protocol requires prompt to be Vec<ContentBlock>, not plain strings.
         // ContentBlock::Text format: {"type": "text", "text": "..."}
         // session/prompt is a REQUEST (expects response), not a notification.
-        // Using id=3 (initialize=1, session/new=2, prompt=3).
+        // Use unique request IDs (initialize=1, session/new=2, then monotonic).
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let prompt_request = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": 3,
+            "id": request_id,
             "method": "session/prompt",
             "params": {
                 "sessionId": session_id,
@@ -640,6 +684,7 @@ impl AcpAgentSession {
         debug!(
             session_id = %self.entry.session_id(),
             prompt_len = prompt.len(),
+            request_id = request_id,
             "Sent prompt to agent"
         );
 
