@@ -59,11 +59,41 @@ export interface WebuiConfig {
 }
 
 /**
+ * Keyboard shortcuts configuration options.
+ * These control global keyboard shortcuts that work even when the app is not focused.
+ */
+export interface ShortcutsConfig {
+  /**
+   * Whether global shortcuts are enabled.
+   * When false, no global shortcuts will be registered.
+   * @default true
+   */
+  enabled: boolean;
+
+  /**
+   * Accelerator for show/hide window toggle.
+   * Uses Electron's accelerator syntax.
+   * @see https://www.electronjs.org/docs/latest/api/accelerator
+   * @default 'CmdOrCtrl+Shift+H'
+   */
+  showHideWindow: string;
+
+  /**
+   * Accelerator for restart WebUI.
+   * Uses Electron's accelerator syntax.
+   * @see https://www.electronjs.org/docs/latest/api/accelerator
+   * @default 'CmdOrCtrl+Shift+R'
+   */
+  restartWebui: string;
+}
+
+/**
  * Complete application configuration schema.
  * This extends as new configuration sections are added.
  */
 export interface AppConfig {
   webui: WebuiConfig;
+  shortcuts: ShortcutsConfig;
   // Window state is managed separately in index.ts for historical reasons,
   // but could be moved here in the future.
 }
@@ -87,6 +117,22 @@ export const DEFAULT_WEBUI_CONFIG: WebuiConfig = {
   maxRestartAttempts: 3,
 };
 
+/**
+ * Default keyboard shortcut configuration values.
+ *
+ * These defaults are chosen to:
+ * - Be unlikely to conflict with common application shortcuts
+ * - Be consistent across platforms (CmdOrCtrl prefix)
+ * - Be memorable and related to their function (H for Hide, R for Restart)
+ *
+ * @see https://www.electronjs.org/docs/latest/api/accelerator
+ */
+export const DEFAULT_SHORTCUTS_CONFIG: ShortcutsConfig = {
+  enabled: true,
+  showHideWindow: 'CmdOrCtrl+Shift+H',
+  restartWebui: 'CmdOrCtrl+Shift+R',
+};
+
 // ============================================================================
 // Store Instance
 // ============================================================================
@@ -108,6 +154,7 @@ function getStore(): Store<AppConfig> {
       // Schema defaults ensure missing keys are populated
       defaults: {
         webui: DEFAULT_WEBUI_CONFIG,
+        shortcuts: DEFAULT_SHORTCUTS_CONFIG,
       },
     });
   }
@@ -191,6 +238,87 @@ export function setWebuiConfig(config: Partial<WebuiConfig>): void {
 export function resetWebuiConfig(): void {
   const store = getStore();
   store.set('webui', DEFAULT_WEBUI_CONFIG);
+}
+
+// ============================================================================
+// Shortcuts Configuration API
+// ============================================================================
+
+/**
+ * Get the complete shortcuts configuration with defaults applied.
+ * Missing or undefined values are replaced with defaults.
+ *
+ * @returns Complete shortcuts configuration object
+ */
+export function getShortcutsConfig(): ShortcutsConfig {
+  const store = getStore();
+  const storedConfig = (store.get('shortcuts') ?? {}) as Partial<ShortcutsConfig>;
+
+  // Merge with defaults to ensure all fields are present
+  // This handles cases where new config options are added in app updates
+  return {
+    ...DEFAULT_SHORTCUTS_CONFIG,
+    ...storedConfig,
+  };
+}
+
+/**
+ * Get a single shortcuts configuration value.
+ *
+ * @param key - The configuration key to retrieve
+ * @returns The configuration value, or the default if not set
+ */
+export function getShortcutsConfigValue<K extends keyof ShortcutsConfig>(
+  key: K,
+): ShortcutsConfig[K] {
+  const store = getStore();
+  const value = store.get(`shortcuts.${key}`) as ShortcutsConfig[K] | undefined;
+
+  // Return default if value is undefined
+  if (value === undefined) {
+    return DEFAULT_SHORTCUTS_CONFIG[key];
+  }
+
+  return value;
+}
+
+/**
+ * Update a single shortcuts configuration value.
+ *
+ * @param key - The configuration key to update
+ * @param value - The new value
+ */
+export function setShortcutsConfigValue<K extends keyof ShortcutsConfig>(
+  key: K,
+  value: ShortcutsConfig[K],
+): void {
+  const store = getStore();
+  store.set(`shortcuts.${key}`, value);
+}
+
+/**
+ * Update multiple shortcuts configuration values at once.
+ *
+ * @param config - Partial configuration object with values to update
+ */
+export function setShortcutsConfig(config: Partial<ShortcutsConfig>): void {
+  const store = getStore();
+  const currentConfig = getShortcutsConfig();
+
+  // Merge with current config and store
+  store.set('shortcuts', {
+    ...currentConfig,
+    ...config,
+  });
+}
+
+/**
+ * Reset shortcuts configuration to default values.
+ * Useful for troubleshooting or test cleanup.
+ */
+export function resetShortcutsConfig(): void {
+  const store = getStore();
+  store.set('shortcuts', DEFAULT_SHORTCUTS_CONFIG);
 }
 
 /**
