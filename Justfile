@@ -3050,6 +3050,35 @@ push-docker version:
     @echo "Pushed ghcr.io/blocksense-network/agent-harbor:{{version}} and :latest"
 
 # ============================================================================
+# Portable agentfs-fuse Binary
+# ============================================================================
+# Build a standalone agentfs-fuse binary that works on any x86_64 Linux system
+# without requiring the Nix store. The binary is patched to use the system
+# dynamic linker (/lib64/ld-linux-x86-64.so.2) and has no Nix store rpath.
+#
+# The binary has minimal runtime dependencies (just glibc and libgcc_s) which
+# are present on all standard Linux distributions.
+#
+# Usage:
+#   just build-portable-agentfs-fuse
+#   ./result/bin/agentfs-fuse --version
+#
+# Verification:
+#   just verify-portable-agentfs-fuse
+#   # Tests the binary in an Ubuntu container without Nix
+
+# Build portable agentfs-fuse binary via Nix (Linux only)
+build-portable-agentfs-fuse:
+    nix build .#agentfs-fuse-portable -o result-agentfs-fuse-portable
+    @echo "Portable agentfs-fuse binary built: result-agentfs-fuse-portable/bin/agentfs-fuse"
+    @echo "Test with: ./result-agentfs-fuse-portable/bin/agentfs-fuse --version"
+
+# Verify portable agentfs-fuse binary works on Ubuntu (without Nix)
+# Runs verification in an Ubuntu 24.04 container to ensure portability
+verify-portable-agentfs-fuse binary_path="result-agentfs-fuse-portable":
+    ./scripts/verify-portable-agentfs-fuse.sh "{{binary_path}}"
+
+# ============================================================================
 # Electron Linux Desktop Application (M14)
 # ============================================================================
 # Build Electron-based desktop application for Linux distributions.
