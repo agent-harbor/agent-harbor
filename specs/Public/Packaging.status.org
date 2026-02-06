@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: OPERATIONAL: Complete first release setup per docs/Release-Checklist.md (GPG key, R2 buckets, install script hosting); M8/M9: Configure GitHub Secrets and request Apple entitlements; M12: Windows installer; M14: Complete ah webui integration
-  :last_updated: 2026-02-06
+  :last_updated: 2026-02-07
   :current_milestone: M14
   :operational_checklist: [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] - First Release Setup (One-Time)
   :END:
@@ -1769,7 +1769,7 @@
 
 ** M15: Portable Linux Binaries
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :END:
 
    Create portable Linux binaries that run on standard distributions without requiring
@@ -1807,10 +1807,10 @@
     - [x] agentfs-fuse portable binary (simple patchelf approach)
     - [x] Verification script (~scripts/verify-portable-agentfs-fuse.sh~)
     - [x] Documentation (~docs/Linux-Binary-Portability.md~)
-    - [ ] Switch reqwest to rustls (eliminate OpenSSL dependency)
-    - [ ] ah CLI with bundled libraries approach
-    - [ ] ah-fs-snapshots-daemon portable
-    - [ ] Update release workflow to build portable variants
+    - [x] Switch reqwest to rustls (eliminate OpenSSL dependency)
+    - [x] ah CLI with bundled libraries approach
+    - [x] ah-fs-snapshots-daemon portable
+    - [x] Update release workflow to build portable variants
 
 *** Verification
     - test_name: verify_portable_agentfs_fuse_no_nix_deps
@@ -1824,80 +1824,130 @@
       status: passing
 
     - test_name: verify_portable_ah_no_nix_deps
+      file: scripts/verify-portable-ah.sh
       description: ah binary has no /nix/store references after bundled libs
-      status: pending
+      status: passing
 
     - test_name: verify_portable_ah_runs_ubuntu
+      file: scripts/verify-portable-ah.sh
       description: ah binary with bundled libs runs in Ubuntu container
-      status: pending
+      status: passing
+
+    - test_name: verify_portable_ah_fs_snapshots_daemon_no_nix_deps
+      file: scripts/verify-portable-ah-fs-snapshots-daemon.sh
+      description: ah-fs-snapshots-daemon binary has no /nix/store references
+      status: passing
+
+    - test_name: verify_portable_ah_fs_snapshots_daemon_runs_ubuntu
+      file: scripts/verify-portable-ah-fs-snapshots-daemon.sh
+      description: ah-fs-snapshots-daemon binary runs in Ubuntu container
+      status: passing
 
 *** Implementation Details
 
-    *agentfs-fuse (completed):*
+    All portable binary targets are now implemented using the bundled libraries
+    approach with patchelf. The binaries are patched to use the standard system
+    dynamic linker and include bundled libseccomp for sandbox functionality.
 
-    The ~agentfs-fuse-portable~ derivation in ~nix/packages.nix~ uses patchelf to:
-    1. Set the interpreter to ~/lib64/ld-linux-x86-64.so.2~ (standard path)
-    2. Remove RPATH references to Nix store
+    *Package structures:*
 
-    This works because agentfs-fuse has minimal runtime dependencies (just glibc
-    and libgcc_s) that are present on all standard Linux distributions.
+    #+begin_example
+    agentfs-fuse-portable/
+      bin/agentfs-fuse          # Patched to use system linker
+
+    ah-portable/
+      bin/ah                    # Patched binary with rpath to ../lib
+      lib/libseccomp.so.2       # Bundled libseccomp
+
+    ah-fs-snapshots-daemon-portable/
+      bin/ah-fs-snapshots-daemon  # Patched binary with rpath to ../lib
+      lib/libseccomp.so.2         # Bundled libseccomp
+    #+end_example
+
+    *Nix implementation (~nix/packages.nix~):*
+
+    Each portable package is created using ~pkgs.runCommand~ with patchelf:
+
+    1. *agentfs-fuse-portable* (lines 404-423): Simple patchelf approach since
+       agentfs-fuse only depends on glibc/libgcc_s.
+
+    2. *ah-portable* (lines 442-468): Bundled libraries approach:
+       - Uses ~ah-binary-unwrapped~ to avoid Nix wrapper scripts
+       - Bundles ~libseccomp.so.2~ from the Nix store
+       - Sets RPATH to ~$ORIGIN/../lib~ for relative library loading
+
+    3. *ah-fs-snapshots-daemon-portable* (lines 484-510): Same bundled approach
+       as ah-portable.
+
+    *Release workflow integration (~.github/workflows/release.yml~):*
+
+    The release workflow builds all portable binaries (lines 124-137):
+
+    #+begin_src yaml
+    - name: Build portable agentfs-fuse binary
+      run: nix develop -c just build-portable-agentfs-fuse
+
+    - name: Build portable ah CLI binary
+      run: nix develop -c just build-portable-ah
+
+    - name: Build portable ah-fs-snapshots-daemon binary
+      run: nix develop -c just build-portable-ah-fs-snapshots-daemon
+
+    - name: Verify portable binaries
+      run: |
+        nix develop -c just verify-portable-agentfs-fuse
+        nix develop -c just verify-portable-ah
+        nix develop -c just verify-portable-ah-fs-snapshots-daemon
+    #+end_src
+
+    The workflow also creates a combined tarball (lines 146-169):
+
+    #+begin_example
+    agent-harbor-portable-<version>-x86_64-linux.tar.gz
+      agent-harbor-portable-x86_64-linux/
+        bin/ah
+        bin/agentfs-fuse
+        bin/ah-fs-snapshots-daemon
+        lib/libseccomp.so.2
+    #+end_example
+
+    *Verification:*
+
+    Each portable binary has a dedicated verification script that:
+    1. Checks package structure (bin/ and lib/ contents)
+    2. Verifies no Nix store dependencies via ~ldd~ output
+    3. Tests ~--version~ and ~--help~ commands
+    4. Runs in Ubuntu 24.04 container without Nix
 
     #+begin_src bash
-    # Build the portable binary
+    # Build all portable binaries
     just build-portable-agentfs-fuse
+    just build-portable-ah
+    just build-portable-ah-fs-snapshots-daemon
 
-    # Verify in Ubuntu container
+    # Verify in Ubuntu containers
     just verify-portable-agentfs-fuse
+    just verify-portable-ah
+    just verify-portable-ah-fs-snapshots-daemon
     #+end_src
 
-    *ah CLI (planned):*
+    *OpenSSL elimination:*
 
-    The ~ah~ binary has additional dependencies that require the bundled libraries
-    approach:
-
-    | Library     | Reason                              | Elimination Path              |
-    |-------------+-------------------------------------+-------------------------------|
-    | libssl      | TLS via native-tls                  | Migrate to rustls             |
-    | libcrypto   | OpenSSL cryptographic operations    | Migrate to rustls             |
-    | libseccomp  | Linux sandbox seccomp-bpf filtering | Bundle .so or pure-Rust impl  |
-
-    *Migration to rustls:*
-
-    Several crates already use rustls:
-    - ~crates/ah-rest-server/Cargo.toml~: ~reqwest = { ..., features = ["rustls-tls"] }~
-    - ~crates/ah-rest-client/Cargo.toml~: Uses rustls-tls
-
-    The workspace-level ~Cargo.toml~ should be updated:
-    #+begin_src toml
-    # Before
-    reqwest = { version = "0.12", features = ["json", "stream"] }
-
-    # After (eliminates OpenSSL)
-    reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
-    #+end_src
+    The portable binaries no longer depend on OpenSSL. The workspace uses rustls
+    for TLS operations via the ~rustls-tls~ feature in reqwest. The only external
+    library dependency is libseccomp, which is bundled with the portable packages.
 
 *** Key Source Files
-    - nix/packages.nix - Portable binary derivations (agentfs-fuse-portable, ah-followerd-binary)
-    - scripts/verify-portable-agentfs-fuse.sh - Container-based verification
+    - nix/packages.nix - Portable binary derivations (lines 397-510):
+      - ~agentfs-fuse-portable~ (lines 404-423)
+      - ~ah-portable~ (lines 442-468)
+      - ~ah-fs-snapshots-daemon-portable~ (lines 484-510)
+    - scripts/verify-portable-agentfs-fuse.sh - Container-based verification (177 lines)
+    - scripts/verify-portable-ah.sh - Container-based verification (200 lines)
+    - scripts/verify-portable-ah-fs-snapshots-daemon.sh - Container-based verification (201 lines)
+    - .github/workflows/release.yml - Build steps (lines 124-200), tarball creation (lines 146-169)
     - docs/Linux-Binary-Portability.md - Complete portability documentation
-    - Justfile - ~build-portable-agentfs-fuse~, ~verify-portable-agentfs-fuse~ targets
-
-*** Outstanding Tasks
-    1. *Priority 1: Migrate reqwest to rustls*
-       - Audit all reqwest usages across workspace
-       - Switch to ~default-features = false, features = ["rustls-tls"]~
-       - Remove openssl from buildInputs in nix/packages.nix
-       - Verify TLS functionality
-
-    2. *Priority 2: Implement bundled libraries for ah CLI*
-       - Create ah-portable derivation bundling libseccomp
-       - Add verification script (scripts/verify-portable-ah.sh)
-       - Test on Ubuntu 20.04, 22.04, 24.04 containers
-
-    3. *Priority 3: Update release workflow*
-       - Add portable binary build steps to release.yml
-       - Upload portable binaries as release artifacts
-       - Document portable binary availability
+    - Justfile - Build and verify targets
 
 * References
 

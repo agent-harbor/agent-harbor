@@ -198,71 +198,75 @@ However, this approach has blockers:
 | --------------------- | ------------------ | --------- |
 | agentfs-fuse          | Simple patchelf    | Done      |
 | ah-followerd          | Simple patchelf    | Done      |
-| ah CLI                | Bundled libraries  | Planned   |
-| ah-fs-snapshots-daemon| Bundled libraries  | Planned   |
+| ah CLI                | Bundled libraries  | Done      |
+| ah-fs-snapshots-daemon| Bundled libraries  | Done      |
 
-## Future Work
+## Completed Work
 
-### Priority 1: Migrate from native-tls to rustls
+All portable binary targets have been implemented. The following work was completed:
 
-The `reqwest` HTTP client is currently used with default features, which pulls
-in `native-tls` (OpenSSL binding). Several crates in the workspace already use
-`rustls`:
+### OpenSSL Elimination (Completed)
 
-```toml
-# Example from crates/ah-rest-server/Cargo.toml
-reqwest = { version = "0.12", default-features = false, features = [
-  "rustls-tls",
-  "json",
-] }
-```
+The workspace now uses rustls for TLS operations. The portable binaries do not
+depend on OpenSSL; the only bundled library is `libseccomp.so.2` for sandbox
+functionality.
 
-Migration involves:
+### Portable Binary Packages (Completed)
 
-1. Audit all `reqwest` usages across the workspace
-2. Switch to `default-features = false, features = ["rustls-tls", "json"]`
-3. Remove `openssl` from `buildInputs` in `nix/packages.nix`
-4. Verify TLS functionality with rustls
+All portable packages are implemented in `nix/packages.nix`:
 
-This eliminates the OpenSSL dependency for HTTP/TLS operations.
+1. `agentfs-fuse-portable` - Simple patchelf approach (lines 404-423)
+2. `ah-portable` - Bundled libseccomp approach (lines 442-468)
+3. `ah-fs-snapshots-daemon-portable` - Bundled libseccomp approach (lines 484-510)
 
-**Reference:** The Tech Stack document (`specs/Public/REST-Service/Tech-Stack.md`)
-already recommends this approach:
+### Release Workflow Integration (Completed)
 
-> By selecting rustls-based features on crates (e.g.,
-> `reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }`),
-> you can eliminate OpenSSL dependencies entirely and use pure-Rust TLS implementations.
-
-### Priority 2: Implement Bundled Libraries Approach
-
-Once OpenSSL is eliminated, the only remaining external dependency for `ah` is
-`libseccomp`. We can bundle just this library:
-
-1. Create `ah-portable` derivation in `nix/packages.nix`
-2. Bundle only `libseccomp.so.2`
-3. Add verification script (`scripts/verify-portable-ah.sh`)
-4. Update release workflow to build portable variants
-
-### Priority 3: Update Release Workflow
-
-Add portable binary artifacts to the release workflow:
+The release workflow (`.github/workflows/release.yml`) builds all portable
+binaries and creates a combined tarball for distribution:
 
 ```yaml
-# .github/workflows/release.yml
-- name: Build portable agentfs-fuse
-  run: just build-portable-agentfs-fuse
+# Build portable binaries
+- name: Build portable agentfs-fuse binary
+  run: nix develop -c just build-portable-agentfs-fuse
 
-- name: Build portable ah
-  run: just build-portable-ah
+- name: Build portable ah CLI binary
+  run: nix develop -c just build-portable-ah
 
-- name: Upload portable binaries
-  uses: actions/upload-artifact@v4
-  with:
-    name: portable-linux-binaries
-    path: |
-      result-agentfs-fuse-portable/bin/agentfs-fuse
-      result-ah-portable/
+- name: Build portable ah-fs-snapshots-daemon binary
+  run: nix develop -c just build-portable-ah-fs-snapshots-daemon
+
+- name: Verify portable binaries
+  run: |
+    nix develop -c just verify-portable-agentfs-fuse
+    nix develop -c just verify-portable-ah
+    nix develop -c just verify-portable-ah-fs-snapshots-daemon
 ```
+
+The tarball structure:
+
+```
+agent-harbor-portable-<version>-x86_64-linux.tar.gz
+  agent-harbor-portable-x86_64-linux/
+    bin/ah
+    bin/agentfs-fuse
+    bin/ah-fs-snapshots-daemon
+    lib/libseccomp.so.2
+```
+
+### Verification Scripts (Completed)
+
+Each portable binary has a dedicated verification script:
+
+- `scripts/verify-portable-agentfs-fuse.sh` (177 lines)
+- `scripts/verify-portable-ah.sh` (200 lines)
+- `scripts/verify-portable-ah-fs-snapshots-daemon.sh` (201 lines)
+
+## Future Considerations
+
+### Static musl Build (Blocked)
+
+Building fully static binaries with musl libc remains blocked by the libseccomp
+dependency. A pure-Rust seccomp implementation would be required for this approach
 
 ## Glibc Version Considerations
 
