@@ -7,6 +7,9 @@ export default {
   index: {
     title: 'Overview',
   },
+  project: {
+    title: 'Under the hood',
+  },
   'getting-started': {
     title: 'Getting Started',
   },
