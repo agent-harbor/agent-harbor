@@ -26,6 +26,23 @@ export default defineConfig({
     {
       name: 'electron',
       testMatch: 'tests/**/*.spec.ts',
+      // Default: uses mock server (WEBUI_URL override)
+    },
+    {
+      name: 'electron-mock',
+      testMatch: 'tests/**/*.spec.ts',
+      use: {
+        // Mock server mode (fast, for CI)
+      },
+    },
+    {
+      name: 'electron-production',
+      testMatch: 'tests/**/*.spec.ts',
+      timeout: 60000, // Production mode needs more time for ah webui startup
+      use: {
+        // Production mode: Electron spawns ah webui from bundled binary
+        // Set via ELECTRON_TEST_MODE=production
+      },
     },
     {
       name: 'unit',
