@@ -6,10 +6,11 @@
  *
  * This component renders agent thinking/reasoning content with support for:
  * - Markdown content with bullet points (- converted to bullet)
- * - Code blocks with language header and copy button
+ * - Code blocks with language header and copy button (via shared CodeBlock)
  * - Headers rendered with appropriate sizes
  *
  * **M0.6 Implementation**: Specialized card for thought/reasoning events.
+ * **M19 Enhancement**: Uses shared CodeBlock component for consistent styling.
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
@@ -21,9 +22,10 @@
  * - Typography: Manrope for UI, JetBrains Mono for code
  */
 
-import { createSignal, For, Show, type JSX } from 'solid-js';
+import { For, Show, type JSX } from 'solid-js';
 
 import { ActivityCard } from '../ActivityCard';
+import { CodeBlock } from '~/components/common/CodeBlock';
 
 // =============================================================================
 // Types
@@ -186,70 +188,6 @@ function parseMarkdown(text: string): ContentBlock[] {
 // =============================================================================
 
 /**
- * Code block component with language header and copy button.
- */
-function CodeBlock(props: { code: string; language?: string }): JSX.Element {
-  const [isCopied, setIsCopied] = createSignal(false);
-
-  const handleCopy = () => {
-    void navigator.clipboard.writeText(props.code);
-    setIsCopied(true);
-    setTimeout(() => setIsCopied(false), 1500);
-  };
-
-  return (
-    <div
-      class="rounded-md overflow-hidden bg-gray-950 border border-gray-800"
-      data-testid="code-block"
-    >
-      {/* Code header with language and copy button */}
-      <div class="flex items-center justify-between px-3 py-1.5 bg-gray-900/50 border-b border-gray-800">
-        <span class="text-xs text-gray-500 font-mono">
-          {props.language || 'code'}
-        </span>
-        <button
-          onClick={handleCopy}
-          class={`
-            flex items-center gap-1
-            px-2 py-0.5 rounded
-            text-xs text-gray-500
-            hover:text-gray-300 hover:bg-gray-800
-            transition-colors duration-200
-          `}
-          title={isCopied() ? 'Copied!' : 'Copy code'}
-          aria-label={isCopied() ? 'Code copied' : 'Copy code'}
-          data-testid="code-copy-button"
-        >
-          <Show
-            when={!isCopied()}
-            fallback={
-              <>
-                <svg class="w-3 h-3 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
-                </svg>
-                <span class="text-green-400">Copied</span>
-              </>
-            }
-          >
-            <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
-            </svg>
-            <span>Copy</span>
-          </Show>
-        </button>
-      </div>
-
-      {/* Code content */}
-      <pre class="p-3 overflow-x-auto">
-        <code class="text-sm font-mono text-gray-300 whitespace-pre">
-          {props.code}
-        </code>
-      </pre>
-    </div>
-  );
-}
-
-/**
  * Bullet list component.
  */
 function BulletList(props: { content: string }): JSX.Element {
@@ -333,12 +271,8 @@ export function ThoughtCard(props: ThoughtCardProps): JSX.Element {
         <For each={blocks()}>
           {(block) => {
             switch (block.type) {
-              case 'code': {
-                const lang = block.language;
-                return lang !== undefined
-                  ? <CodeBlock code={block.content} language={lang} />
-                  : <CodeBlock code={block.content} />;
-              }
+              case 'code':
+                return <CodeBlock code={block.content} language={block.language} />;
 
               case 'header':
                 return <Header content={block.content} level={block.level ?? 2} />;

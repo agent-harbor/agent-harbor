@@ -176,7 +176,8 @@ const x = 1;
 
       const codeBlock = screen.getByTestId('code-block');
       expect(codeBlock).toBeTruthy();
-      expect(codeBlock.textContent).toContain('typescript');
+      // CodeBlock component displays proper language name (TypeScript, not typescript)
+      expect(codeBlock.textContent).toContain('TypeScript');
       expect(codeBlock.textContent).toContain('const x = 1');
     });
 
@@ -206,7 +207,8 @@ console.log('hello');
         />
       ));
 
-      const copyButton = screen.getByTestId('code-copy-button');
+      // Uses shared CodeBlock component with data-testid="code-block-copy-button"
+      const copyButton = screen.getByTestId('code-block-copy-button');
       expect(copyButton).toBeTruthy();
       expect(copyButton.textContent).toContain('Copy');
     });
@@ -227,7 +229,8 @@ console.log('hello');
         />
       ));
 
-      const copyButton = screen.getByTestId('code-copy-button');
+      // Uses shared CodeBlock component with data-testid="code-block-copy-button"
+      const copyButton = screen.getByTestId('code-block-copy-button');
       await fireEvent.click(copyButton);
 
       expect(writeText).toHaveBeenCalledWith("console.log('hello');");
