@@ -79,8 +79,7 @@ if ! curl -s -o /dev/null -w "%{http_code}" http://localhost:3002/ | grep -q "20
   exit 1
 fi
 
-# Run tests (back in e2e-tests dir)
-cd ../e2e-tests
+# Run tests (we're already in webui/e2e-tests after line 40)
 
 # Ensure test results directories exist for reporters
 echo "Creating test-results/logs directory..."
