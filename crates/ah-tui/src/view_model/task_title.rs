@@ -8,18 +8,20 @@
 
 use ah_domain_types::task::TaskExecution;
 
+pub(crate) fn summarize_description(description: &str) -> Option<String> {
+    for line in description.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 fn first_non_empty_activity_line(activity: &[String]) -> Option<String> {
     for entry in activity {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        for line in trimmed.lines() {
-            let line = line.trim();
-            if !line.is_empty() {
-                return Some(line.to_string());
-            }
+        if let Some(line) = summarize_description(entry) {
+            return Some(line);
         }
     }
 
@@ -66,7 +68,10 @@ pub(crate) fn format_title_from_execution(task: &TaskExecution) -> String {
         return format!("Multi-agent: {}", label);
     }
 
-    format!("Task {}", task.id)
+    task.agents
+        .first()
+        .map(|agent| agent.display_name())
+        .unwrap_or_else(|| "Task".to_string())
 }
 
 #[cfg(test)]
@@ -137,6 +142,48 @@ mod tests {
             title,
             "Implement user authentication",
             "expected first non-empty activity line as title (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn test_summarize_description_uses_first_non_empty_line() {
+        let (mut log, log_path) = create_test_log("summarize_description_first_line");
+
+        let summary = summarize_description(" \n\nFix flaky launcher retry path\nThen add tests");
+        let _ = writeln!(log, "summary={summary:?}");
+        let log_hint = format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            summary.as_deref(),
+            Some("Fix flaky launcher retry path"),
+            "expected first non-empty description line (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn test_single_session_without_activity_falls_back_to_agent_display_name() {
+        let (mut log, log_path) = create_test_log("single_session_fallback_agent_name");
+
+        let task = TaskExecution {
+            id: "task-123".to_string(),
+            repository: "agent-harbor".to_string(),
+            branch: "main".to_string(),
+            agents: vec![make_agent_choice()],
+            state: TaskState::Queued,
+            timestamp: "2026-02-06T00:00:00Z".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+        };
+
+        let title = format_title_from_execution(&task);
+        let _ = writeln!(log, "title={title}");
+        let log_hint = format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            title, "GPT-5.2 Codex",
+            "expected agent name fallback instead of task id (log: {})",
             log_hint
         );
     }
