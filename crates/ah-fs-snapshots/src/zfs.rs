@@ -11,6 +11,7 @@ use ah_fs_snapshots_traits::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::path::Component;
 /// ZFS snapshot provider implementation.
 pub struct ZfsProvider {
     daemon_client: DaemonClient,
@@ -81,9 +82,211 @@ impl ZfsProvider {
         ))
     }
 
-    /// Get the ZFS dataset for a given path.
-    fn get_dataset_for_path(&self, path: &Path) -> Result<String> {
-        // First try using zfs mount to find mounted datasets
+    fn sanitize_mount_dir_component(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        for c in value.chars() {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                out.push(c);
+            } else {
+                out.push('_');
+            }
+        }
+        out.truncate(128);
+        out
+    }
+
+    fn running_as_root() -> bool {
+        #[cfg(unix)]
+        {
+            unsafe { libc::geteuid() == 0 }
+        }
+
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    fn run_privileged_command(program: &str, args: &[&str]) -> Result<std::process::Output> {
+        if Self::running_as_root() {
+            std::process::Command::new(program)
+                .args(args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .map_err(|e| {
+                    ah_fs_snapshots_traits::Error::provider(format!(
+                        "Failed to execute {}: {}",
+                        program, e
+                    ))
+                })
+        } else {
+            let mut full_args: Vec<String> = Vec::with_capacity(args.len() + 2);
+            full_args.push("-n".to_string());
+            full_args.push(program.to_string());
+            full_args.extend(args.iter().map(|s| s.to_string()));
+
+            let output = std::process::Command::new("sudo")
+                .args(&full_args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .map_err(|e| {
+                    ah_fs_snapshots_traits::Error::provider(format!(
+                        "Failed to execute sudo {}: {}",
+                        program, e
+                    ))
+                })?;
+
+            Ok(output)
+        }
+    }
+
+    fn get_mounted_dataset_mountpoint(dataset: &str) -> Result<Option<PathBuf>> {
+        let output = Self::run_privileged_command("zfs", &["mount"])?;
+        if !output.status.success() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to list ZFS mounts: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for (idx, line) in stdout.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            // Skip header line: "Filesystem Mountpoint"
+            if idx == 0 && line.starts_with("Filesystem") {
+                continue;
+            }
+
+            let mut parts = line.split_whitespace();
+            let Some(fs) = parts.next() else { continue };
+            let Some(mountpoint) = parts.next() else { continue };
+
+            if fs == dataset {
+                return Ok(Some(PathBuf::from(mountpoint)));
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn mount_clone_dataset(clone_dataset: &str) -> Result<PathBuf> {
+        if let Some(mountpoint) = Self::get_mounted_dataset_mountpoint(clone_dataset)? {
+            return Ok(mountpoint);
+        }
+
+        let mount_root = "/tmp/ah-zfs-clones";
+        let mountpoint = format!(
+            "{}/{}",
+            mount_root,
+            Self::sanitize_mount_dir_component(clone_dataset)
+        );
+
+        std::fs::create_dir_all(&mountpoint).map_err(|e| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to create ZFS clone mountpoint {}: {}",
+                mountpoint, e
+            ))
+        })?;
+
+        let mountpoint_arg = format!("mountpoint={}", mountpoint);
+        let output = Self::run_privileged_command("zfs", &["set", &mountpoint_arg, clone_dataset])?;
+        if !output.status.success() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to set ZFS clone mountpoint: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+
+        // Ensure the clone is mountable, then mount it at the configured mountpoint.
+        let _ = Self::run_privileged_command("zfs", &["set", "canmount=on", clone_dataset]);
+
+        let output = Self::run_privileged_command("zfs", &["mount", clone_dataset])?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("filesystem already mounted") {
+                if let Some(mountpoint) = Self::get_mounted_dataset_mountpoint(clone_dataset)? {
+                    return Ok(mountpoint);
+                }
+            }
+
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to mount ZFS clone: {}",
+                stderr.trim()
+            )));
+        }
+
+        Self::get_mounted_dataset_mountpoint(clone_dataset)?
+            .or_else(|| Some(PathBuf::from(mountpoint)))
+            .ok_or_else(|| {
+                ah_fs_snapshots_traits::Error::provider(
+                    "ZFS clone mounted but mountpoint could not be discovered",
+                )
+            })
+    }
+
+    fn normalize_dataset_relpath(relpath: &Path) -> Result<PathBuf> {
+        if relpath.as_os_str().is_empty() {
+            return Ok(PathBuf::new());
+        }
+
+        if relpath.is_absolute() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Invalid workspace relpath '{}': must be relative",
+                relpath.display()
+            )));
+        }
+
+        let mut normalized = PathBuf::new();
+        for component in relpath.components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(part) => normalized.push(part),
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                        "Invalid workspace relpath '{}': contains disallowed component {:?}",
+                        relpath.display(),
+                        component
+                    )));
+                }
+            }
+        }
+
+        Ok(normalized)
+    }
+
+    fn parse_workspace_relpath(meta: &HashMap<String, String>) -> Result<Option<PathBuf>> {
+        let Some(value) = meta.get("workspace_relpath") else {
+            return Ok(None);
+        };
+        let raw = value.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+
+        let relpath = PathBuf::from(raw);
+        let normalized = Self::normalize_dataset_relpath(&relpath)?;
+        Ok(Some(normalized))
+    }
+
+    /// Get the ZFS dataset and mountpoint for a given path.
+    fn get_dataset_and_mountpoint_for_path(&self, path: &Path) -> Result<(String, PathBuf)> {
+        fn best_match_for_path<'a>(
+            path: &Path,
+            candidates: impl IntoIterator<Item = (String, PathBuf)> + 'a,
+        ) -> Option<(String, PathBuf)> {
+            candidates
+                .into_iter()
+                .filter(|(_, mount)| path.starts_with(mount))
+                .max_by_key(|(_, mount)| mount.to_string_lossy().len())
+        }
+
+        // First try using `zfs mount` to find mounted datasets and their mountpoints.
         let mount_output = std::process::Command::new("zfs")
             .args(["mount"])
             .stdout(std::process::Stdio::piped())
@@ -91,33 +294,39 @@ impl ZfsProvider {
             .output()?;
 
         if mount_output.status.success() {
-            let mounted_datasets: Vec<(String, String)> =
-                String::from_utf8_lossy(&mount_output.stdout)
-                    .lines()
-                    .filter_map(|line| {
-                        let parts: Vec<&str> = line.split_whitespace().collect();
-                        if parts.len() >= 2 {
-                            let dataset = parts[0].to_string();
-                            let mount_point = parts[1].to_string();
-                            Some((dataset, mount_point))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+            let mut candidates = Vec::new();
+            for (idx, line) in String::from_utf8_lossy(&mount_output.stdout)
+                .lines()
+                .enumerate()
+            {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
 
-            // Find the dataset with the longest mountpoint that contains the path
-            let best_match = mounted_datasets
-                .into_iter()
-                .filter(|(_, mount)| path.starts_with(Path::new(mount)))
-                .max_by_key(|(_, mount)| mount.len());
+                // Skip header line: "Filesystem Mountpoint"
+                if idx == 0 && line.starts_with("Filesystem") {
+                    continue;
+                }
 
-            if let Some((dataset, _)) = best_match {
-                return Ok(dataset);
+                let mut parts = line.split_whitespace();
+                let Some(dataset) = parts.next() else { continue };
+                let Some(mountpoint) = parts.next() else { continue };
+
+                if mountpoint == "-" || mountpoint == "none" || mountpoint == "legacy" {
+                    continue;
+                }
+
+                candidates.push((dataset.to_string(), PathBuf::from(mountpoint)));
+            }
+
+            if let Some(best) = best_match_for_path(path, candidates) {
+                return Ok(best);
             }
         }
 
-        // Fallback to zfs list for datasets that might not be mounted
+        // Fallback to `zfs list` for datasets that might not be mounted (or when `zfs mount`
+        // output isn't accessible to the current user).
         let output = std::process::Command::new("zfs")
             .args(["list", "-H", "-o", "name,mountpoint"])
             .stdout(std::process::Stdio::piped())
@@ -130,57 +339,37 @@ impl ZfsProvider {
             ));
         }
 
-        // Build a map of actual mounts for legacy datasets
-        let actual_mounts = Self::get_actual_zfs_mounts()?;
+        let mut candidates = Vec::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() != 2 {
+                continue;
+            }
 
-        let datasets: Vec<(String, String)> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() == 2 {
-                    let (name, mount) = (parts[0].to_string(), parts[1].to_string());
+            let dataset = parts[0].trim();
+            let mountpoint = parts[1].trim();
 
-                    // Handle legacy mountpoints by checking actual mount table
-                    let effective_mount = if mount == "legacy" {
-                        // Look up actual mount point from /proc/mounts
-                        actual_mounts.get(&name).map(|s| s.as_str()).unwrap_or("")
-                    } else {
-                        &mount
-                    };
+            if dataset.is_empty() || mountpoint.is_empty() {
+                continue;
+            }
 
-                    // Filter out non-mounted datasets and root
-                    if !effective_mount.is_empty()
-                        && effective_mount != "none"
-                        && effective_mount != "/"
-                        && path.starts_with(effective_mount)
-                    {
-                        tracing::debug!(
-                            dataset = %name,
-                            mountpoint = %effective_mount,
-                            "Found matching ZFS dataset for path"
-                        );
-                        Some((name, effective_mount.to_string()))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            })
-            .collect();
+            if mountpoint == "-" || mountpoint == "none" || mountpoint == "legacy" {
+                continue;
+            }
 
-        // Find the dataset with the longest mountpoint that contains the path
-        let best_match = datasets
-            .into_iter()
-            .filter(|(_, mount)| path.starts_with(Path::new(mount)))
-            .max_by_key(|(_, mount)| mount.len());
-
-        match best_match {
-            Some((dataset, _)) => Ok(dataset),
-            None => Err(ah_fs_snapshots_traits::Error::UnsupportedFilesystem {
-                path: path.to_path_buf(),
-            }),
+            candidates.push((dataset.to_string(), PathBuf::from(mountpoint)));
         }
+
+        best_match_for_path(path, candidates).ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::UnsupportedFilesystem {
+                path: path.to_path_buf(),
+            }
+        })
+    }
+
+    /// Get the ZFS dataset for a given path.
+    fn get_dataset_for_path(&self, path: &Path) -> Result<String> {
+        Ok(self.get_dataset_and_mountpoint_for_path(path)?.0)
     }
 
     /// Get the ZFS dataset and its mountpoint for a given path.
@@ -587,29 +776,16 @@ impl FsSnapshotProvider for ZfsProvider {
                 }
 
                 // ZFS CoW overlay mode: create snapshot + clone
-                // Get both the dataset name and its mountpoint so we can compute
-                // the relative path of the repo within the dataset.
-                let (dataset, dataset_mountpoint) =
-                    self.get_dataset_and_mountpoint_for_path(repo)?;
-
-                // Calculate the relative path of the repo within the dataset.
-                // For example, if dataset is mounted at /home and repo is at
-                // /home/user/project, then relative_path is "user/project".
-                let relative_path = repo.strip_prefix(&dataset_mountpoint).map_err(|_| {
+                let (dataset, dataset_mountpoint) = self.get_dataset_and_mountpoint_for_path(repo)?;
+                let workspace_relpath = repo.strip_prefix(&dataset_mountpoint).map_err(|e| {
                     ah_fs_snapshots_traits::Error::provider(format!(
-                        "repository path {} is not under ZFS dataset mountpoint {}",
+                        "Failed to compute dataset-relative workspace path for {} (mountpoint={}): {}",
                         repo.display(),
-                        dataset_mountpoint.display()
+                        dataset_mountpoint.display(),
+                        e
                     ))
                 })?;
-
-                tracing::debug!(
-                    dataset = %dataset,
-                    dataset_mountpoint = %dataset_mountpoint.display(),
-                    repo = %repo.display(),
-                    relative_path = %relative_path.display(),
-                    "Calculated relative path within ZFS dataset"
-                );
+                let workspace_relpath = Self::normalize_dataset_relpath(workspace_relpath)?;
 
                 let unique_id = ah_fs_snapshots_traits::generate_unique_id();
                 let snapshot_name = format!("{}@ah_snapshot_{}", dataset, unique_id);
@@ -635,63 +811,19 @@ impl FsSnapshotProvider for ZfsProvider {
                     })?;
                 tracing::debug!("Clone mountpoint result: {:?}", mountpoint);
 
-                // Get the clone's mount path (either from ZFS property or we create one)
-                let clone_mount_path = match mountpoint {
+                let clone_mountpoint = match mountpoint {
                     Some(path) if path != "none" && path != "legacy" => PathBuf::from(path),
-                    _ => {
-                        // Clone has legacy mountpoint - use daemon to set mountpoint and mount it.
-                        // This avoids requiring sudo permissions for the agent start command.
-                        let mount_dir = dirs::cache_dir()
-                            .unwrap_or_else(|| PathBuf::from("/tmp"))
-                            .join("ah")
-                            .join("zfs")
-                            .join(format!("ah_zfs_mount_{}", unique_id));
-
-                        tracing::debug!(
-                            clone = %clone_name,
-                            mount_point = %mount_dir.display(),
-                            "Setting mountpoint and mounting ZFS clone via daemon (legacy inheritance)"
-                        );
-
-                        // Use daemon to set mountpoint and mount the clone.
-                        // The daemon handles:
-                        // 1. Creating the mount directory
-                        // 2. Setting the mountpoint property
-                        // 3. Mounting if not already mounted
-                        let result_path = self
-                            .daemon_client
-                            .set_mountpoint_zfs(&clone_name, mount_dir.to_string_lossy().as_ref())
-                            .map_err(|e| {
-                                ah_fs_snapshots_traits::Error::provider(format!(
-                                    "Failed to set mountpoint and mount ZFS clone via daemon: {}",
-                                    e
-                                ))
-                            })?;
-
-                        // Verify the mount directory exists and is accessible
-                        let mount_path = PathBuf::from(&result_path);
-                        if !mount_path.exists() {
-                            return Err(ah_fs_snapshots_traits::Error::provider(
-                                "Mount directory does not exist after mounting via daemon",
-                            ));
-                        }
-
-                        mount_path
-                    }
+                    _ => Self::mount_clone_dataset(&clone_name)?,
                 };
 
-                // Compute the final exec_path by appending the relative path to the clone mount.
-                // This ensures the agent works in the project directory, not the ZFS root.
-                // For example: clone at ~/.cache/ah/zfs/ah_zfs_mount_xxx + relative path user/project
-                // gives exec_path ~/.cache/ah/zfs/ah_zfs_mount_xxx/user/project
-                let exec_path = clone_mount_path.join(relative_path);
-
-                tracing::info!(
-                    clone_mount = %clone_mount_path.display(),
-                    relative_path = %relative_path.display(),
-                    exec_path = %exec_path.display(),
-                    "Computed exec_path within ZFS clone"
-                );
+                let exec_path = clone_mountpoint.join(&workspace_relpath);
+                if !exec_path.is_dir() {
+                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                        "ZFS clone mounted at '{}' but workspace path '{}' was not found inside it",
+                        clone_mountpoint.display(),
+                        exec_path.display()
+                    )));
+                }
 
                 Ok(PreparedWorkspace {
                     exec_path,
@@ -711,7 +843,21 @@ impl FsSnapshotProvider for ZfsProvider {
     }
 
     fn snapshot_now(&self, ws: &PreparedWorkspace, label: Option<&str>) -> Result<SnapshotRef> {
-        let dataset = self.get_dataset_for_path(&ws.exec_path)?;
+        let (dataset, dataset_mountpoint) =
+            self.get_dataset_and_mountpoint_for_path(&ws.exec_path)?;
+        let workspace_relpath = ws
+            .exec_path
+            .strip_prefix(&dataset_mountpoint)
+            .map_err(|e| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to compute dataset-relative workspace path for {} (mountpoint={}): {}",
+                    ws.exec_path.display(),
+                    dataset_mountpoint.display(),
+                    e
+                ))
+            })?;
+        let workspace_relpath = Self::normalize_dataset_relpath(workspace_relpath)?;
+
         let unique_id = ah_fs_snapshots_traits::generate_unique_id();
         let snapshot_name = format!("{}@ah_session_{}", dataset, unique_id);
 
@@ -735,6 +881,12 @@ impl FsSnapshotProvider for ZfsProvider {
             ws.exec_path.to_string_lossy().to_string(),
         );
         meta.insert("timestamp".to_string(), chrono::Utc::now().to_rfc3339());
+        if !workspace_relpath.as_os_str().is_empty() {
+            meta.insert(
+                "workspace_relpath".to_string(),
+                workspace_relpath.to_string_lossy().to_string(),
+            );
+        }
 
         Ok(SnapshotRef {
             id: snapshot_name,
@@ -794,9 +946,15 @@ impl FsSnapshotProvider for ZfsProvider {
         match mode {
             WorkingCopyMode::CowOverlay => {
                 let unique_id = self.generate_unique_id();
+                let dataset = snap
+                    .meta
+                    .get("dataset")
+                    .cloned()
+                    .or_else(|| snap.id.split('@').next().map(|s| s.to_string()))
+                    .unwrap_or_default();
                 let clone_name = format!(
                     "{}-ah_branch_{}",
-                    snap.meta.get("dataset").unwrap_or(&"".to_string()),
+                    dataset,
                     unique_id
                 );
 
@@ -809,45 +967,23 @@ impl FsSnapshotProvider for ZfsProvider {
                         ))
                     })?;
 
-                let exec_path = match mountpoint {
+                let clone_mountpoint = match mountpoint {
                     Some(path) if path != "none" && path != "legacy" => PathBuf::from(path),
-                    _ => {
-                        // Clone has legacy mountpoint - use daemon to set mountpoint and mount it.
-                        // This avoids requiring sudo permissions for the branch command.
-                        let mount_dir = dirs::cache_dir()
-                            .unwrap_or_else(|| PathBuf::from("/tmp"))
-                            .join("ah")
-                            .join("zfs")
-                            .join(format!("ah_zfs_mount_{}", unique_id));
-
-                        tracing::debug!(
-                            clone = %clone_name,
-                            mount_point = %mount_dir.display(),
-                            "Setting mountpoint and mounting ZFS clone via daemon (legacy inheritance)"
-                        );
-
-                        // Use daemon to set mountpoint and mount the clone.
-                        let result_path = self
-                            .daemon_client
-                            .set_mountpoint_zfs(&clone_name, mount_dir.to_string_lossy().as_ref())
-                            .map_err(|e| {
-                                ah_fs_snapshots_traits::Error::provider(format!(
-                                    "Failed to set mountpoint and mount ZFS clone via daemon: {}",
-                                    e
-                                ))
-                            })?;
-
-                        // Verify the mount directory exists and is accessible
-                        let mount_path = PathBuf::from(&result_path);
-                        if !mount_path.exists() {
-                            return Err(ah_fs_snapshots_traits::Error::provider(
-                                "Mount directory does not exist after mounting via daemon",
-                            ));
-                        }
-
-                        mount_path
-                    }
+                    _ => Self::mount_clone_dataset(&clone_name)?,
                 };
+
+                let exec_path = match Self::parse_workspace_relpath(&snap.meta)? {
+                    Some(relpath) => clone_mountpoint.join(relpath),
+                    None => clone_mountpoint.clone(),
+                };
+
+                if !exec_path.is_dir() {
+                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                        "ZFS clone mounted at '{}' but workspace path '{}' was not found inside it",
+                        clone_mountpoint.display(),
+                        exec_path.display()
+                    )));
+                }
 
                 Ok(PreparedWorkspace {
                     exec_path,
