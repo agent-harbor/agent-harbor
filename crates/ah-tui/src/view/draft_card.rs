@@ -160,6 +160,49 @@ fn build_models_label(card: &TaskEntryViewModel) -> String {
     }
 }
 
+/// Build the branch label for display in the draft card.
+///
+/// Phase 4.5.7: Draft Card Branch Enhancements
+///
+/// The label includes:
+/// - State icon (🌿 default, 🌱 active, 🪴 merged, 🍂 stale, 🔒 protected)
+/// - Branch name
+/// - Ahead/behind counts (e.g., "+3 -2")
+/// - Warning icon (⚠️) if branch is missing
+/// - Dirty indicator (✱) if working tree has uncommitted changes
+fn build_branch_label(card: &TaskEntryViewModel) -> String {
+    if card.branch.is_empty() {
+        // No branch selected - show placeholder with default icon
+        "🌿 Branch".to_string()
+    } else {
+        let mut parts = Vec::new();
+
+        // Branch state icon
+        let icon = card.branch_icon.as_char();
+        parts.push(format!("{}", icon));
+
+        // Branch missing warning prefix
+        if card.branch_missing {
+            parts.push("⚠️".to_string());
+        }
+
+        // Branch name
+        parts.push(card.branch.clone());
+
+        // Dirty working tree indicator
+        if card.working_tree_dirty {
+            parts.push("✱".to_string());
+        }
+
+        // Ahead/behind counts
+        if let Some(ref ahead_behind) = card.branch_ahead_behind {
+            parts.push(ahead_behind.clone());
+        }
+
+        parts.join(" ")
+    }
+}
+
 fn build_left_segments(
     card: &TaskEntryViewModel,
     theme: &Theme,
@@ -204,12 +247,9 @@ fn build_left_segments(
             };
         segments.push(ControlSegment::new(format!(" {} ", repo_label), repo_style));
 
-        // Build branch label
-        let branch_label = if card.branch.is_empty() {
-            "🌿 Branch".to_string()
-        } else {
-            format!("🌿 {}", card.branch)
-        };
+        // Build branch label with state icon, ahead/behind counts, and indicators
+        // Phase 4.5.7: Draft Card Branch Enhancements
+        let branch_label = build_branch_label(card);
         branch_idx = Some(segments.len());
         let branch_style =
             if is_selected && matches!(card.focus_element, CardFocusElement::BranchSelector) {

@@ -93,6 +93,12 @@ fn create_test_draft_card() -> TaskEntryViewModel {
         is_agent_processing: false,
         repository_id: None,
         repository_catalog_missing: false,
+        // Branch enhancement metadata (Phase 4.5.7)
+        branch_icon: ah_tui::view_model::BranchIcon::default(),
+        branch_state: ah_tui::view_model::BranchState::default(),
+        branch_ahead_behind: None,
+        working_tree_dirty: false,
+        branch_missing: false,
     }
 }
 

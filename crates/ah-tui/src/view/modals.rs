@@ -13,6 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 
 use super::Theme;
+use super::branch_selector::render_branch_selector;
 use super::dialogs::{
     FuzzySearchModal, render_fuzzy_modal, render_model_selection_modal_with_hit_regions,
     render_settings_dialog,
@@ -70,8 +71,11 @@ pub fn render_modals(
             }
         }
         ModalState::BranchSearch => {
-            // Render branch search modal with mouse click support
-            if let Some(modal) = &view_model.active_modal {
+            // Render branch selector using the specialized view that matches the spec design
+            if let Some(branch_selector) = &view_model.branch_selector {
+                render_branch_selector(frame, branch_selector, area, theme, hit_registry);
+            } else if let Some(modal) = &view_model.active_modal {
+                // Fallback to generic fuzzy modal if branch_selector is not initialized
                 render_fuzzy_modal_with_mouse_support(
                     frame,
                     modal,

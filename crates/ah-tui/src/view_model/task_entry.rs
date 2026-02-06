@@ -3,7 +3,7 @@
 
 //! Task Entry ViewModel - for draft/editable task cards
 
-use super::{ButtonViewModel, DraftSaveState};
+use super::{BranchIcon, BranchState, ButtonViewModel, DraftSaveState};
 
 /// Submission state for the instructions card.
 ///
@@ -84,11 +84,13 @@ pub const TASK_ENTRY_TOP_BORDER_HEIGHT: u16 = 3;
 pub const TASK_ENTRY_BOTTOM_STACK_HEIGHT: u16 = 3;
 
 // Minor mode for draft task text area editing (full text editing capabilities)
-// Note: OpenRepositorySwitcher is included here to allow Ctrl+R to work from text editing context.
+// Note: OpenRepositorySwitcher and OpenBranchSwitcher are included here to allow Ctrl+R
+// and Ctrl+B to work from text editing context.
 pub static DRAFT_TEXT_EDITING_MODE: crate::view_model::input::InputMinorMode =
     crate::view_model::input::InputMinorMode::new(&[
         // Global shortcuts must be included to work from text editing context
         KeyboardOperation::OpenRepositorySwitcher,
+        KeyboardOperation::OpenBranchSwitcher,
         KeyboardOperation::MoveToBeginningOfLine,
         KeyboardOperation::MoveToEndOfLine,
         KeyboardOperation::MoveForwardOneCharacter,
@@ -234,6 +236,24 @@ pub struct TaskEntryViewModel {
     /// The UI should show a warning indicator when this is true to inform the user
     /// that the linked repository has been deleted from the catalog.
     pub repository_catalog_missing: bool,
+
+    // Branch enhancement metadata for display (Phase 4.5.7)
+    /// Icon indicating the state of the current branch (🌿 default, 🌱 active, etc.)
+    pub branch_icon: BranchIcon,
+
+    /// Current lifecycle state of the branch (Active, Merged, Stale, Unknown)
+    pub branch_state: BranchState,
+
+    /// Ahead/behind counts relative to upstream (e.g., "+3 -2" or "+5" or "-1")
+    /// None if no upstream is configured or tracking info unavailable
+    pub branch_ahead_behind: Option<String>,
+
+    /// True if the working tree has uncommitted changes
+    pub working_tree_dirty: bool,
+
+    /// True if the branch no longer exists in the repository
+    /// (e.g., was deleted externally after being selected for this draft)
+    pub branch_missing: bool,
 }
 
 impl TaskEntryViewModel {

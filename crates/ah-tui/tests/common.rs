@@ -229,9 +229,42 @@ pub fn build_view_model_with_repos() -> ViewModel {
         "myapp/mobile".to_string(),
     ];
     vm.available_branches = vec![
-        "main".to_string(),
-        "develop".to_string(),
-        "feature/auth".to_string(),
+        ah_domain_types::Branch {
+            name: "main".to_string(),
+            is_default: true,
+            is_current: true, // main is the current branch
+            is_protected: true,
+            state: "active".to_string(),
+            ahead_count: Some(0),
+            behind_count: Some(0),
+            tip_commit_time: None,
+            tip_commit_message: None,
+            last_commit: None,
+        },
+        ah_domain_types::Branch {
+            name: "develop".to_string(),
+            is_default: false,
+            is_current: false,
+            is_protected: false,
+            state: "active".to_string(),
+            ahead_count: Some(2),
+            behind_count: Some(1),
+            tip_commit_time: None,
+            tip_commit_message: None,
+            last_commit: None,
+        },
+        ah_domain_types::Branch {
+            name: "feature/auth".to_string(),
+            is_default: false,
+            is_current: false,
+            is_protected: false,
+            state: "active".to_string(),
+            ahead_count: Some(5),
+            behind_count: Some(0),
+            tip_commit_time: None,
+            tip_commit_message: None,
+            last_commit: None,
+        },
     ];
 
     // Also populate raw_repositories for the specialized RepositorySelectorViewModel

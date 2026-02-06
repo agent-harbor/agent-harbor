@@ -224,6 +224,7 @@ static SETTINGS_FIELD_EDITING_MODE: InputMinorMode = InputMinorMode::new(&[
 static DASHBOARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
     // Global shortcuts
     KeyboardOperation::OpenRepositorySwitcher,
+    KeyboardOperation::OpenBranchSwitcher,
     KeyboardOperation::MoveToNextLine,
     KeyboardOperation::MoveToPreviousLine,
     KeyboardOperation::MoveToNextField,
@@ -516,7 +517,13 @@ impl ViewModel {
     fn update_search_modal_filtered_options(&mut self, modal: &mut ModalViewModel) {
         let all_options: &[String] = match self.modal_state {
             ModalState::RepositorySearch => &self.available_repositories,
-            ModalState::BranchSearch => &self.available_branches,
+            ModalState::BranchSearch => {
+                // Extract branch names from rich branch data for legacy modal interface
+                self.branch_names_cache.get_or_insert_with(|| {
+                    self.available_branches.iter().map(|b| b.name.clone()).collect()
+                });
+                self.branch_names_cache.as_ref().unwrap()
+            }
             ModalState::ModelSearch => {
                 // For model search, we need to convert ModelInfo to display names
                 self.model_display_names_cache.get_or_insert_with(|| {
@@ -703,6 +710,38 @@ impl ViewModel {
                 // with tests and other code that checks active_modal.selected_index
                 if let Some(modal) = self.active_modal.as_mut() {
                     modal.selected_index = repo_selector.selected_index;
+                }
+
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+
+        // Handle navigation for the specialized BranchSelectorViewModel
+        if self.modal_state == ModalState::BranchSearch {
+            if let Some(branch_selector) = self.branch_selector.as_mut() {
+                let count = branch_selector.filtered_branches.len();
+                if count == 0 {
+                    return false;
+                }
+                match direction {
+                    NavigationDirection::Next => {
+                        branch_selector.selected_index =
+                            (branch_selector.selected_index + 1) % count;
+                    }
+                    NavigationDirection::Previous => {
+                        if branch_selector.selected_index == 0 {
+                            branch_selector.selected_index = count - 1;
+                        } else {
+                            branch_selector.selected_index -= 1;
+                        }
+                    }
+                }
+
+                // Sync the selected_index to active_modal for backwards compatibility
+                // with tests and other code that checks active_modal.selected_index
+                if let Some(modal) = self.active_modal.as_mut() {
+                    modal.selected_index = branch_selector.selected_index;
                 }
 
                 self.needs_redraw = true;
@@ -1007,7 +1046,13 @@ impl ViewModel {
                 // Get all available options based on modal state
                 let all_options: &[String] = match self.modal_state {
                     ModalState::RepositorySearch => &self.available_repositories,
-                    ModalState::BranchSearch => &self.available_branches,
+                    ModalState::BranchSearch => {
+                        // Extract branch names from rich branch data for legacy modal interface
+                        self.branch_names_cache.get_or_insert_with(|| {
+                            self.available_branches.iter().map(|b| b.name.clone()).collect()
+                        });
+                        self.branch_names_cache.as_ref().unwrap()
+                    }
                     ModalState::ModelSearch => {
                         // For model search, we need to convert ModelInfo to display names
                         // This is a temporary allocation - in the future we might want to cache this
@@ -1174,6 +1219,24 @@ impl ViewModel {
             }
         }
 
+        // Handle specialized BranchSelectorViewModel input
+        if self.modal_state == ModalState::BranchSearch {
+            if let Some(branch_selector) = self.branch_selector.as_mut() {
+                // Build new query with the typed character
+                let new_query = format!("{}{}", branch_selector.search_query, ch);
+                branch_selector.set_search_query(&new_query);
+
+                // Sync the search query to active_modal.input_value for backwards compatibility
+                // with tests and other code that checks active_modal.input_value
+                if let Some(modal) = self.active_modal.as_mut() {
+                    modal.input_value = new_query;
+                }
+
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+
         // Handle modal input when a modal is active
         if let Some(ref mut modal) = self.active_modal.as_mut() {
             match &modal.modal_type {
@@ -1184,7 +1247,13 @@ impl ViewModel {
                     // Inline filtering logic to avoid double borrow
                     let all_options: &[String] = match self.modal_state {
                         ModalState::RepositorySearch => &self.available_repositories,
-                        ModalState::BranchSearch => &self.available_branches,
+                        ModalState::BranchSearch => {
+                            // Extract branch names from rich branch data for legacy modal interface
+                            self.branch_names_cache.get_or_insert_with(|| {
+                                self.available_branches.iter().map(|b| b.name.clone()).collect()
+                            });
+                            self.branch_names_cache.as_ref().unwrap()
+                        }
                         ModalState::ModelSearch => {
                             // For model search, we need to convert ModelInfo to display names
                             self.model_display_names_cache.get_or_insert_with(|| {
@@ -1376,6 +1445,27 @@ impl ViewModel {
             }
         }
 
+        // Handle backspace for the specialized BranchSelectorViewModel
+        if self.modal_state == ModalState::BranchSearch {
+            if let Some(branch_selector) = self.branch_selector.as_mut() {
+                if !branch_selector.search_query.is_empty() {
+                    // Remove the last character from the search query
+                    let mut new_query = branch_selector.search_query.clone();
+                    new_query.pop();
+                    branch_selector.set_search_query(&new_query);
+
+                    // Sync the search query to active_modal.input_value for backwards compatibility
+                    // with tests and other code that checks active_modal.input_value
+                    if let Some(modal) = self.active_modal.as_mut() {
+                        modal.input_value = new_query;
+                    }
+
+                    self.needs_redraw = true;
+                    return true;
+                }
+            }
+        }
+
         // Handle modal backspace when a modal is active
         if let Some(ref mut modal) = self.active_modal {
             match &modal.modal_type {
@@ -1387,7 +1477,13 @@ impl ViewModel {
                         // Inline filtering logic to avoid double borrow
                         let all_options: &[String] = match self.modal_state {
                             ModalState::RepositorySearch => &self.available_repositories,
-                            ModalState::BranchSearch => &self.available_branches,
+                            ModalState::BranchSearch => {
+                                // Extract branch names from rich branch data for legacy modal interface
+                                self.branch_names_cache.get_or_insert_with(|| {
+                                    self.available_branches.iter().map(|b| b.name.clone()).collect()
+                                });
+                                self.branch_names_cache.as_ref().unwrap()
+                            }
                             ModalState::ModelSearch => {
                                 // For model search, we need to convert ModelInfo to display names
                                 self.model_display_names_cache.get_or_insert_with(|| {
@@ -1495,7 +1591,13 @@ impl ViewModel {
                         // Inline filtering logic to avoid double borrow
                         let all_options: &[String] = match self.modal_state {
                             ModalState::RepositorySearch => &self.available_repositories,
-                            ModalState::BranchSearch => &self.available_branches,
+                            ModalState::BranchSearch => {
+                                // Extract branch names from rich branch data for legacy modal interface
+                                self.branch_names_cache.get_or_insert_with(|| {
+                                    self.available_branches.iter().map(|b| b.name.clone()).collect()
+                                });
+                                self.branch_names_cache.as_ref().unwrap()
+                            }
                             ModalState::ModelSearch => {
                                 // For model search, we need to convert ModelInfo to display names
                                 self.model_display_names_cache.get_or_insert_with(|| {
@@ -2177,9 +2279,34 @@ impl ViewModel {
                 }
                 ModalState::BranchSearch => {
                     // Apply selected branch to the current draft card
+                    // Phase 4.5.7: Also update branch metadata (icon, state, ahead/behind)
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         if let Some(card) = self.draft_cards.get_mut(idx) {
-                            card.branch = selected_option;
+                            card.branch = selected_option.clone();
+
+                            // Update branch metadata from the branch selector if available
+                            if let Some(ref branch_selector) = self.branch_selector {
+                                if let Some(branch_item) = branch_selector
+                                    .filtered_branches
+                                    .iter()
+                                    .find(|b| b.name == selected_option)
+                                {
+                                    // Copy metadata from the selected branch item
+                                    card.branch_icon = branch_item.icon;
+                                    card.branch_state = branch_item.state;
+                                    card.branch_ahead_behind = branch_item.ahead_behind.clone();
+                                    card.branch_missing = false;
+                                    // Note: working_tree_dirty is not part of branch info,
+                                    // it would need to be fetched separately from repo status
+                                }
+                            } else {
+                                // Reset to defaults if no branch selector available
+                                card.branch_icon = crate::view_model::BranchIcon::default();
+                                card.branch_state = crate::view_model::BranchState::default();
+                                card.branch_ahead_behind = None;
+                                card.branch_missing = false;
+                            }
+
                             card.focus_element = CardFocusElement::TaskDescription;
                         }
                     }
@@ -2703,6 +2830,10 @@ pub struct ViewModel {
     /// This is populated when the RepositorySearch modal is opened.
     pub repository_selector: Option<crate::view_model::RepositorySelectorViewModel>,
 
+    /// Branch selector view model - used for the specialized branch selector UI.
+    /// This is populated when the BranchSearch modal is opened.
+    pub branch_selector: Option<crate::view_model::BranchSelectorViewModel>,
+
     // Settings Dialog State
     pub settings_dialog: Option<crate::view_model::settings_dialog::SettingsDialogState>,
 
@@ -2775,11 +2906,16 @@ pub struct ViewModel {
     /// Maps repository display string to (actual_name, id) for setting repository fields on draft cards.
     /// The display string may include icons and formatting, while actual_name is the real repo path.
     pub repository_display_to_info: std::collections::HashMap<String, (String, String)>,
-    pub available_branches: Vec<String>,
+    /// Rich branch data including is_current, ahead/behind, state, timestamps.
+    /// Used to populate the BranchSelectorViewModel with full metadata.
+    pub available_branches: Vec<ah_domain_types::Branch>,
     pub available_models: Vec<AgentChoice>,
 
     // Cache for model display names (to avoid repeated allocations)
     model_display_names_cache: Option<Vec<String>>,
+
+    // Cache for branch names (extracted from available_branches for legacy modal interfaces)
+    branch_names_cache: Option<Vec<String>>,
 
     // Preloaded autocomplete data
     pub preloaded_files: Vec<String>,
@@ -2795,12 +2931,12 @@ pub struct ViewModel {
     pub files_sender: Option<oneshot::Sender<Vec<String>>>,
     pub workflows_sender: Option<oneshot::Sender<Vec<String>>>,
     pub repositories_sender: Option<oneshot::Sender<RepositoryLoadResult>>,
-    pub branches_sender: Option<oneshot::Sender<Vec<String>>>,
+    pub branches_sender: Option<oneshot::Sender<Vec<ah_domain_types::Branch>>>,
     pub agents_sender: Option<oneshot::Sender<Vec<AgentChoice>>>,
     pub files_receiver: Option<oneshot::Receiver<Vec<String>>>,
     pub workflows_receiver: Option<oneshot::Receiver<Vec<String>>>,
     pub repositories_receiver: Option<oneshot::Receiver<RepositoryLoadResult>>,
-    pub branches_receiver: Option<oneshot::Receiver<Vec<String>>>,
+    pub branches_receiver: Option<oneshot::Receiver<Vec<ah_domain_types::Branch>>>,
     pub agents_receiver: Option<oneshot::Receiver<Vec<AgentChoice>>>,
     save_request_counter: u64,
     ui_tx: UiSender<Msg>,
@@ -2904,7 +3040,7 @@ impl ViewModel {
         // Initialize available options (will be populated asynchronously)
         let available_repositories = vec![];
         let repository_display_to_info = std::collections::HashMap::new();
-        let available_branches = vec![];
+        let available_branches: Vec<ah_domain_types::Branch> = vec![];
         let available_models = vec![]; // Start empty, will be populated from enumerator
 
         // Initialize preloaded data and loading state
@@ -2991,10 +3127,14 @@ impl ViewModel {
             created_at: draft_cards[0].created_at.clone(),
             repository_id: draft_cards[0].repository_id.clone(),
         };
+
+        // Extract branch names for legacy modal interface
+        let branch_names: Vec<String> = available_branches.iter().map(|b| b.name.clone()).collect();
+
         let active_modal = create_modal_view_model(
             ModalState::None,
             &available_repositories,
-            &available_branches,
+            &branch_names,
             &available_models,
             &settings.default_agents,
             &Some(initial_draft_task.clone()),
@@ -3030,6 +3170,7 @@ impl ViewModel {
             available_branches: available_branches.clone(),
             available_models: available_models.clone(),
             model_display_names_cache: None,
+            branch_names_cache: None,
 
             // Preloaded autocomplete data
             preloaded_files: preloaded_files.clone(),
@@ -3061,6 +3202,7 @@ impl ViewModel {
             last_textarea_area: None,
             active_modal: active_modal.clone(),
             repository_selector: None,
+            branch_selector: None,
             settings_dialog: None,
             footer: footer.clone(),
             status_bar: status_bar.clone(),
@@ -3584,6 +3726,29 @@ impl ViewModel {
                                     placeholder: String::new(),
                                 },
                                 display_string,
+                            );
+                            return true;
+                        }
+                    }
+                }
+
+                // Handle Enter key for specialized BranchSelectorViewModel
+                // This must be checked BEFORE the active_modal check below,
+                // because branch_selector uses its own filtered_branches and selected_index
+                // while active_modal uses filtered_options which are NOT updated by navigation
+                if self.modal_state == ModalState::BranchSearch {
+                    if let Some(branch_selector) = &self.branch_selector {
+                        if let Some(selected_item) =
+                            branch_selector.filtered_branches.get(branch_selector.selected_index)
+                        {
+                            let branch_name = selected_item.name.clone();
+
+                            // Apply the selection and close the modal
+                            self.apply_modal_selection(
+                                ModalType::Search {
+                                    placeholder: String::new(),
+                                },
+                                branch_name,
                             );
                             return true;
                         }
@@ -4182,6 +4347,19 @@ impl ViewModel {
                     }
                 }
 
+                // Handle specialized BranchSelectorViewModel input clearing
+                if self.modal_state == ModalState::BranchSearch {
+                    if let Some(branch_selector) = self.branch_selector.as_mut() {
+                        branch_selector.set_search_query("");
+                        // Sync to active_modal.input_value for backwards compatibility
+                        if let Some(modal) = self.active_modal.as_mut() {
+                            modal.input_value.clear();
+                        }
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                }
+
                 if let Some(modal) = self.active_modal.as_mut() {
                     modal.input_value.clear();
                     // Inline update logic for AgentSelection: rebuild tree view
@@ -4639,6 +4817,27 @@ impl ViewModel {
                 }
             }
 
+            // Handle character input for specialized BranchSelectorViewModel
+            // This must be checked BEFORE the generic modal character input handling
+            // because branch_selector uses its own search_query and filtered_branches
+            if self.modal_state == ModalState::BranchSearch {
+                if let KeyCode::Char(c) = key.code {
+                    if let Some(branch_selector) = self.branch_selector.as_mut() {
+                        // Build new query with the typed character
+                        let new_query = format!("{}{}", branch_selector.search_query, c);
+                        branch_selector.set_search_query(&new_query);
+
+                        // Sync the search query to active_modal.input_value for backwards compatibility
+                        if let Some(modal) = self.active_modal.as_mut() {
+                            modal.input_value = new_query;
+                        }
+
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                }
+            }
+
             // Handle character input for modal input fields
             if let Some(modal) = self.active_modal.as_mut() {
                 if let KeyCode::Char(c) = key.code {
@@ -4650,7 +4849,16 @@ impl ViewModel {
                             // Inline filtering logic for search modals
                             let all_options: &[String] = match self.modal_state {
                                 ModalState::RepositorySearch => &self.available_repositories,
-                                ModalState::BranchSearch => &self.available_branches,
+                                ModalState::BranchSearch => {
+                                    // Extract branch names from rich branch data for legacy modal interface
+                                    self.branch_names_cache.get_or_insert_with(|| {
+                                        self.available_branches
+                                            .iter()
+                                            .map(|b| b.name.clone())
+                                            .collect()
+                                    });
+                                    self.branch_names_cache.as_ref().unwrap()
+                                }
                                 ModalState::ModelSearch => {
                                     // For model search, we need to convert ModelInfo to display names
                                     self.model_display_names_cache.get_or_insert_with(|| {
@@ -6163,6 +6371,12 @@ impl ViewModel {
                 self.open_modal(ModalState::RepositorySearch);
                 true
             }
+            KeyboardOperation::OpenBranchSwitcher => {
+                // Open the branch selector modal from any context (Ctrl+B)
+                // This is a global shortcut that works regardless of current focus
+                self.open_modal(ModalState::BranchSearch);
+                true
+            }
             _ => false, // Other operations not implemented yet
         }
     }
@@ -6557,10 +6771,8 @@ impl ViewModel {
                     // For now, load branches for a default repository or empty list
                     // TODO: This should be context-aware based on selected repository
                     let branches = branches_enumerator.list_branches("").await;
-                    let branch_names: Vec<String> =
-                        branches.into_iter().map(|branch| branch.name).collect();
-                    // Send the loaded branches back via the channel
-                    let _ = sender.send(branch_names);
+                    // Send the full branch data (with rich metadata) back via the channel
+                    let _ = sender.send(branches);
                 });
             }
         }
@@ -6650,6 +6862,37 @@ impl ViewModel {
                 self.loading_branches = false;
                 self.branches_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
+
+                // If branch search modal is open, update the branch selector directly
+                // instead of re-opening the modal (which would trigger another branch load)
+                if self.modal_state == ModalState::BranchSearch {
+                    tracing::info!(
+                        "Updating branch selector with {} branches (rich metadata)",
+                        self.available_branches.len()
+                    );
+
+                    // Get repository path for modal title
+                    let repo_path = self
+                        .get_focused_draft_card()
+                        .map(|card| card.repository.clone())
+                        .unwrap_or_default();
+
+                    // Update the branch selector with rich branch data
+                    // This includes is_current (for ✓ indicator), ahead/behind, timestamps, state
+                    let new_selector =
+                        crate::view_model::BranchSelectorViewModel::from_domain_branches(
+                            self.available_branches.clone(),
+                            None, // repo_id not needed for display
+                            if repo_path.is_empty() {
+                                None
+                            } else {
+                                Some(repo_path.as_str())
+                            },
+                        );
+                    // The is_current flag is already set in the branch data, so the ✓
+                    // will appear on the correct branch (the one checked out in git)
+                    self.branch_selector = Some(new_selector);
+                }
             }
         }
 
@@ -7472,10 +7715,46 @@ impl ViewModel {
             self.repository_selector = None;
         }
 
+        // Initialize branch selector if opening BranchSearch modal
+        if matches!(modal_state, ModalState::BranchSearch) {
+            // Get repository info from the focused draft card (if any)
+            let repo_path = self
+                .get_focused_draft_card()
+                .map(|card| card.repository.clone())
+                .unwrap_or_default();
+
+            // Trigger branch loading for the selected repository using the filesystem path
+            // The LocalBranchesEnumerator accepts paths directly to discover branches
+            if !repo_path.is_empty() {
+                self.request_branch_loading(&repo_path);
+            }
+
+            // Create the specialized BranchSelectorViewModel from rich branch data
+            // The is_current flag in the branch data will show ✓ on the correct branch
+            self.branch_selector = Some(
+                crate::view_model::BranchSelectorViewModel::from_domain_branches(
+                    self.available_branches.clone(),
+                    None, // repo_id not needed for display
+                    if repo_path.is_empty() {
+                        None
+                    } else {
+                        Some(repo_path.as_str())
+                    },
+                ),
+            );
+        } else {
+            // Clear branch selector for other modals
+            self.branch_selector = None;
+        }
+
+        // Get branch names for the legacy modal interface
+        let branch_names: Vec<String> =
+            self.available_branches.iter().map(|b| b.name.clone()).collect();
+
         self.active_modal = create_modal_view_model(
             modal_state,
             &self.available_repositories,
-            &self.available_branches,
+            &branch_names,
             &self.available_models,
             &self.settings.default_agents,
             &self.get_focused_draft_card().map(|card| DraftTask {
@@ -7742,6 +8021,7 @@ impl ViewModel {
         self.modal_state = ModalState::None;
         self.active_modal = None;
         self.repository_selector = None;
+        self.branch_selector = None;
         self.settings_dialog = None;
         self.exit_confirmation_armed = false;
         self.needs_redraw = true; // Force redraw to clear settings dialog artifacts
@@ -8227,9 +8507,52 @@ impl ViewModel {
         self.loading_repositories = false;
     }
 
-    pub fn handle_branches_loaded(&mut self, branches: Vec<String>) {
+    pub fn handle_branches_loaded(&mut self, branches: Vec<ah_domain_types::Branch>) {
         self.available_branches = branches;
         self.loading_branches = false;
+        // Clear cache since branches changed
+        self.branch_names_cache = None;
+    }
+
+    /// Get branch names as a slice of strings (for legacy modal interfaces).
+    /// This caches the result for efficiency.
+    pub fn get_branch_names(&mut self) -> &[String] {
+        if self.branch_names_cache.is_none() {
+            self.branch_names_cache =
+                Some(self.available_branches.iter().map(|b| b.name.clone()).collect());
+        }
+        self.branch_names_cache.as_ref().unwrap()
+    }
+
+    /// Request branch loading for a specific repository.
+    ///
+    /// This spawns an async task to load branches from the repository
+    /// and stores them in `available_branches` when complete.
+    /// The `check_background_loading` method will pick up the results.
+    ///
+    /// Note: If called outside a Tokio runtime (e.g., in tests), the request
+    /// is silently skipped.
+    pub fn request_branch_loading(&mut self, repository_id: &str) {
+        // Check if we're in a Tokio runtime context before spawning
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // Not in a runtime (e.g., in tests), skip the async request
+            return;
+        };
+
+        // Create a new channel for this branch loading request
+        let (sender, receiver) = oneshot::channel();
+        self.branches_receiver = Some(receiver);
+        self.loading_branches = true;
+
+        let branches_enumerator = Arc::clone(&self.branches_enumerator);
+        let repo_id = repository_id.to_string();
+
+        handle.spawn(async move {
+            // Get rich branch data from the enumerator (includes is_current, ahead/behind, etc.)
+            let branches = branches_enumerator.list_branches(&repo_id).await;
+            // Send the full branch objects back via the channel
+            let _ = sender.send(branches);
+        });
     }
 
     pub fn handle_models_loaded(&mut self, models: Vec<String>) {
@@ -8528,6 +8851,12 @@ pub fn create_draft_card_from_task(
         is_agent_processing: false,
         repository_id: task.repository_id, // Link to catalog if available
         repository_catalog_missing: false, // Will be set true if catalog entry was deleted
+        // Branch enhancement metadata (Phase 4.5.7)
+        branch_icon: crate::view_model::BranchIcon::default(),
+        branch_state: crate::view_model::BranchState::default(),
+        branch_ahead_behind: None,
+        working_tree_dirty: false,
+        branch_missing: false,
     }
 }
 
@@ -8721,6 +9050,12 @@ fn create_draft_card_view_models(
                 is_agent_processing: false,
                 repository_id: draft.repository_id.clone(), // Link to catalog if available
                 repository_catalog_missing: false, // Will be set true if catalog entry was deleted
+                // Branch enhancement metadata (Phase 4.5.7)
+                branch_icon: crate::view_model::BranchIcon::default(),
+                branch_state: crate::view_model::BranchState::default(),
+                branch_ahead_behind: None,
+                working_tree_dirty: false,
+                branch_missing: false,
             }
         })
         .collect()

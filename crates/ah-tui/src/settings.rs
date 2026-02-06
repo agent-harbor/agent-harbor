@@ -156,6 +156,9 @@ pub enum KeyboardOperation {
     // Global Navigation
     /// Open the global repository switcher modal (Ctrl+R)
     OpenRepositorySwitcher,
+
+    /// Open the global branch switcher modal (Ctrl+B)
+    OpenBranchSwitcher,
 }
 
 impl KeyboardOperation {
@@ -250,6 +253,7 @@ impl KeyboardOperation {
             KeyboardOperation::ActivateCurrentItem => "shortcut-activate-current-item",
             KeyboardOperation::DeleteCurrentTask => "shortcut-delete-current-task",
             KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
+            KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
         }
     }
 
@@ -338,6 +342,7 @@ impl KeyboardOperation {
             KeyboardOperation::ActivateCurrentItem => "Launch task",
             KeyboardOperation::DeleteCurrentTask => "Delete current task",
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
+            KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
         }
     }
 }
@@ -1065,6 +1070,10 @@ impl KeymapConfig {
                 KeyboardOperation::OpenRepositorySwitcher,
                 vec!["Ctrl+R".to_string(), "Cmd+R".to_string()],
             ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::OpenBranchSwitcher,
+                vec!["Ctrl+B".to_string(), "Cmd+B".to_string()],
+            ),
         ]
     }
 
@@ -1155,6 +1164,7 @@ impl KeymapConfig {
             KeyboardOperation::NavigateLeft => &self.navigate_left,
             KeyboardOperation::NavigateRight => &self.navigate_right,
             KeyboardOperation::OpenRepositorySwitcher => &self.open_repository_switcher,
+            KeyboardOperation::OpenBranchSwitcher => &self.open_branch_switcher,
         };
 
         if let Some(bindings) = bindings {
@@ -1343,6 +1353,9 @@ impl KeymapConfig {
             KeyboardOperation::OpenRepositorySwitcher => {
                 self.open_repository_switcher.clone().unwrap_or_default()
             }
+            KeyboardOperation::OpenBranchSwitcher => {
+                self.open_branch_switcher.clone().unwrap_or_default()
+            }
         }
     }
 }
@@ -1449,6 +1462,7 @@ impl Default for KeymapConfig {
             activate_current_item: None,
             delete_current_task: None,
             open_repository_switcher: None,
+            open_branch_switcher: None,
         };
 
         // Populate the config with parsed default bindings
@@ -1636,6 +1650,9 @@ impl Default for KeymapConfig {
                     KeyboardOperation::OpenRepositorySwitcher => {
                         config.open_repository_switcher = Some(matchers)
                     }
+                    KeyboardOperation::OpenBranchSwitcher => {
+                        config.open_branch_switcher = Some(matchers)
+                    }
                 }
             }
         }
@@ -1751,6 +1768,8 @@ pub struct KeymapConfig {
     // Global Navigation
     /// Open the global repository switcher modal (Ctrl+R)
     pub open_repository_switcher: Option<Vec<KeyMatcher>>,
+    /// Open the global branch switcher modal (Ctrl+B)
+    pub open_branch_switcher: Option<Vec<KeyMatcher>>,
 }
 
 /// Main settings configuration structure
