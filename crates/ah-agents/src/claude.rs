@@ -169,10 +169,7 @@ impl ClaudeAgent {
             .ok()
             .and_then(|value| value.get("claudeAiOauth").cloned())
             .and_then(|oauth| {
-                oauth
-                    .get("accessToken")
-                    .and_then(|token| token.as_str())
-                    .map(str::to_string)
+                oauth.get("accessToken").and_then(|token| token.as_str()).map(str::to_string)
             })
             .map(|token| !token.trim().is_empty())
             .unwrap_or(false)
@@ -682,14 +679,13 @@ impl AgentExecutor for ClaudeAgent {
                         .find(|(k, _)| k == *key)
                         .map(|(_, v)| !v.trim().is_empty())
                         .unwrap_or_else(|| {
-                            std::env::var(key)
-                                .map(|v| !v.trim().is_empty())
-                                .unwrap_or(false)
+                            std::env::var(key).map(|v| !v.trim().is_empty()).unwrap_or(false)
                         })
                 })
             };
 
-            if !has_auth_env_override && self.retrieve_credentials(Some(&config.home_dir)).await?.is_none()
+            if !has_auth_env_override
+                && self.retrieve_credentials(Some(&config.home_dir)).await?.is_none()
             {
                 return Err(AgentError::CredentialCopyFailed(format!(
                     "No Claude authentication found for non-interactive run (HOME={:?}).\n\
@@ -1151,9 +1147,7 @@ mod tests {
 
         let root_config_path = home_dir.join(".claude.json");
         let onboarding_config = r#"{"numStartups":2,"hasCompletedOnboarding":true}"#;
-        tokio::fs::write(&root_config_path, onboarding_config)
-            .await
-            .unwrap();
+        tokio::fs::write(&root_config_path, onboarding_config).await.unwrap();
 
         let claude_dir = home_dir.join(".claude");
         tokio::fs::create_dir_all(&claude_dir).await.unwrap();

@@ -37,7 +37,7 @@ fn arena_opponent_prefers_claude_opus_when_available() {
 
     let codex = make_choice(AgentSoftware::Codex, "gpt-5.2-codex", "GPT-5.2 Codex");
     let claude_sonnet = make_choice(AgentSoftware::Claude, "sonnet", "Claude Sonnet");
-    let claude_opus = make_choice(AgentSoftware::Claude, "opus", "Claude Opus 4.5");
+    let claude_opus = make_choice(AgentSoftware::Claude, "opus", "Claude Opus 4.6");
 
     // Ensure opus is preferred even if other Claude models appear first.
     vm.available_models = vec![claude_sonnet, claude_opus.clone(), codex.clone()];
@@ -52,15 +52,15 @@ fn arena_opponent_prefers_claude_opus_when_available() {
     );
 
     let _ = writeln!(log, "handled={}", handled);
-    let _ = writeln!(log, "arena_mode_available={}", vm.draft_cards[0].arena_mode_available);
+    let _ = writeln!(
+        log,
+        "arena_mode_available={}",
+        vm.draft_cards[0].arena_mode_available
+    );
     let _ = writeln!(log, "arena_opponent={:?}", vm.draft_cards[0].arena_opponent);
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
-    assert!(
-        handled,
-        "expected arena toggle handled (log: {})",
-        log_hint
-    );
+    assert!(handled, "expected arena toggle handled (log: {})", log_hint);
     assert!(
         vm.draft_cards[0].arena_mode_available,
         "expected arena mode to be available (log: {})",
@@ -78,8 +78,7 @@ fn arena_opponent_prefers_claude_opus_when_available() {
         log_hint
     );
     assert_eq!(
-        opponent.model,
-        "opus",
+        opponent.model, "opus",
         "expected Claude Opus as preferred opponent (log: {})",
         log_hint
     );
@@ -92,7 +91,7 @@ fn arena_opponent_prefers_gpt_5_2_codex_for_claude_primary() {
 
     let mut vm = common::build_view_model();
 
-    let claude = make_choice(AgentSoftware::Claude, "opus", "Claude Opus 4.5");
+    let claude = make_choice(AgentSoftware::Claude, "opus", "Claude Opus 4.6");
     let codex_51 = make_choice(AgentSoftware::Codex, "gpt-5.1-codex", "GPT-5.1 Codex");
     let codex_52 = make_choice(AgentSoftware::Codex, "gpt-5.2-codex", "GPT-5.2 Codex");
 
@@ -109,15 +108,15 @@ fn arena_opponent_prefers_gpt_5_2_codex_for_claude_primary() {
     );
 
     let _ = writeln!(log, "handled={}", handled);
-    let _ = writeln!(log, "arena_mode_available={}", vm.draft_cards[0].arena_mode_available);
+    let _ = writeln!(
+        log,
+        "arena_mode_available={}",
+        vm.draft_cards[0].arena_mode_available
+    );
     let _ = writeln!(log, "arena_opponent={:?}", vm.draft_cards[0].arena_opponent);
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
-    assert!(
-        handled,
-        "expected arena toggle handled (log: {})",
-        log_hint
-    );
+    assert!(handled, "expected arena toggle handled (log: {})", log_hint);
     assert!(
         vm.draft_cards[0].arena_mode_available,
         "expected arena mode to be available (log: {})",
@@ -135,8 +134,7 @@ fn arena_opponent_prefers_gpt_5_2_codex_for_claude_primary() {
         log_hint
     );
     assert_eq!(
-        opponent.model,
-        codex_52.model,
+        opponent.model, codex_52.model,
         "expected GPT-5.2 Codex as preferred opponent (log: {})",
         log_hint
     );
@@ -144,14 +142,13 @@ fn arena_opponent_prefers_gpt_5_2_codex_for_claude_primary() {
 
 #[test]
 fn arena_opponent_selection_rejects_same_provider_as_primary() {
-    let (mut log, log_path) = common::create_test_log(
-        "arena_opponent_selection_rejects_same_provider_as_primary",
-    );
+    let (mut log, log_path) =
+        common::create_test_log("arena_opponent_selection_rejects_same_provider_as_primary");
 
     let mut vm = common::build_view_model();
 
     let codex = make_choice(AgentSoftware::Codex, "gpt-5.2-codex", "GPT-5.2 Codex");
-    let claude = make_choice(AgentSoftware::Claude, "opus", "Claude Opus 4.5");
+    let claude = make_choice(AgentSoftware::Claude, "opus", "Claude Opus 4.6");
 
     vm.available_models = vec![codex.clone(), claude.clone()];
     vm.focus_element = DashboardFocusState::DraftTask(0);

@@ -14,9 +14,7 @@ fn create_test_log(test_name: &str) -> (std::fs::File, std::path::PathBuf) {
     dir.push("ah_core_test_logs");
     std::fs::create_dir_all(&dir).expect("create log directory");
 
-    let timestamp = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("valid time");
+    let timestamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
     let file_name = format!(
         "{}_{}_{}.log",
         test_name,
@@ -65,8 +63,7 @@ fn run_git(dir: &Path, args: &[&str], log: &mut std::fs::File) -> Result<(), Str
 
 #[tokio::test]
 async fn local_branches_enumerator_accepts_filesystem_path_identifier() {
-    let (mut log, log_path) =
-        create_test_log("local_branches_enumerator_accepts_path_identifier");
+    let (mut log, log_path) = create_test_log("local_branches_enumerator_accepts_path_identifier");
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo_dir = tmp.path().join("repo");
@@ -93,9 +90,7 @@ async fn local_branches_enumerator_accepts_filesystem_path_identifier() {
     let enumerator = LocalBranchesEnumerator::new(db_manager);
 
     let repo_path = repo_dir.to_string_lossy().to_string();
-    let branches = enumerator
-        .list_branches(&repo_path)
-        .await;
+    let branches = enumerator.list_branches(&repo_path).await;
     let branch_names = branches.iter().map(|b| b.name.as_str()).collect::<Vec<_>>();
     writeln!(log, "branches: {:?}", branch_names).ok();
 

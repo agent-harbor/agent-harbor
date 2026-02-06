@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ah_core::{
@@ -103,6 +104,59 @@ fn create_test_catalog() -> AgentCatalog {
         agents: vec![test_agent_1, test_agent_2],
         last_updated: Some(1234567890),
         source: Some("test".to_string()),
+    }
+}
+
+fn create_single_agent_catalog(display_name: &str, default_model: &str) -> AgentCatalog {
+    AgentCatalog {
+        agents: vec![AgentMetadata {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            display_name: display_name.to_string(),
+            description: "A refreshed test agent".to_string(),
+            experimental: false,
+            capabilities: AgentCapabilities {
+                supported_models: vec![default_model.to_string()],
+                supports_multi_instance: false,
+                supports_custom_settings: false,
+                capabilities: vec![AgentCapability::CodeGeneration],
+            },
+            default_model: default_model.to_string(),
+            acp_stdio_launch_command: None,
+        }],
+        last_updated: Some(1234567890),
+        source: Some("test".to_string()),
+    }
+}
+
+#[derive(Debug)]
+struct RotatingAgentsEnumerator {
+    catalogs: Vec<AgentCatalog>,
+    refresh_calls: AtomicUsize,
+}
+
+impl RotatingAgentsEnumerator {
+    fn new(catalogs: Vec<AgentCatalog>) -> Self {
+        assert!(!catalogs.is_empty(), "catalog list must not be empty");
+        Self {
+            catalogs,
+            refresh_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ah_core::AgentsEnumerator for RotatingAgentsEnumerator {
+    async fn enumerate_agents(&self) -> ah_core::agent_catalog::AgentCatalogResult<AgentCatalog> {
+        Ok(self.catalogs[0].clone())
+    }
+
+    async fn refresh(&self) -> ah_core::agent_catalog::AgentCatalogResult<AgentCatalog> {
+        let call_idx = self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+        let idx = std::cmp::min(call_idx, self.catalogs.len() - 1);
+        Ok(self.catalogs[idx].clone())
     }
 }
 
@@ -593,4 +647,61 @@ fn test_multiple_agents_all_launched() {
     // is correctly stored in the draft card with both agents and their counts.
     // The fix in local_task_manager.rs ensures the loop iterates over all
     // selected agents and passes each one to get_agent_command_with_options.
+}
+
+/// Verifies the model list is refreshed periodically so newly discovered models
+/// show up without restarting the dashboard.
+#[tokio::test]
+async fn test_models_auto_refresh_without_restart() {
+    let first_catalog = create_single_agent_catalog("Claude Opus 4.5", "opus");
+    let second_catalog = create_single_agent_catalog("Claude Opus 4.6", "opus-4.6");
+    let enumerator: Arc<dyn ah_core::AgentsEnumerator> =
+        Arc::new(RotatingAgentsEnumerator::new(vec![first_catalog, second_catalog]));
+    let (mut vm, _rx) = create_test_view_model_with_agents(enumerator);
+
+    vm.set_agents_refresh_interval(Duration::from_millis(25));
+    vm.start_background_loading();
+
+    let initial_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < initial_deadline {
+        vm.check_background_loading();
+        if vm
+            .available_models
+            .iter()
+            .any(|model| model.display_name().contains("Claude Opus 4.5"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    assert!(
+        vm.available_models
+            .iter()
+            .any(|model| model.display_name().contains("Claude Opus 4.5")),
+        "initial refresh should load first catalog"
+    );
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let refresh_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < refresh_deadline {
+        vm.update(ah_tui::view_model::Msg::Tick)
+            .expect("tick update should succeed");
+        if vm
+            .available_models
+            .iter()
+            .any(|model| model.display_name().contains("Claude Opus 4.6"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    assert!(
+        vm.available_models
+            .iter()
+            .any(|model| model.display_name().contains("Claude Opus 4.6")),
+        "periodic refresh should replace model list with newly discovered catalog"
+    );
 }

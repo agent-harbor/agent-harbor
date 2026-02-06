@@ -131,10 +131,7 @@ fn normalize_codex_acp_models(models: Vec<ModelInfo>) -> Vec<ModelInfo> {
         }
     }
 
-    order
-        .into_iter()
-        .filter_map(|base| by_base.remove(&base))
-        .collect()
+    order.into_iter().filter_map(|base| by_base.remove(&base)).collect()
 }
 
 /// Result type for agent catalog operations
@@ -1017,8 +1014,8 @@ impl LocalAgentCatalog {
                     },
                     ModelInfo {
                         model_id: "opus".to_string(),
-                        name: "Claude Opus 4.5".to_string(),
-                        description: Some("Claude Opus 4.5".to_string()),
+                        name: "Claude Opus 4.6".to_string(),
+                        description: Some("Claude Opus 4.6".to_string()),
                     },
                 ],
                 self.get_acp_launch_command(software),
@@ -1374,7 +1371,7 @@ impl LocalAgentCatalog {
             AgentSoftware::Claude => match model.as_str() {
                 "sonnet" => "Claude Sonnet 4.5".to_string(),
                 "haiku" => "Claude Haiku".to_string(),
-                "opus" => "Claude Opus 4.5".to_string(),
+                "opus" => "Claude Opus 4.6".to_string(),
                 _ => format!("{} {}", base_display_name, model),
             },
             AgentSoftware::Codex => {

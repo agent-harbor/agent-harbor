@@ -167,9 +167,7 @@ fn task_cards_register_select_card_actions() {
     writeln!(log, "registered zones: {}", zones.len()).expect("write log");
 
     let has_select = zones.iter().any(|zone| zone.action == MouseAction::SelectCard(1));
-    let has_open = zones
-        .iter()
-        .any(|zone| matches!(zone.action, MouseAction::OpenTaskWindow(_)));
+    let has_open = zones.iter().any(|zone| matches!(zone.action, MouseAction::OpenTaskWindow(_)));
 
     assert!(
         has_select,
@@ -237,9 +235,7 @@ fn task_cards_register_open_task_info_actions() {
 
     writeln!(log, "info zone rect: {:?}", info_zone.rect).expect("write log");
 
-    let hit = hits
-        .hit_test(info_zone.rect.x, info_zone.rect.y)
-        .expect("hit inside info zone");
+    let hit = hits.hit_test(info_zone.rect.x, info_zone.rect.y).expect("hit inside info zone");
     assert_eq!(
         hit.action,
         MouseAction::OpenTaskInfo(0),
@@ -265,9 +261,7 @@ fn task_cards_register_open_task_window_actions() {
     let zones = hits.zones();
     writeln!(log, "registered zones: {}", zones.len()).expect("write log");
 
-    let Some(open_zone) = zones
-        .iter()
-        .find(|zone| zone.action == MouseAction::OpenTaskWindow(0))
+    let Some(open_zone) = zones.iter().find(|zone| zone.action == MouseAction::OpenTaskWindow(0))
     else {
         assert!(
             false,
@@ -279,9 +273,7 @@ fn task_cards_register_open_task_window_actions() {
 
     writeln!(log, "open zone rect: {:?}", open_zone.rect).expect("write log");
 
-    let hit = hits
-        .hit_test(open_zone.rect.x, open_zone.rect.y)
-        .expect("hit inside open zone");
+    let hit = hits.hit_test(open_zone.rect.x, open_zone.rect.y).expect("hit inside open zone");
     assert_eq!(
         hit.action,
         MouseAction::OpenTaskWindow(0),

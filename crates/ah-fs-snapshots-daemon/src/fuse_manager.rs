@@ -1127,11 +1127,7 @@ async fn wait_for_control(
 ) -> Result<(), FuseError> {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        if std::fs::OpenOptions::new()
-            .read(true)
-            .open(control_path)
-            .is_ok()
-        {
+        if std::fs::OpenOptions::new().read(true).open(control_path).is_ok() {
             #[cfg(target_os = "linux")]
             {
                 // A stale regular file can exist at `.agentfs/control` when the previous mount

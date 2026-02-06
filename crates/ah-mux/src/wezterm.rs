@@ -1880,7 +1880,7 @@ mod tests {
         // Cleanup remaining panes
         cleanup_test_panes(&mux, &panes_after);
     }
- 
+
     /// Verifies that version() returns a valid version string when WezTerm is available.
     #[test]
     fn test_version_returns_value() {

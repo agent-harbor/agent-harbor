@@ -69,9 +69,16 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     view_cache.picker = picker;
     view_cache.logo_protocol = logo_protocol;
     let mut hit_registry: HitTestRegistry<MouseAction> = HitTestRegistry::new();
+    let mut applied_mouse_capture = terminal::mouse_capture_enabled();
 
     // Load initial tasks to populate the UI
     view_model.load_initial_tasks().await?;
+    if let Err(error) = sync_mouse_capture_setting(
+        &mut applied_mouse_capture,
+        view_model.settings.mouse_enabled(),
+    ) {
+        error!("Failed to apply initial mouse capture setting: {}", error);
+    }
 
     // Create channels for event handling
     let (tx_ev, rx_ev) = chan::unbounded::<Event>();
@@ -104,6 +111,12 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
 
                 if let Err(error) = view_model.update(msg) {
                     error!("Error handling UI message: {}", error);
+                }
+                if let Err(error) = sync_mouse_capture_setting(
+                    &mut applied_mouse_capture,
+                    view_model.settings.mouse_enabled(),
+                ) {
+                    error!("Failed to sync mouse capture setting: {}", error);
                 }
 
                 if view_model.take_exit_request() {
@@ -139,7 +152,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         if matches!(processed_key.code, KeyCode::F(2)) {
                             let enabled = !view_model.settings.mouse_enabled();
                             view_model.settings.mouse_enabled = Some(enabled);
-                            if let Err(err) = terminal::set_mouse_capture_enabled(enabled) {
+                            if let Err(err) =
+                                sync_mouse_capture_setting(&mut applied_mouse_capture, enabled)
+                            {
                                 error!("Failed to toggle mouse capture: {err}");
                             }
                             view_model.status_bar.error_message = None;
@@ -161,6 +176,12 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
 
                         if let Err(error) = view_model.update(ViewModelMsg::Key(processed_key)) {
                             error!("Error handling key event: {}", error);
+                        }
+                        if let Err(error) = sync_mouse_capture_setting(
+                            &mut applied_mouse_capture,
+                            view_model.settings.mouse_enabled(),
+                        ) {
+                            error!("Failed to sync mouse capture setting: {}", error);
                         }
 
                         if view_model.take_exit_request() {
@@ -242,6 +263,12 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         }
 
                         if handled {
+                            if let Err(error) = sync_mouse_capture_setting(
+                                &mut applied_mouse_capture,
+                                view_model.settings.mouse_enabled(),
+                            ) {
+                                error!("Failed to sync mouse capture setting: {}", error);
+                            }
                             if view_model.take_exit_request() {
                                 break;
                             }
@@ -260,6 +287,12 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
             recv(rx_tick) -> _ => {
                 if let Err(error) = view_model.update(ViewModelMsg::Tick) {
                     error!("Error handling tick event: {}", error);
+                }
+                if let Err(error) = sync_mouse_capture_setting(
+                    &mut applied_mouse_capture,
+                    view_model.settings.mouse_enabled(),
+                ) {
+                    error!("Failed to sync mouse capture setting: {}", error);
                 }
 
                 if view_model.take_exit_request() {
@@ -303,5 +336,18 @@ fn refresh_ui(
         view_model.needs_redraw = false;
     }
 
+    Ok(())
+}
+
+fn sync_mouse_capture_setting(
+    applied_mouse_capture: &mut bool,
+    desired_mouse_capture: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if *applied_mouse_capture == desired_mouse_capture {
+        return Ok(());
+    }
+
+    terminal::set_mouse_capture_enabled(desired_mouse_capture)?;
+    *applied_mouse_capture = desired_mouse_capture;
     Ok(())
 }

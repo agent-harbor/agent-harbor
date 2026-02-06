@@ -527,7 +527,10 @@ fn normalize_model_id(model_id: &str) -> &str {
     // slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions reject
     // those ids, so normalize to the base model id.
     if base.starts_with("gpt-")
-        && matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh")
+        && matches!(
+            suffix,
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+        )
     {
         return base;
     }
@@ -1925,9 +1928,7 @@ mod tests {
             "expected HOME to be overridden, got env_vars={env_vars:?}"
         );
         assert!(
-            env_vars
-                .iter()
-                .any(|(key, value)| key == "HOME" && value == &home_value),
+            env_vars.iter().any(|(key, value)| key == "HOME" && value == &home_value),
             "expected HOME={home_value}, got env_vars={env_vars:?}"
         );
         assert!(

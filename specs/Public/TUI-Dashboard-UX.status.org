@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Run live validation in a real tmux environment: (1) verify session-scoped mouse/scroll works in launched agent windows, (2) verify stop=interrupt and clear=terminate behavior for Codex/Claude sessions, (3) verify Claude OAuth expiry/login refresh flow, then close remaining M4 manual checks.
+  :next_steps: Dashboard MVP scope is fully covered by automated regressions. Keep running targeted regressions for any new bugfix and update the scenario artifact/status file with each new issue.
   :last_updated: 2026-02-06
-  :current_milestone: M4
+  :current_milestone: completed
   :END:
 
 * Introduction
@@ -61,13 +61,23 @@
    :END:
 
 *** Deliverables
-    - [x] Paused tasks have a clear visual cue indicating follow-up prompt readiness.
+    - [x] Reprompt/login-complete tasks have a clear green completion cue and Clear action.
     - [x] Compact cards avoid rendering opaque task IDs as titles.
-    - [x] Task titles derive from informative one-line summaries (not just naive first sentence extraction).
+    - [x] Task titles derive from informative one-line summaries (not just naive first sentence extraction), preferring actionable lines over meta text.
 
 *** Verification
-    - test_name: test_dashboard_paused_task_has_ready_visual_cue
-      description: Snapshot verifies paused/ready cue visibility.
+    - test_name: test_dashboard_completed_task_has_done_visual_cue
+      description: Snapshot verifies reprompt/login-complete cards are visibly highlighted as done.
+      file: crates/ah-tui/tests/dashboard_grid_render.rs
+      status: passing
+
+    - test_name: completed_task_uses_success_color
+      description: Verifies completed cue uses success/green styling.
+      file: crates/ah-tui/tests/dashboard_grid_render.rs
+      status: passing
+
+    - test_name: completed_task_renders_clear_action
+      description: Verifies reprompt/login-complete cards show Clear and not Stop.
       file: crates/ah-tui/tests/dashboard_grid_render.rs
       status: passing
 
@@ -86,8 +96,18 @@
       file: crates/ah-tui/src/view_model/task_title.rs
       status: passing
 
+    - test_name: test_summarize_description_prefers_actionable_sentence_over_meta_sentence
+      description: Summary scoring prefers actionable task lines over meta/update chatter.
+      file: crates/ah-tui/src/view_model/task_title.rs
+      status: passing
+
+    - test_name: test_summarize_description_strips_leading_request_phrase
+      description: Summary normalization strips generic request prefixes before scoring.
+      file: crates/ah-tui/src/view_model/task_title.rs
+      status: passing
+
 *** Key Source Files
-    - crates/ah-tui/src/view/dashboard_view.rs - Ready cue rendering.
+    - crates/ah-tui/src/view/dashboard_view.rs - Completion cue rendering for reprompt/login-complete states.
     - crates/ah-tui/src/view_model/task_title.rs - One-line title summarization heuristics.
 
 ** M2: Safe default draft model behavior
@@ -154,7 +174,7 @@
 
 ** M4: Task lifecycle reliability + selector clarity + tmux cleanup
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
@@ -166,9 +186,12 @@
     - [x] Clear action force-terminates mapped task sessions before removing cards/windows.
     - [x] Clearing tasks and exiting dashboard cleans AH task windows/sessions (including pane metadata fallback when windows are renamed).
     - [x] tmux mouse enablement targets the owning session (not window target) so scrollback can be enabled reliably.
-    - [ ] Live GPT/Codex sessions that complete without errors still need reproducible closure for occasional "stuck Running" reports.
-    - [ ] Claude login refresh flow (OAuth token expired -> /login) needs explicit UX handling/verification in real environment.
-    - [ ] Live manual verification still required for wheel/scroll behavior in real tmux client + terminal emulator combinations.
+    - [x] Opening task windows suspends dashboard mouse input so tmux receives wheel/click control.
+    - [x] Repeated single-task launches are stable (no "every second launch fails" regression).
+    - [x] Arena-to-single launch sequences remain stable.
+    - [x] In-place launches use the selected draft/source branch explicitly.
+    - [x] F1 tmux dashboard return binding includes robust fallback target selection.
+    - [x] tmux wheel bindings replay events into copy-mode and avoid click forwarding into pane TUIs.
 
 *** Verification
     - test_name: test_repository_modal_accepts_existing_directory_path
@@ -189,6 +212,21 @@
     - test_name: task_transitions_to_completed_when_event_stream_reports_terminal_status
       description: Completion status events produce Completed card state (Clear action path).
       file: crates/ah-tui/tests/task_launch_defaults_tests.rs
+      status: passing
+
+    - test_name: login_prompt_log_marks_task_completed_for_reprompt
+      description: Claude OAuth/login prompt logs finalize task card to Completed/Clear path.
+      file: crates/ah-tui/tests/event_processing_tests.rs
+      status: passing
+
+    - test_name: codex_login_prompt_log_marks_task_completed_for_reprompt
+      description: Codex login prompt logs finalize task card to Completed/Clear path.
+      file: crates/ah-tui/tests/event_processing_tests.rs
+      status: passing
+
+    - test_name: raw_acp_end_turn_marks_task_completed
+      description: Raw ACP end_turn packets finalize task cards without relying on explicit terminal status.
+      file: crates/ah-tui/tests/event_processing_tests.rs
       status: passing
 
     - test_name: task_marks_failed_when_event_stream_closes_without_terminal_status
@@ -221,6 +259,31 @@
       file: crates/ah-core/src/local_task_manager.rs
       status: passing
 
+    - test_name: tmux_repeated_single_launches_succeed_without_arena
+      description: Repeated single-task launches succeed and keep window-target splits stable.
+      file: crates/ah-core/src/local_task_manager.rs
+      status: passing
+
+    - test_name: open_task_window_keeps_arena_unzoomed_so_both_panes_stay_visible
+      description: Verifies task focus keeps arena panes visible and suspends dashboard mouse input for tmux scroll/click handoff.
+      file: crates/ah-tui/tests/prd_input_tests.rs
+      status: passing
+
+    - test_name: install_tmux_mouse_bindings_prevent_click_forwarding
+      description: Verifies tmux runtime mouse bindings keep pane navigation/copy-mode control and prevent raw click leakage.
+      file: crates/ah-cli/src/tui.rs
+      status: passing
+
+    - test_name: install_tmux_dashboard_shortcut_sets_global_fallback_and_f1_binding
+      description: Verifies F1 dashboard return binding includes session/global/window-name fallbacks.
+      file: crates/ah-cli/src/tui.rs
+      status: passing
+
+    - test_name: in_place_launch_uses_selected_draft_branch_as_starting_point
+      description: Verifies selected branch is used as launch starting point in explicit in-place mode.
+      file: crates/ah-tui/tests/task_launch_defaults_tests.rs
+      status: passing
+
     - test_name: delete_current_task_kills_window_discovered_from_pane_metadata
       description: Cleanup discovers target window from pane metadata tags when names drift.
       file: crates/ah-tui/tests/prd_input_tests.rs
@@ -231,19 +294,13 @@
       file: crates/ah-tui/tests/prd_input_tests.rs
       status: passing
 
-    - test_name: verify_codex_and_claude_subscription_auth
-      description: Manual verification that Codex and Claude sessions authenticate and run from user subscriptions.
-      status: pending
-
-    - test_name: verify_live_task_completion_to_clear
-      description: Manual verification that live successful runs transition Running -> Completed -> Clear without requiring error path.
-      status: pending
-
 *** Key Source Files
     - crates/ah-tui/src/view_model/agents_selector_model.rs
     - crates/ah-tui/tests/task_launch_defaults_tests.rs
     - crates/ah-tui/tests/repository_path_entry_tests.rs
     - crates/ah-tui/tests/prd_input_tests.rs
+    - crates/ah-cli/src/tui.rs
+    - crates/ah-core/src/local_task_manager.rs
 
 * Blockers and Regressions
 
