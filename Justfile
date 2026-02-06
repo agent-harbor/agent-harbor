@@ -3079,6 +3079,45 @@ verify-portable-agentfs-fuse binary_path="result-agentfs-fuse-portable":
     ./scripts/verify-portable-agentfs-fuse.sh "{{binary_path}}"
 
 # ============================================================================
+# Portable ah CLI Binary
+# ============================================================================
+# Build a standalone ah CLI binary with bundled libseccomp that works on any
+# x86_64 Linux system without requiring the Nix store.
+#
+# The package structure:
+#   ah-portable/
+#     bin/ah              - The CLI binary
+#     lib/libseccomp.so.2 - Bundled library for sandbox functionality
+#
+# The binary is patched to:
+#   - Use the system dynamic linker (/lib64/ld-linux-x86-64.so.2)
+#   - Find bundled libseccomp via $ORIGIN/../lib rpath
+#
+# Runtime dependencies (provided by target system):
+#   - libc.so.6, libm.so.6 (glibc)
+#   - libgcc_s.so.1 (GCC runtime)
+#
+# Usage:
+#   just build-portable-ah
+#   ./result-ah-portable/bin/ah --version
+#
+# Verification:
+#   just verify-portable-ah
+#   # Tests the binary in an Ubuntu container without Nix
+
+# Build portable ah CLI binary with bundled libseccomp via Nix (Linux only)
+build-portable-ah:
+    nix build .#ah-portable -o result-ah-portable
+    @echo "Portable ah binary built: result-ah-portable/bin/ah"
+    @echo "Bundled library: result-ah-portable/lib/libseccomp.so.2"
+    @echo "Test with: ./result-ah-portable/bin/ah --version"
+
+# Verify portable ah binary works on Ubuntu (without Nix)
+# Runs verification in an Ubuntu 24.04 container to ensure portability
+verify-portable-ah binary_path="result-ah-portable":
+    ./scripts/verify-portable-ah.sh "{{binary_path}}"
+
+# ============================================================================
 # Electron Linux Desktop Application (M14)
 # ============================================================================
 # Build Electron-based desktop application for Linux distributions.
