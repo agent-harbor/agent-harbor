@@ -304,32 +304,37 @@ sudo dnf install agent-harbor
 
 ## Available Packages
 
-Agent Harbor is split into modular packages for flexible installation:
+Agent Harbor uses Nix bundlers to create fully self-contained packages. Each package
+bundles ALL dependencies internally (including fuse3, glibc, etc.), making them
+portable across Linux distributions without requiring system packages.
 
 ### CLI Packages
 
-| Package | Description | Dependencies |
-|---------|-------------|--------------|
-| `agent-harbor-fs` | FUSE filesystem host (agentfs-fuse) | fuse3 |
-| `agent-harbor-cli` | CLI tools (ah, ah-fs-snapshots-daemon) | agent-harbor-fs |
-| `agent-harbor` | Meta package (complete CLI suite) | agent-harbor-cli |
+| Package | Description | Use Case |
+|---------|-------------|----------|
+| `agent-harbor-fs` | FUSE filesystem host only | Minimal install for just the filesystem |
+| `agent-harbor-cli` | CLI tools (ah, ah-fs-snapshots-daemon, sandbox-tools) | Development and automation |
+| `agent-harbor` | Complete CLI suite (combined) | Recommended for most users |
 
 ### GUI Packages
 
-| Package | Description | Dependencies |
-|---------|-------------|--------------|
-| `agent-harbor-gui` | Desktop application (Electron) | - |
+| Package | Description | Use Case |
+|---------|-------------|----------|
+| `agent-harbor-gui` | Desktop application (Electron) | GUI users, works standalone or with CLI |
+
+> **Note:** Unlike traditional RPM packages, these do NOT have inter-package
+> dependencies. Each package is self-contained and can be installed independently.
 
 ### Install Options
 
 ```bash
-# Full CLI installation (recommended for server/headless)
+# Complete CLI suite (recommended for most users)
 sudo dnf install agent-harbor
 
-# CLI-only installation (no GUI)
+# Just CLI tools
 sudo dnf install agent-harbor-cli
 
-# FUSE filesystem host only
+# Just FUSE filesystem host
 sudo dnf install agent-harbor-fs
 
 # Desktop GUI application
