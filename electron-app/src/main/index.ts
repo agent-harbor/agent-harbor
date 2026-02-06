@@ -23,8 +23,10 @@ import {
   getWebuiConfigValue,
   setWebuiConfigValue,
   resetWebuiConfig,
+  getShortcutsConfig,
   type WebuiConfig,
 } from './config';
+import { registerGlobalShortcuts, unregisterGlobalShortcuts } from './shortcuts';
 import {
   parseAgentHarborUrl,
   getWebuiRoute,
@@ -774,6 +776,40 @@ app.whenReady().then(async () => {
     );
     console.log('[main] System tray initialized');
 
+    // Initialize global keyboard shortcuts (M7)
+    // These work even when the app is not focused
+    const shortcutsConfig = getShortcutsConfig();
+    const shortcutsResult = registerGlobalShortcuts(
+      {
+        onToggleWindow: () => {
+          console.log('[main] Shortcut: Toggle window');
+          if (mainWindow) {
+            if (mainWindow.isVisible()) {
+              mainWindow.hide();
+            } else {
+              mainWindow.show();
+              mainWindow.focus();
+            }
+          } else {
+            // Window was closed, recreate it
+            createMainWindow();
+          }
+        },
+        onRestartWebui: () => {
+          console.log('[main] Shortcut: Restart WebUI');
+          requestRestartAhWebui().catch(error => {
+            console.error('[main] Failed to restart WebUI via shortcut:', error);
+          });
+        },
+      },
+      shortcutsConfig,
+    );
+    if (shortcutsResult.allSuccessful) {
+      console.log('[main] Global keyboard shortcuts initialized');
+    } else {
+      console.warn('[main] Some global shortcuts failed to register:', shortcutsResult.results);
+    }
+
     // Check for deep link URL in command line arguments (Windows/Linux)
     // When the app is launched fresh via a protocol URL, the URL is passed as an argument.
     // On macOS, protocol URLs are handled via the 'open-url' event instead.
@@ -814,6 +850,8 @@ app.on('before-quit', () => {
 
 // Also handle will-quit for extra safety
 app.on('will-quit', () => {
+  // Unregister global shortcuts to avoid orphaned shortcut registrations
+  unregisterGlobalShortcuts();
   stopAhWebui();
 });
 
