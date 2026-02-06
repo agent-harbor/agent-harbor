@@ -9,6 +9,14 @@
 # The repository follows Red Hat/Fedora repository conventions and metadata
 # is signed with GPG for integrity verification.
 #
+# Supported Packages:
+#   - agent-harbor (CLI): Command-line tools and FUSE filesystem
+#   - agent-harbor-gui (Electron): Desktop GUI application
+#
+# The script automatically discovers and includes all .rpm files found in
+# the input directory, regardless of package name. Both CLI and GUI packages
+# will be available in the same repository for user convenience.
+#
 # Usage:
 #   ./scripts/build-yum-repo.sh [OPTIONS]
 #
@@ -30,8 +38,9 @@
 #
 # Repository Structure (output):
 #   dist/yum-repo/
-#     packages/                   RPM package files
-#       *.rpm
+#     packages/                   RPM package files (all packages)
+#       agent-harbor-*.rpm        CLI packages (x86_64, aarch64)
+#       agent-harbor-gui-*.rpm    GUI packages (x86_64, aarch64)
 #     repodata/                   Repository metadata
 #       repomd.xml                Master index (signed)
 #       repomd.xml.asc            Detached GPG signature
@@ -266,16 +275,24 @@ sudo dnf install agent-harbor
 
 Agent Harbor is split into modular packages for flexible installation:
 
+### CLI Packages
+
 | Package | Description | Dependencies |
 |---------|-------------|--------------|
 | `agent-harbor-fs` | FUSE filesystem host (agentfs-fuse) | fuse3 |
 | `agent-harbor-cli` | CLI tools (ah, ah-fs-snapshots-daemon) | agent-harbor-fs |
-| `agent-harbor` | Meta package (complete suite) | agent-harbor-cli |
+| `agent-harbor` | Meta package (complete CLI suite) | agent-harbor-cli |
+
+### GUI Packages
+
+| Package | Description | Dependencies |
+|---------|-------------|--------------|
+| `agent-harbor-gui` | Desktop application (Electron) | - |
 
 ### Install Options
 
 ```bash
-# Full installation (recommended)
+# Full CLI installation (recommended for server/headless)
 sudo dnf install agent-harbor
 
 # CLI-only installation (no GUI)
@@ -283,6 +300,9 @@ sudo dnf install agent-harbor-cli
 
 # FUSE filesystem host only
 sudo dnf install agent-harbor-fs
+
+# Desktop GUI application
+sudo dnf install agent-harbor-gui
 ```
 
 ## Manual Setup
@@ -324,8 +344,11 @@ sudo dnf install agent-harbor
 All packages are GPG-signed. To verify manually:
 
 ```bash
-# Check the package signature
+# Check CLI package signature
 rpm -K agent-harbor-*.rpm
+
+# Check GUI package signature
+rpm -K agent-harbor-gui-*.rpm
 ```
 
 ## Support
