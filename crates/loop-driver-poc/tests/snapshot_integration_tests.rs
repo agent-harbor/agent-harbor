@@ -169,6 +169,7 @@ fn test_snapshot_record_serialization() {
         id: "snap-12345".to_string(),
         label: "before-cmd-001".to_string(),
         provider: "Git".to_string(),
+        meta: std::collections::HashMap::new(),
         timestamp_ms: 1735689600000, // Example timestamp
         command: Some("echo hello".to_string()),
         sequence: 1,
@@ -209,6 +210,7 @@ fn test_snapshot_record_without_command() {
         id: "snap-12345".to_string(),
         label: "manual-snapshot".to_string(),
         provider: "Git".to_string(),
+        meta: std::collections::HashMap::new(),
         timestamp_ms: 1735689600000,
         command: None,
         sequence: 1,
@@ -655,8 +657,14 @@ async fn e2e_snapshot_restore_after_failure() {
     match restore_result {
         Ok(restored_path) => {
             // Read the restored file
-            let restored = std::fs::read_to_string(restored_path.join("original.txt"))
-                .expect("Failed to read restored file");
+            let restored_file_path = restored_path.join("original.txt");
+            let restored = std::fs::read_to_string(&restored_file_path).unwrap_or_else(|err| {
+                panic!(
+                    "Failed to read restored file {}: {}",
+                    restored_file_path.display(),
+                    err
+                )
+            });
 
             assert_eq!(
                 restored, "original content",

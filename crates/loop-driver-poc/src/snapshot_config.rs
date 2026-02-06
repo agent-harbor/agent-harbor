@@ -101,6 +101,13 @@ pub struct SnapshotRecord {
     /// Provider kind that created this snapshot.
     pub provider: String,
 
+    /// Provider-specific metadata required to restore/mount this snapshot.
+    ///
+    /// This is persisted so that a later restore can reconstruct a complete `SnapshotRef`.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub meta: std::collections::HashMap<String, String>,
+
     /// Unix timestamp when snapshot was created (milliseconds).
     pub timestamp_ms: u64,
 
@@ -110,6 +117,18 @@ pub struct SnapshotRecord {
 
     /// Sequence number within the session.
     pub sequence: u32,
+}
+
+fn parse_provider_kind(value: &str) -> Option<SnapshotProviderKind> {
+    match value.trim() {
+        "Auto" => Some(SnapshotProviderKind::Auto),
+        "Zfs" => Some(SnapshotProviderKind::Zfs),
+        "Btrfs" => Some(SnapshotProviderKind::Btrfs),
+        "AgentFs" => Some(SnapshotProviderKind::AgentFs),
+        "Git" => Some(SnapshotProviderKind::Git),
+        "Disable" => Some(SnapshotProviderKind::Disable),
+        _ => None,
+    }
 }
 
 /// Manages filesystem snapshots at tool boundaries.
@@ -328,6 +347,7 @@ impl SnapshotManager {
             id: snapshot_ref.id.clone(),
             label: label.to_string(),
             provider: format!("{:?}", snapshot_ref.provider),
+            meta: snapshot_ref.meta.clone(),
             timestamp_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -399,16 +419,24 @@ impl SnapshotManager {
         let snapshot_ref = SnapshotRef {
             id: record.id.clone(),
             label: Some(record.label.clone()),
-            provider: self.config.provider.clone(),
-            meta: std::collections::HashMap::new(),
+            provider: parse_provider_kind(&record.provider).unwrap_or_else(|| provider.kind()),
+            meta: record.meta.clone(),
         };
 
         // Create a new branch from the snapshot
         let workspace = provider
             .branch_from_snapshot(&snapshot_ref, WorkingCopyMode::CowOverlay)
-            .with_context(|| {
-            format!("Failed to restore workspace from snapshot: {}", snapshot_id)
-        })?;
+            .map_err(|error| {
+                let mut keys: Vec<&str> = snapshot_ref.meta.keys().map(|k| k.as_str()).collect();
+                keys.sort_unstable();
+                anyhow::anyhow!(
+                    "Failed to restore workspace from snapshot {} (provider={} meta_keys={:?}): {}",
+                    snapshot_id,
+                    record.provider,
+                    keys,
+                    error
+                )
+            })?;
 
         info!(
             snapshot_id = %snapshot_id,
@@ -448,13 +476,23 @@ impl SnapshotManager {
         let snapshot_ref = SnapshotRef {
             id: record.id.clone(),
             label: Some(record.label.clone()),
-            provider: self.config.provider.clone(),
-            meta: std::collections::HashMap::new(),
+            provider: parse_provider_kind(&record.provider).unwrap_or_else(|| provider.kind()),
+            meta: record.meta.clone(),
         };
 
         let mount_path = provider
             .mount_readonly(&snapshot_ref)
-            .with_context(|| format!("Failed to mount snapshot read-only: {}", snapshot_id))?;
+            .map_err(|error| {
+                let mut keys: Vec<&str> = snapshot_ref.meta.keys().map(|k| k.as_str()).collect();
+                keys.sort_unstable();
+                anyhow::anyhow!(
+                    "Failed to mount snapshot read-only {} (provider={} meta_keys={:?}): {}",
+                    snapshot_id,
+                    record.provider,
+                    keys,
+                    error
+                )
+            })?;
 
         info!(
             snapshot_id = %snapshot_id,
@@ -524,6 +562,7 @@ mod tests {
             id: "snap-123".to_string(),
             label: "before-test".to_string(),
             provider: "Git".to_string(),
+            meta: std::collections::HashMap::new(),
             timestamp_ms: 1234567890000,
             command: Some("echo hello".to_string()),
             sequence: 1,
