@@ -350,6 +350,7 @@ struct CachedProcessIdentity {
     groups: Arc<Vec<u32>>,
     groups_hash: u64,
     refreshed_at: Instant,
+    registration_confirmed: bool,
 }
 
 struct CachedProcessRegistration {
@@ -1068,6 +1069,15 @@ impl AgentFsFuse {
         let client_pid = req.pid();
         let client_uid = req.uid();
         let client_gid = req.gid();
+
+        if client_pid != 0 {
+            if let Some(effective_pid) =
+                self.registered_pid_from_identity_cache(client_pid, client_uid, client_gid)
+            {
+                return PID::new(effective_pid);
+            }
+        }
+
         let (effective_pid, parent_pid, groups, used_pseudo, groups_hash) = if client_pid == 0 {
             let groups = Arc::new(vec![client_gid]);
             let hash = Self::groups_hash(groups.as_slice());
@@ -1087,6 +1097,14 @@ impl AgentFsFuse {
                     && entry.parent_pid == parent_pid
                     && entry.groups_hash == groups_hash
                 {
+                    self.mark_process_identity_registration_confirmed(
+                        client_pid,
+                        client_uid,
+                        client_gid,
+                        effective_pid,
+                        parent_pid,
+                        groups_hash,
+                    );
                     return PID::new(effective_pid);
                 }
             }
@@ -1122,7 +1140,68 @@ impl AgentFsFuse {
                 groups_hash,
             },
         );
+        self.mark_process_identity_registration_confirmed(
+            client_pid,
+            client_uid,
+            client_gid,
+            effective_pid,
+            parent_pid,
+            groups_hash,
+        );
         pid_token
+    }
+
+    fn registered_pid_from_identity_cache(
+        &self,
+        fuse_pid: u32,
+        client_uid: u32,
+        client_gid: u32,
+    ) -> Option<u32> {
+        if self.process_identity_cache_ttl.is_zero() {
+            return None;
+        }
+
+        let now = Instant::now();
+        let cache = self.process_identity_cache.lock().unwrap();
+        let entry = cache.get(&fuse_pid)?;
+        if entry.uid != client_uid
+            || entry.gid != client_gid
+            || !entry.registration_confirmed
+            || now.duration_since(entry.refreshed_at) > self.process_identity_cache_ttl
+        {
+            return None;
+        }
+
+        Some(entry.effective_pid)
+    }
+
+    fn mark_process_identity_registration_confirmed(
+        &self,
+        fuse_pid: u32,
+        client_uid: u32,
+        client_gid: u32,
+        effective_pid: u32,
+        parent_pid: u32,
+        groups_hash: u64,
+    ) {
+        if self.process_identity_cache_ttl.is_zero() {
+            return;
+        }
+
+        let mut cache = self.process_identity_cache.lock().unwrap();
+        let Some(entry) = cache.get_mut(&fuse_pid) else {
+            return;
+        };
+        if entry.uid != client_uid
+            || entry.gid != client_gid
+            || entry.effective_pid != effective_pid
+            || entry.parent_pid != parent_pid
+            || entry.groups_hash != groups_hash
+        {
+            return;
+        }
+
+        entry.registration_confirmed = true;
     }
 
     fn synthetic_pid_for_identity(&self, uid: u32, gid: u32, groups_hash: u64) -> u32 {
@@ -1204,6 +1283,7 @@ impl AgentFsFuse {
             groups: Arc::clone(&groups),
             groups_hash: hash,
             refreshed_at,
+            registration_confirmed: false,
         };
         let mut cache = self.process_identity_cache.lock().unwrap();
         cache.insert(fuse_pid, entry);
