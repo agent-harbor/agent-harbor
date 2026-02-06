@@ -802,13 +802,27 @@ impl FsSnapshotProvider for ZfsProvider {
 
                 // Create clone via daemon
                 tracing::debug!("Requesting ZFS clone {} -> {}", snapshot_name, clone_name);
-                let mountpoint =
-                    self.daemon_client.clone_zfs(&snapshot_name, &clone_name).map_err(|e| {
-                        ah_fs_snapshots_traits::Error::provider(format!(
-                            "Failed to create ZFS clone: {}",
-                            e
-                        ))
-                    })?;
+                let mountpoint = match self.daemon_client.clone_zfs(&snapshot_name, &clone_name) {
+                    Ok(mountpoint) => mountpoint,
+                    Err(err) => {
+                        let message = err.to_string();
+                        if message.to_ascii_lowercase().contains("already mounted")
+                            || message.contains("could not be mounted")
+                        {
+                            tracing::warn!(
+                                clone = %clone_name,
+                                error = %message,
+                                "ZFS clone reported mount error; attempting provider-side recovery"
+                            );
+                            None
+                        } else {
+                            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                                "Failed to create ZFS clone: {}",
+                                err
+                            )));
+                        }
+                    }
+                };
                 tracing::debug!("Clone mountpoint result: {:?}", mountpoint);
 
                 let clone_mountpoint = match mountpoint {
@@ -897,45 +911,64 @@ impl FsSnapshotProvider for ZfsProvider {
     }
 
     fn mount_readonly(&self, snap: &SnapshotRef) -> Result<PathBuf> {
-        // For ZFS, snapshots are accessed via the .zfs/snapshot hidden directory.
-        // The snapshot contains the entire dataset, so we need to navigate to the
-        // workspace path within the snapshot.
+        // ZFS exposes readonly snapshot views via `<dataset mountpoint>/.zfs/snapshot/<snapname>`.
+        // The `SnapshotRef` metadata includes both the dataset name and the workspace path
+        // relative to that dataset's mountpoint so we can return the workspace root rather
+        // than the dataset root (callers typically join paths relative to the workspace).
 
-        // Get the dataset mountpoint (where the dataset is mounted in the live system)
-        let mountpoint = snap
+        let dataset = snap
             .meta
-            .get("mountpoint")
-            .map(PathBuf::from)
-            .or_else(|| {
-                // Fallback: get mountpoint for dataset if not in metadata
-                snap.meta.get("dataset").and_then(|d| self.get_dataset_mountpoint(d).ok())
-            })
-            .unwrap_or_else(|| PathBuf::from("/"));
+            .get("dataset")
+            .cloned()
+            .or_else(|| snap.id.split('@').next().map(|s| s.to_string()))
+            .unwrap_or_default();
 
-        // Build path to the snapshot's root
-        let snapshot_name = snap.id.split('@').next_back().unwrap_or("");
-        let snapshot_root = mountpoint.join(".zfs/snapshot").join(snapshot_name);
-
-        if !snapshot_root.exists() {
+        if dataset.is_empty() {
             return Err(ah_fs_snapshots_traits::Error::provider(
-                "ZFS snapshot not accessible via .zfs directory",
+                "ZFS snapshot metadata missing dataset name",
             ));
         }
 
-        // If workspace_path is stored in metadata, calculate the relative path and
-        // return the workspace location within the snapshot
-        if let Some(workspace_path) = snap.meta.get("workspace_path") {
-            let workspace = PathBuf::from(workspace_path);
-            if let Ok(relative) = workspace.strip_prefix(&mountpoint) {
-                let workspace_in_snapshot = snapshot_root.join(relative);
-                if workspace_in_snapshot.exists() {
-                    return Ok(workspace_in_snapshot);
-                }
-            }
+        let snap_name = snap
+            .id
+            .split('@')
+            .nth(1)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Invalid ZFS snapshot id '{}' (expected '<dataset>@<name>')",
+                    snap.id
+                ))
+            })?;
+
+        let dataset_mountpoint = Self::get_mounted_dataset_mountpoint(&dataset)?.ok_or_else(|| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS dataset '{}' is not mounted; cannot access snapshot via .zfs",
+                dataset
+            ))
+        })?;
+
+        let snapshot_root = dataset_mountpoint.join(".zfs").join("snapshot").join(snap_name);
+        if !snapshot_root.is_dir() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS snapshot view not accessible at '{}' (is 'snapdir' enabled and visible?)",
+                snapshot_root.display()
+            )));
         }
 
-        // Fallback: return the snapshot root (for backward compatibility)
-        Ok(snapshot_root)
+        let exec_path = match Self::parse_workspace_relpath(&snap.meta)? {
+            Some(relpath) => snapshot_root.join(relpath),
+            None => snapshot_root,
+        };
+
+        if !exec_path.is_dir() {
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "ZFS snapshot view exists but workspace path '{}' was not found inside it",
+                exec_path.display()
+            )));
+        }
+
+        Ok(exec_path)
     }
 
     fn branch_from_snapshot(
@@ -959,13 +992,27 @@ impl FsSnapshotProvider for ZfsProvider {
                 );
 
                 // Create clone from the snapshot via daemon
-                let mountpoint =
-                    self.daemon_client.clone_zfs(&snap.id, &clone_name).map_err(|e| {
-                        ah_fs_snapshots_traits::Error::provider(format!(
-                            "Failed to create ZFS clone: {}",
-                            e
-                        ))
-                    })?;
+                let mountpoint = match self.daemon_client.clone_zfs(&snap.id, &clone_name) {
+                    Ok(mountpoint) => mountpoint,
+                    Err(err) => {
+                        let message = err.to_string();
+                        if message.to_ascii_lowercase().contains("already mounted")
+                            || message.contains("could not be mounted")
+                        {
+                            tracing::warn!(
+                                clone = %clone_name,
+                                error = %message,
+                                "ZFS clone reported mount error; attempting provider-side recovery"
+                            );
+                            None
+                        } else {
+                            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                                "Failed to create ZFS clone: {}",
+                                err
+                            )));
+                        }
+                    }
+                };
 
                 let clone_mountpoint = match mountpoint {
                     Some(path) if path != "none" && path != "legacy" => PathBuf::from(path),

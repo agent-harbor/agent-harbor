@@ -597,6 +597,9 @@ fn render_tasks_grid(
         if let Some(info_rect) = hit_zones.info_rect {
             hit_registry.register(info_rect, MouseAction::OpenTaskInfo(task_idx));
         }
+        if let Some(open_rect) = hit_zones.open_rect {
+            hit_registry.register(open_rect, MouseAction::OpenTaskWindow(task_idx));
+        }
 
         if let Some(keep_left) = hit_zones.arena_keep_left {
             hit_registry.register(keep_left, MouseAction::ArenaKeepLeft(task_idx));
@@ -628,6 +631,7 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
 #[derive(Debug, Default, Clone, Copy)]
 struct TaskCardHitZones {
     info_rect: Option<Rect>,
+    open_rect: Option<Rect>,
     stop_rect: Option<Rect>,
     arena_keep_left: Option<Rect>,
     arena_keep_right: Option<Rect>,
@@ -776,21 +780,31 @@ fn render_compact_task_card(
     };
 
     let info_label = "Info";
+    let open_label = "Open";
     let info_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
+    let open_style = info_style;
 
     let mut info_rect = None;
+    let mut open_rect = None;
     let mut stop_rect = None;
     if inner.height >= 2 {
         let info_width = info_label.chars().count() as u16;
+        let open_width = open_label.chars().count() as u16;
 
         if let Some(action) = action_label {
             let action_width = action.chars().count() as u16;
-            let buttons_width = info_width.saturating_add(1).saturating_add(action_width);
+            let full_buttons_width = info_width
+                .saturating_add(1)
+                .saturating_add(open_width)
+                .saturating_add(1)
+                .saturating_add(action_width);
+            let open_action_width = open_width.saturating_add(1).saturating_add(action_width);
+
             if action_width > 0
                 && status_row.width > action_width.saturating_add(1)
-                && status_row.width > buttons_width.saturating_add(1)
+                && status_row.width > full_buttons_width.saturating_add(1)
             {
-                let left_width = status_row.width - buttons_width - 1;
+                let left_width = status_row.width - full_buttons_width - 1;
                 let left_area = Rect {
                     x: status_row.x,
                     y: status_row.y,
@@ -798,15 +812,21 @@ fn render_compact_task_card(
                     height: 1,
                 };
                 let buttons_area = Rect {
-                    x: status_row.x + status_row.width - buttons_width,
+                    x: status_row.x + status_row.width - full_buttons_width,
                     y: status_row.y,
-                    width: buttons_width,
+                    width: full_buttons_width,
                     height: 1,
                 };
                 let info_area = Rect {
                     x: buttons_area.x,
                     y: buttons_area.y,
                     width: info_width,
+                    height: 1,
+                };
+                let open_area = Rect {
+                    x: buttons_area.x + info_width + 1,
+                    y: buttons_area.y,
+                    width: open_width,
                     height: 1,
                 };
                 let action_area = Rect {
@@ -822,12 +842,55 @@ fn render_compact_task_card(
                     left_area,
                 );
                 frame.render_widget(Paragraph::new(info_label).style(info_style), info_area);
+                frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
                 frame.render_widget(Paragraph::new(action).style(action_style), action_area);
 
                 info_rect = Some(info_area);
+                open_rect = Some(open_area);
+                stop_rect = Some(action_area);
+            } else if action_width > 0
+                && status_row.width > action_width.saturating_add(1)
+                && status_row.width > open_action_width.saturating_add(1)
+            {
+                // Not enough room for Info + Open + action; prefer Open + action.
+                let left_width = status_row.width - open_action_width - 1;
+                let left_area = Rect {
+                    x: status_row.x,
+                    y: status_row.y,
+                    width: left_width,
+                    height: 1,
+                };
+                let buttons_area = Rect {
+                    x: status_row.x + status_row.width - open_action_width,
+                    y: status_row.y,
+                    width: open_action_width,
+                    height: 1,
+                };
+                let open_area = Rect {
+                    x: buttons_area.x,
+                    y: buttons_area.y,
+                    width: open_width,
+                    height: 1,
+                };
+                let action_area = Rect {
+                    x: buttons_area.x + buttons_area.width - action_width,
+                    y: buttons_area.y,
+                    width: action_width,
+                    height: 1,
+                };
+
+                frame.render_widget(
+                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
+                        .style(status_style),
+                    left_area,
+                );
+                frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
+                frame.render_widget(Paragraph::new(action).style(action_style), action_area);
+
+                open_rect = Some(open_area);
                 stop_rect = Some(action_area);
             } else if action_width > 0 && status_row.width > action_width.saturating_add(1) {
-                // Not enough room for both Info + action; prefer action.
+                // Not enough room for action + Open; prefer action.
                 let left_width = status_row.width - action_width - 1;
                 let left_area = Rect {
                     x: status_row.x,
@@ -855,6 +918,27 @@ fn render_compact_task_card(
                     status_row,
                 );
             }
+        } else if open_width > 0 && status_row.width > open_width.saturating_add(1) {
+            let left_width = status_row.width - open_width - 1;
+            let left_area = Rect {
+                x: status_row.x,
+                y: status_row.y,
+                width: left_width,
+                height: 1,
+            };
+            let right_area = Rect {
+                x: status_row.x + status_row.width - open_width,
+                y: status_row.y,
+                width: open_width,
+                height: 1,
+            };
+            frame.render_widget(
+                Paragraph::new(truncate_to_width(&status_left, left_width as usize))
+                    .style(status_style),
+                left_area,
+            );
+            frame.render_widget(Paragraph::new(open_label).style(open_style), right_area);
+            open_rect = Some(right_area);
         } else if info_width > 0 && status_row.width > info_width.saturating_add(1) {
             let left_width = status_row.width - info_width - 1;
             let left_area = Rect {
@@ -951,6 +1035,7 @@ fn render_compact_task_card(
     }
 
     hit_zones.info_rect = info_rect;
+    hit_zones.open_rect = open_rect;
     hit_zones.stop_rect = stop_rect;
     (hit_zones, state)
 }

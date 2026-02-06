@@ -582,7 +582,17 @@ async fn supervisor_loop(
                     request.mount_timeout_ms
                 } as u64);
 
-                match wait_for_control(&control_path, ready_deadline, &shutdown).await {
+                match wait_for_control(
+                    &mount_point,
+                    &control_path,
+                    request.uid,
+                    request.allow_other,
+                    request.allow_root,
+                    ready_deadline,
+                    &shutdown,
+                )
+                .await
+                {
                     Ok(()) => {
                         backoff = BACKOFF_MIN;
                         update_status(
@@ -922,14 +932,49 @@ fn ensure_mountpoint(path: &Path, uid: u32, gid: u32) -> Result<(), std::io::Err
 }
 
 async fn wait_for_control(
+    mount_point: &Path,
     control_path: &Path,
+    uid: u32,
+    _allow_other: bool,
+    allow_root: bool,
     timeout: Duration,
     shutdown: &CancellationToken,
 ) -> Result<(), FuseError> {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        if control_path.exists() {
-            return Ok(());
+        if std::fs::OpenOptions::new()
+            .read(true)
+            .open(control_path)
+            .is_ok()
+        {
+            #[cfg(target_os = "linux")]
+            {
+                // A stale regular file can exist at `.agentfs/control` when the previous mount
+                // disappeared unexpectedly. For non-root, non-allow_root mounts, require an
+                // actual mount point to avoid false readiness.
+                if uid == 0 || allow_root {
+                    return Ok(());
+                }
+                if is_mount_point_mounted(mount_point) {
+                    return Ok(());
+                }
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Ok(());
+            }
+        }
+
+        // When the filesystem is mounted by a non-root UID without `allow_root`, the privileged
+        // supervisor may be unable to probe `.agentfs/control` directly (FUSE can deny requests
+        // from root unless explicitly allowed). In that configuration, fall back to verifying
+        // that the mount point itself is mounted.
+        if uid != 0 && !allow_root {
+            #[cfg(target_os = "linux")]
+            if is_mount_point_mounted(mount_point) {
+                return Ok(());
+            }
         }
 
         if shutdown.is_cancelled() {
@@ -940,6 +985,31 @@ async fn wait_for_control(
     }
 
     Err(FuseError::ReadyTimeout(timeout))
+}
+
+#[cfg(target_os = "linux")]
+fn is_mount_point_mounted(mount_point: &Path) -> bool {
+    let mount_point = mount_point.to_string_lossy();
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+
+    for line in mountinfo.lines() {
+        let mut parts = line.split_whitespace();
+        // Fields: id parent major:minor root mount_point ...
+        let _id = parts.next();
+        let _parent = parts.next();
+        let _major_minor = parts.next();
+        let _root = parts.next();
+        let Some(mount_path) = parts.next() else {
+            continue;
+        };
+        if mount_path == mount_point {
+            return true;
+        }
+    }
+
+    false
 }
 
 async fn terminate_child(child: &mut Child) -> std::io::Result<()> {

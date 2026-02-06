@@ -392,9 +392,21 @@ check_prerequisites() {
     log_info "AgentFS mount not found at $AGENTFS_MOUNT (continuing; mountless mode)"
   fi
 
-  if [[ $AGENTFS_MOUNT_AVAILABLE -eq 1 && ! -f "$AGENTFS_CONTROL" ]]; then
-    AGENTFS_MOUNT_AVAILABLE=0
-    log_info "AgentFS control file not found at $AGENTFS_CONTROL (continuing; mountless mode)"
+  if [[ $AGENTFS_MOUNT_AVAILABLE -eq 1 ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      if ! python3 - "$AGENTFS_CONTROL" <<'PY' >/dev/null 2>&1; then
+import sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    f.read(0)
+PY
+        AGENTFS_MOUNT_AVAILABLE=0
+        log_info "AgentFS control file not accessible at $AGENTFS_CONTROL (continuing; mountless mode)"
+      fi
+    elif [[ ! -f "$AGENTFS_CONTROL" ]]; then
+      AGENTFS_MOUNT_AVAILABLE=0
+      log_info "AgentFS control file not found at $AGENTFS_CONTROL (continuing; mountless mode)"
+    fi
   fi
 
   if [[ -S "$AGENTFS_SOCKET" ]]; then
@@ -409,17 +421,36 @@ check_prerequisites() {
     log_info "AgentFS supervisor socket not found at $AGENTFS_SOCKET (will rely on provider auto-discovery)"
   fi
 
-  # If we're running with the AgentFS snapshot provider, try to ensure FUSE is mounted.
-  # This keeps the external harness tests robust even when other tests unmount FUSE.
-  local wants_agentfs=0
-  for p in "${SANDBOX_PROVIDERS[@]}"; do
-    if [[ "$p" == "agentfs" ]]; then
-      wants_agentfs=1
-      break
+  # Best-effort auto-mount on Linux when the daemon is reachable but the mount/control file
+  # is missing. This keeps `cargo test` workflows green on developer machines without
+  # requiring a manual pre-step.
+  if [[ "$(uname -s)" == "Linux" && $AGENTFS_MOUNT_AVAILABLE -eq 0 && $AGENTFS_SOCKET_LIVE -eq 1 ]]; then
+    local daemonctl="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
+    local mount_log="$LOG_DIR/auto-mount.log"
+
+    if [[ -x "$daemonctl" ]] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+      log_info "Attempting to mount AgentFS FUSE via daemonctl (logs: $mount_log)"
+      if sudo "$daemonctl" --socket-path "$AGENTFS_SOCKET" fuse mount \
+        --mount-point "$AGENTFS_MOUNT" \
+        --backstore in-memory \
+        >"$mount_log" 2>&1; then
+        # Re-check control file accessibility after mount.
+        if command -v python3 >/dev/null 2>&1; then
+          if python3 - "$AGENTFS_CONTROL" <<'PY' >/dev/null 2>&1; then
+import sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    f.read(0)
+PY
+            AGENTFS_MOUNT_AVAILABLE=1
+          fi
+        elif [[ -f "$AGENTFS_CONTROL" ]]; then
+          AGENTFS_MOUNT_AVAILABLE=1
+        fi
+      else
+        log_warn "Auto-mount failed; continuing in mountless mode"
+      fi
     fi
-  done
-  if [[ $wants_agentfs -eq 1 ]]; then
-    ensure_agentfs_fuse_mount "check_prerequisites" || true
   fi
 
   log_pass "Binary check satisfied"
@@ -581,7 +612,17 @@ restart_agentfs_daemon() {
   # Wait for control file to reappear
   local deadline=$((SECONDS + 30))
   while [[ $SECONDS -lt $deadline ]]; do
-    if [[ -f "$AGENTFS_CONTROL" ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      if python3 - "$AGENTFS_CONTROL" <<'PY' >/dev/null 2>&1; then
+import sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    f.read(0)
+PY
+        log_info "AgentFS control file detected after restart"
+        return 0
+      fi
+    elif [[ -f "$AGENTFS_CONTROL" ]]; then
       log_info "AgentFS control file detected after restart"
       return 0
     fi

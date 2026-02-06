@@ -10,9 +10,7 @@ use anyhow::Result;
 use clap::Parser;
 #[cfg(unix)]
 use ssz::{Decode, Encode};
-#[cfg(unix)]
-use std::path::PathBuf;
-#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
@@ -75,25 +73,25 @@ async fn main() -> Result<()> {
     let log_level = logging.log_level.unwrap_or(CliLogLevel::Info);
     let log_level_str = log_level.to_string();
     let should_log_to_file = logging.log_file.is_some() || logging.log_dir.is_some();
-
-    // Determine the log directory for agentfs-daemon (reuse the same logic)
-    let log_dir_for_agentfs = get_log_directory();
+    let (log_dir_for_agentfs, daemon_log_path) = resolve_daemon_logging_paths(&logging);
 
     if should_log_to_file {
         let level = log_level.into();
-
-        // Create component-specific log path in user's home directory (even when running as root)
-        let mut log_path = log_dir_for_agentfs.clone();
-        log_path.push("ah-fs-snapshots-daemon.log");
 
         ah_logging::init_to_file(
             "ah-fs-snapshots-daemon",
             level,
             ah_logging::LogFormat::Json,
-            &log_path,
+            &daemon_log_path,
             Some(0o644),
         )?;
-        info!(operation = "logging_init", log_level = %log_level_str, log_format = "json", log_destination = %log_path.display(), "Logging initialized to file");
+        info!(
+            operation = "logging_init",
+            log_level = %log_level_str,
+            log_format = "json",
+            log_destination = %daemon_log_path.display(),
+            "Logging initialized to file"
+        );
     } else {
         logging.init_with_default_level("ah-fs-snapshots-daemon", false, CliLogLevel::Info)?;
     }
@@ -135,13 +133,26 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn main() -> Result<()> {
-    eprintln!("ah-fs-snapshots-daemon is only supported on Unix platforms.");
-    Ok(())
+fn resolve_daemon_logging_paths(logging: &ah_logging::CliLoggingArgs) -> (PathBuf, PathBuf) {
+    let log_dir = logging
+        .log_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(get_log_directory);
+
+    let daemon_log_path = match logging.log_file.as_deref() {
+        Some(path) if Path::new(path).is_absolute() => PathBuf::from(path),
+        Some(path) => log_dir.join(path),
+        None => log_dir.join("ah-fs-snapshots-daemon.log"),
+    };
+
+    if let Some(parent) = daemon_log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    (log_dir, daemon_log_path)
 }
 
-#[cfg(unix)]
 async fn run_socket_mode(socket_path: PathBuf, state: Arc<DaemonState>) -> Result<()> {
     debug!(operation = "server_init", socket_path = %socket_path.display(), "Initializing daemon server");
     let mut server = DaemonServer::new(socket_path.clone(), state)?;

@@ -15,6 +15,40 @@ else
   RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 fi
 
+is_mount_point_mounted() {
+  local mount_point="$1"
+  grep -Fq " $mount_point " /proc/self/mountinfo 2>/dev/null
+}
+
+prepare_mount_point_for_mount() {
+  local mount_point="$1"
+
+  if is_mount_point_mounted "$mount_point"; then
+    echo "Detected existing mount at $mount_point; attempting to unmount stale mount..."
+    sudo fusermount -u "$mount_point" >/dev/null 2>&1 || sudo umount "$mount_point" >/dev/null 2>&1 || true
+  fi
+
+  if is_mount_point_mounted "$mount_point"; then
+    echo "Mount point $mount_point is already mounted and could not be unmounted"
+    return 1
+  fi
+
+  if [ -d "$mount_point" ] && find "$mount_point" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+    local backup="${mount_point}.stale.$(date +%Y%m%d-%H%M%S)"
+    echo "Mount point $mount_point is non-empty; moving existing contents to $backup"
+    mkdir -p "$backup"
+    while IFS= read -r -d '' entry; do
+      if ! mv "$entry" "$backup/" 2>/dev/null; then
+        sudo mv "$entry" "$backup/"
+      fi
+    done < <(find "$mount_point" -mindepth 1 -maxdepth 1 -print0)
+  fi
+
+  return 0
+}
+
+SOCKET_DIR="$RUNTIME_BASE/agentfsd"
+SOCKET_PATH="$SOCKET_DIR/ah-fs-snapshots-daemon"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -26,7 +60,11 @@ DAEMON_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemon"
 CLI_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
 HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$REPO_ROOT/target/release/agentfs-fuse-host}"
 INTERPOSE_DAEMON_BIN="${AGENTFS_INTERPOSE_DAEMON_BIN:-$REPO_ROOT/target/release/agentfs-daemon}"
-LOG_DIR="$HOME/Library/Logs/agent-harbor"
+if [ "$OS_NAME" = "Darwin" ]; then
+  LOG_DIR="$HOME/Library/Logs/agent-harbor"
+else
+  LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harbor"
+fi
 RUNTIME_INTERPOSE_DIR="${AGENTFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentfs-interpose}"
 
 mkdir -p "$LOG_DIR"
@@ -127,9 +165,12 @@ fi
 RUNTIME_INTERPOSE_DIR="${AGENTFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentfs-interpose}"
 
 mkdir -p "$(dirname "$MOUNT_POINT")" "$RUNTIME_INTERPOSE_DIR"
-ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER:-1}"
+# `allow_other` requires `user_allow_other` in `/etc/fuse.conf` on many Linux systems.
+# Default to single-user mounts unless explicitly requested.
+ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER:-0}"
 ALLOW_ROOT="${AGENTFS_FUSE_ALLOW_ROOT:-0}"
-AUTO_UNMOUNT="${AGENTFS_FUSE_AUTO_UNMOUNT:-1}"
+# Auto-unmount can also be restricted when mounting without `allow_other`/`allow_root`.
+AUTO_UNMOUNT="${AGENTFS_FUSE_AUTO_UNMOUNT:-0}"
 WRITEBACK="${AGENTFS_FUSE_WRITEBACK_CACHE:-0}"
 BACKSTORE="${AGENTFS_FUSE_BACKSTORE:-in-memory}"
 HOSTFS_ROOT="${AGENTFS_FUSE_HOSTFS_ROOT:-$REPO_ROOT/tmp/agentfs-hostfs}"
@@ -137,6 +178,10 @@ RAMDISK_MB="${AGENTFS_FUSE_RAMDISK_MB:-2048}"
 
 if [ "$AUTOMOUNT" = "1" ]; then
   if [ "$OS_NAME" = "Linux" ]; then
+    if ! prepare_mount_point_for_mount "$MOUNT_POINT"; then
+      echo "Failed to prepare mount point $MOUNT_POINT for AgentFS FUSE"
+      exit 1
+    fi
     [ "$BACKSTORE" = "hostfs" ] && mkdir -p "$HOSTFS_ROOT"
     echo "Requesting AgentFS FUSE mount at $MOUNT_POINT via daemonctl (sudo)..."
     MOUNT_CMD=("$CLI_BIN" --socket-path "$SOCKET_PATH" fuse mount --mount-point "$MOUNT_POINT")

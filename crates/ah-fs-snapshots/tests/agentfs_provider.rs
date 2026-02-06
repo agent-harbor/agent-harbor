@@ -97,21 +97,9 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
         return Ok(());
     }
 
-    // Don't assume the daemon auto-mounted FUSE. Only mount if the control file is missing so we
-    // don't disrupt other AgentFS tests running in parallel.
-    let control_path = harness.mount_point().join(".agentfs").join("control");
-    if !control_path.exists() {
-        if let Err(err) = harness.ensure_mounted(&agentfs::BackstoreSpec::InMemory) {
-            info!("Skipping AgentFS FUSE provider test: failed to mount FUSE ({err})");
-            return Ok(());
-        }
-        if !control_path.exists() {
-            info!(
-                "Skipping AgentFS FUSE provider test: control file still missing at {}",
-                control_path.display()
-            );
-            return Ok(());
-        }
+    if let Err(err) = harness.ensure_mounted(&agentfs::BackstoreSpec::InMemory) {
+        info!("Skipping AgentFS FUSE provider test: failed to mount AgentFS FUSE ({err})");
+        return Ok(());
     }
 
     let repo = match harness.prepare_repo("agentfs-provider-smoke-fuse") {
