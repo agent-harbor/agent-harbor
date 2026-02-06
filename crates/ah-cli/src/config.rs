@@ -311,6 +311,8 @@ mod tests {
                 output_format: Some("text".to_string()),
                 agent_ui_style: Some("native".to_string()),
                 record_output: Some(false),
+                task_executor: None,
+                nodejs_interpreter: None,
             },
             logging: LoggingConfig {
                 level: Some(CliLogLevel::Debug),

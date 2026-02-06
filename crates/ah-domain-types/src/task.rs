@@ -559,3 +559,268 @@ impl TaskExecution {
         }
     }
 }
+
+// =============================================================================
+// Task Executor Types
+// =============================================================================
+// These types control how tasks are executed - either natively (direct agent
+// execution) or via the Agent Harbor orchestration layer (long-horizon loop driver).
+
+/// Default task executor string value ("native")
+pub const DEFAULT_TASK_EXECUTOR_STR: &str = "native";
+
+/// Default Node.js interpreter string value ("auto")
+pub const DEFAULT_NODEJS_INTERPRETER_STR: &str = "auto";
+
+/// Task executor engine selection
+///
+/// Controls how agent tasks are executed:
+/// - `native`: Direct agent execution (current behavior, default for CLI/TUI)
+/// - `agent-harbor`: Orchestrated execution via Start-Up Agent and loop driver (default for GUI)
+///
+/// When using the `agent-harbor` executor, the TypeScript loop driver coordinates
+/// task execution with planning, implementation, and review phases.
+///
+/// Example usage:
+/// - `ah agent start --task-executor native --prompt "Fix the bug"` for direct execution
+/// - `ah agent start --task-executor agent-harbor --prompt "Implement feature"` for orchestrated execution
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(ValueEnum))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskExecutorEngine {
+    /// Direct agent execution (default for CLI/TUI).
+    /// The agent runs with its native behavior, executing commands and editing files directly.
+    #[default]
+    Native,
+    /// Orchestrated execution via Agent Harbor's long-horizon loop driver.
+    /// Uses a Start-Up Agent for planning and coordinates implementation/review cycles.
+    /// Default for GUI applications.
+    #[cfg_attr(feature = "clap", clap(name = "agent-harbor", alias = "ah"))]
+    AgentHarbor,
+}
+
+impl std::fmt::Display for TaskExecutorEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaskExecutorEngine::Native => write!(f, "native"),
+            TaskExecutorEngine::AgentHarbor => write!(f, "agent-harbor"),
+        }
+    }
+}
+
+impl std::str::FromStr for TaskExecutorEngine {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().replace(' ', "-").as_str() {
+            "native" => Ok(TaskExecutorEngine::Native),
+            "agent-harbor" | "ah" => Ok(TaskExecutorEngine::AgentHarbor),
+            _ => Err(format!(
+                "Unknown task executor: {}. Expected 'native', 'agent-harbor', or 'ah'",
+                s
+            )),
+        }
+    }
+}
+
+impl TaskExecutorEngine {
+    /// Returns the default task executor as a string
+    pub const fn default_str() -> &'static str {
+        DEFAULT_TASK_EXECUTOR_STR
+    }
+
+    /// Returns a human-readable display name for UI purposes
+    pub const fn display_name(&self) -> &'static str {
+        match self {
+            TaskExecutorEngine::Native => "Native",
+            TaskExecutorEngine::AgentHarbor => "Agent Harbor",
+        }
+    }
+
+    /// Check if this executor uses the orchestrated loop driver
+    pub const fn uses_loop_driver(&self) -> bool {
+        matches!(self, TaskExecutorEngine::AgentHarbor)
+    }
+}
+
+/// Node.js interpreter selection for the TypeScript loop driver
+///
+/// When using the `agent-harbor` task executor, a Node.js runtime is required
+/// to execute the TypeScript loop driver. This enum controls which interpreter
+/// is used:
+///
+/// - `auto`: Automatically detect the best available interpreter (Electron > node)
+/// - `electron`: Use the Electron binary bundled with the GUI application
+/// - Custom path: Use a specific Node.js executable at the given path
+///
+/// The Electron interpreter is preferred when available because it:
+/// 1. Is guaranteed to be present in GUI installations
+/// 2. Provides consistent behavior across platforms
+/// 3. Avoids requiring users to install Node.js separately
+///
+/// Example usage:
+/// - `--nodejs-interpreter auto` (default, auto-detect)
+/// - `--nodejs-interpreter electron` (force Electron)
+/// - `--nodejs-interpreter /usr/local/bin/node` (custom path)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum NodejsInterpreter {
+    /// Automatically detect the best available interpreter.
+    /// Prefers Electron when available, falls back to system node.
+    #[default]
+    Auto,
+    /// Use the Electron binary bundled with the GUI application.
+    /// Sets ELECTRON_RUN_AS_NODE=1 environment variable.
+    Electron,
+    /// Use a specific Node.js executable at the given path.
+    /// The path must be absolute and the executable must exist.
+    #[serde(untagged)]
+    Path(std::path::PathBuf),
+}
+
+impl std::fmt::Display for NodejsInterpreter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NodejsInterpreter::Auto => write!(f, "auto"),
+            NodejsInterpreter::Electron => write!(f, "electron"),
+            NodejsInterpreter::Path(path) => write!(f, "{}", path.display()),
+        }
+    }
+}
+
+impl std::str::FromStr for NodejsInterpreter {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "auto" => Ok(NodejsInterpreter::Auto),
+            "electron" => Ok(NodejsInterpreter::Electron),
+            _ => {
+                // Treat as a path
+                let path = std::path::PathBuf::from(s);
+                Ok(NodejsInterpreter::Path(path))
+            }
+        }
+    }
+}
+
+impl NodejsInterpreter {
+    /// Returns the default interpreter as a string
+    pub const fn default_str() -> &'static str {
+        DEFAULT_NODEJS_INTERPRETER_STR
+    }
+
+    /// Check if this is the auto-detection mode
+    pub const fn is_auto(&self) -> bool {
+        matches!(self, NodejsInterpreter::Auto)
+    }
+
+    /// Check if this uses the Electron interpreter
+    pub const fn is_electron(&self) -> bool {
+        matches!(self, NodejsInterpreter::Electron)
+    }
+
+    /// Check if this is a custom path
+    pub fn is_path(&self) -> bool {
+        matches!(self, NodejsInterpreter::Path(_))
+    }
+
+    /// Get the path if this is a custom path interpreter
+    pub fn as_path(&self) -> Option<&std::path::Path> {
+        match self {
+            NodejsInterpreter::Path(path) => Some(path),
+            _ => None,
+        }
+    }
+}
+
+/// Task executor configuration combining executor engine and Node.js interpreter
+///
+/// This struct combines the executor selection with interpreter settings:
+/// - `task_executor`: The execution engine (native vs agent-harbor)
+/// - `nodejs_interpreter`: Node.js interpreter for the loop driver
+///
+/// The `nodejs_interpreter` setting is only relevant when `task_executor` is
+/// set to `agent-harbor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct TaskExecutorConfig {
+    /// Task execution engine selection
+    #[serde(rename = "task-executor", default)]
+    pub task_executor: TaskExecutorEngine,
+    /// Node.js interpreter for the loop driver (only relevant for agent-harbor executor)
+    #[serde(rename = "nodejs-interpreter", default)]
+    pub nodejs_interpreter: NodejsInterpreter,
+}
+
+impl TaskExecutorConfig {
+    /// Create a new configuration with defaults
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a configuration for native execution
+    pub fn native() -> Self {
+        Self {
+            task_executor: TaskExecutorEngine::Native,
+            nodejs_interpreter: NodejsInterpreter::Auto,
+        }
+    }
+
+    /// Create a configuration for agent-harbor execution with auto interpreter
+    pub fn agent_harbor() -> Self {
+        Self {
+            task_executor: TaskExecutorEngine::AgentHarbor,
+            nodejs_interpreter: NodejsInterpreter::Auto,
+        }
+    }
+
+    /// Create a configuration for agent-harbor execution with Electron interpreter
+    pub fn agent_harbor_with_electron() -> Self {
+        Self {
+            task_executor: TaskExecutorEngine::AgentHarbor,
+            nodejs_interpreter: NodejsInterpreter::Electron,
+        }
+    }
+
+    /// Check if the Node.js interpreter setting is relevant for this configuration
+    pub fn nodejs_interpreter_is_relevant(&self) -> bool {
+        self.task_executor.uses_loop_driver()
+    }
+
+    /// Validate the configuration and return any warnings
+    pub fn validate(&self) -> Result<Vec<String>, String> {
+        let mut warnings = Vec::new();
+
+        // Warn if nodejs_interpreter is explicitly set but task_executor is native
+        if self.task_executor == TaskExecutorEngine::Native
+            && self.nodejs_interpreter != NodejsInterpreter::Auto
+        {
+            warnings.push(format!(
+                "The --nodejs-interpreter setting ({}) is ignored when --task-executor is 'native'. \
+                 It only applies when using the 'agent-harbor' executor.",
+                self.nodejs_interpreter
+            ));
+        }
+
+        // Validate that custom path exists (if specified)
+        if let NodejsInterpreter::Path(path) = &self.nodejs_interpreter {
+            if !path.exists() {
+                return Err(format!(
+                    "The specified Node.js interpreter path does not exist: {}",
+                    path.display()
+                ));
+            }
+            if !path.is_file() {
+                return Err(format!(
+                    "The specified Node.js interpreter path is not a file: {}",
+                    path.display()
+                ));
+            }
+        }
+
+        Ok(warnings)
+    }
+}
