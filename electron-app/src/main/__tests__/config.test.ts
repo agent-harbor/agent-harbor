@@ -11,6 +11,9 @@
  * - Configuration reset restores defaults
  *
  * Note: These tests use a mock electron-store to avoid file system side effects.
+ *
+ * Note: Port configuration has been removed. Port discovery is now handled
+ * entirely by `ah webui` which writes the chosen port to a PID file.
  */
 
 import { test, expect } from '@playwright/test';
@@ -36,7 +39,7 @@ class MockStore<T extends object> {
   get<K extends keyof T>(key: K, defaultValue?: T[K]): T[K];
   get(key: string, defaultValue?: unknown): unknown;
   get(key: string, defaultValue?: unknown): unknown {
-    // Handle dot-notation keys like 'webui.port'
+    // Handle dot-notation keys like 'webui.startupTimeout'
     const keys = key.split('.');
     let value: unknown = this.data;
 
@@ -54,7 +57,7 @@ class MockStore<T extends object> {
   set<K extends keyof T>(key: K, value: T[K]): void;
   set(key: string, value: unknown): void;
   set(key: string, value: unknown): void {
-    // Handle dot-notation keys like 'webui.port'
+    // Handle dot-notation keys like 'webui.startupTimeout'
     const keys = key.split('.');
     let target: Record<string, unknown> = this.data as Record<string, unknown>;
 
@@ -109,10 +112,12 @@ class MockStore<T extends object> {
 /**
  * Test harness that simulates the config.ts module behavior.
  * This mirrors the logic from config.ts but uses MockStore for isolation.
+ *
+ * Note: Port configuration has been removed as port discovery is now
+ * handled by `ah webui` via PID file.
  */
 interface WebuiConfig {
   autoStart: boolean;
-  port: number | null;
   startupTimeout: number;
   restartOnCrash: boolean;
   maxRestartAttempts: number;
@@ -124,7 +129,6 @@ interface AppConfig {
 
 const DEFAULT_WEBUI_CONFIG: WebuiConfig = {
   autoStart: true,
-  port: null,
   startupTimeout: 10000,
   restartOnCrash: true,
   maxRestartAttempts: 3,
@@ -202,10 +206,6 @@ test.describe('WebUI Configuration Module', () => {
       expect(harness.getWebuiConfigValue('autoStart')).toBe(true);
     });
 
-    test('should have correct default for port (null)', () => {
-      expect(harness.getWebuiConfigValue('port')).toBeNull();
-    });
-
     test('should have correct default for startupTimeout (10000)', () => {
       expect(harness.getWebuiConfigValue('startupTimeout')).toBe(10000);
     });
@@ -222,7 +222,6 @@ test.describe('WebUI Configuration Module', () => {
       const config = harness.getWebuiConfig();
       expect(config).toEqual({
         autoStart: true,
-        port: null,
         startupTimeout: 10000,
         restartOnCrash: true,
         maxRestartAttempts: 3,
@@ -232,7 +231,6 @@ test.describe('WebUI Configuration Module', () => {
     test('default values should match Agent-Harbor-GUI.md spec', () => {
       // These are the exact values from the spec
       expect(DEFAULT_WEBUI_CONFIG.autoStart).toBe(true);
-      expect(DEFAULT_WEBUI_CONFIG.port).toBeNull(); // null = random
       expect(DEFAULT_WEBUI_CONFIG.startupTimeout).toBe(10000); // 10 seconds
       expect(DEFAULT_WEBUI_CONFIG.restartOnCrash).toBe(true);
       expect(DEFAULT_WEBUI_CONFIG.maxRestartAttempts).toBe(3);
@@ -243,19 +241,6 @@ test.describe('WebUI Configuration Module', () => {
     test('should persist autoStart = false', () => {
       harness.setWebuiConfigValue('autoStart', false);
       expect(harness.getWebuiConfigValue('autoStart')).toBe(false);
-    });
-
-    test('should persist port = 3000 (fixed port)', () => {
-      harness.setWebuiConfigValue('port', 3000);
-      expect(harness.getWebuiConfigValue('port')).toBe(3000);
-    });
-
-    test('should persist port = null (random port)', () => {
-      harness.setWebuiConfigValue('port', 8080);
-      expect(harness.getWebuiConfigValue('port')).toBe(8080);
-
-      harness.setWebuiConfigValue('port', null);
-      expect(harness.getWebuiConfigValue('port')).toBeNull();
     });
 
     test('should persist startupTimeout = 5000', () => {
@@ -284,11 +269,10 @@ test.describe('WebUI Configuration Module', () => {
     });
 
     test('setting one value should not affect others', () => {
-      harness.setWebuiConfigValue('port', 8080);
+      harness.setWebuiConfigValue('startupTimeout', 20000);
 
       // Other values should still be defaults
       expect(harness.getWebuiConfigValue('autoStart')).toBe(true);
-      expect(harness.getWebuiConfigValue('startupTimeout')).toBe(10000);
       expect(harness.getWebuiConfigValue('restartOnCrash')).toBe(true);
       expect(harness.getWebuiConfigValue('maxRestartAttempts')).toBe(3);
     });
@@ -298,12 +282,10 @@ test.describe('WebUI Configuration Module', () => {
     test('should persist multiple values at once', () => {
       harness.setWebuiConfig({
         autoStart: false,
-        port: 8080,
         maxRestartAttempts: 5,
       });
 
       expect(harness.getWebuiConfigValue('autoStart')).toBe(false);
-      expect(harness.getWebuiConfigValue('port')).toBe(8080);
       expect(harness.getWebuiConfigValue('maxRestartAttempts')).toBe(5);
 
       // Unchanged values should remain
@@ -313,14 +295,12 @@ test.describe('WebUI Configuration Module', () => {
 
     test('getWebuiConfig should return merged config', () => {
       harness.setWebuiConfig({
-        port: 3001,
         restartOnCrash: false,
       });
 
       const config = harness.getWebuiConfig();
       expect(config).toEqual({
         autoStart: true,
-        port: 3001,
         startupTimeout: 10000,
         restartOnCrash: false,
         maxRestartAttempts: 3,
@@ -333,7 +313,6 @@ test.describe('WebUI Configuration Module', () => {
       // Set some custom values
       harness.setWebuiConfig({
         autoStart: false,
-        port: 8080,
         startupTimeout: 5000,
         restartOnCrash: false,
         maxRestartAttempts: 10,
@@ -341,7 +320,7 @@ test.describe('WebUI Configuration Module', () => {
 
       // Verify they're set
       expect(harness.getWebuiConfigValue('autoStart')).toBe(false);
-      expect(harness.getWebuiConfigValue('port')).toBe(8080);
+      expect(harness.getWebuiConfigValue('startupTimeout')).toBe(5000);
 
       // Reset
       harness.resetWebuiConfig();
@@ -369,9 +348,9 @@ test.describe('WebUI Configuration Module', () => {
 
   test.describe('Edge cases', () => {
     test('should handle setting same value twice', () => {
-      harness.setWebuiConfigValue('port', 3000);
-      harness.setWebuiConfigValue('port', 3000);
-      expect(harness.getWebuiConfigValue('port')).toBe(3000);
+      harness.setWebuiConfigValue('startupTimeout', 3000);
+      harness.setWebuiConfigValue('startupTimeout', 3000);
+      expect(harness.getWebuiConfigValue('startupTimeout')).toBe(3000);
     });
 
     test('should handle toggling boolean values', () => {
@@ -388,15 +367,6 @@ test.describe('WebUI Configuration Module', () => {
       harness.setWebuiConfigValue('startupTimeout', 600000); // 10 minutes
       expect(harness.getWebuiConfigValue('startupTimeout')).toBe(600000);
     });
-
-    test('should handle ephemeral port range', () => {
-      // Test ports in the ephemeral range (49152-65535) as per spec
-      harness.setWebuiConfigValue('port', 49152);
-      expect(harness.getWebuiConfigValue('port')).toBe(49152);
-
-      harness.setWebuiConfigValue('port', 65535);
-      expect(harness.getWebuiConfigValue('port')).toBe(65535);
-    });
   });
 });
 
@@ -408,6 +378,9 @@ test.describe('WebUI Subprocess Config Integration', () => {
   /**
    * Test harness that simulates how ah-webui-subprocess.ts uses config values.
    * This tests the interaction between config and subprocess behavior.
+   *
+   * Note: Port allocation is no longer tested here as it's handled by `ah webui`
+   * and communicated via PID file.
    */
   class SubprocessConfigHarness {
     private config: WebuiConfig;
@@ -431,22 +404,6 @@ test.describe('WebUI Subprocess Config Integration', () => {
       return this.config.startupTimeout;
     }
 
-    getConfiguredPort(): number | null {
-      return this.config.port;
-    }
-
-    /**
-     * Simulate the port allocation logic
-     */
-    async allocatePort(): Promise<number> {
-      const configuredPort = this.getConfiguredPort();
-      if (configuredPort !== null) {
-        return configuredPort;
-      }
-      // Simulate random port allocation
-      return 49152 + Math.floor(Math.random() * (65535 - 49152));
-    }
-
     /**
      * Simulate the crash handling logic
      */
@@ -457,21 +414,6 @@ test.describe('WebUI Subprocess Config Integration', () => {
       return restartCount < this.getMaxRestartAttempts();
     }
   }
-
-  test.describe('Fixed port configuration', () => {
-    test('should use configured port when set', async () => {
-      const harness = new SubprocessConfigHarness({ port: 8080 });
-      const port = await harness.allocatePort();
-      expect(port).toBe(8080);
-    });
-
-    test('should allocate random port when port is null', async () => {
-      const harness = new SubprocessConfigHarness({ port: null });
-      const port = await harness.allocatePort();
-      expect(port).toBeGreaterThanOrEqual(49152);
-      expect(port).toBeLessThanOrEqual(65535);
-    });
-  });
 
   test.describe('Startup timeout configuration', () => {
     test('should use default timeout (10000ms)', () => {
@@ -541,25 +483,13 @@ test.describe('WebUI Subprocess Config Integration', () => {
       expect(harness.shouldAutoRestart(0)).toBe(false);
     });
 
-    test('fixed port with custom timeout', () => {
+    test('all custom values', () => {
       const harness = new SubprocessConfigHarness({
-        port: 3000,
-        startupTimeout: 5000,
-      });
-      expect(harness.getConfiguredPort()).toBe(3000);
-      expect(harness.getStartupTimeout()).toBe(5000);
-    });
-
-    test('all custom values', async () => {
-      const harness = new SubprocessConfigHarness({
-        port: 9999,
         startupTimeout: 60000,
         restartOnCrash: false,
         maxRestartAttempts: 10,
       });
 
-      const port = await harness.allocatePort();
-      expect(port).toBe(9999);
       expect(harness.getStartupTimeout()).toBe(60000);
       expect(harness.shouldAutoRestart(0)).toBe(false);
       expect(harness.getMaxRestartAttempts()).toBe(10);
@@ -575,46 +505,22 @@ test.describe('Configuration Type Safety', () => {
   test('WebuiConfig interface has all required fields', () => {
     const config: WebuiConfig = {
       autoStart: true,
-      port: null,
       startupTimeout: 10000,
       restartOnCrash: true,
       maxRestartAttempts: 3,
     };
 
     // TypeScript compile-time check: all fields must be present
-    expect(Object.keys(config)).toHaveLength(5);
+    expect(Object.keys(config)).toHaveLength(4);
     expect(config).toHaveProperty('autoStart');
-    expect(config).toHaveProperty('port');
     expect(config).toHaveProperty('startupTimeout');
     expect(config).toHaveProperty('restartOnCrash');
     expect(config).toHaveProperty('maxRestartAttempts');
   });
 
-  test('port can be number or null', () => {
-    const configWithPort: WebuiConfig = {
-      autoStart: true,
-      port: 3000,
-      startupTimeout: 10000,
-      restartOnCrash: true,
-      maxRestartAttempts: 3,
-    };
-
-    const configWithNullPort: WebuiConfig = {
-      autoStart: true,
-      port: null,
-      startupTimeout: 10000,
-      restartOnCrash: true,
-      maxRestartAttempts: 3,
-    };
-
-    expect(typeof configWithPort.port).toBe('number');
-    expect(configWithNullPort.port).toBeNull();
-  });
-
   test('boolean fields accept only boolean values', () => {
     const config: WebuiConfig = {
       autoStart: false,
-      port: null,
       startupTimeout: 10000,
       restartOnCrash: false,
       maxRestartAttempts: 3,
@@ -627,7 +533,6 @@ test.describe('Configuration Type Safety', () => {
   test('numeric fields accept only number values', () => {
     const config: WebuiConfig = {
       autoStart: true,
-      port: 8080,
       startupTimeout: 5000,
       restartOnCrash: true,
       maxRestartAttempts: 10,
@@ -635,6 +540,5 @@ test.describe('Configuration Type Safety', () => {
 
     expect(typeof config.startupTimeout).toBe('number');
     expect(typeof config.maxRestartAttempts).toBe('number');
-    expect(typeof config.port).toBe('number');
   });
 });

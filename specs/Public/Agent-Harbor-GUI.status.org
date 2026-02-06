@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones complete; add manual testing documentation for OS-level integration
+  :next_steps: Implement M8 PID file and dynamic port discovery
   :last_updated: 2026-02-06
-  :current_milestone: M7
+  :current_milestone: M8
   :END:
 
 * Introduction
@@ -247,6 +247,68 @@
 *** Key Source Files
     - electron-app/src/main/shortcuts.ts - Shortcut registration
     - electron-app/src/main/config.ts - Shortcut configuration
+
+** M8: PID File and Dynamic Port Discovery
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [ ] ah webui: Dynamic port discovery starting from default port (3001)
+    - [ ] ah webui: Write PID file with PID, port, host, and timestamp
+    - [ ] ah webui: Clean up PID file on graceful shutdown
+    - [ ] Electron: Check for existing ah webui via PID file before spawning
+    - [ ] Electron: Reuse existing server if PID file valid and process alive
+    - [ ] Electron: Wait for PID file when spawning new process
+    - [ ] Electron: Track whether we spawned the process (for shutdown behavior)
+
+*** Verification
+    - test_name: should find available port starting from default
+      file: crates/ah-cli/src/webui.rs (unit tests)
+      description: Verifies port discovery increments until free port found
+      status: pending
+
+    - test_name: should write PID file after binding
+      file: crates/ah-cli/src/webui.rs (unit tests)
+      description: Verifies PID file is created with correct format
+      status: pending
+
+    - test_name: should clean up PID file on shutdown
+      file: crates/ah-cli/src/webui.rs (unit tests)
+      description: Verifies PID file removed on SIGTERM/SIGINT
+      status: pending
+
+    - test_name: should reuse existing server if PID file valid
+      file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
+      description: Verifies Electron reuses existing server
+      status: pending
+
+    - test_name: should spawn new server if no PID file exists
+      file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
+      description: Verifies Electron spawns when no server running
+      status: pending
+
+    - test_name: should detect stale PID file
+      file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
+      description: Verifies stale PID file (dead process) triggers new spawn
+      status: pending
+
+*** Implementation Details
+    PID file approach enables process sharing between multiple clients (Electron,
+    CLI, browser). The ah webui command handles port discovery and writes the PID
+    file. Electron checks PID file first before spawning.
+
+    PID file location:
+    - macOS: ~/Library/Application Support/agent-harbor/webui.pid
+    - Linux: ~/.local/share/agent-harbor/webui.pid
+    - Windows: %APPDATA%/agent-harbor/webui.pid
+
+    PID file format (JSON):
+    {"pid": 12345, "port": 3001, "host": "127.0.0.1", "started_at": "2024-01-15T10:30:00Z"}
+
+*** Key Source Files
+    - crates/ah-cli/src/webui.rs - Port discovery and PID file management
+    - electron-app/src/main/ah-webui-subprocess.ts - PID file checking and process reuse
 
 * References
   - [[file:Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] - Full specification
