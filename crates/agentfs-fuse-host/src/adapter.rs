@@ -4952,10 +4952,10 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        let node_id = match self.node_id_from_inode(ino) {
-            Some(node_id) => node_id,
+        let old_path_bytes = match self.inode_to_path(ino) {
+            Some(p) => p,
             None => {
-                reply.error(EIO);
+                reply.error(ENOENT);
                 return;
             }
         };
@@ -4973,10 +4973,16 @@ impl fuser::Filesystem for AgentFsFuse {
         }
         new_path.extend_from_slice(newname.as_bytes());
 
-        let new_path_obj = self.path_from_bytes(&new_path);
         let client_pid = self.get_client_pid(req);
+        let old_path = self.path_from_bytes(old_path_bytes);
+        let new_path_obj = self.path_from_bytes(&new_path);
 
-        match self.core.link_node(&client_pid, node_id, new_path_obj) {
+        let result = match self.node_id_from_inode(ino) {
+            Some(node_id) => self.core.link_node(&client_pid, node_id, new_path_obj),
+            None => self.core.link(&client_pid, old_path, new_path_obj),
+        };
+
+        match result {
             Ok(()) => match self.core.getattr(&client_pid, new_path_obj) {
                 Ok(attr) => {
                     // Use record_hardlink_path instead of record_path_for_node to avoid
