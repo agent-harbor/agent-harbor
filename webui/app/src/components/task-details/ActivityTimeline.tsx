@@ -6,9 +6,24 @@
  *
  * This component displays the activity timeline using the ActivityTimelineVM
  * for state management. It provides virtual scrolling for performance,
- * fork point visualization, and auto-follow indicator functionality.
+ * fork point visualization, auto-follow indicator functionality, and
+ * comprehensive accessibility features.
  *
  * **M0.6 Implementation**: Core timeline component for task details view.
+ * **M13 Implementation**: Accessibility and performance enhancements.
+ *
+ * **Accessibility Features (WCAG 2.1 AA)**:
+ * - Full keyboard navigation (Arrow Up/Down, Home/End, Enter, Escape)
+ * - ARIA live region for new activity announcements
+ * - role="feed" with aria-busy for loading states
+ * - role="article" for each activity card
+ * - Reduced motion support via prefers-reduced-motion media query
+ * - Focus management with visible focus indicators
+ *
+ * **Performance Features**:
+ * - Virtual scrolling for large activity lists
+ * - Lazy loading of card content
+ * - Efficient DOM updates with SolidJS reactivity
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
@@ -18,7 +33,11 @@
  * - Borders: #1f2937 (gray-800)
  * - Text Primary: #ffffff
  * - Text Secondary: #d1d5db (gray-300)
- * - Animations: 0.2s for interactions
+ * - Animations: 0.2s for interactions (disabled when prefers-reduced-motion)
+ *
+ * **References**:
+ * - https://www.w3.org/WAI/ARIA/apg/patterns/feed/
+ * - https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Roles/feed_role
  */
 
 import {
@@ -34,6 +53,15 @@ import {
   useActivityTimeline,
   type SSEConnectionState,
 } from '~/hooks/useActivityTimeline';
+import {
+  useReducedMotion,
+  useFocusManagement,
+  useKeyboardNavigation,
+  useScreenReaderAnnouncements,
+  generateCardAriaLabel,
+  generateNewActivityAnnouncement,
+} from '~/hooks/useAccessibility';
+import { useVirtualScroll } from '~/hooks/useVirtualScroll';
 import type {
   ActivityTimelineVM,
   ActivityCard as ActivityCardType,
@@ -56,6 +84,10 @@ export interface ActivityTimelineProps {
   onEventSelect?: (eventId: string) => void;
   /** Optional class name for the container */
   class?: string;
+  /** Whether to enable virtual scrolling (default: true for large lists) */
+  enableVirtualScroll?: boolean;
+  /** Threshold for enabling virtual scrolling (default: 50 cards) */
+  virtualScrollThreshold?: number;
 }
 
 /**
@@ -80,7 +112,24 @@ export interface ActivityTimelineViewProps {
   onScroll: (scrollTop: number, scrollHeight: number, clientHeight: number) => void;
   /** Optional class name */
   class?: string;
+  /** Whether to enable virtual scrolling */
+  enableVirtualScroll?: boolean;
+  /** Threshold for enabling virtual scrolling */
+  virtualScrollThreshold?: number;
 }
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/** Default threshold for enabling virtual scrolling */
+const DEFAULT_VIRTUAL_SCROLL_THRESHOLD = 50;
+
+/** Estimated height of an activity card in pixels */
+const ESTIMATED_CARD_HEIGHT = 120;
+
+/** Number of cards to render beyond viewport for smooth scrolling */
+const VIRTUAL_SCROLL_OVERSCAN = 5;
 
 // =============================================================================
 // Helper Functions
@@ -99,6 +148,49 @@ function formatTimestamp(date: Date): string {
     minute: '2-digit',
     second: '2-digit',
   });
+}
+
+/**
+ * Gets a brief summary of a card's content for announcements.
+ *
+ * @param card - The activity card
+ * @returns Brief summary string
+ */
+function getCardSummary(card: ActivityCardType): string {
+  const content = card.content as Record<string, unknown>;
+
+  switch (card.type) {
+    case 'thought': {
+      const text = (content['text'] as string) ?? '';
+      // Truncate for announcement
+      return text.length > 50 ? `${text.slice(0, 50)}...` : text;
+    }
+    case 'ran': {
+      const command = (content['command'] as string) ?? '';
+      return command.length > 40 ? `${command.slice(0, 40)}...` : command;
+    }
+    case 'edited': {
+      const files = (content['files'] as Array<{ path: string }>) ?? [];
+      return files[0]?.path ?? 'file';
+    }
+    case 'read': {
+      const files = (content['files'] as Array<{ path: string }>) ?? [];
+      return files[0]?.path ?? 'file';
+    }
+    case 'deleted': {
+      const files = (content['files'] as Array<{ path: string }>) ?? [];
+      return files[0]?.path ?? 'file';
+    }
+    case 'user': {
+      const message = (content['message'] as string) ?? '';
+      return message.length > 50 ? `${message.slice(0, 50)}...` : message;
+    }
+    case 'completed': {
+      return (content['summary'] as string) ?? 'Task completed';
+    }
+    default:
+      return 'Activity';
+  }
 }
 
 /**
@@ -346,9 +438,88 @@ function renderCardContent(
  *
  * This component receives all state via props and renders the timeline UI
  * without any context reads or side effects.
+ *
+ * **Accessibility**: Implements the feed pattern as described in
+ * https://www.w3.org/WAI/ARIA/apg/patterns/feed/
  */
 export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Element {
-  let scrollContainerRef: HTMLDivElement | undefined;
+  // Scroll container ref
+  const [scrollContainerRef, setScrollContainerRef] = createSignal<HTMLElement>();
+
+  // Reduced motion preference
+  const { prefersReducedMotion } = useReducedMotion();
+
+  // Screen reader announcements
+  const {
+    announce,
+    currentAnnouncement,
+    currentPoliteness,
+  } = useScreenReaderAnnouncements({ politeness: 'polite' });
+
+  // Card count for focus management
+  const cardCount = createMemo(() => props.timeline.cards.length);
+
+  // Focus management for keyboard navigation
+  const focusManager = useFocusManagement({
+    itemCount: cardCount,
+    wrap: false, // Don't wrap at boundaries for better UX
+    initialIndex: -1,
+    onFocusChange: (index) => {
+      // Scroll to focused card
+      const cards = props.timeline.cards;
+      const card = cards[index];
+      if (card) {
+        const element = document.querySelector(`[data-card-id="${card.id}"]`);
+        element?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'nearest' });
+      }
+    },
+  });
+
+  // Keyboard navigation
+  const { handleKeyDown } = useKeyboardNavigation(
+    {
+      onNext: () => focusManager.focusNext(),
+      onPrevious: () => focusManager.focusPrevious(),
+      onFirst: () => focusManager.focusFirst(),
+      onLast: () => focusManager.focusLast(),
+      onSelect: () => {
+        // Expand/select the focused card
+        const index = focusManager.focusedIndex();
+        const cards = props.timeline.cards;
+        const card = cards[index];
+        if (card) {
+          props.onEventSelect?.(card.id);
+        }
+      },
+      onCancel: () => {
+        // Blur the timeline
+        focusManager.clearFocus();
+        scrollContainerRef()?.blur();
+      },
+    },
+    {
+      // Only use vertical navigation keys for feed pattern
+      nextKeys: ['ArrowDown', 'j'],
+      previousKeys: ['ArrowUp', 'k'],
+      firstKeys: ['Home'],
+      lastKeys: ['End'],
+      selectKeys: ['Enter', ' '],
+      cancelKeys: ['Escape'],
+    },
+  );
+
+  // Virtual scrolling (only enabled when card count exceeds threshold)
+  const virtualScrollThreshold = props.virtualScrollThreshold ?? DEFAULT_VIRTUAL_SCROLL_THRESHOLD;
+  const shouldVirtualScroll = createMemo(() => {
+    return props.enableVirtualScroll !== false && cardCount() > virtualScrollThreshold;
+  });
+
+  const virtualScroll = useVirtualScroll({
+    itemCount: cardCount,
+    estimatedItemHeight: ESTIMATED_CARD_HEIGHT,
+    overscan: VIRTUAL_SCROLL_OVERSCAN,
+    containerRef: scrollContainerRef,
+  });
 
   // Handle scroll events
   const handleScroll = (e: Event) => {
@@ -359,6 +530,41 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
   // Get dimmed card IDs from timeline
   const dimmedCardIds = createMemo(() => props.timeline.dimmedCardIds);
 
+  // Track previous card count for announcements
+  let previousCardCount = props.timeline.cards.length;
+
+  // Announce new cards when they appear
+  createEffect(() => {
+    const cards = props.timeline.cards;
+    const currentCount = cards.length;
+
+    if (currentCount > previousCardCount) {
+      // New card(s) added - announce the latest one
+      const newCard = cards[currentCount - 1];
+      if (newCard) {
+        const summary = getCardSummary(newCard);
+        const message = generateNewActivityAnnouncement(newCard.type, summary);
+        announce(message);
+      }
+    }
+
+    previousCardCount = currentCount;
+  });
+
+  // Get cards to render (all cards or visible range based on virtual scrolling)
+  const cardsToRender = createMemo(() => {
+    const cards = props.timeline.cards;
+    if (!shouldVirtualScroll()) {
+      return cards.map((card, index) => ({ card, index }));
+    }
+
+    // Use virtual scroll visible indices
+    return virtualScroll.visibleIndices().map((index) => ({
+      card: cards[index]!,
+      index,
+    }));
+  });
+
   return (
     <div
       class={`
@@ -366,8 +572,22 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         bg-gray-950 border border-gray-800 rounded-lg
         ${props.class ?? ''}
       `}
+      classList={{
+        'reduce-motion': prefersReducedMotion(),
+      }}
       data-testid="activity-timeline"
     >
+      {/* Screen reader live region for announcements */}
+      <div
+        role="status"
+        aria-live={currentPoliteness()}
+        aria-atomic="true"
+        class="sr-only"
+        data-testid="activity-timeline-announcer"
+      >
+        {currentAnnouncement()}
+      </div>
+
       {/* Connection status badge */}
       <Show when={props.connectionState === 'error' || props.connectionState === 'reconnecting'}>
         <ConnectionStatusBadge state={props.connectionState} />
@@ -380,51 +600,158 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
 
       {/* Error display */}
       <Show when={props.error}>
-        <div class="p-4 bg-red-900/20 border-b border-red-800 text-red-400 text-sm">
+        <div
+          class="p-4 bg-red-900/20 border-b border-red-800 text-red-400 text-sm"
+          role="alert"
+        >
           <span class="font-semibold">Error:</span> {props.error?.message}
         </div>
       </Show>
 
-      {/* Timeline content */}
+      {/* Timeline content with feed pattern */}
       <div
-        ref={scrollContainerRef}
-        class="flex-1 overflow-y-auto p-4 space-y-4"
+        ref={setScrollContainerRef}
+        role="feed"
+        aria-busy={props.isLoading}
+        aria-label="Agent activity timeline"
+        tabIndex={0}
+        class={`
+          flex-1 overflow-y-auto p-4 space-y-4
+          focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/50 focus-visible:ring-inset
+        `}
+        classList={{
+          'transition-none': prefersReducedMotion(),
+        }}
         onScroll={handleScroll}
+        onKeyDown={handleKeyDown}
         data-testid="activity-timeline-scroll-container"
       >
         {/* Empty state */}
         <Show when={props.timeline.isEmpty && !props.isLoading}>
-          <div class="flex items-center justify-center h-full text-gray-500">
+          <div
+            class="flex items-center justify-center h-full text-gray-500"
+            role="status"
+            aria-label="Waiting for agent activity"
+          >
             <div class="text-center">
-              <div class="text-4xl mb-2">🤖</div>
+              <div class="text-4xl mb-2" aria-hidden="true">
+                <span role="img" aria-label="Robot">&#x1F916;</span>
+              </div>
               <div class="text-sm">Waiting for agent activity...</div>
             </div>
           </div>
         </Show>
 
-        {/* Activity cards */}
-        <For each={props.timeline.cards}>
-          {(card) => {
-            const isDimmed = dimmedCardIds().has(card.id);
-            return (
-              <div
-                data-card-id={card.id}
-                onClick={() => props.onEventSelect?.(card.id)}
-                class="cursor-pointer transition-opacity duration-200"
-                classList={{
-                  'opacity-50': isDimmed,
-                }}
-              >
-                {renderCardContent(card, isDimmed, props.onEventSelect)}
-              </div>
-            );
-          }}
-        </For>
+        {/* Virtual scroll container wrapper */}
+        <Show when={shouldVirtualScroll()}>
+          <div
+            style={{
+              height: `${virtualScroll.totalHeight()}px`,
+              position: 'relative',
+            }}
+            aria-hidden="true"
+          >
+            <For each={cardsToRender()}>
+              {({ card, index }) => {
+                const isDimmed = dimmedCardIds().has(card.id);
+                const isFocused = focusManager.isFocused(index);
+                const timestamp = formatTimestamp(card.timestamp);
+                const ariaLabel = generateCardAriaLabel(
+                  card.type,
+                  getCardSummary(card),
+                  timestamp,
+                  index + 1,
+                  cardCount(),
+                );
+
+                return (
+                  <div
+                    ref={(el) => virtualScroll.registerItem(index, el)}
+                    data-card-id={card.id}
+                    role="article"
+                    aria-label={ariaLabel}
+                    aria-posinset={index + 1}
+                    aria-setsize={cardCount()}
+                    tabIndex={isFocused ? 0 : -1}
+                    onClick={() => {
+                      focusManager.setFocusedIndex(index);
+                      props.onEventSelect?.(card.id);
+                    }}
+                    onFocus={() => focusManager.setFocusedIndex(index)}
+                    class={`
+                      absolute w-full cursor-pointer
+                      ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}
+                    `}
+                    classList={{
+                      'opacity-50': isDimmed,
+                      'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-gray-950 rounded-lg': isFocused,
+                    }}
+                    style={{
+                      top: `${virtualScroll.getItemOffset(index)}px`,
+                      left: '0',
+                      right: '0',
+                    }}
+                  >
+                    {renderCardContent(card, isDimmed, props.onEventSelect)}
+                  </div>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
+
+        {/* Non-virtual scroll rendering */}
+        <Show when={!shouldVirtualScroll()}>
+          <For each={cardsToRender()}>
+            {({ card, index }) => {
+              const isDimmed = dimmedCardIds().has(card.id);
+              const isFocused = focusManager.isFocused(index);
+              const timestamp = formatTimestamp(card.timestamp);
+              const ariaLabel = generateCardAriaLabel(
+                card.type,
+                getCardSummary(card),
+                timestamp,
+                index + 1,
+                cardCount(),
+              );
+
+              return (
+                <div
+                  data-card-id={card.id}
+                  role="article"
+                  aria-label={ariaLabel}
+                  aria-posinset={index + 1}
+                  aria-setsize={cardCount()}
+                  tabIndex={isFocused ? 0 : -1}
+                  onClick={() => {
+                    focusManager.setFocusedIndex(index);
+                    props.onEventSelect?.(card.id);
+                  }}
+                  onFocus={() => focusManager.setFocusedIndex(index)}
+                  class={`
+                    cursor-pointer
+                    ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}
+                  `}
+                  classList={{
+                    'opacity-50': isDimmed,
+                    'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-gray-950 rounded-lg': isFocused,
+                  }}
+                >
+                  {renderCardContent(card, isDimmed, props.onEventSelect)}
+                </div>
+              );
+            }}
+          </For>
+        </Show>
 
         {/* Fork point indicator */}
         <Show when={props.timeline.hasFork}>
-          <div class="relative py-2">
-            <div class="absolute inset-0 flex items-center">
+          <div
+            class="relative py-2"
+            role="separator"
+            aria-label="Fork point - events after this point are from a different timeline"
+          >
+            <div class="absolute inset-0 flex items-center" aria-hidden="true">
               <div class="w-full border-t border-dashed border-cyan-400/50" />
             </div>
             <div class="relative flex justify-center">
@@ -447,12 +774,14 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
             bg-cyan-500/20 border border-cyan-400/50
             text-cyan-400 text-sm font-medium
             hover:bg-cyan-500/30 hover:border-cyan-400
-            transition-all duration-200
+            focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
+            ${prefersReducedMotion() ? '' : 'transition-all duration-200'}
             shadow-lg shadow-cyan-500/10
           `}
+          aria-label="Jump to latest activity"
           data-testid="jump-to-latest-button"
         >
-          <span>↓</span>
+          <span aria-hidden="true">&#8595;</span>
           <span>Jump to latest</span>
         </button>
       </Show>
@@ -542,9 +871,15 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     onScroll: handleScroll,
   };
 
-  // Only add class if it's defined (exactOptionalPropertyTypes requirement)
+  // Only add optional props if they're defined (exactOptionalPropertyTypes requirement)
   if (classValue !== undefined) {
     viewProps.class = classValue;
+  }
+  if (props.enableVirtualScroll !== undefined) {
+    viewProps.enableVirtualScroll = props.enableVirtualScroll;
+  }
+  if (props.virtualScrollThreshold !== undefined) {
+    viewProps.virtualScrollThreshold = props.virtualScrollThreshold;
   }
 
   return <ActivityTimelineView {...viewProps} />;
@@ -585,6 +920,8 @@ function ConnectionStatusBadge(props: { state: SSEConnectionState }): JSX.Elemen
         text-xs font-medium
         ${style.bg} ${style.text}
       `}
+      role="status"
+      aria-live="polite"
       data-testid="connection-status-badge"
     >
       <span
@@ -595,6 +932,7 @@ function ConnectionStatusBadge(props: { state: SSEConnectionState }): JSX.Elemen
             props.state === 'reconnecting' ? 'bg-orange-400 animate-pulse' :
             'bg-gray-400'}
         `}
+        aria-hidden="true"
       />
       {stateLabels[props.state]}
     </div>
@@ -608,10 +946,15 @@ function LoadingIndicator(): JSX.Element {
   return (
     <div
       class="absolute inset-0 z-10 flex items-center justify-center bg-gray-950/80"
+      role="status"
+      aria-label="Loading activity timeline"
       data-testid="loading-indicator"
     >
       <div class="flex flex-col items-center gap-3">
-        <div class="h-8 w-8 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
+        <div
+          class="h-8 w-8 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent"
+          aria-hidden="true"
+        />
         <span class="text-sm text-gray-400">Loading activity...</span>
       </div>
     </div>
