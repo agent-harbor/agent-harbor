@@ -14,6 +14,37 @@ use std::sync::Arc;
 use tokio::process::Command;
 use tracing::{debug, error, warn};
 
+fn sanitize_mount_dir_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    out.truncate(128);
+    out
+}
+
+async fn mount_zfs_dataset_at_temporary_mountpoint(dataset: &str) -> Result<String, String> {
+    let mount_root = "/tmp/ah-zfs-clones";
+    let mountpoint = format!("{}/{}", mount_root, sanitize_mount_dir_component(dataset));
+
+    run_privileged_command("mkdir", &["-p", mount_root]).await?;
+    run_privileged_command("mkdir", &["-p", &mountpoint]).await?;
+
+    let mountpoint_arg = format!("mountpoint={}", mountpoint);
+    run_privileged_command("zfs", &["set", &mountpoint_arg, dataset]).await?;
+
+    // Clones that inherit mountpoint=legacy/none won't mount automatically. Ensure the clone
+    // is mountable, then mount it at the configured mountpoint.
+    let _ = run_privileged_command("zfs", &["set", "canmount=on", dataset]).await;
+    run_privileged_command("zfs", &["mount", dataset]).await?;
+
+    Ok(mountpoint)
+}
+
 pub async fn handle_mount_agentfs_fuse(
     manager: &AgentfsFuseManager,
     request: AgentfsFuseMountRequest,
@@ -125,21 +156,37 @@ pub async fn handle_zfs_clone(snapshot: String, clone: String) -> Response {
     // Execute zfs clone with elevated privileges
     match run_privileged_command("zfs", &["clone", &snapshot, &clone]).await {
         Ok(_) => {
-            // Get the mountpoint of the cloned dataset
-            match get_zfs_mountpoint(&clone).await {
-                Ok(mountpoint) => match mountpoint.as_str() {
-                    "none" | "legacy" => {
-                        debug!(operation = "zfs_clone", clone = %clone, mountpoint = %mountpoint, "Clone has mountpoint; returning success without mountpoint");
-                        Response::success()
+            // Get the mountpoint of the cloned dataset. When the dataset inherits mountpoint
+            // values like "legacy" or "none" it won't be mounted automatically, so we mount it
+            // at a temporary location and return that path.
+            let mountpoint = match get_zfs_mountpoint(&clone).await {
+                Ok(mountpoint) => {
+                    let mp = mountpoint.trim();
+                    if mp.is_empty() || matches!(mp, "none" | "legacy") {
+                        None
+                    } else {
+                        Some(mp.to_string())
                     }
-                    _ => {
-                        debug!(operation = "zfs_clone", clone = %clone, mountpoint = %mountpoint, "Clone mounted (preserving original ownership)");
-                        Response::success_with_mountpoint(mountpoint)
-                    }
-                },
+                }
                 Err(e) => {
                     warn!(operation = "zfs_clone", clone = %clone, error = %e, "Failed to get mountpoint for clone");
-                    Response::success() // Clone succeeded but mountpoint unknown
+                    None
+                }
+            };
+
+            if let Some(mountpoint) = mountpoint {
+                debug!(operation = "zfs_clone", clone = %clone, mountpoint = %mountpoint, "Clone mounted (preserving original ownership)");
+                Response::success_with_mountpoint(mountpoint)
+            } else {
+                match mount_zfs_dataset_at_temporary_mountpoint(&clone).await {
+                    Ok(mountpoint) => {
+                        debug!(operation = "zfs_clone", clone = %clone, mountpoint = %mountpoint, "Clone mounted at temporary mountpoint");
+                        Response::success_with_mountpoint(mountpoint)
+                    }
+                    Err(e) => {
+                        error!(operation = "zfs_clone", clone = %clone, snapshot = %snapshot, error = %e, "Failed to mount ZFS clone");
+                        Response::error(format!("ZFS clone created but could not be mounted: {}", e))
+                    }
                 }
             }
         }
