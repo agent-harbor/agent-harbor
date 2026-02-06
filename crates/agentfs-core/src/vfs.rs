@@ -244,7 +244,7 @@ impl PID {
 pub(crate) struct User {
     pub(crate) uid: u32,
     pub(crate) gid: u32,
-    pub(crate) groups: Vec<u32>,
+    pub(crate) groups: Arc<[u32]>,
 }
 
 /// Path category for access control and policy enforcement
@@ -746,11 +746,11 @@ impl FsCore {
         gid: u32,
         groups: &[u32],
     ) -> PID {
-        let normalized_groups = Self::normalize_groups(gid, groups);
+        let normalized_groups = Arc::from(Self::normalize_groups(gid, groups).into_boxed_slice());
         let user = User {
             uid,
             gid,
-            groups: normalized_groups.clone(),
+            groups: Arc::clone(&normalized_groups),
         };
 
         // Check if already registered - if so, refresh identity and return
@@ -759,7 +759,7 @@ impl FsCore {
             if let Some(existing) = identities.get_mut(&pid) {
                 if existing.uid != uid
                     || existing.gid != gid
-                    || existing.groups != normalized_groups
+                    || existing.groups.as_ref() != normalized_groups.as_ref()
                 {
                     existing.uid = uid;
                     existing.gid = gid;
@@ -1043,7 +1043,7 @@ impl FsCore {
         let (branch_id, groups_hash) = if should_log {
             (
                 Some(self.branch_for_process(pid)),
-                Some(Self::groups_identity_hash(&user.groups)),
+                Some(Self::groups_identity_hash(user.groups.as_ref())),
             )
         } else {
             (None, None)
@@ -1678,8 +1678,8 @@ impl FsCore {
             }
             _ => return Err(FsError::NotADirectory),
         };
-        drop(nodes);
-        self.get_node_attributes(child_id)
+        let child = nodes.get(&child_id).ok_or(FsError::NotFound)?;
+        Ok(Self::attributes_from_node(child))
     }
 
     /// Resolve child node id by parent id and raw name bytes
@@ -1721,18 +1721,16 @@ impl FsCore {
             Err(_) => std::borrow::Cow::Owned(Self::percent_encode_name(name_bytes)),
         };
 
-        let child_id = {
-            let nodes = self.nodes.lock().unwrap();
-            let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
-            match &parent.kind {
-                NodeKind::Directory { children } => {
-                    children.get(internal_name.as_ref()).ok_or(FsError::NotFound).copied()?
-                }
-                _ => return Err(FsError::NotADirectory),
+        let nodes = self.nodes.lock().unwrap();
+        let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+        let child_id = match &parent.kind {
+            NodeKind::Directory { children } => {
+                children.get(internal_name.as_ref()).ok_or(FsError::NotFound).copied()?
             }
+            _ => return Err(FsError::NotADirectory),
         };
-
-        let attr = self.get_node_attributes(child_id)?;
+        let child = nodes.get(&child_id).ok_or(FsError::NotFound)?;
+        let attr = Self::attributes_from_node(child);
         Ok((child_id.0, attr))
     }
 
@@ -1750,21 +1748,23 @@ impl FsCore {
         let parent_id = NodeId(parent_id_u64);
 
         let (internal_name, rawname) = match std::str::from_utf8(name_bytes) {
-            Ok(s) => (std::borrow::Cow::Borrowed(s), None),
+            Ok(s) => (s.to_string(), None),
             Err(_) => (
-                std::borrow::Cow::Owned(Self::percent_encode_name(name_bytes)),
+                Self::percent_encode_name(name_bytes),
                 Some(name_bytes.to_vec()),
             ),
         };
 
-        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+        let user = self.user_for_process(pid);
+        self.ensure_parent_dir_allows_creation_for_user(user.as_ref(), parent_id)?;
 
+        // Avoid allocating storage when the child already exists.
         {
             let nodes = self.nodes.lock().unwrap();
             let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
             match &parent_node.kind {
                 NodeKind::Directory { children } => {
-                    if children.contains_key(internal_name.as_ref()) {
+                    if children.contains_key(internal_name.as_str()) {
                         return Err(FsError::AlreadyExists);
                     }
                 }
@@ -1773,23 +1773,67 @@ impl FsCore {
         }
 
         let content_id = self.storage.allocate(&[])?;
-        let file_node_id = self.create_file_node(content_id)?;
-        self.link_child_into_parent(parent_id, internal_name.as_ref(), file_node_id)?;
+        let (now_sec, now_nsec) = Self::current_time_components();
+        let file_node_id = self.allocate_node_id();
+
+        let mut streams = HashMap::new();
+        streams.insert("".to_string(), StreamState::new(content_id, 0)); // Default unnamed stream
+
+        let mut node = Node {
+            id: file_node_id,
+            kind: NodeKind::File { streams },
+            times: FileTimes {
+                atime: now_sec,
+                atime_nsec: now_nsec,
+                mtime: now_sec,
+                mtime_nsec: now_nsec,
+                ctime: now_sec,
+                ctime_nsec: now_nsec,
+                birthtime: now_sec,
+                birthtime_nsec: now_nsec,
+            },
+            mode: 0o644,
+            uid: self.config.security.default_uid,
+            gid: self.config.security.default_gid,
+            special_kind: None,
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 1,
+        };
+
+        if let Some(user_ref) = user.as_ref() {
+            node.uid = user_ref.uid;
+            node.gid = user_ref.gid;
+        }
+        if let Some(rawname) = rawname {
+            node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
+        }
+        let requested = mode & 0o7777;
+        if requested != node.mode {
+            node.mode = self.sanitize_mode_change_for_user(user.as_ref(), &node, requested)?;
+        }
+        let attr = Self::attributes_from_node(&node);
 
         {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&file_node_id).ok_or(FsError::NotFound)?;
-            if let Some(user) = self.user_for_process(pid) {
-                node.uid = user.uid;
-                node.gid = user.gid;
+            {
+                let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+                match &mut parent_node.kind {
+                    NodeKind::Directory { children } => {
+                        if children.contains_key(internal_name.as_str()) {
+                            return Err(FsError::AlreadyExists);
+                        }
+                        children.insert(internal_name, file_node_id);
+                        parent_node.times.mtime = now_sec;
+                        parent_node.times.mtime_nsec = now_nsec;
+                        parent_node.times.ctime = now_sec;
+                        parent_node.times.ctime_nsec = now_nsec;
+                    }
+                    _ => return Err(FsError::NotADirectory),
+                }
             }
-            if let Some(rawname) = rawname {
-                node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
-            }
-            let requested = mode & 0o7777;
-            if requested != node.mode {
-                node.mode = self.sanitize_mode_change(pid, node, requested)?;
-            }
+            nodes.insert(file_node_id, node);
         }
 
         let handle_id = self.allocate_handle_id();
@@ -1809,7 +1853,6 @@ impl FsCore {
             path: path.to_string_lossy().to_string(),
         });
 
-        let attr = self.get_node_attributes(file_node_id)?;
         Ok((handle_id, file_node_id.0, attr))
     }
 
@@ -1826,50 +1869,81 @@ impl FsCore {
         let parent_id = NodeId(parent_id_u64);
 
         let (internal_name, rawname) = match std::str::from_utf8(name_bytes) {
-            Ok(s) => (std::borrow::Cow::Borrowed(s), None),
+            Ok(s) => (s.to_string(), None),
             Err(_) => (
-                std::borrow::Cow::Owned(Self::percent_encode_name(name_bytes)),
+                Self::percent_encode_name(name_bytes),
                 Some(name_bytes.to_vec()),
             ),
         };
 
-        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+        let user = self.user_for_process(pid);
+        self.ensure_parent_dir_allows_creation_for_user(user.as_ref(), parent_id)?;
 
-        {
-            let nodes = self.nodes.lock().unwrap();
-            let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
-            match &parent_node.kind {
-                NodeKind::Directory { children } => {
-                    if children.contains_key(internal_name.as_ref()) {
-                        return Err(FsError::AlreadyExists);
-                    }
-                }
-                _ => return Err(FsError::NotADirectory),
-            }
+        let dir_node_id = self.allocate_node_id();
+        let (now_sec, now_nsec) = Self::current_time_components();
+
+        let mut node = Node {
+            id: dir_node_id,
+            kind: NodeKind::Directory {
+                children: HashMap::new(),
+            },
+            times: FileTimes {
+                atime: now_sec,
+                atime_nsec: now_nsec,
+                mtime: now_sec,
+                mtime_nsec: now_nsec,
+                ctime: now_sec,
+                ctime_nsec: now_nsec,
+                birthtime: now_sec,
+                birthtime_nsec: now_nsec,
+            },
+            mode: mode & 0o7777,
+            uid: self.config.security.default_uid,
+            gid: self.config.security.default_gid,
+            special_kind: None,
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 2, // '.' and '..'
+        };
+
+        if let Some(user_ref) = user.as_ref() {
+            node.uid = user_ref.uid;
+            node.gid = user_ref.gid;
+        }
+        if let Some(rawname) = rawname {
+            node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
         }
 
-        let dir_node_id = self.create_directory_node()?;
+        let attr = Self::attributes_from_node(&node);
+
         {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&dir_node_id).ok_or(FsError::NotFound)?;
-            if let Some(user) = self.user_for_process(pid) {
-                node.uid = user.uid;
-                node.gid = user.gid;
+            {
+                let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+                match &mut parent_node.kind {
+                    NodeKind::Directory { children } => {
+                        if children.contains_key(internal_name.as_str()) {
+                            return Err(FsError::AlreadyExists);
+                        }
+                        children.insert(internal_name, dir_node_id);
+                        parent_node.times.mtime = now_sec;
+                        parent_node.times.mtime_nsec = now_nsec;
+                        parent_node.times.ctime = now_sec;
+                        parent_node.times.ctime_nsec = now_nsec;
+                        parent_node.nlink = parent_node.nlink.saturating_add(1);
+                    }
+                    _ => return Err(FsError::NotADirectory),
+                }
             }
-            node.mode = mode & 0o7777;
-            if let Some(rawname) = rawname {
-                node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
-            }
+            nodes.insert(dir_node_id, node);
         }
-
-        self.link_child_into_parent(parent_id, internal_name.as_ref(), dir_node_id)?;
 
         #[cfg(feature = "events")]
         self.emit_event_lazy(|| EventKind::Created {
             path: path.to_string_lossy().to_string(),
         });
 
-        let attr = self.get_node_attributes(dir_node_id)?;
         Ok((dir_node_id.0, attr))
     }
 
@@ -2025,10 +2099,8 @@ impl FsCore {
     }
 
     /// Get node attributes
-    fn get_node_attributes(&self, node_id: NodeId) -> FsResult<Attributes> {
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-
+    #[inline]
+    fn attributes_from_node(node: &Node) -> Attributes {
         let (len, is_dir, is_symlink) = match &node.kind {
             NodeKind::File { streams } => {
                 // Size is the size of the unnamed stream (default data stream)
@@ -2045,13 +2117,12 @@ impl FsCore {
         if let Some(kind) = &node.special_kind {
             debug!(
                 target: "agentfs::core.attr",
-                node_id = node_id.0,
                 special = ?kind,
                 mode = format_args!("{:#o}", node.mode)
             );
         }
 
-        Ok(Attributes {
+        Attributes {
             len,
             times: node.times,
             uid: node.uid,
@@ -2076,7 +2147,14 @@ impl FsCore {
                 exec: (perm_bits & 0o001) != 0,
             },
             mode_bits: node.mode,
-        })
+        }
+    }
+
+    fn get_node_attributes(&self, node_id: NodeId) -> FsResult<Attributes> {
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+        Ok(Self::attributes_from_node(node))
     }
 
     // Snapshot operations
@@ -3290,17 +3368,33 @@ impl FsCore {
         PathBuf::new()
     }
 
-    fn ensure_parent_dir_allows_creation(&self, pid: &PID, parent_id: NodeId) -> FsResult<()> {
-        if self.core_enforces_posix_permissions() {
-            if let Some(user) = self.user_for_process(pid) {
-                let nodes = self.nodes.lock().unwrap();
-                let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
-                if !self.allowed_for_user(parent_node, &user, false, true, true) {
-                    return Err(FsError::AccessDenied);
-                }
-            }
+    fn ensure_parent_dir_allows_creation_for_user(
+        &self,
+        user: Option<&User>,
+        parent_id: NodeId,
+    ) -> FsResult<()> {
+        if !self.core_enforces_posix_permissions() {
+            return Ok(());
+        }
+        let Some(user) = user else {
+            return Ok(());
+        };
+
+        let nodes = self.nodes.lock().unwrap();
+        let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+        if !self.allowed_for_user(parent_node, user, false, true, true) {
+            return Err(FsError::AccessDenied);
         }
         Ok(())
+    }
+
+    fn ensure_parent_dir_allows_creation(&self, pid: &PID, parent_id: NodeId) -> FsResult<()> {
+        if !self.core_enforces_posix_permissions() {
+            return Ok(());
+        }
+
+        let user = self.user_for_process(pid);
+        self.ensure_parent_dir_allows_creation_for_user(user.as_ref(), parent_id)
     }
 
     fn link_child_into_parent(
@@ -3806,7 +3900,7 @@ impl FsCore {
         if self.permissions_log_enabled() {
             let node_mode = format!("{:o}", node.mode);
             let branch_id = self.branch_for_process(pid);
-            let groups_hash = Self::groups_identity_hash(&user.groups);
+            let groups_hash = Self::groups_identity_hash(user.groups.as_ref());
             debug!(
                 target: "agentfs::permissions",
                 context = "check_path_access",
@@ -7013,13 +7107,18 @@ impl FsCore {
         Ok((new_uid, new_gid, changing_uid, changing_gid))
     }
 
-    fn sanitize_mode_change(&self, pid: &PID, node: &Node, requested: u32) -> FsResult<u32> {
+    fn sanitize_mode_change_for_user(
+        &self,
+        user: Option<&User>,
+        node: &Node,
+        requested: u32,
+    ) -> FsResult<u32> {
         let mut mode = requested & 0o7777;
         if !self.core_enforces_posix_permissions() {
             return Ok(mode);
         }
 
-        let Some(user) = self.user_for_process(pid) else {
+        let Some(user) = user else {
             return Ok(mode);
         };
 
@@ -7033,13 +7132,18 @@ impl FsCore {
 
         if user.uid != 0
             && (mode & platform::S_ISGID) != 0
-            && !self.has_group(&user, node.gid)
+            && !self.has_group(user, node.gid)
             && matches!(node.kind, NodeKind::File { .. })
         {
             mode &= !platform::S_ISGID;
         }
 
         Ok(mode)
+    }
+
+    fn sanitize_mode_change(&self, pid: &PID, node: &Node, requested: u32) -> FsResult<u32> {
+        let user = self.user_for_process(pid);
+        self.sanitize_mode_change_for_user(user.as_ref(), node, requested)
     }
 
     /// Helper method to set node times
