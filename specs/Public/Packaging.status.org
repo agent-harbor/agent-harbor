@@ -2,9 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M8/M9: Configure GitHub Secrets and request Apple entitlements (operational); M12: Windows installer; M14: Complete ah webui integration and icon assets
-  :last_updated: 2026-02-05
+  :next_steps: OPERATIONAL: Complete first release setup per docs/Release-Checklist.md (GPG key, R2 buckets, install script hosting); M8/M9: Configure GitHub Secrets and request Apple entitlements; M12: Windows installer; M14: Complete ah webui integration
+  :last_updated: 2026-02-06
   :current_milestone: M14
+  :operational_checklist: [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] - First Release Setup (One-Time)
   :END:
 
 * Introduction
@@ -447,7 +448,10 @@
     - .github/workflows/release.yml - CI integration (~build-and-upload-repos~ job)
     - Justfile - Build, verify, and upload targets
 
-*** Outstanding Tasks
+*** Outstanding Tasks (Operational - See Release Checklist)
+    These operational tasks are documented in detail in [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] under
+    "First Release Setup (One-Time)":
+
     - [ ] Generate production GPG signing key and configure GitHub Secrets
     - [ ] Create Cloudflare R2 buckets (apt-agent-harbor, yum-agent-harbor)
     - [ ] Configure custom domains in Cloudflare (apt.agent-harbor.com, yum.agent-harbor.com)
@@ -578,8 +582,13 @@
     - docs/Linux-Repository-Setup.md - User documentation with one-liner install
     - Justfile - Build targets for testing
 
-*** Outstanding Tasks
+*** Outstanding Tasks (Operational - See Release Checklist)
+    The following operational task is documented in [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] under
+    "First Release Setup (One-Time)" > "Install Script Hosting (Cloudflare Pages)":
+
     - [ ] Create Cloudflare Pages site for install.agentharbor.io
+
+    Future enhancements (not blocking first release):
     - [ ] Add Alpine Linux packages (currently shows fallback instructions)
     - [ ] Add Arch Linux support (AUR package)
     - [ ] Add openSUSE support
