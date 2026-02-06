@@ -7,9 +7,21 @@
 mod common;
 
 use ah_tui::settings::{KeyboardOperation, Settings};
-use ah_tui::view_model::autocomplete::{MenuContext, Trigger};
+use ah_tui::view_model::autocomplete::{LocalAutocompleteBackend, MenuContext, Trigger};
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, MouseAction, ViewModel};
+
+/// Helper to get a mutable reference to the `LocalAutocompleteBackend` from an
+/// `InlineAutocomplete` instance, panicking if the backend is not a local one.
+fn local_backend(
+    autocomplete: &mut ah_tui::view_model::autocomplete::InlineAutocomplete,
+) -> &mut LocalAutocompleteBackend {
+    autocomplete
+        .backend_mut()
+        .as_any_mut()
+        .downcast_mut::<LocalAutocompleteBackend>()
+        .expect("test uses local backend")
+}
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
 use tempfile::TempDir;
@@ -49,7 +61,8 @@ async fn prepare_autocomplete(vm: &mut ViewModel, trigger_char: char, query: &st
 
     // For testing, populate the cache synchronously (only needed for '@').
     {
-        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        let local = local_backend(&mut vm.autocomplete);
+        let mut cache_state = local.cache_state.lock().unwrap();
         if trigger_char == '@' {
             let files = vec!["src/main.rs".to_string(), "Cargo.toml".to_string()];
             cache_state.files_index = Some(std::sync::Arc::new(
@@ -97,7 +110,8 @@ async fn prepare_command_palette(vm: &mut ViewModel, commands: Vec<String>, quer
     vm.autocomplete.set_shell_commands_for_test(Vec::new());
 
     {
-        let mut state = vm.autocomplete.cache_state.lock().unwrap();
+        let local = local_backend(&mut vm.autocomplete);
+        let mut state = local.cache_state.lock().unwrap();
         state.commands_refresh_in_progress = true;
         state.shell_refresh_in_progress = true;
     }
@@ -881,7 +895,8 @@ async fn at_autocomplete_does_not_open_without_any_query_characters() {
     card.description = tui_textarea::TextArea::default();
 
     {
-        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        let local = local_backend(&mut vm.autocomplete);
+        let mut cache_state = local.cache_state.lock().unwrap();
         cache_state.files_index = Some(std::sync::Arc::new(
             ah_tui::view_model::autocomplete::WorkspaceIndex::build_for_test(vec![
                 "src/main.rs".to_string(),
@@ -927,7 +942,8 @@ async fn at_directory_completion_inserts_trailing_slash_and_does_not_add_space()
 
     // Seed file candidates, including a directory entry with a trailing slash.
     {
-        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        let local = local_backend(&mut vm.autocomplete);
+        let mut cache_state = local.cache_state.lock().unwrap();
         cache_state.files_index = Some(std::sync::Arc::new(
             ah_tui::view_model::autocomplete::WorkspaceIndex::build_for_test(vec![
                 "src/".to_string(),
@@ -971,7 +987,8 @@ async fn at_accept_does_not_reopen_suggestions_on_space_then_backspace() {
 
     // Seed file candidates.
     {
-        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        let local = local_backend(&mut vm.autocomplete);
+        let mut cache_state = local.cache_state.lock().unwrap();
         cache_state.files_index = Some(Arc::new(
             ah_tui::view_model::autocomplete::WorkspaceIndex::build_for_test(vec![
                 "src/main.rs".to_string(),
@@ -1025,7 +1042,8 @@ async fn at_autocomplete_appears_after_first_character_even_if_index_build_compl
 
     // Start with no index available.
     {
-        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        let local = local_backend(&mut vm.autocomplete);
+        let mut cache_state = local.cache_state.lock().unwrap();
         cache_state.files_index = None;
         cache_state.files_refresh_in_progress = true;
         cache_state.files_last_update = None;
@@ -1044,7 +1062,8 @@ async fn at_autocomplete_appears_after_first_character_even_if_index_build_compl
 
     // Now "index build completes".
     {
-        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        let local = local_backend(&mut vm.autocomplete);
+        let mut cache_state = local.cache_state.lock().unwrap();
         cache_state.files_index = Some(Arc::new(
             ah_tui::view_model::autocomplete::WorkspaceIndex::build_for_test(vec![
                 "src/main.rs".to_string(),
@@ -1073,7 +1092,8 @@ async fn typing_more_characters_resets_autocomplete_selection_to_first_item() {
     card.description = tui_textarea::TextArea::default();
 
     {
-        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        let local = local_backend(&mut vm.autocomplete);
+        let mut cache_state = local.cache_state.lock().unwrap();
         cache_state.files_index = Some(std::sync::Arc::new(
             ah_tui::view_model::autocomplete::WorkspaceIndex::build_for_test(vec![
                 "src/main.rs".to_string(),
