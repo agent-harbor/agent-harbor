@@ -7,6 +7,11 @@ import { test, expect } from '@playwright/test';
 import { MockServerClient } from '../test-helpers/mock-server';
 
 test.describe('Layout and Navigation Tests', () => {
+  // Run tests serially to avoid mock server contention when using tenant-isolated data
+  test.describe.configure({ mode: 'serial' });
+  // Increase timeout for tests that use mock server
+  test.setTimeout(60000);
+
   test('Simplified task-centric layout renders correctly', async ({ page }) => {
     await page.goto('/');
 

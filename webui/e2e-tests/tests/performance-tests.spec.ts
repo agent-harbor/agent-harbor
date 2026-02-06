@@ -68,10 +68,20 @@ async function waitForPageReady(page: Page) {
  * Based on: https://github.com/GoogleChrome/web-vitals
  */
 async function captureWebVitals(page: Page) {
-  // Inject web-vitals library from CDN
-  await page.addScriptTag({
-    url: 'https://unpkg.com/web-vitals@3/dist/web-vitals.iife.js',
-  });
+  // Inject web-vitals library from CDN with retry logic
+  // The script injection can fail if the page navigates during hydration
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await page.addScriptTag({
+        url: 'https://unpkg.com/web-vitals@3/dist/web-vitals.iife.js',
+      });
+      break;
+    } catch (error) {
+      if (attempt === 2) throw error;
+      // Wait for page to stabilize before retrying
+      await page.waitForTimeout(500);
+    }
+  }
 
   // Capture metrics using web-vitals library
   const metrics = await page.evaluate(() => {
@@ -227,6 +237,8 @@ async function measureSSELatency(page: Page): Promise<number> {
 }
 
 test.describe('M15: Performance & Load Tests', () => {
+  // Run tests serially to avoid resource contention
+  test.describe.configure({ mode: 'serial' });
   // Increase timeout for performance tests - they measure real timings and can be slow
   test.setTimeout(60000);
 
@@ -384,10 +396,22 @@ test.describe('M15: Performance & Load Tests', () => {
     // Navigate to home page
     // Use 'load' instead of 'networkidle' because SSE connections keep the network busy
     await page.goto('/', { waitUntil: 'load' });
+
+    // Wait for the page to be fully hydrated (header visible)
+    await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 10000 });
     await page.waitForTimeout(2000); // Allow time for initial bundles to load
 
-    // Measure bundle size
-    const bundleSize = await measureBundleSize(page);
+    // Measure bundle size with retry for context destruction
+    let bundleSize: { totalJS: number; totalCSS: number } = { totalJS: 0, totalCSS: 0 };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        bundleSize = await measureBundleSize(page);
+        break;
+      } catch (error) {
+        if (attempt === 2) throw error;
+        await page.waitForTimeout(500);
+      }
+    }
 
     console.log(
       `Bundle Size - JS: ${(bundleSize.totalJS / 1024).toFixed(2)}KB, CSS: ${(bundleSize.totalCSS / 1024).toFixed(2)}KB`,
