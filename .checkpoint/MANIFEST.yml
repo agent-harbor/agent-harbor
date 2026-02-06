@@ -1,0 +1,49 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+checkpoint:
+  id: '2026-02-06-fuse-perf-handoff'
+  created_at: '2026-02-06'
+  git:
+    commit: 'a41f59034'
+    tag: ''
+
+objective: 'Stabilize FUSE passthrough/perf improvements and close correctness regressions while pushing all benchmark ratios above 0.75x baseline.'
+
+artifacts:
+  - path: '.checkpoint/STATUS.md'
+    kind: 'status'
+    reason: 'Primary handoff summary with current state, blockers, and next steps.'
+  - path: '.checkpoint/MANIFEST.yml'
+    kind: 'manifest'
+    reason: 'Artifact index and reproducible command set for continuation.'
+  - path: 'crates/agentfs-fuse-host/src/adapter.rs'
+    kind: 'code'
+    reason: 'Contains recent fixes for create handle tracking and lower-only hard-link fallback.'
+  - path: 'crates/agentfs-fuse-host/tests/kernel_cache_tests.rs'
+    kind: 'tests'
+    reason: 'Includes async create+write regression test added in this branch.'
+  - path: 'bench/workspacebench/AgentFS-CoW-Perf-Refactor.status.md'
+    kind: 'status'
+    reason: 'Milestone verification ledger and perf evidence timeline.'
+  - path: 'logs/fuse-performance-20260206-121223/summary.json'
+    kind: 'log'
+    reason: 'Latest full perf summary with sync writes.'
+  - path: 'logs/fuse-performance-20260206-121313/summary.json'
+    kind: 'log'
+    reason: 'Latest full perf summary with async writes enabled.'
+  - path: 'logs/fuse-performance-20260206-114916/performance.log'
+    kind: 'log'
+    reason: 'Prior async-write EIO failure reproduction before create handle-tracking fix.'
+
+commands:
+  reproduce:
+    - 'AGENTFS_FUSE_PASSTHROUGH=1 FUSE_BUILD_PROFILE=release just test-fuse-performance-release'
+    - 'AGENTFS_FUSE_ASYNC_WRITES=1 AGENTFS_FUSE_PASSTHROUGH=1 FUSE_BUILD_PROFILE=release SKIP_FUSE_BUILD=1 just test-fuse-performance-release'
+  validate:
+    - 'cargo test -p agentfs-fuse-host --features fuse'
+    - 'cargo test -p agentfs-core'
+  lint:
+    - 'cargo fmt -- crates/agentfs-fuse-host/src/adapter.rs crates/agentfs-fuse-host/tests/kernel_cache_tests.rs'
+  test:
+    - 'cargo test -p agentfs-fuse-host --features fuse --test kernel_cache_tests test_async_writes_create_then_write_roundtrip -- --nocapture'
