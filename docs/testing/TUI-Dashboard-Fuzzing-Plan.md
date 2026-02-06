@@ -2,168 +2,313 @@
 
 ## Goals
 
-Build a comprehensive, deterministic fuzz test suite that exercises the TUI dashboard’s core user flows:
+Build a comprehensive, deterministic fuzz and regression suite that exercises the TUI dashboard's core user flows:
 
 - Start new agent tasks: enter description, select repo path, branch, models/agents, advanced options, and launch
 - Arena mode: select opponent model (or auto-pick), start, stop, and choose a winner (keep left/right)
 - Task management: stop task(s), delete/clear tasks, open task info, and navigate between tasks
-- Navigation & UX: focus changes, modals, autocomplete, scrolling, mouse hit-zones, and keyboard shortcuts
-- Safety: ensure no panics, no out-of-bounds indices, and no runaway background tasks in tests
+- Navigation and UX: focus changes, modals, autocomplete, scrolling, mouse hit-zones, and keyboard shortcuts
+- Safety: ensure no panics, no out-of-bounds indices, no stale tmux targets, and no runaway background tasks
+
+## Current snapshot (`origin/tui-linux-dashboard` @ `75f03d8c`)
+
+Representative snapshot/golden files show the current dashboard shape:
+
+- `New Task` card at top
+- Selector row in the draft card (`ARENA`, `repo`, `branch`, `model`, `GO`, `OPTIONS`)
+- `Existing Tasks` grid below
+- 2-column grid on 80x24, 3-column grid on wider terminals
+- Running cards show `Stop`; completed/paused prompt-needed cards show `Clear`
+- Paused/prompt-needed cards render a strong visual cue and use success-color emphasis
+
+Recent branch work (vs `origin/main`) clusters into:
+
+- tmux launch correctness and stale-target regressions
+- arena launch/focus/keep flows
+- stop/clear lifecycle behavior and tmux cleanup
+- event/state handling for completion/failure/prompt-needed
+- selector UX and background loading for repo/branch/model
+- default selection sanitization and cross-provider arena constraints
+
+Note on model labeling drift:
+
+- Tests in this branch still include `Claude Opus 4.5` strings in multiple places.
+- Baseline item `[52]` remains useful as a catalog-label churn check and should be implemented as a version-tolerant assertion in fuzz-derived regression tests.
+
+## Baseline behavior corpus (seed IDs)
+
+This is the canonical baseline for fuzzer seed scenarios.
+
+### Core launch/mux/task lifecycle
+
+- [1] Arena launch followed by single-task launch still works (no stale split target regression).
+- [2] Shared tmux task window splits by window target, not stale pane target.
+- [3] Shared tmux task window rotates when pane capacity is reached.
+- [4] Multi-session (arena-like) launch uses dedicated task window.
+- [5] Arena-like launch fails clearly if second session cannot start.
+- [6] tmux launch environment propagation into panes (auth/env continuity).
+- [7] Open task window in arena keeps panes not zoomed so both remain visible.
+- [8] Stop button triggers stop action for selected task.
+- [9] Stop action targets mapped session IDs (not just task ID fallback).
+- [10] Arena keep action only terminates the losing side.
+- [11] Clear/Delete action removes completed tasks.
+- [12] Clear/Delete action removes all terminal-state tasks.
+- [13] Clear action targets mapped session IDs before card removal.
+- [14] Stop semantics are interrupt-only (Ctrl+C) and do not escalate kill.
+- [15] Clear semantics force terminate (SIGTERM then SIGKILL).
+- [53] Deleting one task kills only that task's tmux window when others remain.
+- [54] Deleting last task kills all AH tmux windows.
+- [55] Exiting dashboard kills AH tmux windows.
+- [56] tmux cleanup can discover windows via pane metadata if window names drift.
+- [57] Deleting last task also kills AH task tmux sessions.
+- [58] tmux mouse enable command targets session scope (for scrollback enablement).
+
+### Task state/event semantics
+
+- [16] Task transitions to completed on terminal status event.
+- [17] Task transitions to failed when event stream closes without terminal status.
+- [18] Raw ACP `end_turn` marks task completed.
+- [19] Raw ACP non-terminal stop reasons keep task running.
+- [20] Completed state remains sticky vs later non-final updates.
+- [21] Stopped status is not collapsed back to running.
+- [22] Login-prompt logs set waiting-for-input/prompt-needed state (Claude + Codex paths).
+- [23] Running card shows `Stop`, completed/paused prompt-needed card shows `Clear`.
+- [24] Paused/prompt-needed visual cue is rendered and color-highlighted.
+
+### Title, layout, navigation, input, and selectors
+
+- [25] Non-arena task title derived from meaningful summary (not opaque task ID).
+- [27] Summary heuristics strip markdown/list prefixes.
+- [29] Dashboard uses 3 columns on wide terminals (2 rows x 3 cols behavior).
+- [30] Dashboard row scrolling is stable.
+- [31] Moving from new-task area to tasks does not prematurely scroll draft off-screen.
+- [33] Draft-only mouse actions work when draft is focused.
+- [35] Shift+Enter newline behavior in draft input.
+- [36] Ctrl+J alias newline behavior for terminals that emit it instead of Shift+Enter.
+- [37] Repository modal accepts existing typed directory path.
+- [38] Repository modal rejects missing/nonexistent typed path.
+- [39] Repository modal shows manual path hint when list is empty.
+- [40] Repository suggestions filter /tmp noise/missing/duplicates.
+- [41] Repository modal suggests directories for typed path prefix.
+- [42] Repository modal lists child directories at each typed path level.
+- [43] Repository modal populates after background loading.
+- [44] Branch modal accepts typed branch.
+- [45] Branch modal populates after background loading.
+- [46] Branch loading uses current draft repository.
+- [47] Default draft is non-arena single Codex.
+- [48] Default selection sanitizes cross-provider defaults and effort-suffixed IDs.
+- [49] Arena opponent defaults prefer valid cross-provider pairings.
+- [50] Arena opponent selection rejects same-provider pairing.
+- [51] Agent catalog/model list auto-refreshes without dashboard restart.
+- [52] Claude Opus 4.6 appears in default/fallback model labeling tests.
+
+### AgentFS regressions tied to dashboard/task flows
+
+- [59] AgentFS restart-readiness regression: orphan cleanup on restart.
+- [60] AgentFS mount/unmount stub-host regression.
+
+### Manual / environment-dependent scenarios
+
+- [M1] Live Codex/Claude successful runs always transition `Running -> Completed -> Clear` (without error-path only).
+- [M2] Claude OAuth-expired flow (`/login`) recovery works in real sessions.
+- [M3] Real tmux wheel/scroll behavior works end-to-end in target terminal emulator + tmux client.
+
+### Scenarios not yet formalized as dedicated automated tests
+
+- [P1] "Every second task fails" intermittent launch pattern.
+- [P2] Individual tasks failing after arena has run.
+- [P3] Individual tasks failing even without arena usage.
+- [P4] F1 return from agent window back to dashboard reliability.
+- [P5] Branch selector behavior expectations for "in-place" launch mode semantics.
 
 ## Strategy: test at multiple layers
 
-### Layer A (primary): headless stateful fuzzing of “VM + Render” contract
+### Layer A (primary): headless stateful fuzzing of VM + Render contract
 
-**Why:** Fast, deterministic, and hits the most surface area (focus, modals, scrolling math, hit-testing, render paths).
+Why:
 
-**Contract under test:**
+- Fast and deterministic
+- Broad UI-state coverage (focus, modals, scrolling math, hit-testing, render paths)
 
-1. `ViewModel::update(Msg)` (keyboard/mouse/tick) mutates state
-2. `view::render(...)` + `modals::render_modals(...)` renders the frame and produces hit-zones (`HitTestRegistry<MouseAction>`)
-3. Next inputs can be generated from **valid hit-zones**, rather than guessing coordinates
+Contract under test:
 
-**Key property:** Every step is “input → update → render → invariants”.
+1. `ViewModel::update(Msg)` mutates state
+2. `view::render(...)` + `modals::render_modals(...)` renders frame + hit-zones (`HitTestRegistry<MouseAction>`)
+3. Follow-up inputs are generated from valid hit-zones (not guessed coordinates)
 
-### Layer B: scenario/golden tests (keep + extend)
+Key property:
 
-Keep existing focused regression tests (goldens / snapshots) for specific screens and UI components. Use fuzzing to find new “interesting” sequences and promote them into stable scenario tests when useful.
+- Every step is `input -> update -> render -> invariants`
 
-### Layer C (optional): process-level fuzz smoke test
+### Layer B: scenario and golden regressions (keep + extend)
 
-Spawn `tests/tools/mock-tui-dashboard` via `crates/tui-testing::TestedTerminalProgram` and send seeded key/resizes to catch wiring issues in the real loop/terminal plumbing. Keep this bounded and likely `#[ignore]` or feature-gated if it’s flaky.
+Keep focused snapshot/scenario tests and promote high-value fuzz findings into stable targeted tests.
+
+### Layer C: tmux side-effect oracle harness (deterministic fake tmux)
+
+Use a fake `tmux` binary + command transcript assertions to cover tmux behavior IDs.
+
+- Verify command targets, ordering, and scope (`window` vs `pane`, session mapping, cleanup scope)
+- Never touch real user tmux sessions in CI
+
+### Layer D: process-level fuzz smoke (optional)
+
+Spawn `tests/tools/mock-tui-dashboard` through `crates/tui-testing::TestedTerminalProgram` and send seeded key/resize streams to catch loop wiring and terminal plumbing issues.
+
+### Layer E: AgentFS lifecycle harness (scenario-driven)
+
+Use existing AgentFS test harness helpers to validate restart and mount/unmount regressions connected to dashboard workflows.
+
+## Coverage mapping by layer
+
+- Layer A target IDs: `16-24`, `25`, `27`, `29-31`, `33`, `35-36`, `47-50`
+- Layer B target IDs: `37-46`, `51-52`, plus promoted fuzz counterexamples
+- Layer C target IDs: `1-15`, `53-58`
+- Layer E target IDs: `59-60`
+- Manual target IDs: `M1-M3`
+- Backlog formalization target IDs: `P1-P5`
 
 ## Implementation plan (phases)
 
-### Phase 1: define deterministic test dependencies
+### Phase 0: baseline ingestion and traceability
 
-1. **TaskManager stub (test-only)**
-   - Deterministic `launch_task`:
-     - success immediately
-     - return 1 session id for normal launch
-     - return 2 session ids when params imply arena (e.g. `models.len() == 2`)
-   - Deterministic `task_events_receiver`:
-     - closed receiver, or a small fixed burst of events then drop sender
-     - never an infinite event stream in tests
-   - Deterministic `get_initial_tasks`:
-     - return a small mix of draft + active/completed tasks so stop/delete/scroll can run without launching
+1. Define a canonical baseline catalog in test code:
+   - stable case IDs (`1..60`, `M*`, `P*`)
+   - owner layer (`A/B/C/D/E/manual/backlog`)
+   - current status (`covered`, `partial`, `missing`)
+2. Add a machine-readable coverage report emitted by tests (e.g. JSON in `target/...`) to make baseline drift obvious.
 
-2. **Enumerators**
-   - Use existing test enumerators where possible (workspace files, workflows, terms, repos/branches, agent catalog).
-   - Keep lists small but non-trivial (enough to exercise filtering and selection).
+### Phase 1: deterministic test dependencies
 
-3. **Side effects controls**
-   - Ensure `TMUX` is unset inside fuzz tests to prevent any real `tmux` calls (`OpenTaskWindow` should take the guarded path).
-   - Avoid any clipboard/system integrations (keep them as no-ops in tests).
+1. TaskManager stubs
+   - deterministic `launch_task` paths (single vs arena)
+   - deterministic and bounded `task_events_receiver`
+   - deterministic `get_initial_tasks` mixes for navigation/stop/delete paths
+2. Enumerators
+   - keep repo/branch/catalog/workflow lists small but non-trivial
+3. Side-effects controls
+   - Layer A/B runs with `TMUX` unset
+   - Layer C runs with fake tmux script on `PATH` and explicit `TMUX` env
+   - no clipboard/system calls in fuzz loops
 
-### Phase 2: build the headless fuzz harness
+### Phase 2: headless harness (Layer A)
 
-Create a reusable harness type (test module) that owns:
+Create reusable harness owning:
 
 - `ViewModel`
-- `ViewCache` (or a test-safe alternative)
+- `ViewCache`
 - `HitTestRegistry<MouseAction>`
-- a `ratatui::Terminal<TestBackend>` for drawing into an in-memory buffer
+- `ratatui::Terminal<TestBackend>`
 
-Harness responsibilities:
+Harness operations:
 
-1. `apply_msg(msg)`:
+1. `apply_msg(msg)`
    - call `vm.update(msg)`
-   - call `render_frame()` (render + modals)
+   - call render (dashboard + modals)
    - run invariants
+2. `render_frame()`
+   - clear/re-render each step (or honor `needs_redraw` if desired)
+   - reset hit registry each frame
+3. `valid_mouse_input()`
+   - choose from actual hit-zones
 
-2. `render_frame()`:
-   - clear and re-render each step (or only when `vm.needs_redraw`, matching production)
-   - always reset hit registry each frame and collect the new zones
-   - never touch real stdout/crossterm side effects from tests
+### Phase 3: action model = user intents (not raw keycodes)
 
-3. “Valid mouse input” helpers:
-   - pick an existing hit-zone (or pick by action class) and generate `Msg::MouseClick` using the recorded rect/coords
-   - optionally: click the center of the rect for stability
+Define `Action` families:
 
-### Phase 3: fuzz input model = user intents (not raw keycodes)
+- Draft actions: type, newline, open selectors, toggle arena, launch/options
+- Modal actions: filter, move, accept, cancel, increment/decrement counts
+- Task actions: select, stop, delete/clear, open, arena keep
+- Global actions: tab/shift-tab, focus transitions, scroll, tick, resize
+- Event actions: inject status/log/tool events to exercise sticky/prompt-needed semantics
 
-Define an `Action` enum expressing _intent-level_ interactions, e.g.:
+State-aware generation:
 
-- Draft: type text, open repo modal, open branch modal, open model modal, toggle arena, open launch options
-- Modal: type filter text, move selection, accept/cancel, toggle group expand, choose enum value
-- Tasks: select task, stop, delete, open info, keep left/right (arena), scroll
-- Global: focus next/prev, tick, resize, quit/dismiss overlay
+- bias by active UI context (modal, draft, task card, filter bar)
+- enforce per-case minimum behavior budget:
+  - one launch attempt
+  - one task interaction
+  - one selector/modal interaction
+  - one state/event transition
 
-Then compile each `Action` into one or more `Msg` values (Key / MouseClick / Tick / Resize).
+### Phase 4: invariants and oracles
 
-**State-aware generation:**
+Core invariants after every step:
 
-- If a modal is open: bias toward modal navigation + accept/cancel actions
-- If autocomplete is open: bias toward its navigation/accept/dismiss actions
-- If a task card is focused: bias toward stop/delete/info/winner actions
-- Ensure a minimum “coverage budget” per case (with high probability):
-  - at least one launch attempt
-  - at least one task interaction (stop/delete/info)
-  - at least one modal interaction (repo/branch/model or launch options)
+- Index safety for all focused/selected indices
+- Modal consistency (`modal_state` and `active_modal`)
+- Scroll bounds and non-negative derived geometry
+- Arena constraints (valid pairings, idempotent winner finalize)
+- Render stability and hit-test safety
 
-### Phase 4: oracles/invariants (assertions after every step)
+Behavioral invariants for baseline IDs:
 
-Beyond “no panic”, assert invariants like:
+- prompt-needed and completion action-label mapping (`Stop` vs `Clear`)
+- sticky final-state handling
+- stopped-state non-collapse
+- summary/title sanitization invariants
+- selector acceptance/rejection invariants for typed paths/branches
 
-- **Index safety**
-  - focused indices are in range for `draft_cards` / `task_cards`
-  - modal `selected_index` is in range for `filtered_options` when non-empty
-- **Modal consistency**
-  - `modal_state == None` iff `active_modal.is_none()` (and settings dialog state is consistent)
-  - inline enum popup state (if present) has in-range selection
-- **Scroll bounds**
-  - `scroll_offset <= task_list_max_row_offset`
-  - max row offsets and visible heights are sane (never negative/underflow in derived calculations)
-- **Arena invariants**
-  - if an arena card exists, it has exactly two agents with `count == 1` and different providers
-  - if winner is finalized, keep-left/right should be idempotent and never panic
-- **Render invariants**
-  - rendering after any step must succeed
-  - hit registry can be hit-tested without panics
+### Phase 5: tmux oracle harness (Layer C)
 
-### Phase 5: reproducibility + shrinking + artifacts
+1. Build a reusable fake-tmux helper:
+   - scripted responses for `list-windows`, `list-panes`, `list-sessions`, etc.
+   - full command transcript log per test
+2. Add targeted scenario generators for:
+   - stale split target
+   - shared-window rotation at pane capacity
+   - arena keep/stop session mapping
+   - clear/delete cleanup scope
+   - renamed-window metadata fallback cleanup
+3. Assert transcript semantics, not just "command was called".
 
-1. Use `proptest` (or similar) for:
-   - bounded sequence length (e.g. 200–1000 actions)
-   - shrinking to minimal failing sequences
+### Phase 6: reproducibility, shrinking, and artifacts
 
-2. On failure, output **only**:
-   - path + byte size of a unique per-test log file (per repo testing guidelines)
-   - path of a reproduction artifact (seed + action list) saved to a deterministic location, e.g. `target/tui-fuzz-reproductions/...`
+1. Use `proptest` (or equivalent):
+   - bounded sequence lengths
+   - shrinking to minimal failure sequences
+2. On failure print only:
+   - log file path + size
+   - repro artifact path (`seed`, actions, config)
+3. Add deterministic replay test for repro artifacts.
 
-3. Add a deterministic “replay” helper/test:
-   - load repro artifact
-   - apply action sequence step-by-step and re-run invariants
+### Phase 7: CI integration and budgets
 
-### Phase 6: CI integration and runtime controls
+- Fast default budget in CI
+- heavier local runs via env vars:
+  - `TUI_FUZZ_CASES`
+  - `TUI_FUZZ_STEPS`
+  - `TUI_FUZZ_SEED`
+- keep compatibility with `just test-rust`
 
-- Keep fuzz tests fast by default in CI:
-  - low case count and bounded action count
-- Allow opt-in “heavier” runs locally via env vars:
-  - `TUI_FUZZ_CASES`, `TUI_FUZZ_STEPS`, `TUI_FUZZ_SEED`
-- Integrate with existing `just test-rust` flow (tests should run in the configured nix shell).
+### Phase 8: process-level and AgentFS extensions
 
-### Phase 7 (optional): process-level fuzz smoke test
+1. Process-level smoke (`Layer D`)
+   - bounded seeded key/resize streams
+   - assert process survives and screen remains parseable
+2. AgentFS lifecycle scenarios (`Layer E`)
+   - restart orphan cleanup checks
+   - mount/unmount stub-host checks
+3. Keep `[M1-M3]` as explicit manual gates until automation is reliable.
 
-- Spawn `mock-tui-dashboard` using `tui-testing`
-- Send a seeded sequence of:
-  - key presses
-  - resizes
-  - short waits/ticks
-- Assertions:
-  - process remains alive (no crash)
-  - screen is parseable (vt100 parser continues to work)
-- Keep bounded and likely `#[ignore]` unless it’s proven stable.
+## Risks and mitigations
 
-## Risks & mitigations
-
-- **Accidental `tmux` shell-outs**: ensure `TMUX` is unset in fuzz tests; longer term, inject a “multiplexer” trait.
-- **Non-deterministic mock event streams**: avoid `MockRestClient` randomness for fuzzing; use a deterministic stub.
-- **Runaway background tasks**: keep event receivers closed or finite; avoid infinite loops in spawned consumers.
-- **Crossterm stdout side effects (cursor style)**: ensure tests never call code paths that write to real stdout; add a test-safe cursor-style adapter if needed.
+- Accidental real tmux manipulation:
+  - default `TMUX` unset in fuzz suites
+  - fake tmux only in isolated harness tests
+- Nondeterministic event streams:
+  - use deterministic stubs for fuzzing
+- Runaway background tasks:
+  - bounded channels and finite event bursts
+- Crossterm stdout side effects:
+  - avoid real terminal writes in headless tests
+- Baseline drift:
+  - track case IDs and layer ownership in generated coverage report
 
 ## Success criteria
 
-- Fuzz suite reliably runs in CI with a small budget and catches panics/regressions early.
-- Failures are reproducible from a single seed + action list.
-- The suite covers the “basic functionality” surface: launch flows, modals, arena, stop/delete, scrolling, and selection changes, with meaningful invariants beyond “no crash”.
+- CI runs a small deterministic fuzz budget and catches regressions early.
+- Every baseline ID has an explicit coverage status (covered/partial/missing).
+- Failures are reproducible from a single artifact (`seed + action list + config`).
+- tmux regressions are caught via transcript assertions before manual validation.
+- Manual-only scenarios are clearly separated and reduced over time by promotion to automated tests.
