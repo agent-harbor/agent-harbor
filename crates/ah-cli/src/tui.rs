@@ -225,6 +225,9 @@ pub enum TuiSubcommands {
         /// Full command used to launch the ACP-compliant agent
         #[arg(long = "acp-agent-cmd", env = "AH_ACP_AGENT_CMD")]
         acp_agent_cmd: String,
+        /// Optional model id to set for the ACP session (sent via `session/set_model`).
+        #[arg(long)]
+        model: Option<String>,
         /// Optional initial prompt to send
         #[arg(long)]
         prompt: Option<String>,
@@ -376,6 +379,7 @@ impl TuiArgs {
             }
             Some(TuiSubcommands::AcpClient {
                 acp_agent_cmd,
+                model,
                 prompt,
                 non_interactive,
                 output_format,
@@ -388,6 +392,7 @@ impl TuiArgs {
                         .context("invalid --acp-agent-cmd")?;
                 let cfg = ah_tui::acp_client::AcpClientConfig {
                     acp_command,
+                    model_id: model,
                     prompt,
                     non_interactive,
                     output_format,

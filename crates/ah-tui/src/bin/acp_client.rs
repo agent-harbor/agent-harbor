@@ -14,6 +14,9 @@ struct Args {
     /// Full command used to launch the ACP-compliant agent
     #[arg(long = "acp-agent-cmd")]
     acp_agent_cmd: String,
+    /// Optional model id to set for the ACP session (sent via `session/set_model`).
+    #[arg(long)]
+    model: Option<String>,
     /// Optional initial prompt
     #[arg(long)]
     prompt: Option<String>,
@@ -46,6 +49,7 @@ async fn main() -> anyhow::Result<()> {
         .context("invalid --acp-agent-cmd")?;
     run_acp_client(AcpClientConfig {
         acp_command: command,
+        model_id: args.model,
         prompt: args.prompt,
         non_interactive: args.non_interactive,
         output_format: args.output_format,

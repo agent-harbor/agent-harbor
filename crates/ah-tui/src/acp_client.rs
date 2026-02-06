@@ -25,8 +25,9 @@
 //! this architecture while using shared translation utilities from ah-acp-bridge.
 
 use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 
 use ah_agents::command_trace_bridge::{
     CommandTraceBridge, CommandTraceBridgeConfig, shim_environment_vars,
@@ -398,6 +399,11 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct AcpClientConfig {
     pub acp_command: AcpLaunchCommand,
+    /// Optional model id to set for the session via ACP `session/set_model`.
+    ///
+    /// This is especially important for Codex ChatGPT-account sessions where
+    /// effort-suffixed model ids (e.g. `gpt-5.2-codex/xhigh`) are rejected.
+    pub model_id: Option<String>,
     pub prompt: Option<String>,
     /// Non-interactive mode: exit after first agent turn completes without
     /// allowing follow-up prompts. When combined with TUI mode, hides the task
@@ -424,6 +430,104 @@ pub struct AcpClientConfig {
     /// When specified, CoreSessionEvents will be forwarded to this socket for
     /// integration with LocalTaskManager or RestTaskManager.
     pub task_manager_socket: Option<PathBuf>,
+}
+
+#[async_trait::async_trait]
+trait AcpSession {
+    async fn start(&mut self) -> anyhow::Result<()>;
+    async fn set_model(&mut self, model_id: &str) -> anyhow::Result<()>;
+    async fn send_prompt(&mut self, prompt: &str) -> anyhow::Result<()>;
+}
+
+#[async_trait::async_trait]
+impl AcpSession for ah_agents::TuiAcpSession {
+    async fn start(&mut self) -> anyhow::Result<()> {
+        ah_agents::TuiAcpSession::start(self).await
+    }
+
+    async fn set_model(&mut self, model_id: &str) -> anyhow::Result<()> {
+        ah_agents::TuiAcpSession::set_model(self, model_id).await
+    }
+
+    async fn send_prompt(&mut self, prompt: &str) -> anyhow::Result<()> {
+        ah_agents::TuiAcpSession::send_prompt(self, prompt).await
+    }
+}
+
+fn normalize_model_id(model_id: &str) -> &str {
+    let trimmed = model_id.trim();
+    let normalized = trimmed.strip_prefix("openai/").unwrap_or(trimmed);
+
+    let Some((base, suffix)) = normalized.split_once('/') else {
+        return normalized;
+    };
+
+    // Codex ACP (and some other OpenAI clients) expose reasoning-effort variants via a
+    // slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions reject
+    // those ids, so normalize to the base model id.
+    if base.starts_with("gpt-")
+        && matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh")
+    {
+        return base;
+    }
+
+    normalized
+}
+
+fn agent_env_vars_with_session_home(
+    mut env_vars: Vec<(String, String)>,
+    session_home: Option<&Path>,
+) -> Vec<(String, String)> {
+    let Some(session_home) = session_home else {
+        return env_vars;
+    };
+
+    let home_value = session_home.to_string_lossy().to_string();
+
+    env_vars.retain(|(key, _)| key != "HOME");
+    env_vars.push(("HOME".to_string(), home_value.clone()));
+
+    #[cfg(windows)]
+    {
+        env_vars.retain(|(key, _)| key != "USERPROFILE");
+        env_vars.push(("USERPROFILE".to_string(), home_value));
+    }
+
+    env_vars
+}
+
+async fn start_session_and_send_initial_prompt(
+    session: &mut impl AcpSession,
+    config: &AcpClientConfig,
+    is_non_interactive: bool,
+) -> anyhow::Result<()> {
+    session.start().await?;
+
+    if let Some(model_id) = config.model_id.as_deref() {
+        let normalized = normalize_model_id(model_id);
+        if !normalized.is_empty() {
+            if let Err(err) = session.set_model(normalized).await {
+                tracing::warn!(
+                    requested_model = %model_id,
+                    normalized_model = %normalized,
+                    error = %err,
+                    "ACP agent did not accept session/set_model; continuing without explicit model"
+                );
+            }
+        }
+    }
+
+    if let Some(prompt) = &config.prompt {
+        tracing::debug!(
+            prompt_len = prompt.len(),
+            prompt_preview = %prompt.chars().take(50).collect::<String>(),
+            non_interactive = is_non_interactive,
+            "Sending initial prompt to ACP agent"
+        );
+        session.send_prompt(prompt).await?;
+    }
+
+    Ok(())
 }
 
 /// Very small TaskManager stub to satisfy the Agent Activity loop.
@@ -1275,6 +1379,15 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             (None, Vec::new(), None, None)
         };
 
+    let agent_env_vars =
+        agent_env_vars_with_session_home(shim_env_vars, config.session_home.as_deref());
+    if let Some(session_home) = &config.session_home {
+        tracing::debug!(
+            session_home = %session_home.display(),
+            "Setting HOME for ACP agent (session-specific credentials)"
+        );
+    }
+
     // Create TuiSessionConfig from AcpClientConfig
     let cwd = std::env::current_dir()?;
     let session_config = ah_agents::tui_session::TuiSessionConfig::builder()
@@ -1282,21 +1395,8 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         .workspace_dir(cwd.clone())
         .pty_cols(120)
         .pty_rows(40)
-        .agent_env_vars(shim_env_vars)
+        .agent_env_vars(agent_env_vars)
         .build();
-
-    // Apply session_home if provided (for credential isolation)
-    // NOTE: TuiAcpSession doesn't directly support session_home, so we need to
-    // modify the agent command to set HOME. This is a workaround.
-    // TODO: Consider adding session_home support to TuiSessionConfig
-    if let Some(session_home) = &config.session_home {
-        tracing::debug!(
-            session_home = %session_home.display(),
-            "Setting HOME for ACP agent (session-specific credentials)"
-        );
-        // We'll need to wrap the command with env HOME=...
-        // For now, we'll use the existing command and let the TuiAcpSession spawn it
-    }
 
     // Create session ID
     let session_id = format!("tui-session-{}", Uuid::new_v4());
@@ -1304,29 +1404,8 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Create TuiAcpSession
     let mut session = ah_agents::TuiAcpSession::new(session_id.clone(), session_config)?;
 
-    // Start the session (spawns agent subprocess and performs ACP initialization)
     tracing::debug!("Starting TuiAcpSession");
-    session.start().await?;
-
-    // Send initial prompt if provided and non-interactive
-    if is_non_interactive {
-        if let Some(prompt) = &config.prompt {
-            tracing::debug!(
-                prompt_len = prompt.len(),
-                prompt_preview = %prompt.chars().take(50).collect::<String>(),
-                "Sending initial prompt to ACP agent (non-interactive mode)"
-            );
-            session.send_prompt(prompt).await?;
-        }
-    } else if let Some(prompt) = &config.prompt {
-        // Interactive mode with initial prompt
-        tracing::debug!(
-            prompt_len = prompt.len(),
-            prompt_preview = %prompt.chars().take(50).collect::<String>(),
-            "Sending initial prompt to ACP agent (interactive mode)"
-        );
-        session.send_prompt(prompt).await?;
-    }
+    start_session_and_send_initial_prompt(&mut session, &config, is_non_interactive).await?;
 
     // Tool registry for correlating ToolUse/ToolResult events
     let mut tool_registry = HashMap::<String, AgentActivityRow>::new();
@@ -1540,5 +1619,138 @@ mod tests {
             }
             other => panic!("unexpected message {other:?}"),
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingSession {
+        calls: Vec<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl AcpSession for RecordingSession {
+        async fn start(&mut self) -> anyhow::Result<()> {
+            self.calls.push("start".to_string());
+            Ok(())
+        }
+
+        async fn set_model(&mut self, model_id: &str) -> anyhow::Result<()> {
+            self.calls.push(format!("set_model:{model_id}"));
+            Ok(())
+        }
+
+        async fn send_prompt(&mut self, prompt: &str) -> anyhow::Result<()> {
+            self.calls.push(format!("prompt:{prompt}"));
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sets_model_before_sending_prompt() {
+        let mut session = RecordingSession::default();
+        let config = AcpClientConfig {
+            acp_command: AcpLaunchCommand::from_command_string("mock-agent")
+                .expect("mock agent cmd"),
+            model_id: Some("openai/gpt-5.2-codex".to_string()),
+            prompt: Some("hello".to_string()),
+            non_interactive: false,
+            output_format: ah_domain_types::OutputFormat::Text,
+            session_home: None,
+            task_manager_socket: None,
+        };
+
+        start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
+            .await
+            .expect("runner");
+
+        assert_eq!(
+            session.calls,
+            vec![
+                "start".to_string(),
+                "set_model:gpt-5.2-codex".to_string(),
+                "prompt:hello".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn strips_openai_effort_suffixes_for_codex_models() {
+        let mut session = RecordingSession::default();
+        let config = AcpClientConfig {
+            acp_command: AcpLaunchCommand::from_command_string("mock-agent")
+                .expect("mock agent cmd"),
+            model_id: Some("gpt-5.2-codex/xhigh".to_string()),
+            prompt: Some("hello".to_string()),
+            non_interactive: false,
+            output_format: ah_domain_types::OutputFormat::Text,
+            session_home: None,
+            task_manager_socket: None,
+        };
+
+        start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
+            .await
+            .expect("runner");
+
+        assert_eq!(
+            session.calls,
+            vec![
+                "start".to_string(),
+                "set_model:gpt-5.2-codex".to_string(),
+                "prompt:hello".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn does_not_set_model_when_absent() {
+        let mut session = RecordingSession::default();
+        let config = AcpClientConfig {
+            acp_command: AcpLaunchCommand::from_command_string("mock-agent")
+                .expect("mock agent cmd"),
+            model_id: None,
+            prompt: Some("hello".to_string()),
+            non_interactive: false,
+            output_format: ah_domain_types::OutputFormat::Text,
+            session_home: None,
+            task_manager_socket: None,
+        };
+
+        start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
+            .await
+            .expect("runner");
+
+        assert_eq!(
+            session.calls,
+            vec!["start".to_string(), "prompt:hello".to_string()]
+        );
+    }
+
+    #[test]
+    fn agent_env_vars_sets_home_when_session_home_provided() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let home_value = dir.path().to_string_lossy().to_string();
+
+        let env_vars = agent_env_vars_with_session_home(
+            vec![
+                ("HOME".to_string(), "/old".to_string()),
+                ("FOO".to_string(), "bar".to_string()),
+            ],
+            Some(dir.path()),
+        );
+
+        assert_eq!(
+            env_vars.iter().filter(|(key, _)| key == "HOME").count(),
+            1,
+            "expected HOME to be overridden, got env_vars={env_vars:?}"
+        );
+        assert!(
+            env_vars
+                .iter()
+                .any(|(key, value)| key == "HOME" && value == &home_value),
+            "expected HOME={home_value}, got env_vars={env_vars:?}"
+        );
+        assert!(
+            env_vars.iter().any(|(key, value)| key == "FOO" && value == "bar"),
+            "expected FOO to be preserved, got env_vars={env_vars:?}"
+        );
     }
 }
