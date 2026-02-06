@@ -6,26 +6,22 @@
 /// <reference types="vite/client" />
 
 /**
- * SolidJS internal hydration state object.
- * Used to signal whether SSR hydration data is present and track hydration progress.
+ * SolidJS hydration tracking object.
+ * This is used internally by SolidJS to track hydration state.
+ * We declare it here to support CSR-only rendering in entry-client-csr.tsx
+ * where we initialize it to prevent hydration errors.
  */
 interface SolidHydrationState {
-  /** Whether hydration is complete */
   done: boolean;
-  /** Set of completed hydration IDs */
-  completed: Set<string>;
-  /** Pending hydration events */
+  completed: Set<unknown>;
   events: unknown[];
-  /** Hydration registry */
   r: Record<string, unknown>;
 }
 
 declare global {
   /**
-   * SolidJS hydration state, set by the server during SSR.
-   * In CSR-only mode, this can be manually initialized to prevent hydration errors.
+   * SolidJS hydration state - used in CSR mode to prevent hydration errors.
    */
-   
   var _$HY: SolidHydrationState | undefined;
 }
 

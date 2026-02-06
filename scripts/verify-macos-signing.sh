@@ -598,8 +598,8 @@ test_provisioning_profiles() {
     # Extract and display profile info (requires security command)
     if command -v security &>/dev/null; then
       local profile_name
-      profile_name=$(security cms -D -i "$app_profile" 2>/dev/null | \
-        grep -A1 '<key>Name</key>' | grep '<string>' | \
+      profile_name=$(security cms -D -i "$app_profile" 2>/dev/null |
+        grep -A1 '<key>Name</key>' | grep '<string>' |
         sed 's/.*<string>\(.*\)<\/string>.*/\1/' | head -1)
       if [[ -n "$profile_name" ]]; then
         info "Profile name: $profile_name"

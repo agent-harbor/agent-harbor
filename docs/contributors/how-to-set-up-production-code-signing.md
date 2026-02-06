@@ -379,6 +379,7 @@ If the verification script warns about missing provisioning profiles:
    - `PROVISION_PROFILE_EXTENSION` - Base64-encoded extension profile
 
    Verify the profiles were created correctly in the Apple Developer Portal:
+
    ```bash
    # Decode and inspect a profile
    base64 -d <<< "$PROVISION_PROFILE_APP" > /tmp/profile.provisionprofile
@@ -401,6 +402,7 @@ security cms -D -i AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex
 ```
 
 Key fields to check:
+
 - `Name`: Profile name from the Developer Portal
 - `TeamIdentifier`: Should match your Team ID (22N368X833)
 - `Entitlements`: Must include all required entitlements

@@ -27,6 +27,10 @@
         exec ${self'.legacyPackages.rustToolchain}/bin/cargo clippy \
           --workspace --exclude agent-client-protocol --tests --all-targets --all-features --no-deps -- -D warnings
       '';
+      webuiTypeCheckBin = pkgs.writeShellScript "webui-type-check-bin" ''
+        ${skipInNixBuild "webui-type-check"}
+        exec just webui-type-check
+      '';
     in
     {
       pre-commit = {
@@ -62,6 +66,15 @@
                 binPath = eslintBin;
                 extensions = "\\.[jt]s(x?)$";
               };
+            };
+
+            webui-type-check = {
+              enable = true;
+              name = "webui type-check";
+              entry = "${webuiTypeCheckBin}";
+              language = "system";
+              pass_filenames = false;
+              files = "^webui/.*\\.[jt]sx?$";
             };
 
             # Fast auto-fixers and sanity checks
