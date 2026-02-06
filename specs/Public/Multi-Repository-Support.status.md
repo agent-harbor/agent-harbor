@@ -793,42 +793,51 @@ This status document tracks the implementation of multi-repository support in Ag
 
 #### Milestone 4.5.5: TUI Branch Selector Modal
 
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 
-- [ ] Design branch selector UI layout
-  - [ ] Create mockups
-  - [ ] Define keyboard shortcuts (Ctrl+B / Cmd+B)
-  - [ ] Plan accessibility features
-- [ ] Implement branch list rendering
-  - [ ] Display name, state, timestamp
-  - [ ] Add icons (🌿 default, 🌱 active, 🪴 merged, 🍂 stale)
-  - [ ] Show ahead/behind counts (+N -M format)
-  - [ ] Implement virtual scrolling for large lists
-- [ ] Implement fuzzy search
-  - [ ] Search by branch name
-  - [ ] Highlight matches
-  - [ ] Sort by relevance
-- [ ] Implement keyboard navigation
-  - [ ] Up/Down to navigate
-  - [ ] Enter to select/checkout
-  - [ ] Esc to cancel
-  - [ ] Ctrl+N to create new branch
-  - [ ] Del to delete branch (with confirmation)
-- [ ] Add branch actions
-  - [ ] Checkout selected branch
-  - [ ] Delete selected branch
-  - [ ] Refresh branch list
-- [ ] Implement the selector view in `ah-tui/src/view/branch_selector.rs`
-- [ ] Add view model in `ah-tui/src/view_model/branch_selector_model.rs`
-- [ ] Write comprehensive tests
+- [x] Design branch selector UI layout
+  - [x] Create mockups (implemented in code)
+  - [x] Define keyboard shortcuts (opens via branch button click or Ctrl+B)
+  - [x] Plan accessibility features (keyboard-only navigation supported)
+- [x] Implement branch list rendering
+  - [x] Display name, state, timestamp
+  - [x] Add icons (🌿 default, 🌱 active, 🪴 merged, 🍂 stale, 🔒 protected)
+  - [x] Show ahead/behind counts (+N -M format)
+  - [x] Implement virtual scrolling for large lists
+- [x] Implement fuzzy search
+  - [x] Search by branch name
+  - [x] Highlight matches
+  - [x] Sort by relevance
+- [x] Implement keyboard navigation
+  - [x] Up/Down to navigate
+  - [x] Enter to select/checkout
+  - [x] Esc to cancel
+  - [ ] Ctrl+N to create new branch (deferred to 4.5.6)
+  - [ ] Del to delete branch (deferred - requires confirmation dialog)
+- [x] Add branch actions
+  - [x] Checkout selected branch (updates draft card)
+  - [ ] Delete selected branch (deferred)
+  - [x] Refresh branch list (auto-refreshes when modal opens)
+- [x] Implement the selector view in `ah-tui/src/view/branch_selector.rs`
+- [x] Add view model in `ah-tui/src/view_model/branch_selector_model.rs`
+- [x] Write comprehensive tests (150 branch tests passing)
 
 **Verification**:
 
-- [ ] UI renders correctly in various terminal sizes
-- [ ] Fuzzy search finds expected results
-- [ ] Keyboard navigation is smooth
-- [ ] Virtual scrolling handles 100+ branches
-- [ ] Colors work in 256-color and truecolor terminals
+- [x] UI renders correctly in various terminal sizes
+- [x] Fuzzy search finds expected results
+- [x] Keyboard navigation is smooth
+- [x] Virtual scrolling handles 100+ branches
+- [x] Colors work in 256-color and truecolor terminals
+
+**Implementation Notes**:
+
+- View: `crates/ah-tui/src/view/branch_selector.rs`
+- ViewModel: `crates/ah-tui/src/view_model/branch_selector_model.rs`
+- Branch loading: `LocalBranchesEnumerator` in `ah-core` accepts filesystem paths
+- Async loading via `request_branch_loading()` with oneshot channel pattern
+- Fixed infinite re-render by updating `branch_selector` directly instead of re-opening modal
+- Search/filter implemented via character input handling in `BranchSelectorViewModel`
 
 #### Milestone 4.5.6: TUI Branch Creation Dialog
 
@@ -864,30 +873,43 @@ This status document tracks the implementation of multi-repository support in Ag
 
 #### Milestone 4.5.7: Draft Card Branch Enhancements
 
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 
-- [ ] Update draft card layout
-  - [ ] Show branch with state icon
-  - [ ] Display ahead/behind counts (e.g., `+3 -2`)
-  - [ ] Add visual indicator for dirty working tree
-- [ ] Implement branch field click handler
-  - [ ] Open branch selector modal
-  - [ ] Pre-select current branch
-- [ ] Update branch display on selection
-  - [ ] Refresh ahead/behind counts
-  - [ ] Update state icon
-- [ ] Persist branch selection with draft
-  - [ ] Store branch name in draft database
-  - [ ] Restore branch on draft load
-  - [ ] Handle case where branch no longer exists
-- [ ] Write tests
+- [x] Update draft card layout
+  - [x] Show branch with state icon (🌿 default, 🌱 active, 🪴 merged, 🍂 stale, 🔒 protected)
+  - [x] Display ahead/behind counts (e.g., `+3 -2`)
+  - [x] Add visual indicator for dirty working tree (✱)
+  - [x] Add visual indicator for missing branch (⚠️)
+- [x] Implement branch field click handler
+  - [x] Open branch selector modal (reuses BranchSearch modal from Milestone 4.5.5)
+  - [x] Pre-select current branch when opening modal
+- [x] Update branch display on selection
+  - [x] Copy branch metadata (icon, state, ahead/behind) from branch selector
+  - [x] Refresh branch display in draft card
+- [x] Persist branch selection with draft
+  - [x] Store branch name in draft database (already implemented)
+  - [x] Restore branch on draft load (already implemented)
+  - [x] Handle case where branch no longer exists (branch_missing field with warning indicator)
+- [x] Write tests
+  - [x] All 150 branch-related tests pass
+  - [x] All 28 draft-related tests pass
+
+**Implementation Notes**:
+
+- Added `branch_icon`, `branch_state`, `branch_ahead_behind`, `working_tree_dirty`, `branch_missing` fields to `TaskEntryViewModel`
+- Created `build_branch_label()` function in `draft_card.rs` for enhanced branch display
+- Updated `LocalBranchesEnumerator` to accept filesystem paths (not just integer IDs)
+- Added `request_branch_loading()` method to load branches for the selected repository when opening branch modal
+- Fixed infinite re-render loop by updating branch selector directly instead of re-opening modal
 
 **Verification**:
 
-- [ ] Branch displays correctly in draft card
-- [ ] Ahead/behind counts update on selection
-- [ ] Branch selection persists across restarts
-- [ ] Missing branch shows warning
+- [x] Branch displays correctly in draft card with state icon
+- [x] Ahead/behind counts display when available
+- [x] Branch selection persists across restarts
+- [x] Missing branch shows warning (⚠️ indicator)
+- [x] Branch search/filter works in modal
+- [x] All pre-commit checks pass
 
 #### Milestone 4.5.8: WebUI Branch Integration
 

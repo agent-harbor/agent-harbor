@@ -160,6 +160,7 @@ static DRAFT_BUTTON_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
 static DASHBOARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
     // Global shortcuts
     KeyboardOperation::OpenRepositorySwitcher,
+    KeyboardOperation::OpenBranchSwitcher,
     KeyboardOperation::MoveToNextLine,
     KeyboardOperation::MoveToPreviousLine,
     KeyboardOperation::MoveToNextField,
@@ -1613,9 +1614,20 @@ impl ViewModel {
                 }
                 ModalState::BranchSearch => {
                     // Apply selected branch to the current draft card
+                    // Phase 4.5.7: Also update branch metadata (icon, state, ahead/behind)
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         if let Some(card) = self.draft_cards.get_mut(idx) {
                             card.branch = selected_option;
+
+                            // Reset branch metadata to defaults when selecting a new branch
+                            // Note: dashboard_model doesn't have the specialized branch_selector,
+                            // so we can't copy detailed metadata here. The full agents_selector_model
+                            // implementation has access to the branch_selector for metadata.
+                            card.branch_icon = crate::view_model::BranchIcon::default();
+                            card.branch_state = crate::view_model::BranchState::default();
+                            card.branch_ahead_behind = None;
+                            card.branch_missing = false;
+
                             card.focus_element = CardFocusElement::TaskDescription;
                         }
                     }
@@ -4545,6 +4557,12 @@ impl ViewModel {
                 self.open_modal(ModalState::RepositorySearch);
                 true
             }
+            KeyboardOperation::OpenBranchSwitcher => {
+                // Open the branch selector modal from any context (Ctrl+B)
+                // This is a global shortcut that works regardless of current focus
+                self.open_modal(ModalState::BranchSearch);
+                true
+            }
             _ => false, // Other operations not implemented yet
         }
     }
@@ -6435,6 +6453,12 @@ pub fn create_draft_card_from_task(
         is_agent_processing: false,
         repository_id: task.repository_id, // Link to catalog if available
         repository_catalog_missing: false, // Will be set true if catalog entry was deleted
+        // Branch enhancement metadata (Phase 4.5.7)
+        branch_icon: crate::view_model::BranchIcon::default(),
+        branch_state: crate::view_model::BranchState::default(),
+        branch_ahead_behind: None,
+        working_tree_dirty: false,
+        branch_missing: false,
     }
 }
 
@@ -6627,6 +6651,12 @@ fn create_draft_card_view_models(
                 is_agent_processing: false,
                 repository_id: draft.repository_id.clone(),
                 repository_catalog_missing: false, // Will be set true if catalog entry was deleted
+                // Branch enhancement metadata (Phase 4.5.7)
+                branch_icon: crate::view_model::BranchIcon::default(),
+                branch_state: crate::view_model::BranchState::default(),
+                branch_ahead_behind: None,
+                working_tree_dirty: false,
+                branch_missing: false,
             }
         })
         .collect()

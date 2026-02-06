@@ -35,9 +35,56 @@ pub struct Repository {
 }
 
 /// Branch information
+///
+/// Rich metadata about a branch, including its current state, tracking info,
+/// and commit details. Used for display in branch selectors and modals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Branch {
+    /// Branch name (e.g., "main", "feature/new-ui")
     pub name: String,
+
+    /// Whether this is the default/primary branch (e.g., "main", "master")
     pub is_default: bool,
+
+    /// Whether this is the currently checked-out branch in the VCS
+    pub is_current: bool,
+
+    /// Whether this branch is protected from direct pushes
+    pub is_protected: bool,
+
+    /// Branch lifecycle state: "active", "merged", "stale", or "unknown"
+    pub state: String,
+
+    /// Number of commits ahead of upstream (None if no upstream configured)
+    pub ahead_count: Option<usize>,
+
+    /// Number of commits behind upstream (None if no upstream configured)
+    pub behind_count: Option<usize>,
+
+    /// Unix timestamp (seconds since epoch) of the tip commit
+    /// Used for sorting by recency and detecting stale branches
+    pub tip_commit_time: Option<i64>,
+
+    /// First line of the tip commit message (for display)
+    pub tip_commit_message: Option<String>,
+
+    /// Full SHA of the tip commit
     pub last_commit: Option<String>,
+}
+
+impl Default for Branch {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            is_default: false,
+            is_current: false,
+            is_protected: false,
+            state: "active".to_string(),
+            ahead_count: None,
+            behind_count: None,
+            tip_commit_time: None,
+            tip_commit_message: None,
+            last_commit: None,
+        }
+    }
 }

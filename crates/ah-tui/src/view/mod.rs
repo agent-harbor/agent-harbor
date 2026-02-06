@@ -70,6 +70,7 @@ pub mod activity_card; // ActivityCard trait for card type abstraction
 pub mod agent_session_view; // Agent Activity mock mode rendering
 pub mod autocomplete; // Autocomplete rendering components
 pub mod card_rendering; // Specialized card rendering (markdown, code blocks, diff)
+pub mod branch_selector; // Branch selector widget for branch management
 pub mod colors; // Color manipulation utilities
 pub mod dashboard_view; // Dashboard rendering components
 pub mod dialogs;

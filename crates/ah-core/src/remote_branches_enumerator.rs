@@ -37,6 +37,13 @@ impl<C: RestApiClient> super::BranchesEnumerator for RemoteBranchesEnumerator<C>
                 .map(|info| Branch {
                     name: info.name,
                     is_default: info.is_default,
+                    is_current: false, // Remote API doesn't provide current branch info
+                    is_protected: false, // Could be added to API in the future
+                    state: "active".to_string(),
+                    ahead_count: None,
+                    behind_count: None,
+                    tip_commit_time: None,
+                    tip_commit_message: None,
                     last_commit: info.last_commit,
                 })
                 .collect(),
