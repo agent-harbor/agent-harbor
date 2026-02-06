@@ -67,4 +67,10 @@ DEST_BINARY="$CLI_DIR/ah-$ARCH_NAME"
 cp "$SOURCE_BINARY" "$DEST_BINARY"
 chmod +x "$DEST_BINARY"
 
+# Ad-hoc sign the binary (required on macOS to prevent SIGKILL when spawned from Electron)
+if [[ "$(uname)" == "Darwin" ]]; then
+  echo "Ad-hoc signing binary for macOS..."
+  codesign -s - "$DEST_BINARY" 2>/dev/null || true
+fi
+
 echo "Copied CLI binary to $DEST_BINARY"
