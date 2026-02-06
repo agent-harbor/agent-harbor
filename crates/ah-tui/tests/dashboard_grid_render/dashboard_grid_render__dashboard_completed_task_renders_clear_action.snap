@@ -1,9 +1,20 @@
 ---
 source: crates/ah-tui/tests/dashboard_grid_render.rs
-assertion_line: 244
+assertion_line: 308
 expression: ascii
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
+║  ╭──────────╮                                                                  ║
+║╭─┤ New Task ├─────────────────────────────────────────────────────────────────╮║
+║│ ╰──────────╯                                                                 │║
+║│  Describe what you want the agent to do...                                   │║
+║│                                                                              │║
+║│                                                                              │║
+║│                                                                              │║
+║│                                                                              │║
+║│ ╭─────────┬─────────────────┬─────────┬──────────────────╮╭──────┬───────────╮║
+║╰─┤ ⚔ ARENA │ 📁  agent-harbor │ 🌿  main │ 🤖  GPT-5.2 Codex ├┤ ⏎ GO │ ≡ OPTIONS ├║
+║  ╰─────────┴─────────────────┴─────────┴──────────────────╯╰──────┴───────────╯║
 ║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
 ║┌✓ [DONE] Task 0──────────────────────┐                                         ║
 ║│agent-harbor • branch-0              │                                         ║
@@ -14,17 +25,6 @@ expression: ascii
 ║│                                     │                                         ║
 ║│                                     │                                         ║
 ║└─────────────────────────────────────┘                                         ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║  Down Move cursor to next line • Up Move cursor to previous line • Tab Move to ║
