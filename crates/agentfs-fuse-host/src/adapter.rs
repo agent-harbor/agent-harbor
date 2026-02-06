@@ -685,7 +685,7 @@ pub struct AgentFsFuse {
     inode_handles: HashMap<u64, HashSet<u64>>,
     /// Map handle IDs to (inode, owning pid)
     handle_index: HashMap<u64, (u64, u32)>,
-    /// Per-handle write back state
+    /// Per-handle writeback state (used only when async writes are enabled).
     handle_write_states: HashMap<u64, Arc<WriteHandleState>>,
     /// Cache of special node kinds keyed by canonical path
     path_special_kinds: HashMap<Vec<u8>, SpecialNodeKind>,
@@ -722,6 +722,8 @@ pub struct AgentFsFuse {
     inflight_writes: Arc<AtomicU64>,
     /// Max observed concurrent write depth
     max_write_depth: Arc<AtomicU64>,
+    /// Whether async write dispatch is enabled.
+    async_writes_enabled: bool,
     /// Worker dispatcher for offloading writes
     write_dispatcher: WriteDispatcher,
     /// Optional kernel notifier for cache invalidation
@@ -821,6 +823,9 @@ impl AgentFsFuse {
         let trace_writes = std::env::var("AGENTFS_FUSE_TRACE_WRITES")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let async_writes_enabled = std::env::var("AGENTFS_FUSE_ASYNC_WRITES")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         #[cfg(target_os = "linux")]
         let enable_passthrough = std::env::var("AGENTFS_FUSE_PASSTHROUGH")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -831,7 +836,14 @@ impl AgentFsFuse {
 
         let inflight_writes = Arc::new(AtomicU64::new(0));
         let max_write_depth = Arc::new(AtomicU64::new(0));
-        let write_dispatcher = WriteDispatcher::new(Arc::clone(&core), write_worker_count());
+        let write_dispatcher = WriteDispatcher::new(
+            Arc::clone(&core),
+            if async_writes_enabled {
+                write_worker_count()
+            } else {
+                0
+            },
+        );
         let notifier_slot = Arc::new(Mutex::new(None));
 
         // Get the process UID/GID to use for control file ownership.
@@ -882,6 +894,7 @@ impl AgentFsFuse {
             trace_writes,
             inflight_writes,
             max_write_depth,
+            async_writes_enabled,
             write_dispatcher,
             notifier_slot,
             lookup_refcounts: HashMap::new(),
@@ -1364,11 +1377,17 @@ impl AgentFsFuse {
         self.core.get_process_branch_binding(pid.as_u32()).unwrap_or(BranchId::DEFAULT)
     }
 
+    #[inline]
+    fn is_branch_scoped_path_bytes(path: &[u8]) -> bool {
+        path == b"/target"
+            || path.starts_with(b"/target/")
+            || path.ends_with(b"/target")
+            || path.windows(b"/target/".len()).any(|window| window == b"/target/")
+    }
+
+    #[inline]
     fn is_branch_scoped_path(path: &Path) -> bool {
-        use std::path::Component;
-        path.components().any(|component| {
-            matches!(component, Component::Normal(name) if name == OsStr::new("target"))
-        })
+        Self::is_branch_scoped_path_bytes(path.as_os_str().as_bytes())
     }
 
     fn target_path_is_dirty(&self, branch_id: BranchId, canonical_path: &[u8]) -> bool {
@@ -1377,8 +1396,13 @@ impl AgentFsFuse {
             .is_some_and(|paths| paths.contains(canonical_path))
     }
 
-    fn target_path_is_directory(&self, pid: &PID, logical_path: &Path) -> bool {
-        if !Self::is_branch_scoped_path(logical_path) {
+    fn target_path_is_directory(
+        &self,
+        pid: &PID,
+        canonical_path: &[u8],
+        logical_path: &Path,
+    ) -> bool {
+        if !Self::is_branch_scoped_path_bytes(canonical_path) {
             return false;
         }
         match self.core.getattr(pid, logical_path) {
@@ -1391,9 +1415,9 @@ impl AgentFsFuse {
         &mut self,
         pid: &PID,
         canonical_path: &[u8],
-        logical_path: &Path,
+        _logical_path: &Path,
     ) -> bool {
-        if !Self::is_branch_scoped_path(logical_path) {
+        if !Self::is_branch_scoped_path_bytes(canonical_path) {
             return false;
         }
         let branch_id = self.branch_id_for_pid(pid);
@@ -1429,14 +1453,14 @@ impl AgentFsFuse {
         canonical_path: &[u8],
         logical_path: &Path,
     ) -> bool {
-        if !Self::is_branch_scoped_path(logical_path) {
+        if !Self::is_branch_scoped_path_bytes(canonical_path) {
             return false;
         }
         let branch_id = self.branch_id_for_pid(pid);
         if self.target_path_is_dirty(branch_id, canonical_path) {
             return true;
         }
-        if self.target_path_is_directory(pid, logical_path) {
+        if self.target_path_is_directory(pid, canonical_path, logical_path) {
             return true;
         }
         match self.core.is_path_clean(pid, logical_path) {
@@ -1460,7 +1484,7 @@ impl AgentFsFuse {
         canonical_path: &[u8],
         logical_path: &Path,
     ) -> bool {
-        if !Self::is_branch_scoped_path(logical_path) {
+        if !Self::is_branch_scoped_path_bytes(canonical_path) {
             return false;
         }
         let became_dirty = self.mark_target_path_dirty(pid, canonical_path, logical_path);
@@ -1978,9 +2002,11 @@ impl AgentFsFuse {
     fn track_handle(&mut self, ino: u64, fh: u64, pid: &PID) {
         self.inode_handles.entry(ino).or_default().insert(fh);
         self.handle_index.insert(fh, (ino, pid.as_u32()));
-        self.handle_write_states
-            .entry(fh)
-            .or_insert_with(|| Arc::new(WriteHandleState::new()));
+        if self.async_writes_enabled {
+            self.handle_write_states
+                .entry(fh)
+                .or_insert_with(|| Arc::new(WriteHandleState::new()));
+        }
     }
 
     fn untrack_handle(&mut self, ino: u64, fh: u64) {
@@ -1999,6 +2025,13 @@ impl AgentFsFuse {
             .get(&ino)
             .and_then(|handles| handles.iter().next())
             .and_then(|fh| self.handle_index.get(fh).map(|(_, pid)| (*fh, PID::new(*pid))))
+    }
+
+    fn pid_for_handle_or_request(&self, fh: u64, req: &Request) -> PID {
+        self.handle_index
+            .get(&fh)
+            .map(|(_, pid)| PID::new(*pid))
+            .unwrap_or_else(|| self.get_client_pid(req))
     }
 
     fn handle_write_state(&self, fh: u64) -> Option<Arc<WriteHandleState>> {
@@ -2442,122 +2475,6 @@ impl AgentFsFuse {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn try_passthrough_create(
-        &mut self,
-        req: PassthroughOpenRequest<'_>,
-        reply: ReplyCreate,
-        ttl: &Duration,
-        attr: &FileAttr,
-        generation: u64,
-    ) -> Result<(), ReplyCreate> {
-        let PassthroughOpenRequest {
-            ino,
-            user_path,
-            handle_id,
-            options,
-            open_flags,
-        } = req;
-
-        self.passthrough_metrics.record_attempt();
-        if !self.passthrough_active() {
-            self.passthrough_metrics.record_not_ready();
-            return Err(reply);
-        }
-
-        let write_intent = options.write || options.append || options.truncate;
-        if write_intent && !self.enable_passthrough_writable {
-            return Err(reply);
-        }
-
-        match self.core.is_handle_clean(handle_id) {
-            Ok(is_clean) => {
-                if write_intent {
-                    if is_clean {
-                        return Err(reply);
-                    }
-                } else if !is_clean {
-                    return Err(reply);
-                }
-            }
-            Err(_) => return Err(reply),
-        }
-
-        let requires_data_path = options.read || options.write || options.append;
-        if !requires_data_path {
-            return Err(reply);
-        }
-
-        let file = match self.core.open_passthrough_backing_file(handle_id, options) {
-            Ok(file) => file,
-            Err(err) => {
-                let Some(path) = self.core.handle_backing_path(handle_id) else {
-                    self.passthrough_metrics.record_missing_path();
-                    return Err(reply);
-                };
-
-                debug!(
-                    target: "agentfs::fuse",
-                    ino,
-                    fh = handle_id.0,
-                    path = %user_path.display(),
-                    backing = %path.display(),
-                    %err,
-                    reason = "open_failed",
-                    "passthrough backing open failed"
-                );
-                self.passthrough_metrics.record_open_failed();
-                return Err(reply);
-            }
-        };
-
-        let backing_id = match reply.open_backing(&file) {
-            Ok(id) => id,
-            Err(err) => {
-                let backing = self.core.handle_backing_path(handle_id);
-                debug!(
-                    target: "agentfs::fuse",
-                    ino,
-                    fh = handle_id.0,
-                    path = %user_path.display(),
-                    backing = ?backing,
-                    %err,
-                    reason = "ioctl_failed",
-                    "open_backing ioctl failed"
-                );
-                self.passthrough_metrics.record_ioctl_failed();
-                if matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
-                    self.passthrough_ready = false;
-                    warn!(
-                        target: "agentfs::fuse",
-                        "Passthrough disabled after permission error (requires CAP_SYS_ADMIN on /dev/fuse connection)"
-                    );
-                    self.log_passthrough_stats();
-                }
-                return Err(reply);
-            }
-        };
-
-        let fh = handle_id.0;
-        let backing_file = if write_intent { Some(file) } else { None };
-        self.passthrough_handles.insert(
-            fh,
-            PassthroughHandle {
-                backing: backing_id,
-                backing_file,
-                writable: write_intent,
-            },
-        );
-
-        if let Some(state) = self.passthrough_handles.get(&fh) {
-            self.passthrough_metrics.record_success();
-            reply.created_passthrough(ttl, attr, generation, fh, open_flags, &state.backing);
-            Ok(())
-        } else {
-            Err(reply)
-        }
-    }
-
     /// macOS stub for try_passthrough_open - passthrough not supported on macOS
     #[cfg(not(target_os = "linux"))]
     fn try_passthrough_open(
@@ -2569,18 +2486,6 @@ impl AgentFsFuse {
         reply: ReplyOpen,
     ) -> Result<(), ReplyOpen> {
         Err(reply) // Passthrough not supported on macOS
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn try_passthrough_create(
-        &mut self,
-        _req: PassthroughOpenRequest<'_>,
-        reply: ReplyCreate,
-        _ttl: &Duration,
-        _attr: &FileAttr,
-        _generation: u64,
-    ) -> Result<(), ReplyCreate> {
-        Err(reply)
     }
 
     /// Convert FUSE flags to OpenOptions
@@ -3960,7 +3865,7 @@ impl fuser::Filesystem for AgentFsFuse {
 
         let handle_id = HandleId(fh);
         let mut buf = vec![0u8; size as usize];
-        let client_pid = self.get_client_pid(req);
+        let client_pid = self.pid_for_handle_or_request(fh, req);
 
         match self.core.read(&client_pid, handle_id, offset as u64, &mut buf) {
             Ok(bytes_read) => {
@@ -4001,13 +3906,36 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         let handle_id = HandleId(fh);
-        let client_pid = self.get_client_pid(req);
+        let client_pid = self.pid_for_handle_or_request(fh, req);
         if let Some(path_bytes) = self.inode_to_path(ino) {
-            let canonical_path = path_bytes.to_vec();
-            let logical_path = self.path_from_bytes(&canonical_path);
-            self.mark_target_path_dirty(&client_pid, &canonical_path, logical_path);
+            if Self::is_branch_scoped_path_bytes(path_bytes) {
+                let canonical_path = path_bytes.to_vec();
+                let logical_path = self.path_from_bytes(&canonical_path);
+                self.mark_target_path_dirty(&client_pid, &canonical_path, logical_path);
+            }
         }
         let trace = self.start_write_trace(req, ino, fh, offset, data.len());
+
+        if !self.async_writes_enabled {
+            // Writes must be applied before we reply to preserve POSIX write ordering semantics.
+            // Some toolchains (e.g., linkers/archivers) may read output files before close/fsync,
+            // and asynchronous writeback can produce corrupted binaries or missing objects.
+            match self.core.write(&client_pid, handle_id, offset as u64, data) {
+                Ok(written) => {
+                    if let Some(trace) = trace {
+                        trace.finish();
+                    }
+                    reply.written(written as u32);
+                }
+                Err(err) => {
+                    if let Some(trace) = trace {
+                        trace.finish();
+                    }
+                    reply.error(errno_from_fs_error(&err));
+                }
+            }
+            return;
+        }
 
         let state = match self.handle_write_state(fh) {
             Some(state) => state,
@@ -4029,46 +3957,18 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         state.begin_write();
-        let async_writes = std::env::var("AGENTFS_FUSE_ASYNC_WRITES")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        if async_writes {
-            let mut buffer = Vec::with_capacity(data.len());
-            buffer.extend_from_slice(data);
-            let job = WriteJob {
-                pid: client_pid,
-                handle_id,
-                offset: offset as u64,
-                data: buffer,
-                completion: state.clone(),
-                trace,
-            };
-            self.write_dispatcher.submit(job);
-            reply.written(data.len() as u32);
-            return;
-        }
-
-        // Writes must be applied before we reply to preserve POSIX write ordering semantics.
-        // Some toolchains (e.g., linkers/archivers) may read output files before close/fsync,
-        // and asynchronous writeback can produce corrupted binaries or missing objects.
-        match self.core.write(&client_pid, handle_id, offset as u64, data) {
-            Ok(written) => {
-                state.finish_write();
-                if let Some(trace) = trace {
-                    trace.finish();
-                }
-                reply.written(written as u32);
-            }
-            Err(err) => {
-                let errno = errno_from_fs_error(&err);
-                state.record_error(errno);
-                state.finish_write();
-                if let Some(trace) = trace {
-                    trace.finish();
-                }
-                reply.error(errno);
-            }
-        }
+        let mut buffer = Vec::with_capacity(data.len());
+        buffer.extend_from_slice(data);
+        let job = WriteJob {
+            pid: client_pid,
+            handle_id,
+            offset: offset as u64,
+            data: buffer,
+            completion: state.clone(),
+            trace,
+        };
+        self.write_dispatcher.submit(job);
+        reply.written(data.len() as u32);
     }
 
     fn release(
@@ -4103,7 +4003,7 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         let handle_id = HandleId(fh);
-        let client_pid = self.get_client_pid(req);
+        let client_pid = self.pid_for_handle_or_request(fh, req);
 
         match self.core.close(&client_pid, handle_id) {
             Ok(()) => reply.ok(),
@@ -4507,42 +4407,8 @@ impl fuser::Filesystem for AgentFsFuse {
                         self.note_target_path_dirty(&client_pid, &full_path, path);
                         let ino = self.fuse_ino_from_node(node_id);
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
-                        self.track_handle(ino, handle_id.0, &client_pid);
                         self.bump_lookup(ino, 1);
                         let open_flags = self.open_flags(false);
-
-                        #[cfg(target_os = "linux")]
-                        if self.passthrough_active() {
-                            match self.try_passthrough_create(
-                                PassthroughOpenRequest {
-                                    ino,
-                                    user_path: path,
-                                    handle_id,
-                                    options: &options,
-                                    open_flags,
-                                },
-                                reply,
-                                &entry_ttl,
-                                &fuse_attr,
-                                0,
-                            ) {
-                                Ok(()) => {
-                                    self.record_path_for_node(&client_pid, full_path, node_id);
-                                    return;
-                                }
-                                Err(reply) => {
-                                    self.record_path_for_node(&client_pid, full_path, node_id);
-                                    reply.created(
-                                        &entry_ttl,
-                                        &fuse_attr,
-                                        0,
-                                        handle_id.0,
-                                        open_flags,
-                                    );
-                                    return;
-                                }
-                            }
-                        }
 
                         self.record_path_for_node(&client_pid, full_path, node_id);
                         reply.created(&entry_ttl, &fuse_attr, 0, handle_id.0, open_flags);
@@ -4604,42 +4470,8 @@ impl fuser::Filesystem for AgentFsFuse {
                     ) {
                         let ino = self.fuse_ino_from_node(node_id);
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
-                        self.track_handle(ino, handle_id.0, &client_pid);
                         self.bump_lookup(ino, 1);
                         let open_flags = self.open_flags(false);
-
-                        #[cfg(target_os = "linux")]
-                        if self.passthrough_active() {
-                            match self.try_passthrough_create(
-                                PassthroughOpenRequest {
-                                    ino,
-                                    user_path: path,
-                                    handle_id,
-                                    options: &options,
-                                    open_flags,
-                                },
-                                reply,
-                                &entry_ttl,
-                                &fuse_attr,
-                                0,
-                            ) {
-                                Ok(()) => {
-                                    self.record_path_for_node(&client_pid, full_path, node_id);
-                                    return;
-                                }
-                                Err(reply) => {
-                                    self.record_path_for_node(&client_pid, full_path, node_id);
-                                    reply.created(
-                                        &entry_ttl,
-                                        &fuse_attr,
-                                        0,
-                                        handle_id.0,
-                                        open_flags,
-                                    );
-                                    return;
-                                }
-                            }
-                        }
 
                         self.record_path_for_node(&client_pid, full_path, node_id);
                         reply.created(&entry_ttl, &fuse_attr, 0, handle_id.0, open_flags);
@@ -4651,38 +4483,8 @@ impl fuser::Filesystem for AgentFsFuse {
                     Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
                         Ok(ino) => {
                             let fuse_attr = self.attr_to_fuse(&attr, ino);
-                            self.track_handle(ino, handle_id.0, &client_pid);
                             self.bump_lookup(ino, 1);
                             let open_flags = self.open_flags(false);
-
-                            #[cfg(target_os = "linux")]
-                            if self.passthrough_active() {
-                                match self.try_passthrough_create(
-                                    PassthroughOpenRequest {
-                                        ino,
-                                        user_path: path,
-                                        handle_id,
-                                        options: &options,
-                                        open_flags,
-                                    },
-                                    reply,
-                                    &entry_ttl,
-                                    &fuse_attr,
-                                    0,
-                                ) {
-                                    Ok(()) => return,
-                                    Err(reply) => {
-                                        reply.created(
-                                            &entry_ttl,
-                                            &fuse_attr,
-                                            0,
-                                            handle_id.0,
-                                            open_flags,
-                                        );
-                                        return;
-                                    }
-                                }
-                            }
 
                             reply.created(&entry_ttl, &fuse_attr, 0, handle_id.0, open_flags);
                         }
@@ -5263,7 +5065,7 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         let handle_id = HandleId(fh);
-        let client_pid = self.get_client_pid(req);
+        let client_pid = self.pid_for_handle_or_request(fh, req);
 
         if let Err(errno) = self.wait_for_handle_writes(fh) {
             reply.error(errno);

@@ -149,9 +149,13 @@
   - [x] Rerun warm-base WorkspaceBench and compare `first_test_ms`.
     - Baseline (pre-passthrough): `/tmp/wsbench-cow-vs-worktree-20251224-010009/agentfs-i5/run.json` median `t_first_test_ms` = 12 311 ms (`git_head=97fa216718378320a6ff7e75556ab1158170330a`).
     - Passthrough-enabled mount: `/tmp/wsbench-agentfs-passthrough-20251226-061010/agentfs-i5/run.json` median `t_first_test_ms` = 1 380 ms (`git_head=97fa216718378320a6ff7e75556ab1158170330a`).
+  - [x] Perf harness (disable create-path passthrough; keep open-path passthrough): `logs/fuse-performance-20260206-105510/summary.json` shows seq_write ratio ≈ 0.90×, seq_read ratio ≈ 0.97×, concurrent_write ratio ≈ 0.82×, metadata ratio ≈ 0.54×.
+    - Notes: removing passthrough from `create` eliminated ~60k `open_backing` ioctl attempts during the metadata subtest (`attempts=18`, `successes=18` in `logs/fuse-performance-20260206-105510/agentfs-fuse-host.log`).
+    - Notes: metadata is more stable than prior runs but still below 0.75× in current environment (latest medians ranged ~0.26×–0.56× depending baseline variance).
 
 - **Implementation Status**
   - Completed: passthrough capability negotiation; passthrough open routing for shared clean read-only handles; safe fallback for write-intent and branch-local/dirty streams.
+  - Completed: removed create-path passthrough attempts to avoid per-file `open_backing` overhead on metadata-heavy workloads; passthrough remains on `open`.
   - Completed: set FUSE passthrough `max_stack_depth` during init so `open_backing` succeeds; perf harness now measures clean shared reads and shows improved `seq_read` ratio.
   - Completed: add optional writable passthrough (`AGENTFS_FUSE_PASSTHROUGH_WRITABLE=1`) for dirty, branch-local opens; guard against passthrough+writeback cache incompatibility.
   - Completed: warm-base WorkspaceBench rerun (5 instances) shows median `t_first_test_ms` improving from 12.3s → 1.38s (paths above).
