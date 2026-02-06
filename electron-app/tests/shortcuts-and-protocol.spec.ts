@@ -102,6 +102,8 @@ test.beforeAll(async () => {
     env: {
       ...process.env,
       NODE_ENV: 'test',
+      // Point Electron to the mock server instead of trying to start ah webui subprocess
+      WEBUI_URL: 'http://localhost:3001',
     },
   });
 
