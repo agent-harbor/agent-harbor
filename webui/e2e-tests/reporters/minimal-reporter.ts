@@ -10,6 +10,11 @@ import * as path from 'path';
 class MinimalReporter implements Reporter {
   private logsDir = 'test-results/logs';
   private testCounter = 0;
+  private passedCount = 0;
+  private failedCount = 0;
+  private skippedCount = 0;
+  private timedOutCount = 0;
+  private otherCount = 0;
 
   constructor() {
     // Ensure logs directory exists
@@ -102,6 +107,7 @@ class MinimalReporter implements Reporter {
     if (result.status === 'passed') {
       // On success: minimal output (just a checkmark)
       process.stdout.write('✅');
+      this.passedCount++;
     } else if (
       result.status === 'failed' ||
       result.status === 'timedOut' ||
@@ -122,15 +128,49 @@ class MinimalReporter implements Reporter {
             : `Error: ${result.error.message.split('\n')[0]}`;
         console.log(`   💥 ${errorMsg}`);
       }
+      if (result.status === 'timedOut') {
+        this.timedOutCount++;
+      } else if (result.status === 'interrupted') {
+        this.otherCount++;
+      } else {
+        this.failedCount++;
+      }
     } else if (result.status === 'skipped') {
       process.stdout.write('⏭️');
+      this.skippedCount++;
+    } else {
+      // Unknown status - show it so we don't miss anything
+      process.stdout.write(`[${result.status}]`);
+      this.otherCount++;
     }
   }
 
   onEnd() {
+    const total =
+      this.passedCount +
+      this.failedCount +
+      this.skippedCount +
+      this.timedOutCount +
+      this.otherCount;
     console.log('\n\n📊 Test Summary:');
+    console.log(`   Total: ${total} tests`);
+    console.log(`   ✅ Passed: ${this.passedCount}`);
+    if (this.failedCount > 0) {
+      console.log(`   ❌ Failed: ${this.failedCount}`);
+    }
+    if (this.timedOutCount > 0) {
+      console.log(`   ⏱️  Timed out: ${this.timedOutCount}`);
+    }
+    if (this.skippedCount > 0) {
+      console.log(`   ⏭️  Skipped: ${this.skippedCount}`);
+    }
+    if (this.otherCount > 0) {
+      console.log(`   🔶 Other: ${this.otherCount}`);
+    }
     console.log(`   📁 All logs saved to: ${this.logsDir}`);
-    console.log('   🔍 Failed test logs contain full error details and stack traces');
+    if (this.failedCount > 0 || this.timedOutCount > 0) {
+      console.log('   🔍 Failed/timed out test logs contain full error details and stack traces');
+    }
   }
 }
 

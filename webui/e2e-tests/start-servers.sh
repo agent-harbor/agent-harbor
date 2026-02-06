@@ -17,7 +17,9 @@ trap cleanup EXIT
 # Create timestamp for this test run
 export TEST_RUN_TIMESTAMP=$(date +"%Y-%m-%dT%H-%M-%S")
 export TEST_RUN_DIR="$(pwd)/test-results/logs/test-run-${TEST_RUN_TIMESTAMP}"
+echo "DEBUG: Creating TEST_RUN_DIR=$TEST_RUN_DIR"
 mkdir -p "$TEST_RUN_DIR"
+echo "DEBUG: Directory created, exists=$(test -d "$TEST_RUN_DIR" && echo yes || echo no)"
 
 # Kill any existing server processes
 echo "Killing any existing server processes..."
@@ -39,6 +41,7 @@ target/debug/mock_server \
 MOCK_API_PID=$!
 cd webui/e2e-tests
 echo "Started mock REST API server (PID: $MOCK_API_PID)"
+echo "DEBUG: Mock log file exists=$(test -f "$TEST_RUN_DIR/mock-api-server.log" && echo yes || echo no)"
 
 # Wait for mock API server to be ready
 for i in {1..10}; do
@@ -126,6 +129,17 @@ echo "🧪 Running tests... (server logs captured to $TEST_RUN_DIR)"
 echo "   📄 View server logs: cat $TEST_RUN_DIR/*.log"
 echo ""
 
+# Run tests and capture exit code
+# Note: We disable set -e temporarily to capture the exit code
+set +e
 yarn test "$@"
+TEST_EXIT_CODE=$?
+set -e
 
-# Cleanup happens via trap
+if [ $TEST_EXIT_CODE -ne 0 ]; then
+  echo ""
+  echo "⚠️  yarn test exited with code $TEST_EXIT_CODE"
+fi
+
+# Exit with the test exit code (cleanup happens via trap)
+exit $TEST_EXIT_CODE
