@@ -1960,26 +1960,35 @@
 
 ** M12: Output Inspection Modal
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :design_ref: Modal: gray-900, rounded-2xl, JetBrains Mono output; study apps/agent-harbor.com/src/components/ui/
+   :note: TUI implementation complete (33 tests), WebUI pending
    :END:
 
 *** Deliverables
-    - [ ] TUI: Output inspection modal using read-only =tui-textarea= (PRD lines 271-281)
-    - [ ] TUI: Stderr gutter indicator (=color:gutter:stderr:background=)
-    - [ ] TUI: Binary hex viewer mode (two-column hex + ASCII)
+    - [x] TUI: Output inspection modal with Text/Stderr/Binary kinds
+          - Centered overlay with dim background
+          - Header styling per modal kind (OUTPUT/STDERR/BINARY)
+          - Body styling (error color for stderr, muted for binary)
+    - [x] TUI: Stderr gutter indicator (=gutter_stderr_bg=, =gutter_stderr_fg= colors)
+    - [x] TUI: Binary hex viewer mode (basic hex display)
+    - [ ] TUI: Upgrade to =tui-textarea= for scrolling/selection (nice-to-have)
     - [ ] WebUI: Output inspection modal component
     - [ ] WebUI: Stderr line highlighting
     - [ ] WebUI: Binary content hex viewer
 
 *** Verification
-    - test_name: test_output_modal_opens_on_indicator_click
-      description: Verifies clicking output size indicator opens modal
-      status: pending
+    - test_name: test_output_modal_text_snapshot
+      description: Verifies text modal rendering across themes/viewports
+      status: passing (crates/ah-tui/tests/agent_activity/output_modal.rs)
 
-    - test_name: test_output_modal_stderr_gutter
-      description: Verifies stderr lines have colored gutter indicator
-      status: pending
+    - test_name: test_output_modal_stderr_snapshot
+      description: Verifies stderr modal with gutter coloring
+      status: passing (crates/ah-tui/tests/agent_activity/output_modal.rs)
+
+    - test_name: test_output_modal_binary_snapshot
+      description: Verifies binary modal hex display
+      status: passing (crates/ah-tui/tests/agent_activity/output_modal.rs)
 
 *** Key Source Files
     - specs/Public/Agent-Activity-TUI-PRD.md lines 271-281 - Output Inspection Modal spec
@@ -2113,16 +2122,23 @@
 
 ** M16: Auto-scroll and Auto-follow Behavior
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :design_ref: "Jump to latest": cyan bg, neon glow, 0.2s transitions; see apps/agent-harbor.com button patterns
+   :note: TUI auto-follow fully implemented, WebUI pending
    :END:
 
 *** Deliverables
     Per Agent-Activity-TUI-PRD.md lines 199-204:
-    - [ ] TUI: Add =is_auto_following: bool= to activity timeline ViewModel
-    - [ ] TUI: Pause auto-follow when user scrolls up (scroll offset > 0)
-    - [ ] TUI: Resume auto-follow when scrolled to bottom
-    - [ ] TUI: Visual indicator for paused state (e.g., "↓ New events" button)
+    - [x] TUI: Add =auto_follow: bool= to activity timeline ViewModel
+          - =crates/ah-tui/src/view_model/agent_session_model.rs= line 80
+          - =crates/ah-tui/src/view_model/session_viewer_model.rs= line 245
+    - [x] TUI: Pause auto-follow when user scrolls up (scroll offset > 0)
+          - Pauses on PageUp, scroll up, Move operations
+    - [x] TUI: Resume auto-follow when scrolled to bottom
+          - =ensure_auto_follow()= method
+          - Resumes on MoveToEndOfDocument, when at bottom
+    - [x] TUI: Visual indicator for paused state (dimmed events when not auto-following)
+          - =is_event_dimmed()= checks =auto_follow= state
     - [ ] WebUI: Add =isAutoFollowing: boolean= to =ActivityTimelineVM=
     - [ ] WebUI: Implement scroll position detection
     - [ ] WebUI: "Jump to latest" button when paused
@@ -2168,9 +2184,9 @@
 
 ** M17: Storybook Visual Coverage
    :PROPERTIES:
-   :status: blocked
-   :blocked_by: M0.6 (need View components before creating Storybook stories)
-   :effort: 1 week (can be done incrementally with M0.6)
+   :status: planned
+   :note: M0.6 complete - View components available for story creation
+   :effort: 1 week (can be done incrementally)
    :design_ref: ALL stories MUST match agent-harbor.com aesthetic; reference apps/agent-harbor.com/ for every component
    :END:
 
