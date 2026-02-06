@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Dashboard MVP scope is fully covered by automated regressions. Keep running targeted regressions for any new bugfix and update the scenario artifact/status file with each new issue.
   :last_updated: 2026-02-06
-  :current_milestone: completed
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -266,7 +266,7 @@
       status: passing
 
     - test_name: tmux_repeated_single_launches_succeed_without_arena
-      description: Repeated single-task launches succeed and keep window-target splits stable.
+      description: Repeated single-task launches succeed, keep window-target splits stable, and preserve shared-window background styling.
       file: crates/ah-core/src/local_task_manager.rs
       status: passing
 
