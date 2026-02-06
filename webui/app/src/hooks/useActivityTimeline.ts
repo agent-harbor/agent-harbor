@@ -38,24 +38,16 @@ import {
   type FileEditEvent,
   type SessionFileReadEvent,
   type SessionUserInputEvent,
-  type SessionPlanEvent,
   type SessionTurnCompleteEvent,
-  type SessionDiffEvent,
   isThinkingEvent,
   isToolExecutionEvent,
   isFileEditEvent,
   isFileReadEvent,
   isUserInputEvent,
-  isPlanEvent,
   isTurnCompleteEvent,
-  isDiffEvent,
   isStatusEvent,
 } from '~/lib/api';
-import {
-  ActivityTimelineVM,
-  type ActivityCard,
-  type ActivityCardType,
-} from '~/viewmodel/activity-timeline-vm';
+import { ActivityTimelineVM, type ActivityCard } from '~/viewmodel/activity-timeline-vm';
 
 // =============================================================================
 // Types
@@ -129,39 +121,6 @@ export interface UseActivityTimelineOptions {
 function generateCardId(event: SessionEvent): string {
   const ts = 'ts' in event ? event.ts : new Date().toISOString();
   return `card-${event.type}-${ts}-${Math.random().toString(36).slice(2, 7)}`;
-}
-
-/**
- * Maps SSE event type to ActivityCardType.
- *
- * Handles the conversion from SSE event types to the semantic card types
- * used by the ViewModel.
- */
-function mapEventTypeToCardType(event: SessionEvent): ActivityCardType | null {
-  switch (event.type) {
-    case 'thinking':
-      return 'thought';
-    case 'tool_execution':
-      return 'ran';
-    case 'file_edit':
-      return 'edited';
-    case 'file_read':
-      return 'read';
-    case 'user_input':
-      return 'user';
-    case 'turn_complete':
-      return 'completed';
-    // Plan events and diff events are not directly mapped to cards
-    // They may be handled differently (e.g., updating existing cards)
-    case 'plan':
-    case 'diff':
-    case 'status':
-    case 'log':
-    case 'progress':
-      return null;
-    default:
-      return null;
-  }
 }
 
 /**
@@ -395,8 +354,6 @@ export function useActivityTimeline(
   // Unsubscribe function ref
   let unsubscribe: (() => void) | null = null;
 
-  // Track last event count for connection state detection
-  let lastEventCount = 0;
   let connectionCheckTimeout: ReturnType<typeof setTimeout> | null = null;
 
   /**
@@ -602,5 +559,7 @@ export function createTimelineFromEvents(events: SessionEvent[]): ActivityTimeli
  * Filters out events that don't map to cards.
  */
 export function convertEventsToCards(events: SessionEvent[]): ActivityCard[] {
-  return events.map(convertSessionEventToCard).filter((card): card is ActivityCard => card !== null);
+  return events
+    .map(convertSessionEventToCard)
+    .filter((card): card is ActivityCard => card !== null);
 }

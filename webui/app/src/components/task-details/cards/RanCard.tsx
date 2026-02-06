@@ -190,9 +190,7 @@ function PipelineVisualization(props: { stages: PipelineStage[] }): JSX.Element 
 
               {/* Output size */}
               <Show when={stage.outputBytes > 0}>
-                <span class="text-gray-500 text-[10px]">
-                  ({formatBytes(stage.outputBytes)})
-                </span>
+                <span class="text-gray-500 text-[10px]">({formatBytes(stage.outputBytes)})</span>
               </Show>
 
               {/* Exit code indicator */}
@@ -473,7 +471,7 @@ export function RanCard(props: RanCardProps): JSX.Element {
           {/* Stop button for running commands */}
           <Show when={props.isRunning && props.onStop}>
             <button
-              onClick={(e) => {
+              onClick={e => {
                 e.stopPropagation();
                 props.onStop?.();
               }}

@@ -142,10 +142,7 @@ impl ScenarioRunner {
 
     /// Schedule an event to be injected at a specific step index.
     pub fn schedule_event_at_step(&mut self, step_index: usize, event: SessionEvent) {
-        self.pending_events
-            .entry(step_index)
-            .or_default()
-            .push(event);
+        self.pending_events.entry(step_index).or_default().push(event);
     }
 
     /// Run the scenario and return the result.
@@ -285,7 +282,9 @@ impl ScenarioRunner {
                 if self.vm.selected() != *expected {
                     return Err(ScenarioError::AssertionFailed(format!(
                         "Step {}: Selected mismatch. Expected {:?}, got {:?}",
-                        step_index, expected, self.vm.selected()
+                        step_index,
+                        expected,
+                        self.vm.selected()
                     )));
                 }
             }
@@ -300,7 +299,9 @@ impl ScenarioRunner {
                 if *index >= activity.len() {
                     return Err(ScenarioError::AssertionFailed(format!(
                         "Step {}: ActivityRow index {} out of bounds (len={})",
-                        step_index, index, activity.len()
+                        step_index,
+                        index,
+                        activity.len()
                     )));
                 }
 
@@ -508,11 +509,8 @@ impl ScenarioRunner {
     /// Compare rendered output with golden file, optionally updating it.
     fn compare_golden(&self, name: &str, actual: &str) -> Result<(), ScenarioError> {
         let scenario_name = sanitize_filename(&self.scenario.name);
-        let golden_path = self
-            .config
-            .goldens_dir
-            .join(&scenario_name)
-            .join(format!("{}.txt", name));
+        let golden_path =
+            self.config.goldens_dir.join(&scenario_name).join(format!("{}.txt", name));
 
         // Ensure parent directory exists
         if let Some(parent) = golden_path.parent() {
@@ -566,10 +564,7 @@ impl ScenarioRunner {
 // --- Helper functions ---
 
 /// Parse a key string and modifiers into a KeyEvent.
-fn parse_key_event(
-    key: &str,
-    modifiers: Option<&Vec<String>>,
-) -> Result<KeyEvent, ScenarioError> {
+fn parse_key_event(key: &str, modifiers: Option<&Vec<String>>) -> Result<KeyEvent, ScenarioError> {
     let key_code = match key.to_lowercase().as_str() {
         "enter" => KeyCode::Enter,
         "esc" | "escape" => KeyCode::Esc,
@@ -600,12 +595,7 @@ fn parse_key_event(
         "f12" => KeyCode::F(12),
         "space" => KeyCode::Char(' '),
         s if s.len() == 1 => KeyCode::Char(s.chars().next().unwrap()),
-        _ => {
-            return Err(ScenarioError::Validation(format!(
-                "Unknown key: '{}'",
-                key
-            )))
-        }
+        _ => return Err(ScenarioError::Validation(format!("Unknown key: '{}'", key))),
     };
 
     let mut key_modifiers = KeyModifiers::NONE;
@@ -620,7 +610,7 @@ fn parse_key_event(
                     return Err(ScenarioError::Validation(format!(
                         "Unknown modifier: '{}'",
                         m
-                    )))
+                    )));
                 }
             }
         }
@@ -659,11 +649,7 @@ fn activity_row_text(row: &AgentActivityRow) -> String {
             file_path,
             description,
             ..
-        } => format!(
-            "{} {}",
-            file_path,
-            description.as_deref().unwrap_or("")
-        ),
+        } => format!("{} {}", file_path, description.as_deref().unwrap_or("")),
         AgentActivityRow::AgentRead { file_path, range } => {
             format!("{} {}", file_path, range.as_deref().unwrap_or(""))
         }
@@ -673,16 +659,10 @@ fn activity_row_text(row: &AgentActivityRow) -> String {
             tool_name,
             last_line,
             ..
-        } => format!(
-            "{} {}",
-            tool_name,
-            last_line.as_deref().unwrap_or("")
-        ),
-        AgentActivityRow::Plan { entries, .. } => entries
-            .iter()
-            .map(|e| e.content.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
+        } => format!("{} {}", tool_name, last_line.as_deref().unwrap_or("")),
+        AgentActivityRow::Plan { entries, .. } => {
+            entries.iter().map(|e| e.content.as_str()).collect::<Vec<_>>().join(", ")
+        }
     }
 }
 
@@ -754,7 +734,13 @@ fn find_text_in_buffer(buffer: &Buffer, needle: &str) -> bool {
 /// Sanitize a string to be used as a filename.
 fn sanitize_filename(name: &str) -> String {
     name.chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -817,22 +803,6 @@ pub fn file_edit_event(
         lines_added,
         lines_removed,
         description: description.map(|s| s.to_string()),
-        ts: chrono::Utc::now(),
-    }
-}
-
-/// Create a Plan event for testing.
-pub fn plan_event(entries: Vec<(&str, ah_core::PlanEntryStatus)>, is_update: bool) -> SessionEvent {
-    SessionEvent::Plan {
-        entries: entries
-            .into_iter()
-            .map(|(content, status)| ah_core::PlanEntry {
-                content: content.to_string(),
-                status,
-                priority: None,
-            })
-            .collect(),
-        is_update,
         ts: chrono::Utc::now(),
     }
 }

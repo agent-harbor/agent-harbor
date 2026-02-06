@@ -142,7 +142,7 @@ function getCardGlowColor(type: ActivityCardTypeLabel): string {
  * - Body area for card-specific content
  * - Dimmed styling for forked events
  */
-export const ActivityCard: ParentComponent<ActivityCardProps> = (props) => {
+export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
   const [isCopied, setIsCopied] = createSignal(false);
   const [isExpanded, setIsExpanded] = createSignal(false);
 
@@ -204,7 +204,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = (props) => {
           {/* Copy button */}
           <Show when={props.onCopy}>
             <button
-              onClick={(e) => {
+              onClick={e => {
                 e.stopPropagation();
                 handleCopy();
               }}
@@ -221,13 +221,28 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = (props) => {
               <Show
                 when={!isCopied()}
                 fallback={
-                  <svg class="w-4 h-4 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
+                  <svg
+                    class="w-4 h-4 text-green-400"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width="2"
+                      d="M5 13l4 4L19 7"
+                    />
                   </svg>
                 }
               >
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+                  />
                 </svg>
               </Show>
             </button>
@@ -236,7 +251,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = (props) => {
           {/* Expand button */}
           <Show when={props.onExpand}>
             <button
-              onClick={(e) => {
+              onClick={e => {
                 e.stopPropagation();
                 handleExpand();
               }}
@@ -257,16 +272,18 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = (props) => {
                 stroke="currentColor"
                 viewBox="0 0 24 24"
               >
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
               </svg>
             </button>
           </Show>
 
           {/* Timestamp */}
-          <time
-            class="text-xs text-gray-500 font-mono"
-            data-testid="card-timestamp"
-          >
+          <time class="text-xs text-gray-500 font-mono" data-testid="card-timestamp">
             {props.timestamp}
           </time>
         </div>

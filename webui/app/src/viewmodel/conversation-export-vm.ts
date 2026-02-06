@@ -54,7 +54,13 @@ export type ExportFormat = 'markdown' | 'pdf' | 'json';
  * - completed: Export completed successfully
  * - error: Export failed
  */
-export type ExportState = 'idle' | 'preparing' | 'exporting' | 'downloading' | 'completed' | 'error';
+export type ExportState =
+  | 'idle'
+  | 'preparing'
+  | 'exporting'
+  | 'downloading'
+  | 'completed'
+  | 'error';
 
 /**
  * Message type for export.
@@ -380,7 +386,7 @@ export function conversationToMarkdown(data: ConversationData, options: ExportOp
  */
 export function conversationToJson(data: ConversationData, options: ExportOptions): string {
   // Filter messages based on options
-  const filteredMessages = data.messages.filter((message) => {
+  const filteredMessages = data.messages.filter(message => {
     if (message.role === 'system' && !options.includeSystemMessages) {
       return false;
     }
@@ -398,7 +404,7 @@ export function conversationToJson(data: ConversationData, options: ExportOption
     sessionId: data.sessionId,
     title: data.title,
     exportedAt: new Date().toISOString(),
-    messages: filteredMessages.map((msg) => ({
+    messages: filteredMessages.map(msg => ({
       id: msg.id,
       role: msg.role,
       content: msg.content,
@@ -717,7 +723,9 @@ export class ConversationExportVM {
    * Whether export is busy (any non-idle state except error/completed).
    */
   get isBusy(): boolean {
-    return this._state === 'preparing' || this._state === 'exporting' || this._state === 'downloading';
+    return (
+      this._state === 'preparing' || this._state === 'exporting' || this._state === 'downloading'
+    );
   }
 
   /**
@@ -926,10 +934,7 @@ export class ConversationExportVM {
    * Gets a summary of the current state.
    */
   get summary(): string {
-    const parts: string[] = [
-      `format: ${this._format}`,
-      `state: ${this._state}`,
-    ];
+    const parts: string[] = [`format: ${this._format}`, `state: ${this._state}`];
 
     if (this._progress > 0) {
       parts.push(`progress: ${this._progress}%`);

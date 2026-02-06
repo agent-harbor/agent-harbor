@@ -271,18 +271,18 @@ fn build_right_segments(
     // Determine whether to show GO or STOP button based on agent processing state
     if card.is_agent_processing {
         // Agent is processing - show STOP button with error color
-        let stop_style =
-            if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
-                // Use brightened error color when selected (STOP is red/error colored)
-                Style::default().fg(brighten_color(theme.error)).add_modifier(Modifier::BOLD)
-            } else {
-                // Non-selected state: use error color for STOP button
-                let mut style = Style::default().fg(theme.error);
-                if BOLD_UNSELECTED_BUTTONS {
-                    style = style.add_modifier(Modifier::BOLD);
-                }
-                style
-            };
+        let stop_style = if is_selected && matches!(card.focus_element, CardFocusElement::GoButton)
+        {
+            // Use brightened error color when selected (STOP is red/error colored)
+            Style::default().fg(brighten_color(theme.error)).add_modifier(Modifier::BOLD)
+        } else {
+            // Non-selected state: use error color for STOP button
+            let mut style = Style::default().fg(theme.error);
+            if BOLD_UNSELECTED_BUTTONS {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            style
+        };
         // Use black square (■) as STOP indicator, matching the running tool card pattern
         segments.push(ControlSegment::new(" ■ STOP ", stop_style));
     } else if card.should_show_spinner() {
@@ -298,21 +298,23 @@ fn build_right_segments(
                 style
             };
         let spinner_char = get_spinner_frame();
-        segments.push(ControlSegment::new(format!(" {} GO ", spinner_char), spinner_style));
+        segments.push(ControlSegment::new(
+            format!(" {} GO ", spinner_char),
+            spinner_style,
+        ));
     } else {
         // Normal state - show GO button with accent color
-        let go_style =
-            if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
-                // Use brightened version of accent color when selected (no underline)
-                Style::default().fg(brighten_color(theme.accent)).add_modifier(Modifier::BOLD)
-            } else {
-                // Non-selected state: optionally bold based on constant
-                let mut style = Style::default().fg(theme.accent);
-                if BOLD_UNSELECTED_BUTTONS {
-                    style = style.add_modifier(Modifier::BOLD);
-                }
-                style
-            };
+        let go_style = if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
+            // Use brightened version of accent color when selected (no underline)
+            Style::default().fg(brighten_color(theme.accent)).add_modifier(Modifier::BOLD)
+        } else {
+            // Non-selected state: optionally bold based on constant
+            let mut style = Style::default().fg(theme.accent);
+            if BOLD_UNSELECTED_BUTTONS {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            style
+        };
         segments.push(ControlSegment::new(" ⏎ GO ", go_style));
     }
 

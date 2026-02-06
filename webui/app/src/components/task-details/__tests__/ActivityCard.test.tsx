@@ -25,11 +25,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
   describe('Basic Rendering', () => {
     it('renders card with correct structure', () => {
       render(() => (
-        <ActivityCard
-          type="thought"
-          title="Test Title"
-          timestamp="10:30:00"
-        >
+        <ActivityCard type="thought" title="Test Title" timestamp="10:30:00">
           <div>Test content</div>
         </ActivityCard>
       ));
@@ -77,11 +73,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
 
       cardTypes.forEach(({ type, icon }) => {
         render(() => (
-          <ActivityCard
-            type={type}
-            title={`${type} title`}
-            timestamp="10:00:00"
-          >
+          <ActivityCard type={type} title={`${type} title`} timestamp="10:00:00">
             <div>Content</div>
           </ActivityCard>
         ));
@@ -102,12 +94,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
   describe('Dimmed Styling', () => {
     it('applies dimmed styling when isDimmed is true', () => {
       render(() => (
-        <ActivityCard
-          type="thought"
-          title="Dimmed Card"
-          timestamp="10:00:00"
-          isDimmed={true}
-        >
+        <ActivityCard type="thought" title="Dimmed Card" timestamp="10:00:00" isDimmed={true}>
           <div>Content</div>
         </ActivityCard>
       ));
@@ -123,12 +110,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
 
     it('does not apply dimmed styling when isDimmed is false', () => {
       render(() => (
-        <ActivityCard
-          type="thought"
-          title="Normal Card"
-          timestamp="10:00:00"
-          isDimmed={false}
-        >
+        <ActivityCard type="thought" title="Normal Card" timestamp="10:00:00" isDimmed={false}>
           <div>Content</div>
         </ActivityCard>
       ));
@@ -147,12 +129,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
       const onCopy = vi.fn();
 
       render(() => (
-        <ActivityCard
-          type="thought"
-          title="Copyable Card"
-          timestamp="10:00:00"
-          onCopy={onCopy}
-        >
+        <ActivityCard type="thought" title="Copyable Card" timestamp="10:00:00" onCopy={onCopy}>
           <div>Content</div>
         </ActivityCard>
       ));
@@ -163,11 +140,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
 
     it('does not show copy button when onCopy is not provided', () => {
       render(() => (
-        <ActivityCard
-          type="thought"
-          title="Non-copyable Card"
-          timestamp="10:00:00"
-        >
+        <ActivityCard type="thought" title="Non-copyable Card" timestamp="10:00:00">
           <div>Content</div>
         </ActivityCard>
       ));
@@ -180,12 +153,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
       const onCopy = vi.fn();
 
       render(() => (
-        <ActivityCard
-          type="thought"
-          title="Copyable Card"
-          timestamp="10:00:00"
-          onCopy={onCopy}
-        >
+        <ActivityCard type="thought" title="Copyable Card" timestamp="10:00:00" onCopy={onCopy}>
           <div>Content</div>
         </ActivityCard>
       ));
@@ -200,12 +168,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
       const onCopy = vi.fn();
 
       render(() => (
-        <ActivityCard
-          type="thought"
-          title="Copyable Card"
-          timestamp="10:00:00"
-          onCopy={onCopy}
-        >
+        <ActivityCard type="thought" title="Copyable Card" timestamp="10:00:00" onCopy={onCopy}>
           <div>Content</div>
         </ActivityCard>
       ));
@@ -243,11 +206,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
 
     it('does not show expand button when onExpand is not provided', () => {
       render(() => (
-        <ActivityCard
-          type="thought"
-          title="Non-expandable Card"
-          timestamp="10:00:00"
-        >
+        <ActivityCard type="thought" title="Non-expandable Card" timestamp="10:00:00">
           <div>Content</div>
         </ActivityCard>
       ));
@@ -315,11 +274,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
   describe('Accessibility', () => {
     it('has proper ARIA attributes', () => {
       render(() => (
-        <ActivityCard
-          type="thought"
-          title="Accessible Card"
-          timestamp="10:00:00"
-        >
+        <ActivityCard type="thought" title="Accessible Card" timestamp="10:00:00">
           <div>Content</div>
         </ActivityCard>
       ));
@@ -336,12 +291,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
 
     it('copy button has proper aria-label', () => {
       render(() => (
-        <ActivityCard
-          type="thought"
-          title="Card"
-          timestamp="10:00:00"
-          onCopy={() => {}}
-        >
+        <ActivityCard type="thought" title="Card" timestamp="10:00:00" onCopy={() => {}}>
           <div>Content</div>
         </ActivityCard>
       ));
@@ -352,12 +302,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
 
     it('expand button has proper aria attributes', () => {
       render(() => (
-        <ActivityCard
-          type="thought"
-          title="Card"
-          timestamp="10:00:00"
-          onExpand={() => {}}
-        >
+        <ActivityCard type="thought" title="Card" timestamp="10:00:00" onExpand={() => {}}>
           <div>Content</div>
         </ActivityCard>
       ));
@@ -371,11 +316,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
   describe('Styling', () => {
     it('applies Agent Harbor design system colors', () => {
       render(() => (
-        <ActivityCard
-          type="thought"
-          title="Styled Card"
-          timestamp="10:00:00"
-        >
+        <ActivityCard type="thought" title="Styled Card" timestamp="10:00:00">
           <div>Content</div>
         </ActivityCard>
       ));
@@ -427,12 +368,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
 
       render(() => (
         <div onClick={onCardClick}>
-          <ActivityCard
-            type="thought"
-            title="Card"
-            timestamp="10:00:00"
-            onCopy={onCopy}
-          >
+          <ActivityCard type="thought" title="Card" timestamp="10:00:00" onCopy={onCopy}>
             <div>Content</div>
           </ActivityCard>
         </div>
@@ -452,12 +388,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
 
       render(() => (
         <div onClick={onCardClick}>
-          <ActivityCard
-            type="thought"
-            title="Card"
-            timestamp="10:00:00"
-            onExpand={onExpand}
-          >
+          <ActivityCard type="thought" title="Card" timestamp="10:00:00" onExpand={onExpand}>
             <div>Content</div>
           </ActivityCard>
         </div>

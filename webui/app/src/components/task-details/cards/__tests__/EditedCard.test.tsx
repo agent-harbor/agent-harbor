@@ -29,12 +29,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         { path: '/src/components/Button.tsx', linesAdded: 10, linesRemoved: 5 },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card).toBeTruthy();
@@ -44,12 +39,7 @@ describe('M0.6: EditedCard Component Tests', () => {
     });
 
     it('renders empty state when no files', () => {
-      render(() => (
-        <EditedCard
-          files={[]}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={[]} timestamp="10:30:00" />);
 
       const emptyState = screen.getByTestId('edited-empty-state');
       expect(emptyState).toBeTruthy();
@@ -57,17 +47,9 @@ describe('M0.6: EditedCard Component Tests', () => {
     });
 
     it('applies dimmed styling when isDimmed is true', () => {
-      const files: EditedFileEntry[] = [
-        { path: '/src/test.ts', linesAdded: 1, linesRemoved: 0 },
-      ];
+      const files: EditedFileEntry[] = [{ path: '/src/test.ts', linesAdded: 1, linesRemoved: 0 }];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-          isDimmed={true}
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" isDimmed={true} />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.classList.contains('opacity-50')).toBe(true);
@@ -76,16 +58,9 @@ describe('M0.6: EditedCard Component Tests', () => {
 
   describe('Diff Statistics Display', () => {
     it('shows green +N for lines added', () => {
-      const files: EditedFileEntry[] = [
-        { path: '/src/test.ts', linesAdded: 25, linesRemoved: 0 },
-      ];
+      const files: EditedFileEntry[] = [{ path: '/src/test.ts', linesAdded: 25, linesRemoved: 0 }];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const addedElement = screen.getByTestId('lines-added');
       expect(addedElement).toBeTruthy();
@@ -94,16 +69,9 @@ describe('M0.6: EditedCard Component Tests', () => {
     });
 
     it('shows red -N for lines removed', () => {
-      const files: EditedFileEntry[] = [
-        { path: '/src/test.ts', linesAdded: 0, linesRemoved: 15 },
-      ];
+      const files: EditedFileEntry[] = [{ path: '/src/test.ts', linesAdded: 0, linesRemoved: 15 }];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const removedElement = screen.getByTestId('lines-removed');
       expect(removedElement).toBeTruthy();
@@ -112,32 +80,18 @@ describe('M0.6: EditedCard Component Tests', () => {
     });
 
     it('shows both additions and deletions', () => {
-      const files: EditedFileEntry[] = [
-        { path: '/src/test.ts', linesAdded: 10, linesRemoved: 5 },
-      ];
+      const files: EditedFileEntry[] = [{ path: '/src/test.ts', linesAdded: 10, linesRemoved: 5 }];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       expect(screen.getByTestId('lines-added').textContent).toBe('+10');
       expect(screen.getByTestId('lines-removed').textContent).toBe('-5');
     });
 
     it('shows "(no changes)" when both are zero', () => {
-      const files: EditedFileEntry[] = [
-        { path: '/src/test.ts', linesAdded: 0, linesRemoved: 0 },
-      ];
+      const files: EditedFileEntry[] = [{ path: '/src/test.ts', linesAdded: 0, linesRemoved: 0 }];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const noChanges = screen.getByTestId('no-changes');
       expect(noChanges).toBeTruthy();
@@ -151,12 +105,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         { path: '/src/components/Button.tsx', linesAdded: 1, linesRemoved: 1 },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('edited-file-path-0');
       expect(pathElement.textContent).toContain('/src/components/');
@@ -168,12 +117,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         { path: '/home/user/project/src/main.rs', linesAdded: 5, linesRemoved: 2 },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('edited-file-path-0');
       const directory = pathElement.querySelector('.text-gray-500');
@@ -186,12 +130,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         { path: '/src/Component.tsx', linesAdded: 1, linesRemoved: 0 },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('edited-file-path-0');
       const filename = pathElement.querySelector('.text-blue-400');
@@ -208,12 +147,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         { path: '/src/c.ts', linesAdded: 2, linesRemoved: 8 },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       expect(screen.getByTestId('edited-file-entry-0')).toBeTruthy();
       expect(screen.getByTestId('edited-file-entry-1')).toBeTruthy();
@@ -226,12 +160,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         { path: '/src/b.ts', linesAdded: 10, linesRemoved: 3 },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const summary = screen.getByTestId('edited-total-summary');
       expect(summary).toBeTruthy();
@@ -242,16 +171,9 @@ describe('M0.6: EditedCard Component Tests', () => {
     });
 
     it('does not show total summary for single file', () => {
-      const files: EditedFileEntry[] = [
-        { path: '/src/single.ts', linesAdded: 5, linesRemoved: 2 },
-      ];
+      const files: EditedFileEntry[] = [{ path: '/src/single.ts', linesAdded: 5, linesRemoved: 2 }];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const summary = screen.queryByTestId('edited-total-summary');
       expect(summary).toBeFalsy();
@@ -275,12 +197,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       // Diff preview should not be visible initially
       let diffPreview = screen.queryByTestId('diff-preview');
@@ -308,12 +225,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       // Click to expand
       const fileEntry = screen.getByTestId('edited-file-entry-0');
@@ -335,12 +247,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       // Click to expand
       const fileEntry = screen.getByTestId('edited-file-entry-0');
@@ -362,12 +269,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       // Click to expand
       const fileEntry = screen.getByTestId('edited-file-entry-0');
@@ -388,12 +290,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const fileEntry = screen.getByTestId('edited-file-entry-0');
       const header = fileEntry.firstElementChild!;
@@ -411,16 +308,9 @@ describe('M0.6: EditedCard Component Tests', () => {
     });
 
     it('does not make file entry clickable without diff preview', () => {
-      const files: EditedFileEntry[] = [
-        { path: '/src/test.ts', linesAdded: 1, linesRemoved: 0 },
-      ];
+      const files: EditedFileEntry[] = [{ path: '/src/test.ts', linesAdded: 1, linesRemoved: 0 }];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const fileEntry = screen.getByTestId('edited-file-entry-0');
       const header = fileEntry.firstElementChild;
@@ -435,12 +325,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         { path: '/src/components/Button.tsx', linesAdded: 1, linesRemoved: 0 },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const title = screen.getByTestId('card-title');
       expect(title.textContent).toBe('Button.tsx');
@@ -453,24 +338,14 @@ describe('M0.6: EditedCard Component Tests', () => {
         { path: '/src/c.ts', linesAdded: 0, linesRemoved: 3 },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const title = screen.getByTestId('card-title');
       expect(title.textContent).toBe('Edited 3 files');
     });
 
     it('shows default title for empty files', () => {
-      render(() => (
-        <EditedCard
-          files={[]}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={[]} timestamp="10:30:00" />);
 
       const title = screen.getByTestId('card-title');
       expect(title.textContent).toBe('Edited files');
@@ -489,12 +364,7 @@ describe('M0.6: EditedCard Component Tests', () => {
         { path: '/src/b.ts', linesAdded: 3, linesRemoved: 0 },
       ];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const copyButton = screen.getByTestId('card-copy-button');
       await fireEvent.click(copyButton);
@@ -508,64 +378,36 @@ describe('M0.6: EditedCard Component Tests', () => {
 
   describe('Styling', () => {
     it('uses monospace font for file paths', () => {
-      const files: EditedFileEntry[] = [
-        { path: '/src/test.ts', linesAdded: 1, linesRemoved: 0 },
-      ];
+      const files: EditedFileEntry[] = [{ path: '/src/test.ts', linesAdded: 1, linesRemoved: 0 }];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('edited-file-path-0');
       expect(pathElement.classList.contains('font-mono')).toBe(true);
     });
 
     it('uses monospace font for diff stats', () => {
-      const files: EditedFileEntry[] = [
-        { path: '/src/test.ts', linesAdded: 1, linesRemoved: 1 },
-      ];
+      const files: EditedFileEntry[] = [{ path: '/src/test.ts', linesAdded: 1, linesRemoved: 1 }];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const stats = screen.getByTestId('diff-stats');
       expect(stats.classList.contains('font-mono')).toBe(true);
     });
 
     it('applies Agent Harbor design system colors', () => {
-      const files: EditedFileEntry[] = [
-        { path: '/src/test.ts', linesAdded: 1, linesRemoved: 0 },
-      ];
+      const files: EditedFileEntry[] = [{ path: '/src/test.ts', linesAdded: 1, linesRemoved: 0 }];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.classList.contains('bg-gray-900')).toBe(true);
     });
 
     it('has edit icon for each entry', () => {
-      const files: EditedFileEntry[] = [
-        { path: '/src/test.ts', linesAdded: 1, linesRemoved: 0 },
-      ];
+      const files: EditedFileEntry[] = [{ path: '/src/test.ts', linesAdded: 1, linesRemoved: 0 }];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const fileEntry = screen.getByTestId('edited-file-entry-0');
       const icon = fileEntry.querySelector('svg');
@@ -575,16 +417,9 @@ describe('M0.6: EditedCard Component Tests', () => {
 
   describe('Accessibility', () => {
     it('has proper card aria-label', () => {
-      const files: EditedFileEntry[] = [
-        { path: '/src/test.ts', linesAdded: 1, linesRemoved: 0 },
-      ];
+      const files: EditedFileEntry[] = [{ path: '/src/test.ts', linesAdded: 1, linesRemoved: 0 }];
 
-      render(() => (
-        <EditedCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.getAttribute('aria-label')).toContain('edited');

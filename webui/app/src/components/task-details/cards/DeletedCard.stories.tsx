@@ -143,12 +143,7 @@ export const RootFile: Story = {
  */
 export const ConfigFiles: Story = {
   args: {
-    files: [
-      '.env.old',
-      '.eslintrc.deprecated',
-      'tsconfig.backup.json',
-      'webpack.old.config.js',
-    ],
+    files: ['.env.old', '.eslintrc.deprecated', 'tsconfig.backup.json', 'webpack.old.config.js'],
     timestamp: '10:29:00',
   },
 };

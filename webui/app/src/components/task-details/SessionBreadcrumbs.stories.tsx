@@ -19,7 +19,11 @@
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { SessionBreadcrumbs, type SessionPathEntry, type SiblingSession } from './SessionBreadcrumbs';
+import {
+  SessionBreadcrumbs,
+  type SessionPathEntry,
+  type SiblingSession,
+} from './SessionBreadcrumbs';
 
 // =============================================================================
 // Test Data
@@ -108,7 +112,7 @@ export const SingleSession: Story = {
   args: {
     workspaceName: 'my-project',
     sessionPath: singleSessionPath,
-    onNavigate: (id) => console.log('Navigate to:', id),
+    onNavigate: id => console.log('Navigate to:', id),
     onWorkspaceClick: () => console.log('Navigate to workspace'),
   },
 };
@@ -121,7 +125,7 @@ export const TwoLevelPath: Story = {
   args: {
     workspaceName: 'agent-harbor',
     sessionPath: twoLevelPath,
-    onNavigate: (id) => console.log('Navigate to:', id),
+    onNavigate: id => console.log('Navigate to:', id),
     onWorkspaceClick: () => console.log('Navigate to workspace'),
   },
 };
@@ -134,7 +138,7 @@ export const ThreeLevelPath: Story = {
   args: {
     workspaceName: 'my-app',
     sessionPath: threeLevelPath,
-    onNavigate: (id) => console.log('Navigate to:', id),
+    onNavigate: id => console.log('Navigate to:', id),
     onWorkspaceClick: () => console.log('Navigate to workspace'),
   },
 };
@@ -147,7 +151,7 @@ export const DeepPath: Story = {
   args: {
     workspaceName: 'enterprise-app',
     sessionPath: deepPath,
-    onNavigate: (id) => console.log('Navigate to:', id),
+    onNavigate: id => console.log('Navigate to:', id),
     onWorkspaceClick: () => console.log('Navigate to workspace'),
   },
 };
@@ -161,7 +165,7 @@ export const WithSiblings: Story = {
     workspaceName: 'my-project',
     sessionPath: twoLevelPath,
     siblings: siblingSessions,
-    onNavigate: (id) => console.log('Navigate to:', id),
+    onNavigate: id => console.log('Navigate to:', id),
     onWorkspaceClick: () => console.log('Navigate to workspace'),
   },
 };
@@ -178,7 +182,7 @@ export const ManySiblings: Story = {
       { id: 'session-2', name: 'Branch 1: Auth', isActive: true },
     ],
     siblings: manySiblings,
-    onNavigate: (id) => console.log('Navigate to:', id),
+    onNavigate: id => console.log('Navigate to:', id),
     onWorkspaceClick: () => console.log('Navigate to workspace'),
   },
 };
@@ -191,7 +195,7 @@ export const LongNames: Story = {
   args: {
     workspaceName: 'my-very-long-workspace-name-project',
     sessionPath: longNamePath,
-    onNavigate: (id) => console.log('Navigate to:', id),
+    onNavigate: id => console.log('Navigate to:', id),
     onWorkspaceClick: () => console.log('Navigate to workspace'),
   },
 };
@@ -205,7 +209,7 @@ export const WithoutSiblings: Story = {
     workspaceName: 'solo-project',
     sessionPath: threeLevelPath,
     siblings: [{ id: 'session-3', name: 'Add Validation' }], // Only self, no dropdown
-    onNavigate: (id) => console.log('Navigate to:', id),
+    onNavigate: id => console.log('Navigate to:', id),
     onWorkspaceClick: () => console.log('Navigate to workspace'),
   },
 };
@@ -218,7 +222,7 @@ export const EmptyPath: Story = {
   args: {
     workspaceName: 'empty-workspace',
     sessionPath: [],
-    onNavigate: (id) => console.log('Navigate to:', id),
+    onNavigate: id => console.log('Navigate to:', id),
     onWorkspaceClick: () => console.log('Navigate to workspace'),
   },
 };
@@ -238,11 +242,11 @@ export const Interactive: Story = {
           workspaceName="interactive-project"
           sessionPath={currentPath()}
           siblings={siblingSessions}
-          onNavigate={(id) => {
+          onNavigate={id => {
             setLastAction(`Navigated to session: ${id}`);
             // Simulate navigation by updating the active session
             setCurrentPath(
-              currentPath().map((s) => ({
+              currentPath().map(s => ({
                 ...s,
                 isActive: s.id === id,
               })),
@@ -274,7 +278,7 @@ export const DeepWithSiblings: Story = {
       { id: 'session-9', name: 'Retry Logic' },
       { id: 'session-10', name: 'Timeout Handling' },
     ],
-    onNavigate: (id) => console.log('Navigate to:', id),
+    onNavigate: id => console.log('Navigate to:', id),
     onWorkspaceClick: () => console.log('Navigate to workspace'),
   },
 };
@@ -292,7 +296,7 @@ export const ParentsInactive: Story = {
       { id: 'session-3', name: 'Testing', isActive: false },
       { id: 'session-4', name: 'Current Task', isActive: true },
     ],
-    onNavigate: (id) => console.log('Navigate to:', id),
+    onNavigate: id => console.log('Navigate to:', id),
     onWorkspaceClick: () => console.log('Navigate to workspace'),
   },
 };

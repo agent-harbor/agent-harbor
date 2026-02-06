@@ -15,10 +15,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import {
-  AttachmentManagerVM,
-  type AttachmentManagerConfig,
-} from '../attachment-manager-vm';
+import { AttachmentManagerVM, type AttachmentManagerConfig } from '../attachment-manager-vm';
 
 /**
  * Helper to create a test configuration
@@ -37,11 +34,7 @@ function createTestConfig(overrides?: Partial<AttachmentManagerConfig>): Attachm
 /**
  * Helper to create a mock File object
  */
-function createMockFile(
-  name: string,
-  size: number,
-  type: string,
-): File {
+function createMockFile(name: string, size: number, type: string): File {
   const blob = new Blob(['x'.repeat(size)], { type });
   return new File([blob], name, { type });
 }
@@ -247,7 +240,8 @@ describe('M19: Attachment Manager ViewModel Tests', () => {
       const config = createTestConfig();
       const vm = new AttachmentManagerVM(config);
       vm.startScreenshotCapture();
-      const imageData = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+      const imageData =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
       // Act
       const result = vm.completeScreenshotCapture(imageData, 1920, 1080);
@@ -320,7 +314,8 @@ describe('M19: Attachment Manager ViewModel Tests', () => {
       // Arrange
       const config = createTestConfig();
       const vm = new AttachmentManagerVM(config);
-      const imageData = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+      const imageData =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
       // Act
       const result = vm.addPastedImage(imageData, 'image/png');

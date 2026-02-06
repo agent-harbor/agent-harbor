@@ -72,7 +72,7 @@ export const Running: Story = {
     isRunning: true,
     onStop: () => console.log('Stop clicked'),
   },
-  render: (args) => (
+  render: args => (
     <HeroCard {...args}>
       <MockCardContent
         title="Running: cargo build --release"
@@ -92,7 +92,7 @@ export const RunningLongDuration: Story = {
     isRunning: true,
     onStop: () => console.log('Stop clicked'),
   },
-  render: (args) => (
+  render: args => (
     <HeroCard {...args}>
       <MockCardContent
         title="Running: npm run test:integration"
@@ -111,7 +111,7 @@ export const Completed: Story = {
     elapsedMs: 12500, // 00:12
     isRunning: false,
   },
-  render: (args) => (
+  render: args => (
     <HeroCard {...args}>
       <MockCardContent
         title="Completed: git push origin main"
@@ -133,7 +133,7 @@ export const DockedRunning: Story = {
     onStop: () => console.log('Stop clicked'),
     onUndock: () => console.log('Undock clicked'),
   },
-  render: (args) => (
+  render: args => (
     <HeroCard {...args}>
       <MockCardContent
         title="Running: pnpm install"
@@ -146,7 +146,8 @@ export const DockedRunning: Story = {
     // This story demonstrates the visual styling
     docs: {
       description: {
-        story: 'When the hero card is scrolled out of view, it docks to the bottom of the viewport.',
+        story:
+          'When the hero card is scrolled out of view, it docks to the bottom of the viewport.',
       },
     },
   },
@@ -163,7 +164,7 @@ export const DockedCompleted: Story = {
     isDocked: true,
     onUndock: () => console.log('Undock clicked'),
   },
-  render: (args) => (
+  render: args => (
     <HeroCard {...args}>
       <MockCardContent
         title="Completed: docker build -t app:latest ."
@@ -183,7 +184,7 @@ export const JustStarted: Story = {
     isRunning: true,
     onStop: () => console.log('Stop clicked'),
   },
-  render: (args) => (
+  render: args => (
     <HeroCard {...args}>
       <MockCardContent
         title="Running: eslint --fix ."
@@ -203,7 +204,7 @@ export const LongElapsedTime: Story = {
     isRunning: true,
     onStop: () => console.log('Stop clicked'),
   },
-  render: (args) => (
+  render: args => (
     <HeroCard {...args}>
       <MockCardContent
         title="Running: cargo test --all-features"
@@ -223,7 +224,7 @@ export const WithoutStopButton: Story = {
     isRunning: true,
     // Note: no onStop provided, so no stop button appears
   },
-  render: (args) => (
+  render: args => (
     <HeroCard {...args}>
       <MockCardContent
         title="Processing: Analyzing codebase"
@@ -243,7 +244,7 @@ export const ZeroElapsedTime: Story = {
     isRunning: true,
     onStop: () => console.log('Stop clicked'),
   },
-  render: (args) => (
+  render: args => (
     <HeroCard {...args}>
       <MockCardContent
         title="Starting: Initialize project"

@@ -8,8 +8,8 @@
 //! elapsed time indicators, output lines, and completion states.
 
 use crate::scenario_runner::{
-    ScenarioRunner, command_chunk_event, command_end_event, command_start_event,
-    thought_event, user_input_event,
+    ScenarioRunner, command_chunk_event, command_end_event, command_start_event, thought_event,
+    user_input_event,
 };
 use ah_test_scenarios::{ScenarioBuilder, VmAssertion};
 
@@ -49,9 +49,22 @@ async fn test_command_start_chunk_end_flow() {
 
     // Inject events before running
     runner.inject_event(user_input_event("you", "Run the test suite"));
-    runner.inject_event(command_start_event("cmd-001", "cargo", &["test", "--workspace"], 1234));
-    runner.inject_event(command_chunk_event("cmd-001", b"running 42 tests...\n", false));
-    runner.inject_event(command_chunk_event("cmd-001", b"test result: ok. 42 passed; 0 failed\n", false));
+    runner.inject_event(command_start_event(
+        "cmd-001",
+        "cargo",
+        &["test", "--workspace"],
+        1234,
+    ));
+    runner.inject_event(command_chunk_event(
+        "cmd-001",
+        b"running 42 tests...\n",
+        false,
+    ));
+    runner.inject_event(command_chunk_event(
+        "cmd-001",
+        b"test result: ok. 42 passed; 0 failed\n",
+        false,
+    ));
     runner.inject_event(command_end_event("cmd-001", Some(0), None));
 
     let result = runner.run().await.unwrap();
@@ -81,7 +94,11 @@ async fn test_command_failure() {
     let mut runner = ScenarioRunner::new(scenario);
 
     runner.inject_event(command_start_event("cmd-fail", "cargo", &["build"], 5678));
-    runner.inject_event(command_chunk_event("cmd-fail", b"error[E0433]: failed to resolve\n", true));
+    runner.inject_event(command_chunk_event(
+        "cmd-fail",
+        b"error[E0433]: failed to resolve\n",
+        true,
+    ));
     runner.inject_event(command_end_event("cmd-fail", Some(1), None));
 
     let result = runner.run().await.unwrap();
@@ -110,7 +127,12 @@ async fn test_command_killed_by_signal() {
 
     let mut runner = ScenarioRunner::new(scenario);
 
-    runner.inject_event(command_start_event("cmd-kill", "long_running_process", &[], 9999));
+    runner.inject_event(command_start_event(
+        "cmd-kill",
+        "long_running_process",
+        &[],
+        9999,
+    ));
     // Process gets killed by SIGTERM (15)
     runner.inject_event(command_end_event("cmd-kill", None, Some(15)));
 

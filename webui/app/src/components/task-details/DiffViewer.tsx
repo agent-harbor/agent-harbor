@@ -146,7 +146,7 @@ type HighlightRange = {
  */
 const computeIntralineDiff = (
   oldLine: string,
-  newLine: string
+  newLine: string,
 ): [HighlightRange[], HighlightRange[]] => {
   // Find common prefix length
   let prefixLen = 0;
@@ -294,7 +294,7 @@ const parseDiff = (diffContent: string): DiffLineProps[] => {
 const renderContentWithHighlights = (
   content: string,
   highlightRanges: HighlightRange[] | undefined,
-  highlightClass: string
+  highlightClass: string,
 ): JSX.Element => {
   if (!content || content.trim() === '') {
     return <span>{content || '\u00A0'}</span>;
@@ -520,14 +520,11 @@ export const DiffViewer = (props: DiffViewerProps) => {
   const batchSize = () => props.batchSize ?? DEFAULT_BATCH_SIZE;
 
   // Batch lazy loading for large diffs
-  const { visibleCount, hasMore, setSentinelRef, loadMore } = useLazyLoadBatch(
-    totalLineCount,
-    {
-      initialBatch: initialLines(),
-      batchSize: batchSize(),
-      rootMargin: '200px 0px',
-    },
-  );
+  const { visibleCount, hasMore, setSentinelRef, loadMore } = useLazyLoadBatch(totalLineCount, {
+    initialBatch: initialLines(),
+    batchSize: batchSize(),
+    rootMargin: '200px 0px',
+  });
 
   // Get lines to render based on lazy loading state
   const linesToRender = createMemo(() => {
@@ -550,9 +547,7 @@ export const DiffViewer = (props: DiffViewerProps) => {
       aria-label="Diff content"
       aria-rowcount={totalLineCount()}
     >
-      <For each={linesToRender()}>
-        {(line) => <DiffLine line={line} />}
-      </For>
+      <For each={linesToRender()}>{line => <DiffLine line={line} />}</For>
 
       {/* Sentinel and load more section for lazy loading */}
       <Show when={shouldLazyLoad() && hasMore()}>
@@ -634,14 +629,8 @@ export const LazyDiffViewer = (props: LazyDiffViewerProps): JSX.Element => {
   });
 
   return (
-    <div
-      ref={setRef}
-      style={{ 'min-height': shouldLoad() ? undefined : `${estimatedHeight()}px` }}
-    >
-      <Show
-        when={shouldLoad()}
-        fallback={<DiffPlaceholder lineCount={estimatedLineCount()} />}
-      >
+    <div ref={setRef} style={{ 'min-height': shouldLoad() ? undefined : `${estimatedHeight()}px` }}>
+      <Show when={shouldLoad()} fallback={<DiffPlaceholder lineCount={estimatedLineCount()} />}>
         <DiffViewer content={props.content} />
       </Show>
     </div>

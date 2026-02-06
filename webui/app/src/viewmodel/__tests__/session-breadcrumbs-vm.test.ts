@@ -286,9 +286,7 @@ describe('SessionBreadcrumbsVM Helper Functions', () => {
     });
 
     it('detects root session with non-zero depth', () => {
-      const sessions: SessionInfo[] = [
-        { id: 'session-1', name: 'Main', parentId: null, depth: 1 },
-      ];
+      const sessions: SessionInfo[] = [{ id: 'session-1', name: 'Main', parentId: null, depth: 1 }];
       const errors = validateSessionHierarchy(sessions);
       expect(errors.length).toBe(1);
       expect(errors[0]).toContain('non-zero depth');
@@ -533,7 +531,9 @@ describe('SessionBreadcrumbsVM', () => {
 
     it('navigateToParent navigates to parent session', () => {
       const onNavigate = vi.fn();
-      const vm = new SessionBreadcrumbsVM(createConfig({ onNavigate, currentSessionId: 'session-2' }));
+      const vm = new SessionBreadcrumbsVM(
+        createConfig({ onNavigate, currentSessionId: 'session-2' }),
+      );
 
       const result = vm.navigateToParent();
       expect(result).toBe(true);
@@ -542,7 +542,9 @@ describe('SessionBreadcrumbsVM', () => {
 
     it('navigateToParent returns false for root session', () => {
       const onNavigate = vi.fn();
-      const vm = new SessionBreadcrumbsVM(createConfig({ onNavigate, currentSessionId: 'session-1' }));
+      const vm = new SessionBreadcrumbsVM(
+        createConfig({ onNavigate, currentSessionId: 'session-1' }),
+      );
 
       const result = vm.navigateToParent();
       expect(result).toBe(false);
@@ -551,7 +553,9 @@ describe('SessionBreadcrumbsVM', () => {
 
     it('navigateToRoot navigates to root session', () => {
       const onNavigate = vi.fn();
-      const vm = new SessionBreadcrumbsVM(createConfig({ onNavigate, currentSessionId: 'session-4' }));
+      const vm = new SessionBreadcrumbsVM(
+        createConfig({ onNavigate, currentSessionId: 'session-4' }),
+      );
 
       const result = vm.navigateToRoot();
       expect(result).toBe(true);

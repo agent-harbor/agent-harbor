@@ -55,9 +55,7 @@ type Story = StoryObj<typeof ReadCard>;
  */
 export const SingleFile: Story = {
   args: {
-    files: [
-      { path: 'src/components/Button.tsx' },
-    ] satisfies ReadFileEntry[],
+    files: [{ path: 'src/components/Button.tsx' }] satisfies ReadFileEntry[],
     timestamp: '10:23:15',
   },
 };
@@ -68,9 +66,7 @@ export const SingleFile: Story = {
  */
 export const WithLineRange: Story = {
   args: {
-    files: [
-      { path: 'src/utils/helpers.ts', startLine: 45, endLine: 89 },
-    ] satisfies ReadFileEntry[],
+    files: [{ path: 'src/utils/helpers.ts', startLine: 45, endLine: 89 }] satisfies ReadFileEntry[],
     timestamp: '10:24:00',
   },
 };
@@ -81,9 +77,7 @@ export const WithLineRange: Story = {
  */
 export const SingleLine: Story = {
   args: {
-    files: [
-      { path: 'config/settings.json', startLine: 42, endLine: 42 },
-    ] satisfies ReadFileEntry[],
+    files: [{ path: 'config/settings.json', startLine: 42, endLine: 42 }] satisfies ReadFileEntry[],
     timestamp: '10:24:30',
   },
 };
@@ -94,9 +88,7 @@ export const SingleLine: Story = {
  */
 export const FromLineRange: Story = {
   args: {
-    files: [
-      { path: 'src/main.rs', startLine: 100 },
-    ] satisfies ReadFileEntry[],
+    files: [{ path: 'src/main.rs', startLine: 100 }] satisfies ReadFileEntry[],
     timestamp: '10:25:00',
   },
 };
@@ -139,16 +131,16 @@ export const MultipleFilesWithRanges: Story = {
 export const VariousFileTypes: Story = {
   args: {
     files: [
-      { path: 'src/app.tsx' },           // Blue (TypeScript)
-      { path: 'scripts/build.js' },      // Yellow (JavaScript)
-      { path: 'src/lib.rs' },            // Orange (Rust)
-      { path: 'tools/analyze.py' },      // Green (Python)
-      { path: 'config.yaml' },           // Pink (YAML)
-      { path: 'Cargo.toml' },            // Orange (TOML)
-      { path: 'README.md' },             // Gray (Markdown)
-      { path: 'index.html' },            // Red (HTML)
-      { path: 'styles.css' },            // Purple (CSS)
-      { path: 'main.go' },               // Cyan (Go)
+      { path: 'src/app.tsx' }, // Blue (TypeScript)
+      { path: 'scripts/build.js' }, // Yellow (JavaScript)
+      { path: 'src/lib.rs' }, // Orange (Rust)
+      { path: 'tools/analyze.py' }, // Green (Python)
+      { path: 'config.yaml' }, // Pink (YAML)
+      { path: 'Cargo.toml' }, // Orange (TOML)
+      { path: 'README.md' }, // Gray (Markdown)
+      { path: 'index.html' }, // Red (HTML)
+      { path: 'styles.css' }, // Purple (CSS)
+      { path: 'main.go' }, // Cyan (Go)
     ] satisfies ReadFileEntry[],
     timestamp: '10:27:00',
   },
@@ -161,8 +153,16 @@ export const VariousFileTypes: Story = {
 export const LongFilePath: Story = {
   args: {
     files: [
-      { path: 'packages/frontend/src/features/authentication/components/forms/LoginForm.tsx', startLine: 1, endLine: 150 },
-      { path: 'packages/backend/src/modules/users/controllers/UserController.ts', startLine: 25, endLine: 80 },
+      {
+        path: 'packages/frontend/src/features/authentication/components/forms/LoginForm.tsx',
+        startLine: 1,
+        endLine: 150,
+      },
+      {
+        path: 'packages/backend/src/modules/users/controllers/UserController.ts',
+        startLine: 25,
+        endLine: 80,
+      },
     ] satisfies ReadFileEntry[],
     timestamp: '10:28:00',
   },
@@ -174,9 +174,7 @@ export const LongFilePath: Story = {
  */
 export const Dimmed: Story = {
   args: {
-    files: [
-      { path: 'src/old-file.ts' },
-    ] satisfies ReadFileEntry[],
+    files: [{ path: 'src/old-file.ts' }] satisfies ReadFileEntry[],
     timestamp: '10:00:00',
     isDimmed: true,
   },

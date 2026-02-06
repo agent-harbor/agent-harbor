@@ -145,12 +145,7 @@ function ConfirmedIndicator(): JSX.Element {
       data-testid="user-input-confirmed"
     >
       <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-        <path
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          stroke-width="2"
-          d="M5 13l4 4L19 7"
-        />
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
       </svg>
       <span>Sent</span>
     </div>
@@ -188,13 +183,10 @@ function UserAvatar(props: { userName?: string | undefined }): JSX.Element {
  * Edit-to-branch button component (M14).
  * Allows users to edit a previous prompt and create a new branch.
  */
-function EditToBranchButton(props: {
-  onClick: () => void;
-  disabled?: boolean;
-}): JSX.Element {
+function EditToBranchButton(props: { onClick: () => void; disabled?: boolean }): JSX.Element {
   return (
     <button
-      onClick={(e) => {
+      onClick={e => {
         e.stopPropagation();
         if (!props.disabled) {
           props.onClick();
@@ -206,9 +198,10 @@ function EditToBranchButton(props: {
         px-2 py-1 rounded
         text-xs font-medium
         transition-all duration-200
-        ${props.disabled
-          ? 'bg-gray-800 text-gray-500 cursor-not-allowed'
-          : `
+        ${
+          props.disabled
+            ? 'bg-gray-800 text-gray-500 cursor-not-allowed'
+            : `
             bg-cyan-500/10 text-cyan-400
             border border-cyan-500/30
             hover:bg-cyan-500/20 hover:border-cyan-400/50
@@ -282,10 +275,7 @@ export function UserCard(props: UserCardProps): JSX.Element {
     props.isConfirmed !== false;
 
   return (
-    <div
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
-    >
+    <div onMouseEnter={() => setIsHovered(true)} onMouseLeave={() => setIsHovered(false)}>
       <ActivityCard
         type="user"
         title={title()}
@@ -303,27 +293,17 @@ export function UserCard(props: UserCardProps): JSX.Element {
             <div class="flex-1 min-w-0">
               {/* Input type with icon */}
               <div class="flex items-center gap-2">
-                <span
-                  class="text-orange-400"
-                  aria-hidden="true"
-                  data-testid="input-type-icon"
-                >
+                <span class="text-orange-400" aria-hidden="true" data-testid="input-type-icon">
                   {getInputIcon(props.inputType)}
                 </span>
-                <span
-                  class="text-sm text-orange-300"
-                  data-testid="input-type-label"
-                >
+                <span class="text-sm text-orange-300" data-testid="input-type-label">
                   {props.inputType === 'audio' ? 'Voice message' : 'Text message'}
                 </span>
               </div>
 
               {/* Collaborative mode indicator */}
               <Show when={props.userName}>
-                <div
-                  class="text-xs text-gray-500 mt-0.5"
-                  data-testid="collaborative-indicator"
-                >
+                <div class="text-xs text-gray-500 mt-0.5" data-testid="collaborative-indicator">
                   from {props.userName}
                 </div>
               </Show>
@@ -331,10 +311,7 @@ export function UserCard(props: UserCardProps): JSX.Element {
 
             {/* Status indicator */}
             <div class="flex-shrink-0" data-testid="status-indicator">
-              <Show
-                when={props.isConfirmed !== false}
-                fallback={<Spinner />}
-              >
+              <Show when={props.isConfirmed !== false} fallback={<Spinner />}>
                 <ConfirmedIndicator />
               </Show>
             </div>
@@ -394,10 +371,7 @@ export function UserCard(props: UserCardProps): JSX.Element {
 
           {/* Optimistic state notice */}
           <Show when={props.isConfirmed === false}>
-            <div
-              class="mt-2 text-xs text-gray-500 italic"
-              data-testid="optimistic-notice"
-            >
+            <div class="mt-2 text-xs text-gray-500 italic" data-testid="optimistic-notice">
               Sending to agent...
             </div>
           </Show>

@@ -23,12 +23,7 @@
  * - https://web.dev/lazy-loading/
  */
 
-import {
-  createSignal,
-  createEffect,
-  onCleanup,
-  type Accessor,
-} from 'solid-js';
+import { createSignal, createEffect, onCleanup, type Accessor } from 'solid-js';
 
 // =============================================================================
 // Types
@@ -326,12 +321,7 @@ export function useLazyLoadBatch(
   totalItems: Accessor<number>,
   config: LazyLoadBatchConfig = {},
 ): UseLazyLoadBatchResult {
-  const {
-    initialBatch = 10,
-    batchSize = 10,
-    threshold = 0.5,
-    rootMargin = '200px 0px',
-  } = config;
+  const { initialBatch = 10, batchSize = 10, threshold = 0.5, rootMargin = '200px 0px' } = config;
 
   const [visibleCount, setVisibleCount] = createSignal(initialBatch);
   const [sentinelElement, setSentinelElement] = createSignal<HTMLElement | null>(null);

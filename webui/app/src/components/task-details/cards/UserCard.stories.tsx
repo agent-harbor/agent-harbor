@@ -81,7 +81,8 @@ export const TextUnconfirmed: Story = {
  */
 export const AudioConfirmed: Story = {
   args: {
-    content: 'I need you to look at the database module and optimize the queries for better performance.',
+    content:
+      'I need you to look at the database module and optimize the queries for better performance.',
     inputType: 'audio',
     isConfirmed: true,
     timestamp: '10:24:30',
@@ -121,7 +122,8 @@ export const CollaborativeText: Story = {
  */
 export const CollaborativeAudio: Story = {
   args: {
-    content: 'I reviewed the pull request and have some suggestions for improving the code structure.',
+    content:
+      'I reviewed the pull request and have some suggestions for improving the code structure.',
     inputType: 'audio',
     userName: 'Sarah',
     isConfirmed: true,
@@ -190,7 +192,8 @@ Can you implement this pattern throughout the codebase?`,
  */
 export const Question: Story = {
   args: {
-    content: 'What would be the best approach to handle concurrent database writes without causing race conditions?',
+    content:
+      'What would be the best approach to handle concurrent database writes without causing race conditions?',
     inputType: 'text',
     isConfirmed: true,
     timestamp: '10:31:00',

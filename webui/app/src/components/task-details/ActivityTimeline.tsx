@@ -40,19 +40,9 @@
  * - https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Roles/feed_role
  */
 
-import {
-  createSignal,
-  createEffect,
-  createMemo,
-  For,
-  Show,
-  type JSX,
-} from 'solid-js';
+import { createSignal, createEffect, createMemo, For, Show, type JSX } from 'solid-js';
 
-import {
-  useActivityTimeline,
-  type SSEConnectionState,
-} from '~/hooks/useActivityTimeline';
+import { useActivityTimeline, type SSEConnectionState } from '~/hooks/useActivityTimeline';
 import {
   useReducedMotion,
   useFocusManagement,
@@ -212,25 +202,21 @@ function renderCardContent(
   switch (card.type) {
     case 'thought': {
       const thoughtText = (content['text'] as string) ?? '';
-      return (
-        <ThoughtCard
-          thought={thoughtText}
-          timestamp={timestamp}
-          isDimmed={isDimmed}
-        />
-      );
+      return <ThoughtCard thought={thoughtText} timestamp={timestamp} isDimmed={isDimmed} />;
     }
 
     case 'ran': {
       const command = (content['command'] as string) ?? '';
       const output = (content['output'] as string) ?? '';
       const exitCode = content['exitCode'] as number | undefined;
-      const pipelineStages = content['pipelineStages'] as Array<{
-        command: string;
-        exitCode: number | null;
-        outputBytes: number;
-        skipped: boolean;
-      }> | undefined;
+      const pipelineStages = content['pipelineStages'] as
+        | Array<{
+            command: string;
+            exitCode: number | null;
+            outputBytes: number;
+            skipped: boolean;
+          }>
+        | undefined;
       const isRunning = exitCode === undefined;
 
       // Build props object to handle optional properties correctly
@@ -248,15 +234,14 @@ function renderCardContent(
     }
 
     case 'edited': {
-      const files = (content['files'] as Array<{
-        path: string;
-        additions: number;
-        deletions: number;
-      }>) ?? [];
+      const files =
+        (content['files'] as Array<{
+          path: string;
+          additions: number;
+          deletions: number;
+        }>) ?? [];
       const fileInfo = files[0];
-      const title = fileInfo
-        ? `Edited ${fileInfo.path}`
-        : 'Edited file';
+      const title = fileInfo ? `Edited ${fileInfo.path}` : 'Edited file';
 
       return (
         <ActivityCard
@@ -271,11 +256,9 @@ function renderCardContent(
         >
           <div class="space-y-1">
             <For each={files}>
-              {(file) => (
+              {file => (
                 <div class="flex items-center justify-between text-sm">
-                  <span class="font-mono text-gray-300 truncate max-w-[70%]">
-                    {file.path}
-                  </span>
+                  <span class="font-mono text-gray-300 truncate max-w-[70%]">{file.path}</span>
                   <span class="text-xs">
                     <span class="text-green-400">+{file.additions}</span>
                     <span class="text-gray-500 mx-1">/</span>
@@ -290,14 +273,13 @@ function renderCardContent(
     }
 
     case 'read': {
-      const files = (content['files'] as Array<{
-        path: string;
-        lineRange?: { start: number; end: number };
-      }>) ?? [];
+      const files =
+        (content['files'] as Array<{
+          path: string;
+          lineRange?: { start: number; end: number };
+        }>) ?? [];
       const fileInfo = files[0];
-      const title = fileInfo
-        ? `Read ${fileInfo.path}`
-        : 'Read file';
+      const title = fileInfo ? `Read ${fileInfo.path}` : 'Read file';
 
       return (
         <ActivityCard
@@ -306,22 +288,22 @@ function renderCardContent(
           timestamp={timestamp}
           isDimmed={isDimmed}
           onCopy={() => {
-            const text = files.map(f => {
-              if (f.lineRange) {
-                return `${f.path}:${f.lineRange.start}-${f.lineRange.end}`;
-              }
-              return f.path;
-            }).join('\n');
+            const text = files
+              .map(f => {
+                if (f.lineRange) {
+                  return `${f.path}:${f.lineRange.start}-${f.lineRange.end}`;
+                }
+                return f.path;
+              })
+              .join('\n');
             void navigator.clipboard.writeText(text);
           }}
         >
           <div class="space-y-1">
             <For each={files}>
-              {(file) => (
+              {file => (
                 <div class="flex items-center justify-between text-sm">
-                  <span class="font-mono text-gray-300 truncate max-w-[80%]">
-                    {file.path}
-                  </span>
+                  <span class="font-mono text-gray-300 truncate max-w-[80%]">{file.path}</span>
                   <Show when={file.lineRange}>
                     <span class="text-xs text-gray-500">
                       L{file.lineRange!.start}-{file.lineRange!.end}
@@ -338,9 +320,7 @@ function renderCardContent(
     case 'deleted': {
       const files = (content['files'] as Array<{ path: string }>) ?? [];
       const fileInfo = files[0];
-      const title = fileInfo
-        ? `Deleted ${fileInfo.path}`
-        : 'Deleted file';
+      const title = fileInfo ? `Deleted ${fileInfo.path}` : 'Deleted file';
 
       return (
         <ActivityCard
@@ -355,11 +335,7 @@ function renderCardContent(
         >
           <div class="space-y-1">
             <For each={files}>
-              {(file) => (
-                <div class="text-sm font-mono text-red-400 truncate">
-                  {file.path}
-                </div>
-              )}
+              {file => <div class="text-sm font-mono text-red-400 truncate">{file.path}</div>}
             </For>
           </div>
         </ActivityCard>
@@ -377,9 +353,7 @@ function renderCardContent(
           isDimmed={isDimmed}
           onCopy={() => void navigator.clipboard.writeText(message)}
         >
-          <div class="text-sm text-gray-300 whitespace-pre-wrap">
-            {message}
-          </div>
+          <div class="text-sm text-gray-300 whitespace-pre-wrap">{message}</div>
         </ActivityCard>
       );
     }
@@ -403,9 +377,7 @@ function renderCardContent(
             <div class="text-sm text-gray-300">{summary}</div>
             <Show when={accomplishments.length > 0}>
               <ul class="list-disc list-inside text-sm text-gray-400 space-y-1">
-                <For each={accomplishments}>
-                  {(acc) => <li>{acc}</li>}
-                </For>
+                <For each={accomplishments}>{acc => <li>{acc}</li>}</For>
               </ul>
             </Show>
           </div>
@@ -415,15 +387,8 @@ function renderCardContent(
 
     default:
       return (
-        <ActivityCard
-          type="thought"
-          title="Activity"
-          timestamp={timestamp}
-          isDimmed={isDimmed}
-        >
-          <div class="text-sm text-gray-400">
-            {JSON.stringify(content, null, 2)}
-          </div>
+        <ActivityCard type="thought" title="Activity" timestamp={timestamp} isDimmed={isDimmed}>
+          <div class="text-sm text-gray-400">{JSON.stringify(content, null, 2)}</div>
         </ActivityCard>
       );
   }
@@ -450,11 +415,9 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
   const { prefersReducedMotion } = useReducedMotion();
 
   // Screen reader announcements
-  const {
-    announce,
-    currentAnnouncement,
-    currentPoliteness,
-  } = useScreenReaderAnnouncements({ politeness: 'polite' });
+  const { announce, currentAnnouncement, currentPoliteness } = useScreenReaderAnnouncements({
+    politeness: 'polite',
+  });
 
   // Card count for focus management
   const cardCount = createMemo(() => props.timeline.cards.length);
@@ -464,13 +427,16 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     itemCount: cardCount,
     wrap: false, // Don't wrap at boundaries for better UX
     initialIndex: -1,
-    onFocusChange: (index) => {
+    onFocusChange: index => {
       // Scroll to focused card
       const cards = props.timeline.cards;
       const card = cards[index];
       if (card) {
         const element = document.querySelector(`[data-card-id="${card.id}"]`);
-        element?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'nearest' });
+        element?.scrollIntoView({
+          behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+          block: 'nearest',
+        });
       }
     },
   });
@@ -559,7 +525,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     }
 
     // Use virtual scroll visible indices
-    return virtualScroll.visibleIndices().map((index) => ({
+    return virtualScroll.visibleIndices().map(index => ({
       card: cards[index]!,
       index,
     }));
@@ -600,10 +566,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
 
       {/* Error display */}
       <Show when={props.error}>
-        <div
-          class="p-4 bg-red-900/20 border-b border-red-800 text-red-400 text-sm"
-          role="alert"
-        >
+        <div class="p-4 bg-red-900/20 border-b border-red-800 text-red-400 text-sm" role="alert">
           <span class="font-semibold">Error:</span> {props.error?.message}
         </div>
       </Show>
@@ -635,7 +598,9 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
           >
             <div class="text-center">
               <div class="text-4xl mb-2" aria-hidden="true">
-                <span role="img" aria-label="Robot">&#x1F916;</span>
+                <span role="img" aria-label="Robot">
+                  &#x1F916;
+                </span>
               </div>
               <div class="text-sm">Waiting for agent activity...</div>
             </div>
@@ -666,7 +631,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
 
                 return (
                   <div
-                    ref={(el) => virtualScroll.registerItem(index, el)}
+                    ref={el => virtualScroll.registerItem(index, el)}
                     data-card-id={card.id}
                     role="article"
                     aria-label={ariaLabel}
@@ -684,7 +649,8 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                     `}
                     classList={{
                       'opacity-50': isDimmed,
-                      'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-gray-950 rounded-lg': isFocused,
+                      'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-gray-950 rounded-lg':
+                        isFocused,
                     }}
                     style={{
                       top: `${virtualScroll.getItemOffset(index)}px`,
@@ -734,7 +700,8 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                   `}
                   classList={{
                     'opacity-50': isDimmed,
-                    'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-gray-950 rounded-lg': isFocused,
+                    'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-gray-950 rounded-lg':
+                      isFocused,
                   }}
                 >
                   {renderCardContent(card, isDimmed, props.onEventSelect)}
@@ -755,9 +722,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
               <div class="w-full border-t border-dashed border-cyan-400/50" />
             </div>
             <div class="relative flex justify-center">
-              <span class="bg-gray-950 px-3 text-xs text-cyan-400 font-medium">
-                Fork Point
-              </span>
+              <span class="bg-gray-950 px-3 text-xs text-cyan-400 font-medium">Fork Point</span>
             </div>
           </div>
         </Show>
@@ -801,20 +766,14 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
  */
 export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
   // Use the SSE hook to get timeline data
-  const {
-    timeline,
-    isLoading,
-    error,
-    connectionState,
-    updateTrigger,
-  } = useActivityTimeline(
+  const { timeline, isLoading, error, connectionState, updateTrigger } = useActivityTimeline(
     () => props.sessionId,
     {
       autoSubscribe: true,
-      onError: (err) => {
+      onError: err => {
         console.error('[ActivityTimeline] SSE error:', err);
       },
-      onConnectionStateChange: (state) => {
+      onConnectionStateChange: state => {
         console.log('[ActivityTimeline] Connection state:', state);
       },
     },
@@ -927,10 +886,15 @@ function ConnectionStatusBadge(props: { state: SSEConnectionState }): JSX.Elemen
       <span
         class={`
           h-1.5 w-1.5 rounded-full
-          ${props.state === 'connected' ? 'bg-green-400' :
-            props.state === 'error' ? 'bg-red-400' :
-            props.state === 'reconnecting' ? 'bg-orange-400 animate-pulse' :
-            'bg-gray-400'}
+          ${
+            props.state === 'connected'
+              ? 'bg-green-400'
+              : props.state === 'error'
+                ? 'bg-red-400'
+                : props.state === 'reconnecting'
+                  ? 'bg-orange-400 animate-pulse'
+                  : 'bg-gray-400'
+          }
         `}
         aria-hidden="true"
       />

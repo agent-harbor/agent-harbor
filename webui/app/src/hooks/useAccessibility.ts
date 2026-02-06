@@ -24,13 +24,7 @@
  * - https://developer.mozilla.org/en-US/docs/Web/CSS/@media/prefers-reduced-motion
  */
 
-import {
-  createSignal,
-  createEffect,
-  onCleanup,
-  type Accessor,
-  type Setter,
-} from 'solid-js';
+import { createSignal, createEffect, onCleanup, type Accessor, type Setter } from 'solid-js';
 
 // =============================================================================
 // Types
@@ -273,7 +267,7 @@ export function useFocusManagement(config: FocusManagementConfig): UseFocusManag
     const count = itemCount();
     if (count === 0) return;
 
-    setFocusedIndex((current) => {
+    setFocusedIndex(current => {
       if (current === -1) return 0; // Start from first if no focus
       const next = current + 1;
       if (next >= count) {
@@ -289,7 +283,7 @@ export function useFocusManagement(config: FocusManagementConfig): UseFocusManag
     const count = itemCount();
     if (count === 0) return;
 
-    setFocusedIndex((current) => {
+    setFocusedIndex(current => {
       if (current === -1) return count - 1; // Start from last if no focus
       const prev = current - 1;
       if (prev < 0) {

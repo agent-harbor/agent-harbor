@@ -251,29 +251,17 @@ mod tests {
         // 45% usage
         tracker.handle_turn_complete(40_000, 5_000);
         let pct = tracker.usage_percentage();
-        assert!(
-            (pct - 45.0).abs() < 0.01,
-            "Expected 45%, got {}",
-            pct
-        );
+        assert!((pct - 45.0).abs() < 0.01, "Expected 45%, got {}", pct);
 
         // Accumulate more to reach 82%
-        tracker.handle_turn_complete(30_000, 7_000);  // +37K = 82K total
+        tracker.handle_turn_complete(30_000, 7_000); // +37K = 82K total
         let pct = tracker.usage_percentage();
-        assert!(
-            (pct - 82.0).abs() < 0.01,
-            "Expected 82%, got {}",
-            pct
-        );
+        assert!((pct - 82.0).abs() < 0.01, "Expected 82%, got {}", pct);
 
         // Accumulate more to reach 96%
-        tracker.handle_turn_complete(10_000, 4_000);  // +14K = 96K total
+        tracker.handle_turn_complete(10_000, 4_000); // +14K = 96K total
         let pct = tracker.usage_percentage();
-        assert!(
-            (pct - 96.0).abs() < 0.01,
-            "Expected 96%, got {}",
-            pct
-        );
+        assert!((pct - 96.0).abs() < 0.01, "Expected 96%, got {}", pct);
     }
 
     /// Test: Warning color threshold at 80% and error color threshold at 95%.
@@ -331,22 +319,38 @@ mod tests {
         // Exactly at 79% should be normal
         let mut tracker = TokenUsageVM::with_limit(100_000);
         tracker.handle_turn_complete(79_000, 0);
-        assert_eq!(tracker.usage_color(&theme), theme.text, "79% should be normal");
+        assert_eq!(
+            tracker.usage_color(&theme),
+            theme.text,
+            "79% should be normal"
+        );
 
         // Exactly at 80% should be warning
         let mut tracker = TokenUsageVM::with_limit(100_000);
         tracker.handle_turn_complete(80_000, 0);
-        assert_eq!(tracker.usage_color(&theme), theme.warning, "80% should be warning");
+        assert_eq!(
+            tracker.usage_color(&theme),
+            theme.warning,
+            "80% should be warning"
+        );
 
         // Exactly at 94% should be warning
         let mut tracker = TokenUsageVM::with_limit(100_000);
         tracker.handle_turn_complete(94_000, 0);
-        assert_eq!(tracker.usage_color(&theme), theme.warning, "94% should be warning");
+        assert_eq!(
+            tracker.usage_color(&theme),
+            theme.warning,
+            "94% should be warning"
+        );
 
         // Exactly at 95% should be error
         let mut tracker = TokenUsageVM::with_limit(100_000);
         tracker.handle_turn_complete(95_000, 0);
-        assert_eq!(tracker.usage_color(&theme), theme.error, "95% should be error");
+        assert_eq!(
+            tracker.usage_color(&theme),
+            theme.error,
+            "95% should be error"
+        );
     }
 
     /// Test: Default constructor uses default context limit.
@@ -371,7 +375,7 @@ mod tests {
         assert_eq!(tracker.total_input_tokens, 0);
         assert_eq!(tracker.total_output_tokens, 0);
         assert_eq!(tracker.total_tokens(), 0);
-        assert_eq!(tracker.model_context_limit, 150_000);  // Limit preserved
+        assert_eq!(tracker.model_context_limit, 150_000); // Limit preserved
     }
 
     /// Test: usage_percentage_u8 returns clamped u8 values.
@@ -386,7 +390,7 @@ mod tests {
         // Reset and test over 100%
         tracker.reset();
         tracker.handle_turn_complete(150, 0);
-        assert_eq!(tracker.usage_percentage_u8(), 100);  // Clamped to 100
+        assert_eq!(tracker.usage_percentage_u8(), 100); // Clamped to 100
     }
 
     /// Test: Zero limit edge case.

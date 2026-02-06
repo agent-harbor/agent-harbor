@@ -35,4 +35,6 @@
 export { ApiClient, createApiClient } from './client.js';
 // Re-export error types
 export { ApiClientError, TimeoutError, NetworkError } from './errors.js';
+// Re-export type guards for session events
+export { isStatusEvent, isLogEvent, isProgressEvent, isThinkingEvent, isToolExecutionEvent, isFileEditEvent, isFileReadEvent, isUserInputEvent, isPlanEvent, isTurnCompleteEvent, isDiffEvent, } from './types.js';
 //# sourceMappingURL=index.js.map

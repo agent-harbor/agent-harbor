@@ -85,8 +85,7 @@ describe('SubSessionMenu Helper Functions', () => {
     });
 
     it('truncates long names with ellipsis', () => {
-      const longName =
-        'This is a very long session name that exceeds the maximum allowed length';
+      const longName = 'This is a very long session name that exceeds the maximum allowed length';
       const result = truncateSessionName(longName);
       expect(result.length).toBeLessThanOrEqual(43); // 40 + 3 for ellipsis
       expect(result.endsWith('...')).toBe(true);

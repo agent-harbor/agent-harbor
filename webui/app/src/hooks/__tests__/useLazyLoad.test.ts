@@ -18,10 +18,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createRoot, createSignal } from 'solid-js';
 
-import {
-  useLazyLoad,
-  useLazyLoadBatch,
-} from '../useLazyLoad';
+import { useLazyLoad, useLazyLoadBatch } from '../useLazyLoad';
 
 // =============================================================================
 // Mock Setup
@@ -48,7 +45,7 @@ class MockIntersectionObserver {
   }
 
   unobserve(element: Element) {
-    mockObservedElements = mockObservedElements.filter((e) => e !== element);
+    mockObservedElements = mockObservedElements.filter(e => e !== element);
   }
 
   disconnect() {
@@ -91,7 +88,7 @@ afterEach(() => {
 describe('M13: useLazyLoad Hook', () => {
   it('test_lazy_load_triggers_on_intersection', () => {
     // Verifies loading triggers when element becomes visible
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { shouldLoad, setRef, forceLoad } = useLazyLoad();
 
       // Initially should not load
@@ -116,7 +113,7 @@ describe('M13: useLazyLoad Hook', () => {
   });
 
   it('initially loads when initiallyLoaded is true', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { shouldLoad } = useLazyLoad({
         initiallyLoaded: true,
       });
@@ -128,7 +125,7 @@ describe('M13: useLazyLoad Hook', () => {
   });
 
   it('respects loadOnce option', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { shouldLoad, forceLoad } = useLazyLoad({
         loadOnce: true,
       });
@@ -147,7 +144,7 @@ describe('M13: useLazyLoad Hook', () => {
   });
 
   it('reloads when loadOnce is false', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { shouldLoad, forceLoad, reset } = useLazyLoad({
         loadOnce: false,
       });
@@ -173,7 +170,7 @@ describe('M13: useLazyLoad Hook', () => {
   });
 
   it('tracks visibility state', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { isVisible, setRef } = useLazyLoad();
 
       const element = document.createElement('div');
@@ -190,7 +187,7 @@ describe('M13: useLazyLoad Hook', () => {
   });
 
   it('forceLoad triggers immediate load', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { shouldLoad, forceLoad } = useLazyLoad();
 
       expect(shouldLoad()).toBe(false);
@@ -204,7 +201,7 @@ describe('M13: useLazyLoad Hook', () => {
   });
 
   it('reset clears loaded state', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { shouldLoad, forceLoad, reset } = useLazyLoad({
         loadOnce: false,
       });
@@ -221,7 +218,7 @@ describe('M13: useLazyLoad Hook', () => {
 
   it('handles delayed trigger', () => {
     // Test the delay mechanism using forceLoad which bypasses the delay
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { shouldLoad, forceLoad } = useLazyLoad({
         triggerDelay: 100,
       });
@@ -239,7 +236,7 @@ describe('M13: useLazyLoad Hook', () => {
 
   it('cancels delayed load if element leaves viewport', () => {
     // Test reset functionality which simulates the cancel behavior
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const { shouldLoad, forceLoad, reset } = useLazyLoad({
         triggerDelay: 100,
         loadOnce: false,
@@ -271,16 +268,13 @@ describe('M13: useLazyLoad Hook', () => {
 describe('M13: useLazyLoadBatch Hook', () => {
   it('test_lazy_load_batch_loads_progressively', () => {
     // Verifies batch loading works correctly
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [totalItems] = createSignal(100);
 
-      const { visibleCount, hasMore, setSentinelRef, loadMore } = useLazyLoadBatch(
-        totalItems,
-        {
-          initialBatch: 10,
-          batchSize: 10,
-        },
-      );
+      const { visibleCount, hasMore, setSentinelRef, loadMore } = useLazyLoadBatch(totalItems, {
+        initialBatch: 10,
+        batchSize: 10,
+      });
 
       // Initially shows initial batch
       expect(visibleCount()).toBe(10);
@@ -306,7 +300,7 @@ describe('M13: useLazyLoadBatch Hook', () => {
   });
 
   it('respects total item count', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [totalItems] = createSignal(25);
 
       const { visibleCount, hasMore, loadMore } = useLazyLoadBatch(totalItems, {
@@ -330,7 +324,7 @@ describe('M13: useLazyLoadBatch Hook', () => {
   });
 
   it('loads on sentinel intersection', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [totalItems] = createSignal(50);
 
       const { visibleCount, setSentinelRef, loadMore } = useLazyLoadBatch(totalItems, {
@@ -353,7 +347,7 @@ describe('M13: useLazyLoadBatch Hook', () => {
   });
 
   it('reset returns to initial batch', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [totalItems] = createSignal(100);
 
       const { visibleCount, loadMore, reset } = useLazyLoadBatch(totalItems, {
@@ -373,7 +367,7 @@ describe('M13: useLazyLoadBatch Hook', () => {
   });
 
   it('handles small total that fits in initial batch', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [totalItems] = createSignal(5);
 
       const { visibleCount, hasMore } = useLazyLoadBatch(totalItems, {
@@ -393,7 +387,7 @@ describe('M13: useLazyLoadBatch Hook', () => {
   it('updates when total items changes', () => {
     // This test verifies that the hook handles changes in total items
     // Due to SolidJS reactivity timing in tests, we verify the core behavior
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [totalItems] = createSignal(100);
 
       const { visibleCount, loadMore, hasMore } = useLazyLoadBatch(totalItems, {
@@ -414,7 +408,7 @@ describe('M13: useLazyLoadBatch Hook', () => {
   });
 
   it('handles empty list', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [totalItems] = createSignal(0);
 
       const { visibleCount, hasMore } = useLazyLoadBatch(totalItems, {
@@ -430,7 +424,7 @@ describe('M13: useLazyLoadBatch Hook', () => {
   });
 
   it('does not exceed total on rapid loadMore calls', () => {
-    createRoot((dispose) => {
+    createRoot(dispose => {
       const [totalItems] = createSignal(35);
 
       const { visibleCount, loadMore } = useLazyLoadBatch(totalItems, {

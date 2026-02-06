@@ -61,12 +61,6 @@ export interface Token {
 // Constants
 // =============================================================================
 
-/** Shell operators that indicate command boundaries */
-const COMMAND_OPERATORS = new Set(['|', '&&', '||', ';', '&']);
-
-/** Redirection operators */
-const REDIRECTION_OPERATORS = new Set(['>', '>>', '<', '<<', '2>', '2>>', '&>', '&>>']);
-
 /** Token type to color class mapping */
 const TOKEN_COLORS: Record<TokenType, string> = {
   command: 'text-cyan-400 font-semibold',
@@ -103,7 +97,10 @@ export function tokenizeCommand(command: string): Token[] {
     // Skip and collect whitespace
     if (char === ' ' || char === '\t') {
       let ws = '';
-      while (position < command.length && (command[position] === ' ' || command[position] === '\t')) {
+      while (
+        position < command.length &&
+        (command[position] === ' ' || command[position] === '\t')
+      ) {
         ws += command[position];
         position++;
       }
@@ -214,7 +211,11 @@ export function tokenizeCommand(command: string): Token[] {
     // Check for redirections with file descriptors (e.g., 2>&1, 2>>)
     if (/^[0-9]$/.test(char!) && position + 1 < command.length) {
       const afterDigit = command.slice(position + 1, position + 4);
-      if (afterDigit.startsWith('>&') || afterDigit.startsWith('>>') || afterDigit.startsWith('>')) {
+      if (
+        afterDigit.startsWith('>&') ||
+        afterDigit.startsWith('>>') ||
+        afterDigit.startsWith('>')
+      ) {
         let redir = char!;
         position++;
         if (command[position] === '>') {

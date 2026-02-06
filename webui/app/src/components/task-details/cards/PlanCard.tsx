@@ -124,7 +124,7 @@ function getTextColor(status: PlanEntryStatus): string {
  */
 function getPriorityBackground(
   priority: PlanEntryPriority | undefined,
-  status: PlanEntryStatus
+  status: PlanEntryStatus,
 ): string {
   // Only apply priority styling if not completed
   if (status === 'completed') {
@@ -160,7 +160,7 @@ function getPriorityIndicator(priority: PlanEntryPriority | undefined): string |
  * @returns Object with completed count and total count
  */
 function getProgress(entries: PlanEntry[]): { completed: number; total: number } {
-  const completed = entries.filter((e) => e.status === 'completed').length;
+  const completed = entries.filter(e => e.status === 'completed').length;
   return { completed, total: entries.length };
 }
 
@@ -208,10 +208,7 @@ function PlanEntryItem(props: { entry: PlanEntry; index: number }): JSX.Element 
 
       {/* Content */}
       <div class="flex-1 min-w-0">
-        <span
-          class={`text-sm ${textColor()}`}
-          data-testid={`plan-entry-content-${props.index}`}
-        >
+        <span class={`text-sm ${textColor()}`} data-testid={`plan-entry-content-${props.index}`}>
           {props.entry.content}
         </span>
 
@@ -249,7 +246,8 @@ function PlanEntryItem(props: { entry: PlanEntry; index: number }): JSX.Element 
  * Progress bar component showing completion status.
  */
 function ProgressBar(props: { completed: number; total: number }): JSX.Element {
-  const percentage = () => props.total > 0 ? Math.round((props.completed / props.total) * 100) : 0;
+  const percentage = () =>
+    props.total > 0 ? Math.round((props.completed / props.total) * 100) : 0;
 
   return (
     <div class="mb-3" data-testid="plan-progress">
@@ -306,7 +304,7 @@ export function PlanCard(props: PlanCardProps): JSX.Element {
 
   // Handle copy - copy all plan entries
   const handleCopy = () => {
-    const lines = props.entries.map((entry) => {
+    const lines = props.entries.map(entry => {
       const statusMarker = entry.status === 'completed' ? '[x]' : '[ ]';
       const priority = entry.priority === 'high' ? ' (!)' : '';
       return `${statusMarker} ${entry.content}${priority}`;
@@ -360,10 +358,7 @@ export function PlanCard(props: PlanCardProps): JSX.Element {
 
         {/* Empty state */}
         <Show when={props.entries.length === 0}>
-          <p
-            class="text-sm text-gray-500 italic py-2"
-            data-testid="plan-empty-state"
-          >
+          <p class="text-sm text-gray-500 italic py-2" data-testid="plan-empty-state">
             No plan items
           </p>
         </Show>

@@ -68,9 +68,9 @@ export const Default: Story = {
   render: () => (
     <div class="space-y-0">
       <MockCard title="Activity 1: User input" />
-      <BranchInsertionPoint position={0} onBranch={(pos) => console.log('Branch at', pos)} />
+      <BranchInsertionPoint position={0} onBranch={pos => console.log('Branch at', pos)} />
       <MockCard title="Activity 2: Agent response" />
-      <BranchInsertionPoint position={1} onBranch={(pos) => console.log('Branch at', pos)} />
+      <BranchInsertionPoint position={1} onBranch={pos => console.log('Branch at', pos)} />
       <MockCard title="Activity 3: File edited" />
     </div>
   ),
@@ -85,7 +85,7 @@ export const AlwaysVisible: Story = {
       <MockCard title="Activity 1: User input" />
       <BranchInsertionPoint
         position={0}
-        onBranch={(pos) => console.log('Branch at', pos)}
+        onBranch={pos => console.log('Branch at', pos)}
         alwaysVisible
       />
       <MockCard title="Activity 2: Agent response" />
@@ -102,7 +102,7 @@ export const Disabled: Story = {
       <MockCard title="Activity 1: User input" />
       <BranchInsertionPoint
         position={0}
-        onBranch={(pos) => console.log('Branch at', pos)}
+        onBranch={pos => console.log('Branch at', pos)}
         alwaysVisible
         disabled
       />
@@ -118,13 +118,13 @@ export const Timeline: Story = {
   render: () => (
     <div class="space-y-0">
       <MockCard title="1. YOU WROTE" />
-      <BranchInsertionPoint position={0} onBranch={(pos) => alert(`Branch from position ${pos}`)} />
+      <BranchInsertionPoint position={0} onBranch={pos => alert(`Branch from position ${pos}`)} />
       <MockCard title="2. AGENT THOUGHT" />
-      <BranchInsertionPoint position={1} onBranch={(pos) => alert(`Branch from position ${pos}`)} />
+      <BranchInsertionPoint position={1} onBranch={pos => alert(`Branch from position ${pos}`)} />
       <MockCard title="3. EDITED config.json" />
-      <BranchInsertionPoint position={2} onBranch={(pos) => alert(`Branch from position ${pos}`)} />
+      <BranchInsertionPoint position={2} onBranch={pos => alert(`Branch from position ${pos}`)} />
       <MockCard title="4. RAN npm install" />
-      <BranchInsertionPoint position={3} onBranch={(pos) => alert(`Branch from position ${pos}`)} />
+      <BranchInsertionPoint position={3} onBranch={pos => alert(`Branch from position ${pos}`)} />
       <MockCard title="5. AGENT RESPONDED" />
     </div>
   ),
@@ -138,7 +138,7 @@ export const Standalone: Story = {
     <div class="py-8">
       <BranchInsertionPoint
         position={42}
-        onBranch={(pos) => alert(`Branch from position ${pos}`)}
+        onBranch={pos => alert(`Branch from position ${pos}`)}
         alwaysVisible
       />
     </div>
@@ -157,7 +157,7 @@ export const WithClickHandler: Story = {
           <MockCard title="Activity 1" />
           <BranchInsertionPoint
             position={0}
-            onBranch={(pos) => alert(`You clicked to branch at position ${pos}!`)}
+            onBranch={pos => alert(`You clicked to branch at position ${pos}!`)}
             alwaysVisible
           />
           <MockCard title="Activity 2" />
@@ -176,20 +176,20 @@ export const MixedStates: Story = {
       <MockCard title="1. Confirmed action" />
       <BranchInsertionPoint
         position={0}
-        onBranch={(pos) => console.log('Branch at', pos)}
+        onBranch={pos => console.log('Branch at', pos)}
         alwaysVisible
       />
       <MockCard title="2. Confirmed action" />
       <BranchInsertionPoint
         position={1}
-        onBranch={(pos) => console.log('Branch at', pos)}
+        onBranch={pos => console.log('Branch at', pos)}
         alwaysVisible
         disabled
       />
       <MockCard title="3. Processing..." />
       <BranchInsertionPoint
         position={2}
-        onBranch={(pos) => console.log('Branch at', pos)}
+        onBranch={pos => console.log('Branch at', pos)}
         alwaysVisible
         disabled
       />

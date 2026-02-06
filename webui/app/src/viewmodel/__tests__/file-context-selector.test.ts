@@ -34,6 +34,8 @@ function createFileEntry(
   return {
     path,
     sizeBytes,
+    lineCount: undefined,
+    content: undefined,
     ...overrides,
   };
 }

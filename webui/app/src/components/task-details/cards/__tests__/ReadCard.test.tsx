@@ -25,16 +25,9 @@ describe('M0.6: ReadCard Component Tests', () => {
 
   describe('Basic Rendering', () => {
     it('renders single file entry', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/components/Button.tsx' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/components/Button.tsx' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card).toBeTruthy();
@@ -44,12 +37,7 @@ describe('M0.6: ReadCard Component Tests', () => {
     });
 
     it('renders empty state when no files', () => {
-      render(() => (
-        <ReadCard
-          files={[]}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={[]} timestamp="10:30:00" />);
 
       const emptyState = screen.getByTestId('read-empty-state');
       expect(emptyState).toBeTruthy();
@@ -57,17 +45,9 @@ describe('M0.6: ReadCard Component Tests', () => {
     });
 
     it('applies dimmed styling when isDimmed is true', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/test.ts' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/test.ts' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-          isDimmed={true}
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" isDimmed={true} />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.classList.contains('opacity-50')).toBe(true);
@@ -76,16 +56,9 @@ describe('M0.6: ReadCard Component Tests', () => {
 
   describe('File Path Display', () => {
     it('displays full file path', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/components/Button.tsx' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/components/Button.tsx' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('read-file-path-0');
       expect(pathElement.textContent).toContain('/src/components/');
@@ -93,16 +66,9 @@ describe('M0.6: ReadCard Component Tests', () => {
     });
 
     it('separates directory and filename', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/home/user/project/src/main.rs' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/home/user/project/src/main.rs' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('read-file-path-0');
       // Directory should be in muted color
@@ -112,16 +78,9 @@ describe('M0.6: ReadCard Component Tests', () => {
     });
 
     it('handles file without directory', () => {
-      const files: ReadFileEntry[] = [
-        { path: 'README.md' },
-      ];
+      const files: ReadFileEntry[] = [{ path: 'README.md' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('read-file-path-0');
       expect(pathElement.textContent).toBe('README.md');
@@ -130,80 +89,45 @@ describe('M0.6: ReadCard Component Tests', () => {
 
   describe('Line Range Display', () => {
     it('shows "all lines" when no range specified', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/test.ts' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/test.ts' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const linesElement = screen.getByTestId('read-file-lines-0');
       expect(linesElement.textContent).toBe('all lines');
     });
 
     it('shows line range when both start and end specified', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/test.ts', startLine: 40, endLine: 50 },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/test.ts', startLine: 40, endLine: 50 }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const linesElement = screen.getByTestId('read-file-lines-0');
       expect(linesElement.textContent).toBe('lines 40-50');
     });
 
     it('shows single line when start equals end', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/test.ts', startLine: 42, endLine: 42 },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/test.ts', startLine: 42, endLine: 42 }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const linesElement = screen.getByTestId('read-file-lines-0');
       expect(linesElement.textContent).toBe('line 42');
     });
 
     it('shows "from line X" when only start specified', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/test.ts', startLine: 100 },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/test.ts', startLine: 100 }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const linesElement = screen.getByTestId('read-file-lines-0');
       expect(linesElement.textContent).toBe('from line 100');
     });
 
     it('shows "to line X" when only end specified', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/test.ts', endLine: 50 },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/test.ts', endLine: 50 }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const linesElement = screen.getByTestId('read-file-lines-0');
       expect(linesElement.textContent).toBe('to line 50');
@@ -218,12 +142,7 @@ describe('M0.6: ReadCard Component Tests', () => {
         { path: '/src/types.ts' },
       ];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       expect(screen.getByTestId('read-file-entry-0')).toBeTruthy();
       expect(screen.getByTestId('read-file-entry-1')).toBeTruthy();
@@ -237,12 +156,7 @@ describe('M0.6: ReadCard Component Tests', () => {
         { path: '/src/c.ts' },
       ];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const summary = screen.getByTestId('read-summary');
       expect(summary).toBeTruthy();
@@ -250,16 +164,9 @@ describe('M0.6: ReadCard Component Tests', () => {
     });
 
     it('does not show summary for single file', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/single.ts' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/single.ts' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const summary = screen.queryByTestId('read-summary');
       expect(summary).toBeFalsy();
@@ -268,16 +175,9 @@ describe('M0.6: ReadCard Component Tests', () => {
 
   describe('File Type Colors', () => {
     it('applies TypeScript color for .tsx files', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/Component.tsx' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/Component.tsx' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('read-file-path-0');
       const filename = pathElement.querySelector('.text-blue-400');
@@ -286,16 +186,9 @@ describe('M0.6: ReadCard Component Tests', () => {
     });
 
     it('applies JavaScript color for .js files', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/script.js' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/script.js' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('read-file-path-0');
       const filename = pathElement.querySelector('.text-yellow-400');
@@ -303,16 +196,9 @@ describe('M0.6: ReadCard Component Tests', () => {
     });
 
     it('applies Rust color for .rs files', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/main.rs' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/main.rs' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('read-file-path-0');
       const filename = pathElement.querySelector('.text-orange-400');
@@ -320,16 +206,9 @@ describe('M0.6: ReadCard Component Tests', () => {
     });
 
     it('applies Python color for .py files', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/script.py' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/script.py' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('read-file-path-0');
       const filename = pathElement.querySelector('.text-green-400');
@@ -337,16 +216,9 @@ describe('M0.6: ReadCard Component Tests', () => {
     });
 
     it('applies default color for unknown extensions', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/file.xyz' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/file.xyz' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('read-file-path-0');
       const filename = pathElement.querySelector('.text-gray-300');
@@ -356,16 +228,9 @@ describe('M0.6: ReadCard Component Tests', () => {
 
   describe('Card Title', () => {
     it('shows filename for single file', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/components/Button.tsx' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/components/Button.tsx' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const title = screen.getByTestId('card-title');
       expect(title.textContent).toBe('Button.tsx');
@@ -378,24 +243,14 @@ describe('M0.6: ReadCard Component Tests', () => {
         { path: '/src/c.ts' },
       ];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const title = screen.getByTestId('card-title');
       expect(title.textContent).toBe('Read 3 files');
     });
 
     it('shows default title for empty files', () => {
-      render(() => (
-        <ReadCard
-          files={[]}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={[]} timestamp="10:30:00" />);
 
       const title = screen.getByTestId('card-title');
       expect(title.textContent).toBe('Read files');
@@ -414,12 +269,7 @@ describe('M0.6: ReadCard Component Tests', () => {
         { path: '/src/b.ts' },
       ];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const copyButton = screen.getByTestId('card-copy-button');
       await fireEvent.click(copyButton);
@@ -433,48 +283,27 @@ describe('M0.6: ReadCard Component Tests', () => {
 
   describe('Styling', () => {
     it('uses monospace font for file paths', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/test.ts' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/test.ts' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('read-file-path-0');
       expect(pathElement.classList.contains('font-mono')).toBe(true);
     });
 
     it('applies Agent Harbor design system colors', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/test.ts' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/test.ts' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.classList.contains('bg-gray-900')).toBe(true);
     });
 
     it('has file icon for each entry', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/test.ts' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/test.ts' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const fileEntry = screen.getByTestId('read-file-entry-0');
       const icon = fileEntry.querySelector('svg');
@@ -484,16 +313,9 @@ describe('M0.6: ReadCard Component Tests', () => {
 
   describe('Accessibility', () => {
     it('has proper card aria-label', () => {
-      const files: ReadFileEntry[] = [
-        { path: '/src/test.ts' },
-      ];
+      const files: ReadFileEntry[] = [{ path: '/src/test.ts' }];
 
-      render(() => (
-        <ReadCard
-          files={files}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.getAttribute('aria-label')).toContain('read');

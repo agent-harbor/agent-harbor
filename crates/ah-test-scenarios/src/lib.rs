@@ -171,7 +171,9 @@ pub enum ScenarioError {
     #[error("Assertion failed: {0}")]
     AssertionFailed(String),
 
-    #[error("Golden file mismatch for '{name}': expected {expected_lines} lines, got {actual_lines}")]
+    #[error(
+        "Golden file mismatch for '{name}': expected {expected_lines} lines, got {actual_lines}"
+    )]
     GoldenMismatch {
         name: String,
         expected_lines: usize,

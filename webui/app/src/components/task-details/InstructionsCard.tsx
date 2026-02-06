@@ -124,20 +124,8 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
  */
 function Spinner(): JSX.Element {
   return (
-    <svg
-      class="w-4 h-4 animate-spin"
-      fill="none"
-      viewBox="0 0 24 24"
-      data-testid="spinner"
-    >
-      <circle
-        class="opacity-25"
-        cx="12"
-        cy="12"
-        r="10"
-        stroke="currentColor"
-        stroke-width="4"
-      />
+    <svg class="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24" data-testid="spinner">
+      <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
       <path
         class="opacity-75"
         fill="currentColor"
@@ -218,11 +206,12 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         relative
         bg-gray-900 border rounded-lg
         transition-all duration-200
-        ${props.isForkMode
-          ? 'border-yellow-500/50 ring-1 ring-yellow-500/20'
-          : isFocused()
-            ? 'border-cyan-500/50 ring-1 ring-cyan-500/20'
-            : 'border-gray-800 hover:border-gray-700'
+        ${
+          props.isForkMode
+            ? 'border-yellow-500/50 ring-1 ring-yellow-500/20'
+            : isFocused()
+              ? 'border-cyan-500/50 ring-1 ring-cyan-500/20'
+              : 'border-gray-800 hover:border-gray-700'
         }
       `}
       data-testid="instructions-card"
@@ -242,7 +231,12 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           data-testid="fork-indicator"
         >
           <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" />
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"
+            />
           </svg>
           <span>Fork Point</span>
         </div>
@@ -252,7 +246,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       <div class="p-3 pb-2">
         <textarea
           value={text()}
-          onInput={(e) => setText(e.currentTarget.value)}
+          onInput={e => setText(e.currentTarget.value)}
           onFocus={() => setIsFocused(true)}
           onBlur={() => setIsFocused(false)}
           onKeyDown={handleKeyDown}
@@ -284,7 +278,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         {/* Left side: Model selector */}
         <div class="flex items-center gap-2">
           <button
-            onClick={(e) => {
+            onClick={e => {
               e.stopPropagation();
               props.onModelsClick?.();
             }}
@@ -314,7 +308,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
           {/* Options button */}
           <button
-            onClick={(e) => {
+            onClick={e => {
               e.stopPropagation();
               props.onOptionsClick?.();
             }}
@@ -332,13 +326,18 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             data-testid="options-button"
           >
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M4 6h16M4 12h16M4 18h16"
+              />
             </svg>
           </button>
 
           {/* GO/STOP button */}
           <button
-            onClick={(e) => {
+            onClick={e => {
               e.stopPropagation();
               if (props.isProcessing) {
                 props.onStop?.();
@@ -360,7 +359,11 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             data-testid="submit-button"
           >
             {/* Loading spinner */}
-            <Show when={props.submissionState === 'submitting' || props.submissionState === 'unconfirmed'}>
+            <Show
+              when={
+                props.submissionState === 'submitting' || props.submissionState === 'unconfirmed'
+              }
+            >
               <Spinner />
             </Show>
 

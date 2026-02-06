@@ -222,9 +222,7 @@ describe('M17: File Context Selector Extended Features Tests', () => {
     it('test_file_preview_loads_from_content: verifies preview loads from file content', async () => {
       // Arrange
       const config = createTestConfig({
-        availableFiles: [
-          createFile('test.ts', 100, { content: 'const x = 1;\nconst y = 2;' }),
-        ],
+        availableFiles: [createFile('test.ts', 100, { content: 'const x = 1;\nconst y = 2;' })],
       });
       const vm = new FileContextSelectorVM(config);
 
@@ -291,9 +289,7 @@ describe('M17: File Context Selector Extended Features Tests', () => {
     it('test_file_preview_cache_clear: verifies preview cache can be cleared', async () => {
       // Arrange
       const config = createTestConfig({
-        availableFiles: [
-          createFile('test.ts', 100, { content: 'content' }),
-        ],
+        availableFiles: [createFile('test.ts', 100, { content: 'content' })],
       });
       const vm = new FileContextSelectorVM(config);
       await vm.loadFilePreview('test.ts');
@@ -388,9 +384,7 @@ Install instructions.
 Usage instructions.
 `;
       const config = createTestConfig({
-        availableFiles: [
-          createFile('README.md', 500, { content: markdownContent }),
-        ],
+        availableFiles: [createFile('README.md', 500, { content: markdownContent })],
         onParseMarkdownSections: mockParseSections,
       });
       const vm = new FileContextSelectorVM(config);

@@ -26,9 +26,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
   describe('Basic Rendering', () => {
     it('renders instructions card with input', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const card = screen.getByTestId('instructions-card');
       expect(card).toBeTruthy();
@@ -38,33 +36,21 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     });
 
     it('renders with placeholder text', () => {
-      render(() => (
-        <InstructionsCard
-          onSubmit={() => {}}
-          placeholder="Custom placeholder"
-        />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} placeholder="Custom placeholder" />);
 
       const input = screen.getByTestId('instructions-input');
       expect(input.getAttribute('placeholder')).toBe('Custom placeholder');
     });
 
     it('renders with default placeholder when not provided', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const input = screen.getByTestId('instructions-input');
       expect(input.getAttribute('placeholder')).toBe('Enter your instructions...');
     });
 
     it('renders with initial text', () => {
-      render(() => (
-        <InstructionsCard
-          onSubmit={() => {}}
-          initialText="Initial instructions"
-        />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} initialText="Initial instructions" />);
 
       const input = screen.getByTestId('instructions-input') as HTMLTextAreaElement;
       expect(input.value).toBe('Initial instructions');
@@ -73,9 +59,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
   describe('Text Input', () => {
     it('updates text when user types', async () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const input = screen.getByTestId('instructions-input') as HTMLTextAreaElement;
       await fireEvent.input(input, { target: { value: 'New text' } });
@@ -84,18 +68,14 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     });
 
     it('disables input when disabled prop is true', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} disabled={true} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} disabled={true} />);
 
       const input = screen.getByTestId('instructions-input');
       expect(input.hasAttribute('disabled')).toBe(true);
     });
 
     it('disables input when submitting', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} submissionState="submitting" />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
 
       const input = screen.getByTestId('instructions-input');
       expect(input.hasAttribute('disabled')).toBe(true);
@@ -104,9 +84,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
   describe('Action Bar', () => {
     it('renders models button', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const modelsButton = screen.getByTestId('models-button');
       expect(modelsButton).toBeTruthy();
@@ -114,18 +92,14 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     });
 
     it('renders options button', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const optionsButton = screen.getByTestId('options-button');
       expect(optionsButton).toBeTruthy();
     });
 
     it('renders submit button', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const submitButton = screen.getByTestId('submit-button');
       expect(submitButton).toBeTruthy();
@@ -134,9 +108,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     it('calls onModelsClick when models button clicked', async () => {
       const onModelsClick = vi.fn();
 
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} onModelsClick={onModelsClick} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} onModelsClick={onModelsClick} />);
 
       const modelsButton = screen.getByTestId('models-button');
       await fireEvent.click(modelsButton);
@@ -147,9 +119,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     it('calls onOptionsClick when options button clicked', async () => {
       const onOptionsClick = vi.fn();
 
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} onOptionsClick={onOptionsClick} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} onOptionsClick={onOptionsClick} />);
 
       const optionsButton = screen.getByTestId('options-button');
       await fireEvent.click(optionsButton);
@@ -160,54 +130,42 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
   describe('Submit Button', () => {
     it('shows GO label in idle state', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} initialText="Some text" />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} initialText="Some text" />);
 
       const submitButton = screen.getByTestId('submit-button');
       expect(submitButton.textContent).toContain('GO');
     });
 
     it('shows STOP label when processing', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} isProcessing={true} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} isProcessing={true} />);
 
       const submitButton = screen.getByTestId('submit-button');
       expect(submitButton.textContent).toContain('STOP');
     });
 
     it('shows Sending... label when submitting', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} submissionState="submitting" />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
 
       const submitButton = screen.getByTestId('submit-button');
       expect(submitButton.textContent).toContain('Sending');
     });
 
     it('shows Confirming... label when unconfirmed', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />);
 
       const submitButton = screen.getByTestId('submit-button');
       expect(submitButton.textContent).toContain('Confirming');
     });
 
     it('disables submit button when text is empty', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const submitButton = screen.getByTestId('submit-button');
       expect(submitButton.hasAttribute('disabled')).toBe(true);
     });
 
     it('enables submit button when text is not empty', async () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const input = screen.getByTestId('instructions-input');
       await fireEvent.input(input, { target: { value: 'Some text' } });
@@ -221,9 +179,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     it('calls onSubmit with trimmed text when submit button clicked', async () => {
       const onSubmit = vi.fn();
 
-      render(() => (
-        <InstructionsCard onSubmit={onSubmit} />
-      ));
+      render(() => <InstructionsCard onSubmit={onSubmit} />);
 
       const input = screen.getByTestId('instructions-input');
       await fireEvent.input(input, { target: { value: '  My instructions  ' } });
@@ -237,9 +193,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     it('calls onStop when STOP is clicked during processing', async () => {
       const onStop = vi.fn();
 
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} onStop={onStop} isProcessing={true} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} onStop={onStop} isProcessing={true} />);
 
       const submitButton = screen.getByTestId('submit-button');
       await fireEvent.click(submitButton);
@@ -250,9 +204,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     it('does not call onSubmit when text is empty', async () => {
       const onSubmit = vi.fn();
 
-      render(() => (
-        <InstructionsCard onSubmit={onSubmit} />
-      ));
+      render(() => <InstructionsCard onSubmit={onSubmit} />);
 
       const submitButton = screen.getByTestId('submit-button');
       await fireEvent.click(submitButton);
@@ -263,9 +215,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     it('does not call onSubmit when only whitespace', async () => {
       const onSubmit = vi.fn();
 
-      render(() => (
-        <InstructionsCard onSubmit={onSubmit} />
-      ));
+      render(() => <InstructionsCard onSubmit={onSubmit} />);
 
       const input = screen.getByTestId('instructions-input');
       await fireEvent.input(input, { target: { value: '   ' } });
@@ -279,36 +229,28 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
   describe('Submission States', () => {
     it('sets data-submission-state attribute', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} submissionState="submitting" />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
 
       const card = screen.getByTestId('instructions-card');
       expect(card.getAttribute('data-submission-state')).toBe('submitting');
     });
 
     it('shows spinner when submitting', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} submissionState="submitting" />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
 
       const spinner = screen.getByTestId('spinner');
       expect(spinner).toBeTruthy();
     });
 
     it('shows spinner when unconfirmed', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />);
 
       const spinner = screen.getByTestId('spinner');
       expect(spinner).toBeTruthy();
     });
 
     it('shows unconfirmed indicator when in unconfirmed state', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />);
 
       const indicator = screen.getByTestId('unconfirmed-indicator');
       expect(indicator).toBeTruthy();
@@ -316,9 +258,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     });
 
     it('shows confirmed indicator when in confirmed state', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} submissionState="confirmed" />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} submissionState="confirmed" />);
 
       const indicator = screen.getByTestId('confirmed-indicator');
       expect(indicator).toBeTruthy();
@@ -328,18 +268,14 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
   describe('Fork Mode', () => {
     it('sets data-fork-mode attribute', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} isForkMode={true} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
 
       const card = screen.getByTestId('instructions-card');
       expect(card.getAttribute('data-fork-mode')).toBe('true');
     });
 
     it('shows fork indicator when in fork mode', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} isForkMode={true} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
 
       const indicator = screen.getByTestId('fork-indicator');
       expect(indicator).toBeTruthy();
@@ -347,18 +283,14 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     });
 
     it('does not show fork indicator when not in fork mode', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} isForkMode={false} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} isForkMode={false} />);
 
       const indicator = screen.queryByTestId('fork-indicator');
       expect(indicator).toBeFalsy();
     });
 
     it('applies yellow accent border in fork mode', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} isForkMode={true} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
 
       const card = screen.getByTestId('instructions-card');
       expect(card.classList.contains('border-yellow-500/50')).toBe(true);
@@ -367,27 +299,21 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
   describe('Context Indicator', () => {
     it('shows context indicator when contextUsagePercent is provided', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} contextUsagePercent={50} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} contextUsagePercent={50} />);
 
       const indicator = screen.getByTestId('context-indicator');
       expect(indicator).toBeTruthy();
     });
 
     it('does not show context indicator when contextUsagePercent is not provided', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const indicator = screen.queryByTestId('context-indicator');
       expect(indicator).toBeFalsy();
     });
 
     it('context indicator shows correct percentage in title', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} contextUsagePercent={75} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} contextUsagePercent={75} />);
 
       const indicator = screen.getByTestId('context-indicator');
       expect(indicator.getAttribute('title')).toContain('75%');
@@ -398,9 +324,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     it('submits on Ctrl+Enter', async () => {
       const onSubmit = vi.fn();
 
-      render(() => (
-        <InstructionsCard onSubmit={onSubmit} />
-      ));
+      render(() => <InstructionsCard onSubmit={onSubmit} />);
 
       const input = screen.getByTestId('instructions-input');
       await fireEvent.input(input, { target: { value: 'Test text' } });
@@ -412,9 +336,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     it('submits on Meta+Enter (Mac)', async () => {
       const onSubmit = vi.fn();
 
-      render(() => (
-        <InstructionsCard onSubmit={onSubmit} />
-      ));
+      render(() => <InstructionsCard onSubmit={onSubmit} />);
 
       const input = screen.getByTestId('instructions-input');
       await fireEvent.input(input, { target: { value: 'Test text' } });
@@ -426,9 +348,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
     it('does not submit on Enter without modifier', async () => {
       const onSubmit = vi.fn();
 
-      render(() => (
-        <InstructionsCard onSubmit={onSubmit} />
-      ));
+      render(() => <InstructionsCard onSubmit={onSubmit} />);
 
       const input = screen.getByTestId('instructions-input');
       await fireEvent.input(input, { target: { value: 'Test text' } });
@@ -440,45 +360,35 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
   describe('Accessibility', () => {
     it('input has proper aria-label', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const input = screen.getByTestId('instructions-input');
       expect(input.getAttribute('aria-label')).toBe('Instructions input');
     });
 
     it('models button has proper aria-label', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const button = screen.getByTestId('models-button');
       expect(button.getAttribute('aria-label')).toBe('Select model');
     });
 
     it('options button has proper aria-label', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const button = screen.getByTestId('options-button');
       expect(button.getAttribute('aria-label')).toBe('Options');
     });
 
     it('submit button has proper aria-label', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const button = screen.getByTestId('submit-button');
       expect(button.getAttribute('aria-label')).toBe('Submit instructions');
     });
 
     it('submit button has stop aria-label when processing', () => {
-      render(() => (
-        <InstructionsCard onSubmit={() => {}} isProcessing={true} />
-      ));
+      render(() => <InstructionsCard onSubmit={() => {}} isProcessing={true} />);
 
       const button = screen.getByTestId('submit-button');
       expect(button.getAttribute('aria-label')).toBe('Stop agent');

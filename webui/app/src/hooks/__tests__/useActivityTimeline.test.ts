@@ -21,7 +21,7 @@
  * - test_activity_card_renders_from_sse: Verifies activity cards appear when SSE events arrive
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import type {
   SessionEvent,
   ThinkingEvent,
@@ -40,8 +40,6 @@ import {
   convertEventsToCards,
   createTimelineFromEvents,
 } from '../useActivityTimeline';
-import type { ActivityCard } from '../../viewmodel/activity-timeline-vm';
-
 // =============================================================================
 // Type Definitions for Card Content
 // =============================================================================
@@ -59,7 +57,12 @@ interface RanContent {
   output: string;
   exitCode: number;
   duration: number;
-  pipelineStages?: Array<{ command: string; exit_code: number; output_bytes: number; skipped: boolean }>;
+  pipelineStages?: Array<{
+    command: string;
+    exit_code: number;
+    output_bytes: number;
+    skipped: boolean;
+  }>;
   outputMetrics?: { bytes: number; lines: number; tokens: number; stderr_bytes: number };
 }
 
@@ -118,11 +121,7 @@ function createToolExecutionEvent(
 /**
  * Creates a mock FileEditEvent.
  */
-function createFileEditEvent(
-  filePath: string,
-  linesAdded = 5,
-  linesRemoved = 2,
-): FileEditEvent {
+function createFileEditEvent(filePath: string, linesAdded = 5, linesRemoved = 2): FileEditEvent {
   return {
     type: 'file_edit',
     sessionId: 'test-session',
@@ -353,11 +352,7 @@ describe('useActivityTimeline - Event Conversion', () => {
       });
 
       it('test_tool_exit_code_captured', () => {
-        const event = createToolExecutionEvent(
-          'bash',
-          { command: 'false' },
-          { exit_code: 1 },
-        );
+        const event = createToolExecutionEvent('bash', { command: 'false' }, { exit_code: 1 });
         const card = convertSessionEventToCard(event);
 
         expect((card!.content as RanContent).exitCode).toBe(1);
@@ -652,10 +647,18 @@ describe('useActivityTimeline - Event Conversion', () => {
       // This test verifies the spec requirement: test_sse_events_flow_to_viewmodel
       const events: SessionEvent[] = [
         createThinkingEvent('Analyzing the codebase structure'),
-        createToolExecutionEvent('bash', { command: 'cargo check' }, { tool_output: 'Finished dev' }),
+        createToolExecutionEvent(
+          'bash',
+          { command: 'cargo check' },
+          { tool_output: 'Finished dev' },
+        ),
         createFileEditEvent('/src/main.rs', 5, 2),
         createThinkingEvent('Considering implementation options'),
-        createToolExecutionEvent('bash', { command: 'npm test' }, { tool_output: '5 tests passed' }),
+        createToolExecutionEvent(
+          'bash',
+          { command: 'npm test' },
+          { tool_output: '5 tests passed' },
+        ),
         createFileEditEvent('/src/lib.rs', 12, 0),
         createToolExecutionEvent('bash', { command: 'rustfmt' }),
       ];
@@ -862,13 +865,21 @@ describe('useActivityTimeline - Integration Scenarios', () => {
       createThinkingEvent('Reading the task requirements'),
       createToolExecutionEvent('Read', { file_path: '/README.md' }),
       createThinkingEvent('Understanding the project structure'),
-      createToolExecutionEvent('bash', { command: 'ls -la src/' }, { tool_output: 'main.rs\nlib.rs' }),
+      createToolExecutionEvent(
+        'bash',
+        { command: 'ls -la src/' },
+        { tool_output: 'main.rs\nlib.rs' },
+      ),
       createFileReadEvent('/src/main.rs'),
       createThinkingEvent('Found the main entry point'),
       createFileEditEvent('/src/main.rs', 15, 3),
       createToolExecutionEvent('bash', { command: 'cargo build' }, { exit_code: 0 }),
       createFileEditEvent('/src/lib.rs', 8, 0),
-      createToolExecutionEvent('bash', { command: 'cargo test' }, { tool_output: '10 tests passed' }),
+      createToolExecutionEvent(
+        'bash',
+        { command: 'cargo test' },
+        { tool_output: '10 tests passed' },
+      ),
       createTurnCompleteEvent('end_turn', 5000, 2000),
     ];
 

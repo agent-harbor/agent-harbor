@@ -55,7 +55,8 @@ type Story = StoryObj<typeof ThoughtCard>;
  */
 export const SimpleText: Story = {
   args: {
-    thought: 'I need to analyze the codebase structure to understand how the components are organized. The file tree suggests a typical React/SolidJS project with components organized by feature.',
+    thought:
+      'I need to analyze the codebase structure to understand how the components are organized. The file tree suggests a typical React/SolidJS project with components organized by feature.',
     timestamp: '10:23:15',
   },
 };
@@ -252,7 +253,8 @@ I'll proceed with implementing the recommended changes in order of priority.`,
  */
 export const Dimmed: Story = {
   args: {
-    thought: 'This thought was recorded before the fork point and is now dimmed to indicate it belongs to the previous timeline branch.',
+    thought:
+      'This thought was recorded before the fork point and is now dimmed to indicate it belongs to the previous timeline branch.',
     timestamp: '10:00:00',
     isDimmed: true,
   },

@@ -52,7 +52,9 @@ function IconDisplay(props: { path: string; label?: string }) {
   return (
     <div class="flex flex-col items-center gap-2">
       <FileIcon path={props.path} size="md" />
-      <span class="text-xs text-gray-500 font-mono">{props.label ?? props.path.split('/').pop()}</span>
+      <span class="text-xs text-gray-500 font-mono">
+        {props.label ?? props.path.split('/').pop()}
+      </span>
     </div>
   );
 }
@@ -275,7 +277,9 @@ export const InlineWithText: Story = {
 export const NerdFontIcons: Story = {
   render: () => (
     <div class="space-y-4">
-      <p class="text-xs text-gray-500">Note: Requires Nerd Fonts to be installed to display correctly</p>
+      <p class="text-xs text-gray-500">
+        Note: Requires Nerd Fonts to be installed to display correctly
+      </p>
       <div class="flex flex-wrap gap-8">
         <div class="flex flex-col items-center gap-2">
           <FileIcon path="app.ts" size="md" useNerdFonts />

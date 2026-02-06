@@ -216,10 +216,7 @@ function DiffPreview(props: { content: string }): JSX.Element {
             }
 
             return (
-              <div
-                class={`px-2 py-0.5 ${bgClass}`}
-                data-testid={`diff-line-${index()}`}
-              >
+              <div class={`px-2 py-0.5 ${bgClass}`} data-testid={`diff-line-${index()}`}>
                 <span class={textClass}>{line || '\u00A0'}</span>
               </div>
             );
@@ -286,18 +283,19 @@ function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element
               `}
             >
               <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M9 5l7 7-7 7"
+                />
               </svg>
             </span>
           </Show>
         </div>
 
         {/* Right side: diff stats */}
-        <DiffStats
-          added={props.file.linesAdded}
-          removed={props.file.linesRemoved}
-          compact
-        />
+        <DiffStats added={props.file.linesAdded} removed={props.file.linesRemoved} compact />
       </div>
 
       {/* Diff preview (collapsible) */}
@@ -343,7 +341,7 @@ export function EditedCard(props: EditedCardProps): JSX.Element {
 
   // Handle copy - copy file paths with diff stats
   const handleCopy = () => {
-    const lines = props.files.map((file) => {
+    const lines = props.files.map(file => {
       return `${file.path} (+${file.linesAdded} -${file.linesRemoved})`;
     });
     void navigator.clipboard.writeText(lines.join('\n'));
@@ -373,17 +371,12 @@ export function EditedCard(props: EditedCardProps): JSX.Element {
 
         {/* File list */}
         <div class="space-y-2" data-testid="edited-file-list">
-          <For each={props.files}>
-            {(file, index) => <FileEntry file={file} index={index()} />}
-          </For>
+          <For each={props.files}>{(file, index) => <FileEntry file={file} index={index()} />}</For>
         </div>
 
         {/* Empty state */}
         <Show when={props.files.length === 0}>
-          <p
-            class="text-sm text-gray-500 italic py-2"
-            data-testid="edited-empty-state"
-          >
+          <p class="text-sm text-gray-500 italic py-2" data-testid="edited-empty-state">
             No files edited
           </p>
         </Show>

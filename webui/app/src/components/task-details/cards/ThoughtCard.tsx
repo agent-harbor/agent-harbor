@@ -196,7 +196,7 @@ function BulletList(props: { content: string }): JSX.Element {
   return (
     <ul class="space-y-1 pl-4" data-testid="bullet-list">
       <For each={items}>
-        {(item) => (
+        {item => (
           <li class="flex items-start gap-2 text-sm text-gray-300">
             <span class="text-cyan-400 mt-1" aria-hidden="true">
               •
@@ -269,7 +269,7 @@ export function ThoughtCard(props: ThoughtCardProps): JSX.Element {
     >
       <div class="space-y-3" data-testid="thought-content">
         <For each={blocks()}>
-          {(block) => {
+          {block => {
             switch (block.type) {
               case 'code':
                 return <CodeBlock code={block.content} language={block.language} />;
@@ -283,10 +283,7 @@ export function ThoughtCard(props: ThoughtCardProps): JSX.Element {
               case 'text':
               default:
                 return (
-                  <p
-                    class="text-sm text-gray-300 leading-relaxed"
-                    data-testid="text-block"
-                  >
+                  <p class="text-sm text-gray-300 leading-relaxed" data-testid="text-block">
                     {block.content}
                   </p>
                 );

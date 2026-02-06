@@ -23,12 +23,7 @@ describe('M0.6: ThoughtCard Component Tests', () => {
 
   describe('Basic Rendering', () => {
     it('renders thought content as text', () => {
-      render(() => (
-        <ThoughtCard
-          thought="This is a simple thought."
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ThoughtCard thought="This is a simple thought." timestamp="10:30:00" />);
 
       // Should render the thought card
       const card = screen.getByTestId('activity-card');
@@ -41,25 +36,14 @@ describe('M0.6: ThoughtCard Component Tests', () => {
     });
 
     it('shows empty state for empty thought', () => {
-      render(() => (
-        <ThoughtCard
-          thought=""
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ThoughtCard thought="" timestamp="10:30:00" />);
 
       const content = screen.getByTestId('thought-content');
       expect(content.textContent).toContain('No content');
     });
 
     it('applies dimmed styling when isDimmed is true', () => {
-      render(() => (
-        <ThoughtCard
-          thought="Dimmed thought"
-          timestamp="10:30:00"
-          isDimmed={true}
-        />
-      ));
+      render(() => <ThoughtCard thought="Dimmed thought" timestamp="10:30:00" isDimmed={true} />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.classList.contains('opacity-50')).toBe(true);
@@ -68,12 +52,7 @@ describe('M0.6: ThoughtCard Component Tests', () => {
 
   describe('Markdown Headers', () => {
     it('renders h1 header with appropriate styling', () => {
-      render(() => (
-        <ThoughtCard
-          thought="# Main Header"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ThoughtCard thought="# Main Header" timestamp="10:30:00" />);
 
       const header = screen.getByTestId('header-1');
       expect(header).toBeTruthy();
@@ -82,12 +61,7 @@ describe('M0.6: ThoughtCard Component Tests', () => {
     });
 
     it('renders h2 header', () => {
-      render(() => (
-        <ThoughtCard
-          thought="## Secondary Header"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ThoughtCard thought="## Secondary Header" timestamp="10:30:00" />);
 
       const header = screen.getByTestId('header-2');
       expect(header).toBeTruthy();
@@ -95,12 +69,7 @@ describe('M0.6: ThoughtCard Component Tests', () => {
     });
 
     it('renders h3 header', () => {
-      render(() => (
-        <ThoughtCard
-          thought="### Tertiary Header"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ThoughtCard thought="### Tertiary Header" timestamp="10:30:00" />);
 
       const header = screen.getByTestId('header-3');
       expect(header).toBeTruthy();
@@ -260,12 +229,7 @@ echo "world"
 
   describe('Text Paragraphs', () => {
     it('renders plain text as paragraph', () => {
-      render(() => (
-        <ThoughtCard
-          thought="This is a plain text paragraph."
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ThoughtCard thought="This is a plain text paragraph." timestamp="10:30:00" />);
 
       const textBlock = screen.getByTestId('text-block');
       expect(textBlock).toBeTruthy();
@@ -353,12 +317,7 @@ Continue with implementation.`}
         clipboard: { writeText },
       });
 
-      render(() => (
-        <ThoughtCard
-          thought="Full thought content to copy"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ThoughtCard thought="Full thought content to copy" timestamp="10:30:00" />);
 
       // ThoughtCard passes onCopy to ActivityCard, which shows copy button
       const copyButton = screen.getByTestId('card-copy-button');
@@ -370,12 +329,7 @@ Continue with implementation.`}
 
   describe('Styling', () => {
     it('renders text with appropriate styling', () => {
-      render(() => (
-        <ThoughtCard
-          thought="Styled text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ThoughtCard thought="Styled text" timestamp="10:30:00" />);
 
       const textBlock = screen.getByTestId('text-block');
       expect(textBlock.classList.contains('text-sm')).toBe(true);
@@ -398,12 +352,7 @@ code
     });
 
     it('renders bullet points with cyan accent', () => {
-      render(() => (
-        <ThoughtCard
-          thought={`- Item`}
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <ThoughtCard thought={`- Item`} timestamp="10:30:00" />);
 
       const list = screen.getByTestId('bullet-list');
       const bullet = list.querySelector('span.text-cyan-400');

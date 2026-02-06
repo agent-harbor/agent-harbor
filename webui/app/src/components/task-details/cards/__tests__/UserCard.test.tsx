@@ -26,13 +26,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
   describe('Basic Rendering', () => {
     it('renders user input content', () => {
-      render(() => (
-        <UserCard
-          content="Hello, world!"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Hello, world!" inputType="text" timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card).toBeTruthy();
@@ -43,12 +37,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('applies dimmed styling when isDimmed is true', () => {
       render(() => (
-        <UserCard
-          content="Test content"
-          inputType="text"
-          timestamp="10:30:00"
-          isDimmed={true}
-        />
+        <UserCard content="Test content" inputType="text" timestamp="10:30:00" isDimmed={true} />
       ));
 
       const card = screen.getByTestId('activity-card');
@@ -57,11 +46,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('preserves whitespace in content', () => {
       render(() => (
-        <UserCard
-          content="Line 1\nLine 2\n  Indented"
-          inputType="text"
-          timestamp="10:30:00"
-        />
+        <UserCard content="Line 1\nLine 2\n  Indented" inputType="text" timestamp="10:30:00" />
       ));
 
       const content = screen.getByTestId('user-content-text');
@@ -71,26 +56,14 @@ describe('M0.6: UserCard Component Tests', () => {
 
   describe('Title Generation', () => {
     it('shows "YOU WROTE" for text input without user name', () => {
-      render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
       const title = screen.getByTestId('card-title');
       expect(title.textContent).toBe('YOU WROTE');
     });
 
     it('shows "YOU SAID" for audio input without user name', () => {
-      render(() => (
-        <UserCard
-          content="Test"
-          inputType="audio"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Test" inputType="audio" timestamp="10:30:00" />);
 
       const title = screen.getByTestId('card-title');
       expect(title.textContent).toBe('YOU SAID');
@@ -98,12 +71,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('shows "JOHN WROTE" for text input with user name', () => {
       render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          userName="John"
-          timestamp="10:30:00"
-        />
+        <UserCard content="Test" inputType="text" userName="John" timestamp="10:30:00" />
       ));
 
       const title = screen.getByTestId('card-title');
@@ -112,12 +80,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('shows "ALICE SAID" for audio input with user name', () => {
       render(() => (
-        <UserCard
-          content="Test"
-          inputType="audio"
-          userName="Alice"
-          timestamp="10:30:00"
-        />
+        <UserCard content="Test" inputType="audio" userName="Alice" timestamp="10:30:00" />
       ));
 
       const title = screen.getByTestId('card-title');
@@ -126,12 +89,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('uppercases user name in title', () => {
       render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          userName="bob"
-          timestamp="10:30:00"
-        />
+        <UserCard content="Test" inputType="text" userName="bob" timestamp="10:30:00" />
       ));
 
       const title = screen.getByTestId('card-title');
@@ -141,39 +99,21 @@ describe('M0.6: UserCard Component Tests', () => {
 
   describe('Input Type Display', () => {
     it('shows "Text message" label for text input', () => {
-      render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
       const label = screen.getByTestId('input-type-label');
       expect(label.textContent).toBe('Text message');
     });
 
     it('shows "Voice message" label for audio input', () => {
-      render(() => (
-        <UserCard
-          content="Test"
-          inputType="audio"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Test" inputType="audio" timestamp="10:30:00" />);
 
       const label = screen.getByTestId('input-type-label');
       expect(label.textContent).toBe('Voice message');
     });
 
     it('shows input type icon', () => {
-      render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
       const iconContainer = screen.getByTestId('input-type-icon');
       expect(iconContainer).toBeTruthy();
@@ -182,13 +122,7 @@ describe('M0.6: UserCard Component Tests', () => {
     });
 
     it('shows audio indicator for voice messages', () => {
-      render(() => (
-        <UserCard
-          content="Transcribed voice"
-          inputType="audio"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Transcribed voice" inputType="audio" timestamp="10:30:00" />);
 
       const audioIndicator = screen.getByTestId('audio-indicator');
       expect(audioIndicator).toBeTruthy();
@@ -196,13 +130,7 @@ describe('M0.6: UserCard Component Tests', () => {
     });
 
     it('does not show audio indicator for text messages', () => {
-      render(() => (
-        <UserCard
-          content="Text message"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Text message" inputType="text" timestamp="10:30:00" />);
 
       expect(screen.queryByTestId('audio-indicator')).toBeFalsy();
     });
@@ -211,12 +139,7 @@ describe('M0.6: UserCard Component Tests', () => {
   describe('Collaborative Mode', () => {
     it('shows collaborative indicator with user name', () => {
       render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          userName="Sarah"
-          timestamp="10:30:00"
-        />
+        <UserCard content="Test" inputType="text" userName="Sarah" timestamp="10:30:00" />
       ));
 
       const indicator = screen.getByTestId('collaborative-indicator');
@@ -225,13 +148,7 @@ describe('M0.6: UserCard Component Tests', () => {
     });
 
     it('does not show collaborative indicator without user name', () => {
-      render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
       expect(screen.queryByTestId('collaborative-indicator')).toBeFalsy();
     });
@@ -240,12 +157,7 @@ describe('M0.6: UserCard Component Tests', () => {
   describe('User Avatar', () => {
     it('shows avatar with user initial when userName provided', () => {
       render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          userName="Michael"
-          timestamp="10:30:00"
-        />
+        <UserCard content="Test" inputType="text" userName="Michael" timestamp="10:30:00" />
       ));
 
       const avatar = screen.getByTestId('user-avatar');
@@ -254,13 +166,7 @@ describe('M0.6: UserCard Component Tests', () => {
     });
 
     it('shows avatar with ? when no userName', () => {
-      render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
       const avatar = screen.getByTestId('user-avatar');
       expect(avatar).toBeTruthy();
@@ -269,12 +175,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('capitalizes avatar initial', () => {
       render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          userName="lowercase"
-          timestamp="10:30:00"
-        />
+        <UserCard content="Test" inputType="text" userName="lowercase" timestamp="10:30:00" />
       ));
 
       const avatar = screen.getByTestId('user-avatar');
@@ -285,12 +186,7 @@ describe('M0.6: UserCard Component Tests', () => {
   describe('Optimistic State (Not Confirmed)', () => {
     it('shows spinner when isConfirmed is false', () => {
       render(() => (
-        <UserCard
-          content="Sending..."
-          inputType="text"
-          isConfirmed={false}
-          timestamp="10:30:00"
-        />
+        <UserCard content="Sending..." inputType="text" isConfirmed={false} timestamp="10:30:00" />
       ));
 
       const spinner = screen.getByTestId('user-input-spinner');
@@ -299,12 +195,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('shows optimistic notice when isConfirmed is false', () => {
       render(() => (
-        <UserCard
-          content="Sending..."
-          inputType="text"
-          isConfirmed={false}
-          timestamp="10:30:00"
-        />
+        <UserCard content="Sending..." inputType="text" isConfirmed={false} timestamp="10:30:00" />
       ));
 
       const notice = screen.getByTestId('optimistic-notice');
@@ -314,12 +205,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('applies reduced opacity to content when not confirmed', () => {
       render(() => (
-        <UserCard
-          content="Sending..."
-          inputType="text"
-          isConfirmed={false}
-          timestamp="10:30:00"
-        />
+        <UserCard content="Sending..." inputType="text" isConfirmed={false} timestamp="10:30:00" />
       ));
 
       const contentBox = screen.getByTestId('user-content-box');
@@ -328,12 +214,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('spinner has loading role', () => {
       render(() => (
-        <UserCard
-          content="Sending..."
-          inputType="text"
-          isConfirmed={false}
-          timestamp="10:30:00"
-        />
+        <UserCard content="Sending..." inputType="text" isConfirmed={false} timestamp="10:30:00" />
       ));
 
       const spinner = screen.getByTestId('user-input-spinner');
@@ -358,13 +239,7 @@ describe('M0.6: UserCard Component Tests', () => {
     });
 
     it('shows confirmed indicator when isConfirmed is undefined', () => {
-      render(() => (
-        <UserCard
-          content="Default state"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Default state" inputType="text" timestamp="10:30:00" />);
 
       const confirmed = screen.getByTestId('user-input-confirmed');
       expect(confirmed).toBeTruthy();
@@ -372,12 +247,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('does not show spinner when confirmed', () => {
       render(() => (
-        <UserCard
-          content="Confirmed"
-          inputType="text"
-          isConfirmed={true}
-          timestamp="10:30:00"
-        />
+        <UserCard content="Confirmed" inputType="text" isConfirmed={true} timestamp="10:30:00" />
       ));
 
       expect(screen.queryByTestId('user-input-spinner')).toBeFalsy();
@@ -385,12 +255,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('does not show optimistic notice when confirmed', () => {
       render(() => (
-        <UserCard
-          content="Confirmed"
-          inputType="text"
-          isConfirmed={true}
-          timestamp="10:30:00"
-        />
+        <UserCard content="Confirmed" inputType="text" isConfirmed={true} timestamp="10:30:00" />
       ));
 
       expect(screen.queryByTestId('optimistic-notice')).toBeFalsy();
@@ -398,12 +263,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('does not apply reduced opacity when confirmed', () => {
       render(() => (
-        <UserCard
-          content="Confirmed"
-          inputType="text"
-          isConfirmed={true}
-          timestamp="10:30:00"
-        />
+        <UserCard content="Confirmed" inputType="text" isConfirmed={true} timestamp="10:30:00" />
       ));
 
       const contentBox = screen.getByTestId('user-content-box');
@@ -418,13 +278,7 @@ describe('M0.6: UserCard Component Tests', () => {
         clipboard: { writeText },
       });
 
-      render(() => (
-        <UserCard
-          content="Content to copy"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Content to copy" inputType="text" timestamp="10:30:00" />);
 
       const copyButton = screen.getByTestId('card-copy-button');
       await fireEvent.click(copyButton);
@@ -435,39 +289,21 @@ describe('M0.6: UserCard Component Tests', () => {
 
   describe('Styling', () => {
     it('applies orange color scheme for user content', () => {
-      render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
       const contentBox = screen.getByTestId('user-content-box');
       expect(contentBox.classList.contains('bg-orange-950/20')).toBe(true);
     });
 
     it('applies Agent Harbor design system colors', () => {
-      render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.classList.contains('bg-gray-900')).toBe(true);
     });
 
     it('avatar has orange styling', () => {
-      render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
       const avatar = screen.getByTestId('user-avatar');
       expect(avatar.classList.contains('bg-orange-500/20')).toBe(true);
@@ -477,26 +313,14 @@ describe('M0.6: UserCard Component Tests', () => {
 
   describe('Accessibility', () => {
     it('has proper card aria-label', () => {
-      render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
       expect(card.getAttribute('aria-label')).toContain('user');
     });
 
     it('icons are hidden from screen readers', () => {
-      render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
       const iconContainer = screen.getByTestId('input-type-icon');
       expect(iconContainer.getAttribute('aria-hidden')).toBe('true');
@@ -504,12 +328,7 @@ describe('M0.6: UserCard Component Tests', () => {
 
     it('spinner has accessible label', () => {
       render(() => (
-        <UserCard
-          content="Test"
-          inputType="text"
-          isConfirmed={false}
-          timestamp="10:30:00"
-        />
+        <UserCard content="Test" inputType="text" isConfirmed={false} timestamp="10:30:00" />
       ));
 
       const spinner = screen.getByTestId('user-input-spinner');
@@ -521,13 +340,7 @@ describe('M0.6: UserCard Component Tests', () => {
     it('handles long content with word break', () => {
       const longWord = 'a'.repeat(100);
 
-      render(() => (
-        <UserCard
-          content={longWord}
-          inputType="text"
-          timestamp="10:30:00"
-        />
-      ));
+      render(() => <UserCard content={longWord} inputType="text" timestamp="10:30:00" />);
 
       const content = screen.getByTestId('user-content-text');
       expect(content.classList.contains('break-words')).toBe(true);

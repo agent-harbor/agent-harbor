@@ -255,14 +255,14 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
       case 'ArrowDown':
         e.preventDefault();
         if (results().length > 0) {
-          setSelectedIndex((prev) => (prev + 1) % results().length);
+          setSelectedIndex(prev => (prev + 1) % results().length);
         }
         break;
 
       case 'ArrowUp':
         e.preventDefault();
         if (results().length > 0) {
-          setSelectedIndex((prev) => (prev - 1 + results().length) % results().length);
+          setSelectedIndex(prev => (prev - 1 + results().length) % results().length);
         }
         break;
 
@@ -329,7 +329,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
           rounded-lg shadow-2xl
           overflow-hidden
         `}
-        onClick={(e) => e.stopPropagation()}
+        onClick={e => e.stopPropagation()}
         onKeyDown={handleKeyDown}
         data-testid="conversation-search-panel"
       >
@@ -358,7 +358,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
             ref={inputRef}
             type="text"
             value={query()}
-            onInput={(e) => setQuery(e.currentTarget.value)}
+            onInput={e => setQuery(e.currentTarget.value)}
             placeholder="Search conversation... (Ctrl+Shift+F)"
             class={`
               flex-1 min-w-0
@@ -474,10 +474,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
                   {/* Result content */}
                   <div class="flex-1 min-w-0">
                     {/* Preview text */}
-                    <p
-                      class="text-sm text-gray-300 truncate"
-                      data-testid="result-preview"
-                    >
+                    <p class="text-sm text-gray-300 truncate" data-testid="result-preview">
                       {result.preview}
                     </p>
 
@@ -485,15 +482,13 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
                     <div class="flex items-center gap-3 mt-1">
                       {/* Timestamp */}
                       <Show when={result.timestamp}>
-                        <span class="text-xs text-gray-500 font-mono">
-                          {result.timestamp}
-                        </span>
+                        <span class="text-xs text-gray-500 font-mono">{result.timestamp}</span>
                       </Show>
 
                       {/* Thread jump button */}
                       <Show when={props.onThreadJump}>
                         <button
-                          onClick={(e) => handleThreadJump(e, result.messageId)}
+                          onClick={e => handleThreadJump(e, result.messageId)}
                           class={`
                             text-xs text-gray-500
                             hover:text-cyan-400

@@ -1312,7 +1312,7 @@ mod tests {
         let has_add_highlight = added_line
             .spans
             .iter()
-            .any(|(_, style)| style.map_or(false, |s| s.bg == Some(theme.diff_add_hl)));
+            .any(|(_, style)| style.is_some_and(|s| s.bg == Some(theme.diff_add_hl)));
         assert!(
             has_add_highlight,
             "Added line should have spans with diff_add_hl (brighter green) background: rgb(40, 80, 55)"
@@ -1322,7 +1322,7 @@ mod tests {
         let has_add_fg = added_line
             .spans
             .iter()
-            .any(|(_, style)| style.map_or(false, |s| s.fg == Some(theme.accent)));
+            .any(|(_, style)| style.is_some_and(|s| s.fg == Some(theme.accent)));
         assert!(
             has_add_fg,
             "Added line should have spans with accent (green) foreground color"
@@ -1332,7 +1332,7 @@ mod tests {
         let has_remove_base = removed_line
             .spans
             .iter()
-            .any(|(_, style)| style.map_or(false, |s| s.bg == Some(theme.diff_remove_bg)));
+            .any(|(_, style)| style.is_some_and(|s| s.bg == Some(theme.diff_remove_bg)));
         assert!(
             has_remove_base,
             "Removed line should have spans with diff_remove_bg (red) background"
@@ -1342,7 +1342,7 @@ mod tests {
         let has_remove_fg = removed_line
             .spans
             .iter()
-            .any(|(_, style)| style.map_or(false, |s| s.fg == Some(theme.error)));
+            .any(|(_, style)| style.is_some_and(|s| s.fg == Some(theme.error)));
         assert!(
             has_remove_fg,
             "Removed line should have spans with error (red) foreground color"
@@ -1800,8 +1800,13 @@ mod tests {
         assert_eq!(content[0].text, "Help me with this");
 
         // Test audio input from collaborator, unconfirmed
-        let (title, content) =
-            format_user_input_card("John", "Voice message content", InputType::Audio, false, &theme);
+        let (title, content) = format_user_input_card(
+            "John",
+            "Voice message content",
+            InputType::Audio,
+            false,
+            &theme,
+        );
         assert_eq!(title, "JOHN SAID");
         assert_eq!(content.len(), 1);
         assert!(content[0].text.contains("..."));

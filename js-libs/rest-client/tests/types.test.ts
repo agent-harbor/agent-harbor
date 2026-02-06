@@ -138,12 +138,6 @@ const sampleUserInputEvent: SessionUserInputEvent = {
   ts: '2026-01-20T10:00:08Z',
 };
 
-const samplePlanEntry: SessionPlanEntry = {
-  content: 'Implement authentication module',
-  priority: 'high',
-  status: 'in_progress',
-};
-
 const samplePlanEvent: SessionPlanEvent = {
   type: 'plan',
   sessionId: 'session-123',
@@ -216,7 +210,7 @@ describe('SessionEvent Type Guards', () => {
     });
 
     it('returns false for other event types', () => {
-      const nonStatusEvents = allEvents.filter((e) => e.type !== 'status');
+      const nonStatusEvents = allEvents.filter(e => e.type !== 'status');
       for (const event of nonStatusEvents) {
         expect(isStatusEvent(event)).toBe(false);
       }
@@ -229,7 +223,7 @@ describe('SessionEvent Type Guards', () => {
     });
 
     it('returns false for other event types', () => {
-      const nonLogEvents = allEvents.filter((e) => e.type !== 'log');
+      const nonLogEvents = allEvents.filter(e => e.type !== 'log');
       for (const event of nonLogEvents) {
         expect(isLogEvent(event)).toBe(false);
       }
@@ -242,7 +236,7 @@ describe('SessionEvent Type Guards', () => {
     });
 
     it('returns false for other event types', () => {
-      const nonProgressEvents = allEvents.filter((e) => e.type !== 'progress');
+      const nonProgressEvents = allEvents.filter(e => e.type !== 'progress');
       for (const event of nonProgressEvents) {
         expect(isProgressEvent(event)).toBe(false);
       }
@@ -255,7 +249,7 @@ describe('SessionEvent Type Guards', () => {
     });
 
     it('returns false for other event types', () => {
-      const nonThinkingEvents = allEvents.filter((e) => e.type !== 'thinking');
+      const nonThinkingEvents = allEvents.filter(e => e.type !== 'thinking');
       for (const event of nonThinkingEvents) {
         expect(isThinkingEvent(event)).toBe(false);
       }
@@ -268,7 +262,7 @@ describe('SessionEvent Type Guards', () => {
     });
 
     it('returns false for other event types', () => {
-      const nonToolEvents = allEvents.filter((e) => e.type !== 'tool_execution');
+      const nonToolEvents = allEvents.filter(e => e.type !== 'tool_execution');
       for (const event of nonToolEvents) {
         expect(isToolExecutionEvent(event)).toBe(false);
       }
@@ -281,7 +275,7 @@ describe('SessionEvent Type Guards', () => {
     });
 
     it('returns false for other event types', () => {
-      const nonFileEditEvents = allEvents.filter((e) => e.type !== 'file_edit');
+      const nonFileEditEvents = allEvents.filter(e => e.type !== 'file_edit');
       for (const event of nonFileEditEvents) {
         expect(isFileEditEvent(event)).toBe(false);
       }
@@ -294,7 +288,7 @@ describe('SessionEvent Type Guards', () => {
     });
 
     it('returns false for other event types', () => {
-      const nonFileReadEvents = allEvents.filter((e) => e.type !== 'file_read');
+      const nonFileReadEvents = allEvents.filter(e => e.type !== 'file_read');
       for (const event of nonFileReadEvents) {
         expect(isFileReadEvent(event)).toBe(false);
       }
@@ -307,7 +301,7 @@ describe('SessionEvent Type Guards', () => {
     });
 
     it('returns false for other event types', () => {
-      const nonUserInputEvents = allEvents.filter((e) => e.type !== 'user_input');
+      const nonUserInputEvents = allEvents.filter(e => e.type !== 'user_input');
       for (const event of nonUserInputEvents) {
         expect(isUserInputEvent(event)).toBe(false);
       }
@@ -320,7 +314,7 @@ describe('SessionEvent Type Guards', () => {
     });
 
     it('returns false for other event types', () => {
-      const nonPlanEvents = allEvents.filter((e) => e.type !== 'plan');
+      const nonPlanEvents = allEvents.filter(e => e.type !== 'plan');
       for (const event of nonPlanEvents) {
         expect(isPlanEvent(event)).toBe(false);
       }
@@ -333,7 +327,7 @@ describe('SessionEvent Type Guards', () => {
     });
 
     it('returns false for other event types', () => {
-      const nonTurnCompleteEvents = allEvents.filter((e) => e.type !== 'turn_complete');
+      const nonTurnCompleteEvents = allEvents.filter(e => e.type !== 'turn_complete');
       for (const event of nonTurnCompleteEvents) {
         expect(isTurnCompleteEvent(event)).toBe(false);
       }
@@ -346,7 +340,7 @@ describe('SessionEvent Type Guards', () => {
     });
 
     it('returns false for other event types', () => {
-      const nonDiffEvents = allEvents.filter((e) => e.type !== 'diff');
+      const nonDiffEvents = allEvents.filter(e => e.type !== 'diff');
       for (const event of nonDiffEvents) {
         expect(isDiffEvent(event)).toBe(false);
       }
