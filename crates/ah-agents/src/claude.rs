@@ -24,6 +24,7 @@ pub fn credential_paths() -> Vec<PathBuf> {
     // Note: On macOS, credentials are stored in Keychain and retrieved via `security` command,
     // then written to a file during credential copy. On Linux, credentials are stored in files.
     vec![
+        PathBuf::from(".claude.json"),
         PathBuf::from(".claude/.credentials.json"),
         PathBuf::from(".config/claude/.credentials.json"),
     ]
@@ -162,10 +163,26 @@ impl ClaudeAgent {
         }
     }
 
+    /// Returns true when the payload matches Claude OAuth credentials shape.
+    fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(json_str)
+            .ok()
+            .and_then(|value| value.get("claudeAiOauth").cloned())
+            .and_then(|oauth| {
+                oauth
+                    .get("accessToken")
+                    .and_then(|token| token.as_str())
+                    .map(str::to_string)
+            })
+            .map(|token| !token.trim().is_empty())
+            .unwrap_or(false)
+    }
+
     /// Retrieve Claude Code credentials from platform-specific sources
     ///
     /// On macOS: executes `security find-generic-password -s "Claude Code-credentials" -w`
-    /// On Linux: reads from `~/.claude/.credentials.json` or `~/.config/claude/.credentials.json`
+    /// On Linux: reads from `~/.claude.json`, `~/.claude/.credentials.json`,
+    /// or `~/.config/claude/.credentials.json`
     async fn retrieve_credentials(&self, home_dir: Option<&Path>) -> AgentResult<Option<String>> {
         #[cfg(target_os = "macos")]
         {
@@ -214,6 +231,7 @@ impl ClaudeAgent {
 
             // Try multiple possible credential locations
             let possible_paths = vec![
+                home.join(".claude.json"),
                 home.join(".claude").join(".credentials.json"),
                 home.join(".config").join("claude").join(".credentials.json"),
             ];
@@ -221,8 +239,14 @@ impl ClaudeAgent {
             for credentials_path in possible_paths {
                 match tokio::fs::read_to_string(&credentials_path).await {
                     Ok(json_str) => {
-                        debug!("Retrieved credentials from file: {:?}", credentials_path);
-                        return Ok(Some(json_str));
+                        if Self::is_valid_oauth_credentials_json(&json_str) {
+                            debug!("Retrieved credentials from file: {:?}", credentials_path);
+                            return Ok(Some(json_str));
+                        }
+                        debug!(
+                            "Ignoring non-credential Claude config at {:?}",
+                            credentials_path
+                        );
                     }
                     Err(e) => {
                         debug!(
@@ -1011,6 +1035,27 @@ mod tests {
         assert_eq!(creds.unwrap(), test_creds);
     }
 
+    /// Verifies credentials retrieval from ~/.claude.json on Linux.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn test_retrieve_credentials_linux_claude_json_location() {
+        use tempfile::TempDir;
+
+        let agent = ClaudeAgent::new();
+        let temp = TempDir::new().unwrap();
+        let home_dir = temp.path();
+
+        let credentials_path = home_dir.join(".claude.json");
+        let test_creds = r#"{"claudeAiOauth":{"accessToken":"root-token","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
+        tokio::fs::write(&credentials_path, test_creds).await.unwrap();
+
+        let result = agent.retrieve_credentials(Some(home_dir)).await;
+        assert!(result.is_ok());
+        let creds = result.unwrap();
+        assert!(creds.is_some());
+        assert_eq!(creds.unwrap(), test_creds);
+    }
+
     /// Verifies credentials retrieval from ~/.config/claude on Linux.
     #[tokio::test]
     #[cfg(target_os = "linux")]
@@ -1067,6 +1112,62 @@ mod tests {
         assert_eq!(creds.unwrap(), primary_creds);
     }
 
+    /// Verifies ~/.claude.json takes precedence over legacy credential file locations.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn test_retrieve_credentials_linux_prefers_claude_json() {
+        use tempfile::TempDir;
+
+        let agent = ClaudeAgent::new();
+        let temp = TempDir::new().unwrap();
+        let home_dir = temp.path();
+
+        let root_path = home_dir.join(".claude.json");
+        let root_creds = r#"{"claudeAiOauth":{"accessToken":"root-token","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
+        tokio::fs::write(&root_path, root_creds).await.unwrap();
+
+        let claude_dir = home_dir.join(".claude");
+        tokio::fs::create_dir_all(&claude_dir).await.unwrap();
+        let legacy_path = claude_dir.join(".credentials.json");
+        let legacy_creds = r#"{"claudeAiOauth":{"accessToken":"legacy-token","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
+        tokio::fs::write(&legacy_path, legacy_creds).await.unwrap();
+
+        let result = agent.retrieve_credentials(Some(home_dir)).await;
+        assert!(result.is_ok());
+        let creds = result.unwrap();
+        assert!(creds.is_some());
+        assert_eq!(creds.unwrap(), root_creds);
+    }
+
+    /// Verifies onboarding-style ~/.claude.json is ignored unless it contains OAuth credentials.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn test_retrieve_credentials_linux_ignores_non_credential_claude_json() {
+        use tempfile::TempDir;
+
+        let agent = ClaudeAgent::new();
+        let temp = TempDir::new().unwrap();
+        let home_dir = temp.path();
+
+        let root_config_path = home_dir.join(".claude.json");
+        let onboarding_config = r#"{"numStartups":2,"hasCompletedOnboarding":true}"#;
+        tokio::fs::write(&root_config_path, onboarding_config)
+            .await
+            .unwrap();
+
+        let claude_dir = home_dir.join(".claude");
+        tokio::fs::create_dir_all(&claude_dir).await.unwrap();
+        let legacy_path = claude_dir.join(".credentials.json");
+        let legacy_creds = r#"{"claudeAiOauth":{"accessToken":"legacy-token","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
+        tokio::fs::write(&legacy_path, legacy_creds).await.unwrap();
+
+        let result = agent.retrieve_credentials(Some(home_dir)).await;
+        assert!(result.is_ok());
+        let creds = result.unwrap();
+        assert!(creds.is_some());
+        assert_eq!(creds.unwrap(), legacy_creds);
+    }
+
     /// Verifies None returned when no credentials files exist.
     #[tokio::test]
     #[cfg(target_os = "linux")]
@@ -1083,13 +1184,14 @@ mod tests {
         assert!(result.unwrap().is_none());
     }
 
-    /// Verifies credential_paths includes both .claude and .config/claude paths.
+    /// Verifies credential_paths includes all supported Claude credential locations.
     #[test]
     fn test_credential_paths() {
         let agent = ClaudeAgent::new();
         let paths = agent.credential_paths();
 
-        // Should include both possible locations
+        // Should include all supported locations.
+        assert!(paths.contains(&PathBuf::from(".claude.json")));
         assert!(paths.contains(&PathBuf::from(".claude/.credentials.json")));
         assert!(paths.contains(&PathBuf::from(".config/claude/.credentials.json")));
     }
@@ -1127,7 +1229,14 @@ mod tests {
             unrestricted: false,
             web_search: false,
             copy_credentials: false, // Don't copy credentials
-            env_vars: vec![],
+            // Explicitly set auth-related env vars to empty to avoid process-level
+            // environment races from parallel tests influencing this preflight.
+            env_vars: vec![
+                ("ANTHROPIC_API_KEY".to_string(), String::new()),
+                ("ANTHROPIC_API_KEY_FILE".to_string(), String::new()),
+                ("ANTHROPIC_AUTH_TOKEN".to_string(), String::new()),
+                ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), String::new()),
+            ],
             snapshot_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,

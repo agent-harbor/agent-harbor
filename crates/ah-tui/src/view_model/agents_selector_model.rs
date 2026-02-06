@@ -1890,6 +1890,32 @@ impl ViewModel {
                                                     "Event receiver closed for session {}",
                                                     session_id
                                                 );
+                                                // Defensive fallback: if the stream closes before
+                                                // we observe a terminal status event, force a
+                                                // failed terminal state so the dashboard does not
+                                                // leave the task in "Running" indefinitely.
+                                                if let Ok(mut task_card) =
+                                                    task_card_for_session.lock()
+                                                {
+                                                    let already_terminal = matches!(
+                                                        task_card.metadata.state,
+                                                        TaskState::Stopped
+                                                            | TaskState::Completed
+                                                            | TaskState::Failed
+                                                            | TaskState::Cancelled
+                                                            | TaskState::Merged
+                                                    );
+                                                    if !already_terminal {
+                                                        task_card.process_task_event_for_session(
+                                                            &session_id,
+                                                            SessionEvent::Status {
+                                                                status: TaskState::Failed,
+                                                                ts: chrono::Utc::now(),
+                                                            },
+                                                            &settings_for_session,
+                                                        );
+                                                    }
+                                                }
                                                 break;
                                             }
                                             Err(
