@@ -1367,6 +1367,13 @@ impl ViewModel {
                     // Create and add a task card for this agent instance
                     let mut task_card =
                         create_task_card_from_execution(task_execution, &self.settings);
+                    if !card_arena_mode_enabled {
+                        if let Some(summary) =
+                            crate::view_model::task_title::summarize_description(&description)
+                        {
+                            task_card.title = summary;
+                        }
+                    }
 
                     // Enrich task info for the info modal using launch parameters
                     // and current settings.

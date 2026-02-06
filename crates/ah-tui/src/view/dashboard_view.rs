@@ -649,28 +649,38 @@ fn render_compact_task_card(
     let mut hit_zones = TaskCardHitZones::default();
 
     let state = card.task.state;
+    let is_completion_state = matches!(state, TaskState::Completed | TaskState::Merged);
     let border_color = if is_selected {
         theme.primary
     } else if state == TaskState::Paused {
         // Strong visual cue: paused == needs reprompt.
         theme.accent
+    } else if is_completion_state {
+        // Strong visual cue: completed/merged cards should be immediately noticeable.
+        theme.success
     } else {
         theme.dim_border
     };
-    let card_bg = if state == TaskState::Paused {
+    let card_bg = if state == TaskState::Paused || is_completion_state {
         theme.surface
     } else {
         theme.bg
     };
 
-    let title_icon = match state {
-        TaskState::Completed | TaskState::Merged => "✓ ",
+    let title_prefix = match state {
+        TaskState::Completed => "✓ [DONE] ",
+        TaskState::Merged => "✓ [MERGED] ",
         TaskState::Failed => "✗ ",
         TaskState::Cancelled => "⏸ ",
         TaskState::Paused => "🔔 ",
         _ => "",
     };
-    let title = format!("{}{}", title_icon, card.title);
+    let title = format!("{}{}", title_prefix, card.title);
+    let title_style = if is_completion_state {
+        Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
+    };
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -678,7 +688,7 @@ fn render_compact_task_card(
         .style(Style::default().bg(card_bg))
         .title(Span::styled(
             truncate_to_width(&title, area.width.saturating_sub(4) as usize),
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            title_style,
         ));
 
     let inner = block.inner(area);
@@ -713,7 +723,7 @@ fn render_compact_task_card(
         state_icon, state_label, card.metadata.timestamp
     );
 
-    let status_style = if state == TaskState::Paused {
+    let status_style = if state == TaskState::Paused || is_completion_state {
         Style::default()
             .fg(state_color)
             .add_modifier(Modifier::BOLD)
