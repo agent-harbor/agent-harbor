@@ -330,12 +330,11 @@ struct GridGeometry {
 }
 
 fn compute_task_grid_geometry(area: Rect) -> GridGeometry {
-    // UX: keep the dashboard task grid at 2x3 where space allows.
-    // Scrolling/paging shows additional tasks.
-    const MAX_COLUMNS: u16 = 3;
-    const MAX_ROWS: u16 = 2;
+    // UX: full-screen 2×4 grid — up to eight agent cards fill the entire viewport.
+    // Scrolling/paging shows additional tasks beyond the visible page.
+    const MAX_COLUMNS: u16 = 2;
+    const MAX_ROWS: u16 = 4;
     const MIN_CARD_WIDTH: u16 = 34;
-    const CARD_HEIGHT: u16 = 9;
     const H_GAP: u16 = 2;
     const V_GAP: u16 = 1;
 
@@ -360,11 +359,18 @@ fn compute_task_grid_geometry(area: Rect) -> GridGeometry {
         widths[col as usize] = base + if col < remainder { 1 } else { 0 };
     }
 
-    let rows = if CARD_HEIGHT == 0 {
+    // Card height is computed dynamically so up to four rows plus gaps
+    // fill the entire available height. A minimum of 4 ensures there is at
+    // least room for the border + header + one content line.
+    const MIN_CARD_HEIGHT: u16 = 4;
+    let total_v_gaps = MAX_ROWS.saturating_sub(1).saturating_mul(V_GAP);
+    let card_height = (area.height.saturating_sub(total_v_gaps) / MAX_ROWS).max(MIN_CARD_HEIGHT);
+
+    let rows = if card_height == 0 {
         0
     } else {
-        // Max rows such that rows*CARD_HEIGHT + (rows-1)*V_GAP <= area.height.
-        area.height.saturating_add(V_GAP) / (CARD_HEIGHT.saturating_add(V_GAP))
+        // Max rows such that rows*card_height + (rows-1)*V_GAP <= area.height.
+        area.height.saturating_add(V_GAP) / (card_height.saturating_add(V_GAP))
     };
     let rows = rows.min(MAX_ROWS);
 
@@ -372,7 +378,7 @@ fn compute_task_grid_geometry(area: Rect) -> GridGeometry {
         columns,
         rows,
         card_widths: widths,
-        card_height: CARD_HEIGHT,
+        card_height,
         h_gap: H_GAP,
         v_gap: V_GAP,
     }
