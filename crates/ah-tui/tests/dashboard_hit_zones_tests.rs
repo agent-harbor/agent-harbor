@@ -362,6 +362,41 @@ fn running_task_cards_register_stop_actions() {
 }
 
 #[test]
+fn idle_task_cards_register_kill_actions_via_stop_mouse_action() {
+    let (mut log, log_path) =
+        common::create_test_log("idle_task_cards_register_kill_actions_via_stop_mouse_action");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm_with_state(
+        "task-idle-001",
+        TaskState::Paused,
+    )))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let hits = render_dashboard(&mut vm, 80, 24, &theme);
+    let zones = hits.zones();
+    writeln!(log, "registered zones: {}", zones.len()).expect("write log");
+
+    let Some(kill_zone) = zones.iter().find(|zone| zone.action == MouseAction::StopTask(0)) else {
+        assert!(
+            false,
+            "expected idle task card to expose StopTask action (kill flow); log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        return;
+    };
+
+    let hit = hits.hit_test(kill_zone.rect.x, kill_zone.rect.y).expect("hit inside kill zone");
+    assert_eq!(
+        hit.action,
+        MouseAction::StopTask(0),
+        "expected hit-test to return StopTask for idle kill action; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+#[test]
 fn completed_task_cards_register_clear_actions() {
     let (mut log, log_path) =
         common::create_test_log("completed_task_cards_register_clear_actions");

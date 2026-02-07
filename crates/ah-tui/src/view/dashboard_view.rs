@@ -493,7 +493,15 @@ fn render_tasks_grid(
             };
 
             let is_selected = matches!(view_model.focus_element, DashboardFocusState::DraftTask(idx) if idx == draft_idx);
-            let layout = draft_card::render_draft_card(frame, rect, card, theme, is_selected);
+            let layout = draft_card::render_draft_card_with_visibility(
+                frame,
+                rect,
+                card,
+                theme,
+                is_selected,
+                view_model.branch_modal_entry_enabled(),
+                view_model.advanced_options_modal_entry_enabled(),
+            );
 
             if is_selected
                 && card.focus_element
@@ -642,8 +650,7 @@ fn render_tasks_grid(
 
         if let Some(stop_rect) = hit_zones.stop_rect {
             let action = match task_state {
-                TaskState::Paused
-                | TaskState::Stopped
+                TaskState::Stopped
                 | TaskState::Completed
                 | TaskState::Failed
                 | TaskState::Cancelled
@@ -713,8 +720,8 @@ fn render_compact_task_card(
     let border_color = if is_selected {
         theme.primary
     } else if is_reprompt_state {
-        // Strong visual cue: paused == needs reprompt.
-        theme.success
+        // Strong visual cue: idle == needs reprompt.
+        theme.warning
     } else if is_completion_state {
         // Strong visual cue: completed/merged cards should be immediately noticeable.
         theme.success
@@ -732,12 +739,17 @@ fn render_compact_task_card(
         TaskState::Merged => "✓ [MERGED] ",
         TaskState::Failed => "✗ ",
         TaskState::Cancelled => "⏸ ",
-        TaskState::Paused => "🔔 ",
+        TaskState::Paused => "⏸ [IDLE] ",
         _ => "",
     };
     let title = format!("{}{}", title_prefix, card.title);
     let title_style = if is_reprompt_state || is_completion_state {
-        Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+        let color = if is_reprompt_state {
+            theme.warning
+        } else {
+            theme.success
+        };
+        Style::default().fg(color).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
     };
@@ -767,7 +779,7 @@ fn render_compact_task_card(
 
     let (state_icon, state_color, state_label) = match state {
         TaskState::Queued | TaskState::Provisioning => ("◌", theme.warning, "Queued"),
-        TaskState::Paused => ("🔔", theme.success, "Ready"),
+        TaskState::Paused => ("⏸", theme.warning, "Idle"),
         TaskState::Running | TaskState::Pausing | TaskState::Resuming => {
             ("●", theme.warning, "Running")
         }
@@ -801,10 +813,11 @@ fn render_compact_task_card(
             | TaskState::Stopping
     ) {
         Some("Interrupt")
+    } else if state == TaskState::Paused {
+        Some("Kill")
     } else if matches!(
         state,
-        TaskState::Paused
-            | TaskState::Stopped
+        TaskState::Stopped
             | TaskState::Completed
             | TaskState::Failed
             | TaskState::Cancelled
@@ -816,13 +829,13 @@ fn render_compact_task_card(
     };
 
     let action_style = if matches!(card.focus_element, TaskExecutionFocusState::StopButton) {
-        let bg = if action_label == Some("Interrupt") {
+        let bg = if matches!(action_label, Some("Interrupt" | "Kill")) {
             theme.error
         } else {
             theme.primary
         };
         Style::default().fg(theme.bg).bg(bg).add_modifier(Modifier::BOLD)
-    } else if action_label == Some("Interrupt") {
+    } else if matches!(action_label, Some("Interrupt" | "Kill")) {
         Style::default().fg(theme.error).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
