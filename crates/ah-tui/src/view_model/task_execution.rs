@@ -652,7 +652,9 @@ impl TaskExecutionViewModel {
             raw_json, method, ..
         } = &event
         {
-            if raw_acp_message_indicates_turn_complete(raw_json, method.as_deref()) {
+            if raw_acp_message_indicates_turn_complete(raw_json, method.as_deref())
+                || raw_acp_message_indicates_prompt_answer_complete(raw_json, method.as_deref())
+            {
                 // Some ACP providers do not emit an explicit terminal status after answering
                 // the initial prompt. Treat end-of-turn as task completion for dashboard cards.
                 self.apply_status_update(TaskState::Completed);
@@ -802,7 +804,9 @@ impl TaskExecutionViewModel {
             raw_json, method, ..
         } = &event
         {
-            if raw_acp_message_indicates_turn_complete(raw_json, method.as_deref()) {
+            if raw_acp_message_indicates_turn_complete(raw_json, method.as_deref())
+                || raw_acp_message_indicates_prompt_answer_complete(raw_json, method.as_deref())
+            {
                 if let Some(arena) = self.arena.as_mut() {
                     let side = arena
                         .side_for_session_id(session_id)
@@ -1496,8 +1500,19 @@ fn log_indicates_waiting_for_user_input(message: &str) -> bool {
     let normalized = message.to_ascii_lowercase();
     let hints = [
         "waiting for user input",
+        "waiting for input",
         "waiting for human feedback",
         "waiting for intervention",
+        "waiting for reprompt",
+        "waiting for a reprompt",
+        "awaiting reprompt",
+        "awaiting user input",
+        "awaiting your input",
+        "ready for reprompt",
+        "needs reprompt",
+        "needs a reprompt",
+        "waiting for follow-up prompt",
+        "waiting for next prompt",
         "needs your input",
         "requires your input",
         "authentication required",
@@ -1524,28 +1539,243 @@ fn raw_acp_message_indicates_turn_complete(raw_json: &str, method: Option<&str>)
         return false;
     };
 
-    raw_json_contains_end_turn_stop_reason(&raw_value)
+    raw_json_contains_turn_complete_marker(&raw_value)
 }
 
-fn raw_json_contains_end_turn_stop_reason(value: &serde_json::Value) -> bool {
+fn raw_acp_message_indicates_prompt_answer_complete(raw_json: &str, method: Option<&str>) -> bool {
+    // Prompt responses are JSON-RPC responses (`id` + `result`) with no method.
+    // If a provider omits stopReason but returns textual/non-tool content, treat
+    // that as an answered turn so cards can transition Stop -> Clear.
+    if method.is_some_and(|value| !value.trim().is_empty()) {
+        return false;
+    }
+
+    let Ok(raw_value) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return false;
+    };
+
+    let Some(map) = raw_value.as_object() else {
+        return false;
+    };
+    if map.get("id").is_none() || map.get("result").is_none() || map.get("error").is_some() {
+        return false;
+    }
+    if raw_json_contains_turn_complete_marker(&raw_value) {
+        return false;
+    }
+
+    map.get("result").is_some_and(result_contains_non_tool_answer_content)
+}
+
+fn result_contains_non_tool_answer_content(result: &serde_json::Value) -> bool {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ContentOutcome {
+        None,
+        Answer,
+        ToolCall,
+    }
+
+    fn merge_content_outcome(left: ContentOutcome, right: ContentOutcome) -> ContentOutcome {
+        use ContentOutcome::{Answer, None, ToolCall};
+        match (left, right) {
+            (ToolCall, _) | (_, ToolCall) => ToolCall,
+            (Answer, _) | (_, Answer) => Answer,
+            _ => None,
+        }
+    }
+
+    fn is_non_terminal_tool_type(compact_type: &str) -> bool {
+        matches!(
+            compact_type,
+            "tooluse"
+                | "toolcall"
+                | "functioncall"
+                | "functiontoolcall"
+                | "computeruse"
+                | "computercall"
+                | "mcpcall"
+        )
+    }
+
+    fn is_textual_content_key(key: &str) -> bool {
+        let compact = normalize_stop_reason(key)
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .collect::<String>();
+        matches!(compact.as_str(), "text" | "outputtext" | "content")
+    }
+
+    fn scan_content_value(value: &serde_json::Value, key_hint: Option<&str>) -> ContentOutcome {
+        match value {
+            serde_json::Value::Array(items) => scan_content_array(items, key_hint),
+            serde_json::Value::Object(map) => scan_content_object(map),
+            serde_json::Value::String(text) => {
+                if key_hint.is_some_and(is_textual_content_key) && !text.trim().is_empty() {
+                    ContentOutcome::Answer
+                } else {
+                    ContentOutcome::None
+                }
+            }
+            _ => ContentOutcome::None,
+        }
+    }
+
+    fn scan_content_array(content: &[serde_json::Value], key_hint: Option<&str>) -> ContentOutcome {
+        let mut outcome = ContentOutcome::None;
+        for block in content {
+            outcome = merge_content_outcome(outcome, scan_content_value(block, key_hint));
+            if outcome == ContentOutcome::ToolCall {
+                return ContentOutcome::ToolCall;
+            }
+        }
+        outcome
+    }
+
+    fn scan_content_object(map: &serde_json::Map<String, serde_json::Value>) -> ContentOutcome {
+        let mut outcome = ContentOutcome::None;
+
+        if let Some(block_type) = map.get("type").and_then(|value| value.as_str()) {
+            let compact = normalize_stop_reason(block_type)
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .collect::<String>();
+            if is_non_terminal_tool_type(compact.as_str()) {
+                return ContentOutcome::ToolCall;
+            }
+        }
+
+        for (key, value) in map {
+            if key.eq_ignore_ascii_case("type") {
+                continue;
+            }
+
+            if is_textual_content_key(key)
+                && value.as_str().is_some_and(|text| !text.trim().is_empty())
+            {
+                outcome = merge_content_outcome(outcome, ContentOutcome::Answer);
+                continue;
+            }
+
+            outcome = merge_content_outcome(outcome, scan_content_value(value, Some(key.as_str())));
+            if outcome == ContentOutcome::ToolCall {
+                return ContentOutcome::ToolCall;
+            }
+        }
+
+        outcome
+    }
+
+    let Some(result_obj) = result.as_object() else {
+        return false;
+    };
+
+    scan_content_object(result_obj) == ContentOutcome::Answer
+}
+
+fn raw_json_contains_turn_complete_marker(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => map.iter().any(|(key, nested)| {
             if key.eq_ignore_ascii_case("stopReason") || key.eq_ignore_ascii_case("stop_reason") {
-                nested
-                    .as_str()
-                    .map(normalize_stop_reason)
-                    .is_some_and(|stop_reason| stop_reason == "end_turn")
+                nested.as_str().is_some_and(stop_reason_indicates_turn_complete)
+            } else if key.eq_ignore_ascii_case("sessionUpdate")
+                || key.eq_ignore_ascii_case("session_update")
+            {
+                nested.as_str().is_some_and(session_update_indicates_turn_complete)
             } else {
-                raw_json_contains_end_turn_stop_reason(nested)
+                raw_json_contains_turn_complete_marker(nested)
             }
         }),
-        serde_json::Value::Array(items) => items.iter().any(raw_json_contains_end_turn_stop_reason),
+        serde_json::Value::Array(items) => items.iter().any(raw_json_contains_turn_complete_marker),
         _ => false,
     }
 }
 
+fn stop_reason_indicates_turn_complete(value: &str) -> bool {
+    let compact = normalize_stop_reason(value)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+
+    // Treat terminal stop reasons that imply the agent has answered and is waiting for the next
+    // user prompt as complete. Exclude tool-use/non-terminal reasons.
+    matches!(
+        compact.as_str(),
+        "endturn"
+            | "maxtokens"
+            | "maxturnrequests"
+            | "refusal"
+            | "completed"
+            | "contextlimit"
+            | "stopsequence"
+            | "cancelled"
+            | "canceled"
+            | "failed"
+            | "error"
+            | "aborted"
+    )
+}
+
+fn session_update_indicates_turn_complete(value: &str) -> bool {
+    let compact = normalize_stop_reason(value)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+
+    matches!(
+        compact.as_str(),
+        "sessioncomplete"
+            | "sessionended"
+            | "turncomplete"
+            | "turnended"
+            | "promptanswered"
+            | "completed"
+            | "cancelled"
+            | "canceled"
+            | "failed"
+            | "error"
+            | "aborted"
+    )
+}
+
 fn normalize_stop_reason(value: &str) -> String {
-    value.trim().to_ascii_lowercase().replace(['-', ' '], "_")
+    let mut out = String::with_capacity(value.len());
+    let mut prev_is_alnum = false;
+    let mut prev_is_lower = false;
+
+    for ch in value.trim().chars() {
+        if ch == '-' || ch == ' ' {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            prev_is_alnum = false;
+            prev_is_lower = false;
+            continue;
+        }
+
+        if ch == '_' {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            prev_is_alnum = false;
+            prev_is_lower = false;
+            continue;
+        }
+
+        if ch.is_ascii_uppercase() && prev_is_alnum && prev_is_lower && !out.ends_with('_') {
+            out.push('_');
+        }
+
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_is_alnum = true;
+            prev_is_lower = ch.is_ascii_lowercase();
+        } else {
+            prev_is_alnum = false;
+            prev_is_lower = false;
+        }
+    }
+
+    out.trim_matches('_').to_string()
 }
 
 fn summarize_event_for_dashboard(event: &SessionEvent) -> Option<String> {

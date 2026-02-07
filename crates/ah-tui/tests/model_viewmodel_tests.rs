@@ -20,7 +20,7 @@ use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_repo::VcsRepo;
 use ah_rest_mock_client::MockRestClient;
 use ah_tui::settings::KeyboardOperation;
-use ah_tui::view_model::agents_selector_model::FilteredOption;
+use ah_tui::view_model::agents_selector_model::{FilteredOption, MouseAction};
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{
     DashboardFocusState, DraftSaveState, ModalState, ModalType, Msg, ViewModel,
@@ -321,7 +321,7 @@ mod viewmodel_tests {
         }
     }
 
-    /// Verifies Enter opens appropriate modal for each selector type.
+    /// Verifies Enter opens selector modals except temporarily disabled ones.
     #[test]
     fn viewmodel_enter_opens_modal_for_selectors() {
         // Test PRD requirement: Enter key activates modal dialogs for selectors
@@ -339,7 +339,7 @@ mod viewmodel_tests {
         // Test branch selector (card internal focus)
         vm.draft_cards[0].focus_element = CardFocusElement::BranchSelector;
         assert!(vm.handle_enter(false));
-        assert_eq!(vm.modal_state, ModalState::BranchSearch);
+        assert_eq!(vm.modal_state, ModalState::None);
 
         // Reset modal state
         vm.modal_state = ModalState::None;
@@ -348,6 +348,48 @@ mod viewmodel_tests {
         vm.draft_cards[0].focus_element = CardFocusElement::ModelSelector;
         assert!(vm.handle_enter(false));
         assert_eq!(vm.modal_state, ModalState::ModelSearch);
+    }
+
+    /// Verifies suspended-mouse routing keeps task actions clickable while draft actions stay blocked.
+    #[test]
+    fn suspended_mouse_action_allowlist_matches_expected_behavior() {
+        assert!(ViewModel::mouse_action_allowed_when_suspended(
+            &MouseAction::SelectCard(1)
+        ));
+        assert!(ViewModel::mouse_action_allowed_when_suspended(
+            &MouseAction::OpenTaskWindow(0)
+        ));
+        assert!(ViewModel::mouse_action_allowed_when_suspended(
+            &MouseAction::StopTask(0)
+        ));
+        assert!(ViewModel::mouse_action_allowed_when_suspended(
+            &MouseAction::DeleteTask(0)
+        ));
+        assert!(ViewModel::mouse_action_allowed_when_suspended(
+            &MouseAction::OpenTaskInfo(0)
+        ));
+        assert!(ViewModel::mouse_action_allowed_when_suspended(
+            &MouseAction::ArenaKeepLeft(0)
+        ));
+        assert!(ViewModel::mouse_action_allowed_when_suspended(
+            &MouseAction::ArenaKeepRight(0)
+        ));
+
+        assert!(!ViewModel::mouse_action_allowed_when_suspended(
+            &MouseAction::SelectCard(0)
+        ));
+        assert!(!ViewModel::mouse_action_allowed_when_suspended(
+            &MouseAction::FocusDraftTextarea(0)
+        ));
+        assert!(!ViewModel::mouse_action_allowed_when_suspended(
+            &MouseAction::ActivateRepositoryModal
+        ));
+        assert!(!ViewModel::mouse_action_allowed_when_suspended(
+            &MouseAction::ActivateBranchModal
+        ));
+        assert!(!ViewModel::mouse_action_allowed_when_suspended(
+            &MouseAction::ActivateAdvancedOptionsModal
+        ));
     }
 
     /// Verifies Enter behavior depends on card internal focus element.
@@ -484,7 +526,7 @@ mod viewmodel_tests {
         vm.modal_state = ModalState::None;
 
         assert!(vm.handle_enter(false));
-        assert_eq!(vm.modal_state, ModalState::BranchSearch);
+        assert_eq!(vm.modal_state, ModalState::None);
 
         // Test model selector
         if let Some(card) = vm.draft_cards.get_mut(0) {
@@ -1019,7 +1061,7 @@ mod viewmodel_tests {
                 "Modal should be dismissed"
             );
 
-            // Focus should return to task description
+            // Focus should return to task description after closing repository modal.
             assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
             assert_eq!(
                 vm.draft_cards[0].focus_element,
@@ -1027,7 +1069,7 @@ mod viewmodel_tests {
             );
         }
 
-        // Test BranchSelector - opens BranchSearch modal
+        // Test BranchSelector - branch modal is temporarily disabled
         {
             // Set focus on branch selector
             if let Some(card) = vm.draft_cards.get_mut(0) {
@@ -1041,31 +1083,21 @@ mod viewmodel_tests {
                 CardFocusElement::BranchSelector
             );
 
-            // Press ENTER to open branch search modal
+            // Press ENTER while branch modal entry is disabled
             let enter_result =
                 vm.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
             assert!(enter_result, "ENTER should be handled for BranchSelector");
             assert_eq!(
                 vm.modal_state,
-                ModalState::BranchSearch,
-                "Branch search modal should be open"
-            );
-
-            // Press ESC to dismiss the modal
-            let esc_result =
-                vm.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
-            assert!(esc_result, "ESC should be handled to dismiss modal");
-            assert_eq!(
-                vm.modal_state,
                 ModalState::None,
-                "Modal should be dismissed"
+                "Branch search modal should remain disabled"
             );
 
-            // Focus should return to task description
+            // Focus should remain on the disabled control.
             assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
             assert_eq!(
                 vm.draft_cards[0].focus_element,
-                CardFocusElement::TaskDescription
+                CardFocusElement::BranchSelector
             );
         }
 
@@ -1130,7 +1162,7 @@ mod viewmodel_tests {
             );
         }
 
-        // Test AdvancedOptionsButton - opens LaunchOptions modal
+        // Test AdvancedOptionsButton - launch options modal is temporarily disabled
         // NOTE: Comprehensive keyboard & mouse interaction tests for Launch Options modal in:
         //   `crates/ah-tui/tests/launch_options_modal_interaction_tests.rs`
         {
@@ -1146,7 +1178,7 @@ mod viewmodel_tests {
                 CardFocusElement::AdvancedOptionsButton
             );
 
-            // Press ENTER to open launch options modal
+            // Press ENTER while launch options modal entry is disabled
             let enter_result =
                 vm.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
             assert!(
@@ -1155,25 +1187,15 @@ mod viewmodel_tests {
             );
             assert_eq!(
                 vm.modal_state,
-                ModalState::LaunchOptions,
-                "Launch options modal should be open"
-            );
-
-            // Press ESC to dismiss the modal
-            let esc_result =
-                vm.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
-            assert!(esc_result, "ESC should be handled to dismiss modal");
-            assert_eq!(
-                vm.modal_state,
                 ModalState::None,
-                "Modal should be dismissed"
+                "Launch options modal should remain disabled"
             );
 
-            // Focus should return to the prompt input (task description)
+            // Focus should remain on the disabled control.
             assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
             assert_eq!(
                 vm.draft_cards[0].focus_element,
-                CardFocusElement::TaskDescription
+                CardFocusElement::AdvancedOptionsButton
             );
         }
 

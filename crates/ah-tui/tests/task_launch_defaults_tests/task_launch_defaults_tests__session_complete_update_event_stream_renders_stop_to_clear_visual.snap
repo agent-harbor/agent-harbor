@@ -1,0 +1,30 @@
+---
+source: crates/ah-tui/tests/task_launch_defaults_tests.rs
+expression: after
+---
+╔════════════════════════════════════════════════════════════════════════════════╗
+║  ╭──────────╮                                                                  ║
+║╭─┤ New Task ├─────────────────────────────────────────────────────────────────╮║
+║│ ╰──────────╯                                                                 │║
+║│  Describe what you want the agent to do...                                   │║
+║│                                                                              │║
+║│                                                                              │║
+║│                                                                              │║
+║│                                                                              │║
+║│ ╭─────────┬───────────┬─────────┬────────────────────────╮╭──────┬───────────╮║
+║╰─┤ ⚔ ARENA │ 📁  ah-tui │ 🌿  main │ 🤖  Codex gpt-5.2-codex ├┤ ⏎ GO │ ≡ OPTIONS ├║
+║  ╰─────────┴───────────┴─────────┴────────────────────────╯╰──────┴───────────╯║
+║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
+║┌✓ [DONE] Trigger session-complete …──┐                                         ║
+║│ah-tui • main                        │                                         ║
+║│✓ Completed • 12:00   Info Open Clear│                                         ║
+║│                                     │                                         ║
+║│                                     │                                         ║
+║│                                     │                                         ║
+║│                                     │                                         ║
+║│                                     │                                         ║
+║└─────────────────────────────────────┘                                         ║
+║                                                                                ║
+║                                                                                ║
+║  Down Move cursor to next line • Up Move cursor to previous line • Tab Move to ║
+╚════════════════════════════════════════════════════════════════════════════════╝

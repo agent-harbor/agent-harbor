@@ -150,6 +150,22 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         );
 
                         if matches!(processed_key.code, KeyCode::F(2)) {
+                            if view_model.is_dashboard_mouse_handoff_suspended() {
+                                view_model.clear_dashboard_mouse_handoff_suspension();
+                                view_model.status_bar.error_message = None;
+                                view_model.status_bar.status_message =
+                                    Some("Draft mouse actions re-enabled".to_string());
+                                view_model.needs_redraw = true;
+                                refresh_ui(
+                                    &mut view_model,
+                                    &mut terminal,
+                                    &mut view_cache,
+                                    &mut hit_registry,
+                                    &theme,
+                                )?;
+                                continue;
+                            }
+
                             let enabled = !view_model.settings.mouse_enabled();
                             view_model.settings.mouse_enabled = Some(enabled);
                             if let Err(err) =
@@ -191,17 +207,28 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
                     }
                     Event::Mouse(mouse_event) => {
-                        // Skip mouse events if mouse support is disabled
-                        if !view_model.settings.mouse_enabled() {
-                            continue;
-                        }
-
+                        let mouse_enabled = view_model.settings.mouse_enabled();
+                        let handoff_suspended = view_model.is_dashboard_mouse_handoff_suspended();
                         let mut handled = false;
                         match mouse_event.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 debug!("Mouse click at ({}, {})", mouse_event.column, mouse_event.row);
                                 debug!("Hit registry has {} zones", hit_registry.len());
                                 if let Some(hit) = hit_registry.hit_test(mouse_event.column, mouse_event.row) {
+                                    if !mouse_enabled {
+                                        continue;
+                                    }
+                                    if handoff_suspended
+                                        && !ViewModel::mouse_action_allowed_when_suspended(
+                                            &hit.action,
+                                        )
+                                    {
+                                        debug!(
+                                            "Ignoring mouse click while capture suspended: {:?}",
+                                            hit.action
+                                        );
+                                        continue;
+                                    }
                                     debug!("Hit test found action: {:?} in bounds {:?}", hit.action, hit.rect);
                                     if let Err(error) = view_model.update(ViewModelMsg::MouseClick {
                                         action: hit.action,
@@ -214,11 +241,16 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                     handled = true;
                                 } else {
                                     debug!("No hit found at ({}, {})", mouse_event.column, mouse_event.row);
-                                    // Log all registered zones for debugging
-                                    hit_registry.debug_dump();
+                                    if mouse_enabled {
+                                        // Log all registered zones for debugging
+                                        hit_registry.debug_dump();
+                                    }
                                 }
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
+                                if !mouse_enabled || handoff_suspended {
+                                    continue;
+                                }
                                 debug!("Mouse drag at ({}, {})", mouse_event.column, mouse_event.row);
                                 // For drag events, we send MouseDrag messages regardless of hit test
                                 // since dragging can continue outside the original hit area
@@ -232,6 +264,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 handled = true;
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
+                                if !mouse_enabled || handoff_suspended {
+                                    continue;
+                                }
                                 debug!("Mouse up at ({}, {})", mouse_event.column, mouse_event.row);
                                 if let Err(error) = view_model.update(ViewModelMsg::MouseUp {
                                     column: mouse_event.column,
@@ -242,6 +277,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 handled = true;
                             }
                             MouseEventKind::ScrollUp => {
+                                if !mouse_enabled || handoff_suspended {
+                                    continue;
+                                }
                                 if let Err(error) = view_model.update(ViewModelMsg::MouseScrollUp {
                                     column: mouse_event.column,
                                     row: mouse_event.row,
@@ -251,6 +289,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 handled = true;
                             }
                             MouseEventKind::ScrollDown => {
+                                if !mouse_enabled || handoff_suspended {
+                                    continue;
+                                }
                                 if let Err(error) = view_model.update(ViewModelMsg::MouseScrollDown {
                                     column: mouse_event.column,
                                     row: mouse_event.row,

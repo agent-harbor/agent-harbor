@@ -20,7 +20,7 @@ use ah_tui::view_model::task_execution::{
     ArenaOutcome, ArenaTaskViewModel, TaskCardType, TaskExecutionFocusState,
     TaskExecutionViewModel, TaskMetadataViewModel,
 };
-use ah_tui::view_model::{Msg, ViewModel};
+use ah_tui::view_model::{ModalState, Msg, ViewModel};
 use ah_workflows::WorkspaceWorkflowsEnumerator;
 use std::collections::HashMap;
 use std::io::Write;
@@ -36,7 +36,10 @@ struct StopTrackingTaskManager {
 }
 
 impl StopTrackingTaskManager {
-    fn new(stop_tx: mpsc::UnboundedSender<String>, clear_tx: mpsc::UnboundedSender<String>) -> Self {
+    fn new(
+        stop_tx: mpsc::UnboundedSender<String>,
+        clear_tx: mpsc::UnboundedSender<String>,
+    ) -> Self {
         let (events_tx, _rx) = broadcast::channel(1);
         Self {
             stop_tx,
@@ -532,5 +535,151 @@ async fn clear_button_targets_session_ids_from_mapping() {
     assert!(
         vm.task_cards.is_empty(),
         "clear should remove the task card (log: {log_hint})"
+    );
+}
+
+#[tokio::test]
+async fn stop_click_still_works_when_mouse_capture_is_suspended() {
+    let (mut log, log_path) =
+        common::create_test_log("stop_click_still_works_when_mouse_capture_is_suspended");
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
+
+    let mut vm = build_view_model_with_task_manager(task_manager);
+    let task_id = "task-stop-suspended";
+    vm.task_cards.push(Arc::new(Mutex::new(make_task_card(
+        task_id,
+        TaskState::Running,
+    ))));
+    vm.set_dashboard_mouse_handoff_suspended(true);
+
+    vm.update(Msg::MouseClick {
+        action: MouseAction::StopTask(0),
+        column: 5,
+        row: 2,
+        bounds: ratatui::layout::Rect::new(0, 0, 12, 1),
+    })
+    .expect("mouse click update");
+
+    let stopped = timeout(Duration::from_secs(1), stop_rx.recv())
+        .await
+        .expect("stop request timed out")
+        .expect("stop channel closed");
+    writeln!(log, "stop requested for task_id={}", stopped).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        stopped, task_id,
+        "stop click should still dispatch while mouse capture is suspended (log: {log_hint})"
+    );
+    assert!(
+        timeout(Duration::from_millis(200), clear_rx.recv()).await.is_err(),
+        "stop click should not trigger clear (log: {log_hint})"
+    );
+}
+
+#[tokio::test]
+async fn clear_click_still_works_when_mouse_capture_is_suspended() {
+    let (mut log, log_path) =
+        common::create_test_log("clear_click_still_works_when_mouse_capture_is_suspended");
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
+
+    let mut vm = build_view_model_with_task_manager(task_manager);
+    let task_id = "task-clear-suspended";
+    vm.task_cards.push(Arc::new(Mutex::new(make_task_card(
+        task_id,
+        TaskState::Completed,
+    ))));
+    vm.set_dashboard_mouse_handoff_suspended(true);
+
+    vm.update(Msg::MouseClick {
+        action: MouseAction::DeleteTask(0),
+        column: 5,
+        row: 2,
+        bounds: ratatui::layout::Rect::new(0, 0, 12, 1),
+    })
+    .expect("mouse click update");
+
+    let cleared = timeout(Duration::from_secs(1), clear_rx.recv())
+        .await
+        .expect("clear request timed out")
+        .expect("clear channel closed");
+    writeln!(log, "clear requested for task_id={}", cleared).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        cleared, task_id,
+        "clear click should still dispatch while mouse capture is suspended (log: {log_hint})"
+    );
+    assert!(
+        timeout(Duration::from_millis(200), stop_rx.recv()).await.is_err(),
+        "clear click should not trigger stop (log: {log_hint})"
+    );
+}
+
+#[tokio::test]
+async fn suspended_mouse_blocks_draft_double_click_but_allows_stop_click() {
+    let (mut log, log_path) =
+        common::create_test_log("suspended_mouse_blocks_draft_double_click_but_allows_stop_click");
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
+
+    let mut vm = build_view_model_with_task_manager(task_manager);
+    let task_id = "task-stop-suspended-double-click";
+    vm.task_cards.push(Arc::new(Mutex::new(make_task_card(
+        task_id,
+        TaskState::Running,
+    ))));
+    vm.selected_card = 1;
+    vm.focus_element = ah_tui::view_model::DashboardFocusState::ExistingTask(0);
+    vm.set_dashboard_mouse_handoff_suspended(true);
+
+    // Simulate a double-click on the draft textarea hit-zone that should be blocked while
+    // dashboard mouse capture is suspended.
+    for _ in 0..2 {
+        vm.update(Msg::MouseClick {
+            action: MouseAction::FocusDraftTextarea(0),
+            column: 8,
+            row: 3,
+            bounds: ratatui::layout::Rect::new(0, 0, 20, 3),
+        })
+        .expect("mouse click update");
+    }
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "draft double-click should not open modals while capture is suspended"
+    );
+
+    vm.update(Msg::MouseClick {
+        action: MouseAction::StopTask(0),
+        column: 5,
+        row: 2,
+        bounds: ratatui::layout::Rect::new(0, 0, 12, 1),
+    })
+    .expect("mouse click update");
+
+    let stopped = timeout(Duration::from_secs(1), stop_rx.recv())
+        .await
+        .expect("stop request timed out")
+        .expect("stop channel closed");
+    writeln!(log, "stop requested for task_id={}", stopped).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        stopped, task_id,
+        "stop click should still dispatch after blocked draft double-click (log: {log_hint})"
+    );
+    assert!(
+        timeout(Duration::from_millis(200), clear_rx.recv()).await.is_err(),
+        "stop flow should not trigger clear (log: {log_hint})"
     );
 }

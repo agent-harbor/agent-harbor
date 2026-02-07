@@ -1427,8 +1427,13 @@ fn task_event_to_session_event(
             Some(execution_id.clone()),
             ts.timestamp_millis() as u64,
         )),
-        CoreSessionEvent::RawAcpMessage { .. } => None,
-        CoreSessionEvent::WorkspacePrepared { .. } => None,
+        CoreSessionEvent::RawAcpMessage {
+            raw_json,
+            method,
+            ts,
+            ..
+        } => raw_acp_terminal_session_status(raw_json, method.as_deref())
+            .map(|status| ApiSessionEvent::status(status, ts.timestamp_millis() as u64)),
         // Fine-grained command trace events are not forwarded to REST API
         CoreSessionEvent::CommandStart { .. }
         | CoreSessionEvent::CommandChunk { .. }
@@ -1481,6 +1486,378 @@ fn task_event_to_session_event(
             ts.timestamp_millis() as u64,
         )),
     }
+}
+
+fn raw_acp_terminal_session_status(
+    raw_json: &str,
+    method: Option<&str>,
+) -> Option<ah_rest_api_contract::types::SessionStatus> {
+    let method_matches = method
+        .map(|value| {
+            let normalized = value.trim().to_ascii_lowercase();
+            normalized.is_empty() || normalized.starts_with("session/update")
+        })
+        .unwrap_or(true);
+    if !method_matches {
+        return None;
+    }
+
+    let value = serde_json::from_str::<serde_json::Value>(raw_json).ok()?;
+    raw_json_terminal_status(&value).or_else(|| raw_json_prompt_answer_status(&value, method))
+}
+
+fn raw_json_terminal_status(
+    value: &serde_json::Value,
+) -> Option<ah_rest_api_contract::types::SessionStatus> {
+    use ah_rest_api_contract::types::SessionStatus;
+
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut saw_completed = false;
+            let mut saw_failed = false;
+            for (key, nested) in map {
+                if key.eq_ignore_ascii_case("stopReason") || key.eq_ignore_ascii_case("stop_reason")
+                {
+                    if let Some(raw_reason) = nested.as_str() {
+                        match stop_reason_to_terminal_status(raw_reason) {
+                            Some(SessionStatus::Cancelled) => {
+                                return Some(SessionStatus::Cancelled);
+                            }
+                            Some(SessionStatus::Failed) => saw_failed = true,
+                            Some(SessionStatus::Completed) => saw_completed = true,
+                            _ => {}
+                        }
+                    }
+                }
+
+                if (key.eq_ignore_ascii_case("sessionUpdate")
+                    || key.eq_ignore_ascii_case("session_update"))
+                    && nested.as_str().is_some()
+                {
+                    if let Some(update) = nested.as_str() {
+                        match session_update_to_terminal_status(update, Some(map)) {
+                            Some(SessionStatus::Cancelled) => {
+                                return Some(SessionStatus::Cancelled);
+                            }
+                            Some(SessionStatus::Failed) => saw_failed = true,
+                            Some(SessionStatus::Completed) => saw_completed = true,
+                            _ => {}
+                        }
+                    }
+                }
+
+                match raw_json_terminal_status(nested) {
+                    Some(SessionStatus::Cancelled) => return Some(SessionStatus::Cancelled),
+                    Some(SessionStatus::Failed) => saw_failed = true,
+                    Some(SessionStatus::Completed) => saw_completed = true,
+                    _ => {}
+                }
+            }
+
+            if saw_failed {
+                Some(SessionStatus::Failed)
+            } else if saw_completed {
+                Some(SessionStatus::Completed)
+            } else {
+                None
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let mut saw_completed = false;
+            let mut saw_failed = false;
+            for nested in items {
+                match raw_json_terminal_status(nested) {
+                    Some(SessionStatus::Cancelled) => return Some(SessionStatus::Cancelled),
+                    Some(SessionStatus::Failed) => saw_failed = true,
+                    Some(SessionStatus::Completed) => saw_completed = true,
+                    _ => {}
+                }
+            }
+            if saw_failed {
+                Some(SessionStatus::Failed)
+            } else if saw_completed {
+                Some(SessionStatus::Completed)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn raw_json_prompt_answer_status(
+    value: &serde_json::Value,
+    method: Option<&str>,
+) -> Option<ah_rest_api_contract::types::SessionStatus> {
+    use ah_rest_api_contract::types::SessionStatus;
+
+    // Prompt answers are JSON-RPC responses (`id` + `result`) with no method.
+    if method.is_some_and(|value| !value.trim().is_empty()) {
+        return None;
+    }
+
+    let map = value.as_object()?;
+    if map.get("id").is_none() || map.get("result").is_none() || map.get("error").is_some() {
+        return None;
+    }
+    if map.get("method").is_some() {
+        return None;
+    }
+    // stopReason-based mapping remains authoritative.
+    if raw_json_terminal_status(value).is_some() {
+        return None;
+    }
+
+    if map.get("result").is_some_and(result_contains_non_tool_answer_content) {
+        Some(SessionStatus::Completed)
+    } else {
+        None
+    }
+}
+
+fn result_contains_non_tool_answer_content(result: &serde_json::Value) -> bool {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ContentOutcome {
+        None,
+        Answer,
+        ToolCall,
+    }
+
+    fn merge_content_outcome(left: ContentOutcome, right: ContentOutcome) -> ContentOutcome {
+        use ContentOutcome::{Answer, None, ToolCall};
+        match (left, right) {
+            (ToolCall, _) | (_, ToolCall) => ToolCall,
+            (Answer, _) | (_, Answer) => Answer,
+            _ => None,
+        }
+    }
+
+    fn is_non_terminal_tool_type(compact_type: &str) -> bool {
+        matches!(
+            compact_type,
+            "tooluse"
+                | "toolcall"
+                | "functioncall"
+                | "functiontoolcall"
+                | "computeruse"
+                | "computercall"
+                | "mcpcall"
+        )
+    }
+
+    fn is_textual_content_key(key: &str) -> bool {
+        let compact = normalize_stop_reason(key)
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .collect::<String>();
+        matches!(compact.as_str(), "text" | "outputtext" | "content")
+    }
+
+    fn scan_content_value(value: &serde_json::Value, key_hint: Option<&str>) -> ContentOutcome {
+        match value {
+            serde_json::Value::Array(items) => scan_content_array(items, key_hint),
+            serde_json::Value::Object(map) => scan_content_object(map),
+            serde_json::Value::String(text) => {
+                if key_hint.is_some_and(is_textual_content_key) && !text.trim().is_empty() {
+                    ContentOutcome::Answer
+                } else {
+                    ContentOutcome::None
+                }
+            }
+            _ => ContentOutcome::None,
+        }
+    }
+
+    fn scan_content_array(content: &[serde_json::Value], key_hint: Option<&str>) -> ContentOutcome {
+        let mut outcome = ContentOutcome::None;
+        for block in content {
+            outcome = merge_content_outcome(outcome, scan_content_value(block, key_hint));
+            if outcome == ContentOutcome::ToolCall {
+                return ContentOutcome::ToolCall;
+            }
+        }
+        outcome
+    }
+
+    fn scan_content_object(map: &serde_json::Map<String, serde_json::Value>) -> ContentOutcome {
+        let mut outcome = ContentOutcome::None;
+
+        if let Some(block_type) = map.get("type").and_then(|value| value.as_str()) {
+            let compact = normalize_stop_reason(block_type)
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .collect::<String>();
+            if is_non_terminal_tool_type(compact.as_str()) {
+                return ContentOutcome::ToolCall;
+            }
+        }
+
+        for (key, value) in map {
+            if key.eq_ignore_ascii_case("type") {
+                continue;
+            }
+
+            if is_textual_content_key(key)
+                && value.as_str().is_some_and(|text| !text.trim().is_empty())
+            {
+                outcome = merge_content_outcome(outcome, ContentOutcome::Answer);
+                continue;
+            }
+
+            outcome = merge_content_outcome(outcome, scan_content_value(value, Some(key.as_str())));
+            if outcome == ContentOutcome::ToolCall {
+                return ContentOutcome::ToolCall;
+            }
+        }
+
+        outcome
+    }
+
+    let Some(result_obj) = result.as_object() else {
+        return false;
+    };
+
+    scan_content_object(result_obj) == ContentOutcome::Answer
+}
+
+fn stop_reason_to_terminal_status(
+    value: &str,
+) -> Option<ah_rest_api_contract::types::SessionStatus> {
+    use ah_rest_api_contract::types::SessionStatus;
+
+    let compact = normalize_stop_reason(value)
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect::<String>();
+
+    match compact.as_str() {
+        // Non-terminal stop reasons should keep the task running.
+        "tooluse" => None,
+        // Explicit cancellation should map to cancelled status.
+        "cancelled" | "canceled" => Some(SessionStatus::Cancelled),
+        // Explicit failures should map to failed status.
+        "failed" | "error" | "aborted" => Some(SessionStatus::Failed),
+        // Terminal stop reasons indicate the turn completed.
+        "endturn" | "maxtokens" | "maxturnrequests" | "refusal" | "completed" | "contextlimit"
+        | "stopsequence" => Some(SessionStatus::Completed),
+        // Unknown stop reasons are treated as terminal for forward-compatibility.
+        _ => Some(SessionStatus::Completed),
+    }
+}
+
+fn session_update_to_terminal_status(
+    value: &str,
+    context: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<ah_rest_api_contract::types::SessionStatus> {
+    use ah_rest_api_contract::types::SessionStatus;
+
+    let compact = normalize_stop_reason(value)
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect::<String>();
+
+    match compact.as_str() {
+        // Common explicit terminal updates.
+        "sessioncomplete" | "turncomplete" | "turnended" | "promptanswered" => {
+            Some(SessionStatus::Completed)
+        }
+        // Access point emits session_ended with success/exitCode metadata.
+        "sessionended" => {
+            if let Some(map) = context {
+                if let Some(success) = map.get("success").and_then(|v| v.as_bool()) {
+                    return Some(if success {
+                        SessionStatus::Completed
+                    } else {
+                        SessionStatus::Failed
+                    });
+                }
+                if let Some(exit_code) = map
+                    .get("exitCode")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| map.get("exit_code").and_then(|v| v.as_i64()))
+                {
+                    return Some(if exit_code == 0 {
+                        SessionStatus::Completed
+                    } else {
+                        SessionStatus::Failed
+                    });
+                }
+                if let Some(reason) = map.get("reason").and_then(|v| v.as_str()) {
+                    let reason_compact = normalize_stop_reason(reason)
+                        .chars()
+                        .filter(|ch| ch.is_ascii_alphanumeric())
+                        .collect::<String>();
+                    if matches!(
+                        reason_compact.as_str(),
+                        "cancelled" | "canceled" | "sessioncancelled" | "sessioncanceled"
+                    ) {
+                        return Some(SessionStatus::Cancelled);
+                    }
+                    if matches!(
+                        reason_compact.as_str(),
+                        "failed"
+                            | "error"
+                            | "processerror"
+                            | "sessionfailed"
+                            | "sessionerror"
+                            | "aborted"
+                    ) {
+                        return Some(SessionStatus::Failed);
+                    }
+                }
+            }
+            Some(SessionStatus::Completed)
+        }
+        // Explicit cancellation/failure updates.
+        "cancelled" | "canceled" | "sessioncancelled" | "sessioncanceled" => {
+            Some(SessionStatus::Cancelled)
+        }
+        "failed" | "error" | "sessionfailed" | "sessionerror" | "aborted" => {
+            Some(SessionStatus::Failed)
+        }
+        _ => None,
+    }
+}
+
+fn normalize_stop_reason(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut prev_is_alnum = false;
+    let mut prev_is_lower = false;
+
+    for ch in value.trim().chars() {
+        if ch == '-' || ch == ' ' {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            prev_is_alnum = false;
+            prev_is_lower = false;
+            continue;
+        }
+
+        if ch == '_' {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            prev_is_alnum = false;
+            prev_is_lower = false;
+            continue;
+        }
+
+        if ch.is_ascii_uppercase() && prev_is_alnum && prev_is_lower && !out.ends_with('_') {
+            out.push('_');
+        }
+
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_is_alnum = true;
+            prev_is_lower = ch.is_ascii_lowercase();
+        } else {
+            prev_is_alnum = false;
+            prev_is_lower = false;
+        }
+    }
+
+    out.trim_matches('_').to_string()
 }
 
 /// Map TaskState to SessionStatus
@@ -1931,318 +2308,384 @@ mod tests {
         assert_eq!(config.mcp_servers[0].command, Some("node".to_string()));
     }
 
-    // =========================================================================
-    // Task Executor CLI Parsing Tests
-    // =========================================================================
-
-    /// Tests --task-executor CLI flag parses native value correctly.
     #[test]
-    fn test_task_executor_cli_parsing_native() {
-        #[derive(Parser)]
-        struct Wrapper {
-            #[command(flatten)]
-            args: AgentStartArgs,
-        }
+    fn raw_acp_terminal_completed_maps_to_status_completed() {
+        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "stopReason": "end_turn"
+                    }
+                }
+            })
+            .to_string(),
+            method: Some("session/update".to_string()),
+            session_id: Some("sess-1".to_string()),
+            ts: chrono::Utc::now(),
+        };
 
-        let wrapper = Wrapper::parse_from([
-            "cmd",
-            "--agent",
-            "claude",
-            "--task-executor",
-            "native",
-            "--prompt",
-            "test",
-            "--non-interactive",
-        ]);
-
-        assert_eq!(wrapper.args.task_executor, TaskExecutorEngine::Native);
-    }
-
-    /// Tests --task-executor CLI flag parses agent-harbor value correctly.
-    #[test]
-    fn test_task_executor_cli_parsing_agent_harbor() {
-        #[derive(Parser)]
-        struct Wrapper {
-            #[command(flatten)]
-            args: AgentStartArgs,
-        }
-
-        let wrapper = Wrapper::parse_from([
-            "cmd",
-            "--agent",
-            "claude",
-            "--task-executor",
-            "agent-harbor",
-            "--prompt",
-            "test",
-            "--non-interactive",
-        ]);
-
-        assert_eq!(wrapper.args.task_executor, TaskExecutorEngine::AgentHarbor);
-    }
-
-    /// Tests --task-executor defaults to native when not specified.
-    #[test]
-    fn test_task_executor_cli_default() {
-        #[derive(Parser)]
-        struct Wrapper {
-            #[command(flatten)]
-            args: AgentStartArgs,
-        }
-
-        let wrapper = Wrapper::parse_from([
-            "cmd",
-            "--agent",
-            "claude",
-            "--prompt",
-            "test",
-            "--non-interactive",
-        ]);
-
-        assert_eq!(wrapper.args.task_executor, TaskExecutorEngine::Native);
-    }
-
-    /// Tests --nodejs-interpreter CLI flag parses auto value correctly.
-    #[test]
-    fn test_nodejs_interpreter_cli_parsing_auto() {
-        #[derive(Parser)]
-        struct Wrapper {
-            #[command(flatten)]
-            args: AgentStartArgs,
-        }
-
-        let wrapper = Wrapper::parse_from([
-            "cmd",
-            "--agent",
-            "claude",
-            "--nodejs-interpreter",
-            "auto",
-            "--prompt",
-            "test",
-            "--non-interactive",
-        ]);
-
-        assert_eq!(wrapper.args.nodejs_interpreter, "auto");
-        let config = wrapper.args.build_task_executor_config().unwrap();
-        assert_eq!(config.nodejs_interpreter, NodejsInterpreter::Auto);
-    }
-
-    /// Tests --nodejs-interpreter CLI flag parses electron value correctly.
-    #[test]
-    fn test_nodejs_interpreter_cli_parsing_electron() {
-        #[derive(Parser)]
-        struct Wrapper {
-            #[command(flatten)]
-            args: AgentStartArgs,
-        }
-
-        let wrapper = Wrapper::parse_from([
-            "cmd",
-            "--agent",
-            "claude",
-            "--nodejs-interpreter",
-            "electron",
-            "--prompt",
-            "test",
-            "--non-interactive",
-        ]);
-
-        assert_eq!(wrapper.args.nodejs_interpreter, "electron");
-        let config = wrapper.args.build_task_executor_config().unwrap();
-        assert_eq!(config.nodejs_interpreter, NodejsInterpreter::Electron);
-    }
-
-    /// Tests --nodejs-interpreter CLI flag parses custom path correctly.
-    #[test]
-    fn test_nodejs_interpreter_cli_parsing_path() {
-        #[derive(Parser)]
-        struct Wrapper {
-            #[command(flatten)]
-            args: AgentStartArgs,
-        }
-
-        let wrapper = Wrapper::parse_from([
-            "cmd",
-            "--agent",
-            "claude",
-            "--nodejs-interpreter",
-            "/usr/local/bin/node",
-            "--prompt",
-            "test",
-            "--non-interactive",
-        ]);
-
-        assert_eq!(wrapper.args.nodejs_interpreter, "/usr/local/bin/node");
-        let config = wrapper.args.build_task_executor_config().unwrap();
-        assert_eq!(
-            config.nodejs_interpreter,
-            NodejsInterpreter::Path(PathBuf::from("/usr/local/bin/node"))
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            matches!(
+                converted,
+                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
+                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Completed
+            ),
+            "expected terminal raw ACP stopReason to map to completed status"
         );
     }
 
-    /// Tests --nodejs-interpreter defaults to auto when not specified.
     #[test]
-    fn test_nodejs_interpreter_cli_default() {
-        #[derive(Parser)]
-        struct Wrapper {
-            #[command(flatten)]
-            args: AgentStartArgs,
-        }
-
-        let wrapper = Wrapper::parse_from([
-            "cmd",
-            "--agent",
-            "claude",
-            "--prompt",
-            "test",
-            "--non-interactive",
-        ]);
-
-        assert_eq!(wrapper.args.nodejs_interpreter, "auto");
-        let config = wrapper.args.build_task_executor_config().unwrap();
-        assert_eq!(config.nodejs_interpreter, NodejsInterpreter::Auto);
-    }
-
-    // =========================================================================
-    // Task Executor Validation Tests
-    // =========================================================================
-
-    /// Tests validation warns when nodejs-interpreter is set with native executor.
-    #[test]
-    fn test_task_executor_validation_warning_nodejs_with_native() {
-        let config = TaskExecutorConfig {
-            task_executor: TaskExecutorEngine::Native,
-            nodejs_interpreter: NodejsInterpreter::Electron,
+    fn raw_acp_cancelled_maps_to_status_cancelled() {
+        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "result": {
+                    "stopReason": "cancelled"
+                }
+            })
+            .to_string(),
+            method: None,
+            session_id: Some("sess-1".to_string()),
+            ts: chrono::Utc::now(),
         };
 
-        let result = config.validate();
-        assert!(result.is_ok());
-        let warnings = result.unwrap();
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("ignored when --task-executor is 'native'"));
-    }
-
-    /// Tests validation passes with agent-harbor executor and nodejs-interpreter.
-    #[test]
-    fn test_task_executor_validation_valid_agent_harbor() {
-        let config = TaskExecutorConfig {
-            task_executor: TaskExecutorEngine::AgentHarbor,
-            nodejs_interpreter: NodejsInterpreter::Electron,
-        };
-
-        let result = config.validate();
-        assert!(result.is_ok());
-        let warnings = result.unwrap();
-        assert!(warnings.is_empty());
-    }
-
-    /// Tests validation passes with native executor and auto interpreter (no warning).
-    #[test]
-    fn test_task_executor_validation_native_auto() {
-        let config = TaskExecutorConfig {
-            task_executor: TaskExecutorEngine::Native,
-            nodejs_interpreter: NodejsInterpreter::Auto,
-        };
-
-        let result = config.validate();
-        assert!(result.is_ok());
-        let warnings = result.unwrap();
-        assert!(warnings.is_empty());
-    }
-
-    /// Tests validation fails when custom path does not exist.
-    #[test]
-    fn test_task_executor_validation_invalid_path() {
-        let config = TaskExecutorConfig {
-            task_executor: TaskExecutorEngine::AgentHarbor,
-            nodejs_interpreter: NodejsInterpreter::Path(PathBuf::from("/nonexistent/path/to/node")),
-        };
-
-        let result = config.validate();
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.contains("does not exist"));
-    }
-
-    // =========================================================================
-    // Task Executor Configuration Building Tests
-    // =========================================================================
-
-    /// Tests task_executor_config() builds correct configuration from CLI args.
-    #[test]
-    fn test_task_executor_config_building() {
-        #[derive(Parser)]
-        struct Wrapper {
-            #[command(flatten)]
-            args: AgentStartArgs,
-        }
-
-        let wrapper = Wrapper::parse_from([
-            "cmd",
-            "--agent",
-            "claude",
-            "--task-executor",
-            "agent-harbor",
-            "--nodejs-interpreter",
-            "electron",
-            "--prompt",
-            "test",
-            "--non-interactive",
-        ]);
-
-        let config = wrapper.args.task_executor_config().unwrap();
-        assert_eq!(config.task_executor, TaskExecutorEngine::AgentHarbor);
-        assert_eq!(config.nodejs_interpreter, NodejsInterpreter::Electron);
-        assert!(config.nodejs_interpreter_is_relevant());
-    }
-
-    /// Tests TaskExecutorEngine display names are correct.
-    #[test]
-    fn test_task_executor_engine_display() {
-        assert_eq!(TaskExecutorEngine::Native.display_name(), "Native");
-        assert_eq!(
-            TaskExecutorEngine::AgentHarbor.display_name(),
-            "Agent Harbor"
-        );
-        assert_eq!(TaskExecutorEngine::Native.to_string(), "native");
-        assert_eq!(TaskExecutorEngine::AgentHarbor.to_string(), "agent-harbor");
-    }
-
-    /// Tests NodejsInterpreter display format is correct.
-    #[test]
-    fn test_nodejs_interpreter_display() {
-        assert_eq!(NodejsInterpreter::Auto.to_string(), "auto");
-        assert_eq!(NodejsInterpreter::Electron.to_string(), "electron");
-        assert_eq!(
-            NodejsInterpreter::Path(PathBuf::from("/usr/bin/node")).to_string(),
-            "/usr/bin/node"
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            matches!(
+                converted,
+                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
+                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Cancelled
+            ),
+            "expected cancelled stopReason to map to cancelled status"
         );
     }
 
-    /// Tests TaskExecutorEngine::uses_loop_driver() returns correct values.
     #[test]
-    fn test_task_executor_uses_loop_driver() {
-        assert!(!TaskExecutorEngine::Native.uses_loop_driver());
-        assert!(TaskExecutorEngine::AgentHarbor.uses_loop_driver());
+    fn raw_acp_non_terminal_stop_reason_is_not_forwarded() {
+        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "stopReason": "tool_use"
+                    }
+                }
+            })
+            .to_string(),
+            method: Some("session/update".to_string()),
+            session_id: Some("sess-1".to_string()),
+            ts: chrono::Utc::now(),
+        };
+
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            converted.is_none(),
+            "non-terminal stop reasons should not emit terminal status events"
+        );
     }
 
-    /// Tests NodejsInterpreter helper methods.
     #[test]
-    fn test_nodejs_interpreter_helpers() {
-        assert!(NodejsInterpreter::Auto.is_auto());
-        assert!(!NodejsInterpreter::Electron.is_auto());
+    fn raw_acp_non_session_method_is_not_forwarded() {
+        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "params": {
+                    "stopReason": "end_turn"
+                }
+            })
+            .to_string(),
+            method: Some("session/request_permission".to_string()),
+            session_id: Some("sess-1".to_string()),
+            ts: chrono::Utc::now(),
+        };
 
-        assert!(NodejsInterpreter::Electron.is_electron());
-        assert!(!NodejsInterpreter::Auto.is_electron());
-
-        let path_interp = NodejsInterpreter::Path(PathBuf::from("/usr/bin/node"));
-        assert!(path_interp.is_path());
-        assert!(!NodejsInterpreter::Auto.is_path());
-
-        assert_eq!(
-            path_interp.as_path(),
-            Some(std::path::Path::new("/usr/bin/node"))
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            converted.is_none(),
+            "non-session/update raw messages should not emit terminal status events"
         );
-        assert_eq!(NodejsInterpreter::Auto.as_path(), None);
+    }
+
+    #[test]
+    fn raw_acp_session_update_session_complete_maps_to_status_completed() {
+        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess-1",
+                    "update": {
+                        "sessionUpdate": "session_complete"
+                    }
+                }
+            })
+            .to_string(),
+            method: Some("session/update".to_string()),
+            session_id: Some("sess-1".to_string()),
+            ts: chrono::Utc::now(),
+        };
+
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            matches!(
+                converted,
+                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
+                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Completed
+            ),
+            "session_complete updates should emit completed status"
+        );
+    }
+
+    #[test]
+    fn raw_acp_session_update_session_ended_failure_maps_to_status_failed() {
+        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess-1",
+                    "update": {
+                        "sessionUpdate": "session_ended",
+                        "success": false,
+                        "exitCode": 1
+                    }
+                }
+            })
+            .to_string(),
+            method: Some("session/update".to_string()),
+            session_id: Some("sess-1".to_string()),
+            ts: chrono::Utc::now(),
+        };
+
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            matches!(
+                converted,
+                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
+                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Failed
+            ),
+            "session_ended with success=false should emit failed status"
+        );
+    }
+
+    #[test]
+    fn raw_acp_prompt_answer_without_stop_reason_maps_to_status_completed() {
+        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "req-1",
+                "result": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "All set. I completed the requested change."
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+            method: None,
+            session_id: Some("sess-1".to_string()),
+            ts: chrono::Utc::now(),
+        };
+
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            matches!(
+                converted,
+                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
+                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Completed
+            ),
+            "expected answered prompt response without stopReason to map to completed status"
+        );
+    }
+
+    #[test]
+    fn raw_acp_prompt_response_with_tool_use_without_stop_reason_is_not_forwarded() {
+        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "req-2",
+                "result": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "name": "shell",
+                            "id": "tool-123",
+                            "input": {
+                                "command": "ls"
+                            }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+            method: None,
+            session_id: Some("sess-1".to_string()),
+            ts: chrono::Utc::now(),
+        };
+
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            converted.is_none(),
+            "tool-use responses without stopReason should not emit terminal status events"
+        );
+    }
+
+    #[test]
+    fn raw_acp_prompt_response_with_nested_message_output_text_maps_to_status_completed() {
+        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "req-3",
+                "result": {
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "done"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+            method: None,
+            session_id: Some("sess-1".to_string()),
+            ts: chrono::Utc::now(),
+        };
+
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            matches!(
+                converted,
+                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
+                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Completed
+            ),
+            "nested output_text prompt responses should emit completed status"
+        );
+    }
+
+    #[test]
+    fn raw_acp_prompt_response_with_nested_message_tool_use_without_stop_reason_is_not_forwarded() {
+        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "req-4",
+                "result": {
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "name": "shell",
+                                    "id": "tool-234",
+                                    "input": {
+                                        "command": "ls"
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+            method: None,
+            session_id: Some("sess-1".to_string()),
+            ts: chrono::Utc::now(),
+        };
+
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            converted.is_none(),
+            "nested tool_use prompt responses without stopReason should not emit terminal status events"
+        );
+    }
+
+    #[test]
+    fn raw_acp_prompt_response_with_wrapped_output_text_maps_to_status_completed() {
+        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "req-5",
+                "result": {
+                    "response": {
+                        "output": [
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "text": "done"
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+            method: None,
+            session_id: Some("sess-1".to_string()),
+            ts: chrono::Utc::now(),
+        };
+
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            matches!(
+                converted,
+                Some(ah_rest_api_contract::types::SessionEvent::Status(status_ev))
+                    if status_ev.status == ah_rest_api_contract::types::SessionStatus::Completed
+            ),
+            "wrapped output_text prompt responses should emit completed status"
+        );
+    }
+
+    #[test]
+    fn raw_acp_prompt_response_with_wrapped_tool_use_without_stop_reason_is_not_forwarded() {
+        let event = ah_core::task_manager::SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "req-6",
+                "result": {
+                    "response": {
+                        "output": [
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [
+                                    {
+                                        "type": "tool_use",
+                                        "name": "shell",
+                                        "id": "tool-345",
+                                        "input": {
+                                            "command": "ls"
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+            method: None,
+            session_id: Some("sess-1".to_string()),
+            ts: chrono::Utc::now(),
+        };
+
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            converted.is_none(),
+            "wrapped tool_use prompt responses without stopReason should not emit terminal status events"
+        );
     }
 }

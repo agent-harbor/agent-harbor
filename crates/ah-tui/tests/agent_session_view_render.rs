@@ -599,30 +599,57 @@ fn test_render_hero_pinned_scrolled() {
 /// Verifies all cells have background color (no transparency).
 #[test]
 fn test_background_fills_entire_area() {
-    let theme = Theme::default();
     let events = vec![ah_core::SessionEvent::Thought {
         thought: "just a row".into(),
         reasoning: None,
         ts: chrono::Utc::now(),
     }];
     let vm = support::vm_with_events("bg-fill", events, 3);
-    let buffer = render_buffer(&vm, 40, 12, &theme);
-    let mut base_seen = false;
-    for y in 0..buffer.area().height {
-        for x in 0..buffer.area().width {
-            let style = style_at(&buffer, x, y);
-            assert!(
-                style.bg.is_some(),
-                "cell ({},{}) should be painted (no transparent bg)",
-                x,
-                y
-            );
-            if style.bg == Some(theme.bg) {
-                base_seen = true;
+    for theme in [Theme::default(), Theme::high_contrast()] {
+        let buffer = render_buffer(&vm, 40, 12, &theme);
+        let mut base_seen = false;
+        for y in 0..buffer.area().height {
+            for x in 0..buffer.area().width {
+                let style = style_at(&buffer, x, y);
+                assert!(
+                    style.bg.is_some(),
+                    "cell ({},{}) should be painted (no transparent bg)",
+                    x,
+                    y
+                );
+                if style.bg == Some(theme.bg) {
+                    base_seen = true;
+                }
+            }
+        }
+        assert!(base_seen, "base color should be present in the frame");
+    }
+}
+
+/// Verifies non-interactive agent windows (no task entry card) still paint every cell.
+#[test]
+fn test_background_fills_entire_area_when_task_entry_hidden() {
+    let events = vec![ah_core::SessionEvent::Thought {
+        thought: "non-interactive background".into(),
+        reasoning: None,
+        ts: chrono::Utc::now(),
+    }];
+
+    let mut vm = support::vm_with_events("bg-fill-hidden", events, 3);
+    vm.set_show_task_entry(false);
+
+    for theme in [Theme::default(), Theme::high_contrast()] {
+        let buffer = render_buffer(&vm, 50, 14, &theme);
+        for y in 0..buffer.area().height {
+            for x in 0..buffer.area().width {
+                let style = style_at(&buffer, x, y);
+                assert!(
+                    style.bg.is_some(),
+                    "cell ({x},{y}) should be painted in non-interactive mode"
+                );
             }
         }
     }
-    assert!(base_seen, "base color should be present in the frame");
 }
 
 /// Verifies critical context percentage shows in error color.
