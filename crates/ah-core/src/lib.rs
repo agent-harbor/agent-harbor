@@ -32,6 +32,7 @@ pub mod remote_repositories_enumerator;
 pub mod remote_workspace_files_enumerator;
 pub mod repositories_enumerator;
 pub mod rest_task_manager;
+pub mod server_lifecycle;
 pub mod session;
 pub mod session_forker;
 pub mod session_writer;
@@ -213,3 +214,16 @@ pub use session_forker::{AgentLaunchConfig, ForkError, ForkedSession, SessionFor
 /// audit events from the sandbox supervisor. It supports both real-time streaming
 /// and database persistence.
 pub use audit_manager::{AuditManager, AuditManagerConfig, AuditQuery};
+
+/// REST API server lifecycle management.
+///
+/// This module provides functionality for on-demand server launch, PID file management,
+/// health checks, and graceful shutdown. Use [`ensure_server_running`] to ensure
+/// a REST server is available before making API calls.
+///
+/// [`ensure_server_running`]: server_lifecycle::ensure_server_running
+pub use server_lifecycle::{
+    DEFAULT_REST_SERVER_PORT, PidFileContents, ServerLifecycle, check_server_health,
+    detect_running_server, ensure_server_running, is_process_running, pid_file_path, read_pid_file,
+    remove_pid_file, stop_server, write_pid_file,
+};
