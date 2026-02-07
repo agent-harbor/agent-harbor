@@ -852,6 +852,12 @@ jobs:
           # Build the YUM repository
           nix develop -c just build-yum-repo dist/packages dist/yum-repo
 
+      - name: Verify APT repository installation
+        run: ./scripts/verify-apt-repo.sh dist/apt-repo
+
+      - name: Verify YUM repository installation
+        run: ./scripts/verify-yum-repo.sh dist/yum-repo
+
       - name: Verify APT repository structure
         run: |
           echo "APT repository structure:"
