@@ -1,0 +1,192 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Simple ONE-OFF Strategy Scenario
+#
+# This coordinated scenario tests the simplest long-horizon flow:
+# - Start-Up Agent selects ONE-OFF strategy
+# - Implementation Agent creates a simple file
+# - Coordinator selects a code quality reviewer
+# - Reviewer approves the implementation
+# - Supervisor marks development complete
+#
+# Expected flow:
+#   startup_agent -> ONE_OFF selection
+#   implementation -> file creation
+#   coordinator -> reviewer selection
+#   reviewer_code_quality -> approval
+#   supervisor -> DEVELOPMENT_COMPLETE
+
+meta:
+  name: simple-one-off-complete-flow
+  description: Tests ONE-OFF strategy with simple file creation
+  expected_iterations: 1
+  expected_outcome: development_complete
+  tags:
+    - e2e
+    - one-off
+    - m7
+
+roles:
+  # The Start-Up Agent analyzes the task and recommends a strategy
+  startup_agent:
+    api_style: anthropic
+    turns:
+      - prompt_contains: 'Analyze'
+        response:
+          content: |
+            Based on my analysis, this is a simple task that can be completed
+            in a single session. The requirements are clear and straightforward.
+
+            I recommend the ONE-OFF strategy.
+          tool_calls: []
+          stop_reason: end_turn
+        structured_output:
+          strategy: ONE_OFF
+          reasoning: 'Simple task with clear requirements, no research needed'
+
+  # The Implementation Agent executes the task
+  implementation:
+    api_style: anthropic
+    turns:
+      - prompt_contains: 'Create'
+        response:
+          content: "I'll create the hello.py file with the requested function."
+          tool_calls:
+            - name: write_file
+              arguments:
+                path: 'src/hello.py'
+                content: |
+                  """Hello module with greeting function."""
+
+                  def greet(name: str) -> str:
+                      """Return a greeting for the given name.
+
+                      Args:
+                          name: The name to greet.
+
+                      Returns:
+                          A greeting string.
+                      """
+                      return f"Hello, {name}!"
+
+                  if __name__ == "__main__":
+                      print(greet("World"))
+          stop_reason: tool_use
+
+      - prompt_contains: 'Tool result'
+        response:
+          content: |
+            File created successfully. The implementation is complete:
+            - Created `src/hello.py` with `greet()` function
+            - Added docstrings and type hints
+            - Included a main block for testing
+          tool_calls: []
+          stop_reason: end_turn
+
+  # The Coordinator evaluates the implementation and selects reviewers
+  coordinator:
+    api_style: anthropic
+    turns:
+      - prompt_contains: 'Review the implementation'
+        response:
+          content: |
+            The implementation is straightforward and follows good practices.
+            I recommend a basic code quality review.
+          tool_calls: []
+          stop_reason: end_turn
+        structured_output:
+          outcome: request_reviews
+          reviewers:
+            - type: code_quality
+              priority: low
+
+  # The Code Quality Reviewer checks the implementation
+  reviewer_code_quality:
+    api_style: anthropic
+    turns:
+      - prompt_contains: 'Review the code'
+        response:
+          content: |
+            Code quality review complete.
+
+            Findings:
+            - ✅ Function is well-documented with docstring
+            - ✅ Type hints are present and correct
+            - ✅ Code is simple and readable
+            - ✅ No security or performance concerns
+
+            Verdict: Approved
+          tool_calls: []
+          stop_reason: end_turn
+        structured_output:
+          fixes_applied: []
+          blocking_issues: []
+          warnings: []
+          verdict: approved
+
+  # The Supervisor makes the final decision
+  supervisor:
+    api_style: anthropic
+    turns:
+      - prompt_contains: 'Evaluate'
+        response:
+          content: |
+            Evaluation complete.
+
+            Summary:
+            - Implementation: Complete
+            - Code quality review: Approved
+            - All deliverables: Met
+
+            Decision: Development is complete.
+          tool_calls: []
+          stop_reason: end_turn
+        structured_output:
+          decision: DEVELOPMENT_COMPLETE
+          reasoning: 'All deliverables complete, code quality approved, tests pass'
+
+# Expected events for verification
+# These events should occur in roughly this order during execution
+expected_events:
+  - type: session_started
+    role: startup_agent
+
+  - type: strategy_selected
+    strategy: ONE_OFF
+
+  - type: session_completed
+    role: startup_agent
+
+  - type: session_started
+    role: implementation
+
+  - type: tool_use
+    name: write_file
+
+  - type: session_completed
+    role: implementation
+
+  - type: session_started
+    role: coordinator
+
+  - type: reviewers_selected
+    count: 1
+
+  - type: session_completed
+    role: coordinator
+
+  - type: session_started
+    role: reviewer_code_quality
+
+  - type: session_completed
+    role: reviewer_code_quality
+
+  - type: session_started
+    role: supervisor
+
+  - type: decision
+    value: DEVELOPMENT_COMPLETE
+
+  - type: session_completed
+    role: supervisor

@@ -1,0 +1,47 @@
+#!/bin/bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Agent wrapper template for E2E testing: mock-agent
+#
+# This wrapper configures mock-agent for coordinated scenario testing.
+# Unlike real agents, mock-agent can read scenarios directly, but we
+# still use the proxy for consistency and to enable multi-role coordination.
+#
+# Environment variables (set by test orchestrator):
+#   AH_E2E_PROXY_URL     - URL of the LLM API Proxy (default: http://localhost:18080)
+#   AH_E2E_AGENT_ROLE    - Current agent role for multi-role coordination
+#   AH_E2E_SCENARIO_FILE - Path to scenario file (optional, for direct mode)
+#   AH_E2E_DEBUG         - Enable debug output if set
+
+set -euo pipefail
+
+# Test configuration
+PROXY_URL="${AH_E2E_PROXY_URL:-http://localhost:18080}"
+ROLE="${AH_E2E_AGENT_ROLE:-implementation}"
+REAL_BINARY="${AH_E2E_REAL_MOCK_AGENT:-$(which mock-agent 2>/dev/null || echo mock-agent)}"
+
+# For mock-agent, we can optionally use the scenario file directly
+# This is useful for simpler tests that don't need multi-role coordination
+if [[ -n "${AH_E2E_SCENARIO_FILE:-}" ]]; then
+    export MOCK_AGENT_SCENARIO="${AH_E2E_SCENARIO_FILE}"
+fi
+
+# Configure agent to use proxy
+export LLM_API_URL="${PROXY_URL}"
+export LLM_API_KEY="${AH_E2E_API_KEY:-test-key}"
+
+# Pass role to proxy
+export AH_E2E_ROLE="${ROLE}"
+
+# Log wrapper invocation for debugging
+if [[ -n "${AH_E2E_DEBUG:-}" ]]; then
+    echo "[wrapper] mock-agent" >&2
+    echo "[wrapper]   role: ${ROLE}" >&2
+    echo "[wrapper]   proxy: ${PROXY_URL}" >&2
+    echo "[wrapper]   scenario: ${AH_E2E_SCENARIO_FILE:-<not set>}" >&2
+    echo "[wrapper]   args: $*" >&2
+fi
+
+# Execute mock-agent
+exec "${REAL_BINARY}" "$@"

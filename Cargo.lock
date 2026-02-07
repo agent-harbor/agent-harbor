@@ -9787,6 +9787,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
 
 [[package]]
+name = "task-executor-integration"
+version = "0.1.0"
+dependencies = [
+ "ah-core",
+ "ah-domain-types",
+ "ah-rest-api-contract",
+ "ah-rest-client",
+ "ah-rest-server",
+ "ah-scenario-format",
+ "anyhow",
+ "async-trait",
+ "llm-api-proxy",
+ "nix 0.30.1",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "serial_test",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "tempdir"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
