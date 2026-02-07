@@ -11,6 +11,7 @@
 //! the ACP bridge translation layer, the local task manager PTY classifier,
 //! and test harnesses without pulling in any TUI dependencies.
 
+use ah_domain_types::TaskState;
 use serde_json::Value;
 
 /// Normalize a stop reason string into a consistent `snake_case` form.
@@ -155,21 +156,123 @@ pub fn session_update_indicates_turn_active(value: &str) -> bool {
     )
 }
 
+/// Checks well-known JSON paths for `stopReason` / `sessionUpdate` status signals.
+///
+/// Unlike the recursive [`raw_json_contains_turn_complete_marker`] and
+/// [`raw_json_contains_turn_active_marker`] functions, this inspects only paths
+/// where providers place message-level status signals.  It deliberately skips
+/// content blocks (arrays of `{"type": ..., "stopReason": ...}`) that may carry
+/// `stopReason` as data (e.g. tool-call metadata), not as a top-level signal.
+///
+/// Paths checked (in order):
+///
+/// | Path                                 | Example source             |
+/// |--------------------------------------|----------------------------|
+/// | `obj.stopReason`                     | flat non-standard message  |
+/// | `obj.sessionUpdate`                  | flat non-standard message  |
+/// | `obj.update.stopReason`              | bare session-update body   |
+/// | `obj.update.sessionUpdate`           | bare session-update body   |
+/// | `obj.params.stopReason`              | notification-style         |
+/// | `obj.params.sessionUpdate`           | notification-style         |
+/// | `obj.params.update.stopReason`       | full session/update        |
+/// | `obj.params.update.sessionUpdate`    | full session/update        |
+/// | `obj.result.stopReason`              | JSON-RPC response          |
+/// | `obj.response.stopReason`            | wrapped response           |
+///
+/// Returns `Some(TaskState::Paused)` for idle markers, `Some(TaskState::Running)`
+/// for active markers, or `None` if no recognisable signal is found.
+pub fn classify_status_from_known_paths(value: &Value) -> Option<TaskState> {
+    let obj = value.as_object()?;
+
+    // Helper: check a single object for stopReason / sessionUpdate fields.
+    fn check_status_fields(map: &serde_json::Map<String, Value>) -> Option<TaskState> {
+        // stopReason / stop_reason
+        if let Some(sr) = map
+            .get("stopReason")
+            .or_else(|| map.get("stop_reason"))
+            .and_then(|v| v.as_str())
+        {
+            if stop_reason_indicates_turn_complete(sr) {
+                return Some(TaskState::Paused);
+            }
+            if stop_reason_indicates_turn_active(sr) {
+                return Some(TaskState::Running);
+            }
+        }
+
+        // sessionUpdate / session_update
+        if let Some(su) = map
+            .get("sessionUpdate")
+            .or_else(|| map.get("session_update"))
+            .and_then(|v| v.as_str())
+        {
+            if session_update_indicates_turn_complete(su) {
+                return Some(TaskState::Paused);
+            }
+            if session_update_indicates_turn_active(su) {
+                return Some(TaskState::Running);
+            }
+        }
+
+        None
+    }
+
+    // 1. Direct top-level fields.
+    if let Some(state) = check_status_fields(obj) {
+        return Some(state);
+    }
+
+    // 2. obj.update (bare session-update body without params wrapper).
+    if let Some(update) = obj.get("update").and_then(|v| v.as_object()) {
+        if let Some(state) = check_status_fields(update) {
+            return Some(state);
+        }
+    }
+
+    // 3. obj.params and obj.params.update (full notification envelope).
+    if let Some(params) = obj.get("params").and_then(|v| v.as_object()) {
+        if let Some(state) = check_status_fields(params) {
+            return Some(state);
+        }
+        if let Some(update) = params.get("update").and_then(|v| v.as_object()) {
+            if let Some(state) = check_status_fields(update) {
+                return Some(state);
+            }
+        }
+    }
+
+    // 4. obj.result (JSON-RPC response).
+    if let Some(result) = obj.get("result").and_then(|v| v.as_object()) {
+        if let Some(state) = check_status_fields(result) {
+            return Some(state);
+        }
+    }
+
+    // 5. obj.response (wrapped response envelope).
+    if let Some(response) = obj.get("response").and_then(|v| v.as_object()) {
+        if let Some(state) = check_status_fields(response) {
+            return Some(state);
+        }
+    }
+
+    None
+}
+
 /// Recursively searches a JSON value for `stopReason` or `sessionUpdate` fields
 /// that indicate the agent turn is complete (idle).
+///
+/// **Warning**: this function traverses the entire JSON tree and may match
+/// `stopReason` inside content blocks (e.g. tool-call metadata).  Prefer
+/// [`classify_status_from_known_paths`] for message-level status detection.
 pub fn raw_json_contains_turn_complete_marker(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, nested)| {
             if key.eq_ignore_ascii_case("stopReason") || key.eq_ignore_ascii_case("stop_reason") {
-                nested
-                    .as_str()
-                    .is_some_and(stop_reason_indicates_turn_complete)
+                nested.as_str().is_some_and(stop_reason_indicates_turn_complete)
             } else if key.eq_ignore_ascii_case("sessionUpdate")
                 || key.eq_ignore_ascii_case("session_update")
             {
-                nested
-                    .as_str()
-                    .is_some_and(session_update_indicates_turn_complete)
+                nested.as_str().is_some_and(session_update_indicates_turn_complete)
             } else {
                 raw_json_contains_turn_complete_marker(nested)
             }
@@ -181,19 +284,19 @@ pub fn raw_json_contains_turn_complete_marker(value: &Value) -> bool {
 
 /// Recursively searches a JSON value for `stopReason` or `sessionUpdate` fields
 /// that indicate the agent is still actively executing.
+///
+/// **Warning**: this function traverses the entire JSON tree and may match
+/// `stopReason` inside content blocks.  Prefer
+/// [`classify_status_from_known_paths`] for message-level status detection.
 pub fn raw_json_contains_turn_active_marker(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, nested)| {
             if key.eq_ignore_ascii_case("stopReason") || key.eq_ignore_ascii_case("stop_reason") {
-                nested
-                    .as_str()
-                    .is_some_and(stop_reason_indicates_turn_active)
+                nested.as_str().is_some_and(stop_reason_indicates_turn_active)
             } else if key.eq_ignore_ascii_case("sessionUpdate")
                 || key.eq_ignore_ascii_case("session_update")
             {
-                nested
-                    .as_str()
-                    .is_some_and(session_update_indicates_turn_active)
+                nested.as_str().is_some_and(session_update_indicates_turn_active)
             } else {
                 raw_json_contains_turn_active_marker(nested)
             }
@@ -317,8 +420,7 @@ pub fn result_contains_non_tool_answer_content(result: &Value) -> bool {
                 continue;
             }
 
-            outcome =
-                merge_content_outcome(outcome, scan_content_value(value, Some(key.as_str())));
+            outcome = merge_content_outcome(outcome, scan_content_value(value, Some(key.as_str())));
             if outcome == ContentOutcome::ToolCall {
                 return ContentOutcome::ToolCall;
             }
@@ -363,7 +465,10 @@ mod tests {
 
     #[test]
     fn normalize_mixed_separators() {
-        assert_eq!(normalize_stop_reason("max_Turn-Requests"), "max_turn_requests");
+        assert_eq!(
+            normalize_stop_reason("max_Turn-Requests"),
+            "max_turn_requests"
+        );
     }
 
     #[test]
@@ -668,5 +773,175 @@ mod tests {
             }
         });
         assert!(!result_contains_non_tool_answer_content(&result));
+    }
+
+    // ── classify_status_from_known_paths ───────────────────────────
+
+    #[test]
+    fn known_paths_top_level_stop_reason_end_turn() {
+        let json = json!({"stopReason": "end_turn"});
+        assert_eq!(
+            classify_status_from_known_paths(&json),
+            Some(TaskState::Paused)
+        );
+    }
+
+    #[test]
+    fn known_paths_top_level_stop_reason_tool_use() {
+        let json = json!({"stopReason": "tool_use"});
+        assert_eq!(
+            classify_status_from_known_paths(&json),
+            Some(TaskState::Running)
+        );
+    }
+
+    #[test]
+    fn known_paths_top_level_session_update_idle() {
+        let json = json!({"sessionUpdate": "idle"});
+        assert_eq!(
+            classify_status_from_known_paths(&json),
+            Some(TaskState::Paused)
+        );
+    }
+
+    #[test]
+    fn known_paths_top_level_session_update_running() {
+        let json = json!({"sessionUpdate": "running"});
+        assert_eq!(
+            classify_status_from_known_paths(&json),
+            Some(TaskState::Running)
+        );
+    }
+
+    #[test]
+    fn known_paths_params_update_stop_reason() {
+        let json = json!({
+            "params": {
+                "update": {
+                    "stopReason": "end_turn"
+                }
+            }
+        });
+        assert_eq!(
+            classify_status_from_known_paths(&json),
+            Some(TaskState::Paused)
+        );
+    }
+
+    #[test]
+    fn known_paths_params_update_session_update() {
+        let json = json!({
+            "params": {
+                "update": {
+                    "sessionUpdate": "waiting_for_input"
+                }
+            }
+        });
+        assert_eq!(
+            classify_status_from_known_paths(&json),
+            Some(TaskState::Paused)
+        );
+    }
+
+    #[test]
+    fn known_paths_result_stop_reason() {
+        let json = json!({
+            "result": {
+                "stopReason": "end_turn"
+            }
+        });
+        assert_eq!(
+            classify_status_from_known_paths(&json),
+            Some(TaskState::Paused)
+        );
+    }
+
+    #[test]
+    fn known_paths_response_stop_reason() {
+        let json = json!({
+            "response": {
+                "stopReason": "completed"
+            }
+        });
+        assert_eq!(
+            classify_status_from_known_paths(&json),
+            Some(TaskState::Paused)
+        );
+    }
+
+    #[test]
+    fn known_paths_snake_case_stop_reason() {
+        let json = json!({
+            "result": {
+                "stop_reason": "end_turn"
+            }
+        });
+        assert_eq!(
+            classify_status_from_known_paths(&json),
+            Some(TaskState::Paused)
+        );
+    }
+
+    #[test]
+    fn known_paths_update_without_params() {
+        let json = json!({
+            "update": {
+                "stopReason": "end_turn"
+            }
+        });
+        assert_eq!(
+            classify_status_from_known_paths(&json),
+            Some(TaskState::Paused)
+        );
+    }
+
+    #[test]
+    fn known_paths_deeply_nested_not_found() {
+        // stopReason buried inside data/inner is NOT at a known path.
+        let json = json!({
+            "response": {
+                "data": {
+                    "inner": {
+                        "stopReason": "end_turn"
+                    }
+                }
+            }
+        });
+        assert_eq!(classify_status_from_known_paths(&json), None);
+    }
+
+    #[test]
+    fn known_paths_content_block_stop_reason_not_found() {
+        // stopReason inside a content array block is NOT a status signal.
+        let json = json!({
+            "result": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "stopReason": "end_turn"
+                    }
+                ]
+            }
+        });
+        assert_eq!(classify_status_from_known_paths(&json), None);
+    }
+
+    #[test]
+    fn known_paths_empty_object() {
+        assert_eq!(classify_status_from_known_paths(&json!({})), None);
+    }
+
+    #[test]
+    fn known_paths_non_object() {
+        assert_eq!(classify_status_from_known_paths(&json!("string")), None);
+        assert_eq!(classify_status_from_known_paths(&json!(42)), None);
+        assert_eq!(classify_status_from_known_paths(&json!(null)), None);
+    }
+
+    #[test]
+    fn known_paths_unknown_stop_reason_returns_none() {
+        // An unrecognised stop reason at a known path should not emit a status.
+        let json = json!({"stopReason": "some_unknown_reason"});
+        assert_eq!(classify_status_from_known_paths(&json), None);
     }
 }
