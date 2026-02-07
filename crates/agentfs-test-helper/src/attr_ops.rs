@@ -32,15 +32,20 @@ pub fn test_readlink(args: &[String]) {
 
         // Test readlink interception on the specified path
         // This will test that readlink is properly interposed even if the symlink doesn't exist
-        let mut buffer = [0i8; 4096]; // 4KB buffer for link target
-        let result = libc::readlink(c_link_path.as_ptr(), buffer.as_mut_ptr(), buffer.len());
+        // Use u8 buffer and cast to c_char pointer for portability (c_char can be i8 or u8)
+        let mut buffer = [0u8; 4096]; // 4KB buffer for link target
+        let result = libc::readlink(
+            c_link_path.as_ptr(),
+            buffer.as_mut_ptr() as *mut libc::c_char,
+            buffer.len(),
+        );
 
         // readlink should fail for a non-existent symlink, but the interposition should work
         if result >= 0 {
             // If readlink succeeded unexpectedly, that's also fine
             let target_len = result as usize;
             let target = std::str::from_utf8(std::slice::from_raw_parts(
-                buffer.as_ptr() as *const u8,
+                buffer.as_ptr(),
                 target_len,
             ))
             .unwrap_or("<invalid utf8>");

@@ -136,6 +136,10 @@
           pkgs.pkg-config # Required for libseccomp-sys to find libseccomp
           # User-mode networking for sandboxed processes
           pkgs.slirp4netns # Required for --allow-network in sandbox
+          # Linux package repository tools (for build-apt-repo.sh and build-yum-repo.sh)
+          pkgs.reprepro # APT repository management
+          pkgs.createrepo_c # YUM/DNF repository management
+          pkgs.rclone # Cloud storage sync (for Cloudflare R2 uploads)
         ]
       );
 
