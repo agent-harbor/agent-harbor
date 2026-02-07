@@ -632,6 +632,20 @@ impl TaskExecutionViewModel {
             self.id, event
         );
 
+        // Reprompt resumes are not always accompanied by clean "Working(...)" log lines.
+        // Promote explicit input/tool-start events back to running immediately.
+        if self.task.state == TaskState::Paused
+            && matches!(
+                &event,
+                SessionEvent::UserInput { .. }
+                    | SessionEvent::ToolUse { .. }
+                    | SessionEvent::SandboxCommandStarted { .. }
+                    | SessionEvent::CommandStart { .. }
+            )
+        {
+            self.apply_status_update(TaskState::Running);
+        }
+
         if let SessionEvent::Log { message, .. } = &event {
             let state_before_log = self.task.state;
             let previous_output_line = self.recent_output.last().cloned();
@@ -779,6 +793,32 @@ impl TaskExecutionViewModel {
             "Processing arena task event on {} for session {}: {:?}",
             self.id, session_id, event
         );
+
+        if matches!(
+            &event,
+            SessionEvent::UserInput { .. }
+                | SessionEvent::ToolUse { .. }
+                | SessionEvent::SandboxCommandStarted { .. }
+                | SessionEvent::CommandStart { .. }
+        ) {
+            if let Some(arena) = self.arena.as_mut() {
+                let side = arena
+                    .side_for_session_id(session_id)
+                    .or_else(|| arena.assign_unbound_session(session_id));
+                if let Some(side) = side {
+                    let side_vm = match side {
+                        ArenaSide::Left => &mut arena.left,
+                        ArenaSide::Right => &mut arena.right,
+                    };
+                    if side_vm.state == TaskState::Paused {
+                        side_vm.state = clamp_status_update(side_vm.state, TaskState::Running);
+                    }
+                }
+
+                let combined = combined_arena_state(arena.left.state, arena.right.state);
+                self.apply_status_update(combined);
+            }
+        }
 
         if let Some(line) = summarize_event_for_dashboard(&event) {
             let max_rows = settings.activity_rows();
@@ -1889,7 +1929,7 @@ fn result_contains_non_tool_answer_content(result: &serde_json::Value) -> bool {
     }
 
     fn is_non_terminal_tool_type(compact_type: &str) -> bool {
-        matches!(
+        if matches!(
             compact_type,
             "tooluse"
                 | "toolcall"
@@ -1898,7 +1938,24 @@ fn result_contains_non_tool_answer_content(result: &serde_json::Value) -> bool {
                 | "computeruse"
                 | "computercall"
                 | "mcpcall"
-        )
+        ) {
+            return true;
+        }
+
+        // ACP providers emit many variants for tool result/call envelopes
+        // (e.g. function_call_output, tool_result). Treat all of them as
+        // non-terminal so we do not transition to idle mid-turn.
+        let in_tool_family = compact_type.contains("tool")
+            || compact_type.contains("function")
+            || compact_type.contains("computer")
+            || compact_type.contains("mcp");
+
+        in_tool_family
+            && (compact_type.contains("call")
+                || compact_type.contains("use")
+                || compact_type.contains("result")
+                || compact_type.contains("output")
+                || compact_type.contains("exec"))
     }
 
     fn is_textual_content_key(key: &str) -> bool {

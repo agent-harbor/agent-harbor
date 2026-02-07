@@ -1220,7 +1220,7 @@ fn result_contains_non_tool_answer_content(result: &serde_json::Value) -> bool {
     }
 
     fn is_non_terminal_tool_type(compact_type: &str) -> bool {
-        matches!(
+        if matches!(
             compact_type,
             "tooluse"
                 | "toolcall"
@@ -1229,7 +1229,24 @@ fn result_contains_non_tool_answer_content(result: &serde_json::Value) -> bool {
                 | "computeruse"
                 | "computercall"
                 | "mcpcall"
-        )
+        ) {
+            return true;
+        }
+
+        // ACP providers emit many variants for tool result/call envelopes
+        // (e.g. function_call_output, tool_result). Treat all of them as
+        // non-terminal so we do not emit terminal status mid-turn.
+        let in_tool_family = compact_type.contains("tool")
+            || compact_type.contains("function")
+            || compact_type.contains("computer")
+            || compact_type.contains("mcp");
+
+        in_tool_family
+            && (compact_type.contains("call")
+                || compact_type.contains("use")
+                || compact_type.contains("result")
+                || compact_type.contains("output")
+                || compact_type.contains("exec"))
     }
 
     fn is_textual_content_key(key: &str) -> bool {
@@ -2636,6 +2653,35 @@ mod tests {
         assert!(
             converted.is_none(),
             "wrapped tool_use prompt responses without stopReason should not emit terminal status events"
+        );
+    }
+
+    #[test]
+    fn raw_acp_prompt_response_with_function_call_output_without_stop_reason_is_not_forwarded() {
+        let event = CoreSessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "req-7",
+                "result": {
+                    "output": [
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call-1",
+                            "output": "command output"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+            method: None,
+            session_id: Some("sess-1".to_string()),
+            ts: Utc::now(),
+        };
+
+        let converted = task_event_to_session_event("sess-1", &event);
+        assert!(
+            converted.is_none(),
+            "function_call_output responses without stopReason should not emit terminal status events"
         );
     }
 
