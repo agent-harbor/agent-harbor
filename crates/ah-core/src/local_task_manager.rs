@@ -11,6 +11,7 @@
 //! proper terminal window management and session isolation.
 
 use crate::db::DatabaseManager;
+use crate::task_manager_ipc::{BoxedIpcStream, IpcListener as TaskManagerListener};
 use crate::task_manager::{
     PlanEntry, PlanEntryStatus, SaveDraftResult, SessionEvent, TaskLaunchParams, TaskLaunchResult,
     TaskManager,
@@ -26,9 +27,7 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
-use tokio::net::UnixListener;
-use tokio::net::UnixStream;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Mutex as TokioMutex, broadcast, mpsc};
 
 /// Generic Local task manager implementation that executes tasks through a multiplexer
 ///
@@ -41,7 +40,7 @@ pub struct GenericLocalTaskManager<M: Multiplexer + Send + Sync + 'static> {
     db_manager: DatabaseManager,
     multiplexer: AwMultiplexer<M>,
     /// Single shared socket listener for all recording tasks
-    shared_listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
+    shared_listener: Arc<TokioMutex<Option<TaskManagerListener>>>,
     /// Broadcast channels for distributing events to task subscribers
     event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
     /// Channels for sending control/input messages back to recorders
@@ -66,7 +65,7 @@ where
         let agent_executor = std::sync::Arc::new(crate::AgentExecutor::new(config));
         let db_manager = DatabaseManager::new().await?;
         let multiplexer = AwMultiplexer::new(multiplexer);
-        let shared_listener = Arc::new(Mutex::new(None));
+        let shared_listener = Arc::new(TokioMutex::new(None));
         let event_senders = Arc::new(Mutex::new(HashMap::new()));
         let recorder_senders = Arc::new(Mutex::new(HashMap::new()));
         let accept_loop_running = Arc::new(Mutex::new(false));
@@ -89,12 +88,15 @@ where
     }
 
     /// Ensure the shared listener is created and the accept loop is running
-    fn ensure_shared_listener(&self) -> anyhow::Result<()> {
-        let mut accept_loop_running = self.accept_loop_running.lock().unwrap();
-
-        if *accept_loop_running {
-            // Already running, nothing to do
-            return Ok(());
+    async fn ensure_shared_listener(&self) -> anyhow::Result<()> {
+        {
+            let mut accept_loop_running = self.accept_loop_running.lock().unwrap();
+            if *accept_loop_running {
+                // Already running, nothing to do
+                return Ok(());
+            }
+            // Reserve startup so concurrent callers don't race listener creation.
+            *accept_loop_running = true;
         }
 
         let socket_path = task_manager_socket_path();
@@ -103,11 +105,15 @@ where
             socket_path.display()
         );
 
-        // Clean up any stale socket file
-        let _ = std::fs::remove_file(&socket_path);
+        #[cfg(unix)]
+        {
+            // Clean up any stale socket file.
+            let _ = std::fs::remove_file(&socket_path);
+        }
 
-        // Create the shared Unix socket listener
-        let listener = UnixListener::bind(&socket_path).map_err(|e| {
+        let listener = TaskManagerListener::bind(&socket_path).map_err(|e| {
+            let mut accept_loop_running = self.accept_loop_running.lock().unwrap();
+            *accept_loop_running = false;
             anyhow::anyhow!(
                 "Failed to bind task manager socket {}: {}",
                 socket_path.display(),
@@ -117,12 +123,9 @@ where
 
         // Store the listener
         {
-            let mut shared_listener = self.shared_listener.lock().unwrap();
-            *shared_listener = Some(Arc::new(listener));
+            let mut shared_listener = self.shared_listener.lock().await;
+            *shared_listener = Some(listener);
         }
-
-        // Mark as running and start the accept loop
-        *accept_loop_running = true;
 
         // Clone the necessary Arcs for the accept loop
         let shared_listener = Arc::clone(&self.shared_listener);
@@ -152,7 +155,7 @@ where
 
     /// Run the accept loop that handles all incoming recorder connections
     async fn run_accept_loop(
-        shared_listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
+        shared_listener: Arc<TokioMutex<Option<TaskManagerListener>>>,
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
         accept_loop_running: Arc<Mutex<bool>>,
@@ -161,20 +164,16 @@ where
         // simultaneous connections (e.g., one for recording, one for control)
 
         while *accept_loop_running.lock().unwrap() {
-            // Clone the listener Arc so we can use it without holding the lock
             let listener_opt = {
-                let guard = shared_listener.lock().unwrap();
-                guard.as_ref().map(Arc::clone)
+                let mut guard = shared_listener.lock().await;
+                match guard.as_mut() {
+                    Some(listener) => Some(listener.accept().await),
+                    None => None,
+                }
             };
 
-            let stream_result = if let Some(listener) = listener_opt {
-                Some(listener.accept().await)
-            } else {
-                None
-            };
-
-            match stream_result {
-                Some(Ok((stream, _addr))) => {
+            match listener_opt {
+                Some(Ok(stream)) => {
                     tracing::debug!("Accepted recorder connection");
 
                     // Clone the event_senders for the connection handler
@@ -233,7 +232,7 @@ where
 
     /// Handle a single recorder connection
     async fn handle_recorder_connection(
-        mut stream: UnixStream,
+        mut stream: BoxedIpcStream,
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     ) {
@@ -249,7 +248,7 @@ where
         tracing::debug!("Recorder connected for session: {}", session_id);
 
         // Split stream for bidirectional use
-        let (mut reader, mut writer) = stream.into_split();
+        let (mut reader, mut writer) = tokio::io::split(stream);
 
         // Register a sender for control messages back to this recorder
         let (tx, mut rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
@@ -414,7 +413,7 @@ where
     }
 
     /// Read the session ID from the recorder connection
-    async fn read_session_id(stream: &mut UnixStream) -> anyhow::Result<String> {
+    async fn read_session_id(stream: &mut BoxedIpcStream) -> anyhow::Result<String> {
         // Read length-prefixed session ID
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf).await?;
@@ -650,7 +649,7 @@ where
                     tracing::debug!("Using task manager socket: {}", name);
 
                     // Ensure the shared listener is created and accept loop is running
-                    if let Err(e) = self.ensure_shared_listener() {
+                    if let Err(e) = self.ensure_shared_listener().await {
                         errors.push(format!(
                             "Failed to setup shared listener for {}: {}",
                             session_id, e
@@ -1092,9 +1091,12 @@ where
             });
         }
 
-        // Clean up the socket file
-        let socket_path = task_manager_socket_path();
-        let _ = std::fs::remove_file(&socket_path);
+        #[cfg(unix)]
+        {
+            // Clean up the socket file.
+            let socket_path = task_manager_socket_path();
+            let _ = std::fs::remove_file(&socket_path);
+        }
     }
 }
 

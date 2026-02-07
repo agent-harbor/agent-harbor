@@ -1005,10 +1005,10 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
     ) -> anyhow::Result<()> {
         use ah_agents::AcpSessionConfig;
+        use ah_core::task_manager_ipc::connect as ipc_connect;
         use ah_core::task_manager::SessionEvent;
         use ah_core::task_manager_wire::TaskManagerMessage;
         use ah_domain_types::{AgentActivitySink, AgentActivitySource};
-        use tokio::net::UnixStream;
 
         let socket_path = self.task_manager_socket.as_ref().unwrap();
         // Use the passed session ID, or generate a new one if not provided
@@ -1024,7 +1024,7 @@ impl AgentStartArgs {
         );
 
         // Connect to the task manager socket
-        let mut socket = UnixStream::connect(socket_path)
+        let mut socket = ipc_connect(socket_path)
             .await
             .context("Failed to connect to task manager socket")?;
 
@@ -1038,7 +1038,7 @@ impl AgentStartArgs {
             .context("Failed to write session ID length")?;
         socket.write_all(session_id_bytes).await.context("Failed to write session ID")?;
 
-        let (_reader, writer) = socket.into_split();
+        let (_reader, writer) = tokio::io::split(socket);
 
         // Get the ACP agent command from config
         let acp_command = config

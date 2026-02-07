@@ -1,12 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_core::task_manager_ipc::connect as ipc_connect;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::signal;
 use tracing::debug;
 
@@ -44,12 +44,12 @@ impl ShowExecArgs {
             PathBuf::from(env)
         };
 
-        let stream = UnixStream::connect(&socket_path)
+        let stream = ipc_connect(&socket_path)
             .await
             .with_context(|| format!("Failed to connect to {}", socket_path.display()))?;
 
         // Spawn reader to print PTY output
-        let (mut reader, mut writer) = stream.into_split();
+        let (mut reader, mut writer) = tokio::io::split(stream);
 
         let mut stdout = tokio::io::stdout();
         let mut reader_task = tokio::spawn(async move {
