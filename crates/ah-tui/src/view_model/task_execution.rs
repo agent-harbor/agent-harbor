@@ -325,6 +325,7 @@ impl TaskExecutionViewModel {
         );
 
         if let SessionEvent::Log { message, .. } = &event {
+            let previous_output_line = self.recent_output.last().cloned();
             self.recent_output.push(message.clone());
             let max_rows = settings.activity_rows();
             if self.recent_output.len() > max_rows {
@@ -332,7 +333,9 @@ impl TaskExecutionViewModel {
                 self.recent_output.drain(0..excess);
             }
 
-            if log_indicates_waiting_for_user_input(message) {
+            if log_indicates_waiting_for_user_input(message)
+                || log_indicates_codex_turn_complete(previous_output_line.as_deref(), message)
+            {
                 // Some providers communicate "needs reprompt/login" as plain log lines instead of
                 // emitting a terminal status event. Mark the task complete so dashboard actions
                 // transition from Interrupt -> Clear even without an explicit final status packet.
@@ -467,13 +470,16 @@ impl TaskExecutionViewModel {
 
         // Keep the global recent_output updated too (used by completed cards and tests).
         if let SessionEvent::Log { message, .. } = &event {
+            let previous_output_line = self.recent_output.last().cloned();
             push_trimmed(
                 &mut self.recent_output,
                 message.clone(),
                 settings.activity_rows(),
             );
 
-            if log_indicates_waiting_for_user_input(message) {
+            if log_indicates_waiting_for_user_input(message)
+                || log_indicates_codex_turn_complete(previous_output_line.as_deref(), message)
+            {
                 if let Some(arena) = self.arena.as_mut() {
                     let side = arena
                         .side_for_session_id(session_id)
@@ -1121,6 +1127,45 @@ fn log_indicates_waiting_for_user_input(message: &str) -> bool {
         "run `codex login`",
     ];
     hints.iter().any(|hint| normalized.contains(hint))
+}
+
+fn log_indicates_codex_turn_complete(previous_message: Option<&str>, message: &str) -> bool {
+    let normalized = message.to_ascii_lowercase();
+
+    let running_marker_present = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("esc to interrupt") || lower.contains("working(")
+    };
+
+    let prompt_hint_present = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("for shortcuts") && lower.contains("context left")
+    };
+
+    let assistant_answer_line = |line: &str| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with('•')
+            && !running_marker_present(line)
+            && !line.to_ascii_lowercase().contains("tip:")
+    };
+
+    if running_marker_present(message) {
+        return false;
+    }
+
+    // Single noisy PTY line may contain both the answer and the idle prompt hint.
+    if prompt_hint_present(&normalized) && assistant_answer_line(message) {
+        return true;
+    }
+
+    // More commonly in Codex, answer and prompt are split across adjacent lines:
+    //   • Hi. How can I help?
+    //   › Use /skills ... ? for shortcuts ... context left
+    if !prompt_hint_present(&normalized) {
+        return false;
+    }
+
+    previous_message.is_some_and(assistant_answer_line)
 }
 
 fn raw_acp_message_indicates_turn_complete(raw_json: &str, method: Option<&str>) -> bool {

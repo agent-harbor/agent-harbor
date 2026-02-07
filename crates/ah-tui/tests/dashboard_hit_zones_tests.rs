@@ -159,6 +159,40 @@ fn render_dashboard(
 }
 
 #[test]
+fn draft_controls_do_not_register_branch_or_options_hit_zones_when_disabled() {
+    let (mut log, log_path) = common::create_test_log(
+        "draft_controls_do_not_register_branch_or_options_hit_zones_when_disabled",
+    );
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+    vm.change_focus(DashboardFocusState::DraftTask(0));
+
+    let hits = render_dashboard(&mut vm, 80, 24, &theme);
+    let zones = hits.zones();
+
+    writeln!(log, "registered zones: {}", zones.len()).expect("write log");
+
+    let has_repository =
+        zones.iter().any(|zone| zone.action == MouseAction::ActivateRepositoryModal);
+    let has_model = zones.iter().any(|zone| zone.action == MouseAction::ActivateModelModal);
+    let has_branch = zones.iter().any(|zone| zone.action == MouseAction::ActivateBranchModal);
+    let has_advanced_options = zones
+        .iter()
+        .any(|zone| zone.action == MouseAction::ActivateAdvancedOptionsModal);
+
+    assert!(
+        has_repository && has_model,
+        "expected repository/model controls to remain clickable; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert!(
+        !has_branch && !has_advanced_options,
+        "branch/options controls should not be clickable while temporarily disabled; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+#[test]
 fn task_cards_register_select_card_actions() {
     let (mut log, log_path) = common::create_test_log("task_cards_register_select_card_actions");
     let theme = Theme::default();
