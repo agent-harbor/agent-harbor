@@ -226,6 +226,7 @@ impl PtyStatusClassifier {
     fn classify_line(&mut self, line: &str) -> Option<TaskState> {
         let result = if log_indicates_waiting_for_user_input(line)
             || log_indicates_codex_turn_complete(self.previous_line.as_deref(), line)
+            || log_indicates_claude_code_turn_complete(self.previous_line.as_deref(), line)
         {
             if self.current_state != TaskState::Paused {
                 Some(TaskState::Paused)
@@ -312,9 +313,14 @@ fn log_contains_codex_prompt_hint(message: &str) -> bool {
         && (lower.contains("context left") || lower.contains("? for shortcuts"))
 }
 
-/// Returns `true` if the line starts with the Codex user prompt marker `›`.
+/// Returns `true` if the line starts with a user prompt marker.
+///
+/// Recognized prompt characters:
+/// - `›` (U+203A) — Codex prompt marker
+/// - `❯` (U+276F) — Claude Code prompt marker
 fn log_is_user_prompt_line(message: &str) -> bool {
-    message.trim_start().starts_with('›')
+    let trimmed = message.trim_start();
+    trimmed.starts_with('›') || trimmed.starts_with('❯')
 }
 
 /// Returns `true` if the line is a user reprompt line (user prompt without
@@ -324,7 +330,7 @@ fn log_is_user_reprompt_line(message: &str) -> bool {
 }
 
 /// Returns `true` if the line is an agent activity status line starting with
-/// a bullet character (e.g. `•`, `·`, `*`).
+/// a bullet character (e.g. `•`, `·`, `*`, `●`).
 fn log_is_agent_activity_status_line(message: &str) -> bool {
     let trimmed = message.trim_start();
     let Some(first) = trimmed.chars().next() else {
@@ -333,8 +339,58 @@ fn log_is_agent_activity_status_line(message: &str) -> bool {
 
     matches!(
         first,
-        '•' | '·' | '*' | '✻' | '✢' | '✽' | '✶' | '✳' | '✴' | '✸'
+        '•' | '·' | '*' | '✻' | '✢' | '✽' | '✶' | '✳' | '✴' | '✸' | '●'
     )
+}
+
+/// Returns `true` if the line contains a Claude Code idle prompt hint.
+///
+/// Claude Code shows `❯` (U+276F) as its input prompt when waiting for the user.
+/// Unlike Codex which appends "? for shortcuts ... context left", Claude Code
+/// just shows the bare `❯` prompt or `❯` followed by placeholder text.
+fn log_contains_claude_code_prompt_hint(message: &str) -> bool {
+    let trimmed = message.trim_start();
+    trimmed.starts_with('❯')
+}
+
+/// Detects Claude Code turn completion from two adjacent PTY lines.
+///
+/// Claude Code signals turn completion by printing an answer line (usually
+/// `●`-prefixed) followed by either:
+/// - A horizontal separator line (`───...`) and then the `❯` prompt, or
+/// - The `❯` prompt directly after the answer.
+///
+/// Since the PTY extractor may merge or split these across lines, we detect:
+/// 1. Current line is the `❯` prompt AND previous was an answer or separator
+/// 2. Current line contains both `●` answer and `❯` prompt (merged line)
+fn log_indicates_claude_code_turn_complete(
+    previous_message: Option<&str>,
+    message: &str,
+) -> bool {
+    // Claude Code's prompt character
+    let is_claude_prompt = log_contains_claude_code_prompt_hint(message);
+
+    if is_claude_prompt {
+        // If this is a prompt line and the previous was an answer or separator, it's idle
+        if let Some(prev) = previous_message {
+            let prev_trimmed = prev.trim_start();
+            let prev_is_answer = prev_trimmed.starts_with('●');
+            // Horizontal separator lines are all `─` characters (U+2500)
+            let prev_is_separator = prev_trimmed.len() > 3
+                && prev_trimmed.chars().all(|c| c == '─' || c == '—' || c == '-');
+            if prev_is_answer || prev_is_separator {
+                return true;
+            }
+        }
+    }
+
+    // Single merged line containing both answer bullet and prompt
+    let trimmed = message.trim_start();
+    if trimmed.starts_with('●') && message.contains('❯') {
+        return true;
+    }
+
+    false
 }
 
 /// Returns `true` if the message is a "bare" running marker — a line that
@@ -364,10 +420,17 @@ fn log_is_bare_running_marker(message: &str) -> bool {
     stripped.chars().all(|ch| ch.is_ascii_digit() || ch == 's')
 }
 
-/// Extract the user prompt text (after `›`) stripped of shortcuts hints.
+/// Extract the user prompt text (after `›` or `❯`) stripped of shortcuts hints.
+///
+/// Recognizes both Codex (`›` U+203A) and Claude Code (`❯` U+276F) prompt
+/// markers and returns the user's prompt text in lowercase for comparison.
 fn extract_user_prompt_signature(message: &str) -> Option<String> {
-    let start = message.find('›')?;
-    let after_prompt = &message[start + '›'.len_utf8()..];
+    // Try Codex prompt marker first, then Claude Code
+    let (start, marker_len) = message
+        .find('›')
+        .map(|pos| (pos, '›'.len_utf8()))
+        .or_else(|| message.find('❯').map(|pos| (pos, '❯'.len_utf8())))?;
+    let after_prompt = &message[start + marker_len..];
     let lower_after_prompt = after_prompt.to_ascii_lowercase();
 
     let end = lower_after_prompt
@@ -2820,7 +2883,8 @@ pub type LocalTaskManager = GenericLocalTaskManager<Box<dyn Multiplexer + Send +
 #[cfg(test)]
 mod tests {
     use super::{
-        PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template, resolve_user_shell,
+        PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template, log_is_user_prompt_line,
+        resolve_user_shell,
     };
     use crate::agent_executor::AgentExecutor;
     use crate::task_manager::TaskManager;
@@ -5421,5 +5485,120 @@ mod tests {
         let r2 = classifier.classify_line("Authentication required. Run codex login to continue.");
         let _ = writeln!(log.file, "second: {r2:?}");
         assert_eq!(r2, None, "duplicate Paused transition should be suppressed");
+    }
+
+    // ── Claude Code PtyStatusClassifier tests ─────────────────────────────
+    //
+    // Claude Code uses different terminal markers than Codex:
+    // - `●` (U+25CF) for answer bullets (vs Codex's `•` U+2022)
+    // - `❯` (U+276F) for user prompt (vs Codex's `›` U+203A)
+    // - Horizontal separator `───...` between turns (Codex doesn't have this)
+
+    #[test]
+    fn claude_code_answer_then_prompt_marks_idle() {
+        let mut log = TestLog::new("claude_code_answer_then_prompt_marks_idle");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Claude Code answer line
+        let r1 = classifier.classify_line("● Hey! How can I help you today?");
+        let _ = writeln!(log.file, "answer: {r1:?}");
+        assert_eq!(r1, None, "answer line alone should not trigger idle");
+
+        // Claude Code prompt
+        let r2 = classifier.classify_line("❯ ");
+        let _ = writeln!(log.file, "prompt: {r2:?}");
+        assert_eq!(
+            r2,
+            Some(TaskState::Paused),
+            "Claude Code prompt after answer should trigger idle"
+        );
+    }
+
+    #[test]
+    fn claude_code_answer_separator_prompt_marks_idle() {
+        let mut log = TestLog::new("claude_code_answer_separator_prompt_marks_idle");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Claude Code answer line
+        let r1 = classifier.classify_line("● Hey! How can I help you today?");
+        let _ = writeln!(log.file, "answer: {r1:?}");
+        assert_eq!(r1, None);
+
+        // Horizontal separator between turns
+        let r2 = classifier
+            .classify_line("─────────────────────────────────────────────────────");
+        let _ = writeln!(log.file, "separator: {r2:?}");
+        assert_eq!(r2, None, "separator alone should not trigger idle");
+
+        // Claude Code prompt after separator
+        let r3 = classifier.classify_line("❯ what should I do next");
+        let _ = writeln!(log.file, "prompt: {r3:?}");
+        assert_eq!(
+            r3,
+            Some(TaskState::Paused),
+            "Claude Code prompt after separator should trigger idle"
+        );
+    }
+
+    #[test]
+    fn claude_code_prompt_character_detected_as_user_prompt() {
+        let mut log = TestLog::new("claude_code_prompt_character_detected_as_user_prompt");
+
+        // Both prompt markers should be recognized
+        assert!(
+            log_is_user_prompt_line("› codex prompt"),
+            "Codex prompt marker should be recognized"
+        );
+        assert!(
+            log_is_user_prompt_line("❯ claude code prompt"),
+            "Claude Code prompt marker should be recognized"
+        );
+        let _ = writeln!(log.file, "both prompt markers recognized");
+    }
+
+    #[test]
+    fn claude_code_running_to_idle_on_answer() {
+        let mut log = TestLog::new("claude_code_running_to_idle_on_answer");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Claude Code working indicator
+        let r1 = classifier.classify_line("• Reading file src/main.rs (0s • esc to interrupt)");
+        let _ = writeln!(log.file, "working: {r1:?}");
+        // Should stay Running (or not emit transition if already Running)
+
+        // Answer from Claude Code
+        let r2 = classifier.classify_line("● I've read the file. Here's what I found:");
+        let _ = writeln!(log.file, "answer: {r2:?}");
+
+        // Prompt appears
+        let r3 = classifier.classify_line("❯ ");
+        let _ = writeln!(log.file, "prompt: {r3:?}");
+        assert_eq!(
+            r3,
+            Some(TaskState::Paused),
+            "prompt after answer should transition to idle"
+        );
+    }
+
+    #[test]
+    fn claude_code_idle_to_running_on_reprompt_activity() {
+        let mut log = TestLog::new("claude_code_idle_to_running_on_reprompt_activity");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // First transition to idle
+        let _ = classifier.classify_line("● Hey! How can I help you today?");
+        let r_idle = classifier.classify_line("❯ ");
+        let _ = writeln!(log.file, "idle: {r_idle:?}");
+        assert_eq!(r_idle, Some(TaskState::Paused));
+
+        // Activity resumes after reprompt
+        let r_active =
+            classifier.classify_line("• Summarizing tests (0s • esc to interrupt)");
+        let _ = writeln!(log.file, "active: {r_active:?}");
+        assert_eq!(
+            r_active,
+            Some(TaskState::Running),
+            "activity line after idle should resume Running"
+        );
     }
 }
