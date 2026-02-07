@@ -40,6 +40,7 @@ pub mod session_writer;
 pub mod shim_event_adapter;
 pub mod task;
 pub mod task_config;
+pub mod task_executor;
 pub mod task_manager;
 pub mod task_manager_init;
 pub mod task_manager_wire;
@@ -244,4 +245,17 @@ pub use server_lifecycle::{
 pub use nodejs_interpreter::{
     NodejsCommand, NodejsInterpreterError, find_electron_binary, find_nodejs_interpreter,
     find_system_node, validate_interpreter_path,
+};
+
+/// Task executor abstraction for native and agent-harbor execution modes.
+///
+/// This module provides the core executor trait and implementations that enable
+/// different execution strategies for agent tasks. Use [`create_executor`] to
+/// create an executor based on the configured [`TaskExecutorEngine`].
+///
+/// [`create_executor`]: task_executor::create_executor
+/// [`TaskExecutorEngine`]: ah_domain_types::TaskExecutorEngine
+pub use task_executor::{
+    AgentHarborExecutor, ExecutorConfig, ExecutorConfigBuilder, ExecutorOutput, ExecutorResult,
+    NativeExecutor, TaskExecutor, TaskExecutorError, create_executor, create_executor_with_options,
 };
