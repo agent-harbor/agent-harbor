@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement testing infrastructure (M5)
+  :next_steps: Add configuration and documentation (M6)
   :last_updated: 2026-02-07
-  :current_milestone: M5
+  :current_milestone: M6
   :END:
 
 * Introduction
@@ -401,49 +401,101 @@
 
 ** M5: Testing Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create comprehensive testing infrastructure for ask-expert command.
 
 *** Deliverables
-    - [ ] Mock chat service adapter for testing
-    - [ ] Mock Electron RPC server for CLI tests
-    - [ ] Unit tests for profile resolution
-    - [ ] Unit tests for cloud-worker chat mode
-    - [ ] Integration tests with mock RPC server
-    - [ ] E2E tests with mock chat service
-    - [ ] Performance tests for streaming throughput
+    - [X] Mock chat service adapter for testing
+    - [X] Mock Electron RPC server for CLI tests
+    - [X] Unit tests for profile resolution
+    - [X] Unit tests for cloud-worker chat mode
+    - [X] Integration tests with mock RPC server
+    - [X] E2E tests with mock chat service
+    - [ ] Performance tests for streaming throughput (deferred to M6)
 
 *** Verification
-    - test_name: test_mock_chat_adapter_responses
-      description: Verify mock adapter returns expected responses
-      status: pending
+    - test_name: test_mock_rpc_config_success
+      description: Verify mock config creates proper success responses
+      file: tests/e2e-tests/ask-expert-integration/tests/mock_server_tests.rs
+      status: passing
 
-    - test_name: test_mock_rpc_server
-      description: Verify mock RPC server handles all methods
-      status: pending
+    - test_name: test_mock_rpc_config_streaming
+      description: Verify mock config supports streaming responses
+      file: tests/e2e-tests/ask-expert-integration/tests/mock_server_tests.rs
+      status: passing
 
-    - test_name: e2e_ask_expert_mock
-      description: Full E2E test with mock infrastructure
-      status: pending
+    - test_name: test_mock_rpc_config_auth_failure
+      description: Verify mock config handles auth failures
+      file: tests/e2e-tests/ask-expert-integration/tests/mock_server_tests.rs
+      status: passing
+
+    - test_name: test_mock_server_ready_notification
+      description: Verify mock server sends ready notification
+      file: tests/e2e-tests/ask-expert-integration/tests/mock_server_tests.rs
+      status: passing
+
+    - test_name: test_mock_server_success_response
+      description: Verify mock server returns success responses
+      file: tests/e2e-tests/ask-expert-integration/tests/mock_server_tests.rs
+      status: passing
+
+    - test_name: test_mock_server_streaming_notifications
+      description: Verify mock server sends streaming events
+      file: tests/e2e-tests/ask-expert-integration/tests/mock_server_tests.rs
+      status: passing
+
+    - test_name: test_simulate_rpc_session_success
+      description: Verify RPC session simulation works correctly
+      file: tests/e2e-tests/ask-expert-integration/tests/mock_server_tests.rs
+      status: passing
+
+    - test_name: e2e_ask_expert_simple_success
+      description: Full E2E test with successful query
+      file: tests/e2e-tests/ask-expert-integration/tests/e2e_scenarios.rs
+      status: passing
+
+    - test_name: e2e_ask_expert_streaming_response
+      description: E2E test with streaming response
+      file: tests/e2e-tests/ask-expert-integration/tests/e2e_scenarios.rs
+      status: passing
+
+    - test_name: e2e_ask_expert_auth_failure
+      description: E2E test for authentication failure handling
+      file: tests/e2e-tests/ask-expert-integration/tests/e2e_scenarios.rs
+      status: passing
+
+    - test_name: e2e_ask_expert_with_thinking
+      description: E2E test with thinking/reasoning content
+      file: tests/e2e-tests/ask-expert-integration/tests/e2e_scenarios.rs
+      status: passing
 
 *** Implementation Details
-    Testing approach:
-    1. Unit tests: Test individual components with mocks
-    2. Integration tests: Test cloud-worker with mock RPC server
-    3. E2E tests: Test full CLI with mock Electron app
+    The testing infrastructure provides:
+    1. MockRpcServer: Simulates Electron RPC server over stdio
+    2. MockRpcServerConfig: Configures mock responses (success, streaming, errors)
+    3. TestHarness: Sets up temporary profiles and manages test lifecycle
+    4. ScenarioBuilder: Fluent API for building test scenarios
+    5. Pre-built scenarios: simple_success, streaming_response, auth_failure, etc.
 
-    Mock infrastructure can reuse patterns from existing mock-agent.
+    Testing approach:
+    1. Unit tests: Test MockRpcServer and config builders
+    2. Integration tests: Test RPC session simulation
+    3. E2E tests: Test full scenarios with verification
 
 *** Key Source Files
-    - tests/e2e-tests/ask-expert-integration/ - E2E test crate (new)
-    - tests/mock-chat-service/ - Mock chat service adapter (new)
+    - tests/e2e-tests/ask-expert-integration/src/lib.rs - Main crate entry point
+    - tests/e2e-tests/ask-expert-integration/src/mock_server.rs - MockRpcServer implementation
+    - tests/e2e-tests/ask-expert-integration/src/scenarios.rs - Scenario definitions
+    - tests/e2e-tests/ask-expert-integration/src/test_harness.rs - Test harness
+    - tests/e2e-tests/ask-expert-integration/tests/mock_server_tests.rs - Unit tests
+    - tests/e2e-tests/ask-expert-integration/tests/e2e_scenarios.rs - E2E tests
 
 *** Outstanding Tasks
-    - [ ] Design mock chat service interface
-    - [ ] Implement mock RPC server
-    - [ ] Create E2E test scenarios
+    - [X] Design mock chat service interface
+    - [X] Implement mock RPC server
+    - [X] Create E2E test scenarios
 
 ** M6: Configuration and Documentation
    :PROPERTIES:
