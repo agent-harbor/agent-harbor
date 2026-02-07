@@ -1043,8 +1043,8 @@ async fn prompt_answer_event_stream_renders_stop_to_clear_visual() {
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
     assert!(
-        before.contains("Stop"),
-        "expected running task to show Stop before completion (log: {})",
+        before.contains("Interrupt"),
+        "expected running task to show Interrupt before completion (log: {})",
         log_hint
     );
     assert!(
@@ -1053,8 +1053,8 @@ async fn prompt_answer_event_stream_renders_stop_to_clear_visual() {
         log_hint
     );
     assert!(
-        !after.contains("Stop"),
-        "expected completed task to hide Stop after prompt answer (log: {})",
+        !after.contains("Interrupt"),
+        "expected completed task to hide Interrupt after prompt answer (log: {})",
         log_hint
     );
 
@@ -1185,8 +1185,8 @@ async fn session_complete_update_event_stream_renders_stop_to_clear_visual() {
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
     assert!(
-        before.contains("Stop"),
-        "expected running task to show Stop before completion (log: {})",
+        before.contains("Interrupt"),
+        "expected running task to show Interrupt before completion (log: {})",
         log_hint
     );
     assert!(
@@ -1195,8 +1195,8 @@ async fn session_complete_update_event_stream_renders_stop_to_clear_visual() {
         log_hint
     );
     assert!(
-        !after.contains("Stop"),
-        "expected completed task to hide Stop after session_complete update (log: {})",
+        !after.contains("Interrupt"),
+        "expected completed task to hide Interrupt after session_complete update (log: {})",
         log_hint
     );
 

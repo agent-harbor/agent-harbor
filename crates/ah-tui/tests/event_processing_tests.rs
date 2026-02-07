@@ -1463,6 +1463,52 @@ mod event_processing_tests {
     }
 
     #[test]
+    fn raw_acp_session_update_waiting_for_input_marks_task_completed() {
+        let (mut log, log_path) = common::create_test_log(
+            "raw_acp_session_update_waiting_for_input_marks_task_completed",
+        );
+        let mut vm = create_test_view_model_with_active_task();
+
+        let raw_event = SessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "test_task_1",
+                    "update": {
+                        "sessionUpdate": "waiting_for_input"
+                    }
+                }
+            })
+            .to_string(),
+            method: Some("session/update".to_string()),
+            session_id: Some("test_task_1".to_string()),
+            ts: Utc::now(),
+        };
+        vm.process_task_event("test_task_1", raw_event);
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        writeln!(
+            log,
+            "state={:?}, metadata={:?}, card_type={:?}",
+            card_guard.task.state, card_guard.metadata.state, card_guard.card_type
+        )
+        .expect("write log");
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            card_guard.task.state,
+            TaskState::Completed,
+            "waiting_for_input update should complete task (log: {log_hint})"
+        );
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
+            "expected completed card type for waiting_for_input update (log: {log_hint})"
+        );
+    }
+
+    #[test]
     fn raw_prompt_response_without_stop_reason_marks_task_completed() {
         let (mut log, log_path) =
             common::create_test_log("raw_prompt_response_without_stop_reason_marks_task_completed");
