@@ -955,6 +955,7 @@ fn raw_json_terminal_status(value: &serde_json::Value) -> Option<SessionStatus> 
         serde_json::Value::Object(map) => {
             let mut saw_completed = false;
             let mut saw_failed = false;
+            let mut saw_paused = false;
             for (key, nested) in map {
                 if key.eq_ignore_ascii_case("stopReason") || key.eq_ignore_ascii_case("stop_reason")
                 {
@@ -965,6 +966,7 @@ fn raw_json_terminal_status(value: &serde_json::Value) -> Option<SessionStatus> 
                             }
                             Some(SessionStatus::Failed) => saw_failed = true,
                             Some(SessionStatus::Completed) => saw_completed = true,
+                            Some(SessionStatus::Paused) => saw_paused = true,
                             _ => {}
                         }
                     }
@@ -981,6 +983,7 @@ fn raw_json_terminal_status(value: &serde_json::Value) -> Option<SessionStatus> 
                             }
                             Some(SessionStatus::Failed) => saw_failed = true,
                             Some(SessionStatus::Completed) => saw_completed = true,
+                            Some(SessionStatus::Paused) => saw_paused = true,
                             _ => {}
                         }
                     }
@@ -990,6 +993,7 @@ fn raw_json_terminal_status(value: &serde_json::Value) -> Option<SessionStatus> 
                     Some(SessionStatus::Cancelled) => return Some(SessionStatus::Cancelled),
                     Some(SessionStatus::Failed) => saw_failed = true,
                     Some(SessionStatus::Completed) => saw_completed = true,
+                    Some(SessionStatus::Paused) => saw_paused = true,
                     _ => {}
                 }
             }
@@ -998,6 +1002,8 @@ fn raw_json_terminal_status(value: &serde_json::Value) -> Option<SessionStatus> 
                 Some(SessionStatus::Failed)
             } else if saw_completed {
                 Some(SessionStatus::Completed)
+            } else if saw_paused {
+                Some(SessionStatus::Paused)
             } else {
                 None
             }
@@ -1005,11 +1011,13 @@ fn raw_json_terminal_status(value: &serde_json::Value) -> Option<SessionStatus> 
         serde_json::Value::Array(items) => {
             let mut saw_completed = false;
             let mut saw_failed = false;
+            let mut saw_paused = false;
             for nested in items {
                 match raw_json_terminal_status(nested) {
                     Some(SessionStatus::Cancelled) => return Some(SessionStatus::Cancelled),
                     Some(SessionStatus::Failed) => saw_failed = true,
                     Some(SessionStatus::Completed) => saw_completed = true,
+                    Some(SessionStatus::Paused) => saw_paused = true,
                     _ => {}
                 }
             }
@@ -1017,6 +1025,8 @@ fn raw_json_terminal_status(value: &serde_json::Value) -> Option<SessionStatus> 
                 Some(SessionStatus::Failed)
             } else if saw_completed {
                 Some(SessionStatus::Completed)
+            } else if saw_paused {
+                Some(SessionStatus::Paused)
             } else {
                 None
             }
@@ -1050,7 +1060,9 @@ fn raw_json_prompt_answer_status(
     }
 
     if map.get("result").is_some_and(result_contains_non_tool_answer_content) {
-        Some(SessionStatus::Completed)
+        // Prompt answer without stopReason maps to Paused (idle-repromptable).
+        // Completed is reserved for process exit to avoid blocking reprompt transitions.
+        Some(SessionStatus::Paused)
     } else {
         None
     }
@@ -1191,11 +1203,14 @@ fn stop_reason_to_terminal_status(value: &str) -> Option<SessionStatus> {
         "cancelled" | "canceled" => Some(SessionStatus::Cancelled),
         // Explicit failures should map to failed status.
         "failed" | "error" | "aborted" => Some(SessionStatus::Failed),
-        // Terminal stop reasons indicate the turn completed.
+        // Turn-complete stop reasons map to Paused (idle-repromptable).
+        // We use Paused (not Completed) because the TUI treats Completed as a
+        // sticky final state that blocks subsequent Running transitions on reprompt.
+        // Only process exit should emit Completed.
         "endturn" | "maxtokens" | "maxturnrequests" | "refusal" | "completed" | "contextlimit"
-        | "stopsequence" => Some(SessionStatus::Completed),
-        // Unknown stop reasons are treated as terminal for forward-compatibility.
-        _ => Some(SessionStatus::Completed),
+        | "stopsequence" => Some(SessionStatus::Paused),
+        // Unknown stop reasons default to idle-repromptable.
+        _ => Some(SessionStatus::Paused),
     }
 }
 
@@ -1209,7 +1224,9 @@ fn session_update_to_terminal_status(
         .collect::<String>();
 
     match compact.as_str() {
-        // Common explicit terminal updates.
+        // Turn-complete / idle session updates map to Paused (idle-repromptable).
+        // We use Paused (not Completed) because the TUI treats Completed as a
+        // sticky final state that blocks Running transitions on reprompt.
         "sessioncomplete"
         | "turncomplete"
         | "turnended"
@@ -1222,7 +1239,7 @@ fn session_update_to_terminal_status(
         | "awaitinguserinput"
         | "readyforinput"
         | "readyfornextprompt"
-        | "readyforreprompt" => Some(SessionStatus::Completed),
+        | "readyforreprompt" => Some(SessionStatus::Paused),
         // Access point emits session_ended with success/exitCode metadata.
         "sessionended" => {
             if let Some(map) = context {
@@ -2058,14 +2075,14 @@ mod tests {
         let msg = TaskManagerMessage::read_from(&mut stream).await.expect("message");
         match msg {
             TaskManagerMessage::SessionEvent(SessionEvent::Status(ev)) => {
-                assert_eq!(ev.status, SessionStatus::Completed);
+                assert_eq!(ev.status, SessionStatus::Paused);
             }
             other => panic!("unexpected message {other:?}"),
         }
     }
 
     #[test]
-    fn raw_acp_terminal_completed_maps_to_status_completed() {
+    fn raw_acp_terminal_end_turn_maps_to_status_paused() {
         let event = CoreSessionEvent::RawAcpMessage {
             raw_json: serde_json::json!({
                 "jsonrpc": "2.0",
@@ -2087,9 +2104,9 @@ mod tests {
             matches!(
                 converted,
                 Some(SessionEvent::Status(status_ev))
-                    if status_ev.status == SessionStatus::Completed
+                    if status_ev.status == SessionStatus::Paused
             ),
-            "expected terminal raw ACP stopReason to map to completed status"
+            "expected terminal raw ACP stopReason to map to paused (idle-repromptable) status"
         );
     }
 
@@ -2164,7 +2181,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_acp_session_update_session_complete_maps_to_status_completed() {
+    fn raw_acp_session_update_session_complete_maps_to_status_paused() {
         let event = CoreSessionEvent::RawAcpMessage {
             raw_json: serde_json::json!({
                 "jsonrpc": "2.0",
@@ -2187,14 +2204,14 @@ mod tests {
             matches!(
                 converted,
                 Some(SessionEvent::Status(status_ev))
-                    if status_ev.status == SessionStatus::Completed
+                    if status_ev.status == SessionStatus::Paused
             ),
-            "session_complete updates should emit completed status"
+            "session_complete updates should emit paused (idle-repromptable) status"
         );
     }
 
     #[test]
-    fn raw_acp_session_update_waiting_for_input_maps_to_status_completed() {
+    fn raw_acp_session_update_waiting_for_input_maps_to_status_paused() {
         let event = CoreSessionEvent::RawAcpMessage {
             raw_json: serde_json::json!({
                 "jsonrpc": "2.0",
@@ -2217,9 +2234,9 @@ mod tests {
             matches!(
                 converted,
                 Some(SessionEvent::Status(status_ev))
-                    if status_ev.status == SessionStatus::Completed
+                    if status_ev.status == SessionStatus::Paused
             ),
-            "waiting_for_input updates should emit completed status"
+            "waiting_for_input updates should emit paused (idle-repromptable) status"
         );
     }
 
@@ -2256,7 +2273,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_acp_prompt_answer_without_stop_reason_maps_to_status_completed() {
+    fn raw_acp_prompt_answer_without_stop_reason_maps_to_status_paused() {
         let event = CoreSessionEvent::RawAcpMessage {
             raw_json: serde_json::json!({
                 "jsonrpc": "2.0",
@@ -2281,14 +2298,14 @@ mod tests {
             matches!(
                 converted,
                 Some(SessionEvent::Status(status_ev))
-                    if status_ev.status == SessionStatus::Completed
+                    if status_ev.status == SessionStatus::Paused
             ),
-            "expected answered prompt response without stopReason to map to completed status"
+            "expected answered prompt response without stopReason to map to paused status"
         );
     }
 
     #[test]
-    fn raw_acp_prompt_answer_with_null_error_maps_to_status_completed() {
+    fn raw_acp_prompt_answer_with_null_error_maps_to_status_paused() {
         let event = CoreSessionEvent::RawAcpMessage {
             raw_json: serde_json::json!({
                 "jsonrpc": "2.0",
@@ -2314,9 +2331,9 @@ mod tests {
             matches!(
                 converted,
                 Some(SessionEvent::Status(status_ev))
-                    if status_ev.status == SessionStatus::Completed
+                    if status_ev.status == SessionStatus::Paused
             ),
-            "null error prompt responses should still map to completed status"
+            "null error prompt responses should still map to paused status"
         );
     }
 
@@ -2353,7 +2370,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_acp_prompt_response_with_nested_message_output_text_maps_to_status_completed() {
+    fn raw_acp_prompt_response_with_nested_message_output_text_maps_to_status_paused() {
         let event = CoreSessionEvent::RawAcpMessage {
             raw_json: serde_json::json!({
                 "jsonrpc": "2.0",
@@ -2384,9 +2401,9 @@ mod tests {
             matches!(
                 converted,
                 Some(SessionEvent::Status(status_ev))
-                    if status_ev.status == SessionStatus::Completed
+                    if status_ev.status == SessionStatus::Paused
             ),
-            "nested output_text prompt responses should emit completed status"
+            "nested output_text prompt responses should emit paused status"
         );
     }
 
@@ -2429,7 +2446,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_acp_prompt_response_with_wrapped_output_text_maps_to_status_completed() {
+    fn raw_acp_prompt_response_with_wrapped_output_text_maps_to_status_paused() {
         let event = CoreSessionEvent::RawAcpMessage {
             raw_json: serde_json::json!({
                 "jsonrpc": "2.0",
@@ -2462,9 +2479,9 @@ mod tests {
             matches!(
                 converted,
                 Some(SessionEvent::Status(status_ev))
-                    if status_ev.status == SessionStatus::Completed
+                    if status_ev.status == SessionStatus::Paused
             ),
-            "wrapped output_text prompt responses should emit completed status"
+            "wrapped output_text prompt responses should emit paused status"
         );
     }
 
