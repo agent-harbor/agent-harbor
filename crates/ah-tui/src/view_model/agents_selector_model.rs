@@ -2421,6 +2421,12 @@ pub struct AdvancedLaunchOptions {
     pub output_format: String,
     /// Agent UI style: "native" or "ah"
     pub agent_ui_style: String,
+    /// Task executor engine: "native" or "agent-harbor"
+    /// Controls whether the agent runs directly or through Agent Harbor's orchestrated loop driver
+    pub task_executor: ah_domain_types::TaskExecutorEngine,
+    /// Node.js interpreter for the loop driver (only relevant when task_executor is "agent-harbor")
+    /// Values: "auto", "electron", or a custom path
+    pub nodejs_interpreter: ah_domain_types::NodejsInterpreter,
     pub record_output: bool,
     pub timeout: String,
     pub llm_provider: String,
@@ -2452,6 +2458,10 @@ impl Default for AdvancedLaunchOptions {
             // Default to native agent UI style (agents run with their native TUI)
             output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),
             agent_ui_style: DEFAULT_AGENT_UI_STYLE_STR.to_string(),
+            // Default to native task executor for TUI (direct agent execution)
+            task_executor: ah_domain_types::TaskExecutorEngine::Native,
+            // Default to auto-detect for Node.js interpreter
+            nodejs_interpreter: ah_domain_types::NodejsInterpreter::Auto,
             record_output: DEFAULT_RECORD_OUTPUT,
             timeout: "".to_string(),
             llm_provider: "".to_string(),
@@ -3432,6 +3442,7 @@ impl ViewModel {
                                     popup.options.get(popup.selected_index)
                                 {
                                     // Apply the selected value to the config
+                                    // Option indices updated after adding Task Executor (13) and Node.js Interpreter (14)
                                     match popup.option_index {
                                         1 => {
                                             view_model.config.sandbox_profile =
@@ -3448,7 +3459,7 @@ impl ViewModel {
                                             view_model.config.output_format = selected_value.clone()
                                         }
                                         12 => {
-                                            // Convert display name to internal value
+                                            // Convert display name to internal value for Agent UI Style
                                             view_model.config.agent_ui_style =
                                                 match selected_value.as_str() {
                                                     "Native" => "native".to_string(),
@@ -3456,11 +3467,40 @@ impl ViewModel {
                                                     _ => selected_value.clone(),
                                                 }
                                         }
-                                        17 => {
+                                        13 => {
+                                            // Convert display name to TaskExecutorEngine
+                                            view_model.config.task_executor = match selected_value
+                                                .as_str()
+                                            {
+                                                "Native" => {
+                                                    ah_domain_types::TaskExecutorEngine::Native
+                                                }
+                                                "Agent Harbor" => {
+                                                    ah_domain_types::TaskExecutorEngine::AgentHarbor
+                                                }
+                                                _ => ah_domain_types::TaskExecutorEngine::Native,
+                                            }
+                                        }
+                                        14 => {
+                                            // Convert display name to NodejsInterpreter
+                                            view_model.config.nodejs_interpreter =
+                                                match selected_value.as_str() {
+                                                    "Auto" => {
+                                                        ah_domain_types::NodejsInterpreter::Auto
+                                                    }
+                                                    "Electron" => {
+                                                        ah_domain_types::NodejsInterpreter::Electron
+                                                    }
+                                                    _ => ah_domain_types::NodejsInterpreter::Auto,
+                                                }
+                                        }
+                                        // Index 20 is "Delivery Method" (was 17)
+                                        20 => {
                                             view_model.config.delivery_method =
                                                 selected_value.clone()
                                         }
-                                        23 => view_model.config.fleet = selected_value.clone(),
+                                        // Index 26 is "Fleet" (was 23)
+                                        26 => view_model.config.fleet = selected_value.clone(),
                                         _ => {}
                                     }
                                     // Close the popup
@@ -3471,6 +3511,34 @@ impl ViewModel {
                                 false // Invalid popup selection
                             } else if view_model.active_column == LaunchOptionsColumn::Options {
                                 // Handle options editing
+                                // Option indices after adding Task Executor (13) and Node.js Interpreter (14):
+                                // 0: Sandbox & Environment header
+                                // 1: Sandbox Profile (enum)
+                                // 2: Working Copy Mode (enum)
+                                // 3: FS Snapshots (enum)
+                                // 4: Devcontainer Path/Tag
+                                // 5: Allow Egress (bool)
+                                // 6: Allow Containers (bool)
+                                // 7: Allow VMs (bool)
+                                // 8: Allow Web Search (bool)
+                                // 9: Agent Configuration header
+                                // 10: Interactive Mode (bool)
+                                // 11: Output Format (enum)
+                                // 12: Agent UI Style (enum)
+                                // 13: Task Executor (enum) - NEW
+                                // 14: Node.js Interpreter (enum) - NEW
+                                // 15: Record Session (bool) - was 13
+                                // 16: Timeout
+                                // 17: LLM Provider
+                                // 18: Environment Variables
+                                // 19: Task Management header
+                                // 20: Delivery Method (enum) - was 17
+                                // 21: Target Branch
+                                // 22: Create Task Files (bool) - was 19
+                                // 23: Create Metadata Commits (bool) - was 20
+                                // 24: Notifications (bool) - was 21
+                                // 25: Labels
+                                // 26: Fleet (enum) - was 23
                                 match view_model.selected_option_index {
                                     // Boolean toggles
                                     5 => {
@@ -3490,20 +3558,23 @@ impl ViewModel {
                                         view_model.config.interactive_mode =
                                             !view_model.config.interactive_mode
                                     }
-                                    // Index 12 is "Agent UI Style" - handled below as enum popup
-                                    13 => {
+                                    // Index 15 is "Record Session" (was 13)
+                                    15 => {
                                         view_model.config.record_output =
                                             !view_model.config.record_output
                                     }
-                                    19 => {
+                                    // Index 22 is "Create Task Files" (was 19)
+                                    22 => {
                                         view_model.config.create_task_files =
                                             !view_model.config.create_task_files
                                     }
-                                    20 => {
+                                    // Index 23 is "Create Metadata Commits" (was 20)
+                                    23 => {
                                         view_model.config.create_metadata_commits =
                                             !view_model.config.create_metadata_commits
                                     }
-                                    21 => {
+                                    // Index 24 is "Notifications" (was 21)
+                                    24 => {
                                         view_model.config.notifications =
                                             !view_model.config.notifications
                                     }
@@ -3573,7 +3644,43 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    17 => {
+                                    13 => {
+                                        // Task Executor enum popup (display names)
+                                        view_model.inline_enum_popup = Some(InlineEnumPopup {
+                                            options: vec![
+                                                "Native".to_string(),
+                                                "Agent Harbor".to_string(),
+                                            ],
+                                            selected_index: match view_model.config.task_executor {
+                                                ah_domain_types::TaskExecutorEngine::Native => 0,
+                                                ah_domain_types::TaskExecutorEngine::AgentHarbor => 1,
+                                            },
+                                            option_index: view_model.selected_option_index,
+                                        });
+                                        self.exit_confirmation_armed = false;
+                                    }
+                                    14 => {
+                                        // Node.js Interpreter enum popup (display names)
+                                        // Only show standard options; custom path requires text input
+                                        view_model.inline_enum_popup = Some(InlineEnumPopup {
+                                            options: vec![
+                                                "Auto".to_string(),
+                                                "Electron".to_string(),
+                                            ],
+                                            selected_index: match &view_model
+                                                .config
+                                                .nodejs_interpreter
+                                            {
+                                                ah_domain_types::NodejsInterpreter::Auto => 0,
+                                                ah_domain_types::NodejsInterpreter::Electron => 1,
+                                                ah_domain_types::NodejsInterpreter::Path(_) => 0, // Default to Auto for custom paths
+                                            },
+                                            option_index: view_model.selected_option_index,
+                                        });
+                                        self.exit_confirmation_armed = false;
+                                    }
+                                    // Index 20 is "Delivery Method" (was 17)
+                                    20 => {
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
                                             options: vec![
                                                 "pr".to_string(),
@@ -3585,7 +3692,8 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    23 => {
+                                    // Index 26 is "Fleet" (was 23)
+                                    26 => {
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
                                             options: vec!["default".to_string()], // TODO: add actual fleet options
                                             selected_index: 0,
@@ -3652,6 +3760,7 @@ impl ViewModel {
                             ..
                         } => {
                             // Apply the selected enum value and return to launch options modal
+                            // Option indices updated after adding Task Executor (13) and Node.js Interpreter (14)
                             if let Some(selected_value) = options.get(*selected_index) {
                                 if let Some(mut launch_vm) = self.temp_launch_options.take() {
                                     // Update the config in the stored launch options
@@ -3668,11 +3777,40 @@ impl ViewModel {
                                         11 => {
                                             launch_vm.config.output_format = selected_value.clone()
                                         }
-                                        17 => {
+                                        13 => {
+                                            // Task Executor
+                                            launch_vm.config.task_executor = match selected_value
+                                                .as_str()
+                                            {
+                                                "Native" => {
+                                                    ah_domain_types::TaskExecutorEngine::Native
+                                                }
+                                                "Agent Harbor" => {
+                                                    ah_domain_types::TaskExecutorEngine::AgentHarbor
+                                                }
+                                                _ => ah_domain_types::TaskExecutorEngine::Native,
+                                            }
+                                        }
+                                        14 => {
+                                            // Node.js Interpreter
+                                            launch_vm.config.nodejs_interpreter =
+                                                match selected_value.as_str() {
+                                                    "Auto" => {
+                                                        ah_domain_types::NodejsInterpreter::Auto
+                                                    }
+                                                    "Electron" => {
+                                                        ah_domain_types::NodejsInterpreter::Electron
+                                                    }
+                                                    _ => ah_domain_types::NodejsInterpreter::Auto,
+                                                }
+                                        }
+                                        // Index 20 is "Delivery Method" (was 17)
+                                        20 => {
                                             launch_vm.config.delivery_method =
                                                 selected_value.clone()
                                         }
-                                        23 => launch_vm.config.fleet = selected_value.clone(),
+                                        // Index 26 is "Fleet" (was 23)
+                                        26 => launch_vm.config.fleet = selected_value.clone(),
                                         _ => {}
                                     }
 

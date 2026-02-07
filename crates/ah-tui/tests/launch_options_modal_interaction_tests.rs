@@ -1706,15 +1706,17 @@ fn test_space_on_record_session_toggles_boolean() {
     )
     .expect("write log");
 
-    // Navigate to "Record Session" option (index 13)
+    // Navigate to "Record Session" option (index 15)
+    // Note: After adding Task Executor (13) and Node.js Interpreter (14),
+    // Record Session moved from index 13 to 15
     if let Some(modal) = &mut vm.active_modal {
         if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
-            view_model.selected_option_index = 13; // Record Session
+            view_model.selected_option_index = 15; // Record Session
             view_model.active_column = LaunchOptionsColumn::Options;
         }
     }
 
-    writeln!(log, "Navigated to Record Session option (index 13)").expect("write log");
+    writeln!(log, "Navigated to Record Session option (index 15)").expect("write log");
 
     // Press Space key to toggle the boolean value
     let space_key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
@@ -1909,6 +1911,7 @@ fn test_option_index_to_config_field_mapping() {
 
     // Define test cases: (index, field_name, expected_behavior)
     // Behavior: "toggle" for boolean, "popup" for enum, "skip" for headers/non-editable
+    // Note: Indices updated after adding Task Executor (13) and Node.js Interpreter (14)
     let test_cases = vec![
         (0, "Sandbox & Environment header", "skip"),
         (1, "sandbox_profile", "popup"),
@@ -1923,7 +1926,9 @@ fn test_option_index_to_config_field_mapping() {
         (10, "interactive_mode", "toggle"),
         (11, "output_format", "popup"),
         (12, "agent_ui_style", "popup"),
-        (13, "record_output", "toggle"),
+        (13, "task_executor", "popup"), // NEW: Task Executor engine selection
+        (14, "nodejs_interpreter", "popup"), // NEW: Node.js interpreter selection
+        (15, "record_output", "toggle"), // Was index 13, now 15
     ];
 
     for (index, field_name, expected_behavior) in test_cases {
@@ -1955,7 +1960,7 @@ fn test_option_index_to_config_field_mapping() {
                         7 => Some(view_model.config.allow_vms),
                         8 => Some(view_model.config.allow_web_search),
                         10 => Some(view_model.config.interactive_mode),
-                        13 => Some(view_model.config.record_output),
+                        15 => Some(view_model.config.record_output), // Was 13, now 15
                         _ => None,
                     }
                 } else {
@@ -1994,7 +1999,7 @@ fn test_option_index_to_config_field_mapping() {
                             7 => view_model.config.allow_vms,
                             8 => view_model.config.allow_web_search,
                             10 => view_model.config.interactive_mode,
-                            13 => view_model.config.record_output,
+                            15 => view_model.config.record_output, // Was 13, now 15
                             _ => false,
                         };
                         if let Some(initial) = initial_state {
@@ -2042,6 +2047,575 @@ fn test_option_index_to_config_field_mapping() {
     }
 
     writeln!(log, "\n✓ All option index mappings verified").expect("write log");
+
+    // Success message
+    println!("✓ Test passed. See log for details (if needed): {log_hint}");
+}
+
+/// Verifies Space on Task Executor opens enum popup with correct options.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_space_on_task_executor_opens_enum_popup() {
+    let (mut log, log_path) = common::create_test_log("launch_options_task_executor_popup");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Open launch options modal
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+    assert_eq!(vm.modal_state, ModalState::LaunchOptions);
+
+    writeln!(log, "Opened launch options modal").expect("write log");
+
+    // Navigate to "Task Executor" option (index 13)
+    if let Some(modal) = &mut vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            view_model.selected_option_index = 13; // Task Executor
+            view_model.active_column = LaunchOptionsColumn::Options;
+
+            writeln!(
+                log,
+                "Set selected_option_index to 13 (Task Executor), current task_executor={:?}",
+                view_model.config.task_executor
+            )
+            .expect("write log");
+        }
+    }
+
+    // Press Space key to activate the option
+    let space_key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    let handled = vm.handle_key_event(space_key);
+
+    writeln!(
+        log,
+        "Space key handled: {}, modal_state: {:?}",
+        handled, vm.modal_state
+    )
+    .expect("write log");
+
+    assert!(handled, "Space key should be handled (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should still be open after Space (log: {log_hint})"
+    );
+
+    // Verify that an enum popup was opened
+    let popup_info = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model
+                .inline_enum_popup
+                .as_ref()
+                .map(|popup| (popup.options.clone(), popup.option_index))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    assert!(
+        popup_info.is_some(),
+        "Enum popup should be opened for Task Executor (log: {log_hint})"
+    );
+
+    let (popup_options, popup_option_index) = popup_info.unwrap();
+    assert_eq!(
+        popup_option_index, 13,
+        "Popup should be associated with option index 13 (log: {log_hint})"
+    );
+    assert!(
+        popup_options.contains(&"Native".to_string()),
+        "Popup should contain 'Native' option (log: {log_hint})"
+    );
+    assert!(
+        popup_options.contains(&"Agent Harbor".to_string()),
+        "Popup should contain 'Agent Harbor' option (log: {log_hint})"
+    );
+
+    writeln!(log, "✓ Enum popup opened with options: {:?}", popup_options).expect("write log");
+
+    // Success message
+    println!("✓ Test passed. See log for details (if needed): {log_hint}");
+}
+
+/// Verifies selecting Task Executor from enum popup updates config.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_task_executor_enum_selection_updates_config() {
+    let (mut log, log_path) = common::create_test_log("launch_options_task_executor_selection");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Open launch options modal
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+
+    writeln!(log, "Opened launch options modal").expect("write log");
+
+    // Verify initial state is Native (default for TUI)
+    let initial_task_executor = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.config.task_executor
+        } else {
+            ah_domain_types::TaskExecutorEngine::Native
+        }
+    } else {
+        ah_domain_types::TaskExecutorEngine::Native
+    };
+
+    assert_eq!(
+        initial_task_executor,
+        ah_domain_types::TaskExecutorEngine::Native,
+        "Default task executor should be Native for TUI (log: {log_hint})"
+    );
+
+    writeln!(log, "Initial task_executor: {:?}", initial_task_executor).expect("write log");
+
+    // Navigate to "Task Executor" option (index 13) and open popup
+    if let Some(modal) = &mut vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            view_model.selected_option_index = 13;
+            view_model.active_column = LaunchOptionsColumn::Options;
+        }
+    }
+
+    // Press Space to open popup
+    let space_key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    vm.handle_key_event(space_key);
+
+    writeln!(log, "Opened Task Executor enum popup").expect("write log");
+
+    // Navigate to "Agent Harbor" option (second option, index 1)
+    if let Some(modal) = &mut vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            if let Some(popup) = &mut view_model.inline_enum_popup {
+                popup.selected_index = 1; // "Agent Harbor" is at index 1
+            }
+        }
+    }
+
+    writeln!(log, "Selected 'Agent Harbor' option in popup").expect("write log");
+
+    // Press Enter to confirm selection
+    let enter_key = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let handled = vm.handle_key_event(enter_key);
+
+    writeln!(
+        log,
+        "Enter key handled: {}, modal_state: {:?}",
+        handled, vm.modal_state
+    )
+    .expect("write log");
+
+    assert!(
+        handled,
+        "Enter key should be handled in popup (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should still be open after selecting popup value (log: {log_hint})"
+    );
+
+    // Verify the config was updated
+    let updated_task_executor = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.config.task_executor
+        } else {
+            ah_domain_types::TaskExecutorEngine::Native
+        }
+    } else {
+        ah_domain_types::TaskExecutorEngine::Native
+    };
+
+    assert_eq!(
+        updated_task_executor,
+        ah_domain_types::TaskExecutorEngine::AgentHarbor,
+        "task_executor should be updated to AgentHarbor (log: {log_hint})"
+    );
+
+    // Verify popup is closed
+    let popup_closed = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.inline_enum_popup.is_none()
+        } else {
+            true
+        }
+    } else {
+        true
+    };
+
+    assert!(
+        popup_closed,
+        "Enum popup should be closed after selection (log: {log_hint})"
+    );
+
+    writeln!(
+        log,
+        "✓ Task Executor updated to '{:?}' and popup closed",
+        updated_task_executor
+    )
+    .expect("write log");
+
+    // Success message
+    println!("✓ Test passed. See log for details (if needed): {log_hint}");
+}
+
+/// Verifies Space on Node.js Interpreter opens enum popup with correct options.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_space_on_nodejs_interpreter_opens_enum_popup() {
+    let (mut log, log_path) = common::create_test_log("launch_options_nodejs_interpreter_popup");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Open launch options modal
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+    assert_eq!(vm.modal_state, ModalState::LaunchOptions);
+
+    writeln!(log, "Opened launch options modal").expect("write log");
+
+    // Navigate to "Node.js Interpreter" option (index 14)
+    if let Some(modal) = &mut vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            view_model.selected_option_index = 14; // Node.js Interpreter
+            view_model.active_column = LaunchOptionsColumn::Options;
+
+            writeln!(
+                log,
+                "Set selected_option_index to 14 (Node.js Interpreter), current nodejs_interpreter={:?}",
+                view_model.config.nodejs_interpreter
+            )
+            .expect("write log");
+        }
+    }
+
+    // Press Space key to activate the option
+    let space_key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    let handled = vm.handle_key_event(space_key);
+
+    writeln!(
+        log,
+        "Space key handled: {}, modal_state: {:?}",
+        handled, vm.modal_state
+    )
+    .expect("write log");
+
+    assert!(handled, "Space key should be handled (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should still be open after Space (log: {log_hint})"
+    );
+
+    // Verify that an enum popup was opened
+    let popup_info = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model
+                .inline_enum_popup
+                .as_ref()
+                .map(|popup| (popup.options.clone(), popup.option_index))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    assert!(
+        popup_info.is_some(),
+        "Enum popup should be opened for Node.js Interpreter (log: {log_hint})"
+    );
+
+    let (popup_options, popup_option_index) = popup_info.unwrap();
+    assert_eq!(
+        popup_option_index, 14,
+        "Popup should be associated with option index 14 (log: {log_hint})"
+    );
+    assert!(
+        popup_options.contains(&"Auto".to_string()),
+        "Popup should contain 'Auto' option (log: {log_hint})"
+    );
+    assert!(
+        popup_options.contains(&"Electron".to_string()),
+        "Popup should contain 'Electron' option (log: {log_hint})"
+    );
+
+    writeln!(log, "✓ Enum popup opened with options: {:?}", popup_options).expect("write log");
+
+    // Success message
+    println!("✓ Test passed. See log for details (if needed): {log_hint}");
+}
+
+/// Verifies selecting Node.js Interpreter from enum popup updates config.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_nodejs_interpreter_enum_selection_updates_config() {
+    let (mut log, log_path) =
+        common::create_test_log("launch_options_nodejs_interpreter_selection");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Open launch options modal
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+
+    writeln!(log, "Opened launch options modal").expect("write log");
+
+    // Verify initial state is Auto (default)
+    let initial_nodejs_interpreter = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.config.nodejs_interpreter.clone()
+        } else {
+            ah_domain_types::NodejsInterpreter::Auto
+        }
+    } else {
+        ah_domain_types::NodejsInterpreter::Auto
+    };
+
+    assert_eq!(
+        initial_nodejs_interpreter,
+        ah_domain_types::NodejsInterpreter::Auto,
+        "Default Node.js interpreter should be Auto (log: {log_hint})"
+    );
+
+    writeln!(
+        log,
+        "Initial nodejs_interpreter: {:?}",
+        initial_nodejs_interpreter
+    )
+    .expect("write log");
+
+    // Navigate to "Node.js Interpreter" option (index 14) and open popup
+    if let Some(modal) = &mut vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            view_model.selected_option_index = 14;
+            view_model.active_column = LaunchOptionsColumn::Options;
+        }
+    }
+
+    // Press Space to open popup
+    let space_key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    vm.handle_key_event(space_key);
+
+    writeln!(log, "Opened Node.js Interpreter enum popup").expect("write log");
+
+    // Navigate to "Electron" option (second option, index 1)
+    if let Some(modal) = &mut vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            if let Some(popup) = &mut view_model.inline_enum_popup {
+                popup.selected_index = 1; // "Electron" is at index 1
+            }
+        }
+    }
+
+    writeln!(log, "Selected 'Electron' option in popup").expect("write log");
+
+    // Press Enter to confirm selection
+    let enter_key = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let handled = vm.handle_key_event(enter_key);
+
+    writeln!(
+        log,
+        "Enter key handled: {}, modal_state: {:?}",
+        handled, vm.modal_state
+    )
+    .expect("write log");
+
+    assert!(
+        handled,
+        "Enter key should be handled in popup (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should still be open after selecting popup value (log: {log_hint})"
+    );
+
+    // Verify the config was updated
+    let updated_nodejs_interpreter = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.config.nodejs_interpreter.clone()
+        } else {
+            ah_domain_types::NodejsInterpreter::Auto
+        }
+    } else {
+        ah_domain_types::NodejsInterpreter::Auto
+    };
+
+    assert_eq!(
+        updated_nodejs_interpreter,
+        ah_domain_types::NodejsInterpreter::Electron,
+        "nodejs_interpreter should be updated to Electron (log: {log_hint})"
+    );
+
+    // Verify popup is closed
+    let popup_closed = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.inline_enum_popup.is_none()
+        } else {
+            true
+        }
+    } else {
+        true
+    };
+
+    assert!(
+        popup_closed,
+        "Enum popup should be closed after selection (log: {log_hint})"
+    );
+
+    writeln!(
+        log,
+        "✓ Node.js Interpreter updated to '{:?}' and popup closed",
+        updated_nodejs_interpreter
+    )
+    .expect("write log");
+
+    // Success message
+    println!("✓ Test passed. See log for details (if needed): {log_hint}");
+}
+
+/// Verifies Task Executor and Node.js Interpreter persist across modal reopen.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_task_executor_settings_persist_across_modal_reopen() {
+    let (mut log, log_path) = common::create_test_log("launch_options_task_executor_persistence");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    let draft_id = vm.draft_cards[0].id.clone();
+
+    // First: Open modal and change both settings
+    vm.open_launch_options_modal(draft_id.clone());
+    if let Some(modal) = &mut vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            view_model.config.task_executor = ah_domain_types::TaskExecutorEngine::AgentHarbor;
+            view_model.config.nodejs_interpreter = ah_domain_types::NodejsInterpreter::Electron;
+        }
+    }
+
+    // Press Enter to save
+    let enter_key = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    vm.handle_key_event(enter_key);
+
+    writeln!(log, "Saved changes with Enter key").expect("write log");
+
+    // Reopen the modal
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+    vm.open_launch_options_modal(draft_id);
+
+    writeln!(log, "Reopened modal").expect("write log");
+
+    // Verify the modal shows the saved changes
+    if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            assert_eq!(
+                view_model.config.task_executor,
+                ah_domain_types::TaskExecutorEngine::AgentHarbor,
+                "Modal should show previously saved task_executor value (log: {log_hint})"
+            );
+            assert_eq!(
+                view_model.config.nodejs_interpreter,
+                ah_domain_types::NodejsInterpreter::Electron,
+                "Modal should show previously saved nodejs_interpreter value (log: {log_hint})"
+            );
+
+            writeln!(
+                log,
+                "Verified modal config shows saved values: task_executor={:?}, nodejs_interpreter={:?}",
+                view_model.config.task_executor, view_model.config.nodejs_interpreter
+            )
+            .expect("write log");
+        }
+    }
+
+    // Success message
+    println!("✓ Test passed. See log for details (if needed): {log_hint}");
+}
+
+/// Verifies default values for Task Executor and Node.js Interpreter.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_task_executor_default_values() {
+    let (mut log, log_path) = common::create_test_log("launch_options_task_executor_defaults");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Open launch options modal with no prior config
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+        card.advanced_options = None; // No prior config
+    }
+
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+
+    writeln!(log, "Opened launch options modal with no prior config").expect("write log");
+
+    // Verify default values
+    if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            // Default for TUI should be Native (direct agent execution)
+            assert_eq!(
+                view_model.config.task_executor,
+                ah_domain_types::TaskExecutorEngine::Native,
+                "Default task_executor for TUI should be Native (log: {log_hint})"
+            );
+
+            // Default for Node.js interpreter should be Auto
+            assert_eq!(
+                view_model.config.nodejs_interpreter,
+                ah_domain_types::NodejsInterpreter::Auto,
+                "Default nodejs_interpreter should be Auto (log: {log_hint})"
+            );
+
+            writeln!(
+                log,
+                "✓ Default values correct: task_executor={:?}, nodejs_interpreter={:?}",
+                view_model.config.task_executor, view_model.config.nodejs_interpreter
+            )
+            .expect("write log");
+        }
+    }
 
     // Success message
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
