@@ -24,8 +24,12 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 // tracing::debug not currently used in this module
 use vt100;
 
-/// Convert ANSI bytes to Ratatui spans using manual ANSI parsing
-fn ansi_bytes_to_spans(bytes: &[u8]) -> Vec<Span<'static>> {
+/// Convert ANSI bytes to Ratatui spans using manual ANSI parsing.
+///
+/// `default_bg` is the theme background color used when a cell has `vt100::Color::Default`
+/// as its background. This prevents cells from falling back to `Color::Reset` (terminal
+/// native background, usually black) which would create dark patches in themed viewports.
+fn ansi_bytes_to_spans(bytes: &[u8], default_bg: Color) -> Vec<Span<'static>> {
     if bytes.is_empty() {
         return vec![Span::raw("")];
     }
@@ -34,11 +38,14 @@ fn ansi_bytes_to_spans(bytes: &[u8]) -> Vec<Span<'static>> {
     let s = String::from_utf8_lossy(bytes).into_owned();
 
     // Use the existing manual ANSI parsing
-    ansi_content_to_spans(&s)
+    ansi_content_to_spans(&s, default_bg)
 }
 
-/// Convert VT100 ANSI content to Ratatui spans with proper styling
-fn ansi_content_to_spans(content: &str) -> Vec<Span<'static>> {
+/// Convert VT100 ANSI content to Ratatui spans with proper styling.
+///
+/// `default_bg` is substituted for `vt100::Color::Default` on background colors so that
+/// cells without an explicit background inherit the TUI theme rather than `Color::Reset`.
+fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>> {
     if content.is_empty() {
         return vec![Span::raw(String::new())];
     }
@@ -64,12 +71,15 @@ fn ansi_content_to_spans(content: &str) -> Vec<Span<'static>> {
             // Build the style for this cell
             let mut cell_style = Style::default();
 
-            // Foreground / background colors
+            // Foreground color: Default → Reset is fine; the terminal picks the
+            // correct foreground from the parent widget style.
             let fg = cell.fgcolor();
-            cell_style = cell_style.fg(map_vt100_color(fg));
+            cell_style = cell_style.fg(map_vt100_fg_color(fg));
 
+            // Background color: Default → theme background so cells don't fall back
+            // to the terminal's native black.
             let bg = cell.bgcolor();
-            cell_style = cell_style.bg(map_vt100_color(bg));
+            cell_style = cell_style.bg(map_vt100_bg_color(bg, default_bg));
 
             // Text modifiers
             if cell.bold() {
@@ -115,9 +125,27 @@ fn ansi_content_to_spans(content: &str) -> Vec<Span<'static>> {
     }
 }
 
-fn map_vt100_color(c: vt100::Color) -> Color {
+/// Map a VT100 foreground color to a Ratatui color.
+///
+/// `Default` maps to `Color::Reset` which lets Ratatui inherit the foreground from the
+/// parent widget style — this is the correct behaviour for foreground text.
+fn map_vt100_fg_color(c: vt100::Color) -> Color {
     match c {
         vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
+}
+
+/// Map a VT100 background color to a Ratatui color.
+///
+/// `Default` maps to `default_bg` (the TUI theme background) instead of `Color::Reset`.
+/// `Color::Reset` would resolve to the terminal's native background (usually black) which
+/// creates dark patches in themed viewports — particularly visible with Codex, which emits
+/// many cells with `vt100::Color::Default` backgrounds.
+fn map_vt100_bg_color(c: vt100::Color, default_bg: Color) -> Color {
+    match c {
+        vt100::Color::Default => default_bg,
         vt100::Color::Idx(i) => Color::Indexed(i),
         vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
     }
@@ -297,8 +325,9 @@ fn render_terminal_lines_span_with_snapshot_suppression(
             .line_content_by_line_index_formatted(LineIndex(current_line_idx))
             .unwrap_or_default();
 
-        // Convert ANSI bytes to spans using manual ANSI parsing
-        let spans = ansi_bytes_to_spans(&line_content_formatted);
+        // Convert ANSI bytes to spans using manual ANSI parsing.
+        // Pass theme.bg so cells with default background use the TUI theme color.
+        let spans = ansi_bytes_to_spans(&line_content_formatted, theme.bg);
         let line = Line::from(spans);
 
         frame.render_widget(line, terminal_chunk);

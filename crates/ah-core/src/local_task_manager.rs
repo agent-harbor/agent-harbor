@@ -362,10 +362,7 @@ fn log_contains_claude_code_prompt_hint(message: &str) -> bool {
 /// Since the PTY extractor may merge or split these across lines, we detect:
 /// 1. Current line is the `❯` prompt AND previous was an answer or separator
 /// 2. Current line contains both `●` answer and `❯` prompt (merged line)
-fn log_indicates_claude_code_turn_complete(
-    previous_message: Option<&str>,
-    message: &str,
-) -> bool {
+fn log_indicates_claude_code_turn_complete(previous_message: Option<&str>, message: &str) -> bool {
     // Claude Code's prompt character
     let is_claude_prompt = log_contains_claude_code_prompt_hint(message);
 
@@ -5251,8 +5248,7 @@ mod tests {
         assert_eq!(r1, None);
 
         // Horizontal separator between turns
-        let r2 = classifier
-            .classify_line("─────────────────────────────────────────────────────");
+        let r2 = classifier.classify_line("─────────────────────────────────────────────────────");
         let _ = writeln!(log.file, "separator: {r2:?}");
         assert_eq!(r2, None, "separator alone should not trigger idle");
 
@@ -5318,8 +5314,7 @@ mod tests {
         assert_eq!(r_idle, Some(TaskState::Paused));
 
         // Activity resumes after reprompt
-        let r_active =
-            classifier.classify_line("• Summarizing tests (0s • esc to interrupt)");
+        let r_active = classifier.classify_line("• Summarizing tests (0s • esc to interrupt)");
         let _ = writeln!(log.file, "active: {r_active:?}");
         assert_eq!(
             r_active,

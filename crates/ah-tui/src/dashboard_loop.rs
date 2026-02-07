@@ -80,6 +80,11 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
         error!("Failed to apply initial mouse capture setting: {}", error);
     }
 
+    // Clean up any orphaned tmux windows/sessions from previously crashed dashboard processes.
+    // This is idempotent — if nothing is orphaned the calls are harmless no-ops.
+    ViewModel::best_effort_kill_all_ah_tmux_windows();
+    ViewModel::best_effort_kill_all_ah_tmux_sessions();
+
     // Create channels for event handling
     let (tx_ev, rx_ev) = chan::unbounded::<Event>();
 
@@ -344,6 +349,12 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
             }
         }
     }
+
+    // Kill any tmux windows/sessions created by this process. This covers all exit paths:
+    // ESC-twice (take_exit_request already does this but it's idempotent), Ctrl-C (running
+    // flag), and channel close.
+    ViewModel::best_effort_kill_all_ah_tmux_windows();
+    ViewModel::best_effort_kill_all_ah_tmux_sessions();
 
     // Ensure cleanup happens
     terminal::cleanup_terminal();
