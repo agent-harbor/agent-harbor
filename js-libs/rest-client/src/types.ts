@@ -11,6 +11,70 @@
  */
 
 // =============================================================================
+// Task Executor Types
+// =============================================================================
+// These types support the --task-executor integration for selecting between
+// native (direct agent execution) and agent-harbor (orchestrated) execution.
+// See: specs/Public/Task-Executor-Integration.status.org M1
+
+/**
+ * Task executor engine selection.
+ *
+ * Controls how agent tasks are executed:
+ * - `native`: Direct agent execution (default for REST API clients)
+ * - `agent-harbor`: Orchestrated execution via Start-Up Agent and loop driver (default for GUI)
+ */
+export type TaskExecutorEngine = 'native' | 'agent-harbor';
+
+/**
+ * Node.js interpreter selection.
+ *
+ * When using the `agent-harbor` task executor, a Node.js runtime is required
+ * to execute the TypeScript loop driver.
+ *
+ * - `auto`: Automatically detect the best available interpreter (Electron > node)
+ * - `electron`: Use the Electron binary bundled with the GUI application
+ * - Custom path: Use a specific Node.js executable at the given path (any other string value)
+ */
+export type NodejsInterpreter = 'auto' | 'electron' | string;
+
+/**
+ * Task executor configuration for API requests.
+ *
+ * Combines the executor engine selection with Node.js interpreter settings.
+ * The `nodejsInterpreter` setting is only relevant when `engine` is set to
+ * `agent-harbor`.
+ *
+ * Default Values:
+ * - For REST API requests: `engine` defaults to `native`
+ * - For GUI requests: `engine` defaults to `agent-harbor`
+ *
+ * @example
+ * ```typescript
+ * // Native execution (direct agent)
+ * const native: TaskExecutorRequest = { engine: 'native' };
+ *
+ * // Agent Harbor orchestrated execution with Electron
+ * const guiDefault: TaskExecutorRequest = {
+ *   engine: 'agent-harbor',
+ *   nodejsInterpreter: 'electron'
+ * };
+ *
+ * // Agent Harbor with custom Node.js path
+ * const customNode: TaskExecutorRequest = {
+ *   engine: 'agent-harbor',
+ *   nodejsInterpreter: '/usr/local/bin/node'
+ * };
+ * ```
+ */
+export interface TaskExecutorRequest {
+  /** The execution engine: "native" or "agent-harbor" */
+  engine?: TaskExecutorEngine;
+  /** Node.js interpreter for agent-harbor executor: "auto", "electron", or a path */
+  nodejsInterpreter?: NodejsInterpreter;
+}
+
+// =============================================================================
 // Configuration Types
 // =============================================================================
 
@@ -128,6 +192,15 @@ export interface CreateTaskRequest {
     /** Webhook URL */
     url: string;
   }>;
+  /**
+   * Task executor configuration for selecting execution mode.
+   *
+   * Controls whether the task is executed directly (native) or via the
+   * Agent Harbor long-horizon loop driver (agent-harbor).
+   *
+   * Defaults to `native` for REST API clients.
+   */
+  taskExecutor?: TaskExecutorRequest;
 }
 
 /**
@@ -244,6 +317,68 @@ export interface SessionsListResponse {
     total: number;
     /** Total number of pages */
     totalPages: number;
+  };
+}
+
+/**
+ * Request body for creating a new session.
+ *
+ * A session represents a single agent execution instance. Sessions can be
+ * standalone or belong to a task (for long-horizon workflows).
+ */
+export interface CreateSessionRequest {
+  /**
+   * Optional task ID that this session belongs to.
+   * If not provided, creates a standalone session.
+   */
+  taskId?: string;
+  /** The prompt/instruction for this session */
+  prompt: string;
+  /**
+   * Role of this session in the loop (implementation, coordinator, reviewer, supervisor).
+   * Only meaningful when taskId is provided.
+   */
+  role?: string;
+  /**
+   * Path to the workspace directory for this session.
+   * Inherits from task if not specified and taskId is provided.
+   */
+  workspacePath?: string;
+  /** Agent configuration for this session */
+  agent?: Agent;
+  /** Output configuration for the session execution */
+  output?: OutputConfig;
+  /**
+   * Task executor configuration for selecting execution mode.
+   *
+   * Controls whether the session is executed directly (native) or via the
+   * Agent Harbor long-horizon loop driver (agent-harbor).
+   *
+   * Defaults to `native` for REST API clients.
+   */
+  taskExecutor?: TaskExecutorRequest;
+  /** Labels for session categorization and filtering */
+  labels?: Record<string, string>;
+}
+
+/**
+ * Response from session creation.
+ *
+ * Contains information about the created session.
+ */
+export interface CreateSessionResponse {
+  /** Unique session identifier */
+  sessionId: string;
+  /** Current session status */
+  status: SessionStatus;
+  /** HATEOAS links for related resources */
+  links: {
+    /** Link to this session */
+    self: string;
+    /** Link to event stream */
+    events: string;
+    /** Link to logs */
+    logs: string;
   };
 }
 

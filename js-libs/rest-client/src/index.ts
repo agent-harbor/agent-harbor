@@ -33,7 +33,15 @@
  */
 
 // Re-export client class and factory function
-export { ApiClient, createApiClient } from './client.js';
+export {
+  ApiClient,
+  createApiClient,
+  // Task executor helper functions
+  isElectronContext,
+  getDefaultTaskExecutor,
+  createNativeExecutor,
+  createAgentHarborExecutor,
+} from './client.js';
 export type { ApiClientOptions } from './client.js';
 
 // Re-export error types
@@ -42,6 +50,10 @@ export type { ApiError } from './errors.js';
 
 // Re-export all types
 export type {
+  // Task executor types
+  TaskExecutorEngine,
+  NodejsInterpreter,
+  TaskExecutorRequest,
   // Configuration types
   Repository,
   Runtime,
@@ -56,6 +68,8 @@ export type {
   Session,
   SessionsListResponse,
   VcsConfig,
+  CreateSessionRequest,
+  CreateSessionResponse,
   // Event types
   SessionEvent,
   StatusEvent,

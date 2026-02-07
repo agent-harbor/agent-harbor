@@ -44,7 +44,114 @@ import type {
   Session,
   SessionEventHandler,
   SessionsListResponse,
+  TaskExecutorRequest,
 } from './types.js';
+
+// =============================================================================
+// Environment Detection & Task Executor Helpers
+// =============================================================================
+// These utilities help detect the execution context (browser, Electron, etc.)
+// and provide appropriate default settings for task execution.
+
+/**
+ * Checks if the code is running in an Electron renderer process.
+ *
+ * This detects the presence of the `electronAPI` object that is typically
+ * exposed via Electron's contextBridge preload script.
+ *
+ * @returns `true` if running in an Electron renderer context
+ *
+ * @example
+ * ```typescript
+ * if (isElectronContext()) {
+ *   console.log('Running in Agent Harbor GUI');
+ * } else {
+ *   console.log('Running in browser or Node.js');
+ * }
+ * ```
+ *
+ * TODO: When the Electron wrapper is created, this function may need to be
+ * updated to check for additional Electron-specific APIs or IPC channels.
+ * The `electronAPI` interface should be defined in the Electron preload script
+ * and may include methods for:
+ * - Getting the bundled Node.js/Electron path
+ * - Accessing native file system dialogs
+ * - IPC communication with the main process
+ */
+export function isElectronContext(): boolean {
+  return typeof window !== 'undefined' && 'electronAPI' in window;
+}
+
+/**
+ * Returns the default task executor configuration based on the current context.
+ *
+ * - In Electron (GUI): Returns `agent-harbor` engine with `electron` interpreter
+ * - In browser/Node.js: Returns `native` engine
+ *
+ * The GUI uses the orchestrated `agent-harbor` executor by default because it
+ * leverages the long-horizon loop driver for complex, multi-step tasks that
+ * benefit from the Start-Up Agent's planning and coordination.
+ *
+ * @returns Default task executor configuration for the current environment
+ *
+ * @example
+ * ```typescript
+ * // In a browser or Node.js environment
+ * const executor = getDefaultTaskExecutor();
+ * // => { engine: 'native' }
+ *
+ * // In Electron GUI
+ * const executor = getDefaultTaskExecutor();
+ * // => { engine: 'agent-harbor', nodejsInterpreter: 'electron' }
+ * ```
+ *
+ * TODO: When the Electron wrapper is implemented, consider:
+ * - Allowing user preference override via Electron's settings storage
+ * - Dynamically detecting the Electron binary path for nodejsInterpreter
+ * - Supporting IPC-based configuration from the main process
+ */
+export function getDefaultTaskExecutor(): TaskExecutorRequest {
+  if (isElectronContext()) {
+    return { engine: 'agent-harbor', nodejsInterpreter: 'electron' };
+  }
+  return { engine: 'native' };
+}
+
+/**
+ * Creates a task executor configuration for native (direct) execution.
+ *
+ * Use this when you want the agent to execute directly without orchestration.
+ *
+ * @returns Task executor configured for native execution
+ */
+export function createNativeExecutor(): TaskExecutorRequest {
+  return { engine: 'native' };
+}
+
+/**
+ * Creates a task executor configuration for Agent Harbor orchestrated execution.
+ *
+ * @param nodejsInterpreter - Optional Node.js interpreter setting.
+ *   Defaults to 'auto' which will detect the best available interpreter.
+ * @returns Task executor configured for Agent Harbor orchestration
+ *
+ * @example
+ * ```typescript
+ * // Use auto-detection for Node.js interpreter
+ * const executor = createAgentHarborExecutor();
+ *
+ * // Use Electron's bundled Node.js
+ * const executor = createAgentHarborExecutor('electron');
+ *
+ * // Use a specific Node.js path
+ * const executor = createAgentHarborExecutor('/usr/local/bin/node');
+ * ```
+ */
+export function createAgentHarborExecutor(
+  nodejsInterpreter: 'auto' | 'electron' | string = 'auto',
+): TaskExecutorRequest {
+  return { engine: 'agent-harbor', nodejsInterpreter };
+}
 
 // =============================================================================
 // Client Options
